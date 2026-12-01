@@ -112,10 +112,13 @@ pub struct Found {
     pub unsure: bool,
 }
 
-/// Whether the upload a song will be heard from is known yet (always, for a song
-/// that is itself the upload, from SoundCloud or on this PC).
+/// Whether the upload a song will be heard from is known yet (always, for Spotify
+/// Premium streams, a song that is itself the upload, from SoundCloud or on this PC).
 pub fn upload_known(t: &Track) -> bool {
-    t.uri.starts_with("youtube:") || crate::youtube::is_track(&t.uri) || crate::youtube::matched_id(t).is_some()
+    crate::player::spotify_streams(t)
+        || t.uri.starts_with("youtube:")
+        || crate::youtube::is_track(&t.uri)
+        || crate::youtube::matched_id(t).is_some()
 }
 
 /// The lyrics, with the words heard in the upload the song plays from when YouTube
@@ -141,10 +144,14 @@ pub fn fetch_on_video(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> 
     found
 }
 
-/// The YouTube upload a song is heard from and how long that is (seconds): itself for
-/// a video, and for a song matched to one its match, waited for a while since a song
+/// The YouTube upload a song is heard from and how long that is (seconds): none for
+/// Spotify Premium streams (which play Spotify's own record directly), itself for a
+/// video, and for a song matched to one its match, waited for a while since a song
 /// that has just started may still be looking for it.
 fn heard_from(t: &Track) -> (Option<String>, Option<f64>) {
+    if crate::player::spotify_streams(t) {
+        return (None, None);
+    }
     if let Some(id) = t.uri.strip_prefix("youtube:") {
         return ((id.len() == 11).then(|| id.to_owned()), None);
     }
@@ -232,6 +239,23 @@ fn best_of(found: Vec<Value>, na: &str, nt: &str, sure: bool, secs: f64, clock: 
     found.into_iter().filter_map(|v| rank(&v, na, nt, sure, secs, clock).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed))
 }
 
+/// Tries aligning candidate timed lyric lists against `caps`. On success returns the
+/// best aligned lines and populates `heard` when `caps.timed`; on failure clears
+/// `heard` so stale/unaligned word timings never ride on fallback Spotify/LRCLIB lines.
+fn align_with_captions(entries: &[(i64, Vec<Line>)], caps: &crate::captions::Captions, heard: &mut Vec<(u32, String)>) -> Option<Vec<Line>> {
+    let fitted = entries.iter().take(6).filter_map(|(_, lines)| crate::captions::align(lines, &caps.words));
+    if let Some((_, lines)) = fitted.rev().max_by_key(|(found, _)| *found) {
+        if caps.timed {
+            *heard = caps.words.clone();
+        } else {
+            heard.clear();
+        }
+        return Some(lines);
+    }
+    heard.clear();
+    None
+}
+
 fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_video: Option<&str>, heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool, unsure: &std::sync::atomic::AtomicBool) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
     // Songs that have no words to look for have none whichever upload plays: known as
@@ -255,7 +279,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
         };
         (upload, own.join().ok().flatten())
     });
-    *known = upload.is_some() || (crate::youtube::is_track(&t.uri) && !t.uri.starts_with("youtube:"));
+    *known = upload.is_some() || crate::player::spotify_streams(t) || (crate::youtube::is_track(&t.uri) && !t.uri.starts_with("youtube:"));
     // How long what is heard runs: times written for a record of another length are
     // not this audio's.
     let clock = heard_secs.unwrap_or(secs);
@@ -275,6 +299,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     // captions say when each word is really heard, so the words found for the song are
     // timed against those instead of trusting the record's clock.
     let mut captions = None;
+    let mut video_plain: Option<Vec<Line>> = None;
     if let Some(id) = upload.as_deref() {
         let (caps, mut found) = crate::pool::scope(|s| {
             let caps = s.spawn(|| crate::captions::fetch(id));
@@ -282,9 +307,6 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
             (caps.join().ok().flatten(), found)
         });
         if let Some(caps) = caps {
-            if caps.timed {
-                *heard = caps.words.clone();
-            }
             if found.is_empty() {
                 found = list(format!("search?q={}", encode(&format!("{artist} {title}"))));
             }
@@ -302,17 +324,40 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
             }
             entries.dedup_by(|a, b| a.1 == b.1);
             // Of the entries that line up, the one that agrees with the video in the most places.
-            let fitted = entries.iter().take(6).filter_map(|(_, lines)| crate::captions::align(lines, &caps.words));
-            if let Some((_, lines)) = fitted.rev().max_by_key(|(found, _)| *found) {
+            if let Some(lines) = align_with_captions(&entries, &caps, heard) {
                 *source = "timed against the captions of the upload heard";
                 crate::trace("lyrics: timed against the video's captions");
                 return lines;
             }
+            if on_video.is_some() {
+                video_plain = own.clone().or_else(|| best_of(found, &na, &nt, sure, secs, 0.0));
+            }
             captions = Some(caps);
         }
     }
-    // Under the music video's own sound, only words timed to it will do.
+    // Under the music video's own sound, only words timed to it will do (aligned,
+    // placed from untimed words, or uploader-written captions).
     if on_video.is_some() {
+        if let Some(caps) = captions.as_ref() {
+            if let Some(plain) = video_plain.as_deref()
+                && let Some(placed) = crate::captions::place(plain, &caps.words)
+            {
+                if caps.timed {
+                    *heard = caps.words.clone();
+                }
+                *source = "untimed words placed by the video's captions";
+                crate::trace("lyrics: untimed words placed by the video's captions");
+                return placed;
+            }
+            if video_plain.is_none() && caps.written && caps.lines.len() >= 8 {
+                if caps.timed {
+                    *heard = caps.words.clone();
+                }
+                *source = "uploader's captions of the music video";
+                return caps.lines.clone();
+            }
+        }
+        heard.clear();
         if captions.is_none() && (crate::youtube::holding_extras() || !crate::net::up()) {
             unsure.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -321,10 +366,16 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     }
     // Words that could not be lined up (or not found at all): captions written by the
     // uploader are the next best thing, and they are timed to this very video.
-    let or_captions = |lines: Vec<Line>| {
-        let Some(caps) = captions.as_ref().filter(|_| !lines.iter().any(|l| l.0.is_some())) else { return lines };
+    let or_captions = |lines: Vec<Line>, heard: &mut Vec<(u32, String)>| {
+        let Some(caps) = captions.as_ref().filter(|_| !lines.iter().any(|l| l.0.is_some())) else {
+            heard.clear();
+            return lines;
+        };
         // Words without times are given times from where the captions have them.
         if let Some(placed) = crate::captions::place(&lines, &caps.words) {
+            if caps.timed {
+                *heard = caps.words.clone();
+            }
             crate::trace("lyrics: untimed words placed by the video's captions");
             return placed;
         }
@@ -332,8 +383,12 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
         // session are the only words there are. YouTube's automatic ones are never
         // shown: they are a machine's guess at the words, and often wrong.
         if lines.is_empty() && caps.written && caps.lines.len() >= 8 {
+            if caps.timed {
+                *heard = caps.words.clone();
+            }
             return caps.lines.clone();
         }
+        heard.clear();
         lines
     };
 
@@ -342,6 +397,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     if let Some(mut own) = own {
         let holds = (clock - secs).abs() <= 3.0;
         if holds && own.iter().any(|l| l.0.is_some()) {
+            heard.clear();
             *source = "Spotify, timed to the record";
             return own;
         }
@@ -367,13 +423,13 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     let mut plain: Option<Vec<Line>> = None;
     if let Some(lines) = get(&exact).and_then(|v| best(vec![v])) {
         if timed(&lines) {
-            return or_captions(or_untimed(lines));
+            return or_captions(or_untimed(lines), heard);
         }
         plain = Some(lines);
     }
     if let Some(lines) = best(list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)))) {
         if timed(&lines) || plain.is_none() {
-            return or_captions(or_untimed(lines));
+            return or_captions(or_untimed(lines), heard);
         }
     }
     let found = best(list(format!("search?q={}", encode(&format!("{artist} {title}")))));
@@ -383,7 +439,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
         (_, Some(p)) => p,
         (None, None) => Vec::new(),
     };
-    or_captions(or_untimed(lines))
+    or_captions(or_untimed(lines), heard)
 }
 
 /// Whether the record's words of the song `uri` have no times (or there are none), so
@@ -636,5 +692,68 @@ mod tests {
         let song = Track { uri: "soundcloud:123".into(), name: "Archangel".into(), artists: "Burial".into(), duration_ms: 240_000, ..Default::default() };
         let found = super::fetch_heard(&song, &none);
         assert!(found.lines.is_empty() && found.unsure);
+    }
+
+    /// When `captions::align` fails and falls back to Spotify/LRCLIB lines, `heard` must
+    /// be cleared so stale/unaligned YouTube caption word timings never ride on unaligned
+    /// record lines.
+    #[test]
+    fn failed_caption_align_clears_heard_so_stale_word_timings_never_ride_on_fallback() {
+        let caps = crate::captions::Captions {
+            words: (0..25).map(|i| (i * 500, format!("unrelated{i}"))).collect(),
+            lines: Vec::new(),
+            written: false,
+            timed: true,
+        };
+        let entries = vec![(0, vec![
+            (Some(1_000), "one two three four".to_owned()),
+            (Some(5_000), "five six seven eight".to_owned()),
+            (Some(9_000), "nine ten eleven twelve".to_owned()),
+            (Some(13_000), "thirteen fourteen fifteen sixteen".to_owned()),
+        ])];
+        // Pre-seed `heard` as if an earlier step had populated it: failed alignment must
+        // clear it completely.
+        let mut heard = caps.words.clone();
+        assert!(super::align_with_captions(&entries, &caps, &mut heard).is_none());
+        assert!(heard.is_empty(), "stale word timings survived failed align: {heard:?}");
+    }
+
+    /// Under Spotify Premium (`spotify_streams == true`), `upload_known` is immediately
+    /// `true`, `heard_from` immediately returns `(None, None)` without waiting 10 s for
+    /// a YouTube match, and `fetch_heard` keeps Spotify's timed LRC intact with
+    /// `timed_to_upload == true`.
+    #[test]
+    fn spotify_premium_returns_immediately_and_keeps_spotify_lrc() {
+        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::player::spotify_streams_for_tests(false);
+            }
+        }
+        let _reset = Reset;
+        crate::player::spotify_streams_for_tests(true);
+
+        let track = Track {
+            uri: "spotify:track:premium_fast_test".into(),
+            name: "Windowlicker".into(),
+            artists: "Aphex Twin".into(),
+            duration_ms: 210_000,
+            ..Default::default()
+        };
+        assert!(super::upload_known(&track));
+        let start = std::time::Instant::now();
+        assert_eq!(super::heard_from(&track), (None, None));
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "heard_from stalled for {:?}", start.elapsed());
+
+        let lrc: Vec<Line> = vec![
+            (Some(12_000), "first line".into()),
+            (Some(24_000), "second line".into()),
+        ];
+        let found = super::fetch_heard(&track, &|_| Some(lrc.clone()));
+        assert_eq!(found.lines, lrc);
+        assert!(found.timed_to_upload);
+        assert!(found.heard.is_empty());
+        assert!(!found.unsure);
     }
 }

@@ -1161,11 +1161,69 @@ pub(crate) fn lyric_key(uri: &str, on_video: Option<&str>) -> String {
     }
 }
 
-/// Where `track`'s words are kept: by the song and the upload it is heard from as far
-/// as known now (see `youtube::matched_id`), since words timed to one upload are out of
-/// step with another.
+/// Applies an arriving `Msg::Lyrics` to UI lyric state and caches.
+///
+/// Returns `true` when `keep` was set (cached in `lyric_kept`), or `false` when the
+/// caller should record `uri` in `LYRICS_LATELY` to back off transient retries.
+///
+/// Races guarded against:
+/// - A late video-keyed arrival (`song\u{1}vid`) after `voiced_id` is no longer
+///   `Some(vid)` or the track changed is cached when `keep` is true, but NEVER
+///   overwrites the active record-clock display (nor already-timed record lyrics).
+/// - A transient/unsure empty video-caption lookup (`!keep`) NEVER poisons
+///   `lyric_video_none`.
+#[allow(clippy::too_many_arguments)]
+fn apply_lyrics_msg(
+    current_uri: Option<&str>,
+    voiced_id: Option<&str>,
+    uri: String,
+    lines: Vec<lyrics::Line>,
+    heard: Vec<(u32, String)>,
+    keep: bool,
+    lyrics_shown: &mut Option<(String, Option<Vec<lyrics::Line>>)>,
+    lyric_heard: &mut Vec<(u32, String)>,
+    lyric_at: &mut usize,
+    lyric_asked: &mut std::collections::HashSet<String>,
+    lyric_kept: &mut std::collections::VecDeque<(String, Vec<lyrics::Line>, Vec<(u32, String)>)>,
+    lyric_video_none: &mut std::collections::HashSet<String>,
+) -> bool {
+    lyric_asked.remove(&uri);
+    let show_now = if let Some((song, vid)) = uri.split_once(LYRICS_ON_VIDEO) {
+        if lines.is_empty() {
+            if keep {
+                lyric_video_none.insert(uri.clone());
+            }
+            false
+        } else {
+            let still_voiced = current_uri == Some(song) && voiced_id == Some(vid);
+            let record_already_timed = lyrics_shown
+                .as_ref()
+                .is_some_and(|(k, shown)| k == song && shown.as_ref().is_some_and(|ls| ls.iter().any(|l| l.0.is_some())));
+            still_voiced && !record_already_timed && lyrics_shown.as_ref().is_some_and(|(k, _)| k == song || *k == uri)
+        }
+    } else {
+        lyrics_shown.as_ref().is_some_and(|(u, _)| *u == uri)
+    };
+    if show_now {
+        *lyric_heard = heard.clone();
+        *lyrics_shown = Some((uri.clone(), Some(lines.clone())));
+        *lyric_at = usize::MAX;
+    }
+    if !keep {
+        return false;
+    }
+    lyric_kept.retain(|(u, ..)| *u != uri);
+    lyric_kept.push_front((uri, lines, heard));
+    lyric_kept.truncate(20);
+    true
+}
+
+/// Where a song's lyrics are kept, for the audio it plays from (Spotify's own stream
+/// under Premium, else the YouTube upload matched to it), since words timed to one
+/// upload are out of step with another.
 fn lyrics_key_file(track: &Track) -> std::path::PathBuf {
-    lyrics_file(&format!("{} {}", track.uri, youtube::matched_id(track).unwrap_or_default()))
+    let audio = if player::spotify_streams(track) { "spotify".to_owned() } else { youtube::matched_id(track).unwrap_or_default() };
+    lyrics_file(&format!("{} {audio}", track.uri))
 }
 
 fn history_file() -> std::path::PathBuf {
@@ -4469,7 +4527,7 @@ impl App {
     /// A video that is the song in several pieces is asked with `voiced` as none: the
     /// record's words then follow the pieces (see `video::Picture::pieced`).
     fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track, voiced: Option<&str>) {
-        let video_key = voiced.map(|id| lyric_key(&track.uri, Some(id))).filter(|k| !self.lyric_video_none.contains(k));
+        let video_key = voiced.map(|id| lyric_key(&track.uri, Some(id))).filter(|k| !self.lyric_video_none.contains(k) && !lyrics_lately(k));
         if let Some(vk) = &video_key {
             if self.lyrics.as_ref().is_some_and(|(k, _)| k == vk) {
                 return;
@@ -4768,6 +4826,20 @@ impl App {
     /// times, further apart each time (see `video::Retries`); never while YouTube
     /// refuses this computer, as asking keeps the refusal going.
     fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> Option<video::Picture> {
+        // Synchronously hydrate any picture already noted on disk on the very first frame
+        // (pure local read: zero network, zero `banked_within` wait) so MV audio never
+        // runs a raw video clock against record lyrics while async lookup runs. If the
+        // note is `due_again`, keep showing the existing picture while re-checking.
+        if !self.video_kind.known_or_asking(&track.uri)
+            && let Some(picture) = video::known_picture(track)
+        {
+            if video::known_picture_due(track) {
+                self.video_kind.keep_while_asking(&track.uri, picture);
+            } else {
+                self.video_kind.set(&track.uri, Some(picture.clone()));
+                return Some(picture);
+            }
+        }
         let checks = || youtube::checks_left_for(youtube::Spend::Playing(&track.uri)) > 0;
         let start = || {
             let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
@@ -5590,32 +5662,26 @@ impl App {
                     }
                 }
                 Msg::Lyrics(uri, lines, heard, keep) => {
-                    self.lyric_asked.remove(&uri);
-                    // None timed to a music video: the record's words show under it
-                    // (see `want_lyrics`), asked for as it next draws.
-                    if let Some((song, _)) = uri.split_once(LYRICS_ON_VIDEO) {
-                        if lines.is_empty() {
-                            self.lyric_video_none.insert(uri.clone());
-                        } else if self.lyrics.as_ref().is_some_and(|(k, _)| k == song) {
-                            // Timed to the video playing: they take over from the record's.
-                            self.lyrics = Some((uri.clone(), None));
-                        }
-                    }
-                    if self.lyrics.as_ref().is_some_and(|(u, _)| *u == uri) {
-                        self.lyric_heard = heard.clone();
-                        self.lyrics = Some((uri.clone(), Some(lines.clone())));
-                        self.lyric_at = usize::MAX;
-                    }
-                    // Fetched before the upload was known, they lack its timing: shown if
-                    // wanted now, and fetched again when the song plays (not before half
-                    // a minute: an answer that's never kept was asked every second).
-                    if !keep {
+                    let (cur_uri, voiced_id) = self.player.as_ref().map_or((None, None), |p| {
+                        let s = p.state.locked();
+                        (s.current().map(|t| t.uri.clone()), s.voiced().map(str::to_owned))
+                    });
+                    if !apply_lyrics_msg(
+                        cur_uri.as_deref(),
+                        voiced_id.as_deref(),
+                        uri.clone(),
+                        lines,
+                        heard,
+                        keep,
+                        &mut self.lyrics,
+                        &mut self.lyric_heard,
+                        &mut self.lyric_at,
+                        &mut self.lyric_asked,
+                        &mut self.lyric_kept,
+                        &mut self.lyric_video_none,
+                    ) {
                         LYRICS_LATELY.locked().get_or_insert_with(Default::default).insert(uri, Instant::now());
-                        continue;
                     }
-                    self.lyric_kept.retain(|(u, ..)| *u != uri);
-                    self.lyric_kept.push_front((uri, lines, heard));
-                    self.lyric_kept.truncate(20);
                 }
                 Msg::Record(uri, record) => {
                     // Kept on the song in the queue itself, so everything showing it
@@ -5638,10 +5704,16 @@ impl App {
                 Msg::VideoKind(uri, found) => {
                     // (One that couldn't tell, YouTube refusing meanwhile among them, is
                     // asked again later.)
-                    match found {
+                    match &found {
                         video::Found::Unsure => trace(&format!("video: not known yet for {uri}, asked again later")),
                         video::Found::Checks => trace(&format!("video: no check left for {uri} now, asked once there is")),
-                        _ => {}
+                        video::Found::Video(pic) => {
+                            // Clear any negative video-caption entries for other video IDs of this song.
+                            let prefix = format!("{uri}{LYRICS_ON_VIDEO}");
+                            let keep_key = lyric_key(&uri, Some(&pic.id));
+                            self.lyric_video_none.retain(|k| !k.starts_with(&prefix) || *k == keep_key);
+                        }
+                        video::Found::NoVideo => {}
                     }
                     self.video_kind.answered(&uri, found, Instant::now(), youtube::holding_extras());
                 }
@@ -6386,12 +6458,146 @@ mod turned_down_sign_in {
     /// As a Premium account signed in leaves it: its account kept for stand-ins, its
     /// songs streaming. (Shared by the whole run, so only for as long as a test needs.)
     fn signed_in_for_a_moment() -> std::sync::MutexGuard<'static, ()> {
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         super::standin::set_spotify(Some(super::Api::new(super::Auth::saved("fake-client-id", "fake-refresh-token"))));
         super::player::spotify_streams_for_tests(true);
         assert!(super::standin::spotify_set() && super::player::spotify_streaming());
         turn
+    }
+}
+
+/// Serializes tests that toggle the global `player::spotify_streams_for_tests` flag.
+#[cfg(test)]
+pub(crate) static SPOTIFY_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod lyrics_msg_race_tests {
+    use super::*;
+    use std::collections::{HashSet, VecDeque};
+
+    /// A late `uri\u{1}vid` arrival after `voiced` returned to `None` (or switched to
+    /// another video / song) must NOT hijack active record lyrics, while still caching
+    /// cleanly in `lyric_kept` when `keep` is true.
+    #[test]
+    fn late_video_lyrics_arrival_never_hijacks_active_record_lyrics() {
+        let uri = "spotify:track:race1";
+        let vid = "vid12345678";
+        let vkey = lyric_key(uri, Some(vid));
+        let record_lines: Vec<lyrics::Line> = vec![(Some(1_000), "record line one".into())];
+        let video_lines: Vec<lyrics::Line> = vec![(Some(14_000), "asr line one".into())];
+        let mut shown = Some((uri.to_owned(), Some(record_lines.clone())));
+        let mut heard: Vec<(u32, String)> = vec![(1_000, "record".into())];
+        let mut lyric_at = 0usize;
+        let mut asked: HashSet<String> = [vkey.clone()].into();
+        let mut kept: VecDeque<(String, Vec<lyrics::Line>, Vec<(u32, String)>)> = VecDeque::new();
+        let mut video_none: HashSet<String> = HashSet::new();
+
+        // 1. Player returned to song audio (`voiced_id == None`): late video arrival must
+        // NOT overwrite `shown` or `heard`, but caches in `kept`.
+        let kept_ok = apply_lyrics_msg(
+            Some(uri),
+            None,
+            vkey.clone(),
+            video_lines.clone(),
+            vec![(14_000, "asr".into())],
+            true,
+            &mut shown,
+            &mut heard,
+            &mut lyric_at,
+            &mut asked,
+            &mut kept,
+            &mut video_none,
+        );
+        assert!(kept_ok);
+        assert!(!asked.contains(&vkey));
+        assert_eq!(shown, Some((uri.to_owned(), Some(record_lines.clone()))));
+        assert_eq!(heard, vec![(1_000, "record".into())]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, vkey);
+
+        // 2. Player switched to a different track: still does NOT hijack.
+        let kept_ok = apply_lyrics_msg(
+            Some("spotify:track:other"),
+            Some(vid),
+            vkey.clone(),
+            video_lines.clone(),
+            vec![(14_000, "asr".into())],
+            true,
+            &mut shown,
+            &mut heard,
+            &mut lyric_at,
+            &mut asked,
+            &mut kept,
+            &mut video_none,
+        );
+        assert!(kept_ok);
+        assert_eq!(shown, Some((uri.to_owned(), Some(record_lines.clone()))));
+
+        // 3. Even while `voiced_id == Some(vid)`, if record lyrics are ALREADY timed,
+        // late video-keyed lyrics do not overwrite timed record lyrics.
+        let kept_ok = apply_lyrics_msg(
+            Some(uri),
+            Some(vid),
+            vkey.clone(),
+            video_lines.clone(),
+            vec![(14_000, "asr".into())],
+            true,
+            &mut shown,
+            &mut heard,
+            &mut lyric_at,
+            &mut asked,
+            &mut kept,
+            &mut video_none,
+        );
+        assert!(kept_ok);
+        assert_eq!(shown, Some((uri.to_owned(), Some(record_lines))));
+
+        // 4. When record lyrics are UNTIMED and player IS still voiced on `vid`, rescue
+        // video lyrics take over cleanly.
+        shown = Some((uri.to_owned(), Some(vec![(None, "plain line".into())])));
+        let kept_ok = apply_lyrics_msg(
+            Some(uri),
+            Some(vid),
+            vkey.clone(),
+            video_lines.clone(),
+            vec![(14_000, "asr".into())],
+            true,
+            &mut shown,
+            &mut heard,
+            &mut lyric_at,
+            &mut asked,
+            &mut kept,
+            &mut video_none,
+        );
+        assert!(kept_ok);
+        assert_eq!(shown, Some((vkey, Some(video_lines))));
+        assert_eq!(heard, vec![(14_000, "asr".into())]);
+    }
+
+    /// Transient/failed (`keep == false`) empty video-caption lookups must NEVER poison
+    /// `lyric_video_none`, whereas definitive empty (`keep == true`) entries are keyed
+    /// per `(song, vid)` so a different `vid` is unaffected.
+    #[test]
+    fn transient_video_caption_failure_never_poisons_lyric_video_none() {
+        let uri = "spotify:track:race2";
+        let v1 = lyric_key(uri, Some("vidAAAAAAAA"));
+        let v2 = lyric_key(uri, Some("vidBBBBBBBB"));
+        let mut shown = Some((uri.to_owned(), Some(vec![(None, "plain".into())])));
+        let mut heard = Vec::new();
+        let mut lyric_at = 0usize;
+        let mut asked: HashSet<String> = [v1.clone()].into();
+        let mut kept = VecDeque::new();
+        let mut video_none = HashSet::new();
+
+        // Transient failure (`keep == false`): NOT added to `video_none`.
+        let kept_ok = apply_lyrics_msg(Some(uri), Some("vidAAAAAAAA"), v1.clone(), Vec::new(), Vec::new(), false, &mut shown, &mut heard, &mut lyric_at, &mut asked, &mut kept, &mut video_none);
+        assert!(!kept_ok);
+        assert!(!video_none.contains(&v1), "transient failure must not poison lyric_video_none");
+
+        // Definitive empty (`keep == true`): added only for `v1`, leaving `v2` clean.
+        let kept_ok = apply_lyrics_msg(Some(uri), Some("vidAAAAAAAA"), v1.clone(), Vec::new(), Vec::new(), true, &mut shown, &mut heard, &mut lyric_at, &mut asked, &mut kept, &mut video_none);
+        assert!(kept_ok);
+        assert!(video_none.contains(&v1) && !video_none.contains(&v2));
     }
 }
 
