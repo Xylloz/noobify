@@ -517,11 +517,12 @@ pub fn files_for(query: &str, files: Vec<Track>) -> Vec<Track> {
 
 /// Looks for a song's versions: with `query`, for those words, as typed; without, for
 /// the record the song is (see `canonical`). As the top bar's search finds them, but
-/// with nothing asked of YouTube while it limits noobify.
+/// with nothing asked of YouTube while it limits noobify, and every upload it answers
+/// kept, the record's own audio too (see `search::every_version`).
 pub fn look(src: Arc<dyn crate::search::Sources>, own: &Track, query: Option<String>, files: impl FnOnce() -> Vec<Track>) -> Result<Found, String> {
     let query = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).unwrap_or_else(|| canonical(own).query());
     let youtube = !crate::youtube::refused();
-    let (songs, sounds) = crate::search::songs(src, &query, youtube)?;
+    let (songs, sounds) = crate::search::every_version(src, &query, youtube)?;
     let sounds = sounds.join().unwrap_or_default();
     let files = files_for(&query, files());
     let now = crate::youtube::heard_upload(own);
@@ -774,6 +775,32 @@ mod tests {
         let found = look(src.clone(), &own, Some("KIDS SEE GHOSTS Feel The Love".into()), Vec::new).unwrap();
         assert_eq!(src.asked_of("YouTube").len(), 1);
         assert!(!found.youtube_left_out && found.versions.iter().any(|v| v.place == Place::YouTube));
+    }
+
+    /// Among a song's versions, YouTube's uploads that are its record's own audio stay
+    /// beside the record (the search shows the record once, those folded into it).
+    #[test]
+    fn the_versions_keep_the_uploads_that_are_the_record_itself() {
+        let _held = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let record = song("deezer:124603270", "Drake, Wizkid, Kyla", "One Dance", 174);
+        let src = Arc::new(Canned {
+            catalogue: vec![record.clone()],
+            youtube: vec![
+                song("youtube:FOqKN-ouAUE", "Drake Media", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", 175),
+                song("youtube:ki0Ocze98U8", "Billion Stars", "Drake - One Dance (Lyrics) ft. Wizkid & Kyla", 175),
+                song("youtube:aaaaaaaaaaa", "Drake", "One Dance (Live On SNL)", 200),
+            ],
+            ..Default::default()
+        });
+        let (found, _) = crate::search::songs(src.clone(), "Drake One Dance", true).unwrap();
+        assert_eq!(found.tracks.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["deezer:124603270", "youtube:aaaaaaaaaaa"]);
+        let found = look(src, &record, None, Vec::new).unwrap();
+        let uris: Vec<&str> = found.versions.iter().map(|v| v.track.uri.as_str()).collect();
+        assert_eq!(uris[0], "deezer:124603270");
+        for upload in ["youtube:FOqKN-ouAUE", "youtube:ki0Ocze98U8", "youtube:aaaaaaaaaaa"] {
+            assert!(uris.contains(&upload), "{upload}: {uris:?}");
+        }
     }
 
     #[test]

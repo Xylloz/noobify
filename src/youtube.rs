@@ -3420,20 +3420,25 @@ pub fn whole_here(track: &Track) -> bool {
     pickable(track).is_some_and(|(_, _, key, _)| bank().join(key).with_extension("ok").exists())
 }
 
-/// Words in a video's title that say it is not the record itself, each with how much
-/// that counts against it. None counts when the song's own title has the word too.
-const NOT_THE_RECORD: [(&str, f32); 30] = [
+/// Words in a video's title or its channel's name that say it is not the record itself,
+/// each with how much that counts against it. None counts when the song's own title or
+/// artist has the word too.
+const NOT_THE_RECORD: [(&str, f32); 43] = [
     ("karaoke", 0.4), ("reaction", 0.4), ("tutorial", 0.4), ("lesson", 0.4), ("full album", 0.4), ("cover", 0.25), ("remix", 0.25), ("rework", 0.25), ("mashup", 0.25),
     ("instrumental", 0.2), ("sped up", 0.2), ("speed up", 0.2), ("nightcore", 0.2), ("slowed", 0.2), ("reverb", 0.2), ("8d", 0.2), ("extended", 0.2), ("bass boosted", 0.2), ("acapella", 0.2),
     ("live", 0.15), ("concert", 0.15), ("session", 0.15), ("unplugged", 0.15), ("festival", 0.15), ("acoustic", 0.15), ("demo", 0.15),
     ("clean", 0.15), ("choreography", 0.3), ("dance", 0.15), ("loop", 0.3),
+    // Played again by others: on a piano, by a quartet, as a lullaby.
+    ("tribute", 0.4), ("originally performed", 0.4), ("lullaby", 0.4), ("8-bit", 0.4), ("music box", 0.4), ("piano", 0.25), ("lofi", 0.25), ("lo-fi", 0.25),
+    ("quartet", 0.25), ("orchestra", 0.25), ("strings", 0.25), ("guitar", 0.25), ("violin", 0.25),
 ];
 
 /// How well a video fits the song "artist - title" of `secs` seconds, from about -1 to
 /// 1.5: the title and the artist have to be there, the length has to agree, the label's
-/// own upload ("Artist - Topic") is preferred, and a live, sped up, covered or remixed
-/// version is marked down. `None` for a video that cannot be the song. An upload on any
-/// service is given by its title, who put it up, its length in seconds and its plays.
+/// own upload ("Artist - Topic", the channel named for one of the song's artists) is
+/// preferred, and a live, sped up, covered or remixed version is marked down. `None`
+/// for a video that cannot be the song. An upload on any service is given by its
+/// title, who put it up, its length in seconds and its plays.
 fn fit_of(artist: &str, title: &str, secs: u32, name: &str, by: &str, length: f64, plays: f64) -> Option<f32> {
     let (low, norm) = (name.to_lowercase(), crate::lyrics::norm);
     let want_title = norm(title);
@@ -3464,20 +3469,31 @@ fn fit_of(artist: &str, title: &str, secs: u32, name: &str, by: &str, length: f6
     };
     let seen = (plays.max(1.0).log10() / 9.0).min(1.0) as f32;
     let mut score = 0.30 * titled + if credited { 0.30 } else { 0.0 } + 0.20 * timed + 0.10 * seen;
-    if by.ends_with(" - Topic") {
-        score += 0.25;
-    } else if has_title == want_title && off <= 3.0 && secs > 0 {
+    if let Some(topic) = by.trim().strip_suffix(" - Topic") {
+        // The label's own upload only on a channel named for the song's artist (or all
+        // of them): a karaoke or cover act's records come on a "- Topic" channel too,
+        // with the artist in the title ("originally performed by ...").
+        let channel: Vec<String> = topic.split([',', '&']).map(norm).filter(|a| !a.is_empty()).collect();
+        if own_channel || want_artists.contains(&norm(topic)) || channel.iter().any(|c| want_artists.contains(c)) {
+            score += 0.25;
+        }
+    } else if credited && has_title == want_title && off <= 3.0 && secs > 0 {
         // Named as on the record and exactly as long: the artist's own upload of it,
-        // on a channel that goes by another name.
+        // on a channel that goes by another name. (Not with the artist nowhere: YouTube's
+        // search gives a "- Topic" channel without those words, and a cover act's record
+        // is named as the song is, "One Dance" by "Vchenay".)
         score += 0.30;
     } else if low.contains("official audio") || (off <= 3.0 && secs > 0 && (low.contains("official") || want_artists.contains(&has_by))) {
         // A video is often cut longer than the record; only the record's own length counts.
         score += 0.10;
     }
-    let wanted = title.to_lowercase();
+    // (A hyphen reads as a space, on both sides: "8-Bit", "Lo-Fi", "Live-Version".)
+    let (wanted, channel) = (format!("{} {}", title.to_lowercase(), artist.to_lowercase()).replace('-', " "), by.trim_end_matches(" - Topic").to_lowercase().replace('-', " "));
+    let low = low.replace('-', " ");
     for (word, cost) in NOT_THE_RECORD {
+        let word = word.replace('-', " ");
         let said = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != ' ').any(|part| format!(" {part} ").contains(&format!(" {word} ")));
-        if said(&low) && !said(&wanted) {
+        if (said(&low) || said(&channel)) && !said(&wanted) {
             score -= cost;
         }
     }
@@ -3745,7 +3761,7 @@ pub(crate) fn kind_of(track: &Track, spend: Spend) -> Option<crate::video::Kind>
             || {
                 crate::pool::scope(|s| {
                     let listed = s.spawn(|| music_videos(&query));
-                    releases(&query);
+                    note_record_kinds(&query);
                     listed.join().ok().flatten().is_some().then_some(())
                 })
             },
@@ -3797,64 +3813,22 @@ fn candidates(query: &str) -> Vec<(String, String, String, f64, f64)> {
     entries(&found).map(|v| (text(&v["id"]), text(&v["title"]), channel(v), v["duration"].as_f64().unwrap_or(0.0), v["view_count"].as_f64().unwrap_or(0.0))).filter(|c| c.0.len() == 11).collect()
 }
 
-/// A record as YouTube Music lists it: the label's own audio of a song.
-struct Release {
-    id: String,
-    title: String,
-    artists: String,
-    secs: f64,
-    plays: f64,
-    /// Marked explicit. A record with swearing on it is usually there twice, as it
-    /// was made and cleaned up, under the same title; only this tells them apart.
-    explicit: bool,
-}
-
-/// The records YouTube Music has for a search: its "Songs", which are the audio the
-/// labels delivered, not videos.
-fn releases(query: &str) -> Vec<Release> {
+/// What YouTube Music's "Songs" for a search say each one is (a song, a music video),
+/// remembered (see `kind_of`). Nothing else of the answer is kept: songs are matched
+/// to YouTube's own uploads alone (see `searched`).
+fn note_record_kinds(query: &str) {
     // (`params` is the Songs filter.)
-    let Some(v) = music_search(query, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D") else { return Vec::new() };
+    let Some(v) = music_search(query, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D") else { return };
     let mut found = Vec::new();
     find(&v, "musicResponsiveListItemRenderer", &mut found);
     // (What YouTube says each one is comes with the answer: remembered, for free.)
     crate::video::note_kinds(found.iter().filter_map(|v| Some((v["playlistItemData"]["videoId"].as_str()?.to_owned(), row_kind(v)?))));
-    found
-        .into_iter()
-        .filter_map(|v| {
-            let id = v["playlistItemData"]["videoId"].as_str().filter(|id| id.len() == 11)?.to_owned();
-            // "Artist & Other • Album • 2:57"
-            let about = column(v, 1);
-            let parts: Vec<&str> = about.split('•').map(str::trim).collect();
-            let secs = clock_secs(parts.last()?)?;
-            let explicit = v["badges"].as_array().is_some_and(|b| b.iter().any(|b| b["musicInlineBadgeRenderer"]["icon"]["iconType"] == "MUSIC_EXPLICIT_BADGE"));
-            Some(Release { id, title: column(v, 0), artists: parts.first()?.to_string(), secs, plays: count(&column(v, 2)).unwrap_or(0) as f64, explicit })
-        })
-        .collect()
-}
-
-/// How well each of YouTube Music's records fits the song, as `fit_of` measures a
-/// video. A label's audio is the release itself, so it is held as high as an
-/// "Artist - Topic" upload; and of a record that is there both ways, the one as it was
-/// made is put first and the cleaned-up one behind every other good upload.
-fn release_fits(artist: &str, title: &str, secs: u32, found: &[Release]) -> Vec<(f32, String)> {
-    let norm = crate::lyrics::norm;
-    found
-        .iter()
-        .filter_map(|r| {
-            let fit = fit_of(artist, title, secs, &r.title, &format!("{} - Topic", r.artists), r.secs, r.plays)?;
-            let twin = found.iter().any(|o| o.explicit && norm(&o.title) == norm(&r.title) && (o.secs - r.secs).abs() <= 3.0);
-            Some((fit + if r.explicit { 0.15 } else if twin { -0.5 } else { 0.0 }, r.id.clone()))
-        })
-        .collect()
 }
 
 /// For the probe: every search result for a song with how well it fits.
 pub fn fits(query: &str, secs: u32) -> Vec<String> {
     let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-    let records = releases(query);
-    let fits = release_fits(artist, title, secs, &records);
-    let records = records.iter().map(|r| format!("{:>5} {:>4}s {} | {} [record{}]", fits.iter().find(|f| f.1 == r.id).map(|f| format!("{:.2}", f.0)).unwrap_or("-".into()), r.secs as u32, r.title, r.artists, if r.explicit { ", explicit" } else { "" }));
-    records.chain(candidates(query).iter().map(|(_, name, by, length, plays)| format!("{:>5} {:>4}s {name} | {by}", fit_of(artist, title, secs, name, by, *length, *plays).map(|f| format!("{f:.2}")).unwrap_or("-".into()), *length as u32))).collect()
+    candidates(query).iter().map(|(_, name, by, length, plays)| format!("{:>5} {:>4}s {name} | {by}", fit_of(artist, title, secs, name, by, *length, *plays).map(|f| format!("{f:.2}")).unwrap_or("-".into()), *length as u32)).collect()
 }
 
 /// The videos for a song, the best fit first. A song whose record names its own
@@ -3873,20 +3847,13 @@ fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
 /// The videos a search finds for a song, the best fit first. Found once and kept for
 /// a month.
 fn searched(query: &str, secs: u32) -> Vec<String> {
-    // ("match2": since the records of YouTube Music are asked too.)
-    kept(&format!("match2 {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
+    // ("match3": since only YouTube's own search is asked, not YouTube Music's, and a
+    // "- Topic" channel counts as the label's only when it is named for the artist.)
+    kept(&format!("match3 {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-        // The uploads on YouTube and the records on YouTube Music, asked at once.
-        let (found, records) = crate::pool::scope(|s| {
-            let records = s.spawn(|| releases(query));
-            (candidates(query), records.join().unwrap_or_default())
-        });
+        // (YouTube's uploads hold the label's own, "Artist - Topic", among them.)
+        let found = candidates(query);
         let mut scored: Vec<(f32, String)> = found.iter().filter_map(|(id, name, by, length, plays)| Some((fit_of(artist, title, secs, name, by, *length, *plays)?, id.clone()))).collect();
-        // (A record that is also among the uploads keeps its mark as a record: only
-        // there is it known which of two alike is the cleaned-up one.)
-        let records = release_fits(artist, title, secs, &records);
-        scored.retain(|(_, id)| !records.iter().any(|r| r.1 == *id));
-        scored.extend(records);
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         // When YouTube has no upload that is clearly the song (or is not answering),
         // SoundCloud may: its free-to-play uploads are held to the same measure and ranked
@@ -3920,8 +3887,10 @@ fn track_id(v: &Value) -> Option<String> {
 
 /// Which way of matching a song to an upload the banked audio was found by; raised
 /// when the matcher would now choose differently (2: by every credited artist, and
-/// the record as it was made over the cleaned-up one).
-const MATCHER: &str = "m2";
+/// the record as it was made over the cleaned-up one; 3: YouTube's uploads alone, a
+/// "- Topic" channel the label's only when named for the artist, and covers on a
+/// piano or by a karaoke act's channel marked down).
+const MATCHER: &str = "m3";
 
 static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
 
@@ -5747,7 +5716,7 @@ mod tests {
         crate::limits::tests::open(&YOUTUBE);
         crate::limits::tests::open(&SOUNDCLOUD);
         // (The fits a search would find, kept as `searched` keeps them.)
-        let fits = |query: &str, ids: &[&str]| drop(kept_anew(&format!("match2 {query} 200"), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
+        let fits = |query: &str, ids: &[&str]| drop(kept_anew(&format!("match3 {query} 200"), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
         let song = |n: u32| Source::Match(format!("Fit{n} Artist - Fit{n} Song"), 200, format!("sp-fit14test{n}"));
         let sent = |n: u32| -> Vec<&'static str> { SENT.lock().unwrap().iter().filter(|(k, _)| *k == format!("sp-fit14test{n}")).map(|(_, by)| *by).collect() };
         let counted = || ASKED_HERE.with(|here| std::mem::take(&mut *here.borrow_mut()));
@@ -5820,7 +5789,7 @@ mod tests {
         *GUARD_WAITS.lock().unwrap() = None;
         crate::limits::tests::open(&SOUNDCLOUD);
         for n in 1..=4 {
-            let _ = std::fs::remove_file(kept_file(&format!("match2 Fit{n} Artist - Fit{n} Song 200")));
+            let _ = std::fs::remove_file(kept_file(&format!("match3 Fit{n} Artist - Fit{n} Song 200")));
         }
     }
 
@@ -6130,15 +6099,98 @@ mod tests {
         assert!(fit("Usher - Burn (Official Video)", "Usher", 120.0).is_none());
     }
 
+    /// "One Dance" (Drake, Wizkid, Kyla, 2:54), as the catalogue's record is matched:
+    /// a piano cover by a karaoke act, and records named as the song by cover acts, all
+    /// on "- Topic" channels, lose by far to the uploads of the song itself, whether the
+    /// channel comes with " - Topic" (as YouTube Music names it) or without (as
+    /// YouTube's search gives it).
     #[test]
-    fn the_record_as_it_was_made_comes_before_the_cleaned_up_one() {
-        let record = |id: &str, explicit| super::Release { id: id.into(), title: "HUMBLE.".into(), artists: "Kendrick Lamar".into(), secs: 177.0, plays: 1.6e9, explicit };
-        let fits = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, &[record("clean", false), record("made", true)]);
-        let of = |id: &str| fits.iter().find(|f| f.1 == id).unwrap().0;
-        assert!(of("made") > of("clean") + 0.5);
-        // Alone, a record without the mark is simply the record.
-        let alone = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, &[record("only", false)]);
-        assert!(alone[0].0 > 1.0);
+    fn covers_on_a_topic_channel_lose_to_the_song_itself() {
+        let fit = |name: &str, by: &str, length: f64, plays: f64| super::fit_of("Drake, Wizkid, Kyla", "One Dance", 174, name, by, length, plays);
+        let real = [
+            fit("One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Dymnd", 177.0, 50.7e6),
+            fit("One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Drake Media", 175.0, 48.5e6),
+            fit("Drake - One Dance (Lyrics) ft. Wizkid & Kyla", "Billion Stars", 175.0, 447.8e6),
+        ];
+        let least = real.iter().map(|f| f.expect("the song itself fits")).fold(f32::MAX, f32::min);
+        assert!(least > 0.85, "{real:?}");
+        for topic in [" - Topic", ""] {
+            let covers = [
+                ("piano", fit("One Dance (Piano Version) [Originally performed by Drake feat. Kyla & Wizkid] (feat. Kyla & Wizkid)", &format!("Karaoke Studio Sessions{topic}"), 174.0, 125.0)),
+                ("Vchenay", fit("One Dance", &format!("Vchenay{topic}"), 171.0, 14e3)),
+                ("8-bit", fit("One Dance", &format!("8-Bit Misfits{topic}"), 174.0, 1e4)),
+            ];
+            for (which, cover) in covers {
+                assert!(cover.is_none_or(|c| c < least - 0.25), "{which}{topic}: {cover:?} against {least}");
+            }
+        }
+    }
+
+    /// The label's own "- Topic" channel keeps its mark when it is named for any of the
+    /// song's artists, or several of them; and a word that marks a cover down doesn't
+    /// when the song's own title or artist has it ("Piano Man").
+    #[test]
+    fn the_artists_own_topic_channel_and_a_song_named_so_keep_their_mark() {
+        let fit = |by: &str| super::fit_of("Drake, Wizkid, Kyla", "One Dance", 174, "One Dance", by, 174.0, 1e6).unwrap();
+        // (Title, credit, length and a million plays: 0.30 + 0.30 + 0.20 + 0.067; the label's own, 0.25 more.)
+        let label = 0.30 + 0.30 + 0.20 + 6.0 / 90.0 + 0.25;
+        for by in ["Drake - Topic", "Drake & Wizkid - Topic", "Drake, Wizkid - Topic", "Wizkid - Topic", "Kyla - Topic", "Drake feat. Wizkid - Topic"] {
+            assert!((fit(by) - label).abs() < 0.01, "{by}: {}", fit(by));
+        }
+        assert!(fit("Karaoke Studio Sessions - Topic") < 0.6);
+        let piano = super::fit_of("Billy Joel", "Piano Man", 339, "Piano Man", "Billy Joel - Topic", 339.0, 1e7).unwrap();
+        assert!((piano - (0.80 + 7.0 / 90.0 + 0.25)).abs() < 0.01, "{piano}");
+        // (Its live take is still marked down.)
+        assert!(super::fit_of("Billy Joel", "Piano Man", 339, "Piano Man (Live)", "Billy Joel - Topic", 339.0, 1e7).unwrap() < piano - 0.1);
+        let quartet = super::fit_of("Vitamin String Quartet", "Viva La Vida", 240, "Viva La Vida", "Vitamin String Quartet - Topic", 240.0, 1e6).unwrap();
+        assert!((quartet - label).abs() < 0.01, "{quartet}");
+        // A quartet playing someone else's song, by its channel alone.
+        let covered = super::fit_of("Coldplay", "Viva La Vida", 240, "Viva La Vida (Coldplay)", "Vitamin String Quartet", 240.0, 1e6).unwrap();
+        let elsewhere = super::fit_of("Coldplay", "Viva La Vida", 240, "Viva La Vida (Coldplay)", "Some Uploader", 240.0, 1e6).unwrap();
+        assert!((elsewhere - covered - 0.25).abs() < 0.001, "{covered} against {elsewhere}");
+    }
+
+    /// What `searched_asks_youtube_alone` was asked, by address.
+    static ONE_DANCE_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// YouTube's search answering "One Dance" with the song itself and the covers above.
+    fn one_dance_answers(url: &str, _: Option<&Value>) -> Option<Value> {
+        ONE_DANCE_ASKED.lock().unwrap().push(url.to_owned());
+        if !url.starts_with("https://www.youtube.com/youtubei/v1/search") {
+            return None;
+        }
+        let video = |id: &str, title: &str, by: &str, length: &str, views: &str| serde_json::json!({ "videoRenderer": { "videoId": id, "title": { "runs": [{ "text": title }] }, "ownerText": { "runs": [{ "text": by }] }, "lengthText": { "simpleText": length }, "viewCountText": { "simpleText": views } } });
+        Some(serde_json::json!({ "contents": [
+            video("Uva3ynLVKXg", "One Dance (Piano Version) [Originally performed by Drake feat. Kyla & Wizkid] (feat. Kyla & Wizkid)", "Karaoke Studio Sessions", "2:54", "125 views"),
+            video("KrgalYMImJE", "One Dance", "Vchenay", "2:51", "14,000 views"),
+            video("Tb5R8HcCK-M", "One Dance", "8-Bit Misfits", "2:54", "10,000 views"),
+            video("ki0Ocze98U8", "Drake - One Dance (Lyrics) ft. Wizkid & Kyla", "Billion Stars", "2:55", "447,800,000 views"),
+            video("FOqKN-ouAUE", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Drake Media", "2:55", "48,500,000 views"),
+            video("mym4sKoAnKs", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Dymnd", "2:57", "50,700,000 views"),
+        ] }))
+    }
+
+    /// A song is matched from YouTube's own search alone: nothing is asked of YouTube
+    /// Music, and of "One Dance" the song itself comes first, the covers after it.
+    #[test]
+    fn searched_asks_youtube_alone() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
+        ONE_DANCE_ASKED.lock().unwrap().clear();
+        *ANSWERS.lock().unwrap() = Some(one_dance_answers);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let tag = crate::limits::Tag { run: 0x0d00_0000_0000 | (nanos & 0xffff_ffff), ..Default::default() };
+        let ids = crate::limits::with_tag(tag, || super::searched("Drake, Wizkid, Kyla - One Dance", 174));
+        *ANSWERS.lock().unwrap() = None;
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        let asked = std::mem::take(&mut *ONE_DANCE_ASKED.lock().unwrap());
+        assert!(!asked.is_empty() && asked.iter().all(|url| !url.contains("music.youtube.com")), "{asked:?}");
+        assert!(["mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"].contains(&ids[0].as_str()), "{ids:?}");
+        let last_real = ids.iter().rposition(|id| ["mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"].contains(&id.as_str())).unwrap();
+        for cover in ["Uva3ynLVKXg", "KrgalYMImJE", "Tb5R8HcCK-M"] {
+            assert!(ids.iter().position(|id| id == cover).is_none_or(|at| at > last_real), "{cover}: {ids:?}");
+        }
     }
 
     #[test]
