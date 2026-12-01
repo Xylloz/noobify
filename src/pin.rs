@@ -102,8 +102,7 @@ fn screens() -> Vec<Screen> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     type SetAwareness = unsafe extern "system" fn(isize) -> isize;
     type GetDpi = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
-    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, and MDT_EFFECTIVE_DPI.
-    const PER_MONITOR: isize = -4;
+    // MDT_EFFECTIVE_DPI.
     const EFFECTIVE: i32 = 0;
 
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> windows_sys::core::BOOL {
@@ -111,14 +110,28 @@ fn screens() -> Vec<Screen> {
         1
     }
 
-    // (Looked up, not linked: Windows before 10 has neither, and is asked nothing.)
-    let find = |dll: *const u16, name: &[u8]| {
-        let lib = unsafe { LoadLibraryExW(dll, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if lib.is_null() { None } else { unsafe { GetProcAddress(lib, name.as_ptr()) } }
-    };
-    let (Some(set), Some(dpi)) = (find(windows_sys::w!("user32.dll"), b"SetThreadDpiAwarenessContext\0"), find(windows_sys::w!("shcore.dll"), b"GetDpiForMonitor\0")) else { return Vec::new() };
-    let (set, dpi): (SetAwareness, GetDpi) = unsafe { (std::mem::transmute(set), std::mem::transmute(dpi)) };
-    let was = unsafe { set(PER_MONITOR) };
+    /// Puts the thread back as it was, however `screens` ends.
+    struct Restore(SetAwareness, isize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe { (self.0)(self.1) };
+        }
+    }
+
+    // (Looked up once, not linked: Windows before 10 has neither, and is asked nothing.
+    // Each look would load the library again, and `keep` asks whenever the window moves.)
+    static FOUND: std::sync::OnceLock<Option<(SetAwareness, GetDpi)>> = std::sync::OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let find = |dll: *const u16, name: &[u8]| {
+            let lib = unsafe { LoadLibraryExW(dll, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if lib.is_null() { None } else { unsafe { GetProcAddress(lib, name.as_ptr()) } }
+        };
+        let (set, dpi) = (find(windows_sys::w!("user32.dll"), b"SetThreadDpiAwarenessContext\0")?, find(windows_sys::w!("shcore.dll"), b"GetDpiForMonitor\0")?);
+        Some(unsafe { (std::mem::transmute::<_, SetAwareness>(set), std::mem::transmute::<_, GetDpi>(dpi)) })
+    });
+    let Some((set, dpi)) = *found else { return Vec::new() };
+    let Some(was) = become_aware(|context| unsafe { set(context) }) else { return Vec::new() };
+    let _restore = Restore(set, was);
     let mut found: Vec<HMONITOR> = Vec::new();
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut found as *mut Vec<HMONITOR> as LPARAM) };
     let mut out = Vec::new();
@@ -131,10 +144,16 @@ fn screens() -> Vec<Screen> {
             out.push(Screen { left: r.left, top: r.top, right: r.right, bottom: r.bottom, scale: x as f32 / 96.0 });
         }
     }
-    if was != 0 {
-        unsafe { set(was) };
-    }
     out
+}
+
+/// Makes the thread one that knows each monitor's scale, with `set` (Windows'
+/// SetThreadDpiAwarenessContext: the context it was, or 0 when refused): per-monitor v2
+/// (-4), else per-monitor (-3), which an older Windows 10 has alone. The context it was,
+/// to put back; None when neither is taken, and the monitors are then not asked: the
+/// places Windows would give are not in each monitor's own pixels.
+fn become_aware(set: impl Fn(isize) -> isize) -> Option<isize> {
+    [-4, -3].into_iter().map(set).find(|was| *was != 0)
 }
 
 #[cfg(not(windows))]
@@ -295,6 +314,27 @@ mod tests {
         let at = Pos2::new(-1000.0, 300.0);
         assert!(on_screens(&[screen(0, 0, 1920, 1080, 1.0), screen(-2560, 0, 2560, 1440, 1.5)], at));
         assert!(!on_screens(&[screen(0, 0, 1920, 1080, 1.0)], at));
+    }
+
+    /// The monitors are asked per-monitor v2, else per-monitor; when neither is taken
+    /// they aren't asked at all (and anywhere counts as on a screen).
+    #[test]
+    fn the_monitors_are_asked_only_knowing_each_ones_scale() {
+        use super::become_aware;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let taking = |takes: &'static [isize]| {
+            asked.borrow_mut().clear();
+            become_aware(|context| {
+                asked.borrow_mut().push(context);
+                if takes.contains(&context) { 17 } else { 0 }
+            })
+        };
+        assert_eq!(taking(&[-4, -3]), Some(17));
+        assert_eq!(*asked.borrow(), [-4]);
+        assert_eq!(taking(&[-3]), Some(17));
+        assert_eq!(*asked.borrow(), [-4, -3]);
+        assert_eq!(taking(&[]), None);
+        assert_eq!(*asked.borrow(), [-4, -3]);
     }
 
     /// A locked pin puts the window back where it was held when something moves it,
