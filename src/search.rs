@@ -82,7 +82,9 @@ pub struct Songs {
 /// Searches everywhere at once for `q`; YouTube only with `youtube` (nothing at all
 /// is asked of it otherwise). Gives the songs as soon as all but SoundCloud have
 /// answered, and SoundCloud's still on their way: its search takes 3 to 5 seconds,
-/// and finding which of its songs anyone may play about 4 more.
+/// and finding which of its songs anyone may play about 4 more. (The top bar asks by
+/// `songs_as_found`, a song's versions by `every_version`.)
+#[cfg(test)]
 pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
     asked(src, q, youtube, false, |_| {})
 }
