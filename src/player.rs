@@ -1282,6 +1282,18 @@ fn load_current(tx: &UnboundedSender<Cmd>, loads: &AtomicU64) {
     let _ = tx.send(Cmd::LoadCurrent(n));
 }
 
+/// `load_current`, for the song now on started again (found elsewhere, or as another
+/// version): one the `listener` started themselves is still theirs (see
+/// `PlayerHandle::load_chosen`), so that failing again it stays, saying why, and has
+/// the listener's own go at YouTube. One that came up by itself stays that.
+fn load_again(tx: &UnboundedSender<Cmd>, loads: &AtomicU64, chosen: &AtomicU64, listener: bool) {
+    let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
+    if listener {
+        chosen.store(n, Ordering::SeqCst);
+    }
+    let _ = tx.send(Cmd::LoadCurrent(n));
+}
+
 /// What the playback session knows of an artist.
 #[derive(Default)]
 pub struct Artist {
@@ -2184,7 +2196,7 @@ impl Engine {
                     self.yt = None;
                     self.state.locked().loading = true;
                 }
-                let (tx, loads, state, notify) = (self.tx.clone(), self.loads.clone(), self.state.clone(), self.notify.clone());
+                let (tx, loads, chosen, state, notify) = (self.tx.clone(), self.loads.clone(), self.chosen.clone(), self.state.clone(), self.notify.clone());
                 crate::pool::spawn(move || {
                     if let Err(e) = youtube::use_version(&track, want) {
                         state.locked().error = Some(e);
@@ -2193,7 +2205,9 @@ impl Engine {
                     // old one's place as it starts (if it is still the song on).
                     let still = state.locked().current().is_some_and(|t| t.uri == track.uri);
                     if current && (!plays_on || still && youtube::swap_waits(&track)) {
-                        load_current(&tx, &loads);
+                        // (The version the listener picked by hand: theirs, so one that
+                        // can't be played says why and is never passed over.)
+                        load_again(&tx, &loads, &chosen, true);
                     }
                     notify();
                 });
@@ -2551,6 +2565,10 @@ impl Engine {
             (Err(e), _) => match when_spotify_is_down(&track, crate::net::allows("spotify.com")) {
                 Some(source) => {
                     crate::trace(&format!("audio: Spotify can't be reached ({e}); {} plays from {}", track.uri, if youtube::is_banked(&track) { "its copy here" } else { "elsewhere" }));
+                    // (Not from its Spotify stand-in after all: nothing says it is.)
+                    if spotify_uri.is_some() {
+                        crate::standin::playing(&track.uri, None);
+                    }
                     self.play_elsewhere(&track, source, n, held);
                 }
                 None => self.fail(e),
@@ -3141,7 +3159,8 @@ impl Engine {
                     Refusal::ThisSong => drop(self.passed_over.insert(song)),
                     Refusal::Account => self.refused = true,
                 }
-                load_current(&self.tx, &self.loads);
+                // (Still the listener's own, if they started it: see `load_again`.)
+                load_again(&self.tx, &self.loads, &self.chosen, self.listener);
             }
             PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
                 let unavailable = matches!(ev, PlayerEvent::Unavailable { .. });
@@ -3719,6 +3738,48 @@ mod tests {
         assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
         assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
         assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
+    }
+
+    /// A song the listener clicked is still theirs when it is started again by the
+    /// engine: found elsewhere after Spotify wouldn't hand it over, or as the version
+    /// they picked under "Wrong version?". Failing then, it keeps its error and the
+    /// queue doesn't move on. One that came up by itself is still passed over.
+    #[test]
+    fn a_clicked_song_started_again_is_still_the_listeners() {
+        let (tx, mut rx) = unbounded_channel();
+        let (loads, chosen) = (AtomicU64::new(0), AtomicU64::new(0));
+        // (As `Engine::load` reads it: the listener's when `chosen` is this load.)
+        let listeners = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>| {
+            let Ok(Cmd::LoadCurrent(n)) = rx.try_recv() else { panic!("not started again") };
+            assert_eq!(n, loads.load(Ordering::SeqCst));
+            chosen.load(Ordering::SeqCst) == n
+        };
+        // Clicked (see `PlayerHandle::load_chosen`): load 1, chosen.
+        loads.store(1, Ordering::SeqCst);
+        chosen.store(1, Ordering::SeqCst);
+        // Spotify won't hand it over: started again elsewhere, still the listener's.
+        load_again(&tx, &loads, &chosen, true);
+        let listener = listeners(&mut rx);
+        assert!(listener, "the fallback of a clicked song forgot it was clicked");
+        // Its fallback fails: its error stays, the queue doesn't advance.
+        let (mut s, mut failures) = (state(4), 0);
+        assert!(!pass_over_failed(&mut s, listener, &mut failures));
+        assert_eq!((s.index, failures), (Some(0), 0));
+        // A version picked by hand (`Cmd::Rematch`) is the listener's whatever the
+        // song was before: failing, it keeps its error too.
+        load_current(&tx, &loads);
+        assert!(!listeners(&mut rx), "the queue's own next song");
+        load_again(&tx, &loads, &chosen, true);
+        let listener = listeners(&mut rx);
+        assert!(listener && !pass_over_failed(&mut s, listener, &mut failures));
+        assert_eq!(s.index, Some(0));
+        // One that came up by itself, found elsewhere, is still passed over if that fails.
+        load_current(&tx, &loads);
+        let _ = rx.try_recv();
+        load_again(&tx, &loads, &chosen, false);
+        let listener = listeners(&mut rx);
+        assert!(!listener && pass_over_failed(&mut s, listener, &mut failures));
+        assert_eq!(s.index, Some(1));
     }
 
     /// Play, Pause and a seek act on what is loaded; with nothing loaded they do

@@ -654,9 +654,10 @@ fn note_sound(answers: &[(String, bool)]) {
 
 /// What yt-dlp's answer says for sure of each track asked about (`ask`, their ids):
 /// that it plays (its id is among those `printed`), or that it doesn't (an error of
-/// its own in `errors` that is the track's: locked, a preview only, gone, private).
-/// A track with neither is left out: nothing is known of it (the request was cut
-/// short or timed out, or SoundCloud was busy or refusing), and nothing is noted.
+/// its own in `errors` that says so of the track: see `sound_locked`). A track with
+/// neither is left out: nothing is known of it (the request was cut short or timed
+/// out, SoundCloud was busy or refusing, or the error is one not known to be about
+/// the track), and nothing is noted.
 fn sound_verdicts(ask: &[String], printed: &str, errors: &str) -> Vec<(String, bool)> {
     let fine: Vec<&str> = printed.lines().map(str::trim).collect();
     ask.iter()
@@ -664,11 +665,24 @@ fn sound_verdicts(ask: &[String], printed: &str, errors: &str) -> Vec<(String, b
             if fine.contains(&id.as_str()) {
                 return Some((id.clone(), true));
             }
-            // (Its own error names it: "ERROR: [soundcloud] 123: Requested format...".)
-            let said = errors.lines().find(|l| l.contains("ERROR") && l.contains(&format!(" {id}:")))?;
-            (!sound_passing(said)).then(|| (id.clone(), false))
+            // (Its own error names it, after the extractor's name: "ERROR: [soundcloud]
+            // 123: Requested format...", "ERROR: [soundcloud:track:id] 123: ...". A number
+            // further into what was said isn't the track's id.)
+            let said = errors.lines().find(|l| l.contains("ERROR") && l.contains(&format!("] {id}:")))?;
+            sound_locked(said).then(|| (id.clone(), false))
         })
         .collect()
+}
+
+/// Whether what yt-dlp said of a SoundCloud track says for sure that the track itself
+/// doesn't play: locked or a preview only (no format to have), gone, private, or not
+/// for this country. Only what is known to say so (as `gone_for_good` for a video):
+/// anything else, a sign-in or key refused (401, 403), a request cut short, a page
+/// yt-dlp couldn't read, an error never seen before, says nothing of the track, which
+/// stays shown and is asked about again.
+fn sound_locked(error: &str) -> bool {
+    let s = error.to_lowercase();
+    !sound_passing(error) && ["requested format is not available", "drm", "http error 404", "not found", "unavailable", "not available", "removed", "private", "geo", "blocked"].iter().any(|w| s.contains(w))
 }
 
 /// Whether what yt-dlp said of a SoundCloud track is of the moment, not of the track:
@@ -696,7 +710,7 @@ pub fn sound_playable(tracks: Vec<Track>) -> Vec<Track> {
                         let Ok(out) = crate::procs::output_within(yt_dlp(&pass).args(["--simulate", "--print", "%(id)s", "-f", "bestaudio[format_id!*=preview]", "--ignore-errors", "--no-warnings", "--no-playlist"]).arg("--").args(&pages), Duration::from_secs(60)) else { return Vec::new() };
                         let errors = String::from_utf8_lossy(&out.stderr);
                         // (SoundCloud's own refusal is held against it, as everywhere.)
-                        if errors.lines().any(|l| l.contains("HTTP Error 429")) {
+                        if errors.lines().any(|l| matches!(refusal_of(l), Some(crate::limits::Why::TooMany))) {
                             pass.refused(None);
                         }
                         sound_verdicts(some, &String::from_utf8_lossy(&out.stdout), &errors)
@@ -2168,9 +2182,6 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
         Some(turn) => turn,
         None => of.gate().map_err(|no| NotAsked::Why(no.to_string()))?,
     };
-    if !matches!(source, Source::Video(id, _) if id.starts_with("soundcloud:")) {
-        asked("audio");
-    }
     let base = bank().join(key_of(source));
     // (Which upload it settled on is noted beside the song, or, for the copy that will
     // take a stand-in's place, beside that copy: see `swap_in`.)
@@ -2206,6 +2217,12 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
             None => note(vec![format!("ytsearch1:{query}")]),
         },
     };
+    // Counted towards YouTube's pace (see `pace`) once it is YouTube that is asked:
+    // not SoundCloud's own track, nor its upload fitting or picked for the song, which
+    // would make noobify look busy with YouTube when it asked it for nothing.
+    if !std::ptr::eq(of, &crate::limits::SOUNDCLOUD) {
+        asked("audio");
+    }
     #[cfg(test)]
     SENT.lock().unwrap().push((key_of(source), pass.service()));
     #[cfg(test)]
@@ -4622,7 +4639,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                         GONE.lock().unwrap().push(id.clone());
                     }
                     saw_error(&pass, id, error);
-                } else if error.contains("HTTP Error 429") {
+                } else if matches!(refusal_of(error), Some(crate::limits::Why::TooMany)) {
                     // (SoundCloud's, by its own pass: its gate closes, never YouTube's.)
                     pass.refused(None);
                 }
@@ -5492,6 +5509,27 @@ mod tests {
         // (An id inside another's isn't that track's error.)
         assert!(sound_verdicts(&["10".to_owned()], "", "ERROR: [soundcloud] 210: Requested format is not available").is_empty());
 
+        // Only what says so of the track locks it: a key or sign-in refused, a request
+        // cut short, a page that couldn't be read, or an error never seen, say nothing.
+        let ask: Vec<String> = ["301", "302", "303", "304", "305", "306", "307", "308"].map(String::from).to_vec();
+        let errors = "ERROR: [soundcloud] 301: Unable to download JSON metadata: HTTP Error 401: Unauthorized\n\
+            ERROR: [soundcloud] 302: Unable to download JSON metadata: HTTP Error 403: Forbidden\n\
+            ERROR: [soundcloud] 303: Unable to download JSON metadata: IncompleteRead(512 bytes read, 404 more expected)\n\
+            ERROR: [soundcloud] 304: Something yt-dlp never said before\n\
+            ERROR: [soundcloud] 305: Unable to extract client id; please report this issue\n\
+            ERROR: [soundcloud:track:id] 306: Unable to download JSON metadata: HTTP Error 404: Not Found\n\
+            ERROR: [soundcloud] 307: Requested format is not available. Use --list-formats for a list of available formats\n\
+            ERROR: [soundcloud] 999: Unable to download JSON metadata: HTTP Error 404: Not Found (track 308: gone)";
+        assert_eq!(sound_verdicts(&ask, "", errors), [("306".to_owned(), false), ("307".to_owned(), false)]);
+        for passing in ["HTTP Error 401: Unauthorized", "HTTP Error 403: Forbidden", "HTTP Error 400: Bad Request", "HTTP Error 408: Request Timeout", "<urlopen error [Errno 11001] getaddrinfo failed>", "RemoteDisconnected('Remote end closed connection without response')", "IncompleteRead(0 bytes read)", "Unable to extract client id", "who knows"] {
+            assert!(!sound_locked(&format!("ERROR: [soundcloud] 1: {passing}")), "{passing}");
+        }
+        for locked in ["Requested format is not available", "This track is DRM protected", "HTTP Error 404: Not Found", "This track is not available in your country", "This track was removed", "This track is private"] {
+            assert!(sound_locked(&format!("ERROR: [soundcloud] 1: {locked}")), "{locked}");
+        }
+        // (SoundCloud refusing is never the track's, whatever else the line says.)
+        assert!(!sound_locked("ERROR: [soundcloud] 1: Unable to download (not available): HTTP Error 429: Too Many Requests"));
+
         // Its age: one that plays is never asked about again; one found locked is,
         // after a while; one marked `false` before ages were kept is, at once.
         let now = 1_800_000_000;
@@ -5684,9 +5722,10 @@ mod tests {
         assert_eq!(sounds, ["soundcloud:140004", "soundcloud:140005"]);
         let _ = std::fs::remove_file(&cache.path);
 
+        // None of which, SoundCloud's all, counted towards YouTube's pace.
+        assert!(!counted().contains(&"audio"), "a SoundCloud fit was counted as asked of YouTube");
         // A YouTube fit: YouTube's pass, each way asked as before (the best fit, then
         // the next), and each request counted towards YouTube's pace as before.
-        counted();
         fits("Fit4 Artist - Fit4 Song", &["ytfit140006", "ytfit140007"]);
         let cache = job("fit14-4");
         assert!(fill_by(&cache, &song(4), true, None, &mut Vec::new()).is_none());
