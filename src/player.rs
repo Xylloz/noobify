@@ -1138,7 +1138,31 @@ enum Cmd {
     Picks(crate::autoplay::Ask),
     /// The song of this load has not started in a while: said why (false), or, at the
     /// limit, given up on (true) rather than left loading for good.
-    Overdue(u64, bool),
+    /// (Which wait it is of, then the load: a song's wait is begun again once Spotify
+    /// has been connected to, however long that took. See `Engine::expect_start`.)
+    Overdue(u64, u64, bool),
+}
+
+/// How long Spotify, once it couldn't be connected to, is left alone before it is tried
+/// again: each try holds the player up for as long as Spotify takes to not answer (up
+/// to a minute, see `session::open`), which every song in a row would otherwise wait.
+/// Coming back online, and a page the listener opens, try it at once.
+const SPOTIFY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether Spotify is tried now: not while it has been found unreachable for less than
+/// `SPOTIFY_BACKOFF` (`down_for`: how long ago that was, if it was).
+fn spotify_tried(down_for: Option<std::time::Duration>) -> bool {
+    down_for.is_none_or(|d| d >= SPOTIFY_BACKOFF)
+}
+
+/// Where a Spotify song's audio comes from when this PC is `online` but Spotify can't
+/// be connected to (it is down, or its sign-in has expired): its copy in the bank or,
+/// with none here, its match on YouTube, by the very source an account Spotify won't
+/// stream to plays it from (`youtube::source_for`), so it is asked, limited and filed
+/// exactly as those are. `None` offline (nothing would come), and for a song with
+/// nothing to match it by.
+fn when_spotify_is_down(track: &Track, online: bool) -> Option<youtube::Source> {
+    online.then(|| youtube::source_for(track, true)).flatten()
 }
 
 /// When a song not started yet is said to be taking long, and why.
@@ -1320,6 +1344,8 @@ impl PlayerHandle {
             spotify_loaded: None,
             no_preload: Default::default(),
             waiting: None,
+            waits: 0,
+            spotify_down: None,
             staged: None,
         };
         crate::pool::spawn(move || rt.block_on(engine.run(rx)));
@@ -1906,8 +1932,13 @@ struct Engine {
     /// Songs Spotify couldn't get ready ahead: not asked ahead again this session.
     /// (Their own turn still asks Spotify for them, and says what it then says.)
     no_preload: std::collections::HashSet<String>,
-    /// The load whose song hasn't started yet (see `Cmd::Overdue`).
+    /// The wait for a song that hasn't started yet (see `Cmd::Overdue`), by its number.
     waiting: Option<u64>,
+    /// How many such waits were begun (see `expect_start`).
+    waits: u64,
+    /// When Spotify couldn't be connected to, and what it said: songs don't wait on it
+    /// again for `SPOTIFY_BACKOFF` (see `connect_for_song`).
+    spotify_down: Option<(Instant, String)>,
     /// The song's other sound, getting ready to take over from the one playing (see
     /// `stage`).
     staged: Option<Staged>,
@@ -1995,6 +2026,20 @@ impl Engine {
         s.failed = true;
     }
 
+    /// `connect`, for a song coming up (its audio, or the station autoplay asks for after
+    /// it): found unreachable, Spotify is left alone for `SPOTIFY_BACKOFF`, saying again
+    /// what it said, so the songs in a row don't each wait out its silence in turn.
+    /// (What the listener opens themselves, a page read through the session, still
+    /// tries it each time: see `connect`.)
+    async fn connect_for_song(&mut self) -> Result<Arc<Player>, String> {
+        if let Some((at, why)) = &self.spotify_down
+            && !spotify_tried(Some(at.elapsed()))
+        {
+            return Err(why.clone());
+        }
+        self.connect().await
+    }
+
     /// Makes sure there is a live session and player, reconnecting if the old one dropped.
     async fn connect(&mut self) -> Result<Arc<Player>, String> {
         let alive = self.session.as_ref().is_some_and(|s| !s.is_invalid());
@@ -2008,6 +2053,15 @@ impl Engine {
         if !crate::net::allows("spotify.com") {
             return Err(crate::net::OFFLINE.into());
         }
+        let connected = self.connect_now().await;
+        self.spotify_down = connected.as_ref().err().map(|why| (Instant::now(), why.clone()));
+        if let Err(why) = &connected {
+            crate::trace(&format!("player: Spotify couldn't be connected to ({why}); songs don't wait on it again for {} s", SPOTIFY_BACKOFF.as_secs()));
+        }
+        connected
+    }
+
+    async fn connect_now(&mut self) -> Result<Arc<Player>, String> {
         // (Asking for the token may go to Spotify for a fresh one, which must not hold up the others at work here.)
         let api = self.api.clone();
         let token = tokio::task::spawn_blocking(move || api.ok_or("Spotify is not connected".to_owned()).and_then(|api| api.token())).await.map_err(|e| e.to_string())?;
@@ -2125,8 +2179,8 @@ impl Engine {
             Cmd::Releases(id, most, reply) => self.aside(reply, move |s| async move { Self::releases(s, &id, most).await }).await,
             Cmd::Radio(uri, reply) => self.aside(reply, move |s| async move { Self::radio(&s, &uri).await }).await,
             Cmd::Yt(number, ev) => self.youtube_event(number, ev),
-            Cmd::Overdue(n, _) if self.waiting != Some(n) || n != self.loads.load(Ordering::SeqCst) => {}
-            Cmd::Overdue(_, last) => {
+            Cmd::Overdue(wait, n, _) if self.waiting != Some(wait) || n != self.loads.load(Ordering::SeqCst) => {}
+            Cmd::Overdue(_, _, last) => {
                 // (A song that failed meanwhile has said why already.)
                 let track = {
                     let s = self.state.locked();
@@ -2364,15 +2418,7 @@ impl Engine {
         }
         // However the song comes, it either starts, fails with why, or is given up on
         // at the limit, saying why: a song never just loads for ever.
-        self.waiting = Some(n);
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(SLOW).await;
-            if tx.send(Cmd::Overdue(n, false)).is_ok() {
-                tokio::time::sleep(LIMIT - SLOW).await;
-                let _ = tx.send(Cmd::Overdue(n, true));
-            }
-        });
+        self.expect_start(n);
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
         // A song whose music video is shown with its own sound plays that.
         let voice = crate::video::voice(&track).filter(|(id, _)| crate::net::up() || youtube::is_here(&youtube::Source::Video(id.clone(), None)));
@@ -2402,36 +2448,77 @@ impl Engine {
         // everyone in it starts it together (see `along::hold_start`).
         let held = crate::along::hold_start(&track.uri);
         if let Some(source) = source {
-            if let Some(p) = &self.player {
-                p.stop();
-            }
-            self.yt_count += 1;
-            // Its music video, when shown, is on its way with the sound, which waits a
-            // moment for its first pictures (see `video::starting`).
-            let wake = self.notify.clone();
-            let coming = crate::video::starting(&track, self.state.locked().voiced().is_some(), move || wake());
-            let hold = move |ready_for| !crate::video::may_start(coming(), ready_for);
-            let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
-            // (Started by the listener themselves: see `PlayerHandle::load_chosen`.)
-            let listener = self.chosen.load(Ordering::SeqCst) == n;
-            let playback = youtube::play(source, listener, self.volume.clone(), hold, move |ev| {
-                let _ = tx.send(Cmd::Yt(number, ev));
-                notify();
-            });
-            playback.pause(held);
-            self.yt = Some((number, playback));
-            self.ahead(&track);
+            self.play_elsewhere(&track, source, n, held);
             return;
         }
-        match (self.connect().await, SpotifyUri::from_uri(spotify_uri.as_deref().unwrap_or(&track.uri))) {
+        let asked = Instant::now();
+        let connected = self.connect_for_song().await;
+        // (Connecting can take most of the song's wait by itself, Spotify slow to
+        // answer: the wait is the song's own, begun once Spotify has been asked for it.
+        // The one begun above would give up on a song only just asked for.)
+        if asked.elapsed() > std::time::Duration::from_secs(2) {
+            self.expect_start(n);
+        }
+        match (connected, SpotifyUri::from_uri(spotify_uri.as_deref().unwrap_or(&track.uri))) {
             (Ok(player), Ok(uri)) => {
                 self.spotify_loads += 1;
                 self.spotify_loaded = Some(uri.clone());
                 player.load(uri, !held, 0);
             }
-            (Err(e), _) => self.fail(e),
+            // Online, but Spotify can't be connected to (it is down, or its sign-in has
+            // expired): the song's copy on this PC plays, or with none it is found on
+            // YouTube, as for an account Spotify won't stream to. This song alone: the
+            // next is asked of Spotify again (once it is tried again: `connect_for_song`).
+            (Err(e), _) => match when_spotify_is_down(&track, crate::net::allows("spotify.com")) {
+                Some(source) => {
+                    crate::trace(&format!("audio: Spotify can't be reached ({e}); {} plays from {}", track.uri, if youtube::is_banked(&track) { "its copy here" } else { "elsewhere" }));
+                    self.play_elsewhere(&track, source, n, held);
+                }
+                None => self.fail(e),
+            },
             (_, Err(e)) => self.fail(format!("Cannot play this track: {e}")),
         }
+    }
+
+    /// Begins the wait for the song of load `n` to start: said to be slow after `SLOW`,
+    /// given up on at `LIMIT` (see `Cmd::Overdue`). Begun again, the wait before it
+    /// counts for nothing.
+    fn expect_start(&mut self, n: u64) {
+        self.waits += 1;
+        let wait = self.waits;
+        self.waiting = Some(wait);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SLOW).await;
+            if tx.send(Cmd::Overdue(wait, n, false)).is_ok() {
+                tokio::time::sleep(LIMIT - SLOW).await;
+                let _ = tx.send(Cmd::Overdue(wait, n, true));
+            }
+        });
+    }
+
+    /// Plays `track` (the song of load `n`) from `source`: the bank, YouTube or
+    /// SoundCloud, or a file on this PC; never Spotify's own stream.
+    fn play_elsewhere(&mut self, track: &Track, source: youtube::Source, n: u64, held: bool) {
+        if let Some(p) = &self.player {
+            p.stop();
+        }
+        self.yt_count += 1;
+        // Its music video, when shown, is on its way with the sound, which waits a
+        // moment for its first pictures (see `video::starting`).
+        let wake = self.notify.clone();
+        let coming = crate::video::starting(track, self.state.locked().voiced().is_some(), move || wake());
+        let hold = move |ready_for| !crate::video::may_start(coming(), ready_for);
+        let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
+        // (Started by the listener themselves: see `PlayerHandle::load_chosen`.)
+        let listener = self.chosen.load(Ordering::SeqCst) == n;
+        let playback = youtube::play(source, listener, self.volume.clone(), hold, move |ev| {
+            let _ = tx.send(Cmd::Yt(number, ev));
+            notify();
+        });
+        playback.pause(held);
+        self.yt = Some((number, playback));
+        self.ahead(track);
     }
 
     /// Fetches the next few songs into the bank as `track` plays, so they start without
@@ -2613,7 +2700,8 @@ impl Engine {
         let offline = !crate::net::may(crate::net::Turn::Autoplay);
         // (Its station is read on the worker too, not in the loop: see `aside`.)
         let station = match cur.uri.starts_with("spotify:track:") && !offline {
-            true => self.spotify().await.ok().map(|session| (session, tokio::runtime::Handle::current())),
+            // (Not waited on while Spotify can't be reached: see `connect_for_song`.)
+            true => self.connect_for_song().await.ok().and(self.session.clone()).map(|session| (session, tokio::runtime::Handle::current())),
             false => None,
         };
         // YouTube's answer takes a few seconds; the player must stay responsive.
@@ -3520,6 +3608,29 @@ mod tests {
         assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
         assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
         assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
+    }
+
+    /// Online with Spotify unreachable (down, or its sign-in expired), a Spotify song
+    /// plays from the very source an account Spotify won't stream to plays it from: the
+    /// bank's copy under the song's own key, or its match on YouTube, through the same
+    /// path and limits. Offline, and for a song with nothing to match it by, nothing
+    /// else is tried. And Spotify isn't waited on again for every song in a row.
+    #[test]
+    fn with_spotify_unreachable_a_song_plays_from_its_copy_or_youtube() {
+        let track = Track { uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        let down = when_spotify_is_down(&track, true);
+        assert!(matches!(&down, Some(youtube::Source::Match(q, 200, _)) if q == "Artist - Song"), "matched as any Spotify song is");
+        let refused = youtube::source_for(&track, spotify_songs_elsewhere(false, true, false));
+        assert_eq!(down.as_ref().map(youtube::key_of), refused.as_ref().map(youtube::key_of), "the same source as for an account Spotify won't stream to");
+        assert_eq!(down.as_ref().map(youtube::key_of), youtube::bank_key(&track.uri), "under the key its copy in the bank has");
+        assert!(when_spotify_is_down(&track, false).is_none(), "offline: nothing would come");
+        assert!(when_spotify_is_down(&Track { uri: track.uri.clone(), ..Default::default() }, true).is_none(), "nothing to match it by");
+        // The back-off: not tried again at once, tried once it has passed.
+        use std::time::Duration;
+        assert!(spotify_tried(None), "never failed");
+        assert!(!spotify_tried(Some(Duration::from_secs(1))) && !spotify_tried(Some(SPOTIFY_BACKOFF - Duration::from_secs(1))), "left alone meanwhile");
+        assert!(spotify_tried(Some(SPOTIFY_BACKOFF)));
+        assert!(SPOTIFY_BACKOFF <= Duration::from_secs(300), "a short back-off");
     }
 
     /// Spotify failing to get the NEXT song ready is not a refusal of the song playing:
