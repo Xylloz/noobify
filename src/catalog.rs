@@ -419,6 +419,11 @@ fn shares_a_word(from: &[String], album: &str) -> bool {
     from.iter().any(|w| own.contains(w) || initials.contains(w.as_str()))
 }
 
+/// The catalogue's albums for a search, best first (one request).
+pub fn albums_found(query: &str) -> Vec<Card> {
+    list(&get(&format!("search/album?q={}&limit=8", encode(query)))).filter_map(|v| album_card(v, "")).collect()
+}
+
 /// The catalogue's songs for a search, as it gives them (one request).
 pub fn songs_found(query: &str) -> Vec<Track> {
     list(&get(&format!("search?q={}&limit=10", encode(query)))).filter_map(|v| track(v, None)).collect()
@@ -569,7 +574,7 @@ pub fn search(query: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
     let q = encode(query);
     crate::pool::scope(|s| {
         let songs = s.spawn(|| answering(query, list(&get(&format!("search?q={q}&limit=25"))).filter_map(|v| Some((track(v, None)?, v["rank"].as_u64().unwrap_or(0)))).collect()));
-        let albums = s.spawn(|| list(&get(&format!("search/album?q={q}&limit=8"))).filter_map(|v| album_card(v, "")).collect::<Vec<_>>());
+        let albums = s.spawn(|| albums_found(query));
         let artists = s.spawn(|| found_artists(&get(&format!("search/artist?q={q}&limit=6"))));
         (songs.join().unwrap_or_default(), albums.join().unwrap_or_default(), artists.join().unwrap_or_default())
     })

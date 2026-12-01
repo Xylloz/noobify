@@ -374,6 +374,9 @@ enum Msg {
     Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>, bool),
     /// Portraits, covers and albums for the stats page.
     StatsLooks(stats::Looks),
+    /// The page a click on the stats page was looked up for, with the visit and the
+    /// click it was asked in: opened only if neither has passed (see `stats::still_wanted`).
+    StatsGo(u64, u64, Nav),
     /// The listening log was added to from outside; what to say about it.
     StatsChanged(String),
     /// A playlist's cover was changed (the toast to show), or couldn't be (why).
@@ -699,6 +702,10 @@ struct App {
     /// Which of the stats page's four figures is opened into its list: 0 none, 1 every
     /// listen, 2 every song, 3 every artist, 4 the days listened.
     stats_open: u8,
+    /// The opened day was opened from below its list: scroll up to it once it is drawn.
+    stats_jump: bool,
+    /// The latest click on the stats page that is being looked up (see `App::stats_find`).
+    stats_find: u64,
     /// The next stretch of a page that grows (the Dig, a radio) is being fetched.
     growing: bool,
     /// An artist's page shows all ten of the popular songs, not the first five.
@@ -2579,6 +2586,8 @@ impl App {
             stats_day: None,
             stats_more: 0,
             stats_open: 0,
+            stats_jump: false,
+            stats_find: 0,
             growing: false,
             popular_all: false,
             releases_loading: false,
@@ -5581,6 +5590,11 @@ impl App {
                 Msg::StatsChanged(said) => {
                     self.toast = Some((Instant::now(), said));
                     self.stats = None;
+                }
+                Msg::StatsGo(visit, find, nav) => {
+                    if stats::still_wanted(self.nav.as_ref(), self.visit, self.stats_find, visit, find) {
+                        self.open(ctx, nav);
+                    }
                 }
                 Msg::StatsLooks(looks) => {
                     self.stats_looking = false;
