@@ -898,7 +898,7 @@ pub fn read_path(path: &Path) -> Result<Imported, String> {
             let from = if privacy_name(&path.to_string_lossy()) { "apple-privacy" } else { "csv" };
             from_csv(&stem, &text, from).ok_or_else(|| "That CSV names no songs".into())
         }
-        None => Err(format!("{} isn't a music library noobify reads (Apple Music's Library.xml, a CSV of songs, Apple's privacy export)", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
+        None => Err(format!("{} isn't something noobify imports (Apple Music's Library.xml or privacy export, a CSV of songs, an M3U, or Spotify's data export)", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
     }
 }
 
@@ -952,6 +952,17 @@ impl crate::App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What isn't taken is told everything that is: Spotify's export among it, as the
+    /// one Import in Settings takes that too.
+    #[test]
+    fn a_file_that_isnt_imported_is_told_everything_that_is() {
+        let why = read_path(Path::new("no-such-folder").join("song.mp3").as_path()).err().unwrap();
+        assert!(why.starts_with("song.mp3 isn't"), "{why}");
+        for takes in ["Apple Music's Library.xml", "privacy export", "CSV", "M3U", "Spotify's data export"] {
+            assert!(why.contains(takes), "{takes}: {why}");
+        }
+    }
 
     #[test]
     fn a_csv_reads_quoted_commas_quotes_and_line_breaks() {

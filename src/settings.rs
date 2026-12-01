@@ -541,6 +541,12 @@ impl Filter {
         if self.searching { ROWS.iter().any(|e| e.advanced && self.shows(e.row)) } else { open }
     }
 
+    /// Whether a row is on screen with `tab` the one picked: found by the search, or
+    /// with none on that tab.
+    fn draws(&self, row: Row, tab: Tab) -> bool {
+        self.shows(row) && (self.searching || entry(row).tab == tab)
+    }
+
     /// A search that found nothing.
     fn nothing(&self) -> bool {
         self.searching && !self.shown.contains(&true)
@@ -745,6 +751,23 @@ impl Page {
         (self.clearing, self.own_app) = (None, None);
         self.presence.asked = None;
     }
+
+    /// A tab picked shows that tab: the search is over, and nothing is left waiting
+    /// to be confirmed on the one left.
+    fn pick(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.query.clear();
+        self.clearing = None;
+    }
+
+    /// A clear waiting to be confirmed waits only while its row is on screen: on
+    /// another tab, or hidden by a search, it is forgotten, so "Confirm clear?" is
+    /// never met again already armed.
+    fn keep_to(&mut self, filter: &Filter) {
+        if !filter.draws(Row::ClearCache, self.tab) {
+            self.clearing = None;
+        }
+    }
 }
 
 /// The left rail's width, and the page width from which there is one; narrower, the
@@ -933,7 +956,7 @@ impl App {
         // leaves the page: the key is taken here, before `keys` sees it).
         let search = egui::Id::unique("settings search");
         let in_box = ctx.memory(|m| m.has_focus(search));
-        let over = self.dialog.is_some() || self.news.is_some() || self.shortcuts || self.versions.is_some() || self.save_to.is_some() || self.local_edit.is_some() || keys::listening().is_some();
+        let over = self.dialog.is_some() || self.news.is_some() || self.shortcuts || self.versions.is_some() || self.save_to.is_some() || self.local_edit.is_some() || self.end_party_ask || crate::party_log::showing().is_some() || keys::listening().is_some();
         if !over {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                 ctx.memory_mut(|m| m.request_focus(search));
@@ -962,7 +985,8 @@ impl App {
             ui.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
         });
 
-        let filter = Filter::new(&self.settings.query, &self.has(&cfg));
+        let has = self.has(&cfg);
+        let mut filter = Filter::new(&self.settings.query, &has);
         let now = (!filter.searching).then_some(self.settings.tab);
         let mut picked = None;
         let mut y = head.bottom() + 8.0;
@@ -989,9 +1013,18 @@ impl App {
             y = bar.min_rect().bottom() + 6.0;
         }
         // A tab picked shows that tab: the search is over.
+        // (What is drawn is worked out again, and drawn again at once: nothing of the
+        // search is left on screen until the next thing happens.)
         if let Some(tab) = picked {
-            self.settings.tab = tab;
-            self.settings.query.clear();
+            self.settings.pick(tab);
+            filter = Filter::new(&self.settings.query, &has);
+            ctx.request_repaint();
+        }
+        // What only lasts while its row is on screen ends with it: a clear waiting to
+        // be confirmed, and keys being waited for.
+        self.settings.keep_to(&filter);
+        if !filter.draws(Row::Global, self.settings.tab) {
+            keys::stop_listening();
         }
 
         // Each tab scrolls on its own, from its top; so does what a search finds.
@@ -1048,6 +1081,7 @@ impl App {
             });
             if clear {
                 self.settings.query.clear();
+                ctx.request_repaint();
             }
             return;
         }
@@ -1304,6 +1338,8 @@ impl App {
             }
         });
         if cfg.folders.is_empty() {
+            // (So one added again is looked for at once, not when the last answer is old.)
+            self.settings.presence.asked = None;
             return;
         }
         // (Whether each is there is found out off this thread: see `Presence`.)
@@ -2435,6 +2471,39 @@ mod tests {
         assert_eq!(WALLPAPER[wallpaper_chip(true, true)], "Moving + beat");
     }
 
+    /// "Confirm clear?" is never left armed for later: another tab picked, or a search
+    /// that hides its row, forgets what was waiting.
+    #[test]
+    fn a_clear_waiting_to_be_confirmed_ends_with_its_row_off_screen() {
+        let armed = || Page { tab: Tab::Library, clearing: Some(Clear::Songs), ..Default::default() };
+        // Its row on screen: still waiting, on its tab or found by a search from another.
+        let mut page = armed();
+        page.keep_to(&Filter::new("", &all()));
+        assert_eq!(page.clearing, Some(Clear::Songs));
+        page.query = "cache".into();
+        page.keep_to(&Filter::new("cache", &all()));
+        assert_eq!(page.clearing, Some(Clear::Songs));
+        // A search that doesn't find it.
+        page.keep_to(&Filter::new("autoplay", &all()));
+        assert_eq!(page.clearing, None);
+        // Another tab picked: nothing waiting, and the search over.
+        let mut page = Page { query: "cache".into(), ..armed() };
+        page.pick(Tab::Playback);
+        assert_eq!((page.tab, page.query.as_str(), page.clearing), (Tab::Playback, "", None));
+        // Even its own tab picked again (out of a search) starts unarmed.
+        let mut page = armed();
+        page.pick(Tab::Library);
+        assert_eq!(page.clearing, None);
+        // On another tab with nothing searched for, its row isn't on screen.
+        let mut page = Page { tab: Tab::Playback, ..armed() };
+        page.keep_to(&Filter::new("", &all()));
+        assert_eq!(page.clearing, None);
+        // (The same tells when the keys being waited for are let go.)
+        let none = Filter::new("", &all());
+        assert!(none.draws(Row::Global, Tab::Shortcuts) && !none.draws(Row::Global, Tab::Playback));
+        assert!(Filter::new("hotkey", &all()).draws(Row::Global, Tab::Playback) && !Filter::new("cache", &all()).draws(Row::Global, Tab::Shortcuts));
+    }
+
     #[test]
     fn low_power_is_on_only_with_everything_it_turns_off_off() {
         assert!(low_power(false, true, 3, true));
@@ -2481,6 +2550,8 @@ mod tests {
     /// and when the answer is old; not every frame.
     #[test]
     fn folders_are_looked_for_again_only_when_due() {
+        // (With no folders left, what was asked is forgotten by `folder_rows`, so one
+        // added again within the ten seconds is due at once: as `None` is here.)
         let folders = vec!["D:\\Music".to_owned(), "E:\\More".to_owned()];
         let secs = std::time::Duration::from_secs;
         assert!(presence_due(None, &folders));
