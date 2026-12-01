@@ -896,16 +896,31 @@ impl State {
 
     /// Moves to the next track. `auto` is true when the current track ended by itself.
     fn advance(&mut self, auto: bool) -> bool {
-        self.advance_from(auto, true)
+        self.advance_from(auto, true, false)
     }
 
     /// `advance`, past a song cut off by going offline (see `youtube::Event::Cut`):
     /// neither heard out nor skipped, and not played again under Repeat one.
     fn advance_past_cut(&mut self) -> bool {
-        self.advance_from(false, false)
+        self.advance_from(false, false, true)
     }
 
-    fn advance_from(&mut self, auto: bool, heard: bool) -> bool {
+    /// `advance` as the listener's own Next, past a song they just turned down: not
+    /// taken as a skip of it (see `PlayerHandle::pass_over`).
+    fn advance_past_turned_down(&mut self) -> bool {
+        self.advance_from(false, false, false)
+    }
+
+    /// What moving on from the song playing says of it (see `dig::heard_out`): heard to
+    /// its end (`auto`), or skipped early (true), or nothing. `heard`: false for a song
+    /// cut off or turned down, which says nothing by being left.
+    fn heard_as(&self, auto: bool, heard: bool) -> Option<(Track, bool)> {
+        let at = self.position_ms();
+        self.queue.get(self.index?).filter(|_| heard && (auto || (1500..30_000).contains(&at))).map(|t| (t.clone(), !auto))
+    }
+
+    /// `cut`: the song was cut off by going offline (see `advance_past_cut`).
+    fn advance_from(&mut self, auto: bool, heard: bool, cut: bool) -> bool {
         let Some(cur) = self.index else { return false };
         if auto && self.repeat == Repeat::Track {
             self.select(cur);
@@ -913,9 +928,8 @@ impl State {
         }
         // Skipping a song soon after it starts says something about it; so does
         // hearing it to the end.
-        let at = self.position_ms();
-        if let Some(t) = self.queue.get(cur).filter(|_| heard && (auto || (1500..30_000).contains(&at))).cloned() {
-            crate::pool::spawn(move || crate::dig::heard_out(&t, !auto));
+        if let Some((t, early)) = self.heard_as(auto, heard) {
+            crate::pool::spawn(move || crate::dig::heard_out(&t, early));
         }
         // While YouTube refuses this computer, songs that would have to come from it
         // are passed over for the next one that plays without it (on this PC, or
@@ -949,7 +963,7 @@ impl State {
                 self.lapped = false;
                 // (Past a song cut off offline, none is tried that would need the
                 // internet: it would only be cut off in turn, and the next after it.)
-                if !heard && !crate::net::up() {
+                if cut && !crate::net::up() {
                     return false;
                 }
             }
@@ -1756,6 +1770,19 @@ impl PlayerHandle {
             return;
         }
         if self.state.locked().advance(false) {
+            self.load_chosen();
+        }
+    }
+
+    /// On from the song playing, which the listener just turned down: on this player
+    /// only, never asked of a listening party as Next is, and not taken as a skip of
+    /// it (being turned down already says so). Following someone's party, the song
+    /// plays on in step with it: moving on alone would leave the party.
+    pub fn pass_over(&self) {
+        if crate::along::following().is_some() {
+            return;
+        }
+        if self.state.locked().advance_past_turned_down() {
             self.load_chosen();
         }
     }
@@ -4005,6 +4032,18 @@ mod tests {
 
     fn with_queue(queue: Vec<Track>) -> State {
         State { queue, ..state(0) }
+    }
+
+    /// The song playing, turned down a few seconds in: on to the next as with Next, but
+    /// not taken as an early skip of it, which Next a few seconds in would be.
+    #[test]
+    fn a_song_turned_down_moves_on_without_counting_as_a_skip() {
+        let mut s = state(3);
+        s.pos_ms = 5_000;
+        assert!(s.heard_as(false, true).is_some_and(|(t, early)| t.uri == "t0" && early), "Next a few seconds in is an early skip");
+        assert!(s.heard_as(false, false).is_none());
+        assert!(s.advance_past_turned_down());
+        assert_eq!(s.index, Some(1));
     }
 
     /// Offline, the listener's own files play: a queue of them goes on past a song cut

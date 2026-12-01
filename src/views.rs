@@ -2546,8 +2546,16 @@ impl App {
             // a screen of the view (see `want_row` and `want_covers`).
             let near = |ui: &Ui, top: f32| top < ui.clip_rect().bottom() + ui.clip_rect().height();
             for s in self.page.sections.iter().filter(|_| !searching) {
-                // A row of songs (Home's "On repeat"): played from its tiles.
+                // A row of songs (Home's "On repeat"): played from its tiles. Without the
+                // songs the listener turned down, as every other row.
                 if !s.tracks.is_empty() || s.row == crate::HOME_ROW_REPEAT {
+                    let shown;
+                    let s = if passed.is_empty() {
+                        s
+                    } else {
+                        shown = without_passed(s, &passed);
+                        &shown
+                    };
                     if let Some(a) = song_shelf(ui, s, false, s.row == crate::HOME_ROW_REPEAT, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
@@ -8189,6 +8197,12 @@ fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool, is_liked:
     act
 }
 
+/// A row of songs (`Section::tracks`) less those the listener turned down (`passed`, see
+/// `dig::passed_over`).
+fn without_passed(s: &crate::Section, passed: &[(u8, String, String)]) -> crate::Section {
+    crate::Section { tracks: s.tracks.iter().filter(|t| !crate::dig::passed_over(passed, t)).cloned().collect(), ..s.clone() }
+}
+
 /// A row of songs on Home (`Section::tracks`), one line of tiles; "On repeat" (`pills`)
 /// with its stretches to pick from and where its songs are from under its title.
 fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
@@ -10170,7 +10184,7 @@ fn song_do(a: crate::songs::SongAction, t: &Track, place: &Place) -> Option<Act>
         // An upload's album is not known until it is looked up.
         A::GoToAlbum if t.album_id.is_empty() => Act::FindAlbum(song),
         A::GoToAlbum => Act::Open(Nav::Album(t.album_id.clone())),
-        A::NotInterested => Act::Pass(vec![(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))]),
+        A::NotInterested => Act::Pass(crate::dig::song_passes(t)),
         A::Share => Act::Share(song),
         A::OpenOnSoundCloud => Act::Link(crate::youtube::sound_link(&t.uri)?),
         A::WrongVersion => Act::Rematch(song),
@@ -10286,6 +10300,22 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
         }
     }
     (resp.clicked().then_some(false), resp, to_artist)
+}
+
+/// Home's "On repeat" leaves out what the listener turned down, as its other rows do:
+/// a song (also under another id), or its artist.
+#[cfg(test)]
+#[test]
+fn on_repeat_leaves_out_what_was_turned_down() {
+    let song = |uri: &str, name: &str, by: &str| Track { uri: uri.into(), name: name.into(), artists: by.into(), ..Default::default() };
+    let (gone, same, theirs, kept) = (song("spotify:track:RepeatGone01", "Repeat Gone", "Repeat Band"), song("deezer:9900001", "Repeat Gone", "Repeat Band"), song("spotify:track:RepeatArtist1", "Other", "Repeat Passed Artist"), song("spotify:track:RepeatKept01", "Repeat Kept", "Repeat Band"));
+    let mut row = crate::shelf("On repeat", Kind::YtVideo, Vec::new());
+    row.row = crate::HOME_ROW_REPEAT;
+    row.tracks = vec![gone.clone(), same, theirs, kept.clone()];
+    let mut passed = crate::dig::song_passes(&gone);
+    passed.push((1, crate::lyrics::norm("Repeat Passed Artist"), "Repeat Passed Artist".into()));
+    let uris: Vec<String> = without_passed(&row, &passed).tracks.iter().map(|t| t.uri.clone()).collect();
+    assert_eq!(uris, [kept.uri]);
 }
 
 #[cfg(test)]

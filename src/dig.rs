@@ -438,7 +438,8 @@ pub fn taste_with(may_ask: bool) -> [f32; 7] {
 
 /// What the listener said they are not interested in, as (kind, key, label): kind 0 is
 /// one song or cover (the key is its id), 1 an artist or channel (its name boiled
-/// down), 2 a crate (its name). The label is what to show for it.
+/// down), 2 a crate (its name). The label is what to show for it. A song turned down
+/// also comes as `SONG_AS_NAMED` (see `song_passes`).
 static PASSED: std::sync::RwLock<Option<Vec<(u8, String, String)>>> = std::sync::RwLock::new(None);
 
 fn passed_file() -> std::path::PathBuf {
@@ -459,6 +460,25 @@ fn set_passed(list: Vec<(u8, String, String)>) {
         let _ = crate::config::save(passed_file(), json);
     }
     *PASSED.write().unwrap() = Some(list);
+}
+
+/// A song turned down, by its artist and title boiled down (`song_key`), so the same
+/// recording under another id (Spotify's, SoundCloud's, another upload) is left out
+/// too. Kept beside the song's own entry (kind 0) as its own entry, with that entry's
+/// key as the label: the file stays a list of three, which an older noobify reads (and
+/// passes over, matching no crate by it); a list from before has none, and its songs
+/// are still known by id. Not shown on its own: it goes with its song (see `unpass`).
+pub const SONG_AS_NAMED: u8 = 3;
+
+/// What turning down the song `t` notes (see `pass`): the song by its id, labelled as
+/// shown, and by its artist and title when both are known.
+pub fn song_passes(t: &Track) -> Vec<(u8, String, String)> {
+    let mut out = vec![(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))];
+    let key = song_key(t);
+    if !key.starts_with('|') && !key.ends_with('|') {
+        out.push((SONG_AS_NAMED, key, t.uri.trim_start_matches("youtube:").to_owned()));
+    }
+    out
 }
 
 /// Notes that the listener is not interested in this song, artist or crate.
@@ -528,26 +548,38 @@ pub fn like_crate(name: &str, on: bool) {
     }
 }
 
-/// Takes one of those back (all of them when `key` is None).
+/// Takes one of those back (all of them when `key` is None), a song with its entry by
+/// artist and title (see `SONG_AS_NAMED`).
 pub fn unpass(key: Option<&str>) {
-    let mut list = passed();
-    list.retain(|(_, k, _)| key.is_some_and(|key| key != k));
-    set_passed(list);
+    set_passed(unpassed(passed(), key));
+}
+
+/// `list` less what `unpass` takes back.
+fn unpassed(mut list: Vec<(u8, String, String)>, key: Option<&str>) -> Vec<(u8, String, String)> {
+    list.retain(|(kind, k, label)| key.is_some_and(|key| key != k && !(*kind == SONG_AS_NAMED && key == label)));
+    list
+}
+
+/// What the listener turned down that is shown to them (see `SONG_AS_NAMED`).
+pub fn passed_shown() -> Vec<(u8, String, String)> {
+    passed().into_iter().filter(|(kind, ..)| *kind != SONG_AS_NAMED).collect()
 }
 
 /// Whether something with this id, by this artist or uploader, was turned down.
 /// `by` is a credit as shown, one artist or several (see `catalog::credited`).
 pub fn turned_down(list: &[(u8, String, String)], id: &str, by: &str) -> bool {
     // (A cover from SoundCloud says so before the name.)
-    turned_down_as(list, id, &crate::catalog::readings(by.rsplit(" · ").next().unwrap_or_default()))
+    turned_down_as(list, id, "", &crate::catalog::readings(by.rsplit(" · ").next().unwrap_or_default()))
 }
 
-/// `turned_down`, with the artist's names (boiled down) known.
-fn turned_down_as(list: &[(u8, String, String)], id: &str, names: &[String]) -> bool {
+/// `turned_down`, with the artist's names (boiled down) known, and the song's artist and
+/// title (`song_key`, or nothing for what isn't a song).
+fn turned_down_as(list: &[(u8, String, String)], id: &str, song: &str, names: &[String]) -> bool {
     let id = id.trim_start_matches("youtube:");
-    list.iter().any(|(kind, key, _)| match kind {
+    list.iter().any(|(kind, key, _)| match *kind {
         0 => key == id,
         1 => names.iter().any(|n| !n.is_empty() && n == key),
+        SONG_AS_NAMED => !song.is_empty() && key == song,
         _ => id.strip_prefix("crate:") == Some(key.as_str()),
     })
 }
@@ -570,10 +602,13 @@ fn song_key(t: &Track) -> String {
 /// Notes that a song was skipped soon after it began (`early`), or heard to its end,
 /// which forgives its skips. A song skipped early three times within three months is
 /// taken as not wanted and is no longer suggested; asking for it by hand still plays it.
+/// A song the listener liked or saved (`bank::in_library`) is theirs: skipping it never
+/// counts against it (against the crate it came from, still).
 pub fn heard_out(t: &Track, early: bool) {
     if !skip_memory() {
         return;
     }
+    let theirs = early && crate::bank::in_library().contains(&t.uri);
     let key = song_key(t);
     // A dig's song carries its crate in its album ("Filmi funk · India, 1970s"): songs
     // skipped early count against the crate, and one heard out takes one back.
@@ -583,7 +618,9 @@ pub fn heard_out(t: &Track, early: bool) {
             let entry = map.entry(cr.clone()).or_insert((0, 0));
             *entry = if early { (if day() > entry.1 + 30 { 1 } else { entry.0 + 1 }, day()) } else { (entry.0.saturating_sub(1), entry.1) };
         }
-        if early {
+        if early && theirs {
+            from_crate.is_some()
+        } else if early {
             let entry = map.entry(key).or_insert((0, 0));
             *entry = (if day() > entry.1 + 90 { 1 } else { entry.0 + 1 }, day());
             true
@@ -626,9 +663,9 @@ pub fn skipped() -> usize {
 
 /// Whether the listener keeps skipping a crate's songs: four skipped early within a
 /// month, more than were heard out. Such a crate is held back from the dig and from
-/// the crates put forward.
+/// the crates put forward; never one the listener saved (`is_liked_crate`).
 pub fn skipped_crate(name: &str) -> bool {
-    skip_memory() && skips(|map| map.get(&format!("crate|{name}")).is_some_and(|(times, on)| *times >= 4 && day() <= on + 30))
+    skip_memory() && !is_liked_crate(name) && skips(|map| map.get(&format!("crate|{name}")).is_some_and(|(times, on)| *times >= 4 && day() <= on + 30))
 }
 
 /// How many times this song was skipped early lately (within three months, as
@@ -653,14 +690,19 @@ pub fn unwanted(t: &Track) -> bool {
     if skip_memory() && skips(|map| map.get(&song_key(t)).is_some_and(|(times, on)| *times >= 3 && day() <= on + 90)) {
         return true;
     }
-    let list = passed();
+    passed_over(&passed(), t)
+}
+
+/// Whether the listener said they are not interested in this song, the same song under
+/// another id, or whoever made it (`list`: `passed`).
+pub fn passed_over(list: &[(u8, String, String)], t: &Track) -> bool {
     if list.is_empty() {
         return false;
     }
     // A record names each of its artists whole: turning down Earth leaves Earth, Wind &
     // Fire be. An upload says only "A, B - Song" (see `catalog::by`).
     let names: Vec<String> = if t.credits.is_empty() { crate::catalog::readings(&t.artists).into_iter().chain(crate::catalog::by(t)).collect() } else { t.credits.iter().map(|c| crate::lyrics::norm(&c.0)).chain(crate::catalog::by(t)).collect() };
-    turned_down_as(&list, &t.uri, &names)
+    turned_down_as(list, &t.uri, &song_key(t), &names)
 }
 
 /// How much each family of sound is held back by what was turned down: a crate counts
@@ -1715,6 +1757,75 @@ mod tests {
         assert!(is_liked_crate(other));
         assert!(!passed().iter().any(|(k, key, _)| *k == 2 && key == other));
         like_crate(other, false);
+    }
+
+    /// A song turned down is left out under any id it comes by (Spotify's, a record's,
+    /// an upload's), by its artist and title; a list kept before that (ids alone) still
+    /// leaves its songs out by id, and an older noobify reads the new list. Taking the
+    /// song back takes back both its entries.
+    #[test]
+    fn a_song_turned_down_is_left_out_under_any_id() {
+        use super::{passed_over, song_passes, unpassed};
+        let song = |uri: &str, name: &str| Track { uri: uri.into(), name: name.into(), artists: "Ni Test Band".into(), ..Default::default() };
+        let gone = song("spotify:track:NiTestGone0000000000001", "Ni Test Song (Remastered)");
+        let list = song_passes(&gone);
+        assert_eq!(list.len(), 2);
+        for other in [song("deezer:9900002", "Ni Test Song"), Track { artists: "Ni Test Channel".into(), ..song("youtube:NiTestVid01", "Ni Test Band - Ni Test Song (Official Video)") }] {
+            assert!(passed_over(&list, &other), "{}", other.uri);
+        }
+        assert!(!passed_over(&list, &song("deezer:9900003", "Ni Other Song")));
+        // A list from before: the song by id alone, still left out by it.
+        let old: Vec<(u8, String, String)> = serde_json::from_str(r#"[[0,"spotify:track:NiTestGone0000000000001","Ni Test Band - Ni Test Song"]]"#).unwrap();
+        assert!(passed_over(&old, &gone));
+        assert!(!passed_over(&old, &song("deezer:9900002", "Ni Test Song")));
+        // The new list is still a list of three, as an older noobify reads it.
+        let json = serde_json::to_string(&list).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<(u8, String, String)>>(&json).unwrap(), list);
+        // Taken back from Settings (by the song's key): both go; anything else stays.
+        let mut all = list.clone();
+        all.push((1, "someoneelse".into(), "Someone Else".into()));
+        assert_eq!(unpassed(all, Some(gone.uri.as_str())), [(1, "someoneelse".to_owned(), "Someone Else".to_owned())]);
+        // A song with no artist or no title is known by its id alone.
+        assert_eq!(song_passes(&Track { uri: "youtube:NiTestNoName".into(), ..Default::default() }).len(), 1);
+    }
+
+    /// Skipping a song the listener liked or saved never counts against it, however
+    /// often: it isn't held back from radio, autoplay or the dig. Not liked, the same
+    /// skips do.
+    #[test]
+    fn a_liked_song_is_never_held_back_for_skips() {
+        use super::{heard_out, skip_times, song_key, unwanted};
+        let _ = std::fs::create_dir_all(crate::config::dir());
+        let t = Track { uri: "spotify:track:SkipLikedTest000000001".into(), name: "Skip Liked Test Song".into(), artists: "Skip Liked Test Band".into(), ..Default::default() };
+        crate::youtube::set_saved(&t, true);
+        for _ in 0..3 {
+            heard_out(&t, true);
+        }
+        let liked = (skip_times(&t), unwanted(&t));
+        crate::youtube::set_saved(&t, false);
+        assert_eq!(liked, (0, false), "a liked song was held against for skips");
+        for _ in 0..3 {
+            heard_out(&t, true);
+        }
+        assert_eq!(skip_times(&t), 3);
+        assert!(unwanted(&t));
+        super::skips(|map| map.remove(&song_key(&t)));
+    }
+
+    /// A crate the listener saved is never dropped from Home or the dig for its songs
+    /// being skipped; one not saved is.
+    #[test]
+    fn a_saved_crate_is_never_dropped_for_skips() {
+        use super::{like_crate, skipped_crate};
+        let _ = std::fs::create_dir_all(crate::config::dir());
+        let name = "Test Crate Skipped 4d2b";
+        super::skips(|map| map.insert(format!("crate|{name}"), (6, super::day())));
+        assert!(skipped_crate(name));
+        like_crate(name, true);
+        let saved = skipped_crate(name);
+        like_crate(name, false);
+        super::skips(|map| map.remove(&format!("crate|{name}")));
+        assert!(!saved, "a saved crate was dropped for skips");
     }
 
     /// The listener's own artists and Home's seeds, from this PC's real data (read only).

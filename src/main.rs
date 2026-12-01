@@ -3000,17 +3000,18 @@ impl App {
             for i in gone.into_iter().rev() {
                 pl.remove(i);
             }
-            // The song playing now, turned down: on to the next at once.
+            // The song playing now, turned down: on to the next at once, here only (not
+            // a Next for a whole listening party) and not counted as a skip of it.
             let playing = pl.state.locked().current().is_some_and(|t| songs.contains(&t.uri.as_str()));
             if playing {
-                pl.next();
+                pl.pass_over();
             }
         }
         let in_crate = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate:"));
         if in_crate || matches!(self.page.label, "dig" | "radio") {
             self.page.tracks.retain(|t| !songs.contains(&t.uri.as_str()));
         }
-        if let Some((_, _, label)) = what.last() {
+        if let Some((_, _, label)) = what.iter().rev().find(|(kind, ..)| *kind != dig::SONG_AS_NAMED) {
             let label: String = label.chars().take(40).collect();
             self.toast = Some((Instant::now(), format!("Noted: less like {label}. Take it back from the account menu")));
         }

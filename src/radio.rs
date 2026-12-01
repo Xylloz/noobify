@@ -285,6 +285,15 @@ fn made() -> &'static Mutex<HashMap<String, Vec<Track>>> {
     MADE.get_or_init(Default::default)
 }
 
+/// The station `key` made this session, if it was, less the songs the listener turned
+/// down since (see `dig::unwanted`), which a station made now would leave out too.
+/// `seeded`: its first song is the one it was asked for, which stays first, as in a
+/// new one (see `mix`).
+fn kept(key: &str, seeded: bool) -> Option<Vec<Track>> {
+    let kept = made().lock().unwrap().get(key).cloned()?;
+    Some(kept.into_iter().enumerate().filter(|(i, t)| (seeded && *i == 0) || !crate::dig::unwanted(t)).map(|(_, t)| t).collect())
+}
+
 /// The songs radio cards were made for, by card id, whole (a card keeps only the name,
 /// the artist and the cover).
 fn seeds() -> &'static Mutex<HashMap<String, Track>> {
@@ -599,8 +608,8 @@ fn now_turn() -> usize {
 /// `station`: Spotify's station for it, or nothing.
 pub fn song(seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync)) -> Vec<Track> {
     let key = format!("song {}", seed.uri);
-    if let Some(kept) = made().lock().unwrap().get(&key) {
-        return kept.clone();
+    if let Some(kept) = kept(&key, true) {
+        return kept;
     }
     let (asks, most) = allowance(share(), true);
     let out = mix(seed, gather(&Web, seed, station, &Asks::new(asks), now_turn(), PICKS), SONG_OWN, most);
@@ -614,8 +623,8 @@ pub fn song(seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync)) -> Vec<Trac
 /// theirs than a song's radio has. `station`: Spotify's for the artist, or nothing.
 pub fn artist(id: &str, top: Vec<Track>, station: &(dyn Fn() -> Vec<Track> + Sync)) -> Vec<Track> {
     let key = format!("artist {id}");
-    if let Some(kept) = made().lock().unwrap().get(&key) {
-        return kept.clone();
+    if let Some(kept) = kept(&key, true) {
+        return kept;
     }
     let Some(seed) = top.first().cloned() else { return Vec::new() };
     let (asks, most) = allowance(share(), true);
@@ -680,8 +689,8 @@ fn list_seeds(songs: &[Track], plays: &HashMap<String, u32>, n: usize) -> Vec<Tr
 /// its uri, or nothing.
 pub fn list(c: &Card, songs: &[Track], station: &(dyn Fn(&str) -> Vec<Track> + Sync)) -> Vec<Track> {
     let key = c.id.clone();
-    if let Some(kept) = made().lock().unwrap().get(&key) {
-        return kept.clone();
+    if let Some(kept) = kept(&key, false) {
+        return kept;
     }
     let out = list_station(&Web, songs, &played(), station, allowance(share(), true), now_turn());
     if !out.is_empty() {
@@ -855,6 +864,32 @@ fn further(src: &impl Sources, going: &mut Going, have: &[Track], rules: &Rules,
 
 #[cfg(test)]
 mod tests {
+    /// A station opened again this session leaves out the songs turned down since, as
+    /// a new one would; a song's or artist's keeps its first song, the one it was asked
+    /// for.
+    #[test]
+    fn a_station_opened_again_leaves_out_what_was_turned_down_since() {
+        use crate::api::{Card, Track};
+        let _ = std::fs::create_dir_all(crate::config::dir());
+        let t = |id: &str| Track { uri: format!("spotify:track:{id}"), name: format!("Radio Kept {id}"), artists: format!("Radio Kept {id} Band"), ..Default::default() };
+        let (seed, gone, stay) = (t("RadioKeptSeed"), t("RadioKeptGone"), t("RadioKeptStay"));
+        let uris = |list: Vec<Track>| list.into_iter().map(|t| t.uri).collect::<Vec<_>>();
+        super::made().lock().unwrap().insert(format!("song {}", seed.uri), vec![seed.clone(), gone.clone(), stay.clone()]);
+        super::made().lock().unwrap().insert("radio-kept-test-list".into(), vec![seed.clone(), gone.clone(), stay.clone()]);
+        // Not wanted since (three early skips, as `dig::unwanted` counts them), the seed too.
+        for _ in 0..3 {
+            crate::dig::heard_out(&gone, true);
+            crate::dig::heard_out(&seed, true);
+        }
+        assert!(crate::dig::unwanted(&gone) && crate::dig::unwanted(&seed));
+        assert_eq!(uris(super::song(&seed, &Vec::new)), [seed.uri.clone(), stay.uri.clone()]);
+        let card = Card { id: "radio-kept-test-list".into(), ..Default::default() };
+        assert_eq!(uris(super::list(&card, &[], &|_| Vec::new())), [stay.uri.clone()]);
+        for t in [&seed, &gone] {
+            crate::dig::heard_out(t, false);
+        }
+    }
+
     use super::*;
 
     fn t(uri: &str, name: &str, by: &str) -> Track {

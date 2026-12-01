@@ -1426,7 +1426,7 @@ impl App {
         }
         if f.shows(Row::NotInterested) {
             let e = entry(Row::NotInterested);
-            let passed = dig::passed();
+            let passed = dig::passed_shown();
             let mut open = false;
             row(ui, e.title, e.about, |ui| {
                 if passed.is_empty() {
