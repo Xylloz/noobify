@@ -1851,18 +1851,25 @@ fn home_rows_fresh() -> bool {
 /// dropping what isn't a letter, digit or `-`, is copied to its new name the first time
 /// it is asked for, so a downloaded page keeps its songs saved across the upgrade (a
 /// copy, not a move: two keys that shared the old name each get it, as each read it).
+/// The copy is whole or not there (`config::save`): at the first start after the
+/// upgrade, the bank's keeper and the downloads going on ask at once.
 fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
     if is_dig(key) {
         return None;
     }
     let pages = config::dir().join("pages");
     let file = pages.join(format!("{}.json", snapshot_name(key)));
-    let old: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    let old = pages.join(format!("{old}.json"));
+    let old = pages.join(format!("{}.json", old_snapshot_name(key)));
     if old != file && !file.exists() && old.exists() {
-        let _ = std::fs::copy(&old, &file);
+        let _ = std::fs::read(&old).and_then(|bytes| config::save(&file, bytes));
     }
     Some(file)
+}
+
+/// The name a page's copy was kept under before `snapshot_name`: the key without what
+/// isn't a letter, digit or `-`.
+fn old_snapshot_name(key: &str) -> String {
+    key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect()
 }
 
 /// A file name for the page key `key`, a different one for each key: lower case
@@ -3104,8 +3111,10 @@ impl App {
         self.ahead.clear();
         self.fresh = None;
         // Saved pages belong to the account that was signed in. Not those downloaded on
-        // purpose, which stay downloaded (they are still listed as kept, and their copy
-        // is what says their songs are saved); Liked Songs' goes, as the account's.
+        // purpose: they stay downloaded (still listed as kept, and their copy is what
+        // says their songs are saved), Liked Songs too when it was downloaded. Liked
+        // Songs not downloaded goes, as the account's. (A choice made for sign-out: to
+        // drop downloaded pages' copies too, this is the one place to change.)
         crate::bank::clear_pages(false);
         self.nav = None;
         self.page = Page::default();

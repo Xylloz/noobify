@@ -1522,6 +1522,9 @@ impl App {
                 let (waiting, clear) = clear_step(waiting, press);
                 self.settings.clearing = waiting;
                 let said = match clear {
+                    // (While a downloaded page's list of songs isn't here, which songs are
+                    // saved isn't known, and nothing is cleared: see `bank::saved_for_keeping`.)
+                    Some(Clear::Songs) if !crate::bank::saved_known() => Some("Nothing cleared: open your downloaded playlists once, then try again"),
                     Some(Clear::Songs) => {
                         crate::pool::spawn(crate::bank::clear_unsaved);
                         Some("Cleared all but your saved and liked songs")

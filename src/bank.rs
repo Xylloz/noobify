@@ -255,10 +255,17 @@ pub fn in_library() -> HashSet<String> {
 /// that can be read. Its songs are then unknown, so every song counts as saved and
 /// nothing is let go for want of being saved, by the tidy or by "Clear all but saved",
 /// until the page is kept again: a page's copy cleared or lost must never cost its
-/// downloads. (Liked Songs is not among them: a listener who never opened it has no copy.)
+/// downloads. (Liked Songs counts only when it was downloaded: a listener who never
+/// opened it has no copy.)
 fn saved_for_keeping(kept: &[String]) -> Option<HashSet<String>> {
     let (uris, whole) = saved_uris_of(kept);
     whole.then(|| uris.iter().filter_map(|u| key_for(u)).collect())
+}
+
+/// Whether every song kept for good is known now (see `saved_for_keeping`): if not,
+/// "Clear all but saved" would clear nothing, and must not say it did.
+pub fn saved_known() -> bool {
+    saved_uris_of(&config::load().kept_pages).1
 }
 
 /// Whether the song `key` counts as saved, by `saved_for_keeping`: all do while it is
@@ -274,44 +281,72 @@ fn saved_uris() -> Vec<String> {
 }
 
 /// `saved_uris`, with the pages downloaded on purpose `kept`; and whether the copy of
-/// each of those was read (a key never kept as a file, a Dig's, has none to read).
+/// each of those was read, with its list of songs (a key never kept as a file, a Dig's,
+/// has none to read). Liked Songs is read too, but needed only when it is among `kept`.
 fn saved_uris_of(kept: &[String]) -> (Vec<String>, bool) {
     let mut uris: Vec<String> = crate::youtube::saved().into_iter().map(|t| t.uri).collect();
     let mut whole = true;
-    let mut pages = kept.to_vec();
-    pages.push("liked".to_owned());
-    pages.dedup();
-    for key in pages {
+    for (key, needed) in pages_read(kept) {
         // (The same file the page was kept in: its name is made from the key (see
         // `snapshot_name`), so a key with a colon, like own: or deezer:, is still found.)
-        let Some(file) = crate::snapshot_path(&key) else { continue };
+        let Some(file) = crate::snapshot_path(key) else { continue };
         let page = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        match page {
-            Some(page) => uris.extend(page["tracks"].as_array().into_iter().flatten().filter_map(|t| t["uri"].as_str().map(str::to_owned))),
-            None if key != "liked" => whole = false,
+        // (A copy without its list of songs, `{}` or `null`, says nothing of them.)
+        match page.as_ref().and_then(|p| p["tracks"].as_array()) {
+            Some(tracks) => uris.extend(tracks.iter().filter_map(|t| t["uri"].as_str().map(str::to_owned))),
+            None if needed => whole = false,
             None => {}
         }
     }
     (uris, whole)
 }
 
-/// Empties the folder of pages kept to be shown at once, but for the copies saved songs
-/// are read from (see `saved_uris`): each page's downloaded on purpose, and with
-/// `liked` Liked Songs'. Without them those songs would read as unsaved, and clearing
-/// the bank or its tidy would delete their downloads.
-pub fn clear_pages(liked: bool) {
-    let mut keep = config::load().kept_pages;
-    if liked {
+/// The pages `saved_uris_of` reads, each once, and whether its copy is needed: every
+/// page downloaded on purpose (`kept`) is, Liked Songs among them when it was
+/// downloaded; Liked Songs otherwise is read if it is there.
+fn pages_read(kept: &[String]) -> Vec<(&str, bool)> {
+    let mut pages: Vec<(&str, bool)> = Vec::new();
+    for key in kept.iter().map(String::as_str).chain(["liked"]) {
+        if !pages.iter().any(|(k, _)| *k == key) {
+            pages.push((key, kept.iter().any(|k| k == key)));
+        }
+    }
+    pages
+}
+
+/// The pages whose copies `clear_pages` spares, of those downloaded on purpose `kept`:
+/// all of them, Liked Songs among them when it was downloaded, and with `liked` Liked
+/// Songs' copy also when it wasn't.
+fn pages_spared(kept: Vec<String>, liked: bool) -> Vec<String> {
+    let mut keep = kept;
+    if liked && !keep.iter().any(|k| k == "liked") {
         keep.push("liked".to_owned());
     }
-    clear_pages_in(&config::dir().join("pages"), &keep);
+    keep
+}
+
+/// Empties the folder of pages kept to be shown at once, but for the copies saved songs
+/// are read from (see `saved_uris`): each page's downloaded on purpose, and with
+/// `liked` Liked Songs' also when it wasn't downloaded (see `pages_spared`). Without
+/// them those songs would read as unsaved, and clearing the bank or its tidy would
+/// delete their downloads.
+pub fn clear_pages(liked: bool) {
+    clear_pages_in(&config::dir().join("pages"), &pages_spared(config::load().kept_pages, liked));
 }
 
 /// `clear_pages` in the folder `dir`, sparing the copies of the pages `keep`.
 fn clear_pages_in(dir: &std::path::Path, keep: &[String]) {
     // (Asking for each page's file also brings one kept under its old name to its new
-    // one, so the old name goes with the rest.)
-    let spare: HashSet<std::ffi::OsString> = keep.iter().filter_map(|k| crate::snapshot_path(k)?.file_name().map(|n| n.to_owned())).collect();
+    // one, so the old name goes with the rest; unless that didn't happen, and the old
+    // file is the only copy, which then stays.)
+    let mut spare: HashSet<std::ffi::OsString> = HashSet::new();
+    for k in keep {
+        let Some(name) = crate::snapshot_path(k).and_then(|f| f.file_name().map(|n| n.to_owned())) else { continue };
+        if !dir.join(&name).exists() {
+            spare.insert(format!("{}.json", crate::old_snapshot_name(k)).into());
+        }
+        spare.insert(name);
+    }
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = e.path();
         if spare.contains(&e.file_name()) {
@@ -491,6 +526,74 @@ mod tests {
         assert!(saved.is_some());
         let songs = [Song { saved: saved_in(&saved, "old-played"), ..song("old-played", 40, 400, Some(300), 0, false) }];
         assert_eq!(plan(&songs, 10_000 * MB, false, NOW).0, ["old-played"]);
+    }
+
+    /// A downloaded page's copy that reads as JSON but has no list of songs (`{}`,
+    /// `null`, `[]`, no tracks) says nothing of them: nothing is let go.
+    #[test]
+    fn a_kept_page_whose_copy_has_no_songs_lets_nothing_go() {
+        let key = "playlist-bank-test-no-tracks";
+        let file = crate::snapshot_path(key).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for copy in ["{}", "null", "[]", r#"{"tracks":null}"#, r#"{"tracks":{}}"#] {
+            std::fs::write(&file, copy).unwrap();
+            assert!(saved_for_keeping(&[key.to_owned()]).is_none(), "{copy}: read as whole");
+        }
+        // An empty list is a list: whole.
+        std::fs::write(&file, r#"{"tracks":[]}"#).unwrap();
+        assert!(saved_for_keeping(&[key.to_owned()]).is_some());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// Liked Songs downloaded is needed like any page downloaded (its copy missing, the
+    /// bank lets nothing go); not downloaded, it is read if there. Each page is read once.
+    #[test]
+    fn liked_songs_downloaded_is_needed_and_each_page_is_read_once() {
+        let kept = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        assert_eq!(pages_read(&kept(&["playlist-a"])), [("playlist-a", true), ("liked", false)]);
+        assert_eq!(pages_read(&kept(&["liked", "playlist-a"])), [("liked", true), ("playlist-a", true)]);
+        assert_eq!(pages_read(&kept(&["playlist-a", "liked", "playlist-a", "liked"])), [("playlist-a", true), ("liked", true)]);
+        assert_eq!(pages_read(&[]), [("liked", false)]);
+    }
+
+    /// Signing out keeps every downloaded page's copy, Liked Songs' too when it was
+    /// downloaded; Liked Songs not downloaded goes, as the account's. Clearing covers
+    /// keeps Liked Songs' either way.
+    #[test]
+    fn sign_out_keeps_downloaded_pages_liked_songs_only_when_downloaded() {
+        let dir = crate::store::test_run().join("sign-out-pages");
+        let name = |k: &str| crate::snapshot_path(k).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        for (kept, liked, liked_stays) in [(vec!["playlist-own:mix1".to_owned(), "liked".to_owned()], false, true), (vec!["playlist-own:mix1".to_owned()], false, false), (vec!["playlist-own:mix1".to_owned()], true, true)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for file in [name("liked"), name("playlist-own:mix1"), name("home")] {
+                std::fs::write(dir.join(file), "{}").unwrap();
+            }
+            clear_pages_in(&dir, &pages_spared(kept.clone(), liked));
+            assert_eq!(dir.join(name("liked")).exists(), liked_stays, "{kept:?} {liked}");
+            assert!(dir.join(name("playlist-own:mix1")).exists(), "{kept:?} {liked}");
+            assert!(!dir.join(name("home")).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A downloaded page whose copy is still under its old name only (its copy to the
+    /// new name failed, or never happened in this folder): clearing keeps the old file,
+    /// its only copy. With the new one there, the old goes.
+    #[test]
+    fn clearing_keeps_an_old_name_copy_that_is_the_only_one() {
+        let dir = crate::store::test_run().join("clear-old-names");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = ["playlist-Mig_Test:1".to_owned()];
+        let (new, old) = (crate::snapshot_path(&keep[0]).unwrap().file_name().unwrap().to_owned(), "playlist-MigTest1.json");
+        std::fs::write(dir.join(old), "{}").unwrap();
+        clear_pages_in(&dir, &keep);
+        assert!(dir.join(old).exists(), "the only copy was deleted");
+        std::fs::write(dir.join(&new), "{}").unwrap();
+        clear_pages_in(&dir, &keep);
+        assert!(dir.join(&new).exists() && !dir.join(old).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Clearing covers and lyrics keeps the copies saved songs are read from (each

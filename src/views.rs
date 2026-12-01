@@ -3494,6 +3494,14 @@ impl App {
         }
         if go {
             let (key, _, tracks) = self.download_ask.take().unwrap();
+            // The page on screen with no copy kept yet (downloaded while it was still
+            // loading, say): kept now, or until it is opened again its songs' being saved
+            // isn't known, and the bank lets nothing go (see `bank::saved_for_keeping`).
+            if self.nav.as_ref().and_then(crate::page_key).as_ref() == Some(&key) && !self.page.tracks.is_empty() {
+                if let Some(file) = crate::snapshot_path(&key).filter(|f| !f.exists()) {
+                    crate::keep_page(file, self.page.clone());
+                }
+            }
             config::update(|c| if !c.kept_pages.contains(&key) { c.kept_pages.push(key) });
             crate::bank::again();
             let n = crate::fetch_missing(&tracks, crate::jobs::Pri::Soon);
