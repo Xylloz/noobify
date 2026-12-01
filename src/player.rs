@@ -1020,6 +1020,20 @@ fn retry_elsewhere(signed_in: bool, elsewhere: bool) -> bool {
     signed_in && elsewhere
 }
 
+/// Whether a song Spotify says is unavailable is the one the load now on asked it for
+/// (`loaded`), not the next one it was asked to get ready meanwhile: librespot sends
+/// both under the play request of the song playing, told apart only by the song named.
+fn refusal_is_of_loaded(loaded: Option<&SpotifyUri>, refused: &SpotifyUri) -> bool {
+    loaded.is_none_or(|l| l == refused)
+}
+
+/// Whether the song to come is asked of Spotify ahead (`Player::preload`): not a file
+/// of someone's own in a Spotify playlist, which Spotify never has, nor a song it
+/// couldn't describe. Each would only be refused, 30 s before the song playing ends.
+fn preloads(next: &Track) -> bool {
+    !next.uri.starts_with("spotify:local:") && !next.unloaded()
+}
+
 /// Whose a song Spotify wouldn't hand over is (`PlayerEvent::Unavailable`).
 #[derive(Debug, PartialEq)]
 enum Refusal {
@@ -1303,6 +1317,8 @@ impl PlayerHandle {
             events: None,
             spotify_loads: 0,
             spotify_heard: (0, None),
+            spotify_loaded: None,
+            no_preload: Default::default(),
             waiting: None,
             staged: None,
         };
@@ -1883,6 +1899,13 @@ struct Engine {
     /// one still coming from a song since replaced (its place, its end) isn't this one's.
     spotify_loads: u64,
     spotify_heard: (u64, Option<u64>),
+    /// The song asked of Spotify's player by the load now on (its own, or the one
+    /// standing in for another service's): what a refusal is checked against, as
+    /// Spotify also refuses the next song it was asked to get ready (see `event`).
+    spotify_loaded: Option<SpotifyUri>,
+    /// Songs Spotify couldn't get ready ahead: not asked ahead again this session.
+    /// (Their own turn still asks Spotify for them, and says what it then says.)
+    no_preload: std::collections::HashSet<String>,
     /// The load whose song hasn't started yet (see `Cmd::Overdue`).
     waiting: Option<u64>,
     /// The song's other sound, getting ready to take over from the one playing (see
@@ -2292,6 +2315,7 @@ impl Engine {
         started_now();
         self.yt = None;
         self.staged = None;
+        self.spotify_loaded = None;
         let Some(track) = self.state.locked().current().cloned() else { return };
         {
             let mut s = self.state.locked();
@@ -2402,6 +2426,7 @@ impl Engine {
         match (self.connect().await, SpotifyUri::from_uri(spotify_uri.as_deref().unwrap_or(&track.uri))) {
             (Ok(player), Ok(uri)) => {
                 self.spotify_loads += 1;
+                self.spotify_loaded = Some(uri.clone());
                 player.load(uri, !held, 0);
             }
             (Err(e), _) => self.fail(e),
@@ -2859,6 +2884,18 @@ impl Engine {
         if request.is_some() && (self.spotify_heard.0 != self.spotify_loads || request != self.spotify_heard.1) {
             return; // from a song since replaced, or before the newest was taken up
         }
+        // Spotify says "unavailable" of the next song too, when it couldn't get it ready
+        // ahead, under the request of the song playing: that one is no refusal of the
+        // song playing, which plays on. (Taken as its own, the song playing started
+        // again from YouTube, or was cut off 30 s before its end and passed over.)
+        if let PlayerEvent::Unavailable { track_id, .. } = &ev
+            && !refusal_is_of_loaded(self.spotify_loaded.as_ref(), track_id)
+        {
+            let next = track_id.to_uri().unwrap_or_default();
+            crate::trace(&format!("player: Spotify couldn't get {next} ready ahead; the song playing plays on"));
+            self.no_preload.insert(next);
+            return;
+        }
         // (Whether a song Spotify won't hand over has anywhere else to come from.)
         let refused_song = matches!(ev, PlayerEvent::Unavailable { .. }).then(|| self.state.locked().current().cloned()).flatten();
         let elsewhere = refused_song.as_ref().is_some_and(|t| youtube::source_for(t, true).is_some());
@@ -2891,7 +2928,7 @@ impl Engine {
             }
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
                 if s.repeat != Repeat::Track {
-                    let next = s.coming(1).first().and_then(|t| SpotifyUri::from_uri(&t.uri).ok());
+                    let next = s.coming(1).first().filter(|t| preloads(t) && !self.passed_over.contains(&t.uri) && !self.no_preload.contains(&t.uri)).and_then(|t| SpotifyUri::from_uri(&t.uri).ok());
                     if let Some(uri) = next {
                         player.preload(uri);
                     }
@@ -3483,6 +3520,21 @@ mod tests {
         assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
         assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
         assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
+    }
+
+    /// Spotify failing to get the NEXT song ready is not a refusal of the song playing:
+    /// only "unavailable" naming the song loaded is. And a song Spotify can never have
+    /// (a local file in a playlist, one it couldn't describe) isn't asked ahead at all.
+    #[test]
+    fn a_failed_preload_of_the_next_song_is_not_the_song_playings() {
+        let uri = |id: &str| SpotifyUri::from_uri(&format!("spotify:track:{id}")).unwrap();
+        let (playing, next) = (uri("6rqhFgbbKwnb9MLmUQDhG6"), uri("4uLU6hMCjMI75M1A2tKUQC"));
+        assert!(refusal_is_of_loaded(Some(&playing), &playing), "the song loaded: its own refusal");
+        assert!(!refusal_is_of_loaded(Some(&playing), &next), "the next song's, got ready ahead: the song playing plays on");
+        let named = |uri: &str| Track { uri: uri.into(), name: "Some Song".into(), artists: "Someone".into(), ..Default::default() };
+        assert!(preloads(&named("spotify:track:4uLU6hMCjMI75M1A2tKUQC")));
+        assert!(!preloads(&named("spotify:local:Someone:Album:Some+Song:200")), "a local file in a playlist");
+        assert!(!preloads(&Track { uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), ..Default::default() }), "one Spotify couldn't describe");
     }
 
     /// A song Spotify won't hand over to an account it streams to (Premium, or one it
