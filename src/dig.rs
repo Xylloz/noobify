@@ -1763,11 +1763,19 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
 
 #[cfg(test)]
 mod tests {
+    /// Held by every test that saves a crate: each change reads the saved crates and
+    /// writes them all back, so two at once would put back what the other took out.
+    fn crates_held() -> std::sync::MutexGuard<'static, ()> {
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        HELD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A crate's heart: saved once however often, taken out again, and never both saved
     /// and turned down. (Names of their own, as other tests share the files.)
     #[test]
     fn a_crate_saved_is_kept_once_and_never_also_turned_down() {
         use super::{is_liked_crate, like_crate, liked_crates, pass, passed};
+        let _held = crates_held();
         let name = "Test Crate Liked 7f3a";
         // (Run alone, the test's settings folder isn't there yet.)
         let _ = std::fs::create_dir_all(crate::config::dir());
@@ -1882,6 +1890,7 @@ mod tests {
     #[test]
     fn a_saved_crate_is_never_dropped_for_skips() {
         use super::{like_crate, skipped_crate};
+        let _held = crates_held();
         let _ = std::fs::create_dir_all(crate::config::dir());
         let name = "Test Crate Skipped 4d2b";
         super::skips(|map| map.insert(format!("crate|{name}"), (6, super::day())));
