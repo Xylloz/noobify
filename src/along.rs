@@ -4404,6 +4404,8 @@ mod tests {
 
     #[test]
     fn a_song_shared_each_second_only_changes_when_it_does() {
+        // (What is shared names the party's members: none joins from another test meanwhile.)
+        let _held = ROSTER_HELD.lock().unwrap_or_else(|e| e.into_inner());
         let t = crate::api::Track { uri: "youtube:abc".into(), name: "One".into(), ..Default::default() };
         let start = || super::SHARED.lock().unwrap().as_ref().unwrap()["start"].as_i64().unwrap();
         let t0 = 1_000_000_000_000i64; // a clock the test sets, so no wait can skew it
