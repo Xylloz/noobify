@@ -591,17 +591,60 @@ fn sound_details(pages: &[String]) -> Vec<Track> {
 }
 
 /// Which SoundCloud tracks can really be played, by id. A list does not say that a
-/// track is locked (label releases often are), so each one is asked about once, ever.
-static SOUND_OK: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+/// track is locked (label releases often are), so each one is asked about: once for
+/// one that plays, again every `SOUND_LOCKED_FOR` for one that doesn't.
+static SOUND_OK: Mutex<Option<std::collections::HashMap<String, SoundSaid>>> = Mutex::new(None);
 
-fn sound_ok<R>(f: impl FnOnce(&mut std::collections::HashMap<String, bool>) -> R) -> R {
-    let mut known = SOUND_OK.lock().unwrap();
-    f(known.get_or_insert_with(|| std::fs::read(config::dir().join("soundcloud-ok.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+/// What is kept of one SoundCloud track in `soundcloud-ok.json`.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SoundSaid {
+    /// Whether it plays: all that was kept before a locked track's answer had an age.
+    /// (`false`, from then: of no known age, so asked about again. It was also written
+    /// for every track that got no answer while another did.)
+    Plays(bool),
+    /// Found locked (or only a preview, or gone) at this time, in unix seconds.
+    LockedAt(u64),
 }
 
+/// How long a SoundCloud track found locked is taken as locked before it is asked
+/// about again: uploads are unlocked, and "locked" was once written for good on no
+/// more than a request that timed out.
+const SOUND_LOCKED_FOR: u64 = 7 * 24 * 3600;
+
+impl SoundSaid {
+    /// Whether the track is shown and played: unless it was found locked.
+    fn plays(self) -> bool {
+        self == SoundSaid::Plays(true)
+    }
+
+    /// Whether it is asked about (again) at `now`: one found locked long enough ago,
+    /// or at no known time.
+    fn due(self, now: u64) -> bool {
+        match self {
+            SoundSaid::Plays(plays) => !plays,
+            SoundSaid::LockedAt(at) => now.saturating_sub(at) >= SOUND_LOCKED_FOR,
+        }
+    }
+}
+
+fn sound_ok<R>(f: impl FnOnce(&mut std::collections::HashMap<String, SoundSaid>) -> R) -> R {
+    let mut known = SOUND_OK.lock().unwrap();
+    f(known.get_or_insert_with(|| std::fs::read(config::dir().join("soundcloud-ok.json")).ok().and_then(|b| sound_ok_read(&b)).unwrap_or_default()))
+}
+
+/// What `soundcloud-ok.json` holds: as written now, or as it was before (each track
+/// `true` or `false`).
+fn sound_ok_read(json: &[u8]) -> Option<std::collections::HashMap<String, SoundSaid>> {
+    serde_json::from_slice(json).ok()
+}
+
+/// Notes what was said for sure of these SoundCloud tracks: that one plays, or that it
+/// doesn't (as found now).
 fn note_sound(answers: &[(String, bool)]) {
+    let now = crate::now_secs();
     let json = sound_ok(|known| {
-        known.extend(answers.iter().cloned());
+        known.extend(answers.iter().map(|(id, plays)| (id.clone(), if *plays { SoundSaid::Plays(true) } else { SoundSaid::LockedAt(now) })));
         serde_json::to_vec(known)
     });
     if let Ok(json) = json {
@@ -609,32 +652,66 @@ fn note_sound(answers: &[(String, bool)]) {
     }
 }
 
+/// What yt-dlp's answer says for sure of each track asked about (`ask`, their ids):
+/// that it plays (its id is among those `printed`), or that it doesn't (an error of
+/// its own in `errors` that is the track's: locked, a preview only, gone, private).
+/// A track with neither is left out: nothing is known of it (the request was cut
+/// short or timed out, or SoundCloud was busy or refusing), and nothing is noted.
+fn sound_verdicts(ask: &[String], printed: &str, errors: &str) -> Vec<(String, bool)> {
+    let fine: Vec<&str> = printed.lines().map(str::trim).collect();
+    ask.iter()
+        .filter_map(|id| {
+            if fine.contains(&id.as_str()) {
+                return Some((id.clone(), true));
+            }
+            // (Its own error names it: "ERROR: [soundcloud] 123: Requested format...".)
+            let said = errors.lines().find(|l| l.contains("ERROR") && l.contains(&format!(" {id}:")))?;
+            (!sound_passing(said)).then(|| (id.clone(), false))
+        })
+        .collect()
+}
+
+/// Whether what yt-dlp said of a SoundCloud track is of the moment, not of the track:
+/// SoundCloud refusing or busy, or the connection.
+fn sound_passing(error: &str) -> bool {
+    let s = error.to_lowercase();
+    refusal_of(error).is_some() || offline_error(error) || ["http error 5", "timed out", "timeout", "temporar", "try again", "connection", "unable to connect", "network", "ssl"].iter().any(|w| s.contains(w))
+}
+
 /// These SoundCloud tracks without the ones that are locked or only a preview. Tracks
 /// from anywhere else pass straight through.
 pub fn sound_playable(tracks: Vec<Track>) -> Vec<Track> {
-    let ask: Vec<String> = sound_ok(|known| tracks.iter().filter_map(|t| t.uri.strip_prefix("soundcloud:")).filter(|id| !known.contains_key(*id)).map(str::to_owned).collect());
+    let now = crate::now_secs();
+    let ask: Vec<String> = sound_ok(|known| tracks.iter().filter_map(|t| t.uri.strip_prefix("soundcloud:")).filter(|id| known.get(*id).is_none_or(|said| said.due(now))).map(str::to_owned).collect());
     // (While SoundCloud limits noobify, what isn't known yet is taken as it is.)
     if let (false, Ok(pass)) = (ask.is_empty(), crate::limits::SOUNDCLOUD.gate()) {
         let share = ask.len().div_ceil(6).max(1);
-        let fine: Vec<String> = crate::pool::scope(|s| {
+        let said: Vec<(String, bool)> = crate::pool::scope(|s| {
             let jobs: Vec<_> = ask
                 .chunks(share)
                 .map(|some| {
                     s.spawn(move || {
                         let pages: Vec<String> = some.iter().map(|id| watch_url(&format!("soundcloud:{id}"))).collect();
-                        let out = crate::procs::output_within(yt_dlp(&pass).args(["--simulate", "--print", "%(id)s", "-f", "bestaudio[format_id!*=preview]", "--ignore-errors", "--no-warnings", "--no-playlist"]).arg("--").args(&pages), Duration::from_secs(60));
-                        String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).lines().map(|l| l.trim().to_owned()).collect::<Vec<_>>()
+                        // (One that takes too long has said nothing: nothing is known.)
+                        let Ok(out) = crate::procs::output_within(yt_dlp(&pass).args(["--simulate", "--print", "%(id)s", "-f", "bestaudio[format_id!*=preview]", "--ignore-errors", "--no-warnings", "--no-playlist"]).arg("--").args(&pages), Duration::from_secs(60)) else { return Vec::new() };
+                        let errors = String::from_utf8_lossy(&out.stderr);
+                        // (SoundCloud's own refusal is held against it, as everywhere.)
+                        if errors.lines().any(|l| l.contains("HTTP Error 429")) {
+                            pass.refused(None);
+                        }
+                        sound_verdicts(some, &String::from_utf8_lossy(&out.stdout), &errors)
                     })
                 })
                 .collect();
             jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
         });
-        // With no answer at all (no connection), nothing is known and nothing is thrown away.
-        if !fine.is_empty() {
-            note_sound(&ask.iter().map(|id| (id.clone(), fine.contains(id))).collect::<Vec<_>>());
+        // Only what was said for sure is noted: a track that got no answer (while
+        // others did, or none did) stays unknown, shown, and is asked about again.
+        if !said.is_empty() {
+            note_sound(&said);
         }
     }
-    sound_ok(|known| tracks.into_iter().filter(|t| t.uri.strip_prefix("soundcloud:").is_none_or(|id| known.get(id).copied().unwrap_or(true))).collect())
+    sound_ok(|known| tracks.into_iter().filter(|t| t.uri.strip_prefix("soundcloud:").is_none_or(|id| known.get(id).is_none_or(|said| said.plays()))).collect())
 }
 
 /// What SoundCloud plays after this track: its own "related tracks".
@@ -5369,6 +5446,43 @@ mod tests {
 
     fn read(key: &str, ext: &str) -> Option<String> {
         std::fs::read_to_string(bank().join(key).with_extension(ext)).ok().map(|s| s.trim().to_owned())
+    }
+
+    /// Of the SoundCloud tracks asked about, only those answered for sure are noted: a
+    /// track that got no answer while others did (a request cut short or timed out, a
+    /// "Too Many Requests" hidden among the rest) is not written down as locked, which
+    /// it was, for good. One found locked is asked about again after a while. And the
+    /// file as it was written before (each track `true` or `false`) still loads.
+    #[test]
+    fn a_soundcloud_track_is_locked_only_when_soundcloud_said_so() {
+        let ask: Vec<String> = ["101", "102", "103", "104", "105", "106"].map(String::from).to_vec();
+        let errors = "ERROR: [soundcloud] 102: Requested format is not available. Use --list-formats for a list of available formats\n\
+            ERROR: [soundcloud] 103: Unable to download JSON metadata: HTTP Error 429: Too Many Requests\n\
+            ERROR: [soundcloud] 104: Unable to download JSON metadata: HTTP Error 404: Not Found\n\
+            ERROR: [soundcloud] 105: Unable to download JSON metadata: The read operation timed out";
+        // (106 got no answer at all: the request was cut short.)
+        assert_eq!(sound_verdicts(&ask, "101\n", errors), [("101".to_owned(), true), ("102".to_owned(), false), ("104".to_owned(), false)]);
+        assert!(sound_verdicts(&ask, "", "").is_empty(), "no answer: nothing known");
+        assert!(sound_verdicts(&ask, "", "ERROR: unable to download video data: HTTP Error 503").is_empty(), "an error naming no track is no track's");
+        // (An id inside another's isn't that track's error.)
+        assert!(sound_verdicts(&["10".to_owned()], "", "ERROR: [soundcloud] 210: Requested format is not available").is_empty());
+
+        // Its age: one that plays is never asked about again; one found locked is,
+        // after a while; one marked `false` before ages were kept is, at once.
+        let now = 1_800_000_000;
+        assert!(!SoundSaid::Plays(true).due(now) && SoundSaid::Plays(true).plays());
+        assert!(SoundSaid::Plays(false).due(now) && !SoundSaid::Plays(false).plays());
+        assert!(!SoundSaid::LockedAt(now - 60).due(now) && !SoundSaid::LockedAt(now - 60).plays());
+        assert!(SoundSaid::LockedAt(now - SOUND_LOCKED_FOR).due(now));
+
+        // The file as it was: still read. As it is written now: read back the same.
+        let old = sound_ok_read(br#"{"201":true,"202":false}"#).expect("an old soundcloud-ok.json didn't load");
+        assert_eq!((old["201"], old["202"]), (SoundSaid::Plays(true), SoundSaid::Plays(false)));
+        let mut new = old.clone();
+        new.insert("203".into(), SoundSaid::LockedAt(now));
+        let back = sound_ok_read(&serde_json::to_vec(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+        assert_eq!(serde_json::to_string(&SoundSaid::LockedAt(7)).unwrap(), "7");
     }
 
     /// A file that gives no sound from its very start can't be read as audio: a failure,
