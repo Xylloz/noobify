@@ -6441,22 +6441,28 @@ fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option
         }
         let galley = ui.painter().layout_no_wrap(t.artists.clone(), FontId::proportional(size), p.dim);
         let at = snap(ui, Rect::from_min_size(pos2(rect.left(), text_top(ui, &FontId::proportional(size), rect.center().y)), galley.size())).intersect(rect);
-        let resp = uploaded_by(ui.interact(at, ui.scope_id().with(("credit", row, usize::MAX)), Sense::click()), &t.uploader);
+        let resp = ui.interact(at, ui.scope_id().with(("credit", row, usize::MAX)), Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter().with_clip_rect(rect).hline(at.x_range(), at.bottom() - 1.0, Stroke::new(1.0, p.text));
         }
-        text_in(ui, rect, &t.artists, size, if resp.hovered() { p.text } else { p.dim });
+        let (_, cut) = line_in(ui, rect, &t.artists, FontId::proportional(size), if resp.hovered() { p.text } else { p.dim });
+        // Cut short, the hover has the whole line (and who uploaded it, said below it).
+        full_on_hover(ui, at, cut, &with_uploader(&t.artists, &t.uploader));
+        let resp = if cut { resp } else { uploaded_by(resp, &t.uploader) };
         return resp.clicked().then(|| artist_nav(t));
     }
     name_links(ui, rect, &t.credits, size, row, &t.uploader)
 }
 
 /// Artists' names in a line, `names` as (name, id), each with a page a link to it.
-/// `uploader`, when known, is said on hover. Gives the page of the one clicked.
+/// `uploader`, when known, is said on hover. Gives the page of the one clicked. A line
+/// too long for `rect` shows whole on hover (see `full_on_hover`), the uploader under it.
 fn name_links(ui: &Ui, rect: Rect, names: &[(String, String)], size: f32, row: impl std::hash::Hash + Copy + std::fmt::Debug, uploader: &str) -> Option<Nav> {
     let p = pal();
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let whole = names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let cut = painter.layout_no_wrap(whole.clone(), FontId::proportional(size), p.dim).size().x > rect.width() + 0.5;
     let (mut x, mut open) = (rect.left(), None);
     for (i, (name, id)) in names.iter().enumerate() {
         if x >= rect.right() {
@@ -6464,7 +6470,8 @@ fn name_links(ui: &Ui, rect: Rect, names: &[(String, String)], size: f32, row: i
         }
         let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(size), p.dim);
         let at = snap(ui, Rect::from_min_size(pos2(x, text_top(ui, &FontId::proportional(size), rect.center().y)), galley.size()));
-        let resp = uploaded_by(ui.interact(at.intersect(rect), ui.scope_id().with(("credit", row, i)), Sense::click()), uploader);
+        let resp = ui.interact(at.intersect(rect), ui.scope_id().with(("credit", row, i)), Sense::click());
+        let resp = if cut { resp } else { uploaded_by(resp, uploader) };
         if resp.hovered() && !id.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             painter.hline(at.x_range(), at.bottom() - 1.0, Stroke::new(1.0, p.text));
@@ -6481,7 +6488,15 @@ fn name_links(ui: &Ui, rect: Rect, names: &[(String, String)], size: f32, row: i
             x += w;
         }
     }
+    // (After the names, so it is the one on top under the pointer.)
+    full_on_hover(ui, rect, cut, &with_uploader(&whole, uploader));
     open
+}
+
+/// A cut-short line's whole text for its hover, with who uploaded the song, when known,
+/// under it (as `uploaded_by` says it when the line is whole).
+fn with_uploader(line: &str, uploader: &str) -> String {
+    if uploader.is_empty() { line.to_owned() } else { format!("{line}\nUploaded by {uploader}") }
 }
 
 /// Aligns a rectangle to whole screen pixels, so fills and 1px borders stay crisp
@@ -6534,18 +6549,60 @@ fn mono_in(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32) {
 }
 
 pub(crate) fn font_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
+    let _ = font_hover(ui, rect, text, font, color);
+}
+
+/// `font_in`, giving whether the text was cut short and its hover when there is one.
+fn font_hover(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> (bool, Option<egui::Response>) {
+    let (drawn, cut) = line_in(ui, rect, text, font, color);
+    (cut, full_on_hover(ui, drawn, cut, text))
+}
+
+/// Paints `text` in one line inside `rect`, ending in "…" when it does not fit. Gives
+/// where it was drawn and whether it was cut short.
+fn line_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> (Rect, bool) {
     let top = text_top(ui, &font, rect.center().y);
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
-    let at = snap(ui, Rect::from_min_size(pos2(rect.left(), top), galley.size())).min;
-    ui.painter().galley(at, galley, color);
+    let drawn = snap(ui, Rect::from_min_size(pos2(rect.left(), top), galley.size()));
+    let cut = galley.elided;
+    ui.painter().galley(drawn.min, galley, color);
+    (drawn, cut)
 }
 
-/// Paints a song title in one line inside `rect`, as `fit_title` shows it there.
+/// How wide the whole of a cut-short line is laid out on hover before it wraps, so a
+/// long upload's title reads as a few lines rather than across the window.
+const FULL_TIP_WIDTH: f32 = 360.0;
+
+/// The whole of a line drawn cut short (`cut`) at `drawn`, shown in a tooltip while
+/// the pointer rests on the text itself: nothing when it was drawn whole. It only
+/// senses hover, so the card or row under it is still the one clicked, and it waits
+/// for the pointer to be on this layer, so nothing shows through a menu or a window
+/// over it. Gives the hover when there is one (for tests).
+pub(crate) fn full_on_hover(ui: &Ui, drawn: Rect, cut: bool, full: &str) -> Option<egui::Response> {
+    if !cut || full.trim().is_empty() || !ui.rect_contains_pointer(drawn) {
+        return None;
+    }
+    let id = egui::Id::NULL.with(("full-on-hover", ui.layer_id(), full, drawn.left().round() as i32, drawn.top().round() as i32));
+    Some(ui.interact(drawn, id, Sense::hover()).on_hover_ui(|ui| {
+        ui.set_max_width(FULL_TIP_WIDTH);
+        ui.add(Label::new(full).wrap());
+    }))
+}
+
+/// Paints a song title in one line inside `rect`, as `fit_title` shows it there. The
+/// whole title shows on hover when that is not all of it.
 pub(crate) fn title_in(ui: &Ui, rect: Rect, title: &str, font: FontId, color: Color32) {
+    let _ = title_hover(ui, rect, title, font, color);
+}
+
+/// `title_in`, giving whether the title was not drawn whole and its hover when there is one.
+fn title_hover(ui: &Ui, rect: Rect, title: &str, font: FontId, color: Color32) -> (bool, Option<egui::Response>) {
     let shown = fit_title(title, rect.width(), |s| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), color).size().x);
-    font_in(ui, rect, &shown, font, color);
+    let (drawn, cut) = line_in(ui, rect, &shown, font, color);
+    let cut = cut || shown != title;
+    (cut, full_on_hover(ui, drawn, cut, title))
 }
 
 /// A song title as it is shown in `room` (`width` measuring text as it is drawn): whole
@@ -7399,7 +7456,7 @@ fn update_banner_ui(ui: &mut Ui) {
                 later = chip(ui, "Later", false);
                 act = chip(ui, action, true);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&words).size(13.0).color(p.text)).truncate()).on_hover_text(&words);
+                    ui.add(egui::Label::new(RichText::new(&words).size(13.0).color(p.text)).truncate());
                 });
             });
         });
@@ -8511,6 +8568,135 @@ fn a_cut_titles_menu_and_full_name_both_fit_at_the_bottom() {
     let tip = ctx.memory(|m| m.area_rect(egui::Tooltip::tooltip_id(id, 0))).expect("the full name shows");
     assert!(tip.bottom() <= title.top() && tip.bottom() > title.top() - 12.0, "full name {tip:?} isn't just above the title");
     assert!((tip.left() - title.left()).abs() < 0.5, "full name {tip:?} isn't from the title's left edge");
+}
+
+/// A line painted as `text_in` paints it (or as `title_in` does, when `title`), `width`
+/// wide, on a clickable card as on Home,
+/// the pointer resting on the text's start for a while and then clicking it, with a
+/// window (`egui::Modal`) over it all when `covered`. Gives whether it was cut short,
+/// whether its whole text showed on hover (and how wide), and whether the card had the
+/// click.
+#[cfg(test)]
+fn rest_on_line(text: &str, width: f32, covered: bool) -> (bool, Option<Rect>, bool) {
+    rest_on(text, width, covered, false)
+}
+
+#[cfg(test)]
+fn rest_on(text: &str, width: f32, covered: bool, title: bool) -> (bool, Option<Rect>, bool) {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0));
+    let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(width, width + 46.0));
+    let line = Rect::from_min_size(pos2(card.left(), card.top() + width + 7.0), vec2(width, 18.0));
+    let at = pos2(line.left() + 6.0, line.center().y);
+    let (mut cut, mut tip, mut clicked) = (false, None, false);
+    for frame in 0..14 {
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let events = match frame {
+            0 => vec![egui::Event::PointerMoved(at)],
+            12 => vec![press(true)],
+            13 => vec![press(false)],
+            _ => vec![],
+        };
+        let input = egui::RawInput { events, screen_rect: Some(screen), time: Some(frame as f64 * 0.25), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let resp = ui.interact(card, egui::Id::NULL.with("card"), Sense::click());
+            let draw = if title { title_hover } else { font_hover };
+            let (elided, hover) = draw(ui, line, text, FontId::proportional(14.0), Color32::WHITE);
+            cut = elided;
+            if let Some(hover) = hover
+                && frame < 12
+            {
+                tip = tip.or(ui.ctx().memory(|m| m.area_rect(egui::Tooltip::tooltip_id(hover.id, 0))).filter(|_| hover.is_tooltip_open()));
+            }
+            clicked |= resp.clicked();
+            if covered {
+                egui::Modal::new(egui::Id::NULL.with("over it")).show(ui.ctx(), |ui| drop(ui.label("A window over the page")));
+            }
+        });
+        out.textures_delta.clear();
+    }
+    (cut, tip, clicked)
+}
+
+#[cfg(test)]
+#[test]
+fn a_title_that_fits_has_no_hover() {
+    let (cut, tip, clicked) = rest_on_line("Hello", 180.0, false);
+    assert!(!cut && tip.is_none(), "cut {cut}, hover {tip:?}");
+    assert!(clicked, "the card under the title is still clicked");
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_short_title_shows_whole_on_hover_and_the_card_is_still_clicked() {
+    let title = "Don Toliver - Party (feat. Somebody, Somebody Else) [Official Music Video] - a long upload title that runs on";
+    let (cut, tip, clicked) = rest_on_line(title, 160.0, false);
+    assert!(cut, "the title is cut short");
+    let tip = tip.expect("the whole title shows on hover");
+    // Wrapped to `FULL_TIP_WIDTH` (with the tooltip's margins), not one line across.
+    assert!(tip.width() <= FULL_TIP_WIDTH + 24.0 && tip.height() > 30.0, "hover {tip:?} isn't wrapped");
+    assert!(clicked, "the hover doesn't take the card's click");
+}
+
+#[cfg(test)]
+#[test]
+fn titles_in_any_script_are_cut_between_whole_characters() {
+    for title in ["Rosalía – Despechá (Video Oficial) ✨ con acentos y más acentos", "米津玄師 Kenshi Yonezu - KICK BACK 🎸🔥 チェンソーマン オープニング", "👨‍👩‍👧‍👦🇯🇵🇪🇸 ñandú café über straße"] {
+        let (cut, tip, _) = rest_on_line(title, 90.0, false);
+        assert!(cut && tip.is_some(), "{title}: cut {cut}, hover {tip:?}");
+        let (cut, tip, _) = rest_on_line(title, 2000.0, false);
+        assert!(!cut && tip.is_none(), "{title} fits: cut {cut}, hover {tip:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_title_under_a_window_has_no_hover() {
+    let title = "Don Toliver - Party (feat. Somebody, Somebody Else) [Official Music Video]";
+    let (cut, tip, clicked) = rest_on_line(title, 160.0, true);
+    assert!(cut && tip.is_none(), "cut {cut}, hover {tip:?} shows through the window");
+    assert!(!clicked, "the window over the card takes its click");
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_short_line_of_artists_shows_whole_on_hover() {
+    // Artists' names as links, as under a Home card: only when they run past the line.
+    let shows = |names: &[(&str, &str)]| {
+        let names: Vec<(String, String)> = names.iter().map(|(n, id)| (n.to_string(), id.to_string())).collect();
+        let whole = names.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+        let ctx = egui::Context::default();
+        let line = Rect::from_min_size(pos2(40.0, 200.0), vec2(150.0, 16.0));
+        let (mut tip, mut layer) = (None, None);
+        for frame in 0..12 {
+            let events = if frame == 0 { vec![egui::Event::PointerMoved(pos2(line.left() + 4.0, line.center().y))] } else { vec![] };
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))), time: Some(frame as f64 * 0.25), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                name_links(ui, line, &names, 12.0, ("card", 0), "");
+                layer = Some(ui.layer_id());
+            });
+            out.textures_delta.clear();
+            let id = egui::Id::NULL.with(("full-on-hover", layer.unwrap(), whole.as_str(), line.left().round() as i32, line.top().round() as i32));
+            tip = tip.or(ctx.memory(|m| m.area_rect(egui::Tooltip::tooltip_id(id, 0))));
+        }
+        tip.is_some()
+    };
+    assert!(!shows(&[("Don Toliver", "a")]));
+    assert!(shows(&[("Don Toliver", "a"), ("Travis Scott", "b"), ("Kali Uchis", "c"), ("Metro Boomin", "")]));
+}
+
+#[cfg(test)]
+#[test]
+fn a_shortened_title_shows_whole_on_hover() {
+    // `fit_title` drops what is about the upload before it cuts: nothing ends in "…",
+    // yet the title drawn isn't all of it.
+    let title = "Song (Official Music Video)";
+    // (80 points: room for "Song" at 14, far from room for the rest.)
+    let width = 80.0;
+    let (cut, tip, _) = rest_on(title, width, false, true);
+    assert!(cut && tip.is_some(), "cut {cut}, hover {tip:?}");
+    let (cut, tip, _) = rest_on("Song", width, false, true);
+    assert!(!cut && tip.is_none(), "cut {cut}, hover {tip:?}");
 }
 
 /// A plus drawn as two bars on whole screen pixels, so its four arms are always the

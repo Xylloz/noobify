@@ -1945,7 +1945,7 @@ impl App {
                 ui.indent("showcase", |ui| {
                     row(ui, e.title, e.about, |ui| {
                         let words = now.as_ref().map_or("None", |s| s.name.as_str());
-                        egui::ComboBox::from_id_salt("showcase").selected_text(words).width(170.0).truncate().show_ui(ui, |ui| {
+                        let combo = egui::ComboBox::from_id_salt("showcase").selected_text(words).width(170.0).truncate().show_ui(ui, |ui| {
                             if ui.selectable_label(now.is_none(), "None").clicked() {
                                 pick = Some(None);
                             }
@@ -1955,6 +1955,12 @@ impl App {
                                 }
                             }
                         });
+                        // A name cut short in the box shows whole on hover. (The room is the
+                        // box less its padding and its arrow, as a button lays them out.)
+                        let s = ui.spacing();
+                        let room = combo.response.rect.width() - 2.0 * s.button_padding.x - s.icon_width - s.icon_spacing;
+                        let wide = ui.painter().layout_no_wrap(words.to_owned(), egui::TextStyle::Button.resolve(ui.style()), egui::Color32::PLACEHOLDER).size().x > room + 1.0;
+                        crate::views::full_on_hover(ui, combo.response.rect, wide, words);
                     });
                 });
                 if let Some(pick) = pick {

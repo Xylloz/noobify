@@ -475,7 +475,10 @@ impl App {
                 // one name stay told apart.
                 let others: Vec<&str> = paths.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.as_str()).collect();
                 let path = crate::folders::shown_path(&paths[i], &others, words.width(), |s| painter.layout_no_wrap(s.to_owned(), font(11.5), p.dim).size().x);
-                crate::views::text_in(ui, Rect::from_min_size(pos2(words.left(), rect.center().y + 1.0), vec2(words.width(), 16.0)), &path, 11.5, p.dim);
+                let line = Rect::from_min_size(pos2(words.left(), rect.center().y + 1.0), vec2(words.width(), 16.0));
+                crate::views::text_in(ui, line, &path, 11.5, p.dim);
+                // (Shortened, the whole path shows on hover.)
+                crate::views::full_on_hover(ui, line, path != paths[i], &paths[i]);
             }
         });
         ui.add_space(8.0);
