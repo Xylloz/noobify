@@ -1508,6 +1508,12 @@ fn page_of(look: Look, found: Option<crate::api::Card>) -> Nav {
     }
 }
 
+/// Whether a page looked up for a click on the stats page (`visit`, `find`) is still
+/// wanted: Stats is on screen, in the same visit, and nothing was clicked since.
+pub(crate) fn still_wanted(nav: Option<&Nav>, now_visit: u64, now_find: u64, visit: u64, find: u64) -> bool {
+    matches!(nav, Some(Nav::Stats)) && visit == now_visit && find == now_find
+}
+
 /// The album `artist` put out as `album`: on Spotify when signed in to it, else in the
 /// open catalogue; as a search for both names finds it (see `catalog::meant_album`).
 fn album_named(api: &crate::api::Api, spotify: bool, artist: &str, album: &str) -> Option<crate::api::Card> {
@@ -1942,13 +1948,16 @@ impl App {
             Look::Album(_, album) => album.clone(),
         };
         self.toast = Some((std::time::Instant::now(), format!("Opening {what}")));
+        // Only the latest click, in this visit to the page, is gone to once found.
+        self.stats_find = self.stats_find.wrapping_add(1);
+        let (visit, find) = (self.visit, self.stats_find);
         let (tx, ctx, spotify) = (self.tx.clone(), ctx.clone(), !self.no_spotify);
         crate::pool::spawn(move || {
             let found = match &look {
                 Look::Artist(name) => crate::artist_named(&api, spotify, name),
                 Look::Album(artist, album) => album_named(&api, spotify, artist, album),
             };
-            let _ = tx.send(crate::Msg::StatsGo(page_of(look, found)));
+            let _ = tx.send(crate::Msg::StatsGo(visit, find, page_of(look, found)));
             ctx.request_repaint();
         });
     }
@@ -2344,7 +2353,7 @@ impl App {
             self.import_library(&ctx, None);
         }
         if let Some(span) = pick {
-            (self.stats_span, self.stats_day, self.stats_open) = (span, None, 0);
+            (self.stats_span, self.stats_day, self.stats_open, self.stats_jump) = (span, None, 0, false);
         }
         if let Some(bit) = flip {
             self.stats_more ^= bit;
@@ -2359,6 +2368,8 @@ impl App {
             Some(Todo::Day(day, up)) => {
                 self.stats_day = (up || self.stats_day != Some(day)).then_some(day);
                 self.stats_jump = up;
+                // (Drawn now, not at the next input, to open and scroll to it.)
+                ui.ctx().request_repaint();
             }
             Some(Todo::Open(which)) => self.stats_open = if self.stats_open == which { 0 } else { which },
             Some(Todo::Artist(name)) => self.stats_find(ui.ctx(), Look::Artist(name)),
@@ -2446,6 +2457,18 @@ mod tests {
         assert_eq!(compared_with(2), "vs the 3 months before");
         assert_eq!(compared_with(3), "vs the year before");
         assert!(!compared_with(4).contains("All time"));
+    }
+
+    /// A looked-up page opens only for the latest click, in the same visit to Stats,
+    /// while Stats is still on screen.
+    #[test]
+    fn a_looked_up_page_opens_only_for_the_latest_click_on_stats() {
+        let stats = Some(&Nav::Stats);
+        assert!(still_wanted(stats, 5, 2, 5, 2));
+        assert!(!still_wanted(stats, 6, 2, 5, 2), "left Stats and came back");
+        assert!(!still_wanted(stats, 5, 3, 5, 2), "another click since");
+        assert!(!still_wanted(Some(&Nav::Settings), 5, 2, 5, 2), "Stats left");
+        assert!(!still_wanted(None, 5, 2, 5, 2));
     }
 
     /// A ranked artist or album opens its own page when there is one, a search only
