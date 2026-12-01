@@ -7728,7 +7728,8 @@ impl crate::App {
                     ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
                 }
                 let wide = width >= 720.0;
-                let hero_w = if wide { (width * 0.38).clamp(260.0, 420.0) } else { width };
+                let bare = hero.as_ref().is_some_and(|h| self.radio_bare(h.kind, &h.card));
+                let hero_w = if wide { (width * 0.36).clamp(260.0, 380.0) } else { width };
                 let column = |ui: &mut Ui, act: &mut Option<Act>| {
                     if top.is_empty() {
                         return;
@@ -7747,7 +7748,10 @@ impl crate::App {
                     ui.horizontal_top(|ui| {
                         if let Some(h) = &hero {
                             ui.allocate_ui_with_layout(vec2(hero_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                                if let Some(a) = hero_card(ui, h, hero_w) {
+                                // (Headed as the songs beside it are, so the two line up.)
+                                ui.label(RichText::new("Top result").size(19.0).strong().family(theme::bold()));
+                                ui.add_space(4.0);
+                                if let Some(a) = hero_card(ui, h, hero_w, bare) {
                                     act = Some(a);
                                 }
                             });
@@ -7757,7 +7761,9 @@ impl crate::App {
                     });
                 } else {
                     if let Some(h) = &hero {
-                        if let Some(a) = hero_card(ui, h, hero_w) {
+                        ui.label(RichText::new("Top result").size(19.0).strong().family(theme::bold()));
+                        ui.add_space(4.0);
+                        if let Some(a) = hero_card(ui, h, hero_w, bare) {
                             act = Some(a);
                         }
                         ui.add_space(16.0);
@@ -7889,65 +7895,145 @@ impl crate::App {
     }
 }
 
-/// A search's top result, large: its picture, its name, what it is and whose, where it is
-/// from, and a button to play it (a song) or open it.
-fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32) -> Option<Act> {
+/// The top result card's padding, picture, play button and height: the picture, then
+/// the name, then a row with what it is, whose and where from beside the play button,
+/// all inside the padding.
+const HERO_PAD: f32 = 20.0;
+const HERO_ART: f32 = 96.0;
+const HERO_PLAY_D: f32 = 44.0;
+const HERO_TITLE_H: f32 = 32.0;
+const HERO_HEIGHT: f32 = 2.0 * HERO_PAD + HERO_ART + 14.0 + HERO_TITLE_H + 6.0 + HERO_PLAY_D;
+
+/// Where each part of the top result card goes (see `hero_layout`).
+#[derive(Clone, Copy, Debug)]
+struct HeroLayout {
+    art: Rect,
+    title: Rect,
+    meta: Rect,
+    play: Rect,
+}
+
+/// The top result card's parts in `rect` (`HERO_HEIGHT` tall): the picture at the top
+/// left, the name under it across the card, then the play button at the bottom right
+/// with the row of what it is to its left, clear of it. Pure, so the tests hold every
+/// part inside the card's padding at any width.
+fn hero_layout(rect: Rect) -> HeroLayout {
+    let inner = rect.shrink(HERO_PAD);
+    let art = Rect::from_min_size(inner.min, vec2(HERO_ART, HERO_ART));
+    let title = Rect::from_min_size(pos2(inner.left(), art.bottom() + 14.0), vec2(inner.width(), HERO_TITLE_H));
+    let play = Rect::from_min_size(pos2(inner.right() - HERO_PLAY_D, title.bottom() + 6.0), vec2(HERO_PLAY_D, HERO_PLAY_D));
+    let meta = Rect::from_min_max(pos2(inner.left(), play.center().y - 12.0), pos2((inner.right() - HERO_PLAY_D - 14.0).max(inner.left()), play.center().y + 12.0));
+    HeroLayout { art, title, meta, play }
+}
+
+/// A search's top result, large: its picture, its name, a row with what it is, whose
+/// and where it is from, and a round play button. A click on the button plays it; a
+/// click anywhere else opens its page (a song plays). Right-click: its radio.
+/// `bare`: the radio isn't offered for it (see `App::radio_bare`).
+fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act> {
     let p = pal();
-    const ART: f32 = 120.0;
-    let height = ART + 24.0 + 22.0 + 18.0 + 40.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, HERO_HEIGHT), Sense::click());
     let rect = snap(ui, rect);
-    let fill = if resp.hovered() { p.accent.gamma_multiply(0.18) } else { p.hover };
-    ui.painter().rect_filled(rect, 8.0, fill);
-    let inner = rect.shrink(16.0);
-    let art = Rect::from_min_size(inner.min, vec2(ART, ART));
+    let l = hero_layout(rect);
+    let hovered = resp.hovered();
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, 10.0, if hovered { p.accent.gamma_multiply(0.14) } else { p.hover });
+    painter.rect_stroke(rect, 10.0, Stroke::new(1.0, if hovered { p.accent.gamma_multiply(0.42) } else { Color32::from_white_alpha(20) }), egui::StrokeKind::Inside);
+    // The picture, ringed so a dark one doesn't melt into the card.
+    let round = if h.kind == Kind::Artist { HERO_ART / 2.0 } else { 6.0 };
     match (&h.card.art, h.kind) {
-        (None, Kind::Artist) => initial_disc(ui, art, &h.card.name),
-        (url, kind) => cover(ui, art, url.as_deref(), if kind == Kind::Artist { ART / 2.0 } else { 6.0 }, &h.card.name, kind),
+        (None, Kind::Artist) => initial_disc(ui, l.art, &h.card.name),
+        (url, kind) => cover(ui, l.art, url.as_deref(), round, &h.card.name, kind),
     }
-    let mut y = art.bottom() + 10.0;
-    text_in(ui, Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 28.0)), &h.card.name, 22.0, p.text);
-    y += 30.0;
+    if hovered {
+        painter.rect_filled(l.art, round, Color32::from_white_alpha(14));
+    }
+    painter.rect_stroke(l.art, round, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+    font_in(ui, l.title, &h.card.name, FontId::new(25.0, theme::bold()), p.text);
+    // What it is (a pill), whose, and where from, left to right, kept clear of the button.
     let what = match h.kind {
         Kind::Artist => "Artist",
         Kind::Album => "Album",
         Kind::Playlist => "Playlist",
         _ => "Song",
     };
-    let sub = h.card.sub.trim();
-    let line = if sub.is_empty() || sub == what || h.kind == Kind::Artist { what.to_owned() } else { format!("{what} \u{b7} {sub}") };
-    text_in(ui, Rect::from_min_size(pos2(inner.left(), y), vec2((inner.width() - 110.0).max(0.0), 18.0)), &line, 13.0, p.dim);
-    // Where it is from, small, on the right of the line.
-    if !h.place.is_empty() {
-        let colour = match h.place.as_str() {
-            "Spotify" => Color32::from_rgb(30, 215, 96),
-            "YouTube" => Color32::from_rgb(240, 84, 84),
-            "SoundCloud" => Color32::from_rgb(255, 119, 51),
-            "Catalogue" => p.accent,
-            _ => Color32::from_gray(150),
-        };
-        ui.painter().text(pos2(inner.right(), y + 9.0), Align2::RIGHT_CENTER, &h.place, FontId::proportional(11.0), colour);
+    let cy = l.meta.center().y;
+    let g = painter.layout_no_wrap(what.to_owned(), FontId::proportional(11.5), p.text);
+    let pill = Rect::from_min_size(pos2(l.meta.left(), cy - 10.0), vec2(g.size().x + 16.0, 20.0));
+    if pill.right() <= l.meta.right() {
+        painter.rect_filled(pill, 10.0, Color32::from_white_alpha(18));
+        painter.galley(pos2(pill.left() + 8.0, cy - g.size().y / 2.0), g, p.text);
     }
-    y += 26.0;
-    let button = Rect::from_min_size(pos2(inner.left(), y), vec2(if h.track.is_some() { 84.0 } else { 96.0 }, 32.0));
-    let label = if h.track.is_some() { "\u{25b6}  Play" } else { "Open" };
-    let b = ui.interact(button, ui.scope_id().with(("hero-button", &h.card.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    ui.painter().rect_filled(button, 16.0, if b.hovered() { p.accent } else { p.accent.gamma_multiply(0.85) });
-    ui.painter().text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), Color32::WHITE);
-    let play = |h: &crate::Hero| match &h.track {
-        Some(t) => Some(Act::PlaySongs(vec![t.clone()], 0)),
-        None => Some(Act::Open(nav_for(h.kind, &h.card))),
+    let mut x = pill.right() + 8.0;
+    let colour = match h.place.as_str() {
+        "Spotify" => Color32::from_rgb(30, 215, 96),
+        "YouTube" => Color32::from_rgb(240, 84, 84),
+        "SoundCloud" => Color32::from_rgb(255, 119, 51),
+        "Catalogue" => p.accent,
+        _ => Color32::from_gray(150),
     };
-    if b.clicked() {
-        return play(h);
+    let place_w = if h.place.is_empty() { 0.0 } else { 11.0 + painter.layout_no_wrap(h.place.clone(), FontId::proportional(11.5), colour).size().x };
+    let sub = h.card.sub.trim();
+    if !(sub.is_empty() || sub == what || h.kind == Kind::Artist) {
+        let line = format!("\u{b7} {sub}");
+        let natural = painter.layout_no_wrap(line.clone(), FontId::proportional(12.5), p.dim).size().x;
+        let room = (l.meta.right() - x - if place_w > 0.0 { place_w + 10.0 } else { 0.0 }).max(0.0);
+        let w = natural.min(room);
+        if w > 0.0 {
+            text_in(ui, Rect::from_min_size(pos2(x, l.meta.top()), vec2(w, l.meta.height())), &line, 12.5, p.dim);
+            x += w + 10.0;
+        }
     }
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        return match &h.track {
-            Some(_) => play(h),
-            None => Some(Act::Open(nav_for(h.kind, &h.card))),
-        };
+    if place_w > 0.0 && x + 11.0 < l.meta.right() {
+        painter.circle_filled(pos2(x + 2.5, cy), 2.5, colour);
+        text_in(ui, Rect::from_min_max(pos2(x + 11.0, l.meta.top()), pos2(l.meta.right(), l.meta.bottom())), &h.place, 11.5, colour);
     }
-    None
+    // The round play button, as on every card (see `card`), for what has songs to play.
+    let playable = h.track.is_some() || (!matches!(h.kind, Kind::Liked | Kind::Radio) && !h.card.id.starts_with("crates:"));
+    let offline = (h.kind == Kind::Radio || h.card.id.starts_with("crates:")) && !crate::net::up();
+    let mut act = None;
+    if playable && !offline {
+        let over = ui.rect_contains_pointer(l.play);
+        let c0 = l.play.center();
+        let r = HERO_PLAY_D / 2.0;
+        painter.circle_filled(c0 + vec2(0.0, 2.0), r, Color32::from_black_alpha(95));
+        painter.circle_filled(c0, if over { r } else { r - 1.0 }, if over { p.accent } else { p.accent.gamma_multiply(0.92) });
+        let tip = [c0 + vec2(-6.0, -10.0), c0 + vec2(-6.0, 10.0), c0 + vec2(10.5, 0.0)];
+        painter.add(egui::Shape::convex_polygon(tip.to_vec(), Color32::from_gray(12), Stroke::NONE));
+        if over {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if resp.clicked() {
+                act = Some(match &h.track {
+                    Some(t) => Act::PlaySongs(vec![t.clone()], 0),
+                    None => Act::PlayCard(h.kind, h.card.clone()),
+                });
+            }
+        }
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if act.is_none() && resp.clicked() {
+        act = Some(match &h.track {
+            Some(t) => Act::PlaySongs(vec![t.clone()], 0),
+            None => Act::Open(nav_for(h.kind, &h.card)),
+        });
+    }
+    if act.is_none() && hovered && matches!(h.kind, Kind::Album | Kind::Artist) && h.track.is_none() {
+        act = Some(Act::Warm(nav_for(h.kind, &h.card)));
+    }
+    if h.track.is_none() {
+        let radio = crate::cards::menu(h.kind, &crate::cards::Place { bare, ..Default::default() });
+        if !radio.is_empty() {
+            resp.context_menu(|ui| {
+                for a in &radio {
+                    if crate::cards::item(ui, *a).clicked() {
+                        act = crate::list_radio(h.kind, &h.card, None).map(|r| Act::Open(Nav::Radio(r)));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    }
+    act
 }
 
 /// The few songs beside a search's top result: each with its cover, title, artist,
@@ -10363,4 +10449,29 @@ fn share_is_on_lists_and_says_what_was_left_out() {
     assert!(share_said("Friday", &Shared::Link(l, 1)).1.contains("1 song from your own files was left out"));
     let (link, said) = share_said("Mine", &Shared::OnlyOwn);
     assert!(link.is_none() && said.contains("aren't uploaded as links"));
+}
+
+#[cfg(test)]
+mod hero_layout_tests {
+    use super::{HERO_HEIGHT, HERO_PAD, hero_layout};
+    use eframe::egui::{Rect, pos2, vec2};
+
+    /// Every part of the top result card is inside its padding, whatever its width, and
+    /// the play button overlaps none of the rest.
+    #[test]
+    fn hero_card_parts_stay_inside_and_clear_of_the_play_button() {
+        for width in [260.0, 320.0, 380.0, 420.0] {
+            let card = Rect::from_min_size(pos2(40.0, 300.0), vec2(width, HERO_HEIGHT));
+            let l = hero_layout(card);
+            let inside = card.shrink(HERO_PAD - 0.5);
+            for (name, r) in [("art", l.art), ("title", l.title), ("meta", l.meta), ("play", l.play)] {
+                assert!(inside.contains_rect(r), "{name} {r:?} outside {inside:?} at {width}");
+                assert!(r.width() > 0.0 && r.height() > 0.0, "{name} empty at {width}");
+            }
+            for (name, r) in [("art", l.art), ("title", l.title), ("meta", l.meta)] {
+                assert!(!l.play.intersects(r), "play overlaps {name} at {width}");
+            }
+            assert!(l.title.top() >= l.art.bottom() && l.meta.top() >= l.title.bottom());
+        }
+    }
 }
