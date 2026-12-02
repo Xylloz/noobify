@@ -4805,11 +4805,18 @@ impl App {
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
         // The cover and the words under it come first: in a short window it gives way
         // to them, and is left out when too little is left (see `now_viz_fit`).
+        // Beside the lyrics the video takes the share of the width it was dragged to.
+        // Theater gives it more: the share dragged to, and a fifth more of the width.
+        let bump = if theater { 0.2 } else { 0.0 };
+        let share = (self.video_share + bump).clamp(0.3, 0.8);
         let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF {
             0.0
         } else {
-            let text_h = now_text_h(false, !has_words as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize);
-            now_viz_fit(full.height(), has_words, now_art_least(wide, has_words, has_words && full.width() < 620.0), text_h)
+            let fact_lines = !has_words as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
+            let stacked = has_words && full.width() < 620.0;
+            // (The tallest the picture could be with no visualiser at all.)
+            let most = if stacked { 0.0 } else { now_layout(Rect::from_min_max(full.min + vec2(0.0, NOW_SWITCHES), full.max), wide, has_words, false, share, fact_lines).art.height() };
+            now_viz_fit(full.height(), has_words, now_art_least(wide, has_words, stacked), now_text_h(false, fact_lines), most)
         };
         let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { NOW_VIZ_GAP } else { 0.0 }));
         // Room above the cover and lyrics for their switches (Lyrics, Video, the look).
@@ -4825,10 +4832,6 @@ impl App {
         // Right-click the picture or the title for everything that can be done with it.
         let liked = self.is_liked(&t.uri);
         let mut song_pick = None;
-        // Beside the lyrics the video takes the share of the width it was dragged to.
-        // Theater gives it more: the share dragged to, and a fifth more of the width.
-        let bump = if theater { 0.2 } else { 0.0 };
-        let share = (self.video_share + bump).clamp(0.3, 0.8);
         // Where the picture, its words and the lyrics go (see `now_layout`).
         let NowLayout { side, art, info, text, lyrics: words_area, stacked } = now_layout(top, wide, has_words, theater, share, fact_lines);
         // The switches always sit top right, in the room kept for them: the same place
@@ -7441,13 +7444,28 @@ const NOW_VIZ_GAP: f32 = 18.0;
 /// Shorter than this, Now Playing's visualiser is left out.
 const NOW_VIZ_LEAST: f32 = 56.0;
 
+/// The height of Now Playing's room in the usual window (1280 by 800 at the usual
+/// size, library folded, queue shut).
+const NOW_USUAL_H: f32 = 588.0;
+
 /// How tall Now Playing's visualiser is in `full_h` of room when the cover (never
 /// shorter than `least_art`) and the `text_h` of words under it come first: as
 /// `now_viz_height`, less whatever they need in a short window, and none at all once
 /// too little is left for it.
-fn now_viz_fit(full_h: f32, has_words: bool, least_art: f32, text_h: f32) -> f32 {
+///
+/// In a page shorter than the usual one (a larger interface size, a maximised window
+/// on a small screen) it also gives way so the picture keeps the share of the page
+/// it has in the usual window, at most half: no more than `most_art`, the tallest the
+/// page's width lets the picture be (0 where it can't grow, stacked). From the usual
+/// page up it is as tall as ever.
+fn now_viz_fit(full_h: f32, has_words: bool, least_art: f32, text_h: f32, most_art: f32) -> f32 {
     let room = (full_h - NOW_SWITCHES - NOW_VIZ_GAP - (least_art + text_h)).max(0.0);
-    let tall = now_viz_height(full_h, has_words).min(room);
+    let mut tall = now_viz_height(full_h, has_words).min(room);
+    if full_h < NOW_USUAL_H {
+        let usual = NOW_USUAL_H - NOW_SWITCHES - NOW_VIZ_GAP - now_viz_height(NOW_USUAL_H, has_words) - text_h;
+        let keep = (full_h * (usual / NOW_USUAL_H).min(0.5)).min(most_art);
+        tall = tall.min((full_h - NOW_SWITCHES - NOW_VIZ_GAP - text_h - keep).max(0.0));
+    }
     if tall < NOW_VIZ_LEAST { 0.0 } else { tall }
 }
 
@@ -11650,7 +11668,7 @@ fn now_playing_s_visualiser_gives_way_to_the_cover_and_its_words() {
             let text_h = now_text_h(false, fact_lines);
             for full_h in 150..=1400 {
                 let full_h = full_h as f32;
-                let tall = now_viz_fit(full_h, has_words, least, text_h);
+                let tall = now_viz_fit(full_h, has_words, least, text_h, f32::INFINITY);
                 let said = format!("{wide} {has_words} {stacked} {fact_lines} {full_h}");
                 assert!(tall == 0.0 || tall >= NOW_VIZ_LEAST, "{said}");
                 assert!(tall <= now_viz_height(full_h, has_words), "{said}");
@@ -11658,19 +11676,49 @@ fn now_playing_s_visualiser_gives_way_to_the_cover_and_its_words() {
                 if tall > 0.0 {
                     assert!(full_h - tall - NOW_VIZ_GAP - NOW_SWITCHES >= least + text_h - 1e-3, "{said}");
                 }
-                if full_h >= 620.0 {
+                // From the usual page up, as tall as ever, whatever the picture's room.
+                if full_h >= NOW_USUAL_H {
                     assert_eq!(tall, now_viz_height(full_h, has_words), "{said}");
                 }
+                // Below it, the picture keeps the share of the page it has there, at
+                // most half, wherever the visualiser is drawn; where the width holds the
+                // picture back, nothing is given way for it.
+                if tall > 0.0 && full_h < NOW_USUAL_H {
+                    let usual = (NOW_USUAL_H - NOW_SWITCHES - NOW_VIZ_GAP - now_viz_height(NOW_USUAL_H, has_words) - text_h) / NOW_USUAL_H;
+                    assert!(full_h - tall - NOW_VIZ_GAP - NOW_SWITCHES - text_h >= full_h * usual.min(0.5) - 1e-3, "{said}");
+                }
+                let held = now_viz_fit(full_h, has_words, least, text_h, least);
+                assert_eq!(held, { let t = now_viz_height(full_h, has_words).min((full_h - NOW_SWITCHES - NOW_VIZ_GAP - least - text_h).max(0.0)); if t < NOW_VIZ_LEAST { 0.0 } else { t } }, "{said}");
             }
         }
     }
     // About the page's room in a window at its least height (540 points): the plain
-    // height would leave the cover and its words short; fitted, it is shorter.
+    // height would leave the cover and its words short; fitted, it is shorter. (With
+    // the cover held to its least by the width.)
     let (full_h, text_h) = (344.0, now_text_h(false, 1));
     assert!(full_h - now_viz_height(full_h, false) - NOW_VIZ_GAP - NOW_SWITCHES < 90.0 + text_h);
-    assert_eq!(now_viz_fit(full_h, false, 90.0, text_h), 97.0);
+    assert_eq!(now_viz_fit(full_h, false, 90.0, text_h, 90.0), 97.0);
+    // With the width to grow, the cover keeps its share of the page (43% without
+    // lyrics and a line of facts) and the visualiser, with too little left, steps out.
+    assert_eq!(now_viz_fit(full_h, false, 90.0, text_h, 460.0), 0.0);
     // With less room still, it is left out rather than squeezed under its least.
-    assert_eq!(now_viz_fit(290.0, false, 90.0, text_h), 0.0);
+    assert_eq!(now_viz_fit(290.0, false, 90.0, text_h, 90.0), 0.0);
+    // The usual window at Larger (a 403-point room): beside lyrics the cover was 160
+    // points over a 105-point visualiser; now it keeps half the page, 201.5 points,
+    // over a 63.5-point one.
+    let (full_h, text_h) = (403.0, now_text_h(false, 0));
+    let tall = now_viz_fit(full_h, true, 110.0, text_h, 520.0);
+    assert!((tall - 63.5).abs() < 1e-3, "{tall}");
+    assert!((full_h - tall - NOW_VIZ_GAP - NOW_SWITCHES - text_h - full_h / 2.0).abs() < 1e-3);
+    // And in the usual window, in every layout and with any lines of facts, nothing
+    // moves.
+    for has_words in [false, true] {
+        for fact_lines in 0..=3 {
+            for most in [0.0, 297.0, 520.0, f32::INFINITY] {
+                assert_eq!(now_viz_fit(NOW_USUAL_H, has_words, 90.0, now_text_h(false, fact_lines), most), now_viz_height(NOW_USUAL_H, has_words));
+            }
+        }
+    }
 }
 
 /// The lyrics come out the size they always were in JetBrains Mono, and about as wide
