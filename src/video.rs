@@ -868,13 +868,15 @@ fn fetch_sound(id: &str) -> Result<Option<Vec<f32>>, ()> {
         return Ok(None);
     }
     let file = Temp(folder.join(format!("{id}.sound")));
-    let Ok(fetched) = crate::procs::output_within(crate::youtube::yt_dlp(&pass)
+    // (Let go of at once should YouTube start refusing this computer meanwhile: nothing
+    // more is asked of it then, see `limits`.)
+    let Ok(fetched) = crate::procs::output_unless(crate::youtube::yt_dlp(&pass)
         .args(["--no-js-runtimes", "--no-warnings", "--quiet", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate"])
         .args(["--print", "%(formats.:.{height,vcodec,vbr})j", "-f", "worstaudio[acodec=opus][protocol^=http]/worstaudio[acodec^=mp4a.40.2][protocol^=http]/bestaudio[protocol^=http]/worstaudio/bestaudio/worst", "-o"])
         .arg(&file.0)
         .arg("--")
         .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .stderr(Stdio::piped()), std::time::Duration::from_secs(90))
+        .stderr(Stdio::piped()), std::time::Duration::from_secs(90), &crate::youtube::refused)
     else {
         return Ok(None);
     };

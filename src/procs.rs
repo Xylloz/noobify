@@ -123,6 +123,12 @@ fn descendants(root: u32) -> Vec<u32> {
 /// within `limit`: one that hangs (YouTube holding a request open without answering)
 /// is ended, with everything it started, rather than waited on for good.
 pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> std::io::Result<std::process::Output> {
+    output_unless(cmd, limit, &|| false)
+}
+
+/// `output_within`, ended early too (with everything it started) once `stop` says so:
+/// what it was asked for is no longer wanted, or may no longer be asked.
+pub fn output_unless(cmd: &mut Command, limit: std::time::Duration, stop: &dyn Fn() -> bool) -> std::io::Result<std::process::Output> {
     use std::io::Read;
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
@@ -144,7 +150,7 @@ pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> std::io::
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if begun.elapsed() > limit {
+        if begun.elapsed() > limit || stop() {
             kill(&mut child);
             let _ = child.wait();
             break None;

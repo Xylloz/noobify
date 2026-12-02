@@ -16,6 +16,8 @@ mod blend;
 mod e2e;
 #[cfg(feature = "e2e")]
 mod coldstart;
+#[cfg(feature = "e2e")]
+mod ratelimit_e2e;
 mod profile;
 mod link;
 mod share;
@@ -3634,7 +3636,9 @@ impl App {
         }
         let words = words.clone();
         self.typed = None;
-        if words.chars().count() < 3 || pasted(&words).is_some() || self.demo {
+        // (Nor while YouTube refuses this computer: the search asked ahead would only be
+        // turned away at its gate, a handful of times per pause in the typing.)
+        if words.chars().count() < 3 || pasted(&words).is_some() || self.demo || youtube::refused() {
             return;
         }
         jobs::later(jobs::Pri::Soon, {
@@ -4693,7 +4697,8 @@ impl App {
             return;
         }
         let was = said.map_or(youtube::Pace::Calm, |(p, _)| p);
-        let now = if youtube::refused() { youtube::Pace::Calm } else { youtube::pace() };
+        // (Nor just after "YouTube is back": the asks counted are from before the hold.)
+        let now = if youtube::refused() || limits::YOUTUBE.back_within(30) { youtube::Pace::Calm } else { youtube::pace() };
         // "Changing songs quickly" only when songs are being started quickly: not after
         // opening pages (an artist's or an album's asks YouTube too) or a search.
         let skipping = crate::player::starts_within(Duration::from_secs(60)) >= 4;
@@ -4721,6 +4726,19 @@ impl App {
             }
             let words = if held { format!("{}. Songs on this PC, and stand-ins from elsewhere, still play.", limits::words(service, limits::YOUTUBE.minutes())) } else { format!("{}.", limits::back_words(service)) };
             self.say(words, None);
+            // Back: a song stopped on YouTube's limit no longer says so (clicked again,
+            // it comes from YouTube as usual).
+            if !held && let Some(p) = &self.player {
+                let mut s = p.state.locked();
+                if s.failed && s.error.as_deref().is_some_and(|e| limits::is_limit_words(e, "YouTube") || e == youtube::NO_SOUND_COPY) {
+                    (s.failed, s.error) = (false, None);
+                }
+            }
+        }
+        // What the player has to tell of the song playing (SoundCloud's closest take
+        // standing in for one it has no copy of), said once.
+        for words in youtube::notices() {
+            self.say(words.to_owned(), None);
         }
         // What the listener's "Try now" found, said once. (Its being back is said above.)
         static CHECKED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
@@ -5444,6 +5462,9 @@ impl App {
     /// Shows a message for a few seconds, with what it can take back.
     fn say(&mut self, text: String, undo: Option<Undo>) {
         let now = Instant::now();
+        // (What the window says, for the e2e tests to see it reach the screen.)
+        #[cfg(feature = "e2e")]
+        e2e::shown("toast", &text);
         self.toast = Some((now, text));
         self.undo = undo.map(|u| (now, u));
     }

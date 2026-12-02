@@ -575,6 +575,13 @@ fn run() {
                     }
                     continue;
                 }
+                // The rate-limit stress test's lines (see `ratelimit_e2e`).
+                if let Some(done) = crate::ratelimit_e2e::line(what, rest, &player) {
+                    if let Err(why) = done {
+                        said(&format!("! {why}"));
+                    }
+                    continue;
+                }
                 let done = match what {
                     "name" => {
                         crate::along::set_me(rest);

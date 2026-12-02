@@ -366,11 +366,21 @@ pub fn loopback(host: &str) -> bool {
     h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own thread taken as a sealed run (see `sealed`), for the code it calls.
+    pub(crate) static SEALED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether this is a test run (`--offscreen`) that may not reach YouTube, SoundCloud
 /// and the rest: none may unless started with `--net`, so tests and screenshots never
 /// spend the PC's standing with them (one refused test run limits the player too).
 /// Sealed runs refuse quietly: they don't say they are offline.
 pub(crate) fn sealed() -> bool {
+    #[cfg(test)]
+    if SEALED_HERE.with(|s| s.get()) {
+        return true;
+    }
     static SEALED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SEALED.get_or_init(|| crate::offscreen() && !crate::args::all().any(|a| a == "--net"))
 }

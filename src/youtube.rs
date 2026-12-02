@@ -38,6 +38,10 @@ fn exe_name(name: &str) -> String {
 /// a few weeks old stops working. Asked at most every three days, in the background.
 /// A copy the user installed themselves (winget, PATH) is theirs to update.
 pub fn keep_current() {
+    // (Not in a test run, nor offline: it would ask GitHub, and a test asks no one.)
+    if crate::net::sealed() || !crate::net::up() || crate::offscreen() {
+        return;
+    }
     let Some(own) = own_tools().map(|d| d.join(exe_name("yt-dlp"))).filter(|exe| exe.exists()) else { return };
     let stamp = config::dir().join("tools-checked");
     let recent = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3 * 86_400));
@@ -317,6 +321,11 @@ pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str
     kept_anew(name, empty, make)
 }
 
+/// What `kept` has for `name`, however old, without asking anyone.
+fn kept_only<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()).map(|(_, known)| known)
+}
+
 /// The kept answers being asked for now, by file (see `kept`).
 static ASKING: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 static ASKED_NOW: std::sync::Condvar = std::sync::Condvar::new();
@@ -554,23 +563,123 @@ fn sound_api_tracks(v: &Value) -> (Vec<(Track, u64)>, Vec<(String, bool)>) {
         if !open {
             continue;
         }
-        // Covers come as "-large" (100 px); the same address names other sizes.
-        let art = t["artwork_url"].as_str().or(t["user"]["avatar_url"].as_str()).filter(|u| u.contains("-large."));
-        let sized = |size: &str| art.map(|u| u.replace("-large.", &format!("-{size}.")));
-        let track = Track {
-            uri: format!("soundcloud:{id}"),
-            name: text(&t["title"]),
-            artists: text(&t["user"]["username"]),
-            channel: t["user"]["permalink_url"].as_str().filter(|u| u.contains("//soundcloud.com/")).unwrap_or_default().to_owned(),
-            album: "SoundCloud".into(),
-            art: sized("t300x300"),
-            art_big: sized("t500x500"),
-            duration_ms: t["duration"].as_u64().unwrap_or(0) as u32,
-            ..Default::default()
-        };
-        found.push((track, t["playback_count"].as_u64().unwrap_or(0)));
+        found.push((sound_api_track(t, &id), t["playback_count"].as_u64().unwrap_or(0)));
     }
     (found, answers)
+}
+
+/// One track of an API answer, as a song.
+fn sound_api_track(t: &Value, id: &str) -> Track {
+    // Covers come as "-large" (100 px); the same address names other sizes.
+    let art = t["artwork_url"].as_str().or(t["user"]["avatar_url"].as_str()).filter(|u| u.contains("-large."));
+    let sized = |size: &str| art.map(|u| u.replace("-large.", &format!("-{size}.")));
+    Track {
+        uri: format!("soundcloud:{id}"),
+        name: text(&t["title"]),
+        artists: text(&t["user"]["username"]),
+        channel: t["user"]["permalink_url"].as_str().filter(|u| u.contains("//soundcloud.com/")).unwrap_or_default().to_owned(),
+        album: "SoundCloud".into(),
+        art: sized("t300x300"),
+        art_big: sized("t500x500"),
+        duration_ms: t["duration"].as_u64().unwrap_or(0) as u32,
+        ..Default::default()
+    }
+}
+
+/// A SoundCloud track found for a song another service has (see `standin::sound_ranked`),
+/// with what its answer says of who put it up and what it is: the most telling of
+/// whether it is the record itself, its artist's or label's own, or a fan's copy, a
+/// cover or a remix. Kept with the search for a few hours, never on the song.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SoundCandidate {
+    pub track: Track,
+    pub plays: u64,
+    /// The uploader is verified by SoundCloud (an artist's or label's own account).
+    pub verified: bool,
+    pub followers: u64,
+    /// The uploader's name in its links ("theweeknd").
+    pub permalink: String,
+    /// The label, as it says (`label_name`, and the publisher's line).
+    pub label: String,
+    /// The publisher's own artist and release title, when it says.
+    pub pub_artist: String,
+    pub pub_title: String,
+    /// Said explicit (`Some(true)`) or not (`Some(false)`), when the publisher says.
+    pub explicit: Option<bool>,
+    /// The publisher gave the recording's ISRC: a release, not an upload.
+    pub has_isrc: bool,
+    /// Its tags and its genre, lower case.
+    pub tags: String,
+    /// The start of its description, lower case ("original by ...").
+    pub about: String,
+    /// Only SoundCloud Go+'s preview (30 seconds) can be played, or it is locked.
+    pub preview: bool,
+}
+
+/// What an API answer's track says of itself (see `SoundCandidate`).
+fn sound_candidate(t: &Value) -> Option<SoundCandidate> {
+    let id = t["id"].as_u64()?.to_string();
+    let duration = t["duration"].as_u64().unwrap_or(0);
+    let codes: Vec<&Value> = t["media"]["transcodings"].as_array().into_iter().flatten().collect();
+    let whole_stream = codes.iter().any(|c| !c["snipped"].as_bool().unwrap_or(false) && matches!(c["format"]["protocol"].as_str(), Some("hls" | "progressive")));
+    let policy = t["policy"].as_str().unwrap_or_default();
+    // Go+ (a subscriber's) track: its stream is the 30 s preview, however it is said.
+    let preview = matches!(policy, "BLOCK" | "SNIP")
+        || !whole_stream
+        || t["full_duration"].as_u64().is_some_and(|full| full > duration + 5_000)
+        || t["monetization_model"].as_str() == Some("SUB_HIGH_TIER") && !whole_stream;
+    let user = &t["user"];
+    let p = &t["publisher_metadata"];
+    let label = [text(&t["label_name"]), text(&p["p_line"]), text(&p["c_line"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let about: String = text(&t["description"]).chars().take(240).collect::<String>().to_lowercase();
+    let tags = format!("{} {}", text(&t["tag_list"]), text(&t["genre"])).to_lowercase();
+    Some(SoundCandidate {
+        track: sound_api_track(t, &id),
+        plays: t["playback_count"].as_u64().unwrap_or(0),
+        verified: user["verified"].as_bool().unwrap_or(false) || user["badges"]["verified"].as_bool().unwrap_or(false),
+        followers: user["followers_count"].as_u64().unwrap_or(0),
+        permalink: text(&user["permalink"]),
+        label,
+        pub_artist: text(&p["artist"]),
+        pub_title: text(&p["release_title"]),
+        explicit: p["explicit"].as_bool(),
+        has_isrc: p["isrc"].as_str().is_some_and(|s| !s.trim().is_empty()),
+        tags,
+        about,
+        preview,
+    })
+}
+
+/// SoundCloud's tracks for a search, as `SoundCandidate`s (previews among them, marked):
+/// what a stand-in is chosen from. Its API alone says who put a track up; when it can't
+/// be reached, yt-dlp's search stands in, with nothing but the title, uploader and length.
+/// Kept a few hours, as searches are.
+pub(crate) fn sound_candidates(query: &str, count: usize) -> Vec<SoundCandidate> {
+    // (The e2e rate-limit stress test's own SoundCloud, sent from a file.)
+    #[cfg(feature = "e2e")]
+    if let Some(pool) = crate::ratelimit_e2e::sound_pool(query) {
+        let found: Vec<SoundCandidate> = pool.iter().filter_map(sound_candidate).collect();
+        note_sound(&found.iter().map(|c| (c.track.uri.trim_start_matches("soundcloud:").to_owned(), !c.preview)).collect::<Vec<_>>());
+        return found;
+    }
+    kept(&format!("candidates {count} {query}"), 6, Vec::is_empty, || {
+        match sound_api(&format!("search/tracks?q={}&limit={count}", crate::api::encode(query))) {
+            Ok(v) => {
+                let (_, mut answers) = sound_api_tracks(&v);
+                let found: Vec<SoundCandidate> = v["collection"].as_array().into_iter().flatten().filter_map(sound_candidate).collect();
+                // (A preview by any of its signs is noted as one, so it is never asked about.)
+                for (id, open) in &mut answers {
+                    if found.iter().any(|c| c.preview && c.track.uri.strip_prefix("soundcloud:") == Some(id.as_str())) {
+                        *open = false;
+                    }
+                }
+                note_sound(&answers);
+                save_sound_pages();
+                found
+            }
+            Err(_) => sound_search(query, count).into_iter().map(|(track, plays)| SoundCandidate { track, plays, ..Default::default() }).collect(),
+        }
+    })
 }
 
 /// Full details of these SoundCloud pages, a few yt-dlp at a time (it takes about a
@@ -1267,9 +1376,17 @@ fn fill_lengths(tracks: &mut [Track]) {
         .map(|chunk| {
             asked("lengths");
             let urls: Vec<String> = chunk.iter().map(|id| watch_url(id)).collect();
+            let chunk = chunk.to_vec();
             crate::pool::spawn(move || {
-                let out = crate::procs::output_within(yt_dlp(&pass).args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).arg("--").args(urls), Duration::from_secs(60));
-                String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned()
+                let Ok(out) = crate::procs::output_within(yt_dlp(&pass).args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).arg("--").args(urls), Duration::from_secs(60)) else { return String::new() };
+                // (A refusal of the computer here closes the gate, as anywhere: each
+                // video's error is said of it, see `saw_error`.)
+                let errors = String::from_utf8_lossy(&out.stderr);
+                for error in errors.lines().filter(|l| l.contains("ERROR")) {
+                    let id = chunk.iter().find(|id| error.contains(id.as_str())).map_or("", String::as_str);
+                    saw_error(&pass, id, error);
+                }
+                String::from_utf8_lossy(&out.stdout).into_owned()
             })
         })
         .collect();
@@ -2223,8 +2340,8 @@ enum NotAsked {
 pub(crate) static SENT: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
 
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output, with
-/// the pass it was asked with and the service that is: through the gate, or the
-/// listener's own `turn` while it is shut (see `limits::Limiter::try_for_listener`).
+/// the pass it was asked with and the service that is (through its gate: nothing is
+/// asked of a service while it limits noobify).
 ///
 /// The pass is the service's that is actually asked. A song matched by search is
 /// YouTube's to look for (its gate first, as ever), but the upload that fits it best
@@ -2233,12 +2350,9 @@ pub(crate) static SENT: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new
 /// is held against SoundCloud and never against YouTube, and SoundCloud is left alone
 /// while it limits noobify. `sounds`: the SoundCloud uploads asked for this song
 /// already, each asked once.
-fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>, turn: Option<crate::limits::Pass>, sounds: &mut Vec<String>) -> Result<(Child, crate::limits::Pass, &'static crate::limits::Limiter), NotAsked> {
+fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>, sounds: &mut Vec<String>) -> Result<(Child, crate::limits::Pass, &'static crate::limits::Limiter), NotAsked> {
     let mut of = service_of(source);
-    let mut pass = match turn {
-        Some(turn) => turn,
-        None => of.gate().map_err(|no| NotAsked::Why(no.to_string()))?,
-    };
+    let mut pass = of.gate().map_err(|no| NotAsked::Why(no.to_string()))?;
     let base = bank().join(key_of(source));
     // (Which upload it settled on is noted beside the song, or, for the copy that will
     // take a stand-in's place, beside that copy: see `swap_in`.)
@@ -2320,9 +2434,11 @@ pub struct Cache {
     /// `promote`): it never waits behind background work, skips the pause between
     /// tries, and is tried only while there is time left (`deadline`).
     playing: AtomicBool,
-    /// The listener started that song themselves: their one go of their own while
-    /// YouTube limits noobify (see `limits::Limiter::try_for_listener`).
+    /// The listener started that song themselves (clicked, skipped to).
     listener: AtomicBool,
+    /// What came is the closest take SoundCloud had, not the record (see
+    /// `standin::sound_stand_ins_now`): played this once, never kept as the song's.
+    guess: AtomicBool,
     /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
     /// try is begun that couldn't end before then, so a song that can't be had says why
     /// rather than being cut off by the player's timeout.
@@ -2561,7 +2677,7 @@ const PROBE_VIDEO: &str = "jNQXAC9IVRw";
 /// Sent only by the limiter, once a hold is over, or by the listener's "Try now".
 pub(crate) fn probe(pass: &crate::limits::Pass) -> crate::limits::Probe {
     use crate::limits::Probe;
-    if cfg!(test) {
+    if cfg!(test) || crate::net::sealed() {
         return Probe::NoAnswer;
     }
     asked("probe");
@@ -2612,6 +2728,8 @@ pub(crate) fn sound_probe(_: &crate::limits::Pass) -> crate::limits::Probe {
 pub(crate) fn lifted() {
     crate::standin::lifted();
     STAND_IN_FOR.lock().unwrap().clear();
+    // (What wanted a sign-in while it refused this computer is asked again as usual.)
+    GATED.lock().unwrap().clear();
     tidy_stand_ins();
     crate::downloads::lifted();
 }
@@ -2779,10 +2897,11 @@ fn refusal_of(error: &str) -> Option<crate::limits::Why> {
 static GONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Whether asking for this video again is no use: YouTube wanted a sign-in for it
-/// lately, or said it is gone.
+/// lately (the last ten minutes, as `note_refusal` counts them), or said it is gone.
 fn gated(source: &Source) -> bool {
     let Source::Video(id, _) = source else { return false };
-    GATED.lock().unwrap().iter().any(|(g, _)| g == id) || GONE.lock().unwrap().contains(id)
+    let now = crate::now_secs();
+    GATED.lock().unwrap().iter().any(|(g, at)| g == id && now.saturating_sub(*at) < 600) || GONE.lock().unwrap().contains(id)
 }
 
 /// Why a song from YouTube is taking long to start, for the player bar to say while
@@ -3283,6 +3402,35 @@ pub fn fetch_for_saving(track: &Track) {
     if let Some(source) = source_for(track, true) {
         ensure(source);
     }
+}
+
+/// A song put in the bank whole from `wav`, as if it had come before, for the e2e
+/// rate-limit stress test (songs that play while YouTube refuses this PC).
+#[cfg(feature = "e2e")]
+pub fn e2e_bank(track: &Track, wav: &std::path::Path) -> Result<(), String> {
+    let source = source_for(track, true).ok_or_else(|| format!("no source for {}", track.uri))?;
+    let key = key_of(&source);
+    let base = bank().join(&key);
+    std::fs::create_dir_all(bank()).map_err(|e| e.to_string())?;
+    std::fs::copy(wav, base.with_extension("audio")).map_err(|e| e.to_string())?;
+    crate::config::save(base.with_extension("ok"), b"").map_err(|e| e.to_string())?;
+    banked(|set| set.insert(key));
+    Ok(())
+}
+
+/// How many videos YouTube wanted a sign-in for are still held against them (see
+/// `gated`), for the e2e rate-limit stress test.
+#[cfg(feature = "e2e")]
+pub fn gated_count() -> usize {
+    let now = crate::now_secs();
+    GATED.lock().unwrap().iter().filter(|(_, at)| now.saturating_sub(*at) < 600).count()
+}
+
+/// Whether a SoundCloud upload is kept as this search's match for the month (see
+/// `searched`), for the e2e rate-limit stress test.
+#[cfg(feature = "e2e")]
+pub fn match3_soundcloud(query: &str, secs: u32) -> bool {
+    kept_only::<Vec<String>>(&format!("match3 {query} {secs}")).is_some_and(|ids| ids.iter().any(|id| is_sound(id)))
 }
 
 /// How many of these songs `ensure_for` was asked for (a download begun, or joined),
@@ -3979,7 +4127,14 @@ fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
 fn searched(query: &str, secs: u32) -> Vec<String> {
     // ("match3": since only YouTube's own search is asked, not YouTube Music's, and a
     // "- Topic" channel counts as the label's only when it is named for the artist.)
-    kept(&format!("match3 {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
+    let name = format!("match3 {query} {secs}");
+    // While YouTube refuses this computer only what was found before is had: nothing
+    // is asked, and nothing found meanwhile (SoundCloud's alone, YouTube unasked) is
+    // kept for the month as the song's match.
+    if refused() {
+        return kept_only(&name).unwrap_or_default();
+    }
+    kept(&name, 720, |ids: &Vec<String>| ids.is_empty() || refused(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
         // (YouTube's uploads hold the label's own, "Artist - Topic", among them.)
         let found = candidates(query);
@@ -4002,13 +4157,13 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
     })
 }
 
-/// SoundCloud's free-to-play uploads of a song, each with how well it fits, best first.
+/// SoundCloud's free-to-play uploads that are the record itself, each with how well it
+/// fits, best first: measured as its stand-ins are (see `standin::rank_sound`), never a
+/// cover, a remix or a Go+ preview, and the artist's own before a fan's copy.
 fn sound_fits(query: &str, artist: &str, title: &str, secs: u32) -> Vec<(f32, String)> {
-    let sounds: Vec<(f32, Track)> = sound_search(query, 10).into_iter().filter_map(|(t, plays)| Some((fit_of(artist, title, secs, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64)?, t))).collect();
-    let free = sound_playable(sounds.iter().map(|(_, t)| t.clone()).collect());
-    let mut fits: Vec<(f32, String)> = sounds.into_iter().filter(|(_, t)| free.iter().any(|f| f.uri == t.uri)).map(|(fit, t)| (fit, t.uri)).collect();
-    fits.sort_by(|a, b| b.0.total_cmp(&a.0));
-    fits
+    let _ = query;
+    let song = Track { name: title.to_owned(), artists: artist.to_owned(), duration_ms: secs * 1000, ..Default::default() };
+    crate::standin::sound_ranked(&song, &|q| sound_candidates(q, 25)).studio.into_iter().map(|p| (p.score, p.uri)).collect()
 }
 
 fn track_id(v: &Value) -> Option<String> {
@@ -4039,10 +4194,10 @@ fn file_why(size: Option<u64>) -> String {
 
 /// Whether a song that didn't come is asked for a second time, taking the next best
 /// upload: only a song matched by search, on the first go (`strict`), when nothing came
-/// (`got`), outside the listener's one turn, and not one whose upload was `picked` by
-/// hand, which is the same upload both times.
-fn second_go(strict: bool, matched: bool, got: bool, listeners_turn: bool, picked: bool) -> bool {
-    strict && matched && !got && !listeners_turn && !picked
+/// (`got`), and not one whose upload was `picked` by hand, which is the same upload
+/// both times.
+fn second_go(strict: bool, matched: bool, got: bool, picked: bool) -> bool {
+    strict && matched && !got && !picked
 }
 
 /// The banked audio for `source`, starting its download if it is not there yet.
@@ -4078,9 +4233,9 @@ fn time_for_a_try(cache: &Cache) -> bool {
     time_left(cache).is_none_or(|left| left >= SHORTEST_TRY)
 }
 
-/// `ensure`, for a song the `listener` started themselves (clicked, skipped to): while
-/// YouTube limits noobify, one not here yet has a real go of its own first (see
-/// `limits::Limiter::try_for_listener`), which, if the song comes, opens the gate.
+/// `ensure`, for a song the `listener` started themselves (clicked, skipped to). While
+/// YouTube limits noobify nothing is asked of it, the listener's own song included:
+/// one not here yet comes from SoundCloud at once (see `stand_in`).
 /// `playing`: for the song being played (see `promote`).
 fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     // A local file plays where it is: never downloaded, never thrown away after.
@@ -4154,42 +4309,22 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     let job = cache.clone();
     crate::pool::spawn(move || {
         let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
-        // While YouTube limits noobify, a song the listener started has one go of its own
-        // first (the thorough way: it is the one go), and if it comes, YouTube answers.
-        // (Also a download begun for the bank that the listener's song joined since,
-        // see `promote`: so asked again before each step, as that may come at any time.)
         let service = service_of(&source);
         // (The SoundCloud uploads asked for this song, each once: see `download`.)
         let mut sounds = Vec::new();
-        let mut had_turn = false;
-        let mut listeners_turn = |sounds: &mut Vec<String>| {
-            if had_turn || !empty() || !job.listener.load(Ordering::Relaxed) || !std::ptr::eq(service, &crate::limits::YOUTUBE) || !held_off(&source) {
-                return;
-            }
-            had_turn = true;
-            if let Some(turn) = service.try_for_listener() {
-                // (YouTube answers again only if it was YouTube that sent the song: the
-                // upload that fits it best may be SoundCloud's, which says nothing of it.)
-                if fill_by(&job, &source, false, Some(turn), sounds).is_some_and(|from| std::ptr::eq(from, service)) {
-                    service.listener_got_through();
-                }
-            }
-        };
-        listeners_turn(&mut sounds);
         // The quick way first, then the thorough one for the few videos that need it.
-        // (Nothing is asked of YouTube while it refuses this computer: straight to
-        // another upload, from SoundCloud.)
+        // (Nothing is asked of YouTube while it refuses this computer, not even for the
+        // listener's own song: straight to another upload, from SoundCloud.)
         if empty() && !held_off(&source) && time_for_a_try(&job) {
-            fill_by(&job, &source, true, None, &mut sounds);
+            fill_by(&job, &source, true, &mut sounds);
         }
-        listeners_turn(&mut sounds);
         // (SoundCloud's has one way only: the thorough way is YouTube's JavaScript step,
         // so asking again was the same request twice more, over a minute's wait in all.
         // The same goes for SoundCloud's upload fitting a matched song: `sounds`.)
         let one_way = std::ptr::eq(service, &crate::limits::SOUNDCLOUD);
         if empty() && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
-            fill_by(&job, &source, false, None, &mut sounds);
+            fill_by(&job, &source, false, &mut sounds);
         }
         if empty() && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             // YouTube now and then refuses a download outright; another go usually works.
@@ -4198,7 +4333,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
                 std::thread::sleep(Duration::from_millis(1500));
             }
             if time_for_a_try(&job) {
-                fill_by(&job, &source, false, None, &mut sounds);
+                fill_by(&job, &source, false, &mut sounds);
             }
         }
         // Out of time for the song being played, with nothing come and nothing said:
@@ -4239,6 +4374,10 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
             // Cut off partway: what came still plays, but isn't kept as the song, so
             // the next time it is played it comes afresh, whole.
             crate::trace("audio: the download stopped partway; not kept");
+        } else if job.guess.load(Ordering::Relaxed) {
+            // The closest take SoundCloud had, not the record: played this once, never
+            // banked as the song (nor as its stand-in).
+            crate::trace("audio: the closest take played; not kept");
         } else if job.bytes.load(Ordering::Relaxed) > 0 {
             let _ = crate::config::save(&complete, b"");
             banked(|set| set.insert(key.clone()));
@@ -4406,43 +4545,43 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     // give it either (or YouTube refuses this computer: not even a search is asked of
     // it then). Two of each at most, so a song that is nowhere costs little.
     let first_why = job.why.lock().unwrap().clone();
-    // While YouTube limits noobify, only SoundCloud's upload that is the very song
-    // stands in (as `standin` finds them: its search is kept, so one found already
-    // isn't asked again).
+    // While YouTube limits noobify, SoundCloud's upload that is the very song stands in
+    // (one `standin` found already first, without asking again), else the closest
+    // full-length take SoundCloud has, said so; three at most, the next tried when one
+    // won't send. Asked at once, never behind the lookups made in the background.
     let limited = refused();
-    let youtube: Vec<String> = if limited {
-        let found = STAND_IN_FOR.lock().unwrap().iter().find(|(k, _)| *k == key_of(source)).map(|(_, uri)| uri.clone());
-        found.or_else(|| {
-            // ("artist - title", as `source_for` put it: a video's title may name its artist again.)
-            let (artist, name) = query.split_once(" - ").unwrap_or(("", query));
-            // (A match's words are the record's own; a video's title may still say
-            // "Artist - Song (Official Video)", read as a video's is.)
-            let uri = if matches!(source, Source::Match(..)) { "" } else { "youtube:" };
-            let song = Track { uri: uri.into(), name: name.to_owned(), artists: artist.to_owned(), duration_ms: secs * 1000, ..Default::default() };
-            crate::standin::sound_stand_in(&song)
-        })
-        .into_iter()
-        .collect()
+    let mut guess = false;
+    let first: Vec<String> = if limited {
+        STAND_IN_FOR.lock().unwrap().iter().find(|(k, _)| *k == key_of(source)).map(|(_, uri)| uri.clone()).into_iter().collect()
     } else {
         searched(query, secs).into_iter().filter(|other| !tried.contains(other)).take(2).collect()
     };
-    let mut asked_sound = limited;
-    let mut others = youtube.into_iter();
+    let mut asked_sound = false;
+    let mut others = first.into_iter();
+    let mut asked: Vec<String> = Vec::new();
     loop {
         let other = match others.next() {
             Some(other) => other,
             None if !asked_sound => {
                 asked_sound = true;
-                let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-                others = sound_fits(query, artist, title, secs).into_iter().map(|(_, uri)| uri).filter(|uri| !tried.contains(uri)).take(2).collect::<Vec<_>>().into_iter();
+                let (sounds, many) = if limited {
+                    let (picks, guessed) = crate::standin::sound_stand_ins_now(&wanted_song(source, query, secs));
+                    guess = guessed;
+                    (picks, 3)
+                } else {
+                    let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
+                    (sound_fits(query, artist, title, secs).into_iter().map(|(_, uri)| uri).collect(), 2)
+                };
+                others = sounds.into_iter().filter(|uri| !tried.contains(uri) && !asked.contains(uri)).take(many).collect::<Vec<_>>().into_iter();
                 continue;
             }
             None => break,
         };
+        asked.push(other.clone());
         if job.cancel.load(Ordering::Relaxed) {
             return false;
         }
-        crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}", tried.first().map_or("YouTube", String::as_str)));
+        crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}{}", tried.first().map_or("YouTube", String::as_str), if guess { " (the closest take SoundCloud has)" } else { "" }));
         let other_source = Source::Video(other.clone(), None);
         fill(job, &other_source, true);
         // (The thorough way is YouTube's: SoundCloud's upload is asked once.)
@@ -4450,19 +4589,63 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
             fill(job, &other_source, false);
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
-            let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), &other);
+            if guess {
+                // Not the record: played this once, said so, and never kept as the
+                // song's (see `ensure_for`).
+                job.guess.store(true, Ordering::Relaxed);
+                notice(CLOSEST_TAKE);
+            } else {
+                let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), &other);
+            }
             return true;
         }
     }
-    // (What the song's own upload said, where it said anything, is the most telling.)
-    *job.why.lock().unwrap() = if refused() {
-        limited_words()
+    // (What the song's own upload said, where it said anything, is the most telling;
+    // while YouTube refuses, what SoundCloud said: limiting noobify too, or no copy.)
+    *job.why.lock().unwrap() = if refused() && crate::limits::SOUNDCLOUD.limited() {
+        format!("{}. {}", crate::limits::words("YouTube", minutes_left()), crate::limits::words("SoundCloud", crate::limits::SOUNDCLOUD.minutes()))
+    } else if refused() {
+        NO_SOUND_COPY.into()
     } else if first_why.is_empty() {
         "Neither this upload nor any other of the song, on YouTube or SoundCloud, would give it".into()
     } else {
         format!("{first_why}, and no other upload of the song, on YouTube or SoundCloud, would give it")
     };
     false
+}
+
+/// Said when SoundCloud had no free copy of the record and its closest take plays.
+pub const CLOSEST_TAKE: &str = "Couldn't find an official SoundCloud release \u{2014} playing closest match";
+
+/// Said of a song that can't play while YouTube limits noobify and SoundCloud has no
+/// copy of it that plays (only Go+ previews, or nothing that is the song at all).
+pub const NO_SOUND_COPY: &str = "No playable copy found on SoundCloud while YouTube is limited";
+
+/// What a song to stand in for is, from what `source` says of it: "artist - title", as
+/// `source_for` put it. (A match's words are the record's own; a video's title may
+/// still say "Artist - Song (Official Video)", read as a video's is.)
+fn wanted_song(source: &Source, query: &str, secs: u32) -> Track {
+    let (artist, name) = query.split_once(" - ").unwrap_or(("", query));
+    let uri = if matches!(source, Source::Match(..)) { "" } else { "youtube:" };
+    Track { uri: uri.into(), name: name.to_owned(), artists: artist.to_owned(), duration_ms: secs * 1000, ..Default::default() }
+}
+
+/// What the player has to tell the listener of a song that is playing (see `notice`),
+/// for the window to say once.
+static NOTICES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+fn notice(words: &'static str) {
+    let mut all = NOTICES.lock().unwrap();
+    if !all.contains(&words) {
+        all.push(words);
+    }
+    #[cfg(feature = "e2e")]
+    crate::ratelimit_e2e::noticed(words);
+}
+
+/// What there is to tell the listener, once each (see `notice`).
+pub fn notices() -> Vec<&'static str> {
+    std::mem::take(&mut *NOTICES.lock().unwrap())
 }
 
 /// Whether playing `source` asks YouTube, and so may wait on noobify's pace: never for
@@ -4728,19 +4911,24 @@ fn background_gated() -> bool {
 }
 
 fn fill(cache: &Cache, source: &Source, quick: bool) {
-    fill_by(cache, source, quick, None, &mut Vec::new());
+    fill_by(cache, source, quick, &mut Vec::new());
 }
 
-/// `fill`, asked with the listener's own `turn` (one go, see `download`) when given.
-/// `sounds`: the SoundCloud uploads asked for this song already (see `download`).
-/// The service that sent the song, if it came.
-fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limits::Pass>, sounds: &mut Vec<String>) -> Option<&'static crate::limits::Limiter> {
+/// `fill`. `sounds`: the SoundCloud uploads asked for this song already (see
+/// `download`). The service that sent the song, if it came.
+fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>) -> Option<&'static crate::limits::Limiter> {
     use std::io::Write;
     if cache.cancel.load(Ordering::Relaxed) {
         return None;
     }
     let Ok(mut file) = std::fs::File::create(&cache.path) else { return None };
     crate::trace(&format!("audio: asking {}", service_of(source).name));
+    // (The e2e rate-limit stress test's own songs, as its services would send them.)
+    #[cfg(feature = "e2e")]
+    if let Some(sent) = crate::ratelimit_e2e::fill(source, &mut file, &cache.bytes) {
+        cache.whole.store(sent.is_some(), Ordering::Relaxed);
+        return sent;
+    }
     #[cfg(test)]
     ASKED.lock().unwrap().push(key_of(source));
     let mut from = None;
@@ -4766,7 +4954,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             break;
         }
         let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
-        let (mut child, pass, of) = match download(source, strict, quick, id_note.as_deref(), turn, sounds) {
+        let (mut child, pass, of) = match download(source, strict, quick, id_note.as_deref(), sounds) {
             Ok(got) => got,
             // (SoundCloud's upload, not asked again or not asked now: the next best fit.)
             Err(NotAsked::Passed) if strict => continue,
@@ -4911,8 +5099,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             }
         }
         // Nothing of the right length was found: take the top result instead.
-        // (The listener's turn is one go.)
-        let retry = second_go(strict, matches!(source, Source::Match(..)), cache.bytes.load(Ordering::Relaxed) > 0, turn.is_some(), chosen(&key_of(source)).is_some());
+        let retry = second_go(strict, matches!(source, Source::Match(..)), cache.bytes.load(Ordering::Relaxed) > 0, chosen(&key_of(source)).is_some());
         if !retry {
             break;
         }
@@ -5189,7 +5376,9 @@ fn swap_files(dir: &std::path::Path, key: &str) -> bool {
 /// stand-in is being played, the next time the song starts.
 pub fn swap_in(source: Source) -> Brought {
     let key = key_of(&source);
-    if refused() {
+    // (A version picked on SoundCloud is SoundCloud's to send: it comes all the same.)
+    let youtube = from_youtube(&source);
+    if youtube && refused() {
         return Brought::Waiting;
     }
     let base = bank().join(&key);
@@ -5210,7 +5399,7 @@ pub fn swap_in(source: Source) -> Brought {
             // let go of at once.
             scope.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
-                    if crate::downloads::paused() || refused() || stop.load(Ordering::Relaxed) {
+                    if crate::downloads::paused() || youtube && refused() || stop.load(Ordering::Relaxed) {
                         job.cancel.store(true, Ordering::Relaxed);
                         if let Some(child) = job.proc.lock().unwrap().as_mut() {
                             crate::procs::kill(child);
@@ -5224,7 +5413,7 @@ pub fn swap_in(source: Source) -> Brought {
             let mut sounds = Vec::new();
             for quick in [true, false] {
                 if job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !gated(&source) {
-                    fill_by(&job, &source, quick, None, &mut sounds);
+                    fill_by(&job, &source, quick, &mut sounds);
                 }
             }
             over.store(true, Ordering::Relaxed);
@@ -5327,7 +5516,9 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
             Pace::Busy => 30,
             Pace::Hot => 60,
         };
-        if settle > 0 && asks_youtube(&source) {
+        // (Not while YouTube refuses this computer: it isn't asked, the song comes from
+        // SoundCloud.)
+        if settle > 0 && !refused() && asks_youtube(&source) {
             for _ in 0..settle {
                 std::thread::sleep(Duration::from_millis(50));
                 if shared.stop.load(Ordering::Relaxed) {
@@ -5693,6 +5884,39 @@ mod tests {
         assert!(!staged_waits(0, false));
         assert!(!staged_waits(0, true));
     }
+    /// SoundCloud's answer for a track says whether it is a Go+ preview in several ways
+    /// (its policy, a snipped stream only, a full length longer than the one sent): any
+    /// of them marks it one. What it says of who put it up is kept.
+    #[test]
+    fn a_go_plus_preview_is_told_by_any_of_its_signs() {
+        let whole = serde_json::json!([{ "snipped": false, "format": { "protocol": "hls" } }]);
+        let snipped = serde_json::json!([{ "snipped": true, "format": { "protocol": "hls" } }]);
+        let track = |policy: &str, codes: &Value, full: Option<u64>| {
+            let mut t = serde_json::json!({
+                "id": 160001, "title": "Song", "duration": 200_000, "policy": policy, "playback_count": 1234,
+                "media": { "transcodings": codes },
+                "user": { "username": "Artist", "permalink": "artistmusic", "verified": true, "followers_count": 50_000 },
+                "publisher_metadata": { "artist": "Artist", "isrc": "USAAA0000001", "explicit": true, "p_line": "2024 Label" },
+                "tag_list": "pop \"new music\"", "genre": "Pop",
+            });
+            if let Some(full) = full {
+                t["full_duration"] = full.into();
+            }
+            sound_candidate(&t).unwrap()
+        };
+        let free = track("ALLOW", &whole, None);
+        assert!(!free.preview);
+        assert!(free.verified && free.has_isrc && free.explicit == Some(true) && free.followers == 50_000 && free.plays == 1234);
+        assert_eq!((free.permalink.as_str(), free.pub_artist.as_str()), ("artistmusic", "Artist"));
+        assert!(free.label.contains("Label") && free.tags.contains("pop"));
+        assert!(track("SNIP", &whole, None).preview);
+        assert!(track("BLOCK", &whole, None).preview);
+        assert!(track("ALLOW", &snipped, None).preview, "only a snipped stream");
+        assert!(track("ALLOW", &serde_json::json!([]), None).preview, "no stream at all");
+        assert!(track("ALLOW", &whole, Some(230_000)).preview, "longer than what is sent");
+        assert!(!track("ALLOW", &whole, Some(202_000)).preview);
+    }
+
     /// A download as `fill` is given it, into a file of its own.
     fn job(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));
@@ -5857,12 +6081,11 @@ mod tests {
     /// very same one. A song matched by search still takes the next best.
     #[test]
     fn a_hand_picked_upload_is_not_asked_twice() {
-        assert!(second_go(true, true, false, false, false));
-        assert!(!second_go(true, true, false, false, true), "picked by hand");
-        assert!(!second_go(false, true, false, false, false), "the second go is the last");
-        assert!(!second_go(true, false, false, false, false), "an upload by its id");
-        assert!(!second_go(true, true, true, false, false), "it came");
-        assert!(!second_go(true, true, false, true, false), "the listener's turn is one go");
+        assert!(second_go(true, true, false, false));
+        assert!(!second_go(true, true, false, true), "picked by hand");
+        assert!(!second_go(false, true, false, false), "the second go is the last");
+        assert!(!second_go(true, false, false, false), "an upload by its id");
+        assert!(!second_go(true, true, true, false), "it came");
     }
 
     /// A file that gives no sound from its very start can't be read as audio: a failure,
@@ -5980,7 +6203,7 @@ mod tests {
         fits("Fit1 Artist - Fit1 Song", &["soundcloud:140001", "soundcloud:140002"]);
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo ERROR: [soundcloud] 140001: Unable to download JSON metadata: HTTP Error 429: Too Many Requests 1>&2 & exit 1".into());
         let cache = job("fit14-1");
-        assert!(fill_by(&cache, &song(1), true, None, &mut Vec::new()).is_none());
+        assert!(fill_by(&cache, &song(1), true, &mut Vec::new()).is_none());
         assert!(!YOUTUBE.limited(), "SoundCloud's refusal closed YouTube's gate");
         assert!(SOUNDCLOUD.limited(), "SoundCloud's refusal wasn't held against SoundCloud");
         assert_eq!(sent(1), ["SoundCloud"], "asked with SoundCloud's pass, once");
@@ -5992,7 +6215,7 @@ mod tests {
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo soundcloud's audio".into());
         let cache = job("fit14-2");
         let mut sounds = Vec::new();
-        assert!(matches!(download(&song(2), true, true, Some(&cache.path.with_extension("id")), None, &mut sounds), Err(NotAsked::Passed)));
+        assert!(matches!(download(&song(2), true, true, Some(&cache.path.with_extension("id")), &mut sounds), Err(NotAsked::Passed)));
         assert!(sent(2).is_empty() && sounds.is_empty(), "SoundCloud was asked while it limited noobify");
         assert!(!YOUTUBE.limited());
 
@@ -6004,7 +6227,7 @@ mod tests {
         let cache = job("fit14-3");
         let mut sounds = Vec::new();
         for quick in [true, false, false] {
-            fill_by(&cache, &song(3), quick, None, &mut sounds);
+            fill_by(&cache, &song(3), quick, &mut sounds);
         }
         assert_eq!(sent(3), ["SoundCloud", "SoundCloud"], "each of SoundCloud's two fits once");
         assert_eq!(sounds, ["soundcloud:140004", "soundcloud:140005"]);
@@ -6016,17 +6239,17 @@ mod tests {
         // the next), and each request counted towards YouTube's pace as before.
         fits("Fit4 Artist - Fit4 Song", &["ytfit140006", "ytfit140007"]);
         let cache = job("fit14-4");
-        assert!(fill_by(&cache, &song(4), true, None, &mut Vec::new()).is_none());
+        assert!(fill_by(&cache, &song(4), true, &mut Vec::new()).is_none());
         assert_eq!(sent(4), ["YouTube", "YouTube"]);
         assert_eq!(counted(), ["audio", "audio"], "YouTube's requests are counted as they were");
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo youtube's audio".into());
-        let from = fill_by(&cache, &song(4), true, None, &mut Vec::new());
+        let from = fill_by(&cache, &song(4), true, &mut Vec::new());
         assert!(from.is_some_and(|l| std::ptr::eq(l, &YOUTUBE)) && cache.bytes.load(Ordering::Relaxed) > 0);
         assert_eq!(counted(), ["audio"]);
         let _ = std::fs::remove_file(&cache.path);
         // SoundCloud's own track: its gate alone, and not counted as YouTube's.
         let cache = job("fit14-5");
-        let from = fill_by(&cache, &Source::Video("soundcloud:140008".into(), None), true, None, &mut Vec::new());
+        let from = fill_by(&cache, &Source::Video("soundcloud:140008".into(), None), true, &mut Vec::new());
         assert!(from.is_some_and(|l| std::ptr::eq(l, &SOUNDCLOUD)));
         assert!(counted().is_empty());
         let _ = std::fs::remove_file(&cache.path);
@@ -6774,15 +6997,114 @@ pub(crate) mod gate_tests {
         assert!(sound_search("gate test words", 5).is_empty());
         // The song itself, as a click on it starts it (and the bank fetches it). (Not
         // `ensure` itself, which keeps what comes in the song bank of the profile.)
-        let Err(NotAsked::Why(why)) = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None, None, &mut Vec::new()) else { panic!("asked while YouTube limited noobify") };
+        let Err(NotAsked::Why(why)) = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None, &mut Vec::new()) else { panic!("asked while YouTube limited noobify") };
         assert!(why.contains("YouTube is limiting noobify"), "{why}");
-        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true, None, None, &mut Vec::new()).is_err());
-        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, None, &mut Vec::new()).is_err());
+        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true, None, &mut Vec::new()).is_err());
+        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, &mut Vec::new()).is_err());
         assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into())), Brought::Waiting));
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached_before, "something reached YouTube or SoundCloud past the gate");
         assert!(limits::tests::turned("YouTube") > turned_before + 10);
         limits::tests::open(&limits::YOUTUBE);
         limits::tests::open(&limits::SOUNDCLOUD);
+    }
+
+    /// While YouTube holds noobify off for real (a refusal's hold, not a pretended one),
+    /// the listener's own song asks nothing of it: no try of their own, for a matched
+    /// record or a video, and no yt-dlp started for YouTube. (It was one try a song.)
+    #[test]
+    fn a_real_hold_keeps_even_the_listeners_own_song_from_youtube() {
+        let _lock = limits::tests::lock();
+        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::hold(&limits::SOUNDCLOUD);
+        let reached = reached_of("YouTube");
+        let attempts = limits::e2e_counts::attempts("YouTube");
+        let sources = [
+            Source::Match("Holdtest Artist - Holdtest Song".into(), 200, "sp-holdtest01".into()),
+            Source::Video("holdtest001".into(), Some(("Holdtest Artist - Holdtest Video".into(), 200))),
+        ];
+        for source in sources {
+            let key = key_of(&source);
+            let cache = ensure_for(source, true, true);
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while !cache.done.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(cache.done.load(Ordering::Relaxed), "{key} was never given up on");
+            assert_eq!(cache.bytes.load(Ordering::Relaxed), 0);
+            assert!(!SENT.lock().unwrap().iter().any(|(k, by)| *k == key && *by == "YouTube"), "{key} was asked of YouTube");
+            let why = cache.why.lock().unwrap().clone();
+            assert!(why.contains("YouTube") && why.contains("SoundCloud"), "{why}");
+            for ext in ["audio", "q", "ok", "id"] {
+                let _ = std::fs::remove_file(bank().join(&key).with_extension(ext));
+            }
+        }
+        assert_eq!(limits::e2e_counts::attempts("YouTube"), attempts, "a request of YouTube passed its gate");
+        assert_eq!(reached_of("YouTube"), reached, "the listener's song reached YouTube while it held noobify off");
+        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::SOUNDCLOUD);
+    }
+
+    /// While YouTube refuses this computer a song's match is only what was found before:
+    /// nothing found meanwhile is kept as it for the month, and nothing is asked.
+    #[test]
+    fn a_match_is_never_kept_while_youtube_refuses() {
+        let _lock = limits::tests::lock();
+        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::hold(&limits::SOUNDCLOUD);
+        let query = "Poisontest Artist - Poisontest Song";
+        let name = format!("match3 {query} 200");
+        let _ = std::fs::remove_file(kept_file(&name));
+        assert!(searched(query, 200).is_empty());
+        assert!(!kept_file(&name).exists(), "a match was kept while YouTube refused");
+        // What was found before is had as it was, without asking.
+        drop(kept_anew(&name, |_: &Vec<String>| false, || vec!["poisonyt001".to_owned()]));
+        let reached = reached_of("YouTube") + reached_of("SoundCloud");
+        assert_eq!(searched(query, 200), ["poisonyt001"]);
+        assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached);
+        let _ = std::fs::remove_file(kept_file(&name));
+        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::SOUNDCLOUD);
+    }
+
+    /// A video that wanted a sign-in is asked for again once YouTube is back, or ten
+    /// minutes on, whichever is first.
+    #[test]
+    fn a_videos_sign_in_is_asked_again_once_youtube_is_back_or_ten_minutes_on() {
+        let _lock = limits::tests::lock();
+        let now = crate::now_secs();
+        GATED.lock().unwrap().extend([("gatedvid001".to_owned(), now), ("gatedvid002".to_owned(), now - 601)]);
+        let video = |id: &str| Source::Video(id.into(), None);
+        assert!(gated(&video("gatedvid001")));
+        assert!(!gated(&video("gatedvid002")), "ten minutes on, it is asked again");
+        lifted();
+        assert!(!gated(&video("gatedvid001")), "YouTube back: it is asked again");
+        assert!(GATED.lock().unwrap().is_empty());
+    }
+
+    /// A version picked on SoundCloud comes while YouTube refuses this computer (it is
+    /// SoundCloud's to send); one picked on YouTube waits.
+    #[cfg(windows)]
+    #[test]
+    fn a_version_picked_on_soundcloud_comes_while_youtube_refuses() {
+        let _lock = limits::tests::lock();
+        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::open(&limits::SOUNDCLOUD);
+        assert!(matches!(swap_in(Source::Video("swapyt00001".into(), None)), Brought::Waiting));
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo soundcloud's audio".into());
+        // (However long a fake download takes to start on a busy PC.)
+        *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(60), Duration::from_secs(60)));
+        let _ = std::fs::create_dir_all(bank());
+        let source = Source::Video("soundcloud:150001".into(), None);
+        let key = key_of(&source);
+        let got = swap_in(source);
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+        *GUARD_WAITS.lock().unwrap() = None;
+        let said = match &got { Brought::Here => "here".to_owned(), Brought::Got => "got".to_owned(), Brought::Failed(why) => why.clone(), _ => "waiting".to_owned() };
+        assert!(matches!(got, Brought::Got), "SoundCloud's version waited on YouTube: {said}");
+        for ext in ["swap", "swapid", "swapok", "audio", "ok"] {
+            let _ = std::fs::remove_file(bank().join(&key).with_extension(ext));
+        }
+        limits::tests::open(&limits::YOUTUBE);
     }
 
     /// Nothing outside the gate starts yt-dlp or asks YouTube's servers itself: every
