@@ -6544,6 +6544,19 @@ mod steady_ten {
         assert_eq!(sim.shown(), SHOWN);
     }
 
+    /// Cleared while a batch is on its way and a song of the run before wanted one
+    /// too: that batch, back, refills nothing.
+    #[test]
+    fn cleared_while_a_song_waits_for_a_batch_stays_cleared() {
+        let mut sim = Sim::new(Way::Steady, 5_000).begin();
+        assert!(sim.s.picks.asking());
+        assert!(!sim.s.picks.may_ask("next", false, 1_000), "a song wants one meanwhile");
+        sim.s.clear_upcoming();
+        sim.tick(10_000);
+        assert!(!sim.s.picks.asking());
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (0, 0, 1), "nothing asked: cleared stays cleared");
+    }
+
     #[test]
     fn a_song_taken_out_is_replaced_from_those_waiting_without_asking() {
         let mut sim = Sim::new(Way::Steady, 1_000).begin();

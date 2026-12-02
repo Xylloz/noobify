@@ -2555,9 +2555,18 @@ impl Reopen {
             (self.seen, self.done) = (None, true);
             return (true, None);
         }
-        (false, (!self.done).then(|| REOPEN_AFTER.saturating_sub(failed_for)))
+        if self.done {
+            return (false, None);
+        }
+        // (While YouTube refuses, looked at again only now and then: the page needn't
+        // be drawn for it any sooner.)
+        (false, Some(if refused { REFUSED_LOOK } else { REOPEN_AFTER.saturating_sub(failed_for) }))
     }
 }
+
+/// How often a video waiting to be opened once more is looked at while YouTube
+/// refuses this computer (see `Reopen::due`).
+const REFUSED_LOOK: Duration = Duration::from_secs(30);
 
 /// Keeps a decoder running wherever the listener is, on the picture `now` brings
 /// (swapped for a sharper copy when one comes).
@@ -2814,7 +2823,7 @@ mod tests {
         }
         // Another song: its own one more try, but not while YouTube refuses.
         assert!(!r.due("song2 vid2", true, at(700), true).0);
-        assert!(!r.due("song2 vid2", true, at(800), true).0, "refused, however long");
+        assert_eq!(r.due("song2 vid2", true, at(800), true), (false, Some(REFUSED_LOOK)), "refused, however long: looked at now and then, not every frame");
         assert!(r.due("song2 vid2", true, at(801), false).0, "once it answers");
         assert!(!r.due("song2 vid2", true, at(900), false).0);
     }

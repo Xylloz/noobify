@@ -111,10 +111,12 @@ impl Picks {
     /// own: the new one asks for its first at once (nothing of the last run waits for
     /// it), and batches that brought nothing for the last run don't lengthen its waits.
     /// One on its way still keeps any other from being asked until it is back (see
-    /// `answered`).
+    /// `answered`). A song of the last run that wanted a batch wants nothing now: only
+    /// one of the new run's (`may_ask`) asks again once the one on its way is back.
     pub fn new_run(&mut self) {
         self.reserve.clear();
         self.run += 1;
+        self.waiting = false;
         self.last_ask = None;
         (self.empty, self.empty_seed) = (0, None);
     }
@@ -397,6 +399,19 @@ mod tests {
         assert!(!p.may_ask("c", false, 12_000), "one on its way, for the run before");
         assert_eq!(p.answered(&first, vec![song("y")], |_| true), (false, true));
         assert!(p.may_ask("c", false, 13_000), "back: the new run asks at once");
+    }
+
+    /// A song of the last run that wanted a batch while one was on its way doesn't
+    /// carry into the new run: that batch, back, asks for nothing (a cleared queue
+    /// stays cleared).
+    #[test]
+    fn a_song_of_the_last_run_waiting_is_forgotten_by_the_new_one() {
+        let mut p = Picks::default();
+        let ask = p.asked(song("a"), 0);
+        assert!(!p.may_ask("b", false, 1_000), "one on its way: the song waits");
+        p.new_run();
+        assert_eq!(p.answered(&ask, vec![song("x")], |_| true), (false, false), "let go, and nothing wants one");
+        assert!(!p.asking());
     }
 
     /// Within a run, after its first batch, asks stay `GAP_MS` apart, and a batch with

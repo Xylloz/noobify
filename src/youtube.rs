@@ -5576,7 +5576,8 @@ fn swap_as_it_starts(key: &str) {
         return;
     }
     for _ in 0..30 {
-        if swapped(key) {
+        // (Never while another playback still has the file open.)
+        if !streaming(key) && swapped(key) {
             let _ = std::fs::remove_file(base.with_extension("stale"));
             return;
         }
