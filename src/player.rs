@@ -2060,6 +2060,8 @@ impl PlayerHandle {
         for t in tracks {
             if once {
                 s.once.insert(t.uri.clone());
+            } else {
+                s.once.remove(&t.uri);
             }
             start |= s.queue_mine(t);
         }
@@ -6146,6 +6148,22 @@ mod steady_ten {
                 None => assert_eq!(*u, p, "only the suggestion taken out is gone"),
             }
         }
+    }
+
+    /// The list going on (`enqueue_listed`) brings a song smart shuffle had mixed in:
+    /// it is the list's now, unmarked, and comes round again under Repeat: all.
+    #[test]
+    fn a_suggested_song_queued_as_the_list_going_on_loops() {
+        let s = smart_mix();
+        let p = picks_coming(&s)[0].clone();
+        assert!(s.once.contains(&p));
+        let handle = handle_of(s);
+        handle.queue_all_mine(vec![song(&p)], false);
+        let s = handle.state.locked();
+        assert!(!s.suggested(&p), "unmarked");
+        assert!(!s.once.contains(&p), "no longer plays once");
+        let i = s.queue.iter().position(|t| t.uri == p).unwrap();
+        assert!(s.loops(i), "comes round again under Repeat: all");
     }
 
     /// Choose a version of a suggestion: the new version plays once too, the old one
