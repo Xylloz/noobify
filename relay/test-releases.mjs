@@ -2,7 +2,7 @@
 // stood in for here, and every address asked for is written down.
 //   node relay/test-releases.mjs
 import relay, { MANIFEST_KEPT, downloadBase, setupFrom, newer, order } from "./src/index.js";
-import { shown, MOST_RELEASES } from "./src/releases.js";
+import { shown, zipFrom, MOST_RELEASES } from "./src/releases.js";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -50,15 +50,31 @@ const how = { setupFrom, newer, order };
   const by = MANIFEST_KEPT.cacheTtlByStatus;
   check(kept.length === 1 && kept[0] === MANIFEST_KEPT && by["200-299"] === 60 && by["404"] === 10 && by["500-599"] === 0, "the list is kept a minute, a 404 ten seconds, and a failure of the downloads' own not at all");
   check(answer.headers.get("cache-control") === "public, max-age=60", "and the page a minute");
-  const at = ["0.5.0-beta.16", "0.5.0-beta.15", "0.4.5.1", "0.4.5"].map((v) => html.indexOf(`<h2>${v}</h2>`));
-  check(at.every((a, i) => a > 0 && (i === 0 || a > at[i - 1])), "each version, in the list's order");
-  check((html.match(/<span class="badge">Experimental<\/span>/g) || []).length === 2, "the experimental ones say so, the others don't");
+  // (The newest stable version leads the page; the timeline under it is the rest, newest first.)
+  const at = ["0.4.5.1", "0.5.0-beta.16", "0.5.0-beta.15", "0.4.5"].map((v) => html.indexOf(`<h2>${v}</h2>`));
+  check(at.every((a, i) => a > 0 && (i === 0 || a > at[i - 1])), "the newest stable version first, then each other version in the list's order");
+  check(html.indexOf('class="rel lead"') < at[0] && html.indexOf('<ol class="timeline">') > at[0] && html.indexOf('<ol class="timeline">') < at[1], "the newest stable one in the card up top, the rest in the timeline");
+  check((html.match(/<span class="badge early">Experimental<\/span>/g) || []).length === 2 && (html.match(/<span class="badge stable">Latest stable<\/span>/g) || []).length === 1 && (html.match(/<span class="badge">Stable<\/span>/g) || []).length === 1, "the experimental ones say so, the newest stable one says it is, the other says stable");
   check(html.includes('<time datetime="2026-11-28">28 November 2026</time>') && html.includes('<time datetime="2026-10-03">3 October 2026</time>'), "when each came out");
   check(html.includes('<p class="notes">What 0.4.5 brings.</p>') && html.includes('<p class="notes">Smart shuffle.\nAnd lyrics.</p>'), "what each brought, its lines kept");
-  check((html.match(new RegExp(`<code>${SUM}</code>`, "g")) || []).length === 4 && html.includes(`data-copy="${SUM}"`), "each setup program's SHA-256, to read and to copy");
-  check(html.includes(`<a class="btn" href="${setup("0.4.5.1")}">Download 0.4.5.1 for Windows</a>`), "and its setup program at noobify's downloads");
-  const own = ["https://noobify.xyz/", "https://noobify.xyz/privacy", "https://noobify.xyz/favicon.svg", "https://noobify.xyz/apple-touch-icon.png", "https://noobify.xyz/icon-192.png", "/download"];
-  check(links(html).every((l) => own.includes(l) || (l.startsWith(`${BASE}/v`) && l.endsWith("-setup.exe"))), "the page leads nowhere but noobify.xyz and noobify's downloads, and loads nothing from anyone else");
+  check((html.match(new RegExp(`<code>${SUM}</code>`, "g")) || []).length === 4 && (html.match(new RegExp(`data-copy="${SUM}"`, "g")) || []).length === 4, "each setup program's SHA-256, to read and to copy");
+  check((html.match(/<details class="sha"><summary>SHA-256 <code>abababab…abababab<\/code><\/summary>/g) || []).length === 4, "shown short (its first and last eight digits), the whole of it folded away");
+  check(html.includes(`<a class="btn" href="${setup("0.4.5.1")}">Download installer</a>`) && html.includes(`<a href="${setup("0.4.5")}">Installer</a>`), "and its setup program at noobify's downloads: up top as the button, in the timeline as a quiet link");
+  check(html.includes(`<a class="btn btn-ghost" href="${BASE}/v0.4.5.1/Noobify-0.4.5.1.zip">Portable (.zip)</a>`) && (html.match(/\.zip"/g) || []).length === 1, "the newest stable one's portable zip, where release.sh puts it; the others' only when the list names theirs");
+  check((html.match(/<a class="btn/g) || []).length === 3, "the only buttons: Download up top, and the newest stable one's two");
+  const own = ["https://noobify.xyz/", "https://noobify.xyz/privacy", "https://noobify.xyz/favicon.svg", "https://noobify.xyz/apple-touch-icon.png", "https://github.com/Xylloz/noobify", "/download", "/releases", "/releases?channel=stable", "/releases?channel=experimental"];
+  check(links(html).every((l) => own.includes(l) || (l.startsWith(`${BASE}/v`) && (l.endsWith("-setup.exe") || l.endsWith(".zip")))), "the page leads nowhere but noobify.xyz, its source and noobify's downloads, and loads nothing from anyone else");
+  check(html.includes('<nav class="filter" aria-label="Show versions"><a href="/releases" data-channel="all" aria-current="true">All <small>3</small></a><a href="/releases?channel=stable" data-channel="stable">Stable <small>1</small></a><a href="/releases?channel=experimental" data-channel="experimental">Experimental <small>2</small></a></nav>'), "the filter: All, Stable and Experimental, as links that work with no script, each with how many");
+  check(!/<li [^>]*hidden/.test(html) && html.includes('<p class="none" hidden>'), "with All, every version is in the timeline");
+  for (const [channel, hiddenKind] of [["stable", "experimental"], ["experimental", "stable"]]) {
+    const f = await get(list(one("0.5.0-beta.16"), one("0.5.0-beta.15"), one("0.4.5.1"), one("0.4.5")), {}, `/releases?channel=${channel}`);
+    const lis = [...f.html.matchAll(/<li class="(\w+)" data-channel="(\w+)"( hidden)?>/g)];
+    check(f.answer.status === 200 && lis.length === 3 && lis.every((m) => (m[2] === hiddenKind) === !!m[3]) && f.html.includes(`<a href="/releases?channel=${channel}" data-channel="${channel}" aria-current="true">`) && f.html.includes("<h2>0.4.5.1</h2>"), `?channel=${channel}: only those versions in the timeline, with no script, the newest stable still up top`);
+  }
+  const odd = await get(list(one("0.4.5"), one("0.4.4")), {}, "/releases?channel=<script>");
+  check(odd.answer.status === 200 && !odd.html.includes("channel=<script>") && !/<li [^>]*hidden/.test(odd.html), "a channel that isn't one is All");
+  const none = await get(list(one("0.4.5"), one("0.4.4")), {}, "/releases?channel=experimental");
+  check(none.html.includes('<p class="none">No other experimental version is listed.</p>'), "a channel with nothing in it says so");
   const csp = answer.headers.get("content-security-policy") || "";
   const nonce = (/script-src 'nonce-([^']+)'/.exec(csp) || [])[1];
   check(csp.startsWith("default-src 'none'") && csp.includes("frame-ancestors 'none'") && csp.includes("form-action 'none'") && csp.includes("base-uri 'none'") && !csp.includes("connect-src"), "nothing on it may run, load or send anything it wasn't given");
@@ -67,6 +83,8 @@ const how = { setupFrom, newer, order };
   check(answer.headers.get("x-content-type-options") === "nosniff" && answer.headers.get("x-frame-options") === "DENY" && answer.headers.get("referrer-policy") === "no-referrer", "never inside another page, and where it leads isn't told where from");
   const slashed = await get(list(one("0.4.5")), {}, "/releases/");
   check(slashed.answer.status === 200 && slashed.html.includes("<h2>0.4.5</h2>"), "with a slash after it too");
+  check(html.includes('<a href="/releases" aria-current="page">Releases</a>') && html.includes('<a href="https://github.com/Xylloz/noobify">GitHub</a>') && html.includes('<a class="btn btn-sm" href="/download">Download</a>'), "noobify.xyz's bar: Home, Releases, GitHub and Download");
+  check(!/@import|url\(|<link rel="stylesheet"|fonts\.g/.test(html), "no font or stylesheet from anywhere");
   const head = await get(list(one("0.4.5")), {}, "/releases", { method: "HEAD" });
   check(head.answer.status === 200, "asked for with HEAD");
   const post = await get(list(one("0.4.5")), {}, "/releases", { method: "POST", body: "x" });
@@ -100,15 +118,44 @@ const how = { setupFrom, newer, order };
     ),
   );
   check(answer.status === 200, "releases: a list full of markup is still a page");
-  check(tags(html) === tags(clean.html) && (html.match(/<script/g) || []).length === 1 && (html.match(/<a /g) || []).length === (clean.html.match(/<a /g) || []).length + 5, "with no tag the list brought: no script, picture or link of its own");
+  const allowed = "a,article,b,body,button,code,details,div,footer,h1,h2,h3,head,header,html,img,li,link,main,meta,nav,ol,p,script,section,small,span,style,summary,time,title,ul".split(",");
+  check(tags(html).split(",").every((t) => allowed.includes(t)) && tags(clean.html).split(",").every((t) => allowed.includes(t)) && (html.match(/<script/g) || []).length === 1 && (html.match(/<img/g) || []).length === 1, "with no tag the list brought: no script or picture of its own");
+  check(links(html).filter((l) => l.startsWith(BASE)).join() === [setup("0.5.0"), `${BASE}/v0.5.0/Noobify-0.5.0.zip`, ...["0.4.9", "0.4.6", "0.4.5", "0.4.4", "0.4.3"].map((v) => setup(v))].join(), "and a link only to each version's own files");
   check(html.includes("&#60;script&#62;alert(1)&#60;/script&#62;") && html.includes("&#60;/p&#62;&#60;/article&#62;&#60;a href=&#34;https://evil.example&#34;&#62;free songs&#60;/a&#62;"), "notes read as they were written, escaped");
   check(!html.includes("‮") && !html.includes("\u0000"), "without what hides or turns text around");
   check(!html.includes("a version that isn't one") && !html.includes("nor this") && !html.includes("0.4.7"), "an entry whose version isn't one is left out whole");
   check(!links(html).some((l) => l.includes("evil")), "and nothing leads to what the list named");
   const of = (v) => html.slice(html.indexOf(`<h2>${v}</h2>`), html.indexOf("</article>", html.indexOf(`<h2>${v}</h2>`)));
-  check(!of("0.5.0").includes("<time") && !of("0.5.0").includes("SHA-256") && !of("0.5.0").includes("badge"), "a date, a checksum or a mark that isn't one isn't shown");
+  check(!of("0.5.0").includes("<time") && !of("0.5.0").includes("SHA-256") && !of("0.5.0").includes("badge early"), "a date, a checksum or a mark that isn't one isn't shown");
   check(!of("0.4.6").includes("SHA-256") && !of("0.4.5").includes("<time"), "nor one with something after it");
   check(!of("0.4.4").includes("notes") && !of("0.4.3").includes("notes") && of("0.4.4").includes(setup("0.4.4")), "notes that aren't text are none; the rest of the entry stands");
+}
+
+// The grouped changes, the portable zip and the sizes, as release-manifests.py writes them;
+// an older entry with none of them still reads.
+{
+  const changes = [
+    { group: "New", items: [{ name: "Parties", about: "They outlive their host." }, { name: "Bare" }] },
+    { group: "Improved", items: [{ name: "Search", about: "Quicker." }] },
+    { group: "Fixed", items: [{ name: "Lyrics", about: "In time, under **Sync** and `Ctrl+L`; **<i>no</i>** and `<b>`." }] },
+  ];
+  const zip = (v) => `${BASE}/v${v}/Noobify-${v}.zip`;
+  const { html } = await get(list(one("0.5.0", { changes, zip: zip("0.5.0"), setup_size: 15938355, zip_size: 21495808 }), one("0.5.0-beta.20", { changes, zip: zip("0.5.0-beta.20"), setup_size: 1000 }), one("0.4.5.1")));
+  const lead = html.slice(html.indexOf('class="rel lead"'), html.indexOf("</article>"));
+  check(lead.includes('<section class="group g-new"><h3>New</h3><ul><li><b>Parties</b>: They outlive their host.</li><li><b>Bare</b></li></ul></section>') && lead.indexOf("g-new") < lead.indexOf("g-improved") && lead.indexOf("g-improved") < lead.indexOf("g-fixed"), "the newest stable one: its changes grouped, New, Improved and Fixed, in order");
+  check(lead.includes(`<a class="btn" href="${setup("0.5.0")}">Download installer <small>15.2 MB</small></a>`) && lead.includes(`<a class="btn btn-ghost" href="${zip("0.5.0")}">Portable (.zip) <small>20.5 MB</small></a>`), "its installer and portable zip, each with its size");
+  check(lead.includes("<li><b>Lyrics</b>: In time, under <b>Sync</b> and <code>Ctrl+L</code>; <b>&#60;i&#62;no&#60;/i&#62;</b> and <code>&#60;b&#62;</code>.</li>"), "the changelog's **bold** and `code` marks kept as such, what is inside them still escaped");
+  const beta = html.slice(html.indexOf("<h2>0.5.0-beta.20</h2>"));
+  check(beta.includes('<details class="more"><summary>What changed (4)</summary>') && beta.includes(`<a href="${zip("0.5.0-beta.20")}">Portable (.zip)</a>`) && beta.includes(`<a href="${setup("0.5.0-beta.20")}">Installer <small>1 KB</small></a>`), "in the timeline: changes folded away with how many, quiet links, a zip the list names");
+  const old = html.slice(html.indexOf("<h2>0.4.5.1</h2>"));
+  const oldOne = old.slice(0, old.indexOf("</article>"));
+  check(oldOne.includes('<p class="notes">What 0.4.5.1 brings.</p>') && !oldOne.includes('details class="more"') && !oldOne.includes(".zip"), "an older entry with no changes: its one line, and no zip it doesn't name");
+  const junk = await get(list(one("0.5.0", { changes: [{ group: "<b>Evil</b>", items: [{ name: "x", about: "y" }] }, { group: "New", items: [{ name: "<script>alert(1)</script>", about: "<img src=x onerror=alert(2)>" }, { name: 5 }, null, "x"] }, { group: "New", items: [{ name: "twice" }] }, "odd", null], setup_size: "15938355", zip_size: -1, zip: "https://evil.example/Noobify-0.5.0.zip" })));
+  check(!junk.html.includes("Evil") && !junk.html.includes("twice") && junk.html.includes("<li><b>&#60;script&#62;alert(1)&#60;/script&#62;</b>: &#60;img src=x onerror=alert(2)&#62;</li>") && (junk.html.match(/<script/g) || []).length === 1, "changes: only known groups, once each, every word escaped");
+  check(!junk.html.includes("<small>15") && !junk.html.includes("evil.example") && !junk.html.includes(".zip"), "a size that isn't a number of bytes isn't shown, nor a zip from anywhere else");
+  check(zipFrom({ version: "0.5.0" }, setup("0.5.0"), BASE, true) === zip("0.5.0") && zipFrom({ version: "0.5.0" }, setup("0.5.0"), BASE, false) === null && zipFrom({ version: "0.5.0", zip: zip("0.5.0") }, null, BASE, true) === null && zipFrom({ version: "0.5.0", zip: `${zip("0.5.0")}?x` }, setup("0.5.0"), BASE, true) === null && zipFrom({ version: "0.5.0", zip: zip("0.4.9") }, setup("0.5.0"), BASE, true) === null, "zipFrom: only that version's zip, only beside a setup program that checked out");
+  const early = await get(list(one("0.6.0-beta.1"), one("0.5.0-beta.20")));
+  check(!early.html.includes('class="rel lead"') && early.html.includes("<h2>0.6.0-beta.1</h2>") && !early.html.includes(".zip"), "with no stable version listed, no card up top: every version in the timeline");
 }
 
 // A download link only to that version's setup program at noobify's downloads.

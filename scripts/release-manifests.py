@@ -6,8 +6,10 @@ network anything or uploads anything.
 
 From the environment: NOOBIFY_VERSION, NOOBIFY_SUM (the setup program's SHA-256),
 NOOBIFY_DOWNLOAD_BASE (https://downloads.noobify.xyz), and optionally NOOBIFY_NOTES,
-NOOBIFY_SIGNED=1, NOOBIFY_DOWNLOAD_PAGE and NOOBIFY_PUBLISHED (when, as
-2026-11-28T12:00:00Z; now unless set).
+NOOBIFY_SIGNED=1, NOOBIFY_DOWNLOAD_PAGE, NOOBIFY_PUBLISHED (when, as
+2026-11-28T12:00:00Z; now unless set), NOOBIFY_CHANGELOG (CHANGELOG.md, for this
+version's grouped changes) and NOOBIFY_SETUP_SIZE / NOOBIFY_ZIP_SIZE (the files' sizes
+in bytes).
 
 Under <out folder>, at the paths they are served at under the base:
 
@@ -29,7 +31,15 @@ releases.json (see `hosted_versions` in src/update.rs), newest first:
 
     { "releases": [
         { "version": "0.5.1", "url": "<as the manifest's>", "sha256": "<as the manifest's>",
-          "prerelease": false, "published_at": "2026-11-28T12:00:00Z", "notes": "..." } ] }
+          "prerelease": false, "published_at": "2026-11-28T12:00:00Z", "notes": "...",
+          "zip": "<base>/v0.5.1/Noobify-0.5.1.zip",
+          "setup_size": 12345678, "zip_size": 23456789,       when known
+          "changes": [ { "group": "New", "items": [ { "name": "...", "about": "..." } ] } ] } ] }
+
+`zip`, the sizes and `changes` are for the page of every version (relay/src/releases.js);
+noobify itself passes them over, and older entries without them still read. `changes`
+is this version's section of CHANGELOG.md as src/news.rs reads it, left out when there
+is no section or nothing in it.
 
 The versions already in the list are kept as they are, whatever else they hold. A list
 that doesn't read stops the release: writing a new one would lose every older version.
@@ -57,6 +67,41 @@ def order(version):
 
 def setup_url(base, version):
     return f"{base}/v{version}/Noobify-{version}-setup.exe"
+
+
+def zip_url(base, version):
+    return f"{base}/v{version}/Noobify-{version}.zip"
+
+
+GROUPS = ("New", "Improved", "Changed", "Fixed")
+
+
+def changes(text, version):
+    """`version`'s section of CHANGELOG.md (`text`) as `parse` in src/news.rs reads it:
+    `### group` headings and `- **name**: about` entries, in order, each group with at
+    least one entry. An entry before any heading is New, as there."""
+    groups, inside = [], False
+    for line in (l.strip() for l in text.splitlines()):
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = line[3:].strip() == version
+        elif not inside:
+            continue
+        elif line.startswith("### "):
+            groups.append({"group": line[4:].strip(), "items": []})
+        elif line.startswith("- **"):
+            name, _, about = line[4:].partition("**")
+            about = about.lstrip(":").strip()
+            if not groups:
+                groups.append({"group": "New", "items": []})
+            groups[-1]["items"].append({"name": name.strip(), "about": about})
+    return [g for g in groups if g["group"] in GROUPS and g["items"]]
+
+
+def size(value):
+    """A file's size in bytes from the environment, or None."""
+    return int(value) if isinstance(value, str) and value.isdigit() and 0 < int(value) < 2**40 else None
 
 
 def manifest(env):
@@ -113,7 +158,15 @@ def write(out, env, existing):
     early = "-beta." in version
     made = manifest(env)
     published = env.get("NOOBIFY_PUBLISHED") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    entry = {"version": version, "url": made["url"], "sha256": sha, "prerelease": early, "published_at": published, "notes": made["notes"]}
+    entry = {"version": version, "url": made["url"], "sha256": sha, "prerelease": early, "published_at": published, "notes": made["notes"], "zip": zip_url(base, version)}
+    for key, name in (("setup_size", "NOOBIFY_SETUP_SIZE"), ("zip_size", "NOOBIFY_ZIP_SIZE")):
+        if size(env.get(name)):
+            entry[key] = size(env.get(name))
+    if env.get("NOOBIFY_CHANGELOG"):
+        with open(env["NOOBIFY_CHANGELOG"], encoding="utf-8") as f:
+            grouped = changes(f.read(), version)
+        if grouped:
+            entry["changes"] = grouped
     files = {
         f"v{version}/manifest.json": made,
         "latest-experimental.json" if early else "latest.json": made,

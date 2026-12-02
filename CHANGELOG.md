@@ -8,22 +8,54 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 
 ## 0.5.0
 
-The first stable 0.5.0: playback comes first on a large Spotify library's first start, YouTube limits never leak and songs play from SoundCloud on the first click, clean and explicit versions match properly with a new Music video audio setting, and Now Playing sizes itself across narrow, short and wide windows.
+The first stable 0.5.0, everything since 0.4.5 in one: listening parties that outlive their host with invite links, reactions and recaps, a redesigned Settings, Search and Home, smart shuffle and radio from anything, offline mode and music folders, music videos and lyrics in sync, and a player that keeps playing when YouTube or Spotify hold back.
 
 ### New
-- **Music video audio**: A new setting in Settings → Playback (**Auto**, **Always studio** or **Always video**) for every song without its own Sync choice. On Auto, a Spotify Premium song under a music video that lines up cleanly plays the record you have saved, so an explicit song stays explicit under a clean video.
-- **The 0.5.0 milestone**: Everything from the 0.5.0 betas arrives together for everyone: the redesigned Settings, intent-aware blending of YouTube and SoundCloud uploads in recommendations, everyday memory under 100 MB with a music video's decoding memory given back when you stop watching, and noobify now licensed under the GPL-3.0 with its credits and attributions in the README.
+- **Listening parties, grown up**: A party outlives its host (the member there longest takes over), invite links let friends straight in or ask you first, pasting a party link into Search joins it, and an invite opens a page on noobify.xyz showing what's playing. Updating noobify mid-party brings you back into the same party.
+- **Reactions and party recaps**: Hearts and emoji float up for everyone, and leaving a party shows a recap told in chapters: who came, the DJ who picked the most, the anthem, the peak, songs saved and every song played with its reactions, with **Copy** and **Save PNG**.
+- **Smart shuffle**: The shuffle button goes off, shuffle, smart shuffle. Suggestions like the playlist are mixed in every few songs, marked with a sparkle in Next up, leaving out songs you recently skipped.
+- **Radio from anything**: Start a radio from any song, album, playlist, Liked Songs or crate. It plays songs like the list's, never the list's own, and keeps going as you scroll.
+- **Offline mode and music folders**: Songs on your PC and downloaded songs keep playing when the internet goes (or with **Work offline** on), and folders you pick or drop onto noobify are kept in step, each with a playlist of its own.
+- **A new first screen and tour**: Sign in with Spotify, continue without it, or use noobify offline, then a skippable tour over the real window that shows radio and the handy things worth knowing.
+- **Share and move playlists**: Share a playlist as an unlisted link that lasts an hour to 30 days, export one as a folder of MP3, original or WAV files with an `.m3u8`, and import Apple Music, CSV, M3U, exported folders or your Spotify streaming history. What you import stays on your PC.
+- **Music video audio**: A setting in Settings → Playback (**Auto**, **Always studio** or **Always video**) for every song without its own Sync choice. On Auto, a Spotify Premium song under a music video that lines up cleanly plays the record you have saved, so an explicit song stays explicit under a clean video.
+- **Player-bar Audio popover**: Switch output devices (falling back to System default if one is unplugged), tune the 10-band EQ and set audio delay right beside Volume.
+- **Downloads panel**: See what's downloading now, what's next and what couldn't be fetched, with Pause, Try again and Remove, and a ring showing how many of a list's songs are on this PC.
+- **Follow any artist, one page each**: YouTube channels and SoundCloud profiles can be followed, with Artist radio and pages of their own, and an artist with accounts on several services gets one page, joined only on hard evidence.
+- **Make it yours**: Interface size (Default, Large, Larger), the Clear theme, sortable and filterable song lists, compact lists, pinning to Your Library, renaming playlists in place, Save Crates, and Windows taskbar hover controls.
+- **Go back to an older version**: From Settings, starting with 0.5.0.
+- **Licence and credits**: noobify is licensed under the GPL-3.0, with its credits and attributions in the README.
 
 ### Improved
-- **Large Spotify libraries on first start**: While a big library is still syncing, the song you click plays first and promptly, library lookups wait their turn, and songs Spotify streams to your Premium account are never fetched from YouTube ahead of time.
-- **Clean vs. explicit versions**: Matching recognises explicit records again (using Spotify and Deezer's explicit marks and YouTube Music's explicit badge), puts clean, censored and radio-edit music videos behind the real one, and only puts an "explicit" video ahead when it's on the artist's own channel or VEVO. Songs matched before heal to the right version on their own.
-- **Now Playing sizing**: Lyrics are sized from your font's measured letter width, held to a comfortable measure and centred on wide windows, the visualiser gives way on short windows so the cover keeps its space, and Interface size steps follow the monitor the window is on and come back to the exact size you started from.
-- **Smart Shuffle**: Switching to a new playlist brings its first suggestions at once, and a cleared **Next up** stays cleared instead of refilling when a batch arrives.
+- **Settings, redesigned**: One scrolling page with a chapter rail, live search across every setting, card sections and segmented controls.
+- **Search and Home**: Search leads with a Top Result card beside a blended Top 8 from Spotify, YouTube and SoundCloud, shows results as each source answers, finds the artist you meant from a close spelling, and brings up artists' cards. Home gains a Quick Grid and an **On repeat** shelf, and its rows ask YouTube a fraction as often.
+- **Recommendations that learn**: For You, smart shuffle, Autoplay, Radio and the Dig learn from your listens, skips and removals on your PC, leave out slowed, sped-up and nightcore edits, and blend in fitting YouTube and SoundCloud uploads. **Not interested** is in every song menu.
+- **Music videos and lyrics in sync**: The right video for the song, lined up to the millisecond and starting with the song. Lyrics follow cuts and scenes, switching between the song's and the video's sound carries on without a break, and the **Sync** popover sets each song's source and timing, with **Wrong video?** and **Wrong lyrics?** to put things right.
+- **Clean vs. explicit versions**: Matching recognises explicit records from Spotify and Deezer's marks, puts clean, censored and radio-edit videos behind the real one, and looks for a song's audio on regular YouTube and SoundCloud. Songs matched before heal on their own.
+- **Shuffle and repeat**: Shuffle keeps one artist from playing twice in a row and brings back songs you haven't heard in a while, repeat all loops only the playlist, and both are remembered between starts.
+- **Now Playing and the visualiser**: The visualiser glows behind every page and grows into Now Playing, follows speaker and headphone switches, works for Spotify songs, and defaults to Aurora. Lyrics are sized to your font and window, and narrow windows get a queue drawer and a full-screen video HUD.
+- **Gentler on YouTube**: noobify paces itself across the whole app, reuses answers it already has, keeps a few of each hour's checks for the song you're playing, and holds its hourly limits across restarts.
+- **Updates and downloads**: Downloads and updates come from noobify's own downloads, every release has its notes at noobify.xyz/releases, noobify checks for an update on every launch, and a banner offers **Restart to update** when one is ready.
+- **Large Spotify libraries on first start**: While a big library is still syncing, the song you click plays first and promptly, and songs Spotify streams to your Premium account are never fetched from YouTube ahead of time.
+- **Memory**: Everyday memory stays under 100 MB, a music video's decoding memory is given back when you stop watching, and Settings shows the same memory figure as Task Manager.
+- **One look everywhere**: One song menu on every song, popovers and dialogs that look alike and close with a click outside or Escape, status toasts above the player bar, and long titles shown in full on hover.
+
+### Changed
+- **Shortcuts**: Shortcuts that work from any app are now Ctrl+Alt+F6 (play/pause), F7/F9 (previous/next) and F10/F11 (volume), so they no longer clash with Windows Magnifier, VS Code or AltGr keyboards. Keys you already picked stay.
+- **Your Discord status while hosting**: Friends see the Listen along and Join party buttons, which open the party's page; your invite link still lets people straight in.
+- **Spotify**: noobify asks Spotify for reading and playing only.
+- **Drag to queue**: Songs are added to the queue from the song menu or a right-click, no longer by dragging.
+- **New look for new listeners**: Fresh setups start on the Clear theme with the visualiser on and **Normal (-14 LUFS)** volume levelling. Your own choices stay as they are.
 
 ### Fixed
-- **YouTube limits**: While YouTube is holding noobify back, nothing more is asked of it, a song you click plays from SoundCloud on the first try (the studio record first, explicit before clean, with the closest full take only as a one-off said so), and playback recovers quickly once the limit lifts.
-- **Music videos on slow connections**: A video still downloading is no longer marked failed after a few seconds, and a failed one is opened once more instead of leaving the thumbnail up for the whole song.
-- **Spotify refusing playback**: A song Spotify refuses for good now plays from your saved copy or YouTube straight away with no retry loop, and if Spotify keeps refusing songs, noobify leaves it alone for a few minutes and plays elsewhere before quietly trying again.
+- **YouTube limits**: While YouTube is holding noobify back, nothing more is asked of it, a song you click plays from SoundCloud, Spotify or your own files on the first try, and playback recovers quickly once the limit lifts.
+- **Songs that loaded forever**: Every download and web request gives up in time and says why, dead SoundCloud streams fail fast, failed auto-played songs move on with a notice, and a stuck song is tried again later.
+- **Spotify playback**: Songs no longer play silently after you change speakers, a song Spotify refuses plays from your saved copy or YouTube at once, and if Spotify keeps refusing, noobify leaves it alone a few minutes before trying again.
+- **Downloaded songs kept**: Spotify songs you downloaded, liked or kept on this PC stay in the song bank, and clearing covers keeps your saved and Liked Songs.
+- **Music videos on slow connections**: A video still downloading is no longer marked failed after a few seconds, and one that couldn't be looked up in a busy moment is looked up again later.
+- **Privacy and safety in parties**: A song from the host's own files never reveals where it is on their PC, nobody in a party can make your noobify fetch an address of theirs, no web page can control noobify, and each listener's token is bound to them.
+- **Nothing you make is lost**: Not to two saves at once, a busy file, an unreadable library, or a download in progress.
+- **Lyrics, stats and search**: Synced lyrics stay in time with what you hear, artists with a comma in their name are one artist in your stats, and Earth no longer brings up Earth, Wind & Fire.
 
 ## 0.5.0-beta.20
 

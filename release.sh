@@ -169,7 +169,7 @@ if [ -n "$check" ]; then
     # The bucket's manifests can be made for this version (with a checksum that is
     # nobody's, into a folder thrown away), and are made as they should be.
     made="$(mktemp -d)"
-    NOOBIFY_VERSION="$version" NOOBIFY_SUM="$(printf '0%.0s' $(seq 64))" "$python" scripts/release-manifests.py "$made" ${NOOBIFY_RELEASES_JSON:+"$NOOBIFY_RELEASES_JSON"} >/dev/null || { rm -rf "$made"; exit 1; }
+    NOOBIFY_VERSION="$version" NOOBIFY_SUM="$(printf '0%.0s' $(seq 64))" NOOBIFY_CHANGELOG=CHANGELOG.md "$python" scripts/release-manifests.py "$made" ${NOOBIFY_RELEASES_JSON:+"$NOOBIFY_RELEASES_JSON"} >/dev/null || { rm -rf "$made"; exit 1; }
     rm -rf "$made"
     out="$("$python" scripts/test-release-manifests.py)" || { echo "$out" | grep -v '^ok' >&2; exit 1; }
     exit 0
@@ -194,7 +194,8 @@ if [ -n "$r2" ]; then
             *) echo "release.sh: $base/releases.json answered $code; nothing was uploaded (NOOBIFY_RELEASES_JSON names a file to use instead)" >&2; exit 1 ;;
         esac
     fi
-    NOOBIFY_VERSION="$version" NOOBIFY_SUM="$sum" "$python" scripts/release-manifests.py dist/r2 ${there:+"$there"} >/dev/null
+    # (The sizes and the grouped changes are for the page of every version.)
+    NOOBIFY_VERSION="$version" NOOBIFY_SUM="$sum" NOOBIFY_CHANGELOG=CHANGELOG.md NOOBIFY_SETUP_SIZE="$(wc -c < "$setup" | tr -d ' ')" NOOBIFY_ZIP_SIZE="$( [ -f "$zip" ] && wc -c < "$zip" | tr -d ' ')" "$python" scripts/release-manifests.py dist/r2 ${there:+"$there"} >/dev/null
     [ -n "$there" ] || [ -n "$publish" ] || echo "release.sh: dist/r2/releases.json lists this version alone; --publish adds it to the list there is"
 fi
 
