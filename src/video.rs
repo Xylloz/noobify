@@ -2483,15 +2483,96 @@ fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
     play(s, id, now, wake)
 }
 
+/// How much of a video file arriving is read at a time: the start of it says what is in
+/// it, and a decoder that found nothing in what had come waits for this much more.
+const FILE_PART: u64 = 64 * 1024;
+
+/// Waits until `need` bytes of a file arriving are here (`bytes`), it has all come
+/// (`done`), or the video is `stopped`: true then. False once `most` has gone by with
+/// none of these: nothing is coming (a download stalled), and it is given up on rather
+/// than waited for all song.
+fn part_here(stopped: &dyn Fn() -> bool, done: &dyn Fn() -> bool, bytes: &dyn Fn() -> u64, need: u64, most: Duration) -> bool {
+    let begun = Instant::now();
+    while !stopped() && !done() && bytes() < need {
+        if begun.elapsed() > most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    true
+}
+
+/// What a decoder that ended (`frames` pictures read) leaves of the picture, as the
+/// failures in a row it makes (`failures` before it); `None`: given up on. A file still
+/// arriving that gave nothing yet (a slow line, read up to what had come) is no
+/// failure: it is read again as more comes. Nor is one all here and whole (the song
+/// opened past the video's end). Only a file whose download ended badly counts, and
+/// three in a row and it will not work.
+fn after_read(frames: u32, done: bool, ok: bool, failures: u32) -> Option<u32> {
+    if frames > 0 {
+        return Some(0);
+    }
+    if !(done && !ok) {
+        return Some(failures);
+    }
+    (failures < 2).then_some(failures + 1)
+}
+
+/// How long after a music video fails it is opened once more (see `reopen`).
+pub const REOPEN_AFTER: Duration = Duration::from_secs(5);
+
+/// Whether a music video that failed (seen failed `failed_for` ago) is opened once more
+/// for the song playing: a while after, once a song at most (`reopened`: it was), and
+/// never while YouTube is refusing this computer (`refused`), when nothing is asked of
+/// it at all.
+pub fn reopen(failed_for: Duration, reopened: bool, refused: bool) -> bool {
+    !reopened && !refused && failed_for >= REOPEN_AFTER
+}
+
+/// The page's note of the music video on screen (see `reopen`): which song and video
+/// it is for, since when it has been seen failed, and whether it was opened once more.
+#[derive(Default)]
+pub struct Reopen {
+    of: String,
+    seen: Option<Instant>,
+    done: bool,
+}
+
+impl Reopen {
+    /// Whether the video `of` ("uri id": a song and its video), seen `failed` or not at
+    /// `at`, is opened once more now; else, while it may still be, how long until then.
+    pub fn due(&mut self, of: &str, failed: bool, at: Instant, refused: bool) -> (bool, Option<Duration>) {
+        if self.of != of {
+            *self = Reopen { of: of.to_owned(), ..Default::default() };
+        }
+        if !failed {
+            self.seen = None;
+            return (false, None);
+        }
+        let since = *self.seen.get_or_insert(at);
+        let failed_for = at.saturating_duration_since(since);
+        if reopen(failed_for, self.done, refused) {
+            (self.seen, self.done) = (None, true);
+            return (true, None);
+        }
+        (false, (!self.done).then(|| REOPEN_AFTER.saturating_sub(failed_for)))
+    }
+}
+
 /// Keeps a decoder running wherever the listener is, on the picture `now` brings
 /// (swapped for a sharper copy when one comes).
 fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()> {
     let stopped = || s.stop.load(Ordering::Relaxed);
     let (mut failures, mut shown_any) = (0, false);
+    // How much of the file is read for: its first part, then more after a read that
+    // found nothing in what had come.
+    let mut need = FILE_PART;
     while !stopped() {
-        // A first part to read: the start of the file says what is in it.
-        while !stopped() && !now.done() && now.bytes() < 64 * 1024 {
-            std::thread::sleep(Duration::from_millis(30));
+        // A first part to read: the start of the file says what is in it. (Nothing
+        // more coming for as long as yt-dlp may take to answer at all: given up on.)
+        if !part_here(&stopped, &|| now.done(), &|| now.bytes(), need, FIRST_WORD) {
+            crate::trace("video: nothing more came of it");
+            return None;
         }
         if stopped() {
             break;
@@ -2603,6 +2684,7 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
             Some(b) if b.ok() => {
                 crate::trace(&format!("video: sharper copy, {}x{}", b.w, b.h));
                 now = b;
+                need = FILE_PART;
                 s.from_ms.store(s.now_ms.load(Ordering::Relaxed), Ordering::Relaxed);
                 continue;
             }
@@ -2619,22 +2701,20 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
             }
             continue;
         }
-        if count > 0 {
-            failures = 0;
-        }
-        // Nothing from a file all here: from past its end (the song opened or jumped
-        // beyond a shorter video). It waits for a jump back, not marked failed.
-        if count == 0 && !now.ok() {
-            // Nothing came at all. Once may be a hiccup; again and it will not work.
-            failures += 1;
-            if failures > 2 {
-                return None;
-            }
+        // (Nothing from a file all here and whole: from past its end, the song opened or
+        // jumped beyond a shorter video. It waits for a jump back, not marked failed.)
+        let (done, ok) = (now.done(), now.ok());
+        failures = after_read(count, done, ok, failures)?;
+        if count == 0 && done && !ok {
+            // Its download ended badly. Once may be a hiccup: read again.
             continue;
         }
-        if !now.done() {
+        if !done {
             // Read up to what had arrived and waited 3 seconds for more (a slow line):
-            // on from where the sound is now.
+            // on from where the sound is now, once more has come if that gave nothing.
+            if count == 0 {
+                need = now.bytes() + FILE_PART;
+            }
             s.from_ms.store(s.now_ms.load(Ordering::Relaxed), Ordering::Relaxed);
             continue;
         }
@@ -2651,6 +2731,93 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A video still arriving that gave no picture yet (a slow line) is never counted
+    /// as failed, however often; one whose download ended badly is, and the third time
+    /// in a row it is given up on. Any picture shown starts the count afresh, and a file
+    /// all here and whole that gave nothing (opened past its end) is no failure either.
+    #[test]
+    fn a_slow_video_is_not_a_failed_one() {
+        // Still arriving, nothing read: never a failure, never given up.
+        let mut failures = 0;
+        for _ in 0..50 {
+            failures = after_read(0, false, false, failures).expect("still arriving");
+        }
+        assert_eq!(failures, 0);
+        // (The fetch's own `ok` is only ever set once it is done; either way.)
+        assert_eq!(after_read(0, false, true, 1), Some(1));
+        // Finished badly: once, twice, then given up on.
+        assert_eq!(after_read(0, true, false, 0), Some(1));
+        assert_eq!(after_read(0, true, false, 1), Some(2));
+        assert_eq!(after_read(0, true, false, 2), None);
+        // All here and whole, nothing from it: waits for a jump back, not a failure.
+        assert_eq!(after_read(0, true, true, 2), Some(2));
+        // Pictures came: the count starts again.
+        assert_eq!(after_read(12, true, false, 2), Some(0));
+        assert_eq!(after_read(1, false, false, 2), Some(0));
+    }
+
+    /// The wait for a part of a video to read is bounded: nothing coming for `most`
+    /// and it is given up on, while a part here, a file all here, or the video stopped
+    /// end it at once.
+    #[test]
+    fn the_wait_for_a_part_is_bounded() {
+        let never = || false;
+        let most = Duration::from_millis(200);
+        let begun = Instant::now();
+        assert!(!part_here(&never, &never, &|| 10, FILE_PART, most), "a stalled download is given up on");
+        let took = begun.elapsed();
+        assert!(took >= most && took < most + Duration::from_secs(2), "{took:?}");
+        let begun = Instant::now();
+        assert!(part_here(&never, &never, &|| FILE_PART, FILE_PART, Duration::from_secs(60)));
+        assert!(part_here(&never, &|| true, &|| 0, FILE_PART, Duration::from_secs(60)));
+        assert!(part_here(&|| true, &never, &|| 0, FILE_PART, Duration::from_secs(60)));
+        assert!(begun.elapsed() < Duration::from_secs(2), "none of these waits");
+        // The wait in use is yt-dlp's own to answer at all, not for ever.
+        assert_eq!(FIRST_WORD, Duration::from_secs(45));
+    }
+
+    /// A music video that failed is opened once more for the song, a few seconds
+    /// after, and only once; never while YouTube is refusing this computer.
+    #[test]
+    fn a_failed_video_is_opened_once_more_and_never_while_refused() {
+        assert!(!reopen(Duration::ZERO, false, false), "not at once");
+        assert!(!reopen(REOPEN_AFTER - Duration::from_millis(1), false, false));
+        assert!(reopen(REOPEN_AFTER, false, false));
+        assert!(reopen(Duration::from_secs(600), false, false));
+        // Once a song.
+        for after in [REOPEN_AFTER, Duration::from_secs(600)] {
+            assert!(!reopen(after, true, false), "only once");
+        }
+        // Never while refused, however long since.
+        for after in [Duration::ZERO, REOPEN_AFTER, Duration::from_secs(3600)] {
+            assert!(!reopen(after, false, true), "refused");
+        }
+        assert!(REOPEN_AFTER >= Duration::from_secs(2) && REOPEN_AFTER <= Duration::from_secs(15), "a short pause");
+    }
+
+    /// The page's note, frame by frame: a failed video is opened once more after the
+    /// pause and never again for that song, however often it fails; not at all while
+    /// YouTube refuses (then once it answers); and afresh for the next song.
+    #[test]
+    fn the_page_opens_a_failed_video_once_a_song() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = Reopen::default();
+        assert_eq!(r.due("song1 vid1", false, at(0), false), (false, None), "showing: nothing to do");
+        assert_eq!(r.due("song1 vid1", true, at(1), false), (false, Some(REOPEN_AFTER)), "failed: waits");
+        assert!(!r.due("song1 vid1", true, at(3), false).0);
+        assert_eq!(r.due("song1 vid1", true, at(6), false), (true, None), "opened once more");
+        // The new one fails too: never again this song.
+        for s in [7, 20, 600] {
+            assert_eq!(r.due("song1 vid1", true, at(s), false), (false, None), "once a song");
+        }
+        // Another song: its own one more try, but not while YouTube refuses.
+        assert!(!r.due("song2 vid2", true, at(700), true).0);
+        assert!(!r.due("song2 vid2", true, at(800), true).0, "refused, however long");
+        assert!(r.due("song2 vid2", true, at(801), false).0, "once it answers");
+        assert!(!r.due("song2 vid2", true, at(900), false).0);
+    }
 
     /// Every case of the gate: where the window is, the setting, how long it has been
     /// focused on the video and whether that showed a picture, against what the song's

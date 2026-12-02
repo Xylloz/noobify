@@ -4939,7 +4939,19 @@ impl App {
             // How tall it is drawn, in pixels (a 16:9 picture's height in a square, or
             // the square's): what decides how sharp a copy is fetched.
             let px = art.height().max(art.width() * 9.0 / 16.0) * ui.pixels_per_point();
-            if self.video.as_ref().is_none_or(|(of, _, _)| *of != id) {
+            // A video that failed is opened once more for the song, a while after, never
+            // while YouTube refuses this computer (see `video::reopen`); before, it was
+            // not opened again until the song was played again.
+            let failed = self.video.as_ref().is_some_and(|(of, video, _)| *of == id && video.failed());
+            let (again, wait) = self.video_reopen.due(&format!("{} {id}", t.uri), failed, std::time::Instant::now(), crate::youtube::refused());
+            if let Some(wait) = wait {
+                // (Drawn again then: nothing else may move on the page meanwhile.)
+                ctx.request_repaint_after(wait.max(Duration::from_millis(500)));
+            }
+            if again {
+                crate::trace(&format!("video: {id} opened once more"));
+            }
+            if self.video.as_ref().is_none_or(|(of, _, _)| *of != id) || again {
                 let wake = ctx.clone();
                 // A song that starts in full screen is fetched for the screen, not the page.
                 let open_px = if self.video_full { ctx.content_rect().height() * ui.pixels_per_point() } else { px };

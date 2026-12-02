@@ -882,6 +882,9 @@ struct App {
     gate_in: video::GateInput,
     /// The video on screen: its id, the decoder, and the picture last shown.
     video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
+    /// Whether the video on screen, failed, was opened once more for its song (see
+    /// `video::reopen`).
+    video_reopen: video::Reopen,
     /// Offline mode with made-up data, for working on the look.
     demo: bool,
     /// The tour of noobify, while it is open (see `tour`).
@@ -2842,6 +2845,7 @@ impl App {
             focus_since: None,
             gate_in: Default::default(),
             video: None,
+            video_reopen: Default::default(),
             demo: crate::args::all().any(|a| a == "--demo"),
             // A first run's, once its sign-in is done (until then the start screen is
             // all that shows). `--tour 3` opens it on its third step, for looking at it.
