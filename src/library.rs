@@ -503,8 +503,8 @@ mod tests {
     fn songs_dropped_go_to_the_listeners_own_list_they_are_let_go_over_else_the_one_open() {
         use crate::api::Card;
         let list = |id: &str, sub: &str| Card { id: id.into(), name: id.into(), sub: sub.into(), ..Default::default() };
-        let (liked, mine, made_here, theirs) = (list("liked", "Playlist"), list("37i9dQZF1DX0000000000a", "kylie"), list("own:1700000000000", ""), list("37i9dQZF1DX0000000000b", "Spotify"));
-        let into = |over: Option<&Card>, open: Option<&Card>| super::drop_into(over, open, "kylie").map(|c| c.id);
+        let (liked, mine, made_here, theirs) = (list("liked", "Playlist"), list("37i9dQZF1DX0000000000a", "listener"), list("own:1700000000000", ""), list("37i9dQZF1DX0000000000b", "Spotify"));
+        let into = |over: Option<&Card>, open: Option<&Card>| super::drop_into(over, open, "listener").map(|c| c.id);
         // Over a row or a tile: that list, when it's the listener's.
         assert_eq!(into(Some(&liked), None).as_deref(), Some("liked"));
         assert_eq!(into(Some(&mine), Some(&liked)).as_deref(), Some(mine.id.as_str()));

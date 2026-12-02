@@ -127,6 +127,13 @@ impl State {
         self.queue.get(self.index?)
     }
 
+    /// The song playing now and whether smart shuffle mixed it in: read together, as
+    /// `rows` reads the songs to come, so the Now playing row never shows one song
+    /// with another's mark.
+    pub fn now(&self) -> Option<(Track, bool)> {
+        self.current().map(|t| (t.clone(), self.suggested(&t.uri)))
+    }
+
     pub fn position_ms(&self) -> u32 {
         let extra = if self.playing && !self.loading { self.pos_at.elapsed().as_millis() as u32 } else { 0 };
         // (A length of 0 means it is not known yet, not that the song is over.)
@@ -5628,6 +5635,32 @@ mod steady_ten {
         let marks: Vec<usize> = sim.s.order.iter().enumerate().filter(|(_, i)| sim.s.suggested(&sim.s.queue[**i].uri)).map(|(p, _)| p).collect();
         assert!(marks.len() >= 12, "{marks:?}");
         assert!(marks[0] >= 2 && marks.windows(2).all(|w| (3..=4).contains(&(w[1] - w[0]))), "{marks:?}");
+    }
+
+    #[test]
+    fn the_song_playing_says_whether_smart_shuffle_picked_it() {
+        let mut sim = smart_sim(40, 3_000);
+        sim.started();
+        sim.tick(3_000);
+        let (first, picked) = sim.s.now().unwrap();
+        assert_eq!(first.uri, sim.s.current().unwrap().uri);
+        assert!(!picked, "the list's own song is no pick");
+        // A pick playing keeps its mark on the Now playing row.
+        let i = sim.s.upcoming().into_iter().find(|&i| sim.s.suggested(&sim.s.queue[i].uri)).unwrap();
+        let uri = sim.s.queue[i].uri.clone();
+        sim.s.go_to(i);
+        let (t, picked) = sim.s.now().unwrap();
+        assert_eq!(t.uri, uri);
+        assert!(picked, "a pick playing keeps its sparkle");
+        // One of the list's songs after it: no mark.
+        let j = sim.s.upcoming().into_iter().find(|&j| !sim.s.suggested(&sim.s.queue[j].uri)).unwrap();
+        sim.s.go_to(j);
+        let (t, picked) = sim.s.now().unwrap();
+        assert_eq!(t.uri, sim.s.queue[j].uri);
+        assert!(!picked);
+        // Nothing playing: nothing to mark.
+        sim.s.index = None;
+        assert!(sim.s.now().is_none());
     }
 
     #[test]

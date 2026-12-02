@@ -6378,11 +6378,13 @@ impl App {
             return;
         }
 
-        let (upcoming, cur, pos, auto) = {
+        // The song playing and its smart shuffle mark under one lock, as `State::rows`
+        // reads the songs to come.
+        let (upcoming, now, pos, auto) = {
             let s = player.state.locked();
-            (s.upcoming().len(), s.current().cloned(), s.position_ms(), s.auto_only())
+            (s.upcoming().len(), s.now(), s.position_ms(), s.auto_only())
         };
-        let Some(cur) = cur else {
+        let Some((cur, picked)) = now else {
             ui.label(RichText::new("Nothing queued. Double-click a song to play it.").color(p.dim));
             return;
         };
@@ -6394,6 +6396,10 @@ impl App {
         // In line with the queue's covers below (their rows are inset for the hover).
         let art = Rect::from_min_size(row.min + vec2(5.0, 2.0), vec2(56.0, 56.0));
         cover(ui, art, cur.art.as_deref().or(cur.art_big.as_deref()), 4.0, &cur.album, Kind::Album);
+        // A smart shuffle pick keeps its sparkle while it plays.
+        if picked {
+            suggested_mark(ui, art);
+        }
         let text = Rect::from_min_max(pos2(art.right() + 10.0, row.top() + 10.0), pos2(row.right(), row.bottom() - 10.0));
         let (top, bottom) = text.split_top_bottom_at_fraction(0.52);
         title_in(ui, top, &cur.name, FontId::proportional(15.0), p.accent);
@@ -6532,7 +6538,8 @@ impl App {
                     added_mark(ui, row.rect, &crate::along::added_by(&t.uri), party);
                 }
                 if suggested {
-                    suggested_mark(ui, row.rect);
+                    // (`song_row`'s cover.)
+                    suggested_mark(ui, Rect::from_min_size(row.rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0)));
                 }
                 if let Some(a) = did.act(&t, liked, &place) {
                     pick = Some(a);
@@ -10545,14 +10552,14 @@ fn invite_row(ui: &mut Ui, words: &str) -> bool {
 /// Smart shuffle's mark: on its button, and on each song it mixed into the queue.
 pub(crate) const SPARKLE: &str = "\u{f0674}";
 
-/// A song smart shuffle mixed into the queue: a sparkle on its cover in its row
-/// (`row`), saying so on hover.
-fn suggested_mark(ui: &Ui, row: Rect) {
+/// A song smart shuffle mixed into the queue: a sparkle on the top right corner of
+/// its cover (`art`), saying so on hover.
+fn suggested_mark(ui: &Ui, art: Rect) {
     let p = pal();
-    let mark = Rect::from_center_size(row.min + vec2(5.0 + 40.0 - 2.0, 5.0 + 2.0), vec2(16.0, 16.0));
+    let mark = Rect::from_center_size(pos2(art.right() - 2.0, art.top() + 2.0), vec2(16.0, 16.0));
     ui.painter().circle_filled(mark.center(), 9.0, p.tile);
     icon_at(ui, mark.center(), SPARKLE, 11.0, p.accent);
-    ui.interact(mark, ui.scope_id().with(("suggested", row.min.y as i32)), Sense::hover()).on_hover_text("Suggested by smart shuffle");
+    ui.interact(mark, ui.scope_id().with(("suggested", art.min.y as i32)), Sense::hover()).on_hover_text("Suggested by smart shuffle");
 }
 
 /// Who added a song to the party's queue: their mark on the song's cover in its row

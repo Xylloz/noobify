@@ -4494,9 +4494,9 @@ mod tests {
 
     #[test]
     fn a_file_of_the_hosts_never_shows_where_it_is() {
-        let file = crate::api::Track { uri: "local:C:/Users/me/Music/demo.mp3".into(), name: "Demo".into(), artists: "Me".into(), art: Some("file:///C:/Users/me/Music/cover.jpg".into()), duration_ms: 1000, ..Default::default() };
+        let file = crate::api::Track { uri: "local:C:/Users/listener/Music/demo.mp3".into(), name: "Demo".into(), artists: "Me".into(), art: Some("file:///C:/Users/listener/Music/cover.jpg".into()), duration_ms: 1000, ..Default::default() };
         let said = serde_json::to_string(&(super::shareable(&file), super::next_shared(std::slice::from_ref(&file)))).unwrap();
-        assert!(!said.contains("Users") && !said.contains("kylie") && !said.contains("file:"), "{said}");
+        assert!(!said.contains("Users") && !said.contains("listener") && !said.contains("file:"), "{said}");
         let shared = super::shareable(&file);
         assert!(shared.uri.starts_with(super::PRIVATE) && shared.name == "Demo" && !crate::link::playable(&shared.uri));
         // The same file is the same song to the room, song after song.
@@ -4877,10 +4877,10 @@ mod tests {
 
     #[test]
     fn a_file_s_name_in_the_room_is_keyed_to_this_install() {
-        let path = "file:C:/Users/me/Music/song.mp3";
+        let path = "file:C:/Users/listener/Music/song.mp3";
         let id = super::private_id(path);
         assert_eq!(id, super::private_id(path));
-        assert_ne!(id, super::private_id("file:C:/Users/me/Music/other.mp3"));
+        assert_ne!(id, super::private_id("file:C:/Users/listener/Music/other.mp3"));
         // Not what anyone guessing the place could make of it: the old unkeyed hash, or
         // a plain one.
         let mut fnv = 0xcbf29ce484222325u64;

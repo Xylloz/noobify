@@ -118,12 +118,12 @@
   <div class="wrap">
     <header class="sec-head">
       <p class="tag">Memory &amp; speed</p>
-      <h2 id="memory-h">Under 8% of Spotify's memory.</h2>
-      <p>Measured in Windows Task Manager (private working set). Even while actively decoding a 1080p music video, noobify uses less than half the RAM of Spotify sitting idle on its homepage — while opening pages on the next frame (~14 ms).</p>
+      <h2 id="memory-h">Under 100 MB, every day.</h2>
+      <p>Measured in Windows Task Manager (private working set): about 51 MB with nothing playing and under 100 MB while it plays music — under 8% of Spotify sitting idle on its homepage. A music video takes decode and frame memory only while you're watching it, and gives it back when you stop. Pages still open on the next frame (~14 ms).</p>
     </header>
     <div class="bench-kpis">
-      <div class="kpi"><p class="kpi-k">Idle in Task Manager</p><p class="kpi-v">51<small>MB</small></p><p class="kpi-c">1 process · under 8% of Spotify idle</p></div>
-      <div class="kpi"><p class="kpi-k">Decoding 1080p video</p><p class="kpi-v">&lt; half</p><p class="kpi-c">~280–300 MB vs. Spotify's 656 MB idle · back to 59 MB on stop</p></div>
+      <div class="kpi"><p class="kpi-k">Everyday in Task Manager</p><p class="kpi-v">&lt;100<small>MB</small></p><p class="kpi-c">1 process · ~51–95 MB idle or playing music</p></div>
+      <div class="kpi"><p class="kpi-k">Watching a 1080p video</p><p class="kpi-v">&lt; half</p><p class="kpi-c">~280–300 MB only while you watch, vs. Spotify's 656 MB idle · back to ~61 MB on stop</p></div>
       <div class="kpi"><p class="kpi-k">Page &amp; library loads</p><p class="kpi-v">~14<small>ms</small></p><p class="kpi-c">next-frame UI · 2,400-song library in ~30 ms</p></div>
     </div>
     <div class="chart">
@@ -137,7 +137,7 @@
           <li class="bench-row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:100%"></span></span><span class="row-v">656 MB</span></li>
       </ul>
       <div class="axis" aria-hidden="true"><span></span><span><span>0</span><span>328 MB (half of Spotify idle)</span><span>656 MB</span></span><span></span></div>
-      <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. Noobify 1080p video peak drops back to 59 MB after five videos in a row.</p>
+      <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. After five 1080p music videos in a row, noobify settles back to about 61 MB.</p>
     </div>
   </div>
 </section>
@@ -375,7 +375,7 @@
             <p class="tag">Music videos</p>
             <h3>The video finds you.</h3>
             <p>Play a song and noobify automatically finds its official music video and locks it to the studio track — lyrics on the side, Theater mode one click away. Switch Theater off and the visualizer comes right back underneath.</p>
-            <p>A 1080p video takes memory only while you're watching it, around 280–300 MB. Stop the video and noobify is back under 100 MB: no browser tab left open behind it, no video engine kept running.</p>
+            <p>A 1080p video takes decode and frame memory only while you're watching it, around 280–300 MB. Stop the video and noobify gives it back, down under 100 MB again (about 61 MB after five videos in a row): no browser tab left open behind it, no video engine kept running.</p>
           </div>
           <div class="clip clip-video" data-clip="video">
             <picture>
@@ -682,7 +682,7 @@
             <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Varies by player</span></td>
           </tr>
           <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Under 100 MB while playing audio, about 280–300 MB while decoding a 1080p music video, and back to about 59 MB once it stops. Spotify: 7 processes on its homepage. For reference, a single paused YouTube watch page in Chrome took ~544 MB across 13 processes.</p></details></td>
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Under 100 MB while playing audio, about 280–300 MB while decoding a 1080p music video, and back to about 61 MB once it stops. Spotify: 7 processes on its homepage. For reference, a single paused YouTube watch page in Chrome took ~544 MB across 13 processes.</p></details></td>
           </tr>
         </tbody>
       </table>
@@ -810,7 +810,7 @@
         </details>
         <details>
           <summary>How much memory does it use?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was at 59 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives.</p>
+          <p>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was back at about 61 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives.</p>
         </details>
         <details>
           <summary>Does it work with Discord?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>

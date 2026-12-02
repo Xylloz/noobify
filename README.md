@@ -34,7 +34,7 @@ Written in Rust with [egui](https://github.com/emilk/egui). Free, under the GNU 
 
 ## Get it
 
-**[Download the installer](https://relay.example.invalid/download)** (always the
+**[Download the installer](https://noobify.xyz/download)** (always the
 newest `Noobify-<version>-setup.exe`) and open it. If Windows says "Windows protected your
 PC", click **More info**, then **Run anyway**: noobify isn't code signed yet. Installed
 copies update themselves.
@@ -245,3 +245,16 @@ under its own license. The Skyline theme's picture (`assets/skyline.jpg`) is art
 license. The listening party's reaction emoji (`assets/twemoji`) are from
 [Twemoji](https://github.com/jdecked/twemoji), © Twitter, Inc and other contributors,
 licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Also by others, each under its own license:
+
+- The font built into noobify.exe, [JetBrainsMono Nerd Font](https://www.nerdfonts.com), is
+  [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), © The JetBrains Mono Project
+  Authors, under the [SIL Open Font License 1.1](assets/JetBrainsMono-OFL.txt).
+- Spotify playback uses [librespot](https://github.com/librespot-org/librespot)
+  (`librespot-core` and its sister crates, MIT); `vendor/librespot-core` is a copy with one
+  change, described in `vendor/librespot-core/NOOBIFY.md`.
+- The website's pages fall back to Selawik, © Microsoft
+  Corporation, under the SIL Open Font License 1.1, where Segoe UI isn't installed.
+
+The installer's `LICENSES.txt` lists what ships with noobify.
