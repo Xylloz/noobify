@@ -118,7 +118,7 @@ pub fn fit(k: &Known, now: u64) -> f32 {
 /// remix/club marker words from a title for exact normalized title matching.
 fn strip_remix_suffix(title: &str) -> String {
     const REMIX_WORDS: [&str; 13] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash", "up"];
-    const TRAILING_MODS: [&str; 16] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash", "up", "club", "extended", "dj"];
+    const TRAILING_MODS: [&str; 15] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash", "club", "extended", "dj"];
     let mut base = crate::lyrics::unbracketed(title);
     for sep in [" - ", " | ", " / "] {
         if let Some((head, tail)) = base.rsplit_once(sep) {
@@ -137,6 +137,9 @@ fn strip_remix_suffix(title: &str) -> String {
         let low: String = last.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
         if TRAILING_MODS.contains(&low.as_str()) {
             words.pop();
+        } else if low == "up" && words.len() >= 2 && words[words.len() - 2].eq_ignore_ascii_case("mash") {
+            // ("Mash up" is a marker; "up" alone is the title's: "Wake Up".)
+            words.truncate(words.len() - 2);
         } else {
             break;
         }
@@ -557,5 +560,19 @@ mod tests {
         assert!(!is_playlist_remix_dup(&tr("soundcloud:4", "Kanye West - Street Lights (Remix)", "DJ X"), &list, &songs));
         assert!(!is_playlist_remix_dup(&tr("soundcloud:5", "Other Artist - Flashing Lights (Remix)", "Other Artist"), &list, &songs));
         assert!(!is_playlist_remix_dup(&tr("soundcloud:6", "Kanye West - Flashing Lights (Unreleased Demo)", "vault"), &list, &songs));
+    }
+
+    /// A trailing "up" is part of the title ("Wake Up"); only "mash up" is a marker.
+    #[test]
+    fn a_trailing_up_stays_unless_it_is_a_mash_up() {
+        assert_eq!(strip_remix_suffix("Wake Up Remix"), "Wake Up");
+        assert_eq!(strip_remix_suffix("Wake Up Mash Up"), "Wake Up");
+        assert_eq!(strip_remix_suffix("Wake Up Mashup"), "Wake Up");
+        let tr = |uri: &str, name: &str, artists: &str| Track { uri: uri.into(), name: name.into(), artists: artists.into(), ..Default::default() };
+        let list = vec![tr("spotify:track:w", "Wake Up", "Arcade Fire"), tr("spotify:track:x", "Wake", "Arcade Fire")];
+        let songs: std::collections::HashSet<(String, String)> = list[..1].iter().map(song_key).collect();
+        assert!(is_playlist_remix_dup(&tr("soundcloud:w", "Wake Up Remix", "Arcade Fire"), &list[..1], &songs));
+        let songs: std::collections::HashSet<(String, String)> = list[1..].iter().map(song_key).collect();
+        assert!(!is_playlist_remix_dup(&tr("soundcloud:w", "Wake Up Remix", "Arcade Fire"), &list[1..], &songs), "not taken for \"Wake\"");
     }
 }

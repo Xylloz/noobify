@@ -84,6 +84,22 @@ pub struct State {
     lapped: bool,
 }
 
+/// What Clear took out of the queue (see `State::clear_upcoming`), for Undo.
+pub struct Cleared {
+    /// In the order they would have played.
+    songs: Vec<Track>,
+    /// Those smart shuffle had mixed in, by uri: they come back as its suggestions.
+    picks: std::collections::HashSet<String>,
+    /// Those that played once (see `State::once`), by uri.
+    once: std::collections::HashSet<String>,
+}
+
+impl Cleared {
+    pub fn len(&self) -> usize {
+        self.songs.len()
+    }
+}
+
 /// Smart shuffle's bookkeeping (see `State::smart_fill`).
 #[derive(Default)]
 struct Smart {
@@ -585,6 +601,26 @@ impl State {
         if self.shuffle { self.order.get(self.at + 1..).unwrap_or_default().to_vec() } else { (cur + 1..self.queue.len()).collect() }
     }
 
+    /// The songs to come at places `rows` (counted from the next song), each with its
+    /// place, its queue index and whether smart shuffle mixed it in: read together, so
+    /// a row never shows one song with another's index or mark. Only those rows are
+    /// copied.
+    pub fn rows(&self, rows: std::ops::Range<usize>) -> Vec<(usize, usize, Track, bool)> {
+        let Some(cur) = self.index else { return Vec::new() };
+        let (first, n) = (rows.start, rows.len());
+        let at: Vec<usize> = if self.shuffle { self.order.get(self.at + 1..).unwrap_or_default().iter().skip(first).take(n).copied().collect() } else { (cur + 1..self.queue.len()).skip(first).take(n).collect() };
+        at.into_iter().enumerate().filter_map(|(k, i)| self.queue.get(i).map(|t| (first + k, i, t.clone(), self.suggested(&t.uri)))).collect()
+    }
+
+    /// Where the song `uri` a row showed at queue index `index` is now: there still,
+    /// or (the queue changed since) among the songs to come. None once it is gone.
+    pub fn shown(&self, index: usize, uri: &str) -> Option<usize> {
+        if self.queue.get(index).is_some_and(|t| t.uri == uri) {
+            return Some(index);
+        }
+        self.upcoming().into_iter().find(|&i| self.queue.get(i).is_some_and(|t| t.uri == uri))
+    }
+
     /// Plays queue entry `index` next: picked from the songs still to come (the ones
     /// before it count as passed), or from anywhere else.
     fn go_to(&mut self, index: usize) {
@@ -772,28 +808,58 @@ impl State {
     }
 
     /// Drops everything after the current song. Gives what was dropped, in the order
-    /// it would have played (for Undo).
-    fn clear_upcoming(&mut self) -> Vec<Track> {
-        let Some(cur) = self.index else { return Vec::new() };
-        let gone: Vec<Track> = self.upcoming().iter().filter_map(|&i| self.queue.get(i).cloned()).collect();
+    /// it would have played, and which were smart shuffle's or played once (for Undo).
+    fn clear_upcoming(&mut self) -> Cleared {
+        let Some(cur) = self.index else { return Cleared { songs: Vec::new(), picks: Default::default(), once: Default::default() } };
+        let songs: Vec<Track> = self.upcoming().iter().filter_map(|&i| self.queue.get(i).cloned()).collect();
+        let picks = songs.iter().map(|t| t.uri.clone()).filter(|u| self.smart.songs.contains(u)).collect();
+        let once = songs.iter().map(|t| t.uri.clone()).filter(|u| self.once.contains(u)).collect();
         // Cleared stays cleared: autoplay's songs waiting unseen go too, and a batch on
         // its way is let go; more are picked only once another song starts.
         self.picks.new_run();
         if !self.shuffle {
             self.queue.truncate(cur + 1);
-            return gone;
+        } else {
+            // What has played stays, in the order it played (Back still walks it).
+            let heard: Vec<usize> = self.order.iter().take(self.at + 1).copied().collect();
+            let mut kept = heard.clone();
+            kept.sort_unstable();
+            let queue = std::mem::take(&mut self.queue);
+            self.queue = kept.iter().map(|&i| queue[i].clone()).collect();
+            let new = |i: usize| kept.binary_search(&i).unwrap_or(0);
+            self.order = heard.iter().map(|&i| new(i)).collect();
+            self.at = self.order.len().saturating_sub(1);
+            self.index = Some(new(cur));
         }
-        // What has played stays, in the order it played (Back still walks it).
-        let heard: Vec<usize> = self.order.iter().take(self.at + 1).copied().collect();
-        let mut kept = heard.clone();
-        kept.sort_unstable();
-        let queue = std::mem::take(&mut self.queue);
-        self.queue = kept.iter().map(|&i| queue[i].clone()).collect();
-        let new = |i: usize| kept.binary_search(&i).unwrap_or(0);
-        self.order = heard.iter().map(|&i| new(i)).collect();
-        self.at = self.order.len().saturating_sub(1);
-        self.index = Some(new(cur));
-        gone
+        // A song cleared is no longer smart shuffle's, nor one that plays once: its uri
+        // may come again as anything. (Autoplay's stay known: see `PlayerHandle::put_back`.)
+        let left: std::collections::HashSet<&str> = self.queue.iter().map(|t| t.uri.as_str()).collect();
+        for t in songs.iter().filter(|t| !left.contains(t.uri.as_str())) {
+            self.smart.songs.remove(&t.uri);
+            self.once.remove(&t.uri);
+        }
+        Cleared { songs, picks, once }
+    }
+
+    /// Puts what Clear took out back (Undo): see `PlayerHandle::put_back`. Smart
+    /// shuffle's songs wait first among its suggestions and are mixed in again as it
+    /// mixes them in (see `smart_fill`), not dealt in among the rest. Whether the first
+    /// song back starts playing (nothing was).
+    fn put_back(&mut self, gone: Cleared, unwanted: &dyn Fn(&Track) -> bool) -> bool {
+        let Cleared { songs, picks, once } = gone;
+        let picked: Vec<String> = songs.iter().filter(|t| self.auto.contains(&t.uri)).map(|t| t.uri.clone()).collect();
+        if picked.len() < songs.len() {
+            self.drop_auto();
+            self.auto.extend(picked);
+        }
+        let (smart, songs): (Vec<Track>, Vec<Track>) = songs.into_iter().partition(|t| picks.contains(&t.uri));
+        let songs: Vec<Track> = songs.into_iter().filter(|t| !self.upcoming().iter().any(|&i| self.queue[i].uri == t.uri)).collect();
+        self.once.extend(songs.iter().map(|t| t.uri.clone()).filter(|u| once.contains(u)));
+        let start = self.append(songs);
+        let smart: Vec<Track> = smart.into_iter().filter(|t| !self.queue.iter().any(|q| q.uri == t.uri)).collect();
+        self.picks.keep_first(smart);
+        self.smart_fill(unwanted);
+        start
     }
 
     /// For `--trace`: how many of autoplay's songs are to come, and how many wait.
@@ -941,6 +1007,20 @@ impl State {
         self.order.iter_mut().filter(|i| **i > index).for_each(|i| *i -= 1);
     }
 
+    /// The listener is queueing song `uri` themselves: if smart shuffle mixed it in,
+    /// that one (still to come) makes way, as autoplay's do (see `drop_auto`), and it is
+    /// no longer marked as a suggestion. The song playing stays where it is.
+    fn unsuggest(&mut self, uri: &str) {
+        if !self.smart.songs.remove(uri) {
+            return;
+        }
+        let mut gone: Vec<usize> = self.upcoming().into_iter().filter(|&i| self.queue.get(i).is_some_and(|t| t.uri == uri)).collect();
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for i in gone {
+            self.take_out(i);
+        }
+    }
+
     /// One song right after the one playing.
     /// How many of the songs to come, from the next one on, are the listener's own queue.
     pub fn mine_ahead(&self) -> usize {
@@ -951,6 +1031,7 @@ impl State {
     /// they queued before it, ahead of the rest of what was started. Whether it starts
     /// at once (nothing was playing).
     fn queue_mine(&mut self, track: Track) -> bool {
+        self.unsuggest(&track.uri);
         let Some(i) = self.index else {
             self.mine.insert(track.uri.clone());
             return self.append(vec![track]);
@@ -971,6 +1052,7 @@ impl State {
     }
 
     fn insert_next(&mut self, track: Track) -> bool {
+        self.unsuggest(&track.uri);
         let Some(i) = self.index else { return self.append(vec![track]) };
         self.queue.insert(i + 1, track);
         for h in self.order.iter_mut().filter(|h| **h > i) {
@@ -1778,8 +1860,10 @@ impl PlayerHandle {
         }
     }
 
-    pub fn jump(&self, index: usize) {
+    pub fn jump(&self, index: usize, uri: &str) {
         let mut s = self.state.locked();
+        // (The row clicked showed `uri` there: the queue may have changed since.)
+        let Some(index) = s.shown(index, uri) else { return };
         if index < s.queue.len() {
             if s.index != Some(index) {
                 if let Some((prev, heard_ms, origin)) = s.direct_leave() {
@@ -1821,6 +1905,9 @@ impl PlayerHandle {
         if s.smart.songs.remove(uri) {
             s.smart.songs.insert(with.uri.clone());
         }
+        if s.once.remove(uri) {
+            s.once.insert(with.uri.clone());
+        }
         drop(s);
         if current {
             self.load_chosen();
@@ -1833,6 +1920,21 @@ impl PlayerHandle {
     pub fn remove(&self, index: usize) {
         let (on, alone) = (autoplay_on(), alone());
         let removed = self.state.locked().remove(index, on, alone, &crate::dig::unwanted);
+        if alone {
+            if let Some(track) = removed {
+                crate::pool::spawn(move || crate::taste::record_queue_remove(&track));
+            }
+        }
+    }
+
+    /// As `remove`, for a queue row that showed song `uri` at `index`: the song taken
+    /// out is that one, wherever it is now (see `State::shown`).
+    pub fn remove_shown(&self, index: usize, uri: &str) {
+        let (on, alone) = (autoplay_on(), alone());
+        let removed = {
+            let mut s = self.state.locked();
+            s.shown(index, uri).and_then(|i| s.remove(i, on, alone, &crate::dig::unwanted))
+        };
         if alone {
             if let Some(track) = removed {
                 crate::pool::spawn(move || crate::taste::record_queue_remove(&track));
@@ -1900,22 +2002,17 @@ impl PlayerHandle {
 
     /// Drops everything after the current song (see `State::clear_upcoming`). Gives
     /// what was dropped, in the order it would have played (for Undo).
-    pub fn clear_upcoming(&self) -> Vec<Track> {
+    pub fn clear_upcoming(&self) -> Cleared {
         self.state.locked().clear_upcoming()
     }
 
     /// Puts cleared songs back after the song playing (Undo). Songs the player picked
     /// by itself since give way to them as to any song queued, unless all that comes
-    /// back was picked too.
-    pub fn put_back(&self, tracks: Vec<Track>) {
+    /// back was picked too. Smart shuffle's come back as its suggestions (see
+    /// `State::put_back`).
+    pub fn put_back(&self, gone: Cleared) {
         let mut s = self.state.locked();
-        let picked: Vec<String> = tracks.iter().filter(|t| s.auto.contains(&t.uri)).map(|t| t.uri.clone()).collect();
-        if picked.len() < tracks.len() {
-            s.drop_auto();
-            s.auto.extend(picked);
-        }
-        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !s.upcoming().iter().any(|&i| s.queue[i].uri == t.uri)).collect();
-        if s.append(tracks) {
+        if s.put_back(gone, &crate::dig::unwanted) {
             drop(s);
             self.load_chosen();
         }
@@ -5906,5 +6003,162 @@ mod steady_ten {
         super::filter_autoplay_uploads(&mut batch, crate::blend::Intent::Studio, 0.0);
         let kept: Vec<&str> = batch.iter().map(|t| t.uri.as_str()).collect();
         assert_eq!(kept, vec!["spotify:track:cat_rmx", "soundcloud:up_live"], "official catalog remix must stay while uploaded remix is gated");
+    }
+
+    /// Forty of the list's songs by four artists, twelve suggestions waiting, smart
+    /// shuffle on: some of them mixed in.
+    fn smart_mix() -> State {
+        let mut s = plain_state(0);
+        s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("Song {i}"))).collect();
+        s.picks.keep_first((0..12).map(|i| by(&format!("p{i}"), &format!("Pick{i}"), &format!("Pick song {i}"))).collect());
+        s.set_smart(true, &|_| false);
+        assert!(s.upcoming().iter().any(|&i| s.suggested(&s.queue[i].uri)), "some suggestions mixed in");
+        s
+    }
+
+    fn picks_coming(s: &State) -> Vec<String> {
+        s.upcoming().into_iter().map(|i| s.queue[i].uri.clone()).filter(|u| s.suggested(u)).collect()
+    }
+
+    fn handle_of(s: State) -> PlayerHandle {
+        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
+        let (tx, _rx) = unbounded_channel();
+        PlayerHandle { state: Arc::new(Mutex::new(s)), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() }
+    }
+
+    /// Clear leaves no cleared song marked as smart shuffle's, nor as one that plays
+    /// once: the uri may come back as anything else.
+    #[test]
+    fn clear_forgets_cleared_suggestions_and_once() {
+        let mut s = smart_mix();
+        let picks = picks_coming(&s);
+        s.once.insert("mine:1".into());
+        s.queue_mine(song("mine:1"));
+        let _ = s.clear_upcoming();
+        for p in &picks {
+            assert!(!s.suggested(p), "{p} still marked after Clear");
+            assert!(!s.once.contains(p), "{p} still plays once after Clear");
+        }
+        assert!(!s.once.contains("mine:1"), "the listener's cleared song still plays once");
+        assert!(s.smart.songs.iter().all(|u| s.queue.iter().any(|t| t.uri == *u)), "only songs in the queue are marked: {:?}", s.smart.songs);
+    }
+
+    /// Undo of Clear: smart shuffle's songs come back as its songs, marked, and placed
+    /// as it places them (one after two or three of the list's, within its window);
+    /// the rest wait unseen. The list's songs and the listener's are all back.
+    #[test]
+    fn undo_of_clear_puts_suggestions_back_marked_and_spaced() {
+        let s = smart_mix();
+        let picks = picks_coming(&s);
+        let handle = handle_of(s);
+        let gone = handle.clear_upcoming();
+        handle.put_back(gone);
+        let s = handle.state.locked();
+        for p in &picks {
+            let rows = s.queue.iter().filter(|t| t.uri == *p).count();
+            let waiting = s.picks.reserve().any(|t| t.uri == *p);
+            assert!((rows == 1 && s.suggested(p)) || (rows == 0 && waiting), "{p}: {rows} rows, marked {}, waiting {waiting}", s.suggested(p));
+        }
+        assert!(s.queue.iter().filter(|t| t.uri.starts_with('p')).all(|t| s.suggested(&t.uri)), "every pick in the queue is marked");
+        assert_eq!(s.queue.iter().filter(|t| t.uri.starts_with('l')).count(), 40, "the list's songs are all back");
+        let up = s.upcoming();
+        let mut since = usize::MAX;
+        for (k, &i) in up.iter().enumerate() {
+            if s.suggested(&s.queue[i].uri) {
+                assert!(since >= 2, "suggestion at place {k} after only {since} of the list's: {:?}", up.iter().map(|&i| &s.queue[i].uri).collect::<Vec<_>>());
+                assert!(k < crate::shuffle::WINDOW + picks.len(), "suggestion at place {k}, past smart shuffle's window");
+                since = 0;
+            } else {
+                since = since.saturating_add(1);
+            }
+        }
+    }
+
+    /// The listener queues (Add to queue) a song smart shuffle had mixed in: one row
+    /// of it, theirs, unmarked.
+    #[test]
+    fn queueing_a_suggested_song_takes_the_suggestion_out() {
+        let mut s = smart_mix();
+        let p = picks_coming(&s)[0].clone();
+        let n = s.queue.len();
+        s.once.insert(p.clone());
+        s.queue_mine(song(&p));
+        assert_eq!(s.queue.iter().filter(|t| t.uri == p).count(), 1, "one row of {p}");
+        assert_eq!(s.queue.len(), n, "the suggestion made way");
+        assert!(!s.suggested(&p), "the listener's song isn't marked");
+        assert!(s.mine.contains(&p));
+        assert!(!s.of_list(s.queue.iter().find(|t| t.uri == p).unwrap()));
+        assert_eq!(s.queue[s.upcoming()[0]].uri, p, "theirs comes next");
+    }
+
+    /// Play next of a song smart shuffle had mixed in: the same.
+    #[test]
+    fn play_next_of_a_suggested_song_takes_the_suggestion_out() {
+        let mut s = smart_mix();
+        let p = picks_coming(&s)[1].clone();
+        let n = s.queue.len();
+        s.once.insert(p.clone());
+        s.insert_next(song(&p));
+        s.mine.insert(p.clone());
+        assert_eq!(s.queue.iter().filter(|t| t.uri == p).count(), 1, "one row of {p}");
+        assert_eq!(s.queue.len(), n, "the suggestion made way");
+        assert!(!s.suggested(&p), "the listener's song isn't marked");
+        assert_eq!(s.queue[s.upcoming()[0]].uri, p, "theirs comes next");
+        // The song playing, queued again, stays where it is.
+        let cur = s.current().unwrap().uri.clone();
+        let before = s.queue.len();
+        s.insert_next(song(&cur));
+        assert_eq!(s.queue.len(), before + 1);
+        assert_eq!(s.current().unwrap().uri, cur);
+    }
+
+    /// The queue's rows are read in one go: each shows the song at its index, with that
+    /// song's mark, even after smart shuffle (or anything) changed the queue since the
+    /// row count was read; a click on a row acts on the song it showed.
+    #[test]
+    fn queue_rows_are_one_consistent_view() {
+        let mut s = smart_mix();
+        let stale = s.upcoming();
+        let shown: Vec<(usize, String)> = stale.iter().map(|&i| (i, s.queue[i].uri.clone())).collect();
+        // The queue changes between the count and the rows: a song goes in up front
+        // (every index after it moves), and a suggestion is taken out.
+        s.queue_mine(song("mine:1"));
+        let p = picks_coming(&s)[0].clone();
+        let at = s.queue.iter().position(|t| t.uri == p).unwrap();
+        s.remove(at, false, true, &|_| false);
+        // Reading the old indices now would show other songs (the bug).
+        assert!(stale.iter().zip(&shown).any(|(&i, (_, u))| s.queue.get(i).is_none_or(|t| t.uri != *u)), "the queue did move");
+        let up = s.upcoming();
+        let rows = s.rows(0..stale.len());
+        assert_eq!(rows.len(), up.len().min(stale.len()));
+        for (k, (r, i, t, suggested)) in rows.iter().enumerate() {
+            assert_eq!(*r, k);
+            assert_eq!(*i, up[k], "row {k}'s index is the song to come there");
+            assert_eq!(t.uri, s.queue[*i].uri, "row {k} shows the song at its index");
+            assert_eq!(*suggested, s.suggested(&t.uri), "row {k} wears its own song's mark");
+        }
+        let window = s.rows(5..9);
+        assert_eq!(window.iter().map(|w| w.1).collect::<Vec<_>>(), up[5..9].to_vec(), "a slice reads the same places");
+        // A row shown before the change still finds its song; one taken out finds none.
+        for (i, u) in &shown {
+            match s.shown(*i, u) {
+                Some(j) => assert_eq!(s.queue[j].uri, *u),
+                None => assert_eq!(*u, p, "only the suggestion taken out is gone"),
+            }
+        }
+    }
+
+    /// Choose a version of a suggestion: the new version plays once too, the old one
+    /// is forgotten.
+    #[test]
+    fn choosing_a_version_of_a_suggestion_moves_once() {
+        let s = smart_mix();
+        let p = picks_coming(&s)[0].clone();
+        let handle = handle_of(s);
+        assert!(handle.replace(&p, by("v:new", "Pick0", "Pick song 0")));
+        let s = handle.state.locked();
+        assert!(s.suggested("v:new") && !s.suggested(&p));
+        assert!(s.once.contains("v:new"), "the chosen version plays once");
+        assert!(!s.once.contains(&p), "the old version is forgotten");
     }
 }

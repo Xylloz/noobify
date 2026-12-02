@@ -436,7 +436,7 @@ enum Undo {
     /// A song liked again.
     Liked(Track),
     /// The songs Clear took out of the queue, back after the song playing.
-    Queue(Vec<Track>),
+    Queue(player::Cleared),
     /// Songs taken out of Recent, back in their places (with when they played).
     Recent(Vec<(u64, jump::Heard)>),
 }

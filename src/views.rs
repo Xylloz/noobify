@@ -95,8 +95,8 @@ enum Act {
     Local(Track, LocalDo),
     /// Show the page's list this way (sorted, kept to, tight: see `arrange`).
     Arrange(crate::arrange::View),
-    /// Take queue entry `n` out of the queue.
-    Unqueue(usize),
+    /// Take queue entry `n`, the song with this uri, out of the queue.
+    Unqueue(usize, String),
     /// Take a song out of Recent.
     Forget(Track),
     /// Ask the party's host for something done to its queue.
@@ -2929,9 +2929,9 @@ impl App {
             Act::SaveTo(t, from) => self.open_save_to(ctx, t, from),
             Act::Pass(what) => self.not_interested(&what),
             Act::LikeCrate(name, on) => self.like_crate(ctx, &name, on),
-            Act::Unqueue(i) => {
+            Act::Unqueue(i, uri) => {
                 if let Some(pl) = &self.player {
-                    pl.remove(i);
+                    pl.remove_shown(i, &uri);
                 }
             }
             Act::Forget(t) => self.forget_played(&[t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name)),
@@ -6378,9 +6378,9 @@ impl App {
             return;
         }
 
-        let (coming, cur, pos, auto) = {
+        let (upcoming, cur, pos, auto) = {
             let s = player.state.locked();
-            (s.upcoming(), s.current().cloned(), s.position_ms(), s.auto_only())
+            (s.upcoming().len(), s.current().cloned(), s.position_ms(), s.auto_only())
         };
         let Some(cur) = cur else {
             ui.label(RichText::new("Nothing queued. Double-click a song to play it.").color(p.dim));
@@ -6407,7 +6407,6 @@ impl App {
         }
         ui.add_space(14.0);
 
-        let upcoming = coming.len();
         // A video with chapters lists them here, with the one playing marked.
         let chapters = self.chapters_for(&ui.ctx().clone(), &cur);
         if !chapters.is_empty() {
@@ -6508,12 +6507,11 @@ impl App {
             list = list.vertical_scroll_offset(0.0);
         }
         let area = list.show_rows(ui, 50.0, upcoming, |ui, rows| {
-            // Copy just the visible slice so the engine is not blocked while painting.
+            // Copy just the visible slice so the engine is not blocked while painting:
+            // places, songs and marks read under one lock (the queue may change between
+            // locks, as smart shuffle mixes a song in).
             let first = rows.start;
-            let visible: Vec<(usize, usize, Track, bool)> = {
-                let s = player.state.locked();
-                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone(), s.suggested(&t.uri))))).collect()
-            };
+            let visible = player.state.locked().rows(rows);
             let mut rects = Vec::new();
             for (r, i, t, suggested) in visible {
                 // The picked-up highlight goes behind the row, not over its cover and words.
@@ -6552,7 +6550,7 @@ impl App {
                     land = Some((r, true));
                 }
                 if did.play {
-                    jump = Some(i);
+                    jump = Some((i, t.uri.clone()));
                 }
             }
             // Where a dragged song would land: the gap nearest the pointer, marked.
@@ -6586,8 +6584,8 @@ impl App {
         if let Some(act) = pick {
             self.song_act(&ui.ctx().clone(), act);
         }
-        if let Some(i) = jump {
-            player.jump(i);
+        if let Some((i, uri)) = jump {
+            player.jump(i, &uri);
             // The song played is now the one playing, above the list, and those after it
             // are the list's first: shown from its top at the next frame, not left
             // scrolled to where the song was. (Only here: not for a song taken out or
@@ -11215,7 +11213,7 @@ fn song_do(a: crate::songs::SongAction, t: &Track, place: &Place) -> Option<Act>
         A::WrongVersion => Act::Rematch(song),
         A::RemoveFromPlaylist => Act::Edit(Edit::Remove(place.playlist?.to_owned(), song)),
         A::RemoveFromQueue if place.party => party(place.queued?, None),
-        A::RemoveFromQueue => Act::Unqueue(place.queued?),
+        A::RemoveFromQueue => Act::Unqueue(place.queued?, t.uri.clone()),
         A::RemoveFromRecent => Act::Forget(song),
         A::EditDetails => Act::Local(song, LocalDo::Edit),
         A::ChangeCover => Act::Local(song, LocalDo::Cover),
