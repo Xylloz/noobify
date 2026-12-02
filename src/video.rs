@@ -330,8 +330,10 @@ impl Picture {
             }
         }
         let (from, later) = self.pieces[active];
+        // (A rise under `MIN_CUT` is the place settling a step or two, not a scene: the
+        // song holds where the next piece starts for that long, and carries on.)
         if let Some(&(next_from, next_later)) = self.pieces.get(active + 1)
-            && next_later > later
+            && next_later as i64 - later as i64 >= MIN_CUT * HOP_MS as i64
         {
             let scene_start = next_from as i64 + later as i64;
             let scene_end = next_from as i64 + next_later as i64;
@@ -708,8 +710,12 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
             .map(|c| {
                 // (Forward only: staying put or stepping over a scene; a decrease in lag
                 // is always a cut and must go through `cuts` so it is never emitted as a
-                // scene piece without an `off` cut stretch.)
-                let before = (0..places.len()).filter(|&p| p == c || places[c] >= places[p]).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, k - 1, p));
+                // scene piece without an `off` cut stretch. A scene has to land as a cut
+                // does: the `CUT_PARTS` parts from here, or as many as are left, all the
+                // same sound at the new place. One part alike there, as a loop is two
+                // bars on, buys no scene.)
+                let settles = (k..k + CUT_PARTS.min(parts - k)).all(|i| sounding[i] && gain[i][c] >= 0.0);
+                let before = (0..places.len()).filter(|&p| p == c || (settles && places[c] >= places[p])).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, k - 1, p));
                 // A cut to here, from every place at least `MIN_CUT` further into the video.
                 let lands = k + CUT_PARTS <= parts && (k..k + CUT_PARTS).all(|i| sounding[i] && gain[i][c] >= 0.0);
                 let cuts = (0..places.len()).filter(|_| lands).filter_map(|p| {
@@ -3595,6 +3601,47 @@ mod tests {
         let playing = Spend::Playing("spotify:track:x");
         assert!(looks_again(playing, true, 1));
         assert!(!looks_again(playing, true, 0) && !looks_again(playing, false, 40) && !looks_again(Spend::Listed, true, 40));
+    }
+
+    #[test]
+    fn a_scene_on_one_part_two_bars_on_is_no_scene() {
+        // Nine parts at a lead of 3.4 s; the tenth found only two bars (5.3 s) further
+        // on, as a loop repeats, and nothing after it agrees at either place.
+        let song = sound(1, 12 * PART);
+        let video = [sound(5, 170), song[..9 * PART].to_vec(), sound(6, 265), song[9 * PART..10 * PART].to_vec(), sound(7, 2 * PART)].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 3_400)], "{fit:?}");
+        assert_eq!(fit.off, vec![(90_000, 120_000)], "{fit:?}");
+        assert_eq!(fit.agreeing, 9, "{fit:?}");
+    }
+
+    #[test]
+    fn a_scene_that_lands_is_kept_and_a_small_rise_is_no_blink() {
+        // Runaway's: the place rises by 60 ms 226.4 s in, and stays there to the end.
+        let song = sound(1, 30 * PART);
+        let at = 22 * PART + 320;
+        let video = [sound(5, 1053), song[..at].to_vec(), sound(6, 3), song[at..].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert_eq!(fit.pieces.len(), 2, "{fit:?}");
+        assert_eq!((fit.pieces[0], fit.pieces[1].1), ((0, 21_060), 21_120), "{fit:?}");
+        assert!(fit.pieces[1].0.abs_diff(226_400) <= 400, "{fit:?}");
+        assert!(fit.off.is_empty(), "{fit:?}");
+        // Over the rise the song holds for 60 ms and carries on: placed all along.
+        let p = Picture { off: fit.off.clone(), ..picture(fit.pieces.clone()) };
+        let rise = fit.pieces[1].0 + 21_060;
+        for v in (rise - 200..rise + 300).step_by(10) {
+            assert!(matches!(p.song_at_checked(v, 600_000), SongPlace::At(_)), "{v}");
+        }
+        // Cowboys' 100 ms at 87.2 s: no "scene" blink either.
+        let cowboys = picture(vec![(0, 3_400), (87_200, 3_500)]);
+        for v in 90_500..90_800 {
+            assert!(matches!(cowboys.song_at_checked(v, 323_500), SongPlace::At(_)), "{v}");
+        }
+        assert_eq!(cowboys.song_at_checked(90_650, 323_500), SongPlace::At(87_200));
+        assert_eq!(cowboys.song_at_checked(90_800, 323_500), SongPlace::At(87_300));
+        // A scene of two seconds or more still unplaces the words.
+        let scene = picture(vec![(0, 3_400), (87_200, 5_400)]);
+        assert_eq!(scene.song_at_checked(91_000, 323_500), SongPlace::Unplaced(UnplacedKind::Scene));
     }
 
     #[test]
