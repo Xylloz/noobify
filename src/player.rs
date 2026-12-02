@@ -1874,6 +1874,10 @@ async fn judge_refusal(session: Option<Session>, song: &str) -> (Option<bool>, P
 const SPOTIFY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
 /// The longest it is left alone, however often it failed.
 const SPOTIFY_BACKOFF_MOST: std::time::Duration = std::time::Duration::from_secs(480);
+/// How many songs in a row, each a different one, Spotify described fine and its player
+/// refused all the same (`Probe::Described`) before its playback is left alone for a
+/// while (`Engine::audio_down`): connected, but not playing anything.
+const REFUSALS_BEFORE_DOWN: u32 = 2;
 
 /// What `Engine::connect` says when it stops waiting for Spotify to be connected to, the
 /// listener having asked for something else meanwhile (which comes first): connecting
@@ -2124,6 +2128,9 @@ impl PlayerHandle {
             waiting: None,
             waits: 0,
             spotify_down: Default::default(),
+            audio_down: Default::default(),
+            refused_in_a_row: 0,
+            last_refused: None,
             staged: None,
             connecting: None,
             connects: 0,
@@ -2804,6 +2811,16 @@ struct Engine {
     /// Spotify found unreachable: songs don't wait on it again for a while (see
     /// `connect_for_song`).
     spotify_down: SpotifyDown,
+    /// Spotify connected, but its player refused `REFUSALS_BEFORE_DOWN` different songs
+    /// in a row that it described fine: its songs take their audio from the bank or
+    /// YouTube for a while (`SPOTIFY_BACKOFF`, longer each time, see `SpotifyDown`), as
+    /// a refused account's do, rather than each failing on Spotify first (see
+    /// `described_refusal`, `song_source`). A song playing on Spotify clears it.
+    audio_down: SpotifyDown,
+    /// How many such refusals in a row, each of a different song, and the last song
+    /// refused so. Not reset by the cooldown: one more refusal once it is over arms it again.
+    refused_in_a_row: u32,
+    last_refused: Option<String>,
     /// The song's other sound, getting ready to take over from the one playing (see
     /// `stage`).
     staged: Option<Staged>,
@@ -3093,7 +3110,10 @@ impl Engine {
         self.connecting = None;
         let connected = got.map(|session| self.take_up(session));
         match &connected {
-            Ok(_) => self.spotify_down.clear(),
+            Ok(_) => {
+                self.spotify_down.clear();
+                self.audio_up();
+            }
             Err(why) => {
                 self.spotify_down.failed(Instant::now(), why.clone());
                 crate::trace(&format!("player: Spotify couldn't be connected to ({why}); songs don't wait on it again for {} s", self.spotify_down.wait().as_secs()));
@@ -3203,6 +3223,7 @@ impl Engine {
                 // so it is tried here at once, and its back-off begins anew.)
                 // (Beside the loop: what comes of it is `Cmd::Connected`.)
                 self.spotify_down.clear();
+                self.audio_up();
                 if self.alive().is_none() && self.not_tried().is_none() {
                     self.begin_connect();
                 }
@@ -3842,7 +3863,36 @@ impl Engine {
         if !passed_over && track.uri.starts_with("spotify:track:") && PRETEND_PREMIUM.load(Ordering::Relaxed) {
             return None;
         }
-        youtube::source_for(track, passed_over || spotify_songs_elsewhere(self.no_spotify, self.refused || self.free(), offline_copy))
+        // (While Spotify's playback is left alone, `audio_down`, its songs go elsewhere
+        // as a refused account's do.)
+        let audio_down = self.audio_down.holds(Instant::now()).is_some();
+        youtube::source_for(track, passed_over || spotify_songs_elsewhere(self.no_spotify, self.refused || self.free() || audio_down, offline_copy))
+    }
+
+    /// Spotify described `song` fine but its player refused it (`Probe::Described`), at
+    /// `now`: counted if it is a different song from the last so refused (the same song
+    /// twice says nothing of Spotify); at `REFUSALS_BEFORE_DOWN`, its playback is left
+    /// alone for a while (`audio_down`). Once that is over, one more such refusal arms it
+    /// again, for longer.
+    fn described_refusal(&mut self, song: &str, now: Instant) {
+        if self.last_refused.as_deref() == Some(song) {
+            return;
+        }
+        self.last_refused = Some(song.to_owned());
+        self.refused_in_a_row += 1;
+        if self.refused_in_a_row >= REFUSALS_BEFORE_DOWN && self.audio_down.holds(now).is_none() {
+            let why = format!("{} songs in a row described but not played", self.refused_in_a_row);
+            self.audio_down.failed(now, why.clone());
+            crate::trace(&format!("player: Spotify is connected but won't play ({why}); its songs take their audio from elsewhere for {} s", self.audio_down.wait().as_secs()));
+        }
+    }
+
+    /// Spotify played, or is connected to afresh: its playback is no longer left alone
+    /// (`audio_down`), and the count of refusals in a row begins again.
+    fn audio_up(&mut self) {
+        self.audio_down.clear();
+        self.refused_in_a_row = 0;
+        self.last_refused = None;
     }
 
     /// A song Spotify's player wouldn't hand over: asked of Spotify again beside the loop
@@ -3901,6 +3951,9 @@ impl Engine {
                 return;
             }
             Refusal::ThisSong => {
+                if matches!(probe, Probe::Described(_)) {
+                    self.described_refusal(&song, Instant::now());
+                }
                 self.spotify_tries.remove(&song);
                 self.passed_over.insert(song);
             }
@@ -4383,6 +4436,9 @@ impl Engine {
             }
             PlayerEvent::Playing { position_ms, .. } => {
                 self.streamed = true;
+                // (Spotify plays: its playback no longer left alone, see `audio_up`.)
+                self.audio_down.clear();
+                (self.refused_in_a_row, self.last_refused) = (0, None);
                 self.failures = 0;
                 self.waiting = None;
                 self.spotify_wait = None;
@@ -5393,6 +5449,129 @@ mod tests {
         assert_eq!(refusal_of(Some(true), false, true, false, 0), Refusal::ThisSong);
     }
 
+    /// Spotify connected but refusing songs it describes fine: one such song, or the
+    /// same song twice, leaves Spotify as it is; two different songs leave its playback
+    /// alone for `SPOTIFY_BACKOFF`. Once that is over one song tries Spotify again, and
+    /// one more refusal arms it again, for longer. A song playing on Spotify clears it.
+    /// (On the old code nothing was remembered across songs: each paid the whole failure.)
+    #[test]
+    fn spotify_connected_but_refusing_songs_is_left_alone_for_a_while() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, _state) = test_engine();
+        let (a, b, c) = ("spotify:track:6rqhFgbbKwnb9MLmUQDhG6", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:track:0refused0c");
+        assert_eq!(REFUSALS_BEFORE_DOWN, 2);
+        let at = Instant::now();
+        engine.described_refusal(a, at);
+        assert!(engine.audio_down.holds(at).is_none(), "one song left Spotify alone");
+        engine.described_refusal(a, at);
+        assert!(engine.audio_down.holds(at).is_none(), "the same song twice left Spotify alone");
+        engine.described_refusal(b, at);
+        assert!(engine.audio_down.holds(at).is_some(), "two different songs didn't");
+        // Over after the cooldown: one song tries Spotify again.
+        assert!(engine.audio_down.holds(at + SPOTIFY_BACKOFF - std::time::Duration::from_secs(1)).is_some());
+        let later = at + SPOTIFY_BACKOFF;
+        assert!(engine.audio_down.holds(later).is_none(), "not over after the cooldown");
+        // One more refusal arms it again, for longer.
+        engine.described_refusal(c, later);
+        assert!(engine.audio_down.holds(later).is_some(), "not armed again by one more refusal");
+        assert_eq!(engine.audio_down.wait(), SPOTIFY_BACKOFF * 2);
+
+        // A song playing on Spotify clears it, and the count begins again.
+        engine.audio_down.failed(Instant::now(), "two songs".into());
+        let player = engine.take_up(Session::new(librespot_core::SessionConfig::default(), None));
+        engine.spotify_heard = (engine.spotify_loads, Some(1));
+        engine.event(PlayerEvent::Playing { play_request_id: 1, track_id: SpotifyUri::from_uri(a).unwrap(), position_ms: 0 });
+        assert!(engine.audio_down.holds(Instant::now()).is_none(), "still left alone while a song plays on Spotify");
+        assert_eq!((engine.refused_in_a_row, engine.last_refused.as_deref()), (0, None));
+        engine.described_refusal(a, Instant::now());
+        assert!(engine.audio_down.holds(Instant::now()).is_none(), "one song after a song played tripped it");
+        // Connected to afresh, or back online: cleared too.
+        engine.described_refusal(b, Instant::now());
+        assert!(engine.audio_down.holds(Instant::now()).is_some());
+        rt.block_on(engine.command(Cmd::Connect));
+        assert!(engine.audio_down.holds(Instant::now()).is_none() && engine.refused_in_a_row == 0, "kept past Connect");
+        drop(player);
+    }
+
+    /// After two songs Spotify described fine and refused all the same (as asked again
+    /// through `PROBE_SAYS`), a third Spotify song takes its audio from elsewhere at once,
+    /// never loaded on Spotify's player first; not passed over itself, nor the account
+    /// refused. (On the old code it failed on Spotify like the two before it.)
+    #[test]
+    fn after_two_songs_described_but_refused_the_next_goes_elsewhere_without_spotify() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _in = rt.enter();
+        fn described(_song: &str) -> (Option<bool>, Probe) {
+            (Some(true), Probe::Described("described with its audio when asked again".into()))
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *PROBE_SAYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        *PROBE_SAYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(described);
+        let _reset = Reset;
+        let song = |id: &str| Track { uri: format!("spotify:track:{id}"), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
+        let (mut engine, _tx, mut lanes, state) = test_engine();
+        let third = song("3rdS0ng0n0Sp0tify0000a");
+        assert!(engine.song_source(&third).is_none(), "Spotify doesn't stream it to begin with");
+        for id in ["1stS0ng0n0Sp0tify0000a", "2ndS0ng0n0Sp0tify0000a"] {
+            let refused = song(id);
+            state.locked().loading = true;
+            state.locked().failed = false;
+            engine.spotify_refused(refused.uri.clone());
+            let said = sent_to_self(&mut lanes, |c| matches!(c, Cmd::Refused(_))).expect("Spotify's word never came");
+            rt.block_on(engine.command(said));
+            assert!(engine.passed_over.contains(&refused.uri), "not passed over at once");
+            assert!(engine.spotify_tries.is_empty(), "tried again");
+        }
+        let (loads, began) = (engine.spotify_loads, Instant::now());
+        assert!(engine.song_source(&third).is_some(), "the third song still asked of Spotify");
+        assert!(engine.youtube_source(&third).is_some());
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(engine.spotify_loads, loads, "loaded on Spotify's player");
+        assert!(!engine.passed_over.contains(&third.uri) && !engine.refused, "taken as the song's, or the account's");
+    }
+
+    /// The breaker and the hold on background work (`spotify_wait`, #379 and 8b0de5d):
+    /// a real transient doesn't count toward the breaker and keeps the background held
+    /// through its retry; the refusal that trips it lets the background go, as any song
+    /// passed over does; and while it holds, a Spotify song goes elsewhere, so nothing is
+    /// held back waiting on Spotify.
+    #[test]
+    fn the_breaker_keeps_the_hold_on_background_work_as_it_was() {
+        let _turn = crate::jobs::SONG_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        let waiting = |engine: &mut Engine, state: &Arc<Mutex<State>>| {
+            state.locked().loading = true;
+            state.locked().failed = false;
+            engine.spotify_wait = Some(crate::jobs::song_waited());
+            engine.loads.load(Ordering::SeqCst)
+        };
+        let (a, b) = ("spotify:track:0held0refused0a".to_owned(), "spotify:track:0held0refused0b".to_owned());
+        let load = waiting(&mut engine, &state);
+        engine.refusal(Refused { load, song: a, premium: Some(true), probe: Probe::Described("described".into()) });
+        assert!(!crate::jobs::foreground_loading(), "held back for a song passed over");
+        assert_eq!(engine.refused_in_a_row, 1);
+        // A real transient: tried again, held back through it, not counted.
+        let load = waiting(&mut engine, &state);
+        engine.refusal(Refused { load, song: b.clone(), premium: Some(true), probe: Probe::Transient("HTTP 429".into()) });
+        assert_eq!(engine.spotify_retry, Some(load), "not tried again");
+        assert!(crate::jobs::foreground_loading(), "let go while waiting to try again");
+        assert_eq!(engine.refused_in_a_row, 1, "a transient counted");
+        assert!(engine.audio_down.holds(Instant::now()).is_none());
+        // Described on its retry: the breaker trips, and the background goes on.
+        engine.refusal(Refused { load, song: b, premium: Some(true), probe: Probe::Described("described".into()) });
+        assert!(engine.audio_down.holds(Instant::now()).is_some(), "two different songs didn't trip it");
+        assert!(!crate::jobs::foreground_loading(), "held back after the breaker tripped");
+        let next = Track { uri: "spotify:track:0held0next".into(), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
+        assert!(engine.song_source(&next).is_some(), "a Spotify song still waited on Spotify");
+    }
+
     /// A song passed over (its audio from elsewhere) is so for `PASSED_OVER_FOR`, then
     /// asked of Spotify again: a snag of a moment never sticks for the session. (On the
     /// old code `passed_over` was a set nothing ever took a song out of.)
@@ -5502,6 +5681,9 @@ mod tests {
             waiting: None,
             waits: 0,
             spotify_down: Default::default(),
+            audio_down: Default::default(),
+            refused_in_a_row: 0,
+            last_refused: None,
             staged: None,
             connecting: None,
             connects: 0,
