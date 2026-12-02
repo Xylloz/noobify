@@ -5206,7 +5206,6 @@ impl App {
             }
             return;
         }
-        self.toast = Some((Instant::now(), format!("Starting {}", c.name)));
         let session_player = self.player.clone();
         let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), self.api.clone());
         // Started whole, it is the list it is (see `jump`); a crate's songs are each
@@ -5214,14 +5213,7 @@ impl App {
         let from = (!c.id.starts_with("crate:")).then(|| jump::Source { kind, card: c.clone() });
         crate::pool::spawn(move || {
             let found = card_songs(kind, &c, session_player.as_ref(), api.as_ref());
-            let _ = tx.send(match found {
-                Ok(mut tracks) if !tracks.is_empty() => {
-                    jump::tag(&mut tracks, from);
-                    Msg::PlayAll(tracks)
-                }
-                Ok(_) => Msg::Toast(format!("Nothing to play in {}", c.name)),
-                Err(e) => Msg::Toast(e),
-            });
+            let _ = tx.send(play_card_msg(&c, found, from));
             ctx.request_repaint();
         });
     }
@@ -5333,7 +5325,6 @@ impl App {
     /// Opens the album a YouTube or SoundCloud upload belongs to, looked up in the
     /// catalogue by its artist and title.
     fn find_album(&mut self, ctx: &egui::Context, track: Track) {
-        self.toast = Some((Instant::now(), format!("Looking for the album of {}", track.name)));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
             let (artist, title, _) = lyrics::wanted(&track);
@@ -5347,10 +5338,7 @@ impl App {
                     found = Some(on);
                 }
             }
-            let _ = tx.send(match found {
-                Some(t) => Msg::Go(Nav::Album(t.album_id)),
-                None => Msg::Toast(format!("No album was found for {}", track.name)),
-            });
+            let _ = tx.send(find_album_msg(&track, found));
             ctx.request_repaint();
         });
     }
@@ -6476,6 +6464,28 @@ fn let_go_of_spotify() {
     lock(&SPOTIFY_TOP).clear();
 }
 
+/// Outcome message for `App::play_card`: plays the fetched tracks on success,
+/// or reports an empty/error toast on failure.
+fn play_card_msg(c: &Card, found: Result<Vec<Track>, String>, from: Option<jump::Source>) -> Msg {
+    match found {
+        Ok(mut tracks) if !tracks.is_empty() => {
+            jump::tag(&mut tracks, from);
+            Msg::PlayAll(tracks)
+        }
+        Ok(_) => Msg::Toast(format!("Nothing to play in {}", c.name)),
+        Err(e) => Msg::Toast(e),
+    }
+}
+
+/// Outcome message for `App::find_album`: opens the found album page on success,
+/// or reports a not-found toast on failure.
+fn find_album_msg(track: &Track, found: Option<Track>) -> Msg {
+    match found {
+        Some(t) => Msg::Go(Nav::Album(t.album_id)),
+        None => Msg::Toast(format!("No album was found for {}", track.name)),
+    }
+}
+
 #[cfg(test)]
 mod turned_down_sign_in {
     /// Letting go of the account lets go of its most played songs too: the next
@@ -7021,5 +7031,30 @@ mod soundcloud_late_tests {
         // Calling again when neither file exists is a clean no-op (NotFound ignored).
         super::forget_kept_lyrics(&track, Some(vid));
         super::forget_kept_lyrics(&track, None);
+    }
+
+    #[test]
+    fn play_card_and_find_album_only_toast_on_failure_and_noisy_start_toasts_are_gone() {
+        let card = Card { id: "pl1".into(), name: "Ye Leaks".into(), ..Default::default() };
+        let song = Track { uri: "local:1".into(), name: "Can U Be".into(), album_id: "alb-42".into(), ..Default::default() };
+
+        // play_card_msg: success sends PlayAll (no toast); empty/error send genuine failure toasts.
+        assert!(matches!(super::play_card_msg(&card, Ok(vec![song.clone()]), None), Msg::PlayAll(ts) if ts.len() == 1));
+        assert!(matches!(super::play_card_msg(&card, Ok(vec![]), None), Msg::Toast(s) if s == "Nothing to play in Ye Leaks"));
+        assert!(matches!(super::play_card_msg(&card, Err("offline".into()), None), Msg::Toast(s) if s == "offline"));
+
+        // find_album_msg: success sends Go(Nav::Album) (no toast); miss sends genuine not-found toast.
+        assert!(matches!(super::find_album_msg(&song, Some(song.clone())), Msg::Go(super::Nav::Album(id)) if id == "alb-42"));
+        assert!(matches!(super::find_album_msg(&song, None), Msg::Toast(s) if s == "No album was found for Can U Be"));
+
+        // Guard against re-introducing the 3 removed noisy start toasts while keeping approved toasts.
+        let main_src = include_str!("main.rs");
+        let main_code = &main_src[..main_src.find("mod turned_down_sign_in").unwrap()];
+        assert!(!main_code.contains("Looking for the album of"), "find_album start toast must stay removed");
+        assert!(!main_code.contains("format!(\"Starting {}\""), "play_card start toast must stay removed");
+        let views_src = include_str!("views.rs");
+        let views_code = &views_src[..views_src.find("#[cfg(test)]").unwrap()];
+        assert!(!views_code.contains("Switching the version of"), "rematch start toast must stay removed");
+        assert!(views_code.contains("Refreshing lyrics\\u{2026}"), "Refreshing lyrics toast must stay intact");
     }
 }

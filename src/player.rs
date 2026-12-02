@@ -99,6 +99,8 @@ struct Smart {
     /// How far ahead each song waiting goes, by uri (see `shuffle::fit`): judged as its
     /// batch came. One not judged goes in its batch's order, behind those judged new.
     fit: std::collections::HashMap<String, f32>,
+    /// Listener's cached `"upload:remix"` affinity score (refreshed off-lock in `ask_picks`).
+    remix_score: f32,
 }
 
 /// How many seeds' artists smart shuffle steers the next seed away from.
@@ -336,11 +338,14 @@ impl State {
         }
         let ahead = self.mine_ahead();
         let end = ahead + crate::shuffle::WINDOW;
+        let intent = self.list_intent();
+        let remix_score = self.smart.remix_score;
         // The list's songs heard since the last suggestion, this one counted: read from
         // the play order, so every fill agrees on where the next one goes.
         let mut run = self.order.get(..=self.at).unwrap_or_default().iter().rev().map(|&i| &self.queue[i]).take_while(|t| !self.smart.songs.contains(&t.uri)).filter(|t| self.of_list(t)).count();
         // The songs of the queue as songs, read once a place wants one.
         let mut songs: Option<std::collections::HashSet<(String, String)>> = None;
+        let mut list_tracks: Option<Vec<Track>> = None;
         let mut p = 0;
         loop {
             let base = self.at + 1;
@@ -363,15 +368,70 @@ impl State {
                 let (before, after) = (crate::shuffle::artist_of(t), next.map(crate::shuffle::artist_of).unwrap_or_default());
                 let have: std::collections::HashSet<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
                 let songs = songs.get_or_insert_with(|| self.queue.iter().map(crate::shuffle::song_key).filter(|k| !k.0.is_empty() && !k.1.is_empty()).collect());
+                let list_tracks = list_tracks.get_or_insert_with(|| self.queue.iter().filter(|t| self.of_list(t)).cloned().collect());
                 // Artists suggested in the window already: one song each.
                 let shown: std::collections::HashSet<String> = self.order[base..(base + end).min(self.order.len())].iter().map(|&i| &self.queue[i]).filter(|t| self.smart.songs.contains(&t.uri)).map(crate::shuffle::artist_of).filter(|a| !a.is_empty()).collect();
+                let insert_at = base + p + 1;
+                // On Studio playlists, never inject two upload suggestions back-to-back,
+                // and keep at least 2 official-record suggestions between blended uploads
+                // whenever official suggestions are available.
+                let disallow_upload = if intent == crate::blend::Intent::Studio {
+                    let prev: Vec<bool> = self.order[..insert_at]
+                        .iter()
+                        .rev()
+                        .map(|&i| &self.queue[i])
+                        .filter(|t| self.smart.songs.contains(&t.uri))
+                        .take(2)
+                        .map(crate::blend::is_upload)
+                        .collect();
+                    let following: Vec<bool> = self.order[insert_at..]
+                        .iter()
+                        .map(|&i| &self.queue[i])
+                        .filter(|t| self.smart.songs.contains(&t.uri))
+                        .take(2)
+                        .map(crate::blend::is_upload)
+                        .collect();
+                    let adj_upload = prev.first().copied().unwrap_or(false) || following.first().copied().unwrap_or(false);
+                    let near_upload = prev.iter().chain(following.iter()).any(|&u| u);
+                    if adj_upload {
+                        true
+                    } else if near_upload {
+                        self.picks.has_matching(|c| {
+                            if crate::blend::is_upload(c) {
+                                return false;
+                            }
+                            let k = crate::shuffle::song_key(c);
+                            let ok = !have.contains(&c.uri)
+                                && (k.0.is_empty() || k.1.is_empty() || !songs.contains(&k))
+                                && !crate::shuffle::is_playlist_remix_dup(c, list_tracks, songs)
+                                && !unwanted(c);
+                            let a = crate::shuffle::artist_of(c);
+                            ok && (a.is_empty() || !shown.contains(&a))
+                        })
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let fit = &self.smart.fit;
                 let picked = self.picks.take_best(
                     |c| {
                         let k = crate::shuffle::song_key(c);
-                        !have.contains(&c.uri) && (k.0.is_empty() || k.1.is_empty() || !songs.contains(&k)) && !unwanted(c)
+                        let dup = have.contains(&c.uri) || (!k.0.is_empty() && !k.1.is_empty() && songs.contains(&k));
+                        let remix_dup = intent != crate::blend::Intent::Remix && crate::shuffle::is_playlist_remix_dup(c, list_tracks, songs);
+                        let blocked_class = crate::blend::is_upload(c)
+                            && !crate::blend::class_allowed(
+                                crate::blend::title_class(c).unwrap_or(crate::blend::UploadClass::UndergroundOriginal),
+                                intent,
+                                remix_score,
+                            );
+                        !dup && !remix_dup && !blocked_class && !unwanted(c)
                     },
                     |c| {
+                        if disallow_upload && crate::blend::is_upload(c) {
+                            return false;
+                        }
                         let a = crate::shuffle::artist_of(c);
                         a.is_empty() || !shown.contains(&a)
                     },
@@ -387,7 +447,7 @@ impl State {
                     songs.insert(k);
                 }
                 self.smart.fit.remove(&t.uri);
-                self.suggest_at(base + p + 1, t);
+                self.suggest_at(insert_at, t);
                 run = 0;
                 p += 1;
             }
@@ -454,6 +514,20 @@ impl State {
     /// judging how like it a batch is (see `shuffle::judge`).
     pub fn list_artists(&self) -> std::collections::HashSet<String> {
         self.queue.iter().filter(|t| self.of_list(t)).map(crate::shuffle::artist_of).filter(|a| !a.is_empty()).collect()
+    }
+
+    /// Upload intent of the active playlist / queue around `seed`, derived from the
+    /// list's title (if any) and its own songs (see `blend::intent_for`).
+    pub fn list_intent_for(&self, seed: &Track) -> crate::blend::Intent {
+        let list_tracks: Vec<Track> = self.queue.iter().filter(|t| self.of_list(t)).cloned().collect();
+        let title = list_tracks.iter().find_map(|t| t.from.as_ref()).map(|s| s.card.name.as_str());
+        crate::blend::intent_for(seed, title, &list_tracks)
+    }
+
+    fn list_intent(&self) -> crate::blend::Intent {
+        let fallback = Track::default();
+        let seed = self.current().or_else(|| self.queue.iter().find(|t| self.of_list(t))).unwrap_or(&fallback);
+        self.list_intent_for(seed)
     }
 
     /// How far ahead the songs of a batch go (see `shuffle::judge`), kept for when they
@@ -3121,16 +3195,27 @@ impl Engine {
         };
         // YouTube's answer takes a few seconds; the player must stay responsive.
         let (state, notify, tx) = (self.state.clone(), self.notify.clone(), self.tx.clone());
+        let session_intent = state.locked().list_intent_for(&cur);
         crate::pool::spawn(move || {
+            let now = crate::now_secs();
+            let remix_score = crate::taste::upload_class_score("upload:remix", now);
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if offline {
                     return crate::dig::from_this_pc(&cur);
                 }
                 let spotify = station.map_or_else(Vec::new, |(session, runtime)| runtime.block_on(async { tokio::time::timeout(META_WITHIN, Self::radio(&session, &cur.uri)).await }).ok().and_then(Result::ok).unwrap_or_default());
                 let similar = crate::dig::similar_for(&cur, |_| spotify);
-                // The listener's share of YouTube and SoundCloud uploads, at no player
-                // check (see `blend`).
-                crate::blend::blend(&cur, crate::dig::radio(&cur, similar), crate::blend::Surface::Autoplay, &|_| false)
+                // The listener's share of YouTube and SoundCloud uploads, tailored to session intent,
+                // at no player check (see `blend`).
+                let mut list = crate::blend::blend_with_intent(&cur, crate::dig::radio(&cur, similar), crate::blend::Surface::Autoplay, session_intent, &|_| false);
+                list.retain(|t| {
+                    if !crate::blend::is_upload(t) {
+                        return true;
+                    }
+                    let cls = crate::blend::title_class(t).unwrap_or(crate::blend::UploadClass::UndergroundOriginal);
+                    crate::blend::class_allowed(cls, session_intent, remix_score)
+                });
+                list
             }))
             .unwrap_or_default();
             // (Asked before the player's state is locked: see `along::share_playing`.)
@@ -3139,13 +3224,16 @@ impl Engine {
             let gated = !picks_open(&ask.seed.uri);
             // Smart shuffle's: judged against the list before they are mixed in (read
             // from what is kept here only).
-            let list = alone.then(|| {
-                let s = state.locked();
-                s.smart().then(|| s.list_artists())
-            }).flatten();
-            let fit = list.map(|list| crate::shuffle::judge(&found, &list, crate::now_secs()));
+            let list = alone
+                .then(|| {
+                    let s = state.locked();
+                    s.smart().then(|| (s.list_artists(), s.list_intent_for(&cur)))
+                })
+                .flatten();
+            let fit = list.map(|(artists, intent)| crate::shuffle::judge(&found, &artists, intent, now));
             let (again, said, held) = {
                 let mut s = state.locked();
+                s.smart.remix_score = remix_score;
                 if let Some(fit) = fit {
                     s.note_fit(fit);
                 }
@@ -5612,5 +5700,126 @@ mod steady_ten {
         assert!(s2.suggested("local:intro1") && s2.suggested("local:intro2"), "empty-artist Intro tracks must not collide");
         let _ = s2.smart_seed().unwrap();
         assert!(s2.smart.seed_artists.is_empty(), "empty artist must not consume a seed_artists slot");
+    }
+
+    #[test]
+    fn smart_fill_spaces_uploads_on_studio_welcomes_leaks_on_unreleased_and_dedups_playlist_remixes() {
+        let now = 1_900_000_000;
+        let tagged = |mut t: Track, title: &str| {
+            t.from = Some(Arc::new(crate::jump::Source {
+                kind: crate::Kind::Playlist,
+                card: crate::api::Card { id: "pl".into(), name: title.into(), ..Default::default() },
+            }));
+            t
+        };
+
+        // 1. Studio playlist: uploads spaced with >= 2 official suggestions between them,
+        // and never placed back-to-back even when uploads carry higher scores.
+        let mut s = plain_state(0);
+        s.queue = (0..40).map(|i| tagged(by(&format!("spotify:track:l{i}"), &format!("Artist{}", i % 5), &format!("Track {i}")), "Daily Mix")).collect();
+        assert_eq!(s.list_intent(), crate::blend::Intent::Studio);
+        let mut waiting = vec![
+            by("soundcloud:u1", "UpArtist1", "Cut 1 (Live)"),
+            by("soundcloud:u2", "UpArtist2", "Cut 2 (Unreleased)"),
+            by("soundcloud:u3", "UpArtist3", "Cut 3 (Live)"),
+        ];
+        for i in 0..8 {
+            waiting.push(by(&format!("spotify:track:off{i}"), &format!("Official{i}"), &format!("Official {i}")));
+        }
+        // Force high scores on uploads to prove spacing still enforces >= 2 official picks between them.
+        let mut fit = std::collections::HashMap::new();
+        for u in ["soundcloud:u1", "soundcloud:u2", "soundcloud:u3"] {
+            fit.insert(u.to_owned(), 5.0);
+        }
+        for i in 0..8 {
+            fit.insert(format!("spotify:track:off{i}"), 1.0);
+        }
+        s.picks.keep_first(waiting);
+        s.note_fit(fit);
+        s.set_smart(true, &|_| false);
+        let suggested: Vec<&Track> = s.upcoming().into_iter().take(crate::shuffle::WINDOW).map(|i| &s.queue[i]).filter(|t| s.suggested(&t.uri)).collect();
+        let up_positions: Vec<usize> = suggested.iter().enumerate().filter(|(_, t)| crate::blend::is_upload(t)).map(|(i, _)| i).collect();
+        assert!(up_positions.len() >= 2, "expected spaced uploads to enter window: {:?}", suggested.iter().map(|t| &t.uri).collect::<Vec<_>>());
+        for w in up_positions.windows(2) {
+            assert!(w[1] - w[0] >= 3, "Studio must keep >= 2 official suggestions between uploads: {up_positions:?}");
+        }
+
+        // Studio with ONLY uploads in reserve: never injects two uploads back-to-back.
+        let mut s_only_up = plain_state(0);
+        s_only_up.queue = (0..40).map(|i| tagged(by(&format!("spotify:track:o{i}"), &format!("Artist{}", i % 5), &format!("Track {i}")), "Studio Mix")).collect();
+        s_only_up.picks.keep_first(vec![
+            by("soundcloud:only1", "UpA", "Cut A (Live)"),
+            by("soundcloud:only2", "UpB", "Cut B (Live)"),
+            by("soundcloud:only3", "UpC", "Cut C (Live)"),
+        ]);
+        s_only_up.set_smart(true, &|_| false);
+        let only_up_sugg: Vec<&Track> = s_only_up.upcoming().into_iter().take(crate::shuffle::WINDOW).map(|i| &s_only_up.queue[i]).filter(|t| s_only_up.suggested(&t.uri)).collect();
+        assert_eq!(only_up_sugg.len(), 1, "Studio must not place two uploads back-to-back: {:?}", only_up_sugg.iter().map(|t| &t.uri).collect::<Vec<_>>());
+
+        // 2. Unreleased playlist ("Ye Leaks"): UnreleasedOrDemo uploads welcomed first-class
+        // back-to-back while RemixOrFlip is dropped.
+        let mut s_unrel = plain_state(0);
+        s_unrel.queue = (0..40).map(|i| tagged(by(&format!("local:ye{i}"), "Ye", &format!("Can U Be {i}")), "Ye Leaks")).collect();
+        assert_eq!(s_unrel.list_intent(), crate::blend::Intent::Unreleased);
+        let leaks = vec![
+            by("soundcloud:leak1", "VaultA", "Ye - Alien (Unreleased)"),
+            by("soundcloud:leak2", "VaultB", "Ye - Chakras (Demo v1)"),
+            by("soundcloud:rmx1", "DJX", "Ye - Flashing Lights (Club Remix)"),
+        ];
+        let mut fit_unrel = std::collections::HashMap::new();
+        for t in &leaks {
+            let known = crate::shuffle::Known {
+                last: None,
+                saved: false,
+                like: 1.0,
+                upload: true,
+                upload_class: crate::blend::title_class(t),
+                intent: crate::blend::Intent::Unreleased,
+                ..Default::default()
+            };
+            fit_unrel.insert(t.uri.clone(), crate::shuffle::fit(&known, now));
+        }
+        s_unrel.picks.keep_first(leaks);
+        s_unrel.note_fit(fit_unrel);
+        s_unrel.set_smart(true, &|_| false);
+        let unrel_uris: Vec<&str> = s_unrel.queue.iter().filter(|t| s_unrel.suggested(&t.uri)).map(|t| t.uri.as_str()).collect();
+        assert!(unrel_uris.contains(&"soundcloud:leak1") && unrel_uris.contains(&"soundcloud:leak2"), "Unreleased welcomes consecutive leaks: {unrel_uris:?}");
+        assert!(!unrel_uris.contains(&"soundcloud:rmx1"), "Unreleased drops RemixOrFlip: {unrel_uris:?}");
+
+        // 3. Playlist remix dedup: on Studio (even with remix_score > 0.20), a remix of a
+        // song already in the playlist is dropped, while a remix of a NEW song is allowed;
+        // on Intent::Remix, a remix of a playlist song IS allowed.
+        let mut s_dedup = plain_state(0);
+        s_dedup.queue = (0..40)
+            .map(|i| {
+                let name = if i == 0 { "Flashing Lights".to_owned() } else { format!("Track {i}") };
+                let artist = if i == 0 { "Kanye West".to_owned() } else { format!("Artist{}", i % 5) };
+                tagged(by(&format!("spotify:track:d{i}"), &artist, &name), "Favorites")
+            })
+            .collect();
+        s_dedup.smart.remix_score = 0.50;
+        s_dedup.picks.keep_first(vec![
+            by("soundcloud:dup_rmx", "Kaytranada", "Kanye West - Flashing Lights Kaytranada Flip"),
+            by("soundcloud:new_rmx", "DJNew", "Kanye West - Street Lights (Club Remix)"),
+            by("spotify:track:off_a", "OtherA", "Other A"),
+            by("spotify:track:off_b", "OtherB", "Other B"),
+            by("spotify:track:off_c", "OtherC", "Other C"),
+        ]);
+        s_dedup.set_smart(true, &|_| false);
+        assert!(!s_dedup.suggested("soundcloud:dup_rmx"), "remix of a playlist song must be dropped when intent != Remix");
+        assert!(s_dedup.suggested("soundcloud:new_rmx"), "remix of a new song allowed when remix_score > 0.20");
+
+        let mut s_rmx_pl = plain_state(0);
+        s_rmx_pl.queue = (0..40)
+            .map(|i| {
+                let name = if i == 0 { "Flashing Lights".to_owned() } else { format!("Track {i}") };
+                let artist = if i == 0 { "Kanye West".to_owned() } else { format!("Artist{}", i % 5) };
+                tagged(by(&format!("spotify:track:r{i}"), &artist, &name), "Club Remixes")
+            })
+            .collect();
+        assert_eq!(s_rmx_pl.list_intent(), crate::blend::Intent::Remix);
+        s_rmx_pl.picks.keep_first(vec![by("soundcloud:dup_rmx2", "Kaytranada", "Kanye West - Flashing Lights Kaytranada Flip")]);
+        s_rmx_pl.set_smart(true, &|_| false);
+        assert!(s_rmx_pl.suggested("soundcloud:dup_rmx2"), "Intent::Remix allows remixes of playlist songs");
     }
 }

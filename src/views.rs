@@ -3220,7 +3220,6 @@ impl App {
     /// Swaps the upload a song plays from (`None`: the next best not tried yet).
     fn rematch(&mut self, track: Track, want: Option<String>) {
         let Some(pl) = &self.player else { return };
-        self.toast = Some((std::time::Instant::now(), format!("Switching the version of {}", track.name)));
         // Its video was lined up with the audio it had: no picture until the new
         // audio plays, when it is lined up afresh (see where `rematched` is read).
         self.video_kind.set(&track.uri, None);

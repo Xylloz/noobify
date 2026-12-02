@@ -55,6 +55,12 @@ pub struct Known {
     pub track_score: f32,
     /// Soft cooldown multiplier `C(t, now)` in `[0.05, 1.0]`, when known.
     pub cooldown: Option<f32>,
+    /// Whether this candidate is a YouTube/SoundCloud upload (not an official record).
+    pub upload: bool,
+    /// Upload version class when `upload` is true (`None` for studio records).
+    pub upload_class: Option<crate::blend::UploadClass>,
+    /// Upload intent of the active playlist / session (`Studio` by default).
+    pub intent: crate::blend::Intent,
 }
 
 /// Heard within this long, a song isn't fully novel yet (seconds).
@@ -62,10 +68,10 @@ pub struct Known {
 pub const FRESH_AFTER: u64 = 60 * 86_400;
 
 /// How far ahead a suggestion goes: smooth novelty (`1.5 * (1 - exp(-days/30))` when not
-/// in library), likeness to the list, and continuous `TasteModel` artist/track affinity,
-/// scaled by soft cooldown `C(t, now)`.
+/// in library), likeness to the list, continuous `TasteModel` artist/track affinity, and
+/// intent-aware upload weighting, scaled by soft cooldown `C(t, now)`.
 pub fn fit(k: &Known, now: u64) -> f32 {
-    let novelty = if k.saved {
+    let mut novelty = if k.saved {
         0.0
     } else {
         match k.last {
@@ -76,8 +82,82 @@ pub fn fit(k: &Known, now: u64) -> f32 {
             }
         }
     };
-    let score = (novelty + 0.9 * k.like.clamp(0.0, 1.0) + 0.6 * k.artist_score.clamp(-1.0, 1.0) + 0.4 * k.track_score.clamp(-1.0, 1.0)).max(0.01);
-    score * k.cooldown.unwrap_or(1.0)
+    let (upload_scale, intent_bonus) = if k.upload {
+        match (k.intent, k.upload_class) {
+            (crate::blend::Intent::Studio, _) => {
+                novelty = novelty.min(0.75);
+                (0.65, 0.0)
+            }
+            (crate::blend::Intent::Unreleased, Some(crate::blend::UploadClass::UnreleasedOrDemo)) => (1.0, 0.35),
+            (crate::blend::Intent::Unreleased, Some(crate::blend::UploadClass::RemixOrFlip)) => {
+                novelty = novelty.min(0.75);
+                (0.50, 0.0)
+            }
+            (crate::blend::Intent::Unreleased, _) => (1.0, 0.0),
+            (crate::blend::Intent::Live, Some(crate::blend::UploadClass::LiveOrSession)) => (1.0, 0.35),
+            (crate::blend::Intent::Live, Some(crate::blend::UploadClass::RemixOrFlip)) => {
+                novelty = novelty.min(0.75);
+                (0.50, 0.0)
+            }
+            (crate::blend::Intent::Live, _) => (0.85, 0.0),
+            (crate::blend::Intent::Remix, Some(crate::blend::UploadClass::RemixOrFlip)) => (1.0, 0.35),
+            (crate::blend::Intent::Remix, _) => (0.90, 0.0),
+        }
+    } else {
+        (1.0, 0.0)
+    };
+    let score = (novelty + 0.9 * k.like.clamp(0.0, 1.0) + 0.6 * k.artist_score.clamp(-1.0, 1.0) + 0.4 * k.track_score.clamp(-1.0, 1.0) + intent_bonus).max(0.01);
+    score * upload_scale * k.cooldown.unwrap_or(1.0)
+}
+
+/// Strips remix/flip marker words from an unbracketed title for duplicate detection.
+fn strip_remix_words(title: &str) -> String {
+    const WORDS: [&str; 12] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash"];
+    crate::lyrics::unbracketed(title)
+        .split_whitespace()
+        .filter(|w| {
+            let low: String = w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+            !WORDS.contains(&low.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `candidate` is a `RemixOrFlip` of a song already in the active playlist.
+/// Catches both bracketed remixes (`song_key`) and unbracketed SoundCloud flips
+/// (`search::one_song` and normalized whole-word artist+title matching).
+pub fn is_playlist_remix_dup(candidate: &Track, list_tracks: &[Track], songs: &std::collections::HashSet<(String, String)>) -> bool {
+    if crate::blend::title_class(candidate) != Some(crate::blend::UploadClass::RemixOrFlip) {
+        return false;
+    }
+    let k = song_key(candidate);
+    if !k.0.is_empty() && !k.1.is_empty() && songs.contains(&k) {
+        return true;
+    }
+    let (cand_artist, cand_title, _) = crate::lyrics::wanted(candidate);
+    let stripped = Track {
+        name: strip_remix_words(&cand_title),
+        artists: cand_artist.clone(),
+        ..candidate.clone()
+    };
+    let sk = song_key(&stripped);
+    if !sk.0.is_empty() && !sk.1.is_empty() && songs.contains(&sk) {
+        return true;
+    }
+    let cand_all_norm = format!(" {} ", crate::lyrics::norm(&format!("{} {} {}", candidate.name, candidate.artists, cand_artist)));
+    let cand_title_norm = format!(" {} ", crate::lyrics::norm(&crate::lyrics::unbracketed(&cand_title)));
+    let cand_by = crate::catalog::by(candidate);
+    list_tracks.iter().any(|l| {
+        if crate::search::one_song(l, candidate) || crate::search::one_song(l, &stripped) {
+            return true;
+        }
+        let lk = song_key(l);
+        if lk.0.is_empty() || lk.1.len() < 3 {
+            return false;
+        }
+        let artist_match = cand_all_norm.contains(&format!(" {} ", lk.0)) || crate::catalog::one_artist(&crate::catalog::by(l), &cand_by);
+        artist_match && cand_title_norm.contains(&format!(" {} ", lk.1))
+    })
 }
 
 /// Derives a 7-family vector from cached Discogs styles/genres when `KNOWN_KINDS` is empty.
@@ -98,7 +178,7 @@ fn kinds_from_genres(t: &Track) -> Option<[f32; 7]> {
 /// `list` (boiled down as `artist_of`), by uri (see `fit`): from the listening log,
 /// cross-platform library, families of sound (or cached Discogs styles), and `TasteModel`.
 /// Nothing is asked of any service; read before the player's state is locked.
-pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, now: u64) -> HashMap<String, f32> {
+pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, intent: crate::blend::Intent, now: u64) -> HashMap<String, f32> {
     if found.is_empty() {
         return HashMap::new();
     }
@@ -114,6 +194,8 @@ pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, now: u64
             let artist = artist_of(t);
             let kinds = (!artist.is_empty()).then(|| crate::dig::artist_families_known(&artist)).flatten().or_else(|| kinds_from_genres(t));
             let (track_score, artist_score, cooldown) = crate::taste::scores_for(t, now);
+            let upload = crate::blend::is_upload(t);
+            let upload_class = upload.then(|| crate::blend::title_class(t).unwrap_or(crate::blend::UploadClass::UndergroundOriginal));
             let known = Known {
                 last: crate::stats::played_at(&last, t),
                 saved: crate::taste::in_library(t),
@@ -121,6 +203,9 @@ pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, now: u64
                 artist_score,
                 track_score,
                 cooldown: Some(cooldown),
+                upload,
+                upload_class,
+                intent,
             };
             (t.uri.clone(), fit(&known, now))
         })
@@ -379,8 +464,56 @@ mod tests {
         assert!(places[2] > neutral + 2.0 && places[3] > neutral + 2.0, "cooled songs step back: {places:?}");
 
         // Smart shuffle fit: smooth novelty + affinity + cooldown scaling.
-        let fresh = Known { last: None, saved: false, like: 0.5, artist_score: 0.5, track_score: 0.3, cooldown: Some(1.0) };
+        let fresh = Known { last: None, saved: false, like: 0.5, artist_score: 0.5, track_score: 0.3, cooldown: Some(1.0), ..Default::default() };
         let cooled = Known { cooldown: Some(0.05), ..fresh.clone() };
         assert!(fit(&fresh, NOW) > fit(&cooled, NOW) * 15.0);
+    }
+
+    #[test]
+    fn fit_discounts_uploads_on_studio_and_welcomes_leaks_on_unreleased() {
+        let studio_record = Known { last: None, saved: false, like: 1.0, artist_score: 0.4, track_score: 0.0, cooldown: Some(1.0), upload: false, upload_class: None, intent: crate::blend::Intent::Studio };
+        let studio_related = Known { like: 0.5, artist_score: 0.0, ..studio_record.clone() };
+        let sc_upload_studio = Known {
+            upload: true,
+            upload_class: Some(crate::blend::UploadClass::UndergroundOriginal),
+            intent: crate::blend::Intent::Studio,
+            ..studio_record.clone()
+        };
+        assert!(fit(&studio_record, NOW) > fit(&sc_upload_studio, NOW), "studio record must outscore unheard upload on Studio");
+        assert!(fit(&studio_related, NOW) > fit(&sc_upload_studio, NOW), "related studio record must outscore unheard upload by playlist artist on Studio");
+
+        // On Intent::Unreleased (e.g. Ye leaks playlist), UnreleasedOrDemo is welcomed first-class
+        // and boosted above plain records and remixes.
+        let leak_unrel = Known {
+            upload: true,
+            upload_class: Some(crate::blend::UploadClass::UnreleasedOrDemo),
+            intent: crate::blend::Intent::Unreleased,
+            ..studio_record.clone()
+        };
+        let remix_unrel = Known {
+            upload: true,
+            upload_class: Some(crate::blend::UploadClass::RemixOrFlip),
+            intent: crate::blend::Intent::Unreleased,
+            ..studio_record.clone()
+        };
+        assert!(fit(&leak_unrel, NOW) > fit(&studio_record, NOW), "UnreleasedOrDemo gets intent boost on Unreleased");
+        assert!(fit(&leak_unrel, NOW) > fit(&remix_unrel, NOW) * 2.0, "RemixOrFlip is heavily discounted on Unreleased");
+    }
+
+    #[test]
+    fn playlist_remix_dup_catches_bracketed_and_unbracketed_flips_without_false_positives() {
+        let tr = |uri: &str, name: &str, artists: &str| Track { uri: uri.into(), name: name.into(), artists: artists.into(), ..Default::default() };
+        let list = vec![tr("spotify:track:1", "Flashing Lights", "Kanye West"), tr("spotify:track:2", "Nights", "Frank Ocean")];
+        let songs: std::collections::HashSet<(String, String)> = list.iter().map(song_key).collect();
+
+        // Bracketed and unbracketed remixes/flips of songs already in the playlist -> true.
+        assert!(is_playlist_remix_dup(&tr("soundcloud:1", "Flashing Lights (Kaytranada Remix)", "Kanye West"), &list, &songs));
+        assert!(is_playlist_remix_dup(&tr("soundcloud:2", "Kanye West - Flashing Lights Kaytranada Flip", "Kaytranada"), &list, &songs));
+        assert!(is_playlist_remix_dup(&tr("soundcloud:3", "Frank Ocean - Nights Club Bootleg", "DJ X"), &list, &songs));
+
+        // Different song by same artist, or same title by different artist, or non-remix -> false.
+        assert!(!is_playlist_remix_dup(&tr("soundcloud:4", "Kanye West - Street Lights (Remix)", "DJ X"), &list, &songs));
+        assert!(!is_playlist_remix_dup(&tr("soundcloud:5", "Other Artist - Flashing Lights (Remix)", "Other Artist"), &list, &songs));
+        assert!(!is_playlist_remix_dup(&tr("soundcloud:6", "Kanye West - Flashing Lights (Unreleased Demo)", "vault"), &list, &songs));
     }
 }

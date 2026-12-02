@@ -50,7 +50,7 @@ pub struct TasteModel {
     pub tracks: HashMap<String, Affinity>,
     /// Key: norm(lead_artist), bounded LRU to `MAX_ARTISTS`.
     pub artists: HashMap<String, Affinity>,
-    /// Key: "crate:<name>" | "family:<0..6>" | "style:<norm>" | "modifier:<group>", bounded LRU to `MAX_TAGS`.
+    /// Key: "crate:<name>" | "family:<0..6>" | "style:<norm>" | "modifier:<group>" | "upload:<class>", bounded LRU to `MAX_TAGS`.
     pub tags: HashMap<String, Affinity>,
     /// Exponentially decayed share of completed listening by source kind.
     pub sources: SourceTaste,
@@ -330,6 +330,12 @@ impl TasteModel {
         self.tags.get(tag).map_or(0.0, |a| decay_score(a.score, now.saturating_sub(a.updated_at), TAG_HALF_POS_DAYS, TAG_HALF_NEG_DAYS))
     }
 
+    /// Lazily decayed upload-class affinity in `[-1.0, +1.0]` (`"upload:unreleased"`,
+    /// `"upload:live"`, `"upload:remix"`, `"upload:underground"`), or `0.0` if absent.
+    pub fn upload_class_score(&self, tag: &str, now: u64) -> f32 {
+        self.tag_score(tag, now).clamp(-1.0, 1.0)
+    }
+
     /// Unified O(1) scoring multiplier `M(t, now)` in `[0.15, 2.20] * C(t, now)`.
     /// When `skip_memory` is false, skip-derived negative scores and skip cooldowns are
     /// immediately bypassed while positive affinity and explicit `"Not interested"` remain active.
@@ -382,6 +388,16 @@ impl TasteModel {
                     sum += ms;
                     count += 1;
                 }
+            }
+        }
+        if let Some(utag) = crate::blend::upload_class_tag(t) {
+            let mut us = self.tag_score(utag, now);
+            if !skip_memory && us < 0.0 && self.tags.get(utag).is_some_and(|a| a.skips > 0) {
+                us = 0.0;
+            }
+            if us != 0.0 {
+                sum += us;
+                count += 1;
             }
         }
         if count == 0 { 0.0 } else { (sum / count as f32).clamp(-1.0, 1.0) }
@@ -573,6 +589,7 @@ impl TasteModel {
         let adisp = artist_display(t);
         let cr = crate_of(t);
         let mods = crate::dig::track_modifiers(t);
+        let upload_tag = crate::blend::upload_class_tag(t);
         let w_origin = origin.weight();
 
         let is_replay = reason == LeaveReason::RepeatLoop || ((r >= 0.55 || reason == LeaveReason::AutoEnd) && mood.check_replay(&tkey, now));
@@ -595,6 +612,13 @@ impl TasteModel {
                 self.update_tag(&format!("crate:{}", cr.name), now, |e, decayed| {
                     e.score = apply_delta(decayed, 0.20);
                     e.cooldown_until = 0;
+                });
+            }
+            if let Some(utag) = upload_tag {
+                self.update_tag(utag, now, |e, decayed| {
+                    e.score = apply_delta(decayed, 0.22);
+                    e.cooldown_until = 0;
+                    e.completions = e.completions.saturating_add(1);
                 });
             }
             self.sources.add(&t.uri, 1.0, now);
@@ -620,6 +644,13 @@ impl TasteModel {
                     e.cooldown_until = 0;
                 });
             }
+            if let Some(utag) = upload_tag {
+                self.update_tag(utag, now, |e, decayed| {
+                    e.score = apply_delta(decayed, 0.16);
+                    e.cooldown_until = 0;
+                    e.completions = e.completions.saturating_add(1);
+                });
+            }
             self.sources.add(&t.uri, 1.0, now);
             return true;
         }
@@ -642,6 +673,13 @@ impl TasteModel {
                 self.update_tag(&format!("crate:{}", cr.name), now, |e, decayed| {
                     e.score = apply_delta(decayed, 0.10 * r);
                     e.cooldown_until = 0;
+                });
+            }
+            if let Some(utag) = upload_tag {
+                self.update_tag(utag, now, |e, decayed| {
+                    e.score = apply_delta(decayed, 0.10 * r);
+                    e.cooldown_until = 0;
+                    e.completions = e.completions.saturating_add(1);
                 });
             }
             self.sources.add(&t.uri, r, now);
@@ -718,6 +756,12 @@ impl TasteModel {
                 e.score = apply_delta(decayed, -0.12 * m_mood);
             });
         }
+        if let Some(utag) = upload_tag {
+            self.update_tag(utag, now, |e, decayed| {
+                e.score = apply_delta(decayed, -0.14 * m_mood * w_origin);
+                e.skips = e.skips.saturating_add(1);
+            });
+        }
         true
     }
 
@@ -732,6 +776,7 @@ impl TasteModel {
         let adisp = artist_display(t);
         let cr = crate_of(t);
         let mods = crate::dig::track_modifiers(t);
+        let upload_tag = crate::blend::upload_class_tag(t);
 
         if in_library {
             self.update_track(&tkey, &tdisp, now, |e, decayed| {
@@ -765,6 +810,12 @@ impl TasteModel {
                 e.score = apply_delta(decayed, -0.25);
             });
         }
+        if let Some(utag) = upload_tag {
+            self.update_tag(utag, now, |e, decayed| {
+                e.score = apply_delta(decayed, -0.18);
+                e.skips = e.skips.saturating_add(1);
+            });
+        }
         true
     }
 
@@ -788,6 +839,12 @@ impl TasteModel {
         if let Some(cr) = crate_of(t) {
             self.update_tag(&format!("crate:{}", cr.name), now, |e, decayed| {
                 e.score = apply_delta(decayed.max(0.0), 0.35);
+                e.cooldown_until = 0;
+            });
+        }
+        if let Some(utag) = crate::blend::upload_class_tag(t) {
+            self.update_tag(utag, now, |e, decayed| {
+                e.score = apply_delta(decayed.max(0.0), 0.25);
                 e.cooldown_until = 0;
             });
         }
@@ -1496,6 +1553,10 @@ pub fn crate_score(name: &str, now: u64) -> f32 {
     read(|m| m.crate_score(name, now))
 }
 
+pub fn upload_class_score(tag: &str, now: u64) -> f32 {
+    read(|m| m.upload_class_score(tag, now))
+}
+
 pub fn family_attenuation(now: u64) -> [f32; 7] {
     let skip_mem = crate::dig::skip_memory_on();
     read(|m| m.family_attenuation_with(now, skip_mem))
@@ -2085,5 +2146,50 @@ mod tests {
 
             let _ = std::fs::remove_file(taste_file());
         });
+    }
+
+    #[test]
+    fn upload_class_tags_record_unreleased_vs_remix_independently() {
+        let mut model = TasteModel::new();
+        let mut mood = SessionMood::default();
+        let now = 1_900_000_000;
+
+        assert_eq!(model.upload_class_score("upload:unreleased", now), 0.0);
+        assert_eq!(model.upload_class_score("upload:remix", now), 0.0);
+
+        // Complete a SoundCloud leak and a local Ye leak track -> positive upload:unreleased, zero upload:remix.
+        let sc_leak = song("soundcloud:leak1", "Ye", "Can U Be (Unreleased Leak)", 210_000);
+        let local_leak = song("local:ye-v1", "Ye", "New Body (v1)", 200_000);
+        model.record_playback(&sc_leak, 210_000, LeaveReason::AutoEnd, Origin::Neutral, false, true, now, &mut mood);
+        model.record_playback(&local_leak, 200_000, LeaveReason::AutoEnd, Origin::Library, true, true, now + 10, &mut mood);
+
+        let unrel = model.upload_class_score("upload:unreleased", now + 10);
+        assert!(unrel > 0.25, "completing leaks should raise upload:unreleased: {unrel}");
+        assert_eq!(model.upload_class_score("upload:remix", now + 10), 0.0, "leaks must not affect upload:remix");
+
+        // Skip and queue-remove SoundCloud remixes -> negative upload:remix, upload:unreleased unchanged.
+        let remix1 = song("soundcloud:rmx1", "Ye", "Flashing Lights (Club Remix)", 220_000);
+        let remix2 = song("soundcloud:rmx2", "Ye", "Runaway (DJ Flip)", 220_000);
+        model.record_playback(&remix1, 4_000, LeaveReason::ManualNext, Origin::Suggested, false, true, now + 20, &mut mood);
+        model.record_queue_remove(&remix2, false, true, now + 30);
+
+        assert!(model.upload_class_score("upload:remix", now + 30) < -0.25);
+        assert!((model.upload_class_score("upload:unreleased", now + 30) - unrel).abs() < 1e-4, "skipping remixes must not touch upload:unreleased");
+
+        // Plain studio records and plain local tracks do NOT touch any upload:* tag.
+        let studio = song("spotify:track:s99", "Ye", "Flashing Lights", 237_000);
+        let plain_local = song("local:plain1", "Ye", "Flashing Lights", 237_000);
+        model.record_playback(&studio, 237_000, LeaveReason::AutoEnd, Origin::Neutral, false, true, now + 40, &mut mood);
+        model.record_playback(&plain_local, 237_000, LeaveReason::AutoEnd, Origin::Library, true, true, now + 50, &mut mood);
+        assert_eq!(model.upload_class_score("upload:underground", now + 50), 0.0);
+        assert_eq!(model.upload_class_score("upload:live", now + 50), 0.0);
+
+        // Decays smoothly over 45 days (positive half-life) and keeps schema version 3.
+        let decayed = model.upload_class_score("upload:unreleased", now + 10 + 45 * DAY_SECS);
+        assert!((decayed - unrel * 0.5).abs() < 0.02, "expected half-life decay: {decayed} vs {}", unrel * 0.5);
+        let json = serde_json::to_vec(&model).unwrap();
+        let reloaded: TasteModel = serde_json::from_slice(&json).unwrap();
+        assert_eq!(reloaded.version, VERSION);
+        assert!((reloaded.upload_class_score("upload:unreleased", now + 10) - unrel).abs() < 1e-5);
     }
 }

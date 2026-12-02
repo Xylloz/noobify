@@ -166,6 +166,11 @@ impl Picks {
         self.reserve.remove(i)
     }
 
+    /// Whether any track waiting in `reserve` (and not heard lately) satisfies `pred`.
+    pub fn has_matching(&self, pred: impl Fn(&Track) -> bool) -> bool {
+        self.reserve.iter().any(|t| !self.recent.iter().any(|u| *u == t.uri) && pred(t))
+    }
+
     /// Songs picked that Next up made way with (the listener queued their own): they
     /// wait, first, for when the listener's songs run out.
     pub fn keep_first(&mut self, tracks: Vec<Track>) {
