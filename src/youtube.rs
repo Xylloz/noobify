@@ -2131,6 +2131,12 @@ impl Ctl {
 pub struct Playback(Arc<Ctl>);
 
 impl Playback {
+    /// A playback of nothing, for tests of what holds one.
+    #[cfg(test)]
+    pub(crate) fn idle_for_tests() -> Self {
+        Playback(Arc::new(Ctl::default()))
+    }
+
     pub fn pause(&self, paused: bool) {
         self.0.paused.store(paused, Ordering::Relaxed);
     }

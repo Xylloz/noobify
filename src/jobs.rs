@@ -112,6 +112,11 @@ pub fn busy() -> bool {
     WAITED.load(Ordering::Relaxed) > 0
 }
 
+/// Tests that hold a song's wait (or say whether one is held) take turns: the count
+/// is the whole process's.
+#[cfg(test)]
+pub(crate) static SONG_WAIT_TEST: Mutex<()> = Mutex::new(());
+
 /// Whether a song is getting ready to be heard right now (see `song_waited`): work in
 /// the background (the library's songs looked up, downloads into the bank) waits
 /// between its steps, and starts no new download, while one is.
@@ -253,6 +258,7 @@ mod tests {
     /// stops waiting at once.
     #[test]
     fn background_downloads_hold_back_for_the_song_and_run_a_few_at_a_time() {
+        let _turn = SONG_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let song = song_waited();
         assert!(foreground_loading());
         let began = Instant::now();

@@ -164,11 +164,20 @@ try {
   clicks.push(await click("searchplay out of my mind", "youtube:e2eA"));
 
   // Past the session going invalid (20 s in), then Spotify's player refusing songs
-  // while its allowance is spent and the account's kind isn't said yet.
+  // while its allowance is spent and the account's kind isn't said yet: while a song
+  // is still getting ready (a refusal of a song no longer waiting to start says
+  // nothing), which then plays.
   await saw(/stress session invalidated/, Math.max(1000, 40_000 - (Date.now() - began)), { from: 0, fail: false });
   await sleep(Math.max(0, 35_000 - (Date.now() - began)));
+  say("fetch 4000");
+  const slow = lines().length;
+  say("pick youtube:e2eC Take On Me");
+  await saw(/picked youtube:e2eC/, 20_000, { from: slow });
+  await sleep(300);
   say("stressrefuse 5");
   await sleep(1500);
+  say("fetch 1200");
+  await saw(/plays youtube:e2eC/, LIMIT_MS, { from: slow });
   const from = lines().length;
   say("stressreport");
   const report = JSON.parse((await saw(/stress (\{.*\})$/, 20_000, { from }))[1]);

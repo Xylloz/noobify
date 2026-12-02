@@ -393,6 +393,8 @@ pub fn line(what: &str, rest: &str, player: &PlayerHandle) -> Option<Result<(), 
                 run.done.store(true, Ordering::Relaxed);
             }
             *player::CONNECT_HANGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *player::PROBE_SAYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            player::pretend_premium(false);
             Ok(())
         }
         _ => return None,
