@@ -31,6 +31,8 @@ const CARD_GAP: f32 = 16.0;
 enum Act {
     /// Load this page again.
     Reload(Nav),
+    /// Open the feedback form on a bug report about this error.
+    Report(String),
     /// Take a playlist that is gone off the library list, and leave its page.
     Remove(Card),
     /// Not interested: (kind, key, label) as `dig::pass` takes them.
@@ -541,6 +543,7 @@ impl eframe::App for App {
             self.toast = Some((std::time::Instant::now(), format!("Downloads stopped: noobify leaves {} free on your drive. Free up space and they go on.", gb(crate::bank::reserve()))));
         }
         self.news_ui(&ctx);
+        self.feedback_ui(&ctx);
         self.versions_ui(&ctx);
         self.shortcuts_ui(&ctx);
         self.toast_ui(&ctx, bar.response.rect);
@@ -2320,6 +2323,10 @@ impl App {
                         if details.on_hover_text(format!("{raw}\n\nClick to copy, for a bug report.")).clicked() {
                             ui.ctx().copy_text(raw.clone());
                         }
+                        // A failure (one with a raw error behind it) can be reported.
+                        if report_link(ui) {
+                            act = Some(Act::Report(e.clone()));
+                        }
                     }
                     // A playlist that is gone can only be taken off the list; any other
                     // page that failed to load can be asked for again.
@@ -2902,6 +2909,7 @@ impl App {
                 });
             }
             Some(Act::Reload(nav)) => self.go(&ctx, nav),
+            Some(Act::Report(error)) => self.open_feedback(Some(&error)),
             Some(Act::Remove(c)) => {
                 self.hide_from_library(&c);
                 self.go(&ctx, Nav::Home);
@@ -3257,6 +3265,7 @@ impl App {
             local_edit: self.local_edit.is_some(),
             versions: self.versions.is_some(),
             news: self.news.is_some(),
+            feedback: self.feedback.is_some(),
             save_to: self.save_to.is_some(),
             download_ask: self.download_ask.is_some(),
             export_ask: self.export_ask.is_some(),
@@ -3817,7 +3826,8 @@ impl App {
         let alpha = toast_alpha(elapsed, ttl);
         let max_w = toast_width(page_right - bar.left());
         let anchor = pos2(cx, bar.top() - 14.0);
-        let (action, height) = render_floating_toast(ctx, anchor, max_w, alpha, &text, has_undo, export_open.is_some(), export_fallback.is_some());
+        let report = self.toast_report.as_ref().filter(|(of, _)| *of == at).map(|(_, e)| e.clone());
+        let (action, height) = render_floating_toast(ctx, anchor, max_w, alpha, &text, has_undo, export_open.is_some(), export_fallback.is_some(), report.is_some());
         record_toast_height(ctx, height);
         match action {
             Some(ToastAct::Dismiss) => self.toast = None,
@@ -3834,6 +3844,10 @@ impl App {
                 if let Some((title, tracks)) = export_fallback {
                     self.start_export_folder(ctx, title, tracks, crate::export::Format::Original);
                 }
+            }
+            Some(ToastAct::Report) => {
+                self.open_feedback(report.as_deref());
+                self.toast = None;
             }
             None => {}
         }
@@ -4578,6 +4592,152 @@ impl App {
             }
         } else if cancel {
             self.local_edit = None;
+        }
+    }
+
+    /// The feedback form (see `feedback`): what kind of report, the message, a way to
+    /// reply, and, only when switched on, the technical details, shown in full exactly as
+    /// they would be sent. Nothing goes until Send is clicked. Not sent (offline, the
+    /// server busy, too many this hour), what was written stays and can be copied.
+    fn feedback_ui(&mut self, ctx: &egui::Context) {
+        use crate::feedback::{CONTACT_MAX, Category, MESSAGE_MAX, Problem, chars};
+        let Some(d) = &mut self.feedback else { return };
+        d.poll();
+        let p = pal();
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 40.0, 300.0, 460.0);
+        let offline = crate::net::working_offline();
+        let sent = matches!(d.outcome, Some(Ok(())));
+        let body = d.body();
+        let (mut send, mut close, mut copy, mut want_close) = (false, false, false, false);
+        let warn_id = egui::Id::unique("feedback-unsent");
+        let warn = ctx.data(|m| m.get_temp::<bool>(warn_id)).unwrap_or(false);
+        let shown = centered_modal(ctx, "feedback", |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Send feedback").size(17.0).strong().family(theme::bold()).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                        want_close = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(Label::new(RichText::new("Goes straight to noobify's developer. Only what you see here is sent, and only when you click Send.").size(12.0).color(p.dim)).wrap());
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 200.0).max(220.0)).show(ui, |ui| {
+                let now = Category::ALL.iter().position(|c| *c == d.category).unwrap_or(0);
+                if let Some(at) = crate::settings::segmented(ui, &Category::ALL.map(Category::label), now) {
+                    d.category = Category::ALL[at];
+                }
+                ui.add_space(12.0);
+                ui.scope(|ui| {
+                    let v = ui.visuals_mut();
+                    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                        w.corner_radius = egui::CornerRadius::same(10);
+                    }
+                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+                    v.selection.stroke = Stroke::new(1.0, p.accent);
+                    let margin = egui::Margin { left: 10, right: 10, top: 8, bottom: 8 };
+                    let hint = match d.category {
+                        Category::Bug => "What happened, and what were you doing just before?",
+                        Category::Feature => "What would you like noobify to do?",
+                        Category::Feedback => "What's on your mind?",
+                    };
+                    let busy = d.sending();
+                    ui.add(egui::TextEdit::multiline(&mut d.message).hint_text(hint).desired_rows(5).desired_width(f32::INFINITY).char_limit(MESSAGE_MAX).margin(margin).interactive(!busy));
+                    let count = chars(&d.message);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.label(RichText::new(format!("{count} / {MESSAGE_MAX}")).size(11.5).color(if count >= MESSAGE_MAX { p.accent2 } else { p.dim }));
+                    });
+                    ui.add_space(6.0);
+                    ui.add(egui::TextEdit::singleline(&mut d.contact).hint_text("Discord handle or email (optional, if you'd like a reply)").desired_width(f32::INFINITY).char_limit(CONTACT_MAX).margin(margin).interactive(!busy));
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if crate::settings::switch(ui, d.include) && !d.sending() {
+                        d.include = !d.include;
+                    }
+                    ui.add(Label::new(RichText::new("Include technical details (version, Windows build, recent error)").size(12.5).color(p.text)).wrap());
+                });
+                if d.include {
+                    ui.add_space(6.0);
+                    // Exactly what goes with the message, every character of it.
+                    egui::Frame::new().fill(p.base).stroke(Stroke::new(1.0, p.border)).corner_radius(8.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("feedback-details").max_height(140.0).show(ui, |ui| {
+                            let mut shown = d.diagnostics.as_str();
+                            ui.add(egui::TextEdit::multiline(&mut shown).font(egui::FontId::monospace(11.5)).text_color(p.dim).desired_width(f32::INFINITY).frame(egui::Frame::NONE).margin(egui::Margin::ZERO));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.add(Label::new(RichText::new("This is everything sent with your message: no songs, playlists, files or accounts. User names in folders and anything like a key are taken out.").size(11.5).color(p.dim)).wrap());
+                }
+            });
+            // What happened, or why it can't go yet.
+            let said = match (&d.outcome, &body) {
+                (Some(Ok(())), _) => Some(("Sent \u{2014} thank you!".to_owned(), p.accent)),
+                (Some(Err(e)), _) => Some((e.words(), theme::danger())),
+                _ if offline => Some((crate::feedback::Failure::Offline.words(), p.dim)),
+                (None, Err(e)) if *e != Problem::Empty => Some((e.words(), p.accent2)),
+                _ if warn => Some(("Not sent yet \u{2014} Send it, copy it, or Cancel to let it go.".to_owned(), p.accent2)),
+                _ => None,
+            };
+            if let Some((words, color)) = said {
+                ui.add_space(10.0);
+                ui.add(Label::new(RichText::new(words).size(12.5).color(color)).wrap());
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // Not sent: what was written can be kept.
+                let kept = !sent && !d.message.trim().is_empty() && (offline || matches!(d.outcome, Some(Err(_))));
+                if kept {
+                    copy = pill(ui, "Copy report", false, "Copy all of it, to send another way");
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if sent {
+                        close |= pill(ui, "Close", true, "Close\tEsc");
+                        return;
+                    }
+                    let ready = body.is_ok() && !offline && !d.sending();
+                    let why_not = if offline {
+                        "Turn off Work offline to send"
+                    } else if d.sending() {
+                        "Sending\u{2026}"
+                    } else {
+                        "Write a message first"
+                    };
+                    let label = if d.sending() { "Sending\u{2026}" } else { "Send" };
+                    send = pill_enabled(ui, label, true, ready, "Send it to noobify's developer", why_not).clicked() && ready;
+                    close |= pill(ui, "Cancel", false, "Close without sending");
+                });
+            });
+        });
+        if copy {
+            ctx.copy_text(d.copy_text());
+        }
+        if send {
+            ctx.data_mut(|m| m.remove_temp::<bool>(warn_id));
+            let wake = ctx.clone();
+            d.send(move || wake.request_repaint());
+        }
+        if d.sending() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        // A click outside or Escape closes it when nothing would be lost; with a message
+        // written and not sent, it says so instead, and Cancel lets it go.
+        want_close |= shown.should_close();
+        if want_close && !close {
+            if sent || d.message.trim().is_empty() {
+                close = true;
+            } else {
+                ctx.data_mut(|m| m.insert_temp(warn_id, true));
+            }
+        }
+        if close {
+            ctx.data_mut(|m| m.remove_temp::<bool>(warn_id));
+            self.feedback = None;
         }
     }
 
@@ -5562,6 +5722,11 @@ impl App {
 
         let full = ui.max_rect();
         let (mut open, mut to_page) = (None, false);
+        // An error's "Report": the feedback form on it.
+        let mut report: Option<String> = None;
+        if let Some(e) = &error {
+            crate::feedback::note(e);
+        }
         // The transport controls own the middle (107 either side of centre); each side
         // block gets what is left of its half and sizes itself to that.
         let side = (full.width() / 2.0 - 107.0 - 10.0).max(120.0);
@@ -5622,9 +5787,16 @@ impl App {
                 ui.set_width(left_w);
                 let Some(t) = &cur else {
                     match &error {
-                        Some(e) => ui.colored_label(theme::danger(), crate::said::short(e, "YouTube")),
-                        None => ui.label(RichText::new("Nothing playing").color(p.dim)),
-                    };
+                        Some(e) => {
+                            ui.colored_label(theme::danger(), crate::said::short(e, "YouTube"));
+                            if report_link(ui) {
+                                report = Some(e.clone());
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("Nothing playing").color(p.dim));
+                        }
+                    }
                     return;
                 };
                 // The cover and the title open the song's own page (and close it again).
@@ -5672,11 +5844,18 @@ impl App {
                         let whole = ui.available_width();
                         let by = ui.scope(|ui| {
                             // The artist keeps at least half the line when there is an album too.
-                            ui.set_max_width(if album.is_some() { whole * 0.55 } else { whole });
+                            // (An error leaves room for its "Report" after it.)
+                            ui.set_max_width(if album.is_some() { whole * 0.55 } else if error.is_some() { (whole - 52.0).max(40.0) } else { whole });
                             ui.add(Label::new(text).truncate().sense(Sense::click()))
                         });
                         if uploaded_by(by.inner, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artists.is_empty() {
                             open = Some(artist_nav(t));
+                        }
+                        if let Some(e) = &error {
+                            ui.add_space(8.0);
+                            if report_link(ui) {
+                                report = Some(e.clone());
+                            }
                         }
                         // Another upload standing in for YouTube's while it limits noobify:
                         // said, so what's heard isn't taken for the song's own.
@@ -5981,6 +6160,9 @@ impl App {
         }
         if let Some(nav) = open {
             self.open(&ctx, nav);
+        }
+        if let Some(error) = report {
+            self.open_feedback(Some(&error));
         }
     }
 
@@ -7291,6 +7473,7 @@ struct OverlayFlags {
     local_edit: bool,
     versions: bool,
     news: bool,
+    feedback: bool,
     save_to: bool,
     download_ask: bool,
     export_ask: bool,
@@ -7313,6 +7496,7 @@ fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
         || f.local_edit
         || f.versions
         || f.news
+        || f.feedback
         || f.save_to
         || f.download_ask
         || f.export_ask
@@ -10045,6 +10229,12 @@ fn channel_unlisted(ui: &mut Ui, e: &str, at: &str) -> bool {
     again
 }
 
+/// A quiet "Report" beside an error: true when clicked (the feedback form opens on it).
+fn report_link(ui: &mut Ui) -> bool {
+    let link = ui.add(Label::new(RichText::new("Report").size(11.5).color(pal().dim).underline()).sense(Sense::click()));
+    link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Tell noobify's developer about this: you see everything before it's sent").clicked()
+}
+
 /// "Try now" beside what is said of YouTube limiting noobify: checks at once, at most
 /// once a minute, saying "Checking…" and then what it found.
 fn youtube_try_now(ui: &mut Ui) {
@@ -10380,10 +10570,12 @@ enum ToastAct {
     Undo,
     OpenFolder,
     ExportOriginal,
+    Report,
 }
 
 /// Renders the elevated floating toast pill at `anchor` (`Align2::CENTER_BOTTOM`, viewport-constrained).
-fn render_floating_toast(ctx: &egui::Context, anchor: egui::Pos2, max_w: f32, alpha: f32, text: &str, has_undo: bool, has_open_folder: bool, has_export_original: bool) -> (Option<ToastAct>, f32) {
+#[allow(clippy::too_many_arguments)]
+fn render_floating_toast(ctx: &egui::Context, anchor: egui::Pos2, max_w: f32, alpha: f32, text: &str, has_undo: bool, has_open_folder: bool, has_export_original: bool, has_report: bool) -> (Option<ToastAct>, f32) {
     let p = pal();
     let mut act = None;
     let area = egui::Area::new(egui::Id::unique("app-toast"))
@@ -10412,6 +10604,11 @@ fn render_floating_toast(ctx: &egui::Context, anchor: egui::Pos2, max_w: f32, al
                             }
                             if has_export_original && ui.link(RichText::new("Export as Original audio").size(13.0).strong().color(p.accent2)).clicked() {
                                 act = Some(ToastAct::ExportOriginal);
+                            }
+                            // (Quieter than the toast's own actions: a way to tell the
+                            // developer, not what the message is about.)
+                            if has_report && ui.link(RichText::new("Report").size(12.5).color(p.dim).underline()).on_hover_text("Tell noobify's developer about this: you see everything before it's sent").clicked() {
+                                act = Some(ToastAct::Report);
                             }
                         });
                     });
@@ -12006,6 +12203,7 @@ mod popups_part1_tests {
             ("video_full", OverlayFlags { video_full: true, ..Default::default() }),
             ("popup_was_open", OverlayFlags { popup_was_open: true, ..Default::default() }),
             ("shortcuts", OverlayFlags { shortcuts: true, ..Default::default() }),
+            ("feedback", OverlayFlags { feedback: true, ..Default::default() }),
         ] {
             assert!(overlay_is_open(flags, &ctx, true), "{name} should be guarded");
         }
@@ -12088,7 +12286,7 @@ mod popups_part1_tests {
         let anchor = pos2(450.0, 490.0);
         let mut toast_rect = Rect::NOTHING;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            let (act, h) = render_floating_toast(ui.ctx(), anchor, toast_width(900.0), 1.0, "Invite link copied", false, false, false);
+            let (act, h) = render_floating_toast(ui.ctx(), anchor, toast_width(900.0), 1.0, "Invite link copied", false, false, false, false);
             assert_eq!(act, None);
             assert!(h > 20.0);
         });
@@ -12115,7 +12313,7 @@ mod popups_part1_tests {
             ],
         ] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                let (act, _) = render_floating_toast(ui.ctx(), anchor, toast_width(900.0), 1.0, "Invite link copied", false, false, false);
+                let (act, _) = render_floating_toast(ui.ctx(), anchor, toast_width(900.0), 1.0, "Invite link copied", false, false, false, false);
                 dismissed |= act == Some(ToastAct::Dismiss);
             });
             out.textures_delta.clear();

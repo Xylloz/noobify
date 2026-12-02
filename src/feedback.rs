@@ -1,0 +1,680 @@
+//! The feedback form: a bug, a wish or a word for noobify's developer, sent to
+//! noobify.xyz's `/api/feedback` (relay/src/feedback.js) only when its writer clicks
+//! Send, never by itself.
+//!
+//! What goes is what the form shows: the kind, the message, a way to reply if they
+//! give one, and, only when they tick the box, technical details that are shown in
+//! full above the box before anything is sent (see `diagnostics`). Those details say
+//! which noobify, which Windows and the last thing that went wrong, scrubbed of
+//! home-folder names, tokens and webhooks as the server scrubs them (`scrub`): never a
+//! song, a playlist or a file of the listener's.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The longest message, contact and details the server takes, in characters, and the
+/// longest ask, in bytes (relay/src/feedback.js holds to the same).
+pub const MESSAGE_MAX: usize = 2000;
+pub const CONTACT_MAX: usize = 120;
+pub const DIAGNOSTICS_MAX: usize = 1500;
+pub const BODY_MAX: usize = 4096;
+/// How long a send may take before it is given up on.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// The longest error line the details carry, before scrubbing.
+const ERROR_MAX: usize = 500;
+
+/// What a report is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Bug,
+    Feature,
+    Feedback,
+}
+
+impl Category {
+    pub const ALL: [Category; 3] = [Category::Bug, Category::Feature, Category::Feedback];
+
+    /// As the server knows it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Category::Bug => "bug",
+            Category::Feature => "feature",
+            Category::Feedback => "feedback",
+        }
+    }
+
+    /// As the form shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Bug => "Bug report",
+            Category::Feature => "Feature request",
+            Category::Feedback => "Feedback",
+        }
+    }
+}
+
+/// Characters as the server counts them (code points).
+pub fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+// ---- Scrubbing, as relay/src/feedback.js's `scrub` does, in the same order.
+
+/// `text` without what has no business in a report: a home folder's user name
+/// (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`), a Discord webhook's address, a
+/// Bearer token, and any run of 32 or more token-like characters.
+pub fn scrub(text: &str) -> String {
+    let t = replaced(text, windows_home, "[user]");
+    let t = replaced(&t, unix_home, "[user]");
+    let t = replaced(&t, webhook, "[removed webhook]");
+    let t = replaced(&t, bearer, "Bearer [removed]");
+    replaced(&t, token_run, "[removed]")
+}
+
+/// `text` with every match of `at` put as `with`, left to right, none overlapping. `at`
+/// says, for a match starting at a character, where the part kept ends and where the
+/// match ends.
+fn replaced(text: &str, at: fn(&[char], usize) -> Option<(usize, usize)>, with: &str) -> String {
+    let c: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < c.len() {
+        match at(&c, i) {
+            Some((kept, end)) => {
+                out.extend(&c[i..kept]);
+                out.push_str(with);
+                i = end;
+            }
+            None => {
+                out.push(c[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn slash(c: char) -> bool {
+    c == '\\' || c == '/'
+}
+
+/// Whether the characters from `i` spell `word`, in any case.
+fn spells(c: &[char], i: usize, word: &str) -> bool {
+    let n = word.chars().count();
+    c.get(i..i + n).is_some_and(|s| s.iter().zip(word.chars()).all(|(a, b)| a.eq_ignore_ascii_case(&b)))
+}
+
+/// From `i`, past every character `keep` takes.
+fn past(c: &[char], mut i: usize, keep: impl Fn(char) -> bool) -> usize {
+    while i < c.len() && keep(c[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// `C:\Users\<name>` (any drive, either slash, any case): `[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s]+`.
+fn windows_home(c: &[char], i: usize) -> Option<(usize, usize)> {
+    if !(c[i].is_ascii_alphabetic() && c.get(i + 1) == Some(&':')) {
+        return None;
+    }
+    let j = past(c, i + 2, slash);
+    if j == i + 2 || !spells(c, j, "users") {
+        return None;
+    }
+    let kept = past(c, j + 5, slash);
+    if kept == j + 5 {
+        return None;
+    }
+    let end = past(c, kept, |ch| !slash(ch) && !ch.is_whitespace());
+    (end > kept).then_some((kept, end))
+}
+
+/// `/Users/<name>` or `/home/<name>`: `/(Users|home)/[^/\s]+`.
+fn unix_home(c: &[char], i: usize) -> Option<(usize, usize)> {
+    let starts = |word: &str| c.get(i..i + word.len()).is_some_and(|s| s.iter().copied().eq(word.chars()));
+    let kept = i + ["/Users/", "/home/"].into_iter().find(|w| starts(w))?.len();
+    let end = past(c, kept, |ch| ch != '/' && !ch.is_whitespace());
+    (end > kept).then_some((kept, end))
+}
+
+/// A Discord webhook's address, any case:
+/// `https?://([\w-]+\.)*discord(app)?\.com/api/(v\d+/)?webhooks/\S*`.
+fn webhook(c: &[char], i: usize) -> Option<(usize, usize)> {
+    if !spells(c, i, "http") {
+        return None;
+    }
+    let mut j = i + 4;
+    if c.get(j).is_some_and(|ch| ch.eq_ignore_ascii_case(&'s')) {
+        j += 1;
+    }
+    if !spells(c, j, "://") {
+        return None;
+    }
+    let host_from = j + 3;
+    let host_to = past(c, host_from, |ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.');
+    let host: String = c[host_from..host_to].iter().collect::<String>().to_ascii_lowercase();
+    let labels = host.strip_suffix("discord.com").or_else(|| host.strip_suffix("discordapp.com"))?;
+    // Before discord.com: nothing, or whole names each ending in a dot.
+    if !labels.is_empty() && !(labels.ends_with('.') && labels[..labels.len() - 1].split('.').all(|l| !l.is_empty())) {
+        return None;
+    }
+    let mut j = host_to;
+    if !spells(c, j, "/api/") {
+        return None;
+    }
+    j += 5;
+    if c.get(j).is_some_and(|ch| ch.eq_ignore_ascii_case(&'v')) {
+        let digits = past(c, j + 1, |ch| ch.is_ascii_digit());
+        if digits > j + 1 && c.get(digits) == Some(&'/') {
+            j = digits + 1;
+        }
+    }
+    if !spells(c, j, "webhooks/") {
+        return None;
+    }
+    Some((i, past(c, j + 9, |ch| !ch.is_whitespace())))
+}
+
+fn word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// `\bBearer\s+\S+`, any case.
+fn bearer(c: &[char], i: usize) -> Option<(usize, usize)> {
+    if (i > 0 && word_char(c[i - 1])) || !spells(c, i, "bearer") {
+        return None;
+    }
+    let gap = past(c, i + 6, char::is_whitespace);
+    if gap == i + 6 {
+        return None;
+    }
+    let end = past(c, gap, |ch| !ch.is_whitespace());
+    (end > gap).then_some((i, end))
+}
+
+/// A run of 32 or more of `[A-Za-z0-9_\-+=]`, as a token is.
+fn token_run(c: &[char], i: usize) -> Option<(usize, usize)> {
+    let tokenish = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '=');
+    // (Only from a run's start: a match is always a whole run.)
+    if i > 0 && tokenish(c[i - 1]) {
+        return None;
+    }
+    let end = past(c, i, tokenish);
+    (end - i >= 32).then_some((i, end))
+}
+
+/// At most `max` characters of `text`, cut with "…".
+pub fn clamp(text: &str, max: usize) -> String {
+    if chars(text) <= max {
+        return text.to_owned();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+// ---- The technical details.
+
+/// The last thing that went wrong, as a report from Settings may carry it (see `note`).
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps `error` as the last thing that went wrong, in memory alone, for a report's
+/// details.
+pub fn note(error: &str) {
+    let error = error.trim();
+    if error.is_empty() {
+        return;
+    }
+    let mut last = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(error) {
+        *last = Some(error.to_owned());
+    }
+}
+
+fn last_error() -> Option<String> {
+    LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What the details say, gathered.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    pub version: String,
+    pub os: String,
+    pub theme: String,
+    pub work_offline: bool,
+    pub error: Option<String>,
+}
+
+impl Facts {
+    /// This copy's, with `error` (else the last noted) as what went wrong.
+    pub fn here(error: Option<&str>) -> Facts {
+        let cfg = crate::config::load();
+        let arch = std::env::consts::ARCH;
+        let os = match (std::env::consts::OS, crate::theme::glass::windows_build()) {
+            ("windows", Some(build)) => format!("Windows build {build}, {arch}"),
+            ("windows", None) => format!("Windows, {arch}"),
+            (other, _) => format!("{other}, {arch}"),
+        };
+        let channel = if cfg.update_experimental { "experimental updates" } else { "stable updates" };
+        Facts {
+            version: format!("{} ({channel})", crate::update::label(crate::update::CURRENT)),
+            os,
+            theme: crate::theme::THEMES.get(cfg.theme as usize).map_or("?", |t| t.name).to_owned(),
+            work_offline: crate::net::working_offline(),
+            error: error.map(str::to_owned).or_else(last_error),
+        }
+    }
+}
+
+/// The details as they are sent, and shown before: scrubbed (`scrub`) and at most
+/// `DIAGNOSTICS_MAX` characters.
+pub fn diagnostics(f: &Facts) -> String {
+    let mut text = format!("noobify {}\n{}\nTheme: {}\nWork offline: {}", f.version, f.os, f.theme, if f.work_offline { "on" } else { "off" });
+    if let Some(error) = f.error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        // One line, and no secret noobify knows of (`secrets::redacted`).
+        let line = crate::secrets::redacted(&error.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | "));
+        text.push_str("\nLast error: ");
+        text.push_str(&clamp(&line, ERROR_MAX));
+    }
+    clamp(scrub(&text).trim(), DIAGNOSTICS_MAX)
+}
+
+// ---- The ask.
+
+/// Why a report can't be sent as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Problem {
+    Empty,
+    MessageLong,
+    ContactLong,
+    DiagnosticsLong,
+    TooBig,
+}
+
+impl Problem {
+    pub fn words(self) -> String {
+        match self {
+            Problem::Empty => "Write a message first.".to_owned(),
+            Problem::MessageLong => format!("The message can be at most {MESSAGE_MAX} characters."),
+            Problem::ContactLong => format!("The contact can be at most {CONTACT_MAX} characters."),
+            Problem::DiagnosticsLong => format!("The technical details can be at most {DIAGNOSTICS_MAX} characters."),
+            Problem::TooBig => "Too long to send as it is: shorten the message a little.".to_owned(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Ask<'a> {
+    category: &'a str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    contact: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostics: Option<&'a str>,
+}
+
+/// The JSON sent: `{category, message, contact?, diagnostics?}`, the contact left out
+/// when empty and the details unless `diagnostics` is given (ticked), at most
+/// `BODY_MAX` bytes.
+pub fn body(category: Category, message: &str, contact: &str, diagnostics: Option<&str>) -> Result<String, Problem> {
+    let (message, contact) = (message.trim(), contact.trim());
+    if message.is_empty() {
+        return Err(Problem::Empty);
+    }
+    if chars(message) > MESSAGE_MAX {
+        return Err(Problem::MessageLong);
+    }
+    if chars(contact) > CONTACT_MAX {
+        return Err(Problem::ContactLong);
+    }
+    let diagnostics = diagnostics.map(str::trim).filter(|d| !d.is_empty());
+    if diagnostics.is_some_and(|d| chars(d) > DIAGNOSTICS_MAX) {
+        return Err(Problem::DiagnosticsLong);
+    }
+    let json = serde_json::to_string(&Ask { category: category.key(), message, contact, diagnostics }).map_err(|_| Problem::TooBig)?;
+    if json.len() > BODY_MAX {
+        return Err(Problem::TooBig);
+    }
+    Ok(json)
+}
+
+/// Why a report didn't go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Working offline, or this PC is.
+    Offline,
+    /// Not reached, or it couldn't take it now (a 5xx).
+    Unreachable,
+    /// Too many from here this hour (429).
+    Limited,
+    /// Refused as it is (a 4xx), with what the server said.
+    Refused(String),
+}
+
+impl Failure {
+    pub fn words(&self) -> String {
+        match self {
+            Failure::Offline | Failure::Unreachable => "Couldn't reach noobify.xyz right now \u{2014} you're offline or the server is busy.".to_owned(),
+            Failure::Limited => "You've sent a few reports this hour \u{2014} please try again in a bit.".to_owned(),
+            Failure::Refused(why) => format!("noobify.xyz didn't take this report: {}.", why.trim_end_matches('.')),
+        }
+    }
+}
+
+/// Where reports go: noobify.xyz's, or a local relay's (`NOOBIFY_RELAY`, as for parties).
+pub fn url() -> String {
+    format!("{}/api/feedback", crate::along::site())
+}
+
+/// Sends `body` (see `body`). Never asked while working offline.
+pub fn send(body: &str) -> Result<(), Failure> {
+    send_with(&url(), body, crate::net::working_offline())
+}
+
+fn send_with(url: &str, body: &str, working_offline: bool) -> Result<(), Failure> {
+    if working_offline {
+        return Err(Failure::Offline);
+    }
+    let local = crate::update::local(url);
+    if !url.starts_with("https://") && !local {
+        return Err(Failure::Unreachable);
+    }
+    let agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(PATIENCE)).http_status_as_error(false).https_only(!local));
+    let answer = agent.post(url).header("User-Agent", crate::update::USER_AGENT).header("Content-Type", "application/json").send(body.as_bytes());
+    let mut answer = match answer {
+        Ok(answer) => answer,
+        Err(ureq::Error::Io(e)) if e.to_string().contains(crate::net::OFFLINE) => return Err(Failure::Offline),
+        Err(_) => return Err(Failure::Unreachable),
+    };
+    let status = answer.status().as_u16();
+    let said: Option<serde_json::Value> = answer.body_mut().with_config().limit(64 << 10).read_json().ok();
+    let error = || said.as_ref().and_then(|v| v.get("error")).and_then(|e| e.as_str()).map(str::to_owned);
+    match status {
+        200..=299 if said.as_ref().and_then(|v| v.get("ok")).and_then(|ok| ok.as_bool()) == Some(true) => Ok(()),
+        200..=299 => Err(Failure::Unreachable),
+        429 => Err(Failure::Limited),
+        400..=499 => Err(Failure::Refused(error().unwrap_or_else(|| format!("it answered {status}")))),
+        _ => Err(Failure::Unreachable),
+    }
+}
+
+// ---- The form's state.
+
+/// A send under way: its answer, once there.
+type Pending = Arc<Mutex<Option<Result<(), Failure>>>>;
+
+/// The form while open.
+pub struct Draft {
+    pub category: Category,
+    pub message: String,
+    pub contact: String,
+    /// Whether the technical details go too: off unless ticked (on, opened from an
+    /// error's Report, where they are the point, and shown in full).
+    pub include: bool,
+    /// The details, made once on opening: what the preview shows is what is sent.
+    pub diagnostics: String,
+    pending: Option<Pending>,
+    /// What the last Send came to: Ok once sent.
+    pub outcome: Option<Result<(), Failure>>,
+}
+
+impl Draft {
+    /// The form, from Settings (`error` None: a word of any kind, details off) or from
+    /// an error's Report (a bug report about `error`, details on and shown).
+    pub fn new(error: Option<&str>) -> Draft {
+        Draft::with_facts(error.is_some(), &Facts::here(error))
+    }
+
+    pub fn with_facts(from_error: bool, facts: &Facts) -> Draft {
+        Draft {
+            category: if from_error { Category::Bug } else { Category::Feedback },
+            message: String::new(),
+            contact: String::new(),
+            include: from_error,
+            diagnostics: diagnostics(facts),
+            pending: None,
+            outcome: None,
+        }
+    }
+
+    /// The JSON Send would send.
+    pub fn body(&self) -> Result<String, Problem> {
+        body(self.category, &self.message, &self.contact, self.include.then_some(self.diagnostics.as_str()))
+    }
+
+    pub fn sending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The report as text, for "Copy report": all of it, nothing more.
+    pub fn copy_text(&self) -> String {
+        let mut text = format!("{}\n\n{}", self.category.label(), self.message.trim());
+        if !self.contact.trim().is_empty() {
+            text.push_str(&format!("\n\nContact: {}", self.contact.trim()));
+        }
+        if self.include {
+            text.push_str(&format!("\n\nTechnical details:\n{}", self.diagnostics));
+        }
+        text
+    }
+
+    /// Sends it, in the background (`wake` is asked to look once it's answered).
+    pub fn send(&mut self, wake: impl Fn() + Send + 'static) {
+        if self.sending() {
+            return;
+        }
+        let Ok(body) = self.body() else { return };
+        let pending: Pending = Arc::new(Mutex::new(None));
+        let answer = pending.clone();
+        self.outcome = None;
+        self.pending = Some(pending);
+        crate::pool::spawn(move || {
+            let sent = send(&body);
+            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(sent);
+            wake();
+        });
+    }
+
+    /// Takes in a send's answer, once there. Sent, the form is cleared.
+    pub fn poll(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let Some(sent) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        self.pending = None;
+        if sent.is_ok() {
+            self.message.clear();
+            self.contact.clear();
+        }
+        self.outcome = Some(sent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_folders_lose_their_user_names() {
+        assert_eq!(scrub(r"C:\Users\sam\AppData\Roaming\noobify\x.json"), r"C:\Users\[user]\AppData\Roaming\noobify\x.json");
+        assert_eq!(scrub("d:/users/Some One/x"), "d:/users/[user] One/x");
+        assert_eq!(scrub(r"C:\\Users\\bob\\x"), r"C:\\Users\\[user]\\x");
+        assert_eq!(scrub("/Users/alice/Music and /home/bob/.config"), "/Users/[user]/Music and /home/[user]/.config");
+        // Only a user's folder (as the server sees it: /Home/ is another word).
+        assert_eq!(scrub("/var/lib/x /Home/x C:\\Program Files\\x"), "/var/lib/x /Home/x C:\\Program Files\\x");
+    }
+
+    #[test]
+    fn webhooks_bearers_and_tokens_are_removed() {
+        assert_eq!(scrub("hook https://discord.com/api/webhooks/123/abc-DEF here"), "hook [removed webhook] here");
+        assert_eq!(scrub("HTTPS://ptb.Discordapp.com/api/v10/webhooks/1/x"), "[removed webhook]");
+        assert_eq!(scrub("https://discord.com/api/channels/1"), "https://discord.com/api/channels/1");
+        assert_eq!(scrub("https://notdiscord.com/api/webhooks/1/x"), "https://notdiscord.com/api/webhooks/1/x");
+        assert_eq!(scrub("Authorization: Bearer abc.def"), "Authorization: Bearer [removed]");
+        assert_eq!(scrub("bearer\tx1"), "Bearer [removed]");
+        assert_eq!(scrub("unbearer x"), "unbearer x");
+        let token = "A".repeat(31);
+        assert_eq!(scrub(&token), token);
+        assert_eq!(scrub(&format!("key={}B end", token)), "[removed] end");
+        assert_eq!(scrub("id 0123456789abcdef0123456789abcdef!"), "id [removed]!");
+    }
+
+    /// Scrubbed once, scrubbing again changes nothing (the server scrubs too).
+    #[test]
+    fn scrubbing_twice_is_scrubbing_once() {
+        let raw = format!("C:\\Users\\kim\\a /home/kim Bearer tok https://discord.com/api/webhooks/1/{} {}", "z".repeat(40), "q".repeat(33));
+        let once = scrub(&raw);
+        assert_eq!(scrub(&once), once);
+        assert!(!once.contains("kim") && !once.contains("tok") && !once.contains("zzzz") && !once.contains("qqqq"), "{once}");
+    }
+
+    #[test]
+    fn details_say_only_what_they_should_and_fit() {
+        let facts = Facts { version: "0.5.1 (stable updates)".into(), os: "Windows build 26200, x86_64".into(), theme: "Skyline".into(), work_offline: true, error: Some("Couldn't open C:\\Users\\kim\\Music\\a.mp3\nBearer secret".into()) };
+        let d = diagnostics(&facts);
+        assert_eq!(d, "noobify 0.5.1 (stable updates)\nWindows build 26200, x86_64\nTheme: Skyline\nWork offline: on\nLast error: Couldn't open C:\\Users\\[user]\\Music\\a.mp3 | Bearer [removed]");
+        let long = Facts { error: Some("x ".repeat(5000)), ..facts.clone() };
+        let d = diagnostics(&long);
+        assert!(chars(&d) <= DIAGNOSTICS_MAX && d.ends_with('…'), "{}", chars(&d));
+        let wide = diagnostics(&Facts { theme: "t ".repeat(2000), ..facts.clone() });
+        assert!(chars(&wide) == DIAGNOSTICS_MAX && wide.ends_with('…'), "{}", chars(&wide));
+        let none = diagnostics(&Facts { error: None, ..facts });
+        assert!(!none.contains("Last error"));
+        assert!(chars(&clamp(&"é".repeat(2000), DIAGNOSTICS_MAX)) == DIAGNOSTICS_MAX);
+    }
+
+    #[test]
+    fn the_ask_is_the_servers_shape() {
+        let json: serde_json::Value = serde_json::from_str(&body(Category::Bug, "  It broke  ", "", None).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({ "category": "bug", "message": "It broke" }));
+        let json: serde_json::Value = serde_json::from_str(&body(Category::Feature, "More", " me@example.com ", Some("noobify 0.5.1")).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({ "category": "feature", "message": "More", "contact": "me@example.com", "diagnostics": "noobify 0.5.1" }));
+        assert_eq!(Category::ALL.map(Category::key), ["bug", "feature", "feedback"]);
+        // Unticked, the details stay home whatever they hold.
+        let mut d = Draft::with_facts(false, &Facts::default());
+        d.message = "Hi".into();
+        assert!(!d.include && !d.body().unwrap().contains("diagnostics"));
+        assert_eq!(d.category, Category::Feedback);
+        d.include = true;
+        assert!(d.body().unwrap().contains(&serde_json::to_string(&d.diagnostics).unwrap()));
+        assert!(Draft::with_facts(true, &Facts::default()).include);
+        assert_eq!(Draft::with_facts(true, &Facts::default()).category, Category::Bug);
+    }
+
+    #[test]
+    fn the_ask_is_held_to_the_servers_limits() {
+        assert_eq!(body(Category::Bug, "   ", "", None), Err(Problem::Empty));
+        assert!(body(Category::Bug, &"a".repeat(MESSAGE_MAX), "", None).is_ok());
+        assert_eq!(body(Category::Bug, &"a".repeat(MESSAGE_MAX + 1), "", None), Err(Problem::MessageLong));
+        assert_eq!(body(Category::Bug, "a", &"c".repeat(CONTACT_MAX + 1), None), Err(Problem::ContactLong));
+        assert_eq!(body(Category::Bug, "a", "", Some(&"d".repeat(DIAGNOSTICS_MAX + 1))), Err(Problem::DiagnosticsLong));
+        // Within the characters, over the bytes: 2000 three-byte characters.
+        assert_eq!(body(Category::Bug, &"\u{4e2d}".repeat(MESSAGE_MAX), "", None), Err(Problem::TooBig));
+        let most = body(Category::Feedback, &"a".repeat(MESSAGE_MAX), &"c".repeat(CONTACT_MAX), Some(&"d".repeat(DIAGNOSTICS_MAX))).unwrap();
+        assert!(most.len() <= BODY_MAX, "{}", most.len());
+    }
+
+    /// A stand-in for the server on this PC: answers each ask with `status` and `body`,
+    /// and hands back what it was asked.
+    fn server(status: u16, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut asked = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut want = None;
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                asked.extend_from_slice(&buf[..n]);
+                if want.is_none()
+                    && let Some(at) = asked.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&asked[..at]).to_ascii_lowercase();
+                    let length: usize = head.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                    want = Some(at + 4 + length);
+                }
+                if want.is_some_and(|w| asked.len() >= w) {
+                    break;
+                }
+            }
+            let reason = match status {
+                200 => "OK",
+                429 => "Too Many Requests",
+                400 => "Bad Request",
+                _ => "Bad Gateway",
+            };
+            let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            let _ = tx.send(String::from_utf8_lossy(&asked).into_owned());
+        });
+        (format!("http://127.0.0.1:{port}/api/feedback"), rx)
+    }
+
+    fn header<'a>(asked: &'a str, name: &str) -> Option<&'a str> {
+        asked.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()))
+    }
+
+    #[test]
+    fn a_report_is_posted_as_json_by_noobify() {
+        let (url, asked) = server(200, r#"{"ok":true}"#);
+        let json = body(Category::Bug, "It broke", "", Some("noobify 0.5.1")).unwrap();
+        assert_eq!(send_with(&url, &json, false), Ok(()));
+        let asked = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(asked.starts_with("POST /api/feedback "), "{asked}");
+        assert_eq!(header(&asked, "user-agent"), Some(crate::update::USER_AGENT));
+        assert_eq!(header(&asked, "content-type"), Some("application/json"));
+        assert!(asked.ends_with(&json), "{asked}");
+    }
+
+    #[test]
+    fn what_the_server_says_is_told_apart() {
+        let json = body(Category::Feedback, "Hi", "", None).unwrap();
+        let (url, _) = server(429, r#"{"ok":false,"error":"too much feedback from here this hour; try again later"}"#);
+        assert_eq!(send_with(&url, &json, false), Err(Failure::Limited));
+        let (url, _) = server(400, r#"{"ok":false,"error":"message must be 1 to 2000 characters"}"#);
+        assert_eq!(send_with(&url, &json, false), Err(Failure::Refused("message must be 1 to 2000 characters".into())));
+        let (url, _) = server(502, r#"{"ok":false,"error":"feedback couldn't be passed on; try again later"}"#);
+        assert_eq!(send_with(&url, &json, false), Err(Failure::Unreachable));
+        // A 200 that isn't `{ ok: true }` isn't taken for sent.
+        let (url, _) = server(200, "nope");
+        assert_eq!(send_with(&url, &json, false), Err(Failure::Unreachable));
+        // Nobody there.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert_eq!(send_with(&format!("http://127.0.0.1:{port}/api/feedback"), &json, false), Err(Failure::Unreachable));
+        // Plain http to anywhere but this PC is never asked.
+        assert_eq!(send_with("http://example.com/api/feedback", &json, false), Err(Failure::Unreachable));
+        assert!(Failure::Limited.words().contains("try again in a bit"));
+        assert!(Failure::Unreachable.words().contains("Couldn't reach noobify.xyz"));
+    }
+
+    /// Working offline, or offline, nothing is asked at all.
+    #[test]
+    fn nothing_is_sent_while_offline() {
+        let json = body(Category::Feedback, "Hi", "", None).unwrap();
+        let (url, asked) = server(200, r#"{"ok":true}"#);
+        assert_eq!(send_with(&url, &json, true), Err(Failure::Offline));
+        crate::net::offline_here();
+        crate::net::refuse_loopback_here();
+        assert_eq!(send_with(&url, &json, false), Err(Failure::Offline));
+        assert!(asked.recv_timeout(Duration::from_millis(300)).is_err(), "the server was asked");
+    }
+
+    /// Sent, the form is cleared; not sent, what was written stays, and can be copied.
+    #[test]
+    fn a_draft_is_kept_until_sent() {
+        let mut d = Draft::with_facts(true, &Facts { version: "0.5.1".into(), ..Default::default() });
+        d.message = "It broke".into();
+        d.contact = "me".into();
+        d.pending = Some(Arc::new(Mutex::new(Some(Err(Failure::Limited)))));
+        d.poll();
+        assert_eq!((d.message.as_str(), d.outcome.clone()), ("It broke", Some(Err(Failure::Limited))));
+        let copied = d.copy_text();
+        assert!(copied.starts_with("Bug report\n\nIt broke") && copied.contains("Contact: me") && copied.ends_with(&d.diagnostics), "{copied}");
+        d.pending = Some(Arc::new(Mutex::new(Some(Ok(())))));
+        d.poll();
+        assert!(d.message.is_empty() && d.contact.is_empty() && d.outcome == Some(Ok(())) && !d.sending());
+    }
+}

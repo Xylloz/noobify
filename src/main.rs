@@ -69,6 +69,7 @@ mod cards;
 mod steady;
 mod shelf;
 mod shuffle;
+mod feedback;
 mod news;
 mod catalog;
 // The matcher of one artist's accounts (some of it, Discogs', not used yet).
@@ -658,6 +659,11 @@ struct App {
     check_said: Option<Instant>,
     /// The "what's new" window is open, on what came after this version.
     news: Option<String>,
+    /// The feedback form, while open (see `feedback`).
+    feedback: Option<feedback::Draft>,
+    /// The error the message on screen is about (when it is one), which its "Report"
+    /// opens the feedback form on.
+    toast_report: Option<(Instant, String)>,
     /// The "choose a version" window: the song, the search for its versions, and what it found.
     versions: Option<versions::Dialog>,
     dialog: Option<NameDialog>,
@@ -2686,6 +2692,8 @@ impl App {
             // After an update, once: what is new. (Not on a first run, which has no history.)
             // (`--news` shows it whatever was seen, for looking at it.)
             news: (crate::args::all().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !crate::args::all().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
+            feedback: None,
+            toast_report: None,
             versions: None,
             dialog: None,
             end_party_ask: false,
@@ -5478,6 +5486,24 @@ impl App {
         self.undo = undo.map(|u| (now, u));
     }
 
+    /// Shows `text`, what went wrong, with "Report" beside it: the feedback form, as a
+    /// bug report carrying `error` in its technical details (shown before it's sent).
+    fn say_failure(&mut self, text: String, error: &str) {
+        feedback::note(error);
+        let now = Instant::now();
+        self.toast = Some((now, text));
+        self.toast_report = Some((now, error.to_owned()));
+    }
+
+    /// Opens the feedback form: from Settings (`error` None), or from an error's
+    /// "Report", as a bug report about it.
+    pub(crate) fn open_feedback(&mut self, error: Option<&str>) {
+        if let Some(error) = error {
+            feedback::note(error);
+        }
+        self.feedback = Some(feedback::Draft::new(error));
+    }
+
     /// Takes back the removal the message on screen is about.
     fn undo(&mut self, ctx: &egui::Context) {
         let Some((_, undo)) = self.undo.take() else { return };
@@ -5618,11 +5644,11 @@ impl App {
         // A file of the listener's that couldn't be read or saved is said once, rather
         // than its changes being lost without a word.
         if let Some(why) = store::said() {
-            self.toast = Some((Instant::now(), why));
+            self.say_failure(why.clone(), &why);
         }
         // So is going back to an older version that didn't happen.
         if let Some(why) = update::said() {
-            self.toast = Some((Instant::now(), why));
+            self.say_failure(why.clone(), &why);
         }
         // A shared playlist a `noobify://list` link asked for (see `link::open`).
         if let Some(id) = crate::link::take_opened_list() {
@@ -5842,7 +5868,16 @@ impl App {
                         self.big_art = None;
                     }
                 }
-                Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
+                Msg::Toast(text) => {
+                    let shown = said::short(&text, "the internet");
+                    // One that came with a raw error behind it is a failure: it can be
+                    // reported. ("Nothing to play in…" and the like can't.)
+                    if said::said(&text, "the internet").detail.is_some() {
+                        self.say_failure(shown, &text);
+                    } else {
+                        self.toast = Some((Instant::now(), shown));
+                    }
+                }
                 Msg::Shared { key, link, copy, said } => {
                     if let (true, Some(l)) = (copy, &link) {
                         ctx.copy_text(l.url.clone());

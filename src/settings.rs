@@ -516,6 +516,7 @@ pub(crate) enum Row {
     AllShortcuts,
     Version,
     UpdateAuto,
+    Feedback,
     AudioDelay,
     VizUnfocused,
     Experimental,
@@ -547,7 +548,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 49] = [
+static ROWS: [Entry; 50] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
@@ -590,6 +591,7 @@ static ROWS: [Entry; 49] = [
     e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", "Every key noobify knows. Ctrl+/ from anywhere.", "keyboard hotkey cheat sheet help list"),
     e(Row::Version, Tab::Updates, "noobify", "Check for updates, see what's new, or take the tour again.", "version update about changelog release notes whats new replay"),
     e(Row::UpdateAuto, Tab::Updates, "Update automatically", "Downloads new versions by itself, ready for your next restart.", "auto automatic"),
+    e(Row::Feedback, Tab::Updates, "Send feedback", "Report a bug, request a feature or share feedback. Straight to the developer, zero tracking.", "bug report issue problem feature request idea suggestion contact developer help support"),
     adv(Row::AudioDelay, "Audio delay", "Lyrics or video ahead of the sound (Bluetooth, a mixer)? Slide right.", "latency sync offset lag headphones"),
     adv(Row::VizUnfocused, "Pause visualizers when unfocused", "Rests them while another window is focused. Saves a percent or two.", "visualiser background performance cpu"),
     adv(Row::Experimental, "Experimental updates", "Early versions with new features; they can have bugs.", "beta preview prerelease channel stable"),
@@ -2328,6 +2330,7 @@ impl App {
             Check,
             News,
             Tour,
+            Report(String),
         }
         let installed = update::installed();
         // (Working offline, nothing is looked for: said so, in place of what a look found.)
@@ -2352,6 +2355,12 @@ impl App {
         if !busy && !working_offline && *state != State::Off {
             all.push((if matches!(state, State::Failed(_) | State::NotInstalled(_)) { "Try again" } else { "Check for updates" }, false, Do::Check));
         }
+        // A look that failed can be reported, as a bug report carrying what went wrong.
+        if let State::Failed(why) = state
+            && !working_offline
+        {
+            all.push(("Report", false, Do::Report(why.clone())));
+        }
         all.push(("What's new", false, Do::News));
         all.push(("Replay tour", false, Do::Tour));
         let shown: Vec<(&str, bool)> = all.iter().map(|(name, lit, _)| (*name, *lit)).collect();
@@ -2373,13 +2382,14 @@ impl App {
             // (The window that shows after an update, with everything there is to tell.)
             Some(Do::News) => self.news = Some(String::new()),
             Some(Do::Tour) => self.open_tour(),
+            Some(Do::Report(why)) => self.open_feedback(Some(&why)),
             None => {}
         }
     }
 
     fn update_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
         let state = update::state();
-        if f.any(&[Row::Version, Row::UpdateAuto]) {
+        if f.any(&[Row::Version, Row::UpdateAuto, Row::Feedback]) {
             card(ui, |ui| {
                 if f.shows(Row::Version) {
                     self.version_row(ui, &state);
@@ -2392,6 +2402,14 @@ impl App {
                             config::update(|c| c.update_auto = on);
                         }
                     });
+                }
+                if f.shows(Row::Feedback) {
+                    let e = entry(Row::Feedback);
+                    let mut open = false;
+                    row(ui, e.title, e.about, |ui| open = chips(ui, &[("Send feedback", false)]).is_some());
+                    if open {
+                        self.open_feedback(None);
+                    }
                 }
             });
         }

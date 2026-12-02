@@ -39,6 +39,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const CURRENT: &str = env!("NOOBIFY_VERSION");
+/// What noobify says it is when it asks for its manifests and list of releases (and
+/// sends feedback): its name and this version, as people see it (0.3.6.1, not Cargo's
+/// 0.3.6+1), so noobify's own server can tell which versions are looking.
+pub const USER_AGENT: &str = concat!("noobify/", env!("NOOBIFY_VERSION"));
 /// A day between looks, and an hour between asking whether a day has passed: noobify
 /// can stay open for days, or be asleep with the computer when one ends.
 const DAY: u64 = 86_400;
@@ -343,7 +347,7 @@ fn trusted(url: &str) -> bool {
 
 /// Whether `url` is this PC's own (a test's server), read as a URL is: not
 /// `http://localhost:80@evil.com`, which is evil.com's.
-fn local(url: &str) -> bool {
+pub(crate) fn local(url: &str) -> bool {
     let Ok(uri) = url.parse::<::http::Uri>() else { return false };
     uri.scheme_str() == Some("http") && uri.authority().is_some_and(|a| !a.as_str().contains('@') && (a.host() == "127.0.0.1" || a.host().eq_ignore_ascii_case("localhost")))
 }
@@ -502,7 +506,7 @@ fn fetch(url: &str) -> Result<Manifest, String> {
     if !trusted(url) {
         return Err("the update address is not https".into());
     }
-    let mut answer = agent(url, Duration::from_secs(10)).get(url).call().map_err(|e| e.to_string())?;
+    let mut answer = agent(url, Duration::from_secs(10)).get(url).header("User-Agent", USER_AGENT).call().map_err(|e| e.to_string())?;
     answer.body_mut().read_json().map_err(|e| e.to_string())
 }
 
@@ -1105,7 +1109,7 @@ fn releases_json() -> Result<String, String> {
     if !kept.body.is_empty() && crate::now_secs().saturating_sub(kept.fetched) < LISTED_FOR {
         return Ok(kept.body);
     }
-    let mut ask = agent(&url, Duration::from_secs(15)).get(&url).header("Accept", accept(&url)).header("User-Agent", "noobify");
+    let mut ask = agent(&url, Duration::from_secs(15)).get(&url).header("Accept", accept(&url)).header("User-Agent", USER_AGENT);
     if !kept.body.is_empty() && !kept.etag.is_empty() {
         ask = ask.header("If-None-Match", &kept.etag);
     }
@@ -1229,6 +1233,44 @@ pub fn stay() {
 
 #[cfg(test)]
 mod tests {
+    /// What noobify says it is: "noobify/" and this version, nothing else.
+    #[test]
+    fn user_agent_is_noobify_and_this_version() {
+        assert_eq!(super::USER_AGENT, format!("noobify/{}", super::CURRENT));
+        let version = super::USER_AGENT.strip_prefix("noobify/").unwrap();
+        assert!(super::order(version).is_some(), "{version}");
+        assert!(!version.contains('+') && !version.contains(' '));
+    }
+
+    /// A manifest is asked for as noobify and its version, not as ureq.
+    #[test]
+    fn manifests_are_asked_for_with_noobifys_user_agent() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut asked = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                asked.extend_from_slice(&buf[..n]);
+            }
+            let body = br#"{"version":"0.0.1","url":"","sha256":""}"#;
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            let _ = stream.write_all(body);
+            tx.send(String::from_utf8_lossy(&asked).into_owned()).unwrap();
+        });
+        let _ = super::fetch(&format!("http://127.0.0.1:{port}/latest.json"));
+        let asked = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let agent = asked.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.trim().to_owned()));
+        assert_eq!(agent.as_deref(), Some(super::USER_AGENT), "{asked}");
+    }
+
     /// Only this PC's own server is reached over plain http, read as a URL is: a name
     /// and password before the host never make another one local.
     #[test]

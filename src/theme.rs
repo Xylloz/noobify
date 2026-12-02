@@ -948,6 +948,11 @@ pub mod glass {
         *CAN.get_or_init(|| crate::args::var_os("NOOBIFY_NO_GLASS").is_none() && build().is_some_and(|b| b >= 22000))
     }
 
+    /// Windows' build number (26100, 22631…), for a bug report's details.
+    pub fn windows_build() -> Option<u32> {
+        build()
+    }
+
     #[cfg(windows)]
     fn build() -> Option<u32> {
         use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
