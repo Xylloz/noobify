@@ -6,6 +6,29 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.20
+
+Overhauled Settings, recommendations, music-video/lyrics sync, and app-wide popovers, moved audio matching completely off YouTube Music, and added a player-bar Audio/EQ popover, narrow-window queue drawer, and full-screen video HUD.
+
+### New
+- **Redesigned Settings**: One continuous scrolling page with a chapter rail, sticky live search across every setting, card sections, segmented controls, and a single **Library → Import** row.
+- **Player-bar Audio popover**: Switch output devices (with automatic fallback to System default if unplugged), toggle or tune the 10-band EQ, and adjust audio delay right beside Volume.
+- **Continuous local taste model & YT/SoundCloud blender**: For You, Smart Shuffle/Autoplay, and Radio/Dig now learn continuously from listens, skips, and **Remove from queue** locally, filter slowed/reverb/sped-up/nightcore/8D edits, blend relevant YouTube and SoundCloud uploads with zero extra YouTube checks, and let you review or forgive cooled-down songs in Settings (**Show / Forgive**).
+- **Narrow-window queue drawer & full-screen video HUD**: Queue slides out cleanly as a drawer on compact windows, and full-screen music videos now show an auto-hiding HUD with title card and play/pause.
+- **Truncated title hover tooltips**: Long song, artist, and playlist names reveal their full text cleanly on hover.
+
+### Improved
+- **Music-video & lyrics sync**: Audio switches to a music video's own sound only while the window is focused on Now Playing (after a short dwell with a live frame), lyrics follow a unified waveform-first sync clock across intros, scenes, cuts, and outros, and the redesigned **Sync** popover adds a 3-way **Auto / Song / Video** source switcher, keyboard+hold steppers, and working **Wrong video?** / **Wrong lyrics?** recovery.
+- **Unified popovers, modals & Party Recap**: All centered dialogs now share consistent modal chrome and dimmed backdrops, app-wide status toasts float cleanly above the player bar on every page, playlist pickers gain case-insensitive search without closing on clicks inside, and Party Recap adapts cleanly to narrow windows with **Copy** and **Save PNG**.
+- **Default look & loudness**: App-wide visualiser is enabled by default for fresh setups, and **Normal (-14 LUFS)** volume levelling is peak-safe.
+
+### Changed
+- **Regular YouTube + SoundCloud audio matching**: Audio lookup and **Choose a version** now match directly against regular YouTube uploads and SoundCloud (completely off YouTube Music), scoring authoritative artists cleanly across diacritics and symbols, ranking explicit studio originals over clean/radio edits and covers, and deduplicating **Choose a version**.
+
+### Fixed
+- **Listening Stats**: Ranked artists and albums open their pages reliably without stale-click races, **On repeat** plays its song, opening a day scrolls into view, duplicate listens play from the clicked entry, and year-chip deltas compare against the prior year.
+- **Popups, overlays & cache safety**: Fixed 6 `Esc` double-action bugs, stale cross-page **Share** popovers, **Wrong lyrics?** returning cached disk lyrics, **Clear covers** preserving saved/Liked Songs snapshots, **Not interested** holding everywhere (while sparing liked songs and saved crates), and per-monitor DPI validation for pinned windows.
+
 ## 0.5.0-beta.19
 
 Rebuilt Search and Home with a cross-source blend, added Apple Music/CSV/M3U & Spotify history imports, Windows taskbar hover controls, Like/Save Crates, and major SoundCloud & playback reliability fixes.
