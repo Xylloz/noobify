@@ -3,6 +3,7 @@
 //   node relay/test-releases.mjs
 import relay, { MANIFEST_KEPT, downloadBase, setupFrom, newer, order } from "./src/index.js";
 import { shown, zipFrom, MOST_RELEASES } from "./src/releases.js";
+import { readFileSync } from "node:fs";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -65,7 +66,14 @@ const how = { setupFrom, newer, order };
   const own = ["https://noobify.xyz/", "https://noobify.xyz/privacy", "https://noobify.xyz/favicon.svg", "https://noobify.xyz/apple-touch-icon.png", "https://github.com/Xylloz/noobify", "/download", "/releases", "/releases?channel=stable", "/releases?channel=experimental"];
   check(links(html).every((l) => own.includes(l) || (l.startsWith(`${BASE}/v`) && (l.endsWith("-setup.exe") || l.endsWith(".zip")))), "the page leads nowhere but noobify.xyz, its source and noobify's downloads, and loads nothing from anyone else");
   check(html.includes('<nav class="filter" aria-label="Show versions"><a href="/releases" data-channel="all" aria-current="true">All <small>3</small></a><a href="/releases?channel=stable" data-channel="stable">Stable <small>1</small></a><a href="/releases?channel=experimental" data-channel="experimental">Experimental <small>2</small></a></nav>'), "the filter: All, Stable and Experimental, as links that work with no script, each with how many");
-  check(html.includes('<a class="brand" href="https://noobify.xyz/"><img src="https://noobify.xyz/favicon.svg" alt="" width="26" height="26"><b>noob<span>ify</span></b></a>') && html.includes(".brand b span{color:var(--accent)}"), "the brand: the icon, then noobify as one word, so the gap is only between them");
+  check(html.includes('<a class="brand" href="https://noobify.xyz/"><img src="https://noobify.xyz/favicon.svg" alt="" width="26" height="26"><b>noob<span>ify</span></b></a>') && html.includes(".brand b span{color:var(--accent-ink)}"), "the brand: the icon, then noobify as one word, so the gap is only between them");
+  {
+    const site = readFileSync(new URL("../site/public/v/d/d.css", import.meta.url), "utf8");
+    const token = (css, scope, name) => (css.slice(css.indexOf(scope)).match(new RegExp(`--${name}:\\s*([^;]+);`)) || [])[1];
+    const same = (v) => v && v.replace(/\s/g, "").replace(/\b0\./g, ".");
+    const ok = (scope, ours) => ["bg", "bg-alt", "border", "border-strong", "text", "dim", "accent", "accent-2", "accent-ink", "on-accent"].every((n) => same(token(html, ours, n)) === same(token(site, scope, n)));
+    check(ok(":root {", ":root{") && ok("@media (prefers-color-scheme: light)", "@media (prefers-color-scheme:light)") && !/#ff8a40|#ffca7a|#b23f0c|linear-gradient\(135deg/.test(html), "the page's colours are noobify.xyz's own, by night and by day, and none of the old orange");
+  }
   check(html.includes('if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;\n  e.preventDefault();'), "a filter link clicked with a modifier or the middle button opens as a link, in a new tab");
   check(!/<li [^>]*hidden/.test(html) && html.includes('<p class="none" hidden>'), "with All, every version is in the timeline");
   for (const [channel, hiddenKind] of [["stable", "experimental"], ["experimental", "stable"]]) {
