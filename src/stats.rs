@@ -1514,6 +1514,13 @@ pub(crate) fn still_wanted(nav: Option<&Nav>, now_visit: u64, now_find: u64, vis
     matches!(nav, Some(Nav::Stats)) && visit == now_visit && find == now_find
 }
 
+/// Runs a ranked artist/album lookup for `(visit, find)` and sends the resulting
+/// `Msg::StatsGo` navigation message without emitting any toast.
+fn send_stats_find(visit: u64, find: u64, look: Look, lookup: impl FnOnce(&Look) -> Option<crate::api::Card>, tx: &std::sync::mpsc::Sender<crate::Msg>) {
+    let found = lookup(&look);
+    let _ = tx.send(crate::Msg::StatsGo(visit, find, page_of(look, found)));
+}
+
 /// The album `artist` put out as `album`: on Spotify when signed in to it, else in the
 /// open catalogue; as a search for both names finds it (see `catalog::meant_album`).
 fn album_named(api: &crate::api::Api, spotify: bool, artist: &str, album: &str) -> Option<crate::api::Card> {
@@ -1943,21 +1950,21 @@ impl App {
             self.open(ctx, page_of(look, None));
             return;
         };
-        let what = match &look {
-            Look::Artist(name) => name.clone(),
-            Look::Album(_, album) => album.clone(),
-        };
-        self.toast = Some((std::time::Instant::now(), format!("Opening {what}")));
         // Only the latest click, in this visit to the page, is gone to once found.
         self.stats_find = self.stats_find.wrapping_add(1);
         let (visit, find) = (self.visit, self.stats_find);
         let (tx, ctx, spotify) = (self.tx.clone(), ctx.clone(), !self.no_spotify);
         crate::pool::spawn(move || {
-            let found = match &look {
-                Look::Artist(name) => crate::artist_named(&api, spotify, name),
-                Look::Album(artist, album) => album_named(&api, spotify, artist, album),
-            };
-            let _ = tx.send(crate::Msg::StatsGo(visit, find, page_of(look, found)));
+            send_stats_find(
+                visit,
+                find,
+                look,
+                |look| match look {
+                    Look::Artist(name) => crate::artist_named(&api, spotify, name),
+                    Look::Album(artist, album) => album_named(&api, spotify, artist, album),
+                },
+                &tx,
+            );
             ctx.request_repaint();
         });
     }
@@ -2486,6 +2493,27 @@ mod tests {
         assert!(matches!(page_of(Look::Album("Vela".into(), "Tidewater".into()), Some(card("al1", "Tidewater"))), Nav::Album(id) if id == "al1"));
         assert!(matches!(page_of(Look::Artist("Vela".into()), None), Nav::Search(q) if q == "Vela"));
         assert!(matches!(page_of(Look::Album("Vela".into(), "Tidewater".into()), None), Nav::Search(q) if q == "Vela Tidewater"));
+    }
+
+    /// Looking up a ranked artist or album from Stats delivers only `Msg::StatsGo`
+    /// (to the artist/album page, or a search fallback when missing) with no toast.
+    #[test]
+    fn stats_find_navigates_without_toast() {
+        let card = |id: &str, name: &str| crate::api::Card { id: id.into(), name: name.into(), ..Default::default() };
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        send_stats_find(3, 1, Look::Artist("Ye".into()), |_| Some(card("ar-ye", "Ye")), &tx);
+        send_stats_find(3, 2, Look::Artist("Unknown Artist".into()), |_| None, &tx);
+        send_stats_find(3, 3, Look::Album("Ye".into(), "Graduation".into()), |_| Some(card("al-grad", "Graduation")), &tx);
+        send_stats_find(3, 4, Look::Album("Ye".into(), "Missing Album".into()), |_| None, &tx);
+
+        let msgs: Vec<crate::Msg> = rx.try_iter().collect();
+        assert_eq!(msgs.len(), 4);
+        assert!(msgs.iter().all(|m| !matches!(m, crate::Msg::Toast(_))), "stats lookup must not emit a toast");
+        assert!(matches!(&msgs[0], crate::Msg::StatsGo(3, 1, Nav::Artist(c)) if c.id == "ar-ye" && c.name == "Ye"));
+        assert!(matches!(&msgs[1], crate::Msg::StatsGo(3, 2, Nav::Search(q)) if q == "Unknown Artist"));
+        assert!(matches!(&msgs[2], crate::Msg::StatsGo(3, 3, Nav::Album(id)) if id == "al-grad"));
+        assert!(matches!(&msgs[3], crate::Msg::StatsGo(3, 4, Nav::Search(q)) if q == "Ye Missing Album"));
     }
 
     /// Home's "On repeat" from this PC's log: four weeks, six months and all time each
