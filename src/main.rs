@@ -39,6 +39,7 @@ mod pool;
 mod probe;
 mod secrets;
 mod session;
+mod spotify_log;
 mod youtube;
 mod limits;
 mod net;
@@ -1036,6 +1037,8 @@ fn main() -> eframe::Result {
         probe::run();
         return Ok(());
     }
+    // (`--trace` only: librespot's warnings and errors go to trace.log too.)
+    spotify_log::install();
     // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
     // not on the taskbar. It can still be captured.
     let offscreen = crate::args::all().any(|a| a == "--offscreen");
