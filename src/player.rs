@@ -3216,6 +3216,11 @@ impl Engine {
                 };
                 if load != self.loads.load(Ordering::SeqCst) || !waits {
                     self.spotify_retry = None;
+                    // (The song refused no longer waits: nothing is held back for it. A
+                    // song since replaced it has its own.)
+                    if load == self.loads.load(Ordering::SeqCst) {
+                        self.spotify_wait = None;
+                    }
                     return;
                 }
                 self.load().await;
@@ -3560,11 +3565,17 @@ impl Engine {
         self.yt = None;
         self.staged = None;
         self.spotify_loaded = None;
-        self.spotify_wait = None;
+        let kept_wait = self.spotify_wait.take();
         let Some(track) = self.state.locked().current().cloned() else { return };
         let n = self.loads.load(Ordering::SeqCst);
-        // (A song tried on Spotify again: its wait goes on as it was, see `Cmd::Refused`.)
+        // (A song tried on Spotify again: its wait goes on as it was, see `Cmd::Refused`,
+        // and work in the background stays held back for it, see `spotify_refused`.)
         let retry = self.spotify_retry.take() == Some(n) && self.waiting.is_some();
+        if retry {
+            self.spotify_wait = kept_wait;
+        } else {
+            drop(kept_wait);
+        }
         if self.after_connect.is_some_and(|of| of != n) {
             self.after_connect = None;
         }
@@ -3840,6 +3851,15 @@ impl Engine {
         });
     }
 
+    /// Spotify wouldn't hand over the song getting ready, which has somewhere else to
+    /// come from: asked why (see `probe_refusal`). The song is still waited for
+    /// meanwhile, so work in the background (on a cold start, the library's songs looked
+    /// up through the same session) stays held back (`spotify_wait`) through the asking
+    /// and any tries again, until the song plays, fails or is passed over.
+    fn spotify_refused(&mut self, song: String) {
+        self.probe_refusal(song);
+    }
+
     /// What Spotify said of a song it wouldn't hand over (see `probe_refusal`, `refusal_of`).
     fn refusal(&mut self, refused: Refused) {
         let Refused { load, song, premium, probe } = refused;
@@ -3851,6 +3871,8 @@ impl Engine {
         {
             let s = self.state.locked();
             if !s.loading || s.failed {
+                // (Nothing is getting ready any more: work behind it goes on.)
+                self.spotify_wait = None;
                 return;
             }
         }
@@ -3880,6 +3902,9 @@ impl Engine {
                 self.sync_spotify_streams();
             }
         }
+        // Passed over: no longer got ready by Spotify (its load elsewhere waits as its
+        // own, see `youtube::play`).
+        self.spotify_wait = None;
         // (Still the listener's own, if they started it: see `load_again`.)
         load_again(&self.tx, &self.loads, &self.chosen, self.listener);
     }
@@ -4397,9 +4422,8 @@ impl Engine {
                 // `probe_refusal`), then tried again, or found elsewhere, this song alone
                 // or every Spotify song from now on (see `refusal_of`).
                 drop(s);
-                self.spotify_wait = None;
                 let song = refused_song.map(|t| t.uri).unwrap_or_default();
-                self.probe_refusal(song);
+                self.spotify_refused(song);
             }
             PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
                 self.spotify_wait = None;
@@ -5518,6 +5542,68 @@ mod tests {
         engine.take_over();
         assert!(engine.yt.is_some(), "the staged sound didn't take over");
         assert!(!crate::jobs::foreground_loading(), "held back after another sound took over");
+    }
+
+    /// A song Spotify wouldn't hand over for a moment keeps work in the background held
+    /// back (`spotify_wait`) through the asking why and the try again, so a cold start's
+    /// library lookups don't crowd the session meanwhile (on the old code they were let
+    /// go the moment Spotify refused); and lets go once the song plays after all, fails
+    /// or is given up on, is passed over, or the engine goes.
+    #[test]
+    fn a_refused_song_holds_the_background_back_until_it_plays_fails_or_is_passed_over() {
+        let _turn = crate::jobs::SONG_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let for_a_while = || Probe::Transient("resource_exhausted".into());
+        // Refused, then asked of Spotify again in a moment: held back all through.
+        let refused = |engine: &mut Engine, state: &Arc<Mutex<State>>| -> String {
+            let song = "spotify:track:0c0ld5tart0refused0a0".to_owned();
+            let at = state.locked().index.unwrap();
+            state.locked().queue[at].uri = song.clone();
+            state.locked().loading = true;
+            state.locked().failed = false;
+            engine.waiting = Some(1);
+            engine.spotify_wait = Some(crate::jobs::song_waited());
+            engine.spotify_refused(song.clone());
+            assert!(crate::jobs::foreground_loading(), "let go as Spotify refused");
+            song
+        };
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        let song = refused(&mut engine, &state);
+        engine.refusal(Refused { load: 0, song: song.clone(), premium: Some(true), probe: for_a_while() });
+        assert_eq!(engine.spotify_retry, Some(0), "tried again");
+        assert!(crate::jobs::foreground_loading(), "let go while waiting to try again");
+        // Given up on before the try: let go as the try comes up.
+        state.locked().failed = true;
+        rt.block_on(engine.command(Cmd::SpotifyRetry(0)));
+        assert!(!crate::jobs::foreground_loading(), "held back for a song given up on");
+
+        // Playing after all by the time Spotify says why: let go.
+        let song = refused(&mut engine, &state);
+        state.locked().loading = false;
+        engine.refusal(Refused { load: 0, song: song.clone(), premium: Some(true), probe: for_a_while() });
+        assert!(!crate::jobs::foreground_loading(), "held back for a song playing");
+
+        // Passed over, this song alone or every Spotify song: let go.
+        for (premium, probe) in [(Some(true), Probe::Refused("not here".into())), (Some(false), Probe::Refused("free".into()))] {
+            let song = refused(&mut engine, &state);
+            engine.spotify_tries.clear();
+            let load = engine.loads.load(Ordering::SeqCst);
+            engine.refusal(Refused { load, song, premium, probe });
+            assert!(!crate::jobs::foreground_loading(), "held back for a song passed over");
+            engine.refused = false;
+            engine.passed_over.0.clear();
+        }
+
+        // Failed: let go.
+        refused(&mut engine, &state);
+        engine.fail("Spotify can't be reached".into());
+        assert!(!crate::jobs::foreground_loading(), "held back for a song that failed");
+
+        // The engine gone: let go.
+        refused(&mut engine, &state);
+        drop(engine);
+        assert!(!crate::jobs::foreground_loading(), "held back after the engine went");
     }
 
     /// Spotify's stream giving way to the copy its video was lined up with carries on
