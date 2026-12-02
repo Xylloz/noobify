@@ -50,14 +50,29 @@ pub fn start_at() -> Option<[f32; 2]> {
     on_screens(&screens(), Pos2::new(at[0], at[1])).then_some(at)
 }
 
-/// A monitor as Windows has it: its area in pixels, and its display scale (1.5 at 150%).
+/// A monitor as Windows has it: its area in pixels, the part of it left to windows
+/// (all but the taskbar), and its display scale (1.5 at 150%).
 #[derive(Clone, Copy, Debug)]
 struct Screen {
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
+    work: [i32; 4],
     scale: f32,
+}
+
+/// The part of the monitor that `at` (in screen points, see `scale`) is on that is
+/// left to windows, the taskbar's room taken off, in screen points. None when
+/// Windows doesn't say, or `at` is on no monitor.
+pub fn work_area(at: Pos2) -> Option<egui::Rect> {
+    work_around(&screens(), at)
+}
+
+fn work_around(screens: &[Screen], at: Pos2) -> Option<egui::Rect> {
+    let m = screens.iter().find(|m| (m.left as f32..m.right as f32).contains(&(at.x * m.scale)) && (m.top as f32..m.bottom as f32).contains(&(at.y * m.scale)))?;
+    let [l, t, r, b] = m.work.map(|v| v as f32 / m.scale);
+    Some(egui::Rect::from_min_max(Pos2::new(l, t), Pos2::new(r, b)))
 }
 
 /// Whether a window whose corner is at `at`, in screen points (see `scale`), is on one
@@ -140,8 +155,8 @@ fn screens() -> Vec<Screen> {
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         let (mut x, mut y) = (0u32, 0u32);
         if unsafe { GetMonitorInfoW(m, &mut info) } != 0 && unsafe { dpi(m, EFFECTIVE, &mut x, &mut y) } >= 0 && x > 0 {
-            let r = info.rcMonitor;
-            out.push(Screen { left: r.left, top: r.top, right: r.right, bottom: r.bottom, scale: x as f32 / 96.0 });
+            let (r, w) = (info.rcMonitor, info.rcWork);
+            out.push(Screen { left: r.left, top: r.top, right: r.right, bottom: r.bottom, work: [w.left, w.top, w.right, w.bottom], scale: x as f32 / 96.0 });
         }
     }
     out
@@ -267,11 +282,23 @@ fn set(on: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hold, Screen, hold, on_screens};
+    use super::{Hold, Screen, hold, on_screens, work_around};
     use eframe::egui::Pos2;
 
     fn screen(left: i32, top: i32, w: i32, h: i32, scale: f32) -> Screen {
-        Screen { left, top, right: left + w, bottom: top + h, scale }
+        Screen { left, top, right: left + w, bottom: top + h, work: [left, top, left + w, top + h - 48], scale }
+    }
+
+    /// The room left to windows is the monitor's the place is on, in screen points.
+    #[test]
+    fn the_work_area_is_the_monitor_s_the_window_is_on() {
+        let two = [screen(0, 0, 1920, 1080, 1.0), screen(1920, 0, 3840, 2160, 1.5)];
+        let main = work_around(&two, Pos2::new(100.0, 100.0)).unwrap();
+        assert_eq!((main.min, main.max), (Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1032.0)));
+        let big = work_around(&two, Pos2::new(2500.0, 100.0)).unwrap();
+        assert_eq!((big.min, big.max), (Pos2::new(1280.0, 0.0), Pos2::new(3840.0, 1408.0)));
+        assert!(work_around(&two, Pos2::new(-50.0, 100.0)).is_none());
+        assert!(work_around(&[], Pos2::new(100.0, 100.0)).is_none());
     }
 
     /// At 100%, screen points are pixels.

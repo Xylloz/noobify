@@ -10,7 +10,7 @@
 
 use crate::config;
 use crate::keys::{self, Act};
-use eframe::egui::{self, Context, Pos2, Vec2, vec2};
+use eframe::egui::{self, Context, Pos2, Rect, Vec2, vec2};
 use std::sync::Mutex;
 
 /// The sizes, as Settings names them.
@@ -37,9 +37,20 @@ struct State {
     sized: Option<(f32, bool)>,
     /// The mini player's size in points before the zoom changed, to keep.
     mini_was: Option<Vec2>,
+    /// A size picked since the zoom last changed: the full window grows or shrinks
+    /// with it (not for a zoom only held to what fits the screen).
+    picked: bool,
+    /// Where the full window goes for the new size, in screen points, and whether that
+    /// moves it.
+    full_to: Option<(Rect, bool)>,
+    /// The full window's size at zoom 1 it was last grown or shrunk from, and the size
+    /// that made, in screen points: while it stays that size, the next change starts
+    /// from the same one, so a window held back by the screen shrinks back to where it
+    /// was.
+    full_kept: Option<(Vec2, Vec2)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { size: None, last: None, measured: 1.0, screen: None, sized: None, mini_was: None });
+static STATE: Mutex<State> = Mutex::new(State { size: None, last: None, measured: 1.0, screen: None, sized: None, mini_was: None, picked: false, full_to: None, full_kept: None });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -57,7 +68,11 @@ pub fn size() -> u8 {
 /// Picks a size, saves it, and has it drawn from the next frame on.
 pub fn set(ctx: &Context, size: u8) {
     let size = size.min(2);
-    state().size = Some(size);
+    {
+        let mut s = state();
+        s.picked |= s.size != Some(size);
+        s.size = Some(size);
+    }
     config::update(|c| c.ui_size = size);
     ctx.request_repaint();
 }
@@ -95,6 +110,22 @@ pub fn fitted(size: u8, screen: Option<Vec2>) -> f32 {
     }
 }
 
+/// Where the full window goes for a new zoom: `base` (its size in screen points at
+/// zoom 1) at `zoom`, from `window` (where it is now, in screen points). Grown, it is
+/// held to `work`, the room its monitor leaves to windows, and moved back onto it
+/// where it would run past an edge; it is never made smaller by growing. Shrunk, it
+/// keeps its corner.
+pub fn grown(window: Rect, base: Vec2, zoom: f32, work: Rect) -> Rect {
+    let want = base * zoom;
+    let size = want.min(work.size()).max(window.size().min(want));
+    let mut at = window.min;
+    if size.x > window.width() || size.y > window.height() {
+        at.x = at.x.min(work.right() - size.x).max(work.left());
+        at.y = at.y.min(work.bottom() - size.y).max(work.top());
+    }
+    Rect::from_min_size(at, size)
+}
+
 /// A measurement of the window (its `outer_rect` or `inner_rect`) in screen points.
 pub fn to_screen(v: Vec2) -> Vec2 {
     v * state().measured
@@ -113,6 +144,8 @@ pub fn from_screen(ctx: &Context, at: Pos2) -> Pos2 {
 /// screen is measured only once they agree, and the window from egui's own area,
 /// which egui keeps right through the change.
 pub fn keep(ctx: &Context, mini: bool) {
+    // (A window held in place by its pin keeps its size too.)
+    let locked = crate::pin::locked();
     for act in keys::pressed(ctx) {
         let now = size();
         if let Some(to) = stepped(now, act)
@@ -135,8 +168,35 @@ pub fn keep(ctx: &Context, mini: bool) {
     if (want - now).abs() > 0.001 {
         ctx.set_zoom_factor(want);
         // The mini player's few things are laid out for its size in points: it grows
-        // and shrinks with them. (The full window keeps its size, as a browser's does.)
+        // and shrinks with them. So does the full window, by as much, while the screen
+        // has room for it: not maximised or full screen, and not past the room its
+        // monitor leaves to windows. (Where it can't, it keeps its size, as a browser's
+        // does.)
         s.mini_was = mini.then_some(room);
+        s.full_to = None;
+        let (picked, measured) = (std::mem::take(&mut s.picked), s.measured);
+        let (maximized, fullscreen, outer) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false), v.outer_rect)
+        });
+        if picked
+            && !mini
+            && !locked
+            && !maximized
+            && !fullscreen
+            && let Some(outer) = outer
+        {
+            let window = Rect::from_min_size((outer.min.to_vec2() * measured).to_pos2(), room * now);
+            if let Some(work) = crate::pin::work_area(window.center()) {
+                let base = match s.full_kept {
+                    Some((base, made)) if (made - window.size()).length() < 2.0 => base,
+                    _ => window.size() / now,
+                };
+                let to = grown(window, base, want, work);
+                s.full_kept = Some((base, to.size()));
+                s.full_to = Some((to, to.min != window.min));
+            }
+        }
         // (Sizes asked for now would be read in this zoom's points: next frame.)
         return;
     }
@@ -154,13 +214,19 @@ pub fn keep(ctx: &Context, mini: bool) {
     }
     // That holds the window only while it is dragged: one resized from code, as for a
     // larger size, or started small, is grown to the least room here.
+    let full_to = s.full_to.take().filter(|_| !mini);
     let size = match s.mini_was.take() {
         Some(was) if mini => was,
-        _ => room,
+        _ => full_to.map_or(room, |(to, _)| to.size() / now),
     };
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     if !maximized && (size != room || room.x < least.x - 0.5 || room.y < least.y - 0.5) {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.max(least)));
+    }
+    if let Some((to, true)) = full_to
+        && !maximized
+    {
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition((to.min.to_vec2() / now).to_pos2()));
     }
 }
 
@@ -190,5 +256,36 @@ mod tests {
         assert_eq!(fitted(1, Some(vec2(800.0, 500.0))), 1.0);
         assert_eq!(fitted(1, None), 1.15);
         assert_eq!(fitted(0, Some(vec2(1920.0, 1080.0))), 1.0);
+    }
+
+    #[test]
+    fn a_larger_size_grows_the_window_while_the_screen_has_room() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1032.0));
+        let window = Rect::from_min_size(Pos2::new(100.0, 50.0), vec2(1280.0, 800.0));
+        let base = vec2(1280.0, 800.0);
+        // Room for Large: as much larger as the size, from the same corner.
+        let large = grown(window, base, 1.15, work);
+        assert_eq!(large.min, window.min);
+        assert!((large.size() - vec2(1472.0, 920.0)).length() < 1e-3, "{large:?}");
+        // Larger would run past the bottom: moved up onto the screen, its height held
+        // to the room the taskbar leaves.
+        let larger = grown(large, base, 1.3, work);
+        assert!((larger.width() - 1664.0).abs() < 1e-3 && larger.height() == 1032.0, "{larger:?}");
+        assert!(work.contains_rect(larger), "{larger:?}");
+        // Back to the usual size: where it was, from the corner it is at.
+        let back = grown(larger, base, 1.0, work);
+        assert_eq!(back.size(), base);
+        assert_eq!(back.min, larger.min);
+        // A window on the right of the screen is moved left as it grows, never past the
+        // screen's left edge.
+        let right = Rect::from_min_size(Pos2::new(600.0, 100.0), vec2(1280.0, 800.0));
+        let moved = grown(right, base, 1.3, work);
+        assert!(work.contains_rect(moved) && moved.right() == 1920.0, "{moved:?}");
+        // A window larger than the room already is never made smaller by growing.
+        let huge = Rect::from_min_size(Pos2::ZERO, vec2(2000.0, 1100.0));
+        assert_eq!(grown(huge, vec2(1600.0, 900.0), 1.3, work).size(), huge.size());
+        // A screen with no room to spare: the size is kept.
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        assert_eq!(grown(full, base, 1.3, full), full);
     }
 }
