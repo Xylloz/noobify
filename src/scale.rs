@@ -126,6 +126,28 @@ pub fn grown(window: Rect, base: Vec2, zoom: f32, work: Rect) -> Rect {
     Rect::from_min_size(at, size)
 }
 
+/// The full window's next place for a step from zoom `now` to `want`: from `window`
+/// (where it is, in screen points), or from `pending`, where the step before sent it
+/// and it hasn't arrived yet. `kept` is the size at zoom 1 the last step started from
+/// and the size it made: it is started from again while a step is pending or the
+/// window is still that size, so steps taken quickly never measure a window that
+/// hasn't been resized yet. The place, and the new `kept`.
+fn step_full(window: Rect, pending: Option<Rect>, kept: Option<(Vec2, Vec2)>, now: f32, want: f32, work: Rect) -> (Rect, (Vec2, Vec2)) {
+    let base = match kept {
+        Some((base, made)) if pending.is_some() || (made - window.size()).length() < 2.0 => base,
+        _ => window.size() / now,
+    };
+    let to = grown(pending.unwrap_or(window), base, want, work);
+    (to, (base, to.size()))
+}
+
+/// Whether a size picked moves the full window: only on the frame the zoom changes
+/// for it. Taken either way, so a pick the screen held to the same zoom can't move
+/// the window later (on a larger monitor, say).
+fn pick_taken(picked: &mut bool, want: f32, now: f32) -> bool {
+    std::mem::take(picked) && (want - now).abs() > 0.001
+}
+
 /// A measurement of the window (its `outer_rect` or `inner_rect`) in screen points.
 pub fn to_screen(v: Vec2) -> Vec2 {
     v * state().measured
@@ -165,6 +187,7 @@ pub fn keep(ctx: &Context, mini: bool) {
     s.last = Some(now);
     let room = ctx.content_rect().size();
     let want = fitted(s.size.unwrap_or(0), s.screen);
+    let picked = pick_taken(&mut s.picked, want, now);
     if (want - now).abs() > 0.001 {
         ctx.set_zoom_factor(want);
         // The mini player's few things are laid out for its size in points: it grows
@@ -173,8 +196,8 @@ pub fn keep(ctx: &Context, mini: bool) {
         // monitor leaves to windows. (Where it can't, it keeps its size, as a browser's
         // does.)
         s.mini_was = mini.then_some(room);
-        s.full_to = None;
-        let (picked, measured) = (std::mem::take(&mut s.picked), s.measured);
+        let pending = s.full_to.take().map(|(to, _)| to);
+        let measured = s.measured;
         let (maximized, fullscreen, outer) = ctx.input(|i| {
             let v = i.viewport();
             (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false), v.outer_rect)
@@ -187,13 +210,11 @@ pub fn keep(ctx: &Context, mini: bool) {
             && let Some(outer) = outer
         {
             let window = Rect::from_min_size((outer.min.to_vec2() * measured).to_pos2(), room * now);
-            if let Some(work) = crate::pin::work_area(window.center()) {
-                let base = match s.full_kept {
-                    Some((base, made)) if (made - window.size()).length() < 2.0 => base,
-                    _ => window.size() / now,
-                };
-                let to = grown(window, base, want, work);
-                s.full_kept = Some((base, to.size()));
+            // (The window's own display scale: its screen points are its pixels over it.)
+            let native = ctx.pixels_per_point() / now;
+            if let Some(work) = crate::pin::work_area(window.center(), native) {
+                let (to, kept) = step_full(window, pending, s.full_kept, now, want, work);
+                s.full_kept = Some(kept);
                 s.full_to = Some((to, to.min != window.min));
             }
         }
@@ -208,7 +229,11 @@ pub fn keep(ctx: &Context, mini: bool) {
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
         if s.mini_was.is_none() {
             // (A frame for that to take. Into or out of the mini player, `set_mini`
-            // sizes the window itself.)
+            // sizes the window itself. Asked for now, or an idle window would wait for
+            // its next redraw to be resized.)
+            if s.full_to.is_some() || room.x < least.x - 0.5 || room.y < least.y - 0.5 {
+                ctx.request_repaint();
+            }
             return;
         }
     }
@@ -256,6 +281,41 @@ mod tests {
         assert_eq!(fitted(1, Some(vec2(800.0, 500.0))), 1.0);
         assert_eq!(fitted(1, None), 1.15);
         assert_eq!(fitted(0, Some(vec2(1920.0, 1080.0))), 1.0);
+    }
+
+    /// Sizes stepped faster than the window is resized start from the same size each
+    /// time, and come back to it.
+    #[test]
+    fn quick_steps_come_back_to_the_size_they_started_from() {
+        let work = Rect::from_min_size(Pos2::ZERO, vec2(2560.0, 1400.0));
+        let window = Rect::from_min_size(Pos2::new(100.0, 50.0), vec2(1280.0, 800.0));
+        let (large, kept) = step_full(window, None, None, 1.0, 1.15, work);
+        assert_eq!(kept.0, vec2(1280.0, 800.0));
+        // Larger asked before Large's resize arrived: the window is still 1280 by 800.
+        let (larger, kept) = step_full(window, Some(large), Some(kept), 1.15, 1.3, work);
+        assert_eq!(kept.0, vec2(1280.0, 800.0));
+        assert!((larger.size() - vec2(1664.0, 1040.0)).length() < 1e-3, "{larger:?}");
+        // Back to the usual size, still before any resize arrived, or after Larger's.
+        let (back, kept) = step_full(window, Some(larger), Some(kept), 1.3, 1.0, work);
+        assert_eq!((back.size(), kept.0), (vec2(1280.0, 800.0), vec2(1280.0, 800.0)));
+        let (back, _) = step_full(larger, None, Some((vec2(1280.0, 800.0), larger.size())), 1.3, 1.0, work);
+        assert_eq!(back.size(), vec2(1280.0, 800.0));
+        // A window resized by hand since starts from its own size.
+        let dragged = Rect::from_min_size(window.min, vec2(1500.0, 900.0));
+        let (_, kept) = step_full(dragged, None, Some((vec2(1280.0, 800.0), vec2(1472.0, 920.0))), 1.15, 1.0, work);
+        assert!((kept.0 - vec2(1500.0, 900.0) / 1.15).length() < 1e-3);
+    }
+
+    /// A size the screen holds to the zoom already in use moves nothing, then or later.
+    #[test]
+    fn a_pick_held_by_the_screen_lapses() {
+        let mut picked = true;
+        assert!(!pick_taken(&mut picked, 1.0, 1.0));
+        assert!(!picked);
+        assert!(!pick_taken(&mut picked, 1.3, 1.0));
+        let mut picked = true;
+        assert!(pick_taken(&mut picked, 1.15, 1.0));
+        assert!(!picked);
     }
 
     #[test]

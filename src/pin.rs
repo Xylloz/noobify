@@ -62,16 +62,20 @@ struct Screen {
     scale: f32,
 }
 
-/// The part of the monitor that `at` (in screen points, see `scale`) is on that is
-/// left to windows, the taskbar's room taken off, in screen points. None when
-/// Windows doesn't say, or `at` is on no monitor.
-pub fn work_area(at: Pos2) -> Option<egui::Rect> {
-    work_around(&screens(), at)
+/// The part of the monitor that `at` is on that is left to windows, the taskbar's
+/// room taken off. `at` and the answer are in the window's screen points (see
+/// `scale`): its pixels over `scale`, the display scale of the monitor the window is
+/// on. (Each monitor's own points overlap where scales differ, so the place is
+/// matched in pixels, which don't.) None when Windows doesn't say, or `at` is on no
+/// monitor.
+pub fn work_area(at: Pos2, scale: f32) -> Option<egui::Rect> {
+    work_around(&screens(), at, scale)
 }
 
-fn work_around(screens: &[Screen], at: Pos2) -> Option<egui::Rect> {
-    let m = screens.iter().find(|m| (m.left as f32..m.right as f32).contains(&(at.x * m.scale)) && (m.top as f32..m.bottom as f32).contains(&(at.y * m.scale)))?;
-    let [l, t, r, b] = m.work.map(|v| v as f32 / m.scale);
+fn work_around(screens: &[Screen], at: Pos2, scale: f32) -> Option<egui::Rect> {
+    let (x, y) = (at.x * scale, at.y * scale);
+    let m = screens.iter().find(|m| (m.left as f32..m.right as f32).contains(&x) && (m.top as f32..m.bottom as f32).contains(&y))?;
+    let [l, t, r, b] = m.work.map(|v| v as f32 / scale);
     Some(egui::Rect::from_min_max(Pos2::new(l, t), Pos2::new(r, b)))
 }
 
@@ -289,16 +293,20 @@ mod tests {
         Screen { left, top, right: left + w, bottom: top + h, work: [left, top, left + w, top + h - 48], scale }
     }
 
-    /// The room left to windows is the monitor's the place is on, in screen points.
+    /// The room left to windows is the monitor's the window is on, in its screen
+    /// points: where two monitors' points overlap (100% beside 150%), the window's own
+    /// scale says which.
     #[test]
     fn the_work_area_is_the_monitor_s_the_window_is_on() {
-        let two = [screen(0, 0, 1920, 1080, 1.0), screen(1920, 0, 3840, 2160, 1.5)];
-        let main = work_around(&two, Pos2::new(100.0, 100.0)).unwrap();
-        assert_eq!((main.min, main.max), (Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1032.0)));
-        let big = work_around(&two, Pos2::new(2500.0, 100.0)).unwrap();
-        assert_eq!((big.min, big.max), (Pos2::new(1280.0, 0.0), Pos2::new(3840.0, 1408.0)));
-        assert!(work_around(&two, Pos2::new(-50.0, 100.0)).is_none());
-        assert!(work_around(&[], Pos2::new(100.0, 100.0)).is_none());
+        let (main, big) = (screen(0, 0, 1920, 1080, 1.0), screen(1920, 0, 3840, 2160, 1.5));
+        for two in [[main, big], [big, main]] {
+            let on_big = work_around(&two, Pos2::new(1500.0, 400.0), 1.5).unwrap();
+            assert_eq!((on_big.min, on_big.max), (Pos2::new(1280.0, 0.0), Pos2::new(3840.0, 1408.0)));
+            let on_main = work_around(&two, Pos2::new(1500.0, 400.0), 1.0).unwrap();
+            assert_eq!((on_main.min, on_main.max), (Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1032.0)));
+            assert!(work_around(&two, Pos2::new(-50.0, 100.0), 1.0).is_none());
+        }
+        assert!(work_around(&[], Pos2::new(100.0, 100.0), 1.0).is_none());
     }
 
     /// At 100%, screen points are pixels.
