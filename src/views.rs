@@ -5131,8 +5131,8 @@ impl App {
             // as a dark box over the backdrop.
             right.style_mut().spacing.scroll.fade.strength = 0.0;
             let now = lines.iter().rposition(|(ms, _)| ms.is_some_and(|ms| ms <= lyric_pos + 250)).filter(|_| !unplaced);
-            // A monospace face is wider, so it gets a size down to keep a line on one row.
-            let (big, small) = if listing { (18.0, 15.0) } else if theme::mono_text() { (22.0, 17.0) } else { (25.0, 19.0) };
+            // Sized for the font's letters, so a line takes about the same width in any.
+            let (big, small) = lyric_sizes(listing, theme::text_advance_em(&ctx));
             // The sung line is held in the middle on every frame, not only when it changes,
             // so resizing, new text above, or coming back to the window cannot leave it
             // out of place. Scrolling by hand pauses that for a few seconds.
@@ -7466,6 +7466,20 @@ fn now_art_least(wide: bool, has_words: bool, stacked: bool) -> f32 {
 /// Theater the album and a line for each of `fact_lines`.
 fn now_text_h(theater: bool, fact_lines: usize) -> f32 {
     if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 }
+}
+
+/// The lyrics' sizes, sung and not, for a text font whose letters are `advance_em`
+/// wide on average (see `theme::text_advance_em`). Sized against JetBrains Mono's
+/// 17 and 22 points, so a line takes about its width; a narrower face is let grow by
+/// a quarter at most, keeping a few rows more on the page. A list of chapters is
+/// smaller, in any font.
+fn lyric_sizes(listing: bool, advance_em: f32) -> (f32, f32) {
+    if listing {
+        return (18.0, 15.0);
+    }
+    // (To a hundredth of a point: JetBrains Mono's 0.6 comes out at exactly 17.)
+    let plain = ((17.0 * 0.6 / advance_em * 100.0).round() / 100.0).clamp(17.0, 21.25);
+    (plain * 22.0 / 17.0, plain)
 }
 
 /// Where Now Playing's boxes go (see `now_layout`).
@@ -11657,6 +11671,26 @@ fn now_playing_s_visualiser_gives_way_to_the_cover_and_its_words() {
     assert_eq!(now_viz_fit(full_h, false, 90.0, text_h), 97.0);
     // With less room still, it is left out rather than squeezed under its least.
     assert_eq!(now_viz_fit(290.0, false, 90.0, text_h), 0.0);
+}
+
+/// The lyrics come out the size they always were in JetBrains Mono, and about as wide
+/// in another font, a narrow one held to a quarter larger.
+#[cfg(test)]
+#[test]
+fn lyrics_are_sized_for_the_font_s_letters() {
+    assert_eq!(lyric_sizes(false, 0.6), (22.0, 17.0));
+    // Segoe UI and Bahnschrift: held to the most.
+    assert_eq!(lyric_sizes(false, 0.454), (21.25 * 22.0 / 17.0, 21.25));
+    assert_eq!(lyric_sizes(false, 0.465), (21.25 * 22.0 / 17.0, 21.25));
+    // Cascadia Code: within half a point of JetBrains Mono (the sung line's half
+    // point grown with it, 22/17).
+    let (big, small) = lyric_sizes(false, 0.586);
+    assert!((small - 17.0).abs() < 0.5 && (big - 22.0).abs() < 0.5 * 22.0 / 17.0, "{big} {small}");
+    // A wider face than JetBrains Mono is never set smaller than it.
+    assert_eq!(lyric_sizes(false, 0.7), (22.0, 17.0));
+    for em in [0.3, 0.454, 0.586, 0.6, 0.8] {
+        assert_eq!(lyric_sizes(true, em), (18.0, 15.0));
+    }
 }
 
 /// The room under Now Playing's switches in the usual window (1280 by 800, library

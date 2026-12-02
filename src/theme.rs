@@ -967,7 +967,7 @@ pub mod glass {
     }
 
     /// noobify's window, and whether the glass is up on it.
-    static WINDOW: Mutex<Option<(isize, bool)>> = Mutex::new(None);
+    static WINDOW: Mutex<Option<(isize, bool)>> = std::sync::Mutex::new(None);
 
     /// The window the glass goes on, once it is open.
     pub fn attach(window: &impl raw_window_handle::HasWindowHandle) {
@@ -1042,9 +1042,32 @@ pub fn gap() -> &'static str {
 }
 static MONO_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the text font is a monospace one (wider letters, so some sizes differ).
-pub fn mono_text() -> bool {
-    MONO_TEXT.load(Ordering::Relaxed)
+/// How wide the text font's letters are on average, in ems, measured on a line of
+/// ordinary words (JetBrains Mono's are 0.6). Measured once for each font installed.
+pub fn text_advance_em(ctx: &egui::Context) -> f32 {
+    const LINE: &str = "The quick brown fox jumps over the lazy dog while we all sing along";
+    static MEASURED: std::sync::Mutex<Option<((String, usize), f32)>> = std::sync::Mutex::new(None);
+    // The font in use now (its name and the size of its file): `set_fonts` takes
+    // effect a frame later, so the setting alone could pair a new font with the old
+    // one's measure.
+    let font = ctx.fonts(|f| {
+        let d = f.definitions();
+        let name = d.families.get(&FontFamily::Proportional).and_then(|names| names.first()).cloned().unwrap_or_default();
+        let bytes = d.font_data.get(&name).map_or(0, |data| AsRef::<[u8]>::as_ref(&*data.font).len());
+        (name, bytes)
+    });
+    let mut measured = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((was, em)) = measured.as_ref()
+        && *was == font
+    {
+        return *em;
+    }
+    let wide = ctx.fonts_mut(|f| f.layout_no_wrap(LINE.to_owned(), egui::FontId::proportional(100.0), Color32::WHITE).size().x);
+    // (To a thousandth: a monospace face comes out at exactly its advance.)
+    let em = (wide / 100.0 / LINE.chars().count() as f32 * 1000.0).round() / 1000.0;
+    let em = if em.is_finite() && em > 0.0 { em } else { 0.6 };
+    *measured = Some((font, em));
+    em
 }
 
 
