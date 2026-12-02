@@ -68,6 +68,9 @@ import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
 import { releasesPage } from "./releases.js";
+import { feedback } from "./feedback.js";
+import { manifestFile, tally } from "./stats.js";
+export { StatsCounter } from "./stats.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -205,7 +208,7 @@ const sorry = (status, text) => new Response(text, { status, headers: { "content
 // `downloadBase`), kept for a minute. With no manifest to be had the answer is a 503;
 // with one that names anything but that version's setup program under the base, a 502.
 // Neither sends anyone anywhere.
-async function download(env) {
+async function download(env, ctx) {
   const base = downloadBase(env);
   const [stable, early] = await Promise.all([manifestAt(`${base}/latest.json`), env.DOWNLOAD === "experimental" ? manifestAt(`${base}/latest-experimental.json`) : "none"]);
   const found = [stable, early].filter((m) => m && m !== "none");
@@ -217,11 +220,22 @@ async function download(env) {
     return sorry(502, "noobify's download isn't where it should be right now. Try again in a minute, or see https://noobify.xyz/\n");
   }
   const newest = setups.reduce((a, b) => (newer(b.version, a.version) ? b : a));
+  // (Counted after the answer, see stats.js.)
+  tally(env, ctx, "download", { version: newest.version });
   return new Response(null, { status: 302, headers: { location: newest.url, "cache-control": "public, max-age=60" } });
 }
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    // The update checks' manifests, when the relay is routed in front of them at
+    // noobify's downloads (see wrangler.toml and stats.js).
+    if (url.pathname === "/latest.json" || url.pathname === "/latest-experimental.json") {
+      return await manifestFile(request, env, ctx, url.pathname.slice(1), downloadBase(env));
+    }
+    // The feedback form (see feedback.js).
+    if (url.pathname === "/api/feedback") {
+      return await feedback(request, env);
+    }
     if (url.pathname === "/play") {
       // (At a party's door, what it plays now.)
       const door = url.searchParams.get("d") || "";
@@ -249,7 +263,7 @@ export default {
       return await listPage(request, env, url, listed[1]);
     }
     if (url.pathname === "/download") {
-      return download(env);
+      return download(env, ctx);
     }
     if (url.pathname === "/get") {
       return Response.redirect(GET, 302);

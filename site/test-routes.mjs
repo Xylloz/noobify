@@ -90,9 +90,18 @@ const runs = (path) => first.some((p) => (p.endsWith("/*") ? path.startsWith(p.s
 }
 
 // Every path the relay answers (relay/src/index.js) reaches it, by both lists.
-for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/releases", "/releases/", "/discord/widget", "/room/AbCdEfGh", "/api/lists", "/api/lists/", "/api/lists/AbCdEfGh_-", "/l/AbCdEfGh_-", "/l/AbCdEfGh_-/"]) {
+for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/releases", "/releases/", "/discord/widget", "/room/AbCdEfGh", "/api/lists", "/api/lists/", "/api/lists/AbCdEfGh_-", "/api/feedback", "/l/AbCdEfGh_-", "/l/AbCdEfGh_-/"]) {
   const { by } = await ask(path);
   check(by === "relay" && runs(path), `${path} goes to the relay`);
+}
+
+// The feedback form, posted to noobify.xyz/api/feedback as the app will: the relay's
+// answer comes back as it is (here with no webhook set: a 503 that says so, as JSON).
+{
+  const sent = await ask("/api/feedback", { method: "POST", body: JSON.stringify({ category: "bug", message: "it broke" }), headers: { "content-type": "application/json" } });
+  check(sent.by === "relay" && runs("/api/feedback") && sent.answer.status === 503 && (await sent.answer.json()).ok === false, "noobify.xyz/api/feedback goes to the relay's feedback form");
+  const got = await ask("/api/feedback");
+  check(got.by === "relay" && got.answer.status === 405, "a GET of it is the relay's 405, not the site's 404 page");
 }
 
 // The download link, asked for at noobify.xyz: the relay's answer comes back as it is,

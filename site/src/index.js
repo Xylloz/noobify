@@ -1,7 +1,7 @@
 // noobify.xyz: the site's own files, and the relay's pages and rooms under the same name.
 // The relay (../relay, worker "noobify-relay") answers the listen-along rooms, the "Play
 // on noobify" pages friends open from a Discord status or a shared link, the newest
-// installer, the page of every version, and Discord's sign-in. Those paths go to it
+// installer, the page of every version, the feedback form, and Discord's sign-in. Those paths go to it
 // through a service binding, as they come (a room's WebSocket too), so a link reads
 // noobify.xyz and not the relay's workers.dev name. Everything else is a file of the
 // site's (see wrangler.toml).
@@ -19,4 +19,4 @@ export default {
 // wrangler.toml, the same list written the same way. A path ending in "/*" takes
 // everything under it; any other is that path alone ("/releases/" is the page of every
 // version typed with a slash after it, and nothing under it).
-const RELAY_PATHS = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/l/*"];
+const RELAY_PATHS = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/api/feedback", "/l/*"];

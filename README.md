@@ -311,7 +311,10 @@ plain files in `%APPDATA%\noobify` on your PC; uninstall and delete that folder 
 all gone. noobify talks to YouTube, Spotify, SoundCloud and the other services it uses
 straight from your PC, and to noobify's downloads to check for updates. The one service we
 run is the small relay for listening parties, which passes the song and who's in the party;
-the room is wiped when it ends. [noobify.xyz/privacy](https://noobify.xyz/privacy)
+the room is wiped when it ends. Update checks are deduplicated in memory with a
+daily-rotating salt to count approximate daily users per version; no IPs, device IDs, or
+cross-day history are ever stored. The in-app feedback form is opt-in: what you write is
+sent only when you click Send. [noobify.xyz/privacy](https://noobify.xyz/privacy)
 lists everything it talks to.
 
 **Trademarks.** Noobify is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Spotify AB, Google LLC / YouTube, SoundCloud, Deezer, or Discord Inc.

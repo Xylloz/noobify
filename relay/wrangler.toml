@@ -4,6 +4,15 @@ name = "noobify-relay"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
 
+# To count update checks, the relay answers those two files at noobify's downloads in
+# place of the bucket's own domain: these two exact paths, nothing else there (the setup
+# programs and zips stay served by the bucket alone). Off until turned on on purpose:
+# uncomment, then deploy the relay. (Here, above every [table], as TOML wants.)
+# routes = [
+#   { pattern = "downloads.noobify.xyz/latest.json", zone_name = "noobify.xyz" },
+#   { pattern = "downloads.noobify.xyz/latest-experimental.json", zone_name = "noobify.xyz" },
+# ]
+
 # The Discord profile widget (src/discord.js): noobify's Discord application (its id
 # is no secret). Its client secret and bot token are Worker secrets, set once with
 #   npx wrangler@4 secret put DISCORD_CLIENT_SECRET
@@ -62,3 +71,23 @@ id = "d197ae60555b4581a6da7824ca71ff3e"
 name = "SHARES"
 namespace_id = "4304"
 simple = { limit = 10, period = 60 }
+
+# Daily stats and the feedback form's hourly limit (src/stats.js, src/feedback.js): one
+# StatsCounter object named "stats" counts, another named "feedback" keeps the limit.
+# Both hold addresses only as salted hashes in memory; storage gets numbers alone.
+# Their Discord webhooks are Worker secrets, never written here:
+#   npx wrangler@4 secret put FEEDBACK_WEBHOOK_URL
+#   npx wrangler@4 secret put STATS_WEBHOOK_URL
+[[durable_objects.bindings]]
+name = "STATS"
+class_name = "StatsCounter"
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["StatsCounter"]
+
+# noobify's downloads (the bucket release.sh uploads to), read by the relay only for
+# latest.json and latest-experimental.json, and only once the routes at the top are on.
+[[r2_buckets]]
+binding = "RELEASES"
+bucket_name = "noobify-releases"
