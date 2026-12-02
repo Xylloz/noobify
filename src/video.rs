@@ -275,6 +275,10 @@ pub struct Picture {
     /// it cuts, a part it plays over. The cover shows there instead of a picture out
     /// of step.
     pub off: Vec<(u32, u32)>,
+    /// Stretches of the song (ms) the video plays, at its place, but not as the record
+    /// has them: the beat there, another vocal or talk over it (see `HELD`). The picture
+    /// and the words carry on there; only the record's sound isn't played under it.
+    pub unsure: Vec<(u32, u32)>,
     /// How sure the pieces' places are, in percent (see `Fit::sure`).
     pub sure: u8,
     /// How long the video is, in ms (0 when not known).
@@ -286,13 +290,13 @@ pub struct Picture {
 impl Picture {
     /// The picture of an upload under its own sound: in step by nature.
     fn own(id: &str) -> Self {
-        Self { id: id.to_owned(), pieces: vec![(0, 0)], off: Vec::new(), sure: 100, len_ms: 0, own: true }
+        Self { id: id.to_owned(), pieces: vec![(0, 0)], off: Vec::new(), unsure: Vec::new(), sure: 100, len_ms: 0, own: true }
     }
 
     /// Whether the record's sound lines up with the picture well enough to be played
     /// under it (see `clean`). Otherwise the video plays with its own sound.
     pub fn clean(&self) -> bool {
-        self.own || clean(&self.pieces, &self.off, self.sure as f32 / 100.0)
+        self.own || clean(&self.pieces, &self.off, &self.unsure, self.sure as f32 / 100.0)
     }
 
     /// Where in the song the video's sound at `video_ms` is: the other way from
@@ -400,6 +404,14 @@ const PART: usize = 10_000 / HOP_MS;
 /// of the same recording measured 0.57 and up (mostly over 0.8) and parts of
 /// different songs 0.28 and under, in the songs tried while this was written.
 const SAME: f32 = 0.5;
+/// How alike a part that isn't the same sound has to be, at its piece's place (±1
+/// step) and wholly inside the video, to be taken as still there under something
+/// else (`Fit::unsure`): the beat with another vocal, talk over the song. At one
+/// place, a part the video doesn't have came to 0.24 and under (a scene's film, the
+/// tail past the video), and such parts to 0.31 and over, in the three videos traced
+/// for it (Cowboys, God's Plan, Runaway); different songs, at their best place of
+/// all, to 0.28.
+const HELD: f32 = 0.28;
 /// What a change of place has to gain over staying put (see `line_up`).
 const MOVE: f32 = 0.3;
 /// What a cut (the video leaving out part of the record, down to `MIN_CUT`) has to
@@ -475,8 +487,12 @@ pub struct Fit {
     /// not), and how many of them are the same sound as the video where they lie.
     pub parts: usize,
     pub agreeing: usize,
-    /// The song's stretches (ms) whose parts are not the same sound in the video.
+    /// The song's stretches (ms) the video doesn't have: its cuts, and the parts that
+    /// are not the same sound in the video and not `unsure` either.
     pub off: Vec<(u32, u32)>,
+    /// The song's stretches (ms) whose parts are not the same sound in the video, but
+    /// partly there, at their place (see `HELD`).
+    pub unsure: Vec<(u32, u32)>,
     /// How sure the exact place of the pieces is, from 0 to 1: the share of the
     /// stretches compared finely that agree on it (see `settle`; the least sure
     /// piece's).
@@ -497,7 +513,7 @@ impl Fit {
 
     /// Whether the record's sound can be played under the picture (see `clean`).
     pub fn clean(&self) -> bool {
-        clean(&self.pieces, &self.off, self.sure)
+        clean(&self.pieces, &self.off, &self.unsure, self.sure)
     }
 }
 
@@ -507,8 +523,10 @@ impl Fit {
 /// the stretches compared. Anything else (a short film before it, a scene, a cut verse, a place
 /// only roughly known) is the video's own telling of the song, and is shown with its
 /// own sound, which is in step with it by nature.
-fn clean(pieces: &[(u32, i32)], off: &[(u32, u32)], sure: f32) -> bool {
-    pieces.len() == 1 && off.is_empty() && sure >= SURE && (-1000..=LEAD_MS).contains(&pieces[0].1)
+/// (A stretch only `unsure` counts as missing here: the record's sound is never
+/// played over a part the video doesn't have as it.)
+fn clean(pieces: &[(u32, i32)], off: &[(u32, u32)], unsure: &[(u32, u32)], sure: f32) -> bool {
+    pieces.len() == 1 && off.is_empty() && unsure.is_empty() && sure >= SURE && (-1000..=LEAD_MS).contains(&pieces[0].1)
 }
 
 /// The exact place of one piece of the song in the video, and how sure it is, from
@@ -628,7 +646,7 @@ fn align(song: &[f32], video: &[f32]) -> Option<Fit> {
         // The piece less the stretches that don't agree.
         let mut spans = Vec::new();
         let mut at = fine(from);
-        for &(a, b) in &fit.off {
+        for &(a, b) in &joined(&fit.off, &fit.unsure) {
             let (a, b) = (fine(a).max(at), fine(b).min(to));
             if a < b {
                 spans.push((at, a));
@@ -641,6 +659,7 @@ fn align(song: &[f32], video: &[f32]) -> Option<Fit> {
         sure = sure.min(how_sure);
     }
     reconcile_cuts(&mut fit.pieces, &old_pieces, &mut fit.off);
+    fit.unsure = less(&fit.unsure, &fit.off);
     fit.sure = sure;
     Some(fit)
 }
@@ -695,7 +714,7 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
         }
     }
     if places.is_empty() {
-        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0, off: Vec::new(), sure: 0.0, scored: Vec::new() });
+        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0, off: Vec::new(), unsure: Vec::new(), sure: 0.0, scored: Vec::new() });
     }
     // How alike every part is at every such place, and the best way through them.
     let at = |k: usize, lag: i64| (lag - 1..=lag + 1).map(|lag| alike(song, video, lag, starts[k], starts[k] + PART)).fold(0.0f32, f32::max);
@@ -782,7 +801,8 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     }
     // The video as the song would see it, and the parts counted against that.
     let lag_at = |i: usize| pieces.iter().rev().find(|(from, _)| *from <= i).map_or(0, |piece| piece.1);
-    let seen: Vec<f32> = (0..song.len()).map(|i| usize::try_from(i as i64 + lag_at(i)).ok().filter(|&j| (j as i64) < m).map_or(0.0, |j| video[j])).collect();
+    let there = |i: usize| usize::try_from(i as i64 + lag_at(i)).ok().filter(|&j| (j as i64) < m);
+    let seen: Vec<f32> = (0..song.len()).map(|i| there(i).map_or(0.0, |j| video[j])).collect();
     // What of a part lies outside the cuts (the longest such stretch), when that is
     // half of it or more: a part mostly cut out has nothing to be counted by.
     let outside = |k: usize| -> Option<(usize, usize)> {
@@ -808,7 +828,9 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
             let (a, b) = kept.unwrap_or((starts[k], (starts[k] + PART).min(song.len())));
             let score = best(a, b);
             let cut = cuts.iter().any(|&(c, d)| c < starts[k] + PART && d > starts[k]);
-            PartScore { score, sounding: sounding[k], agrees: sounding[k] && kept.is_some() && score >= SAME, cut }
+            let agrees = sounding[k] && kept.is_some() && score >= SAME;
+            let inside = kept.is_some() && (a..b).all(|i| there(i).is_some());
+            PartScore { score, sounding: sounding[k], agrees, cut, held: held(score, sounding[k], agrees, inside) }
         })
         .collect();
     let agrees: Vec<bool> = scored.iter().map(|p| p.agrees).collect();
@@ -816,21 +838,61 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     // What the video doesn't have: the cuts, and the sounding parts that don't agree
     // (what of each lies outside a cut), joined where they meet. (The last part
     // reaches to the song's end.)
-    let mut gone = cuts.clone();
+    // (Those partly there, `held`, are `unsure` instead.)
+    let (mut gone, mut held_back) = (cuts.clone(), Vec::new());
     for k in (0..parts).filter(|&k| sounding[k] && !agrees[k]) {
         if let Some((a, b)) = outside(k) {
-            gone.push((a, if k + 1 == parts && b == starts[k] + PART { song.len() } else { b }));
+            let end = if k + 1 == parts && b == starts[k] + PART { song.len() } else { b };
+            // (What of the song's end lies past the last part was never counted: off.)
+            if scored[k].held {
+                held_back.push((a, b));
+                gone.push((b, end));
+            } else {
+                gone.push((a, end));
+            }
         }
     }
-    gone.sort_unstable();
-    let mut off: Vec<(u32, u32)> = Vec::new();
-    for (from, to) in gone.into_iter().map(|(a, b)| ((a * HOP_MS) as u32, (b * HOP_MS) as u32)) {
-        match off.last_mut() {
+    let in_ms = |stretches: Vec<(usize, usize)>| joined(&stretches.into_iter().map(|(a, b)| ((a * HOP_MS) as u32, (b * HOP_MS) as u32)).collect::<Vec<_>>(), &[]);
+    let (off, unsure) = (in_ms(gone), in_ms(held_back));
+    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing, off, unsure, sure: 0.0, scored })
+}
+
+/// Whether a part that sounds and doesn't agree is still there under something else
+/// (see `HELD`): only where all of it lies inside the video, at its piece's place.
+fn held(score: f32, sounding: bool, agrees: bool, inside: bool) -> bool {
+    sounding && !agrees && inside && score >= HELD
+}
+
+/// Two sets of stretches as one: sorted, joined where they meet.
+fn joined(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = a.iter().chain(b).copied().filter(|(from, to)| from < to).collect();
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (from, to) in all {
+        match out.last_mut() {
             Some(last) if last.1 >= from => last.1 = last.1.max(to),
-            _ => off.push((from, to)),
+            _ => out.push((from, to)),
         }
     }
-    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing, off, sure: 0.0, scored })
+    out
+}
+
+/// `stretches` less what of them lies in `taken` (both sorted).
+fn less(stretches: &[(u32, u32)], taken: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for &(from, to) in stretches {
+        let mut at = from;
+        for &(a, b) in taken.iter().filter(|(a, b)| *a < to && *b > from) {
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < to {
+            out.push((at, to));
+        }
+    }
+    out
 }
 
 /// How one ten-second part of the song came out in `line_up`, for the trace only.
@@ -842,18 +904,20 @@ pub struct PartScore {
     pub agrees: bool,
     /// Whether a cut overlaps it.
     pub cut: bool,
+    /// Whether it doesn't agree but is still there under something else (see `held`).
+    pub held: bool,
 }
 
 /// The parts' scores and the pieces' places in one line, for the trace: `k:score`
 /// for each part, `-` for a silent one, then `c` where a cut overlaps it and `!` where
-/// it sounds and doesn't agree; then each piece as `from ms@lag ms`. Only numbers.
+/// it sounds and doesn't agree (`?` where it is `held` instead); then each piece as `from ms@lag ms`. Only numbers.
 fn part_scores(scored: &[PartScore], pieces: &[(u32, i32)]) -> String {
     let parts: Vec<String> = scored
         .iter()
         .enumerate()
         .map(|(k, p)| {
             let score = if p.sounding { format!("{:.2}", p.score) } else { "-".to_owned() };
-            format!("{k}:{score}{}{}", if p.cut { "c" } else { "" }, if p.sounding && !p.agrees { "!" } else { "" })
+            format!("{k}:{score}{}{}", if p.cut { "c" } else { "" }, if p.held { "?" } else if p.sounding && !p.agrees { "!" } else { "" })
         })
         .collect();
     let lags: Vec<String> = pieces.iter().map(|(from, lag)| format!("{from}@{lag}")).collect();
@@ -970,7 +1034,7 @@ fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
     if id.starts_with('-') && id.len() < 3 {
         return None;
     }
-    let (mut pieces, mut off, mut sure, mut len_ms) = (Vec::new(), Vec::new(), None, 0);
+    let (mut pieces, mut off, mut unsure, mut sure, mut len_ms) = (Vec::new(), Vec::new(), Vec::new(), None, 0);
     for word in words {
         if let Some(pct) = word.strip_prefix("sure=") {
             sure = Some(pct.parse::<u8>().ok()?.min(100));
@@ -979,19 +1043,21 @@ fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
         } else if word.starts_with("cuts=") {
         } else if let Some(stretch) = word.strip_prefix('!') {
             off.push(stretch.split_once('-').and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))?);
+        } else if let Some(stretch) = word.strip_prefix('?') {
+            unsure.push(stretch.split_once('-').and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))?);
         } else {
             pieces.push(word.split_once(':').and_then(|(from, later)| Some((from.parse().ok()?, later.parse().ok()?)))?);
         }
     }
     let sure = sure?;
-    (!pieces.is_empty()).then(|| Some(Picture { id: id.to_owned(), pieces, off, sure, len_ms, own: false }))
+    (!pieces.is_empty()).then(|| Some(Picture { id: id.to_owned(), pieces, off, unsure, sure, len_ms, own: false }))
 }
 
 /// The note `noted` reads back.
 fn note_of(from: &str, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => {
-            let words = p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).chain(p.off.iter().map(|(from, to)| format!("!{from}-{to}")));
+            let words = p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).chain(p.off.iter().map(|(from, to)| format!("!{from}-{to}"))).chain(p.unsure.iter().map(|(from, to)| format!("?{from}-{to}")));
             format!("{from} {} {} sure={} len={} cuts=2", p.id, words.collect::<Vec<_>>().join(" "), p.sure, p.len_ms)
         }
         None => format!("{from} none"),
@@ -1059,7 +1125,7 @@ fn compared_again(old: &Picture, song: &[f32], fetch: &mut dyn FnMut(&str) -> Fe
         return Some(old.clone());
     };
     say(format!("{}: compared again, {} of {} parts agree in {} piece(s), {:.0}% sure; {}", old.id, fit.agreeing, fit.parts, fit.pieces.len(), fit.sure * 100.0, part_scores(&fit.scored, &fit.pieces)));
-    Some(Picture { id: old.id.clone(), pieces: fit.pieces, off: fit.off, sure: (fit.sure * 100.0).round() as u8, len_ms: (sound.len() * 1000 / RATE) as u32, own: false })
+    Some(Picture { id: old.id.clone(), pieces: fit.pieces, off: fit.off, unsure: fit.unsure, sure: (fit.sure * 100.0).round() as u8, len_ms: (sound.len() * 1000 / RATE) as u32, own: false })
 }
 
 /// Whose sound music videos play with where a song has no choice of its own (Sync's
@@ -2056,7 +2122,7 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
         let verdict = if !fit.holds() { "not this song's video" } else if fit.clean() { "lines up: the record plays under it" } else { "its own telling: plays with its own sound" };
         say(format!("{id} ({secs} s): {} of {} parts agree, {}{}, {:.0}% sure: {verdict}; {}", fit.agreeing, fit.parts, pieces.join("; "), if off.is_empty() { String::new() } else { format!(", cover over {}", off.join(", ")) }, fit.sure * 100.0, part_scores(&fit.scored, &fit.pieces)));
         let len_ms = (sound.len() * 1000 / RATE) as u32;
-        fit.holds().then(|| Picture { id: id.to_owned(), pieces: fit.pieces, off: fit.off, sure: (fit.sure * 100.0).round() as u8, len_ms, own: false })
+        fit.holds().then(|| Picture { id: id.to_owned(), pieces: fit.pieces, off: fit.off, unsure: fit.unsure, sure: (fit.sure * 100.0).round() as u8, len_ms, own: false })
     };
     let (picture, tried_all) = pick_among(&found, &from, &crate::youtube::refused, &mut sound_of, &mut fit, say);
     // (With a candidate unanswered for, none of these lining up is no "none": asked
@@ -2981,7 +3047,7 @@ mod tests {
         assert_eq!(by_kind("ux3QETpLcPs", Some(Kind::Record)), None);
         assert_eq!(by_kind("ux3QETpLcPs", None), Some(Found::Unsure));
         // Its videos tried: one found, none of them (every one tried), or some untried.
-        let picture = Picture { id: "aaaaaaaaaaa".into(), pieces: vec![(0, 7000)], off: Vec::new(), sure: 90, len_ms: 200_000, own: false };
+        let picture = Picture { id: "aaaaaaaaaaa".into(), pieces: vec![(0, 7000)], off: Vec::new(), unsure: Vec::new(), sure: 90, len_ms: 200_000, own: false };
         assert_eq!(tried(Some(picture.clone()), false), Found::Video(picture));
         assert_eq!(tried(None, true), Found::NoVideo);
         assert_eq!(tried(None, false), Found::Unsure);
@@ -3122,7 +3188,7 @@ mod tests {
     #[test]
     fn looking_again_asks_only_what_is_still_unknown() {
         static SEARCHED: Memo<Vec<(String, u32)>> = Memo::new();
-        let picture = |id: &str| Picture { id: id.into(), pieces: vec![(0, 0)], off: Vec::new(), sure: 90, len_ms: 200_000, own: false };
+        let picture = |id: &str| Picture { id: id.into(), pieces: vec![(0, 0)], off: Vec::new(), unsure: Vec::new(), sure: 90, len_ms: 200_000, own: false };
         // One look: the searches (unless known), then the candidates as `find_picture`.
         let look = |song: &str, asks: &mut usize, sound: &mut dyn FnMut(&str) -> Fetched| -> Found {
             let found = SEARCHED.or_ask(song, || {
@@ -3343,7 +3409,7 @@ mod tests {
 
     /// A picture of the video "vid", 200 s long, lined up 90% surely.
     fn picture(pieces: Vec<(u32, i32)>) -> Picture {
-        Picture { id: "vid".into(), pieces, off: Vec::new(), sure: 90, len_ms: 200_000, own: false }
+        Picture { id: "vid".into(), pieces, off: Vec::new(), unsure: Vec::new(), sure: 90, len_ms: 200_000, own: false }
     }
 
     fn back_shows(note: &str, ms: u32) -> bool {
@@ -3692,6 +3758,114 @@ mod tests {
         assert_eq!(scene.song_at_checked(91_000, 323_500), SongPlace::Unplaced(UnplacedKind::Scene));
     }
 
+    /// The three songs' parts as traced (`--match --trace` on 05737f1): the song, its
+    /// parts' scores at their pieces' places, its pieces, and its video's length (ms).
+    const TRACED: [(&str, &str, &[(u32, i32)], u32); 3] = [
+        (
+            "Cowboys",
+            "0:0.69 1:0.47! 2:0.18! 3:0.44! 4:0.48! 5:0.20! 6:0.10! 7:0.00! 8:0.00! 9:0.42! 10:0.66 11:0.48! 12:0.68 13:0.53 14:0.52 15:0.54 16:0.34! 17:0.31! 18:0.46! 19:0.59 20:0.36! 21:0.33c! 22:0.58 23:0.61 24:0.54 25:0.47! 26:0.36! 27:0.37! 28:0.03! 29:0.00! 30:0.00! 31:0.00!",
+            &[(0, 3400), (87_200, 3500), (164_800, 8900), (218_100, 3600)],
+            290_000,
+        ),
+        ("God's Plan", "0:0.52 1:0.82 2:0.77 3:0.72 4:0.80 5:0.62 6:0.56 7:0.58 8:0.35! 9:0.60 10:0.82 11:0.84 12:0.66 13:0.73 14:0.42! 15:0.42! 16:0.65 17:0.80 18:0.61", &[(0, 107_206)], 357_000),
+        (
+            "Runaway",
+            "0:0.05! 1:0.17! 2:0.31! 3:0.75 4:0.33! 5:0.53 6:0.43! 7:0.71 8:0.78 9:0.81 10:0.63 11:0.45! 12:0.54 13:0.45! 14:0.45! 15:0.53 16:0.76 17:0.76 18:0.80 19:0.55 20:0.35! 21:0.40! 22:0.17! 23:0.44! 24:0.52 25:0.74 26:0.90 27:0.80 28:0.39! 29:0.43! 30:0.36! 31:0.47! 32:0.46! 33:0.74 34:0.74 35:0.90 36:0.97 37:0.71 38:0.50 39:0.42! 40:0.24! 41:0.52 42:0.64 43:0.78 44:0.86 45:0.53 46:0.05! 47:0.01! 48:0.13! 49:0.00! 50:0.00! 51:0.00! 52:0.00! 53:0.00!",
+            &[(0, 21_058), (226_400, 21_120)],
+            509_000,
+        ),
+    ];
+
+    /// A traced song's parts that don't agree, as `held` sorts them: (unsure, off).
+    fn traced(scores: &str, pieces: &[(u32, i32)], len_ms: u32) -> (Vec<usize>, Vec<usize>) {
+        let (mut unsure, mut off) = (Vec::new(), Vec::new());
+        for (k, word) in scores.split_whitespace().enumerate() {
+            let score: f32 = word.split_once(':').unwrap().1.trim_end_matches(['!', 'c']).parse().unwrap();
+            let agrees = !word.ends_with('!');
+            assert_eq!(agrees, score >= SAME, "{word}");
+            let to = (k as u32 + 1) * 10_000;
+            let lag = pieces.iter().rev().find(|(from, _)| *from < to).unwrap().1;
+            let inside = to as i64 + lag as i64 <= len_ms as i64;
+            if agrees {
+                continue;
+            }
+            if held(score, true, agrees, inside) { unsure.push(k) } else { off.push(k) }
+        }
+        (unsure, off)
+    }
+
+    #[test]
+    fn verses_under_another_vocal_are_unsure_and_film_stays_off() {
+        let [cowboys, gods_plan, runaway] = TRACED.map(|(_, scores, pieces, len)| traced(scores, pieces, len));
+        // Cowboys: its verses, the same beat under another vocal (0.31 to 0.48), are
+        // unsure, and its words lit there; what the video doesn't have (2, 5, and 6 to
+        // 8: 0.20 and under), and the tail past its end, stay off.
+        assert_eq!(cowboys.0, [1, 3, 4, 9, 11, 16, 17, 18, 20, 21, 25, 26, 27]);
+        assert_eq!(cowboys.1, [2, 5, 6, 7, 8, 28, 29, 30, 31]);
+        // God's Plan: 8, 14 and 15 (talk over the song, at its own place).
+        assert_eq!(gods_plan, (vec![8, 14, 15], vec![]));
+        // Runaway: its tail (46 to 53) and its film (0, 1, 22, 40) stay off.
+        assert_eq!(runaway.1, [0, 1, 22, 40, 46, 47, 48, 49, 50, 51, 52, 53]);
+        assert_eq!(runaway.0, [2, 4, 6, 11, 13, 14, 20, 21, 23, 28, 29, 30, 31, 32, 39]);
+        // As a picture: the words are lit over Cowboys' first verse, not over 60-90 s;
+        // and its sound stays the video's own, as it was.
+        let stretches = |parts: &[usize]| joined(&parts.iter().map(|&k| (k as u32 * 10_000, (k as u32 + 1) * 10_000)).collect::<Vec<_>>(), &[]);
+        let p = Picture { off: stretches(&cowboys.1), unsure: stretches(&cowboys.0), sure: 0, len_ms: 290_000, ..picture(TRACED[0].2.to_vec()) };
+        assert!(p.shows(15_000) && p.shows(45_000) && !p.shows(75_000) && !p.shows(300_000));
+        assert_eq!(p.song_at_checked(15_000 + 3_400, 323_500), SongPlace::At(15_000));
+        assert_eq!(p.song_at_checked(75_000 + 3_400, 323_500), SongPlace::Unplaced(UnplacedKind::Cut));
+        assert!(!p.clean());
+        let gp = Picture { unsure: stretches(&gods_plan.0), sure: 100, ..picture(vec![(0, 107_206)]) };
+        assert!(gp.shows(85_000) && gp.shows(150_000) && !gp.clean());
+    }
+
+    #[test]
+    fn a_part_partly_there_is_unsure_and_one_missing_is_off() {
+        // The record behind 3.4 s; part 3 with something else over it, part 7 not
+        // there at all, and the video ending a fifth into part 10.
+        let song = sound(1, 12 * PART);
+        let (over, other) = (sound(8, PART), sound(9, PART));
+        let mixed: Vec<f32> = (0..PART).map(|i| 0.6 * song[3 * PART + i] + 0.8 * over[i]).collect();
+        let video = [sound(5, 170), song[..3 * PART].to_vec(), mixed, song[4 * PART..7 * PART].to_vec(), other, song[8 * PART..10 * PART + PART / 5].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 3_400)], "{fit:?}");
+        let score = |k: usize| fit.scored[k].score;
+        assert!((HELD..SAME).contains(&score(3)) && fit.scored[3].held, "{fit:?}");
+        assert!(score(7) < HELD && !fit.scored[7].held, "{fit:?}");
+        // (Part 10, a fifth of it in the video, is no part held: the tail is off.)
+        assert!(!fit.scored[10].held && !fit.scored[10].agrees, "{fit:?}");
+        assert_eq!(fit.unsure, vec![(30_000, 40_000)], "{fit:?}");
+        assert_eq!(fit.off, vec![(70_000, 80_000), (100_000, 120_000)], "{fit:?}");
+        assert_eq!(fit.agreeing, 8, "{fit:?}");
+        assert!(fit.holds() && !fit.clean(), "{fit:?}");
+        assert!(part_scores(&fit.scored, &fit.pieces).contains(" 3:") && part_scores(&fit.scored, &fit.pieces).contains("? "));
+        // The words carry on over part 3 under the video's own sound, not over part 7.
+        let p = Picture { off: fit.off.clone(), unsure: fit.unsure.clone(), ..picture(fit.pieces.clone()) };
+        assert_eq!(p.song_at_checked(35_000 + 3_400, 120_000), SongPlace::At(35_000));
+        assert_eq!(p.song_at_checked(75_000 + 3_400, 120_000), SongPlace::Unplaced(UnplacedKind::Cut));
+    }
+
+    #[test]
+    fn unsure_stretches_round_trip_and_never_make_a_picture_clean() {
+        let p = Picture { off: vec![(280_000, 323_500)], unsure: vec![(10_000, 20_000), (30_000, 50_000)], ..picture(vec![(0, 3_400)]) };
+        let note = note_of("aud", Some(&p));
+        assert_eq!(note, "aud vid 0:3400 !280000-323500 ?10000-20000 ?30000-50000 sure=90 len=200000 cuts=2");
+        assert_eq!(noted(&note, "aud"), Some(Some(p.clone())));
+        // Marked: never compared again, so it doesn't loop.
+        assert!(due_again(&note, "aud").is_none());
+        // A bad stretch is a bad note, as with "!".
+        assert!(noted("aud vid 0:3400 ?10000 sure=90 len=200000 cuts=2", "aud").is_none());
+        // Unsure alone keeps the record's sound from a picture that would be clean
+        // without it.
+        let whole = picture(vec![(0, 3_400)]);
+        assert!(whole.clean());
+        let held = Picture { unsure: vec![(10_000, 20_000)], ..whole.clone() };
+        assert!(!held.clean() && held.shows(15_000));
+        let fit = Fit { pieces: vec![(0, 3_400)], parts: 10, agreeing: 9, off: Vec::new(), unsure: vec![(10_000, 20_000)], sure: 1.0, scored: Vec::new() };
+        assert!(fit.holds() && !fit.clean());
+        assert!(Fit { unsure: Vec::new(), ..fit }.clean());
+    }
+
     #[test]
     fn a_note_compared_again_gets_its_cut() {
         // The record, and its video with 34.2 s left out a minute in.
@@ -3817,10 +3991,10 @@ mod tests {
     fn the_intro_let_in_is_apart_from_the_nudge() {
         assert_eq!(NUDGE_MAX_MS, 3000);
         assert_eq!(LEAD_MS, 30_000);
-        assert!(clean(&[(0, 7_783)], &[], 1.0) && clean(&[(0, 29_500)], &[], 1.0) && clean(&[(0, -900)], &[], 1.0));
-        assert!(!clean(&[(0, 31_000)], &[], 1.0) && !clean(&[(0, -1_100)], &[], 1.0));
+        assert!(clean(&[(0, 7_783)], &[], &[], 1.0) && clean(&[(0, 29_500)], &[], &[], 1.0) && clean(&[(0, -900)], &[], &[], 1.0));
+        assert!(!clean(&[(0, 31_000)], &[], &[], 1.0) && !clean(&[(0, -1_100)], &[], &[], 1.0));
         // (Nor is anything else of it relaxed: a scene, a cut verse, a rough place.)
-        assert!(!clean(&[(0, 5_000), (60_000, 80_000)], &[], 1.0) && !clean(&[(0, 5_000)], &[(10_000, 20_000)], 1.0) && !clean(&[(0, 5_000)], &[], 0.5));
+        assert!(!clean(&[(0, 5_000), (60_000, 80_000)], &[], &[], 1.0) && !clean(&[(0, 5_000)], &[(10_000, 20_000)], &[], 1.0) && !clean(&[(0, 5_000)], &[], &[], 0.5));
         assert_eq!(Choice::default().nudged(10_000).nudge_ms, 3000);
         assert_eq!(Choice::default().nudged(-10_000).nudge_ms, -3000);
     }
@@ -3838,7 +4012,7 @@ mod tests {
 
     #[test]
     fn part_scores_are_one_line_of_numbers() {
-        let p = |score: f32, sounding: bool, agrees: bool, cut: bool| PartScore { score, sounding, agrees, cut };
+        let p = |score: f32, sounding: bool, agrees: bool, cut: bool| PartScore { score, sounding, agrees, cut, held: false };
         let scored = [p(0.824, true, true, false), p(0.415, true, false, false), p(0.0, false, false, false), p(0.3, true, false, true), p(0.61, true, true, true)];
         let line = part_scores(&scored, &[(0, 3400), (87_200, 3500), (262_800, -1700)]);
         assert_eq!(line, "parts: 0:0.82 1:0.41! 2:- 3:0.30c! 4:0.61c (lag ms per piece: 0@3400 87200@3500 262800@-1700)");
@@ -4077,7 +4251,7 @@ mod tests {
     /// carries on where the video's sound left it, the nudge counted both ways.
     #[test]
     fn a_switch_of_sound_carries_on_from_the_same_place() {
-        let picture = Picture { id: "v".into(), pieces: vec![(0, 12_000), (60_000, 15_000)], off: Vec::new(), sure: 100, len_ms: 240_000, own: false };
+        let picture = Picture { id: "v".into(), pieces: vec![(0, 12_000), (60_000, 15_000)], off: Vec::new(), unsure: Vec::new(), sure: 100, len_ms: 240_000, own: false };
         for nudge in [0, 150, -150, 2_000] {
             let choice = Choice { nudge_ms: nudge, sound: Sound::Auto };
             for song in [5_000u32, 30_000, 59_000, 61_000, 120_000] {

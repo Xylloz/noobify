@@ -5780,7 +5780,7 @@ mod tests {
         // while the video is watched, see `the_stream_gives_way_to_the_copy_only_while_watched`.)
         held(&mut engine);
         let uri = state.locked().current().unwrap().uri.clone();
-        let picture = crate::video::Picture { id: "x".into(), pieces: vec![(0, 0)], off: Vec::new(), sure: 100, len_ms: 0, own: true };
+        let picture = crate::video::Picture { id: "x".into(), pieces: vec![(0, 0)], off: Vec::new(), unsure: Vec::new(), sure: 100, len_ms: 0, own: true };
         engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri, voice: None, copy: false, from_video: true, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
         engine.take_over();
         assert!(engine.yt.is_some(), "the staged sound didn't take over");
@@ -5855,7 +5855,7 @@ mod tests {
     /// code the stream at 1:00 under a video with a 15 s intro went back to 0:45.)
     #[test]
     fn the_stream_gives_way_to_the_copy_at_the_same_place() {
-        let picture = crate::video::Picture { id: "vid".into(), pieces: vec![(0, 15_000)], off: Vec::new(), sure: 100, len_ms: 300_000, own: false };
+        let picture = crate::video::Picture { id: "vid".into(), pieces: vec![(0, 15_000)], off: Vec::new(), unsure: Vec::new(), sure: 100, len_ms: 300_000, own: false };
         let choice = crate::video::Choice::default();
         assert_eq!(live_on(false, false, &picture, choice, 60_000), 60_000);
         assert_eq!(live_on(true, true, &picture, choice, 60_000), 60_000);
@@ -5877,7 +5877,7 @@ mod tests {
         assert!(!crate::video::is_voicing());
         let uri = state.locked().current().unwrap().uri.clone();
         // Staged, and the video left before it was due: let go, nothing takes over.
-        let picture = crate::video::Picture { id: "vid".into(), pieces: vec![(0, 15_000)], off: Vec::new(), sure: 100, len_ms: 0, own: false };
+        let picture = crate::video::Picture { id: "vid".into(), pieces: vec![(0, 15_000)], off: Vec::new(), unsure: Vec::new(), sure: 100, len_ms: 0, own: false };
         engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri: uri.clone(), voice: None, copy: true, from_video: false, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
         let before = state.locked().revoices();
         engine.take_over();
