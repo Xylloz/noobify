@@ -4816,16 +4816,12 @@ impl App {
         const SWITCHES: f32 = NOW_SWITCHES;
         let top = Rect::from_min_max(pos2(top.left(), top.top() + SWITCHES), top.max);
         let has_words = has_words && !(theater && top.width() < 760.0);
-        // Narrow windows stack the cover above the lyrics instead of beside them.
-        let stacked = has_words && top.width() < 620.0;
         // (Tempo and key share the album's line, or take one of their own without it.)
         // Under the cover (no lyrics beside it) the text is centred, and a row can't be:
         // the album and the tempo each get their own line there from the first frame, not
         // only once the tempo is known (the album sat to the left until then).
         let own_line = !has_words;
         let fact_lines = own_line as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
-        #[allow(non_snake_case)]
-        let TEXT_H: f32 = now_text_h(theater, fact_lines);
         // Right-click the picture or the title for everything that can be done with it.
         let liked = self.is_liked(&t.uri);
         let mut song_pick = None;
@@ -4833,35 +4829,8 @@ impl App {
         // Theater gives it more: the share dragged to, and a fifth more of the width.
         let bump = if theater { 0.2 } else { 0.0 };
         let share = (self.video_share + bump).clamp(0.3, 0.8);
-        let side = if wide && !has_words {
-            ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width()).clamp(160.0, 3200.0)
-        } else if wide && stacked {
-            (top.height() * 0.34).clamp(70.0, 200.0) * 16.0 / 9.0
-        } else if wide {
-            ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width() * share).clamp(200.0, 2400.0)
-        } else if !has_words {
-            (top.height() - TEXT_H).min(top.width()).clamp(90.0, 460.0)
-        } else if stacked {
-            (top.height() * 0.34).clamp(70.0, 200.0)
-        } else {
-            (top.height() - TEXT_H).min(top.width() * 0.42).clamp(110.0, 520.0)
-        };
-
-        let art_h = if wide { side * 9.0 / 16.0 } else { side };
-
-        // Cover, title and artists.
-        // Beside the lyrics the cover starts at the top, so the switches sit on the top
-        // edge of the cover and lyrics.
-        let info = if has_words && !stacked {
-            // (Theater: level with the middle of the room, which the video now fills.)
-            let down = if theater { ((top.height() - art_h - TEXT_H) / 2.0).max(0.0) } else { 0.0 };
-            Rect::from_min_size(top.min + vec2(0.0, down), vec2(side, art_h + TEXT_H))
-        } else if stacked {
-            Rect::from_min_size(top.min, vec2(top.width(), art_h))
-        } else {
-            Rect::from_center_size(top.center(), vec2(top.width().min(side.max(420.0)), art_h + TEXT_H))
-        };
-        let art = if stacked { Rect::from_min_size(info.min, vec2(side, art_h)) } else { Rect::from_min_size(pos2(info.center().x - side / 2.0, info.top()), vec2(side, art_h)) };
+        // Where the picture, its words and the lyrics go (see `now_layout`).
+        let NowLayout { side, art, info, text, lyrics: words_area, stacked } = now_layout(top, wide, has_words, theater, share, fact_lines);
         // The switches always sit top right, in the room kept for them: the same place
         // in every layout, and while lyrics are being looked for.
         // (Never wider than the page: in a narrow one they stay inside its left edge.)
@@ -5046,7 +5015,6 @@ impl App {
             ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
         }
         let centred = !has_words;
-        let text = if stacked { Rect::from_min_max(pos2(art.right() + 16.0, art.top()), info.max) } else { Rect::from_min_max(pos2(info.left(), art.bottom() + 12.0), info.max) };
         let layout = if centred { Layout::top_down(Align::Center) } else { Layout::top_down(Align::Min) };
         let mut words_ui = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(layout));
         words_ui
@@ -5137,14 +5105,8 @@ impl App {
 
         // Lyrics, following the song when they are synced.
         if has_words {
-            // Beside the cover the lyrics start level with its top and end level with
-            // the bottom of its title, so the sung line (held in the middle) is level with
-            // the middle of the cover and its title.
-            let area = if stacked {
-                Rect::from_min_max(pos2(top.left(), info.bottom() + 14.0), top.max)
-            } else {
-                Rect::from_min_max(pos2(info.right() + 40.0, info.top()), pos2(top.right(), info.bottom()))
-            };
+            // (Beside the cover: level with its top and the bottom of its title.)
+            let area = words_area;
             // Between the video and the lyrics: a handle to give the video more or less
             // of the width. It holds where it's left.
             if wide && !stacked {
@@ -7504,6 +7466,72 @@ fn now_art_least(wide: bool, has_words: bool, stacked: bool) -> f32 {
 /// Theater the album and a line for each of `fact_lines`.
 fn now_text_h(theater: bool, fact_lines: usize) -> f32 {
     if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 }
+}
+
+/// Where Now Playing's boxes go (see `now_layout`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NowLayout {
+    /// The picture's width: the cover's side, or the video's width.
+    side: f32,
+    /// The cover or video.
+    art: Rect,
+    /// The picture and the words under it (beside it, stacked).
+    info: Rect,
+    /// The title, artist and the lines under them.
+    text: Rect,
+    /// The lyrics' column (nothing without lyrics).
+    lyrics: Rect,
+    /// A narrow page: the cover above the lyrics instead of beside them.
+    stacked: bool,
+}
+
+/// Where Now Playing puts its picture, the words under it and the lyrics in `top`,
+/// the room under the switches: a cover, or a video (`wide`), with or without lyrics
+/// (`has_words`), in Theater or not, the video taking `share` of the width beside
+/// lyrics, and `fact_lines` more lines under the album. Only the page's geometry goes
+/// in: the font can't change any of it.
+fn now_layout(top: Rect, wide: bool, has_words: bool, theater: bool, share: f32, fact_lines: usize) -> NowLayout {
+    // Narrow windows stack the cover above the lyrics instead of beside them.
+    let stacked = has_words && top.width() < 620.0;
+    let text_h = now_text_h(theater, fact_lines);
+    let side = if wide && !has_words {
+        ((top.height() - text_h) * 16.0 / 9.0).min(top.width()).clamp(160.0, 3200.0)
+    } else if wide && stacked {
+        (top.height() * 0.34).clamp(70.0, 200.0) * 16.0 / 9.0
+    } else if wide {
+        ((top.height() - text_h) * 16.0 / 9.0).min(top.width() * share).clamp(200.0, 2400.0)
+    } else if !has_words {
+        (top.height() - text_h).min(top.width()).clamp(90.0, 460.0)
+    } else if stacked {
+        (top.height() * 0.34).clamp(70.0, 200.0)
+    } else {
+        (top.height() - text_h).min(top.width() * 0.42).clamp(110.0, 520.0)
+    };
+    let art_h = if wide { side * 9.0 / 16.0 } else { side };
+    // Beside the lyrics the cover starts at the top, so the switches sit on the top
+    // edge of the cover and lyrics.
+    let info = if has_words && !stacked {
+        // (Theater: level with the middle of the room, which the video now fills.)
+        let down = if theater { ((top.height() - art_h - text_h) / 2.0).max(0.0) } else { 0.0 };
+        Rect::from_min_size(top.min + vec2(0.0, down), vec2(side, art_h + text_h))
+    } else if stacked {
+        Rect::from_min_size(top.min, vec2(top.width(), art_h))
+    } else {
+        Rect::from_center_size(top.center(), vec2(top.width().min(side.max(420.0)), art_h + text_h))
+    };
+    let art = if stacked { Rect::from_min_size(info.min, vec2(side, art_h)) } else { Rect::from_min_size(pos2(info.center().x - side / 2.0, info.top()), vec2(side, art_h)) };
+    let text = if stacked { Rect::from_min_max(pos2(art.right() + 16.0, art.top()), info.max) } else { Rect::from_min_max(pos2(info.left(), art.bottom() + 12.0), info.max) };
+    // Beside the cover the lyrics start level with its top and end level with the
+    // bottom of its title, so the sung line (held in the middle) is level with the
+    // middle of the cover and its title.
+    let lyrics = if !has_words {
+        Rect::NOTHING
+    } else if stacked {
+        Rect::from_min_max(pos2(top.left(), info.bottom() + 14.0), top.max)
+    } else {
+        Rect::from_min_max(pos2(info.right() + 40.0, info.top()), pos2(top.right(), info.bottom()))
+    };
+    NowLayout { side, art, info, text, lyrics, stacked }
 }
 
 /// Now Playing's visualiser, `tall`, along the bottom of `full` (see `now_full`).
@@ -11629,6 +11657,113 @@ fn now_playing_s_visualiser_gives_way_to_the_cover_and_its_words() {
     assert_eq!(now_viz_fit(full_h, false, 90.0, text_h), 97.0);
     // With less room still, it is left out rather than squeezed under its least.
     assert_eq!(now_viz_fit(290.0, false, 90.0, text_h), 0.0);
+}
+
+/// The room under Now Playing's switches in the usual window (1280 by 800, library
+/// folded, queue shut, visualiser on, beside lyrics): 1122 by 381 points.
+#[cfg(test)]
+fn usual_now_top() -> Rect {
+    let full = Rect::from_min_size(pos2(98.0, 68.0), vec2(1122.0, 588.0));
+    let viz = now_viz_height(full.height(), true);
+    Rect::from_min_max(pos2(full.left(), full.top() + NOW_SWITCHES), pos2(full.right(), full.bottom() - viz - NOW_VIZ_GAP))
+}
+
+/// In the usual window the cover and the video sit where they always have, to the
+/// point: beside the lyrics, a 297-point cover leaves the lyrics 785 points, and the
+/// video at half the width is held to 528 by the height and leaves them 554.
+#[cfg(test)]
+#[test]
+fn now_playing_s_usual_layout_is_where_it_always_was() {
+    let top = usual_now_top();
+    assert!((top.height() - 381.12).abs() < 1e-3, "{top:?}");
+    let text_h = now_text_h(false, 0);
+    let cover = now_layout(top, false, true, false, 0.5, 0);
+    let side = top.height() - text_h;
+    assert!((side - 297.12).abs() < 1e-3);
+    let info = Rect::from_min_size(top.min, vec2(side, side + text_h));
+    assert_eq!(
+        cover,
+        NowLayout {
+            side,
+            art: Rect::from_min_size(top.min, vec2(side, side)),
+            info,
+            text: Rect::from_min_max(pos2(top.left(), top.top() + side + 12.0), info.max),
+            lyrics: Rect::from_min_max(pos2(top.left() + side + 40.0, top.top()), pos2(top.right(), info.bottom())),
+            stacked: false,
+        }
+    );
+    assert!((cover.lyrics.width() - 784.88).abs() < 1e-2, "{}", cover.lyrics.width());
+    let video = now_layout(top, true, true, false, 0.5, 0);
+    let side = side * 16.0 / 9.0;
+    let info = Rect::from_min_size(top.min, vec2(side, side * 9.0 / 16.0 + text_h));
+    assert_eq!(
+        video,
+        NowLayout {
+            side,
+            art: Rect::from_min_size(top.min, vec2(side, side * 9.0 / 16.0)),
+            info,
+            text: Rect::from_min_max(pos2(top.left(), top.top() + side * 9.0 / 16.0 + 12.0), info.max),
+            lyrics: Rect::from_min_max(pos2(top.left() + side + 40.0, top.top()), pos2(top.right(), info.bottom())),
+            stacked: false,
+        }
+    );
+    assert!((video.side - 528.21).abs() < 1e-2 && (video.lyrics.width() - 553.79).abs() < 1e-2, "{video:?}");
+}
+
+/// However wide or tall the page, Now Playing's picture, its words and the lyrics
+/// stay inside it and clear of each other, a narrow page stacks them, and each kept to
+/// its least and most. (Where the room is shorter than the least picture and its words,
+/// which the visualiser gives way to keep, only the sizes are held.)
+#[cfg(test)]
+#[test]
+fn now_playing_s_layout_holds_on_any_page() {
+    let overlap = |a: Rect, b: Rect| (a.right().min(b.right()) - a.left().max(b.left())).max(0.0) * (a.bottom().min(b.bottom()) - a.top().max(b.top())).max(0.0);
+    let inside = |r: Rect, top: Rect| r.left() >= top.left() - 1e-3 && r.right() <= top.right() + 1e-3 && r.top() >= top.top() - 1e-3 && r.bottom() <= top.bottom() + 1e-3;
+    for w in (300..=2600).step_by(13) {
+        for h in (250..=1400).step_by(17) {
+            let top = Rect::from_min_size(pos2(40.0, 30.0), vec2(w as f32, h as f32));
+            for (wide, has_words, theater) in [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true), (true, true, true)] {
+                for fact_lines in 0..=3 {
+                    for share in [0.3, 0.5, 0.8] {
+                        let l = now_layout(top, wide, has_words, theater, share, fact_lines);
+                        let said = format!("{w}x{h} wide {wide} words {has_words} theater {theater} facts {fact_lines} share {share}: {l:?}");
+                        assert_eq!(l.stacked, has_words && top.width() < 620.0, "{said}");
+                        let (least, most) = match (wide, has_words, l.stacked) {
+                            (true, false, _) => (160.0, 3200.0),
+                            (true, true, true) => (70.0 * 16.0 / 9.0, 200.0 * 16.0 / 9.0),
+                            (true, true, false) => (200.0, 2400.0),
+                            (false, false, _) => (90.0, 460.0),
+                            (false, true, true) => (70.0, 200.0),
+                            (false, true, false) => (110.0, 520.0),
+                        };
+                        assert!(l.side >= least - 1e-3 && l.side <= most + 1e-3, "{said}");
+                        assert!((l.art.width() - l.side).abs() < 1e-3, "{said}");
+                        assert!((l.art.height() - if wide { l.side * 9.0 / 16.0 } else { l.side }).abs() < 1e-3, "{said}");
+                        // The picture, its words and the lyrics never overlap.
+                        assert!(overlap(l.art, l.text) < 1e-3, "{said}");
+                        if has_words {
+                            for r in [l.art, l.text, l.info] {
+                                assert!(overlap(r, l.lyrics) < 1e-3, "{said}");
+                            }
+                        } else {
+                            assert_eq!(l.lyrics, Rect::NOTHING, "{said}");
+                        }
+                        // (As before this test: a stacked video is sized by the page's height
+                        // alone, so in a page narrower than that it runs past the right edge.)
+                        let fits = top.height() >= now_art_least(wide, has_words, l.stacked) + now_text_h(theater, fact_lines) && !(l.stacked && wide && l.side > top.width());
+                        if fits {
+                            for r in [l.art, l.info, l.text] {
+                                assert!(inside(r, top), "{said}");
+                            }
+                            if has_words {
+                                assert!(inside(l.lyrics, top), "{said}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The party's head count is drawn only where it clears the menu button beside it.
