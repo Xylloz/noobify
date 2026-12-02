@@ -125,6 +125,15 @@ const LIVE: [&str; 18] = [
 ];
 const UNRELEASED: [&str; 13] = ["unreleased", "leak", "leaks", "leaked", "demo", "demos", "snippet", "snippets", "og", "vault", "rough mix", "v1", "v2"];
 const REMIX: [&str; 12] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash up"];
+/// Strict playlist-title markers for deriving session `Intent`: avoids false positives
+/// on generic studio playlist names like "Study Session", "Songs to Live By", "OG Hits",
+/// or "Workout Edit".
+const TITLE_UNRELEASED: [&str; 7] = ["unreleased", "leak", "leaks", "leaked", "vault", "snippets", "demos"];
+const TITLE_REMIX: [&str; 7] = ["remixes", "remix", "bootlegs", "bootleg", "flips", "mashups", "mashup"];
+const TITLE_LIVE: [&str; 6] = ["live sets", "live sessions", "tiny desk", "unplugged", "boiler room", "acoustic sessions"];
+/// Explicit non-catalog upload markers on YouTube titles that qualify for
+/// `"upload:underground"` without polluting it on every plain YouTube play.
+const UNDERGROUND_MARKERS: [&str; 5] = ["mixtape", "loosie", "b-side", "cypher", "throwaway"];
 
 /// The length of one song: a minute and a half to ten minutes (a live take, fifteen).
 const SHORTEST_MS: u32 = 90_000;
@@ -175,20 +184,22 @@ pub fn title_class(t: &Track) -> Option<UploadClass> {
 
 /// The `TasteModel.tags` key for a track's upload class, when it should record
 /// upload-class affinity:
-/// - Any YouTube or SoundCloud upload -> `"upload:live"`, `"upload:unreleased"`,
-///   `"upload:remix"`, or `"upload:underground"`.
-/// - Any `local:` track whose title clearly carries `LiveOrSession`,
-///   `UnreleasedOrDemo`, or `RemixOrFlip` markers -> its matching tag.
-/// - Plain studio records and plain local tracks -> `None`.
+/// - Explicitly marked YouTube/SoundCloud/local cuts -> `"upload:live"`,
+///   `"upload:unreleased"`, or `"upload:remix"`.
+/// - Plain SoundCloud tracks, or YouTube uploads with explicit non-catalog markers
+///   (`UNDERGROUND_MARKERS`) -> `"upload:underground"`.
+/// - Plain YouTube plays, plain studio records, and plain local tracks -> `None`.
 pub fn upload_class_tag(t: &Track) -> Option<&'static str> {
     let cls = title_class(t);
     if is_upload(t) {
-        return Some(match cls {
-            Some(UploadClass::LiveOrSession) => "upload:live",
-            Some(UploadClass::UnreleasedOrDemo) => "upload:unreleased",
-            Some(UploadClass::RemixOrFlip) => "upload:remix",
-            _ => "upload:underground",
-        });
+        return match cls {
+            Some(UploadClass::LiveOrSession) => Some("upload:live"),
+            Some(UploadClass::UnreleasedOrDemo) => Some("upload:unreleased"),
+            Some(UploadClass::RemixOrFlip) => Some("upload:remix"),
+            _ if crate::youtube::is_sound(&t.uri) => Some("upload:underground"),
+            _ if any_said(&format!(" {} ", t.name.to_lowercase()), &UNDERGROUND_MARKERS) => Some("upload:underground"),
+            _ => None,
+        };
     }
     if crate::local::is_local(&t.uri) {
         return match cls {
@@ -201,34 +212,37 @@ pub fn upload_class_tag(t: &Track) -> Option<&'static str> {
     None
 }
 
-/// Intent signaled by a playlist title or text label (`Unreleased` checked first so
-/// leak/vault labels aren't masked by generic words).
+/// Intent signaled by a playlist title using strict narrow phrases (`TITLE_*`),
+/// avoiding false positives on generic studio playlist names.
 fn intent_from_text(text: &str) -> Option<Intent> {
     if text.trim().is_empty() {
         return None;
     }
     let s = format!(" {} ", text.to_lowercase());
     let plain = s.replace("radio edit", " ");
-    if any_said(&s, &UNRELEASED) {
+    if any_said(&s, &TITLE_UNRELEASED) {
         Some(Intent::Unreleased)
-    } else if any_said(&plain, &REMIX) {
+    } else if any_said(&plain, &TITLE_REMIX) {
         Some(Intent::Remix)
-    } else if any_said(&s, &LIVE) {
+    } else if any_said(&s, &TITLE_LIVE) {
         Some(Intent::Live)
     } else {
         None
     }
 }
 
-/// Intent signaled by a single track (checking its title, plus unreleased markers on its
-/// album tag for local/vault cuts).
+/// Intent signaled by an upload or local track (never inferred from a single
+/// non-upload studio catalog record's song title).
 fn track_intent(t: &Track) -> Intent {
+    if !is_upload(t) && !crate::local::is_local(&t.uri) {
+        return Intent::Studio;
+    }
     match title_class(t) {
         Some(UploadClass::UnreleasedOrDemo) => Intent::Unreleased,
         Some(UploadClass::RemixOrFlip) => Intent::Remix,
         Some(UploadClass::LiveOrSession) => Intent::Live,
         _ => {
-            if !t.album.is_empty() && any_said(&format!(" {} ", t.album.to_lowercase()), &UNRELEASED) {
+            if !t.album.is_empty() && any_said(&format!(" {} ", t.album.to_lowercase()), &TITLE_UNRELEASED) {
                 Intent::Unreleased
             } else {
                 Intent::Studio
@@ -237,30 +251,44 @@ fn track_intent(t: &Track) -> Intent {
     }
 }
 
-/// Derives the session's upload `Intent` from the seed track and (when playing a
-/// playlist or Smart Shuffle queue) the active playlist's title and tracks.
-pub fn intent_for(seed: &Track, list_title: Option<&str>, list_tracks: &[Track]) -> Intent {
+/// Intent contribution of one track inside a multi-track playlist: uploads and local
+/// files use `track_intent`; studio catalog tracks only count when their title carries
+/// strict `TITLE_*` phrases (so generic studio tracks like "Live Forever" stay Studio).
+fn playlist_track_intent(t: &Track) -> Intent {
+    if is_upload(t) || crate::local::is_local(&t.uri) {
+        return track_intent(t);
+    }
+    intent_from_text(&t.name).unwrap_or(Intent::Studio)
+}
+
+/// Zero-clone iterator variant of `intent_for` for queue/state callers under lock.
+pub fn intent_for_iter<'a>(seed: &Track, list_title: Option<&str>, list_tracks: impl IntoIterator<Item = &'a Track>) -> Intent {
     if let Some(title) = list_title {
         if let Some(intent) = intent_from_text(title) {
             return intent;
         }
     }
-    if list_tracks.is_empty() {
-        return track_intent(seed);
-    }
-    if list_tracks.len() == 1 {
-        let only = track_intent(&list_tracks[0]);
-        return if only != Intent::Studio { only } else { track_intent(seed) };
-    }
-    let sample = list_tracks.len().min(60);
+    let mut sample = 0usize;
+    let mut first: Option<&'a Track> = None;
     let (mut unreleased, mut remix, mut live) = (0usize, 0usize, 0usize);
-    for t in list_tracks.iter().take(sample) {
-        match track_intent(t) {
+    for t in list_tracks.into_iter().take(60) {
+        if first.is_none() {
+            first = Some(t);
+        }
+        sample += 1;
+        match playlist_track_intent(t) {
             Intent::Unreleased => unreleased += 1,
             Intent::Remix => remix += 1,
             Intent::Live => live += 1,
             Intent::Studio => {}
         }
+    }
+    if sample == 0 {
+        return track_intent(seed);
+    }
+    if sample == 1 {
+        let only = first.map_or(Intent::Studio, track_intent);
+        return if only != Intent::Studio { only } else { track_intent(seed) };
     }
     let min_hits = if sample <= 2 { 1 } else { 2 };
     if unreleased >= min_hits && unreleased * 3 >= sample {
@@ -272,6 +300,12 @@ pub fn intent_for(seed: &Track, list_title: Option<&str>, list_tracks: &[Track])
     } else {
         Intent::Studio
     }
+}
+
+/// Derives the session's upload `Intent` from the seed track and (when playing a
+/// playlist or Smart Shuffle queue) the active playlist's title and tracks.
+pub fn intent_for(seed: &Track, list_title: Option<&str>, list_tracks: &[Track]) -> Intent {
+    intent_for_iter(seed, list_title, list_tracks.iter())
 }
 
 /// Whether an upload of `class` is allowed into a session with `intent` given the
@@ -1314,6 +1348,29 @@ mod tests {
         let mut mostly_studio: Vec<Track> = (0..8).map(|i| t(&format!("spotify:track:m{i}"), &format!("Track {i}"), "Ye", 200_000)).collect();
         mostly_studio.push(remix.clone());
         assert_eq!(intent_for(&remix, Some("Favorites"), &mostly_studio), Intent::Studio);
+
+        // Regression: generic playlist titles and studio catalog seeds must NEVER false-positive.
+        for generic in ["Study Session", "Songs to Live By", "OG Hits", "Workout Edit", "BBC Top 40", "Freestyle Friday", "VIP Lounge", "Dubstep Classics"] {
+            assert_eq!(intent_for(&studio, Some(generic), &[studio.clone()]), Intent::Studio, "generic title '{generic}' must stay Studio");
+        }
+        let live_forever = t("spotify:track:oasis1", "Live Forever", "Oasis", 276_000);
+        assert_eq!(intent_for(&live_forever, None, &[]), Intent::Studio, "studio seed 'Live Forever' must stay Studio");
+        let studio_remix_seed = t("spotify:track:rmx1", "Flashing Lights (Remix)", "Kanye West", 240_000);
+        assert_eq!(intent_for(&studio_remix_seed, None, &[]), Intent::Studio, "single studio catalog record must stay Studio");
+        let studio_demo_seed = t("deezer:demo1", "Song (Demo)", "Band", 200_000);
+        assert_eq!(intent_for(&studio_demo_seed, None, &[]), Intent::Studio, "single studio catalog demo must stay Studio");
+    }
+
+    #[test]
+    fn upload_class_tag_avoids_polluting_underground_on_plain_youtube_plays() {
+        let plain_yt = t("youtube:plainvid001", "Kanye West - Flashing Lights", "Kanye West", 237_000);
+        assert_eq!(upload_class_tag(&plain_yt), None, "plain YouTube play must not pollute upload:underground");
+        let sc_plain = t("soundcloud:sc99", "Night Drive", "IndieArtist", 210_000);
+        assert_eq!(upload_class_tag(&sc_plain), Some("upload:underground"));
+        let yt_throwaway = t("youtube:throwaway01", "Ye - Throwaway Cut", "vault", 190_000);
+        assert_eq!(upload_class_tag(&yt_throwaway), Some("upload:underground"));
+        let yt_leak = t("youtube:leakvid0001", "Ye - Can U Be (Unreleased)", "vault", 210_000);
+        assert_eq!(upload_class_tag(&yt_leak), Some("upload:unreleased"));
     }
 
     #[test]

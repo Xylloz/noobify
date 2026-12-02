@@ -61,6 +61,9 @@ pub struct Known {
     pub upload_class: Option<crate::blend::UploadClass>,
     /// Upload intent of the active playlist / session (`Studio` by default).
     pub intent: crate::blend::Intent,
+    /// True when >= 50% of the active playlist's tracks are themselves uploads (e.g. a
+    /// YouTube playlist), in which case Studio upload discounting is skipped.
+    pub list_upload_heavy: bool,
 }
 
 /// Heard within this long, a song isn't fully novel yet (seconds).
@@ -84,6 +87,7 @@ pub fn fit(k: &Known, now: u64) -> f32 {
     };
     let (upload_scale, intent_bonus) = if k.upload {
         match (k.intent, k.upload_class) {
+            (crate::blend::Intent::Studio, _) if k.list_upload_heavy => (1.0, 0.0),
             (crate::blend::Intent::Studio, _) => {
                 novelty = novelty.min(0.75);
                 (0.65, 0.0)
@@ -110,23 +114,40 @@ pub fn fit(k: &Known, now: u64) -> f32 {
     score * upload_scale * k.cooldown.unwrap_or(1.0)
 }
 
-/// Strips remix/flip marker words from an unbracketed title for duplicate detection.
-fn strip_remix_words(title: &str) -> String {
-    const WORDS: [&str; 12] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash"];
-    crate::lyrics::unbracketed(title)
-        .split_whitespace()
-        .filter(|w| {
-            let low: String = w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-            !WORDS.contains(&low.as_str())
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Strips trailing bracketed or separator-delimited remix suffixes and trailing
+/// remix/club marker words from a title for exact normalized title matching.
+fn strip_remix_suffix(title: &str) -> String {
+    const REMIX_WORDS: [&str; 13] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash", "up"];
+    const TRAILING_MODS: [&str; 16] = ["remix", "remixes", "edit", "edits", "flip", "flips", "bootleg", "bootlegs", "vip", "dub", "mashup", "mash", "up", "club", "extended", "dj"];
+    let mut base = crate::lyrics::unbracketed(title);
+    for sep in [" - ", " | ", " / "] {
+        if let Some((head, tail)) = base.rsplit_once(sep) {
+            let tail_has_remix = tail.split_whitespace().any(|w| {
+                let low: String = w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+                REMIX_WORDS.contains(&low.as_str())
+            });
+            if tail_has_remix && !head.trim().is_empty() {
+                base = head.trim().to_owned();
+                break;
+            }
+        }
+    }
+    let mut words: Vec<&str> = base.split_whitespace().collect();
+    while let Some(last) = words.last() {
+        let low: String = last.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        if TRAILING_MODS.contains(&low.as_str()) {
+            words.pop();
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
 }
 
-/// Whether `candidate` is a `RemixOrFlip` of a song already in the active playlist.
-/// Catches both bracketed remixes (`song_key`) and unbracketed SoundCloud flips
-/// (`search::one_song` and normalized whole-word artist+title matching).
-pub fn is_playlist_remix_dup(candidate: &Track, list_tracks: &[Track], songs: &std::collections::HashSet<(String, String)>) -> bool {
+/// Zero-clone iterator variant of `is_playlist_remix_dup`: matches ONLY by exact
+/// normalized `song_key` / title equality (after stripping bracket & trailing remix
+/// suffixes), never raw substring `.contains()` or fuzzy recording matching.
+pub fn is_playlist_remix_dup_iter<'a>(candidate: &Track, list_tracks: impl IntoIterator<Item = &'a Track>, songs: &std::collections::HashSet<(String, String)>) -> bool {
     if crate::blend::title_class(candidate) != Some(crate::blend::UploadClass::RemixOrFlip) {
         return false;
     }
@@ -135,8 +156,9 @@ pub fn is_playlist_remix_dup(candidate: &Track, list_tracks: &[Track], songs: &s
         return true;
     }
     let (cand_artist, cand_title, _) = crate::lyrics::wanted(candidate);
+    let stripped_title = strip_remix_suffix(&cand_title);
     let stripped = Track {
-        name: strip_remix_words(&cand_title),
+        name: stripped_title.clone(),
         artists: cand_artist.clone(),
         ..candidate.clone()
     };
@@ -144,20 +166,26 @@ pub fn is_playlist_remix_dup(candidate: &Track, list_tracks: &[Track], songs: &s
     if !sk.0.is_empty() && !sk.1.is_empty() && songs.contains(&sk) {
         return true;
     }
+    let stripped_norm = crate::lyrics::norm(&stripped_title);
+    if stripped_norm.is_empty() {
+        return false;
+    }
     let cand_all_norm = format!(" {} ", crate::lyrics::norm(&format!("{} {} {}", candidate.name, candidate.artists, cand_artist)));
-    let cand_title_norm = format!(" {} ", crate::lyrics::norm(&crate::lyrics::unbracketed(&cand_title)));
     let cand_by = crate::catalog::by(candidate);
-    list_tracks.iter().any(|l| {
-        if crate::search::one_song(l, candidate) || crate::search::one_song(l, &stripped) {
-            return true;
-        }
+    list_tracks.into_iter().any(|l| {
         let lk = song_key(l);
-        if lk.0.is_empty() || lk.1.len() < 3 {
+        if lk.0.is_empty() || lk.1.is_empty() {
             return false;
         }
         let artist_match = cand_all_norm.contains(&format!(" {} ", lk.0)) || crate::catalog::one_artist(&crate::catalog::by(l), &cand_by);
-        artist_match && cand_title_norm.contains(&format!(" {} ", lk.1))
+        artist_match && stripped_norm == lk.1
     })
+}
+
+/// Whether `candidate` is a `RemixOrFlip` of a song already in the active playlist.
+#[cfg(test)]
+pub fn is_playlist_remix_dup(candidate: &Track, list_tracks: &[Track], songs: &std::collections::HashSet<(String, String)>) -> bool {
+    is_playlist_remix_dup_iter(candidate, list_tracks.iter(), songs)
 }
 
 /// Derives a 7-family vector from cached Discogs styles/genres when `KNOWN_KINDS` is empty.
@@ -178,7 +206,7 @@ fn kinds_from_genres(t: &Track) -> Option<[f32; 7]> {
 /// `list` (boiled down as `artist_of`), by uri (see `fit`): from the listening log,
 /// cross-platform library, families of sound (or cached Discogs styles), and `TasteModel`.
 /// Nothing is asked of any service; read before the player's state is locked.
-pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, intent: crate::blend::Intent, now: u64) -> HashMap<String, f32> {
+pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, intent: crate::blend::Intent, list_upload_heavy: bool, now: u64) -> HashMap<String, f32> {
     if found.is_empty() {
         return HashMap::new();
     }
@@ -206,6 +234,7 @@ pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, intent: 
                 upload,
                 upload_class,
                 intent,
+                list_upload_heavy,
             };
             (t.uri.clone(), fit(&known, now))
         })
@@ -471,7 +500,7 @@ mod tests {
 
     #[test]
     fn fit_discounts_uploads_on_studio_and_welcomes_leaks_on_unreleased() {
-        let studio_record = Known { last: None, saved: false, like: 1.0, artist_score: 0.4, track_score: 0.0, cooldown: Some(1.0), upload: false, upload_class: None, intent: crate::blend::Intent::Studio };
+        let studio_record = Known { last: None, saved: false, like: 1.0, artist_score: 0.4, track_score: 0.0, cooldown: Some(1.0), upload: false, upload_class: None, intent: crate::blend::Intent::Studio, list_upload_heavy: false };
         let studio_related = Known { like: 0.5, artist_score: 0.0, ..studio_record.clone() };
         let sc_upload_studio = Known {
             upload: true,
@@ -481,6 +510,10 @@ mod tests {
         };
         assert!(fit(&studio_record, NOW) > fit(&sc_upload_studio, NOW), "studio record must outscore unheard upload on Studio");
         assert!(fit(&studio_related, NOW) > fit(&sc_upload_studio, NOW), "related studio record must outscore unheard upload by playlist artist on Studio");
+
+        // On an upload-heavy playlist (e.g. YouTube playlist), Studio upload discount is skipped.
+        let yt_playlist_upload = Known { list_upload_heavy: true, ..sc_upload_studio.clone() };
+        assert!((fit(&yt_playlist_upload, NOW) - fit(&studio_record, NOW)).abs() < 1e-5, "upload-heavy playlist skips Studio upload discount");
 
         // On Intent::Unreleased (e.g. Ye leaks playlist), UnreleasedOrDemo is welcomed first-class
         // and boosted above plain records and remixes.
@@ -503,13 +536,22 @@ mod tests {
     #[test]
     fn playlist_remix_dup_catches_bracketed_and_unbracketed_flips_without_false_positives() {
         let tr = |uri: &str, name: &str, artists: &str| Track { uri: uri.into(), name: name.into(), artists: artists.into(), ..Default::default() };
-        let list = vec![tr("spotify:track:1", "Flashing Lights", "Kanye West"), tr("spotify:track:2", "Nights", "Frank Ocean")];
+        let list = vec![
+            tr("spotify:track:1", "Flashing Lights", "Kanye West"),
+            tr("spotify:track:2", "Nights", "Frank Ocean"),
+            tr("spotify:track:3", "Love", "Kendrick Lamar"),
+        ];
         let songs: std::collections::HashSet<(String, String)> = list.iter().map(song_key).collect();
 
         // Bracketed and unbracketed remixes/flips of songs already in the playlist -> true.
         assert!(is_playlist_remix_dup(&tr("soundcloud:1", "Flashing Lights (Kaytranada Remix)", "Kanye West"), &list, &songs));
-        assert!(is_playlist_remix_dup(&tr("soundcloud:2", "Kanye West - Flashing Lights Kaytranada Flip", "Kaytranada"), &list, &songs));
+        assert!(is_playlist_remix_dup(&tr("soundcloud:2", "Kanye West - Flashing Lights - Kaytranada Flip", "Kaytranada"), &list, &songs));
         assert!(is_playlist_remix_dup(&tr("soundcloud:3", "Frank Ocean - Nights Club Bootleg", "DJ X"), &list, &songs));
+        assert!(is_playlist_remix_dup(&tr("soundcloud:7", "Love (Club Remix)", "Kendrick Lamar"), &list, &songs));
+
+        // Exact title equality: "Love Me (Club Remix)" must NOT falsely collide with playlist track "Love".
+        assert!(!is_playlist_remix_dup(&tr("soundcloud:8", "Love Me (Club Remix)", "Kendrick Lamar"), &list, &songs));
+        assert!(!is_playlist_remix_dup(&tr("soundcloud:9", "Love Me Club Remix", "Kendrick Lamar"), &list, &songs));
 
         // Different song by same artist, or same title by different artist, or non-remix -> false.
         assert!(!is_playlist_remix_dup(&tr("soundcloud:4", "Kanye West - Street Lights (Remix)", "DJ X"), &list, &songs));

@@ -2176,13 +2176,20 @@ mod tests {
         assert!(model.upload_class_score("upload:remix", now + 30) < -0.25);
         assert!((model.upload_class_score("upload:unreleased", now + 30) - unrel).abs() < 1e-4, "skipping remixes must not touch upload:unreleased");
 
-        // Plain studio records and plain local tracks do NOT touch any upload:* tag.
+        // Plain studio records, plain local tracks, and plain YouTube plays do NOT pollute upload:underground.
         let studio = song("spotify:track:s99", "Ye", "Flashing Lights", 237_000);
         let plain_local = song("local:plain1", "Ye", "Flashing Lights", 237_000);
+        let plain_yt = song("youtube:plainvid001", "Ye", "Flashing Lights", 237_000);
         model.record_playback(&studio, 237_000, LeaveReason::AutoEnd, Origin::Neutral, false, true, now + 40, &mut mood);
         model.record_playback(&plain_local, 237_000, LeaveReason::AutoEnd, Origin::Library, true, true, now + 50, &mut mood);
-        assert_eq!(model.upload_class_score("upload:underground", now + 50), 0.0);
-        assert_eq!(model.upload_class_score("upload:live", now + 50), 0.0);
+        model.record_playback(&plain_yt, 237_000, LeaveReason::AutoEnd, Origin::Neutral, false, true, now + 55, &mut mood);
+        assert_eq!(model.upload_class_score("upload:underground", now + 55), 0.0, "plain YouTube plays must not pollute upload:underground");
+        assert_eq!(model.upload_class_score("upload:live", now + 55), 0.0);
+
+        // Plain SoundCloud plays DO record upload:underground.
+        let sc_orig = song("soundcloud:orig1", "Indie", "Night Drive", 210_000);
+        model.record_playback(&sc_orig, 210_000, LeaveReason::AutoEnd, Origin::Neutral, false, true, now + 60, &mut mood);
+        assert!(model.upload_class_score("upload:underground", now + 60) > 0.10);
 
         // Decays smoothly over 45 days (positive half-life) and keeps schema version 3.
         let decayed = model.upload_class_score("upload:unreleased", now + 10 + 45 * DAY_SECS);

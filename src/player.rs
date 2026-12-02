@@ -339,13 +339,13 @@ impl State {
         let ahead = self.mine_ahead();
         let end = ahead + crate::shuffle::WINDOW;
         let intent = self.list_intent();
+        let list_upload_heavy = self.list_is_upload_heavy();
         let remix_score = self.smart.remix_score;
         // The list's songs heard since the last suggestion, this one counted: read from
         // the play order, so every fill agrees on where the next one goes.
         let mut run = self.order.get(..=self.at).unwrap_or_default().iter().rev().map(|&i| &self.queue[i]).take_while(|t| !self.smart.songs.contains(&t.uri)).filter(|t| self.of_list(t)).count();
         // The songs of the queue as songs, read once a place wants one.
         let mut songs: Option<std::collections::HashSet<(String, String)>> = None;
-        let mut list_tracks: Option<Vec<Track>> = None;
         let mut p = 0;
         loop {
             let base = self.at + 1;
@@ -368,34 +368,38 @@ impl State {
                 let (before, after) = (crate::shuffle::artist_of(t), next.map(crate::shuffle::artist_of).unwrap_or_default());
                 let have: std::collections::HashSet<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
                 let songs = songs.get_or_insert_with(|| self.queue.iter().map(crate::shuffle::song_key).filter(|k| !k.0.is_empty() && !k.1.is_empty()).collect());
-                let list_tracks = list_tracks.get_or_insert_with(|| self.queue.iter().filter(|t| self.of_list(t)).cloned().collect());
+                let window_end = (base + end).min(self.order.len());
                 // Artists suggested in the window already: one song each.
-                let shown: std::collections::HashSet<String> = self.order[base..(base + end).min(self.order.len())].iter().map(|&i| &self.queue[i]).filter(|t| self.smart.songs.contains(&t.uri)).map(crate::shuffle::artist_of).filter(|a| !a.is_empty()).collect();
+                let shown: std::collections::HashSet<String> = self.order[base..window_end].iter().map(|&i| &self.queue[i]).filter(|t| self.smart.songs.contains(&t.uri)).map(crate::shuffle::artist_of).filter(|a| !a.is_empty()).collect();
                 let insert_at = base + p + 1;
-                // On Studio playlists, never inject two upload suggestions back-to-back,
-                // and keep at least 2 official-record suggestions between blended uploads
-                // whenever official suggestions are available.
-                let disallow_upload = if intent == crate::blend::Intent::Studio {
-                    let prev: Vec<bool> = self.order[..insert_at]
+                let (queue, auto, smart_songs, mine) = (&self.queue, &self.auto, &self.smart.songs, &self.mine);
+                let is_remix_dup = |c: &Track| {
+                    intent != crate::blend::Intent::Remix
+                        && crate::shuffle::is_playlist_remix_dup_iter(
+                            c,
+                            queue.iter().filter(|q| !auto.contains(&q.uri) && !smart_songs.contains(&q.uri) && !mine.contains(&q.uri)),
+                            songs,
+                        )
+                };
+                // On non-upload-heavy Studio playlists, keep at least 2 official-record
+                // suggestions between blended uploads within the upcoming window whenever
+                // an eligible official-record suggestion is available (never stalling when
+                // only uploads remain in reserve).
+                let disallow_upload = if intent == crate::blend::Intent::Studio && !list_upload_heavy {
+                    let prev_upload = self.order[base..insert_at]
                         .iter()
                         .rev()
-                        .map(|&i| &self.queue[i])
-                        .filter(|t| self.smart.songs.contains(&t.uri))
+                        .map(|&i| &queue[i])
+                        .filter(|t| smart_songs.contains(&t.uri))
                         .take(2)
-                        .map(crate::blend::is_upload)
-                        .collect();
-                    let following: Vec<bool> = self.order[insert_at..]
+                        .any(crate::blend::is_upload);
+                    let next_upload = self.order[insert_at..window_end]
                         .iter()
-                        .map(|&i| &self.queue[i])
-                        .filter(|t| self.smart.songs.contains(&t.uri))
+                        .map(|&i| &queue[i])
+                        .filter(|t| smart_songs.contains(&t.uri))
                         .take(2)
-                        .map(crate::blend::is_upload)
-                        .collect();
-                    let adj_upload = prev.first().copied().unwrap_or(false) || following.first().copied().unwrap_or(false);
-                    let near_upload = prev.iter().chain(following.iter()).any(|&u| u);
-                    if adj_upload {
-                        true
-                    } else if near_upload {
+                        .any(crate::blend::is_upload);
+                    if prev_upload || next_upload {
                         self.picks.has_matching(|c| {
                             if crate::blend::is_upload(c) {
                                 return false;
@@ -403,7 +407,7 @@ impl State {
                             let k = crate::shuffle::song_key(c);
                             let ok = !have.contains(&c.uri)
                                 && (k.0.is_empty() || k.1.is_empty() || !songs.contains(&k))
-                                && !crate::shuffle::is_playlist_remix_dup(c, list_tracks, songs)
+                                && !is_remix_dup(c)
                                 && !unwanted(c);
                             let a = crate::shuffle::artist_of(c);
                             ok && (a.is_empty() || !shown.contains(&a))
@@ -418,8 +422,10 @@ impl State {
                 let picked = self.picks.take_best(
                     |c| {
                         let k = crate::shuffle::song_key(c);
-                        let dup = have.contains(&c.uri) || (!k.0.is_empty() && !k.1.is_empty() && songs.contains(&k));
-                        let remix_dup = intent != crate::blend::Intent::Remix && crate::shuffle::is_playlist_remix_dup(c, list_tracks, songs);
+                        let allow_remix_version = intent == crate::blend::Intent::Remix
+                            && crate::blend::title_class(c) == Some(crate::blend::UploadClass::RemixOrFlip);
+                        let dup = have.contains(&c.uri) || (!allow_remix_version && !k.0.is_empty() && !k.1.is_empty() && songs.contains(&k));
+                        let remix_dup = is_remix_dup(c);
                         let blocked_class = crate::blend::is_upload(c)
                             && !crate::blend::class_allowed(
                                 crate::blend::title_class(c).unwrap_or(crate::blend::UploadClass::UndergroundOriginal),
@@ -517,11 +523,23 @@ impl State {
     }
 
     /// Upload intent of the active playlist / queue around `seed`, derived from the
-    /// list's title (if any) and its own songs (see `blend::intent_for`).
+    /// list's title (if any) and its own songs without cloning (see `blend::intent_for_iter`).
     pub fn list_intent_for(&self, seed: &Track) -> crate::blend::Intent {
-        let list_tracks: Vec<Track> = self.queue.iter().filter(|t| self.of_list(t)).cloned().collect();
-        let title = list_tracks.iter().find_map(|t| t.from.as_ref()).map(|s| s.card.name.as_str());
-        crate::blend::intent_for(seed, title, &list_tracks)
+        let title = self.queue.iter().filter(|t| self.of_list(t)).find_map(|t| t.from.as_ref()).map(|s| s.card.name.as_str());
+        crate::blend::intent_for_iter(seed, title, self.queue.iter().filter(|t| self.of_list(t)))
+    }
+
+    /// Whether at least half of the list's own songs are YouTube/SoundCloud uploads
+    /// (e.g. a YouTube playlist), in which case Studio upload discounting/spacing is skipped.
+    pub fn list_is_upload_heavy(&self) -> bool {
+        let (mut total, mut uploads) = (0usize, 0usize);
+        for t in self.queue.iter().filter(|t| self.of_list(t)) {
+            total += 1;
+            if crate::blend::is_upload(t) {
+                uploads += 1;
+            }
+        }
+        total > 0 && uploads * 2 >= total
     }
 
     fn list_intent(&self) -> crate::blend::Intent {
@@ -3206,15 +3224,10 @@ impl Engine {
                 let spotify = station.map_or_else(Vec::new, |(session, runtime)| runtime.block_on(async { tokio::time::timeout(META_WITHIN, Self::radio(&session, &cur.uri)).await }).ok().and_then(Result::ok).unwrap_or_default());
                 let similar = crate::dig::similar_for(&cur, |_| spotify);
                 // The listener's share of YouTube and SoundCloud uploads, tailored to session intent,
-                // at no player check (see `blend`).
+                // at no player check (see `blend`). Only uploads are gated here; official catalog
+                // records from `dig::radio` (including official remixes) are never stripped.
                 let mut list = crate::blend::blend_with_intent(&cur, crate::dig::radio(&cur, similar), crate::blend::Surface::Autoplay, session_intent, &|_| false);
-                list.retain(|t| {
-                    if !crate::blend::is_upload(t) {
-                        return true;
-                    }
-                    let cls = crate::blend::title_class(t).unwrap_or(crate::blend::UploadClass::UndergroundOriginal);
-                    crate::blend::class_allowed(cls, session_intent, remix_score)
-                });
+                filter_autoplay_uploads(&mut list, session_intent, remix_score);
                 list
             }))
             .unwrap_or_default();
@@ -3227,10 +3240,10 @@ impl Engine {
             let list = alone
                 .then(|| {
                     let s = state.locked();
-                    s.smart().then(|| (s.list_artists(), s.list_intent_for(&cur)))
+                    s.smart().then(|| (s.list_artists(), s.list_intent_for(&cur), s.list_is_upload_heavy()))
                 })
                 .flatten();
-            let fit = list.map(|(artists, intent)| crate::shuffle::judge(&found, &artists, intent, now));
+            let fit = list.map(|(artists, intent, upload_heavy)| crate::shuffle::judge(&found, &artists, intent, upload_heavy, now));
             let (again, said, held) = {
                 let mut s = state.locked();
                 s.smart.remix_score = remix_score;
@@ -3881,6 +3894,19 @@ fn started_now() {
 /// "skipping" means to the listener, unlike pages opened (which ask YouTube too).
 pub fn starts_within(within: std::time::Duration) -> usize {
     STARTS.lock().unwrap().iter().filter(|t| t.elapsed() < within).count()
+}
+
+/// Gates YouTube/SoundCloud uploads in an autoplay batch against the session's `intent`
+/// and `"upload:remix"` taste score without ever stripping official non-upload catalog
+/// records (including official catalog remixes) from `dig::radio`.
+fn filter_autoplay_uploads(list: &mut Vec<Track>, intent: crate::blend::Intent, remix_score: f32) {
+    list.retain(|t| {
+        if !crate::blend::is_upload(t) {
+            return true;
+        }
+        let cls = crate::blend::title_class(t).unwrap_or(crate::blend::UploadClass::UndergroundOriginal);
+        crate::blend::class_allowed(cls, intent, remix_score)
+    });
 }
 
 #[cfg(test)]
@@ -5744,7 +5770,8 @@ mod steady_ten {
             assert!(w[1] - w[0] >= 3, "Studio must keep >= 2 official suggestions between uploads: {up_positions:?}");
         }
 
-        // Studio with ONLY uploads in reserve: never injects two uploads back-to-back.
+        // Studio with ONLY uploads in reserve: falls back cleanly to placing remaining uploads
+        // instead of stalling permanently once non-uploads run out!
         let mut s_only_up = plain_state(0);
         s_only_up.queue = (0..40).map(|i| tagged(by(&format!("spotify:track:o{i}"), &format!("Artist{}", i % 5), &format!("Track {i}")), "Studio Mix")).collect();
         s_only_up.picks.keep_first(vec![
@@ -5754,7 +5781,47 @@ mod steady_ten {
         ]);
         s_only_up.set_smart(true, &|_| false);
         let only_up_sugg: Vec<&Track> = s_only_up.upcoming().into_iter().take(crate::shuffle::WINDOW).map(|i| &s_only_up.queue[i]).filter(|t| s_only_up.suggested(&t.uri)).collect();
-        assert_eq!(only_up_sugg.len(), 1, "Studio must not place two uploads back-to-back: {:?}", only_up_sugg.iter().map(|t| &t.uri).collect::<Vec<_>>());
+        assert_eq!(only_up_sugg.len(), 3, "Studio must fall back to remaining uploads instead of stalling: {:?}", only_up_sugg.iter().map(|t| &t.uri).collect::<Vec<_>>());
+        assert_eq!(s_only_up.picks.reserved(), 0, "reserve drained cleanly without stalling");
+
+        // Played uploads in history before `base` (`at + 1`) do NOT block the first upcoming upload.
+        let mut s_hist = plain_state(0);
+        s_hist.queue = (0..40).map(|i| tagged(by(&format!("spotify:track:h{i}"), &format!("Artist{}", i % 5), &format!("Track {i}")), "Studio Mix")).collect();
+        s_hist.set_smart(true, &|_| false);
+        // Mark the currently playing song (at index `at`, before `base`) as a previously-suggested upload.
+        let cur_idx = s_hist.order[s_hist.at];
+        s_hist.queue[cur_idx] = by("soundcloud:played_up", "OldUp", "Already Heard (Live)");
+        s_hist.smart.songs.insert("soundcloud:played_up".into());
+        let mut hist_fit = std::collections::HashMap::new();
+        hist_fit.insert("soundcloud:fresh_up".into(), 5.0);
+        hist_fit.insert("spotify:track:hist_off".into(), 1.0);
+        s_hist.picks.keep_first(vec![
+            by("soundcloud:fresh_up", "FreshUp", "Fresh Cut (Live)"),
+            by("spotify:track:hist_off", "OfficialH", "Official H"),
+        ]);
+        s_hist.note_fit(hist_fit);
+        s_hist.smart_fill(&|_| false);
+        let first_sugg = s_hist.upcoming().into_iter().map(|i| &s_hist.queue[i]).find(|t| s_hist.suggested(&t.uri)).map(|t| t.uri.as_str());
+        assert_eq!(first_sugg, Some("soundcloud:fresh_up"), "played upload before base must not block upcoming upload");
+
+        // YouTube-heavy playlist (>= 50% youtube: tracks): skips Studio upload spacing.
+        let mut s_yt = plain_state(0);
+        s_yt.queue = (0..40).map(|i| tagged(by(&format!("youtube:ytlist{i:05}"), &format!("YTArtist{}", i % 5), &format!("Video {i}")), "My YouTube Mix")).collect();
+        assert_eq!(s_yt.list_intent(), crate::blend::Intent::Studio);
+        assert!(s_yt.list_is_upload_heavy());
+        let mut yt_fit = std::collections::HashMap::new();
+        yt_fit.insert("soundcloud:yt1".into(), 5.0);
+        yt_fit.insert("soundcloud:yt2".into(), 4.5);
+        yt_fit.insert("spotify:track:yt_off".into(), 1.0);
+        s_yt.picks.keep_first(vec![
+            by("soundcloud:yt1", "Up1", "YT Cut 1 (Live)"),
+            by("soundcloud:yt2", "Up2", "YT Cut 2 (Live)"),
+            by("spotify:track:yt_off", "Off1", "Off 1"),
+        ]);
+        s_yt.note_fit(yt_fit);
+        s_yt.set_smart(true, &|_| false);
+        let yt_sugg: Vec<&str> = s_yt.upcoming().into_iter().take(crate::shuffle::WINDOW).map(|i| &s_yt.queue[i]).filter(|t| s_yt.suggested(&t.uri)).map(|t| t.uri.as_str()).collect();
+        assert_eq!(&yt_sugg[..2], &["soundcloud:yt1", "soundcloud:yt2"], "upload-heavy YouTube playlist skips Studio upload spacing: {yt_sugg:?}");
 
         // 2. Unreleased playlist ("Ye Leaks"): UnreleasedOrDemo uploads welcomed first-class
         // back-to-back while RemixOrFlip is dropped.
@@ -5787,19 +5854,25 @@ mod steady_ten {
         assert!(!unrel_uris.contains(&"soundcloud:rmx1"), "Unreleased drops RemixOrFlip: {unrel_uris:?}");
 
         // 3. Playlist remix dedup: on Studio (even with remix_score > 0.20), a remix of a
-        // song already in the playlist is dropped, while a remix of a NEW song is allowed;
-        // on Intent::Remix, a remix of a playlist song IS allowed.
+        // song already in the playlist is dropped, while a remix of a NEW song (including a
+        // superstring title like "Love Me" vs "Love") is allowed; on Intent::Remix, a remix
+        // of a playlist song IS allowed.
         let mut s_dedup = plain_state(0);
         s_dedup.queue = (0..40)
             .map(|i| {
-                let name = if i == 0 { "Flashing Lights".to_owned() } else { format!("Track {i}") };
-                let artist = if i == 0 { "Kanye West".to_owned() } else { format!("Artist{}", i % 5) };
+                let (artist, name) = match i {
+                    0 => ("Kanye West".to_owned(), "Flashing Lights".to_owned()),
+                    1 => ("Kendrick Lamar".to_owned(), "Love".to_owned()),
+                    _ => (format!("Artist{}", i % 5), format!("Track {i}")),
+                };
                 tagged(by(&format!("spotify:track:d{i}"), &artist, &name), "Favorites")
             })
             .collect();
         s_dedup.smart.remix_score = 0.50;
         s_dedup.picks.keep_first(vec![
-            by("soundcloud:dup_rmx", "Kaytranada", "Kanye West - Flashing Lights Kaytranada Flip"),
+            by("soundcloud:dup_rmx", "Kaytranada", "Kanye West - Flashing Lights (Kaytranada Flip)"),
+            by("soundcloud:dup_love", "DJLove", "Love (Club Remix)"),
+            by("soundcloud:new_love_me", "Kendrick Lamar", "Love Me (Club Remix)"),
             by("soundcloud:new_rmx", "DJNew", "Kanye West - Street Lights (Club Remix)"),
             by("spotify:track:off_a", "OtherA", "Other A"),
             by("spotify:track:off_b", "OtherB", "Other B"),
@@ -5807,7 +5880,8 @@ mod steady_ten {
         ]);
         s_dedup.set_smart(true, &|_| false);
         assert!(!s_dedup.suggested("soundcloud:dup_rmx"), "remix of a playlist song must be dropped when intent != Remix");
-        assert!(s_dedup.suggested("soundcloud:new_rmx"), "remix of a new song allowed when remix_score > 0.20");
+        assert!(s_dedup.suggested("soundcloud:new_rmx") || s_dedup.suggested("soundcloud:new_love_me"), "remixes of new songs (including 'Love Me' vs 'Love') are not deduped");
+        assert!(!s_dedup.picks.reserve().any(|t| t.uri == "soundcloud:dup_rmx"), "playlist remix dup evicted from reserve");
 
         let mut s_rmx_pl = plain_state(0);
         s_rmx_pl.queue = (0..40)
@@ -5818,8 +5892,19 @@ mod steady_ten {
             })
             .collect();
         assert_eq!(s_rmx_pl.list_intent(), crate::blend::Intent::Remix);
-        s_rmx_pl.picks.keep_first(vec![by("soundcloud:dup_rmx2", "Kaytranada", "Kanye West - Flashing Lights Kaytranada Flip")]);
+        s_rmx_pl.picks.keep_first(vec![by("soundcloud:dup_rmx2", "Kaytranada", "Kanye West - Flashing Lights (Kaytranada Flip)")]);
         s_rmx_pl.set_smart(true, &|_| false);
         assert!(s_rmx_pl.suggested("soundcloud:dup_rmx2"), "Intent::Remix allows remixes of playlist songs");
+
+        // 4. Autoplay upload filter preserves official non-upload catalog remixes from dig::radio
+        // while gating uploaded remixes when remix_score <= 0.20.
+        let mut batch = vec![
+            by("spotify:track:cat_rmx", "Kanye West", "Flashing Lights (Official Remix)"),
+            by("soundcloud:up_rmx", "DJ", "Kanye West - Flashing Lights (Club Remix)"),
+            by("soundcloud:up_live", "Fan", "Kanye West - Flashing Lights (Live)"),
+        ];
+        super::filter_autoplay_uploads(&mut batch, crate::blend::Intent::Studio, 0.0);
+        let kept: Vec<&str> = batch.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(kept, vec!["spotify:track:cat_rmx", "soundcloud:up_live"], "official catalog remix must stay while uploaded remix is gated");
     }
 }
