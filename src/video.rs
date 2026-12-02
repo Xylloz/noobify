@@ -956,7 +956,8 @@ fn fetch_sound(id: &str) -> Result<Option<Vec<f32>>, ()> {
 /// (Notes from before the places were settled to the ms, without "sure=", and the
 /// older "-" and "--" for none, were lined up against YouTube's HLS sound, a tenth of
 /// a second late, and only by the 20 ms outline: they are asked again.)
-/// "cuts=1" marks a note made since `line_up` tells a cut (see `due_again`).
+/// "cuts=1" marks a note made since `line_up` tells a cut, "cuts=2" one made since
+/// a scene has to land and a small rise is no scene (see `due_again`).
 fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
     let mut words = note.split_whitespace();
     if words.next()? != from {
@@ -991,23 +992,36 @@ fn note_of(from: &str, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => {
             let words = p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).chain(p.off.iter().map(|(from, to)| format!("!{from}-{to}")));
-            format!("{from} {} {} sure={} len={} cuts=1", p.id, words.collect::<Vec<_>>().join(" "), p.sure, p.len_ms)
+            format!("{from} {} {} sure={} len={} cuts=2", p.id, words.collect::<Vec<_>>().join(" "), p.sure, p.len_ms)
         }
         None => format!("{from} none"),
     }
 }
 
-/// The picture of a note whose video is compared with its song once more: one made
-/// before `line_up` could tell a cut (no "cuts=" in it) that has ten seconds or more
-/// of the song the video was found not to have. A video that cuts a verse was noted
-/// so, in one piece, with everything after the cut taken for missing. Every other
-/// note stays as it is: "none", a video with nothing missing, and any note already
-/// marked, whatever it says.
+/// The picture of a note whose video is compared with its song once more:
+/// - one made before `line_up` could tell a cut (no "cuts=" in it) that has ten
+///   seconds or more of the song the video was found not to have. A video that cuts
+///   a verse was noted so, in one piece, with everything after the cut taken for
+///   missing;
+/// - one made before a scene had to land ("cuts=1") with a stretch missing that
+///   starts on a part's edge (whole ten-second parts that didn't agree, not a cut
+///   told to a fifth of a second) where the video still plays: a scene on one part
+///   alike two bars on may have put the parts around it out of place. Not the tail
+///   past the video's end.
+///
+/// Every other note stays as it is: "none", a video with nothing missing, and any
+/// note marked "cuts=2" or later, whatever it says.
 fn due_again(note: &str, from: &str) -> Option<Picture> {
-    if note.split_whitespace().any(|word| word.starts_with("cuts=")) {
-        return None;
-    }
-    noted(note, from)?.filter(|p| p.off.iter().any(|(from, to)| to.saturating_sub(*from) >= 10_000))
+    let marked = note.split_whitespace().find_map(|word| word.strip_prefix("cuts="));
+    let picture = noted(note, from)??;
+    let due = match marked {
+        None => picture.off.iter().any(|(from, to)| to.saturating_sub(*from) >= 10_000),
+        // (The first ten seconds of it lie inside the video, as far as its length is
+        // known.)
+        Some("1") => picture.off.iter().any(|&(from, _)| from % 10_000 == 0 && picture.len_ms > 0 && picture.at(from).saturating_add(10_000) <= picture.len_ms),
+        Some(_) => false,
+    };
+    due.then_some(picture)
 }
 
 /// Whether a note that is `due_again` is looked at again now: only for the song
@@ -1987,7 +2001,7 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
                     return Found::Unsure;
                 };
                 AGAIN.keep(&from, ());
-                say(format!("{}: noted before a cut could be told, compared again", old.id));
+                say(format!("{}: noted by an older line-up, compared again", old.id));
                 let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
                 if let Some(found) = compared_again(&old, &song, &mut sound_of, say) {
                     let _ = crate::config::save(&note, note_of(&from, Some(&found)));
@@ -2012,7 +2026,7 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
         let old = due_again(&read, &from).filter(|_| looks_again(spend, SHOWING.load(Ordering::Relaxed), crate::youtube::checks_left_for(Spend::Listed)) && AGAIN.get(&from).is_none());
         if let Some(old) = old {
             AGAIN.keep(&from, ());
-            say(format!("{}: noted before a cut could be told, compared again", old.id));
+            say(format!("{}: noted by an older line-up, compared again", old.id));
             let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
             if let Some(found) = compared_again(&old, &song, &mut sound_of, say) {
                 let _ = crate::config::save(&note, note_of(&from, Some(&found)));
@@ -3314,7 +3328,7 @@ mod tests {
     fn a_note_keeps_the_stretches_the_video_does_not_have() {
         let p = Picture { off: vec![(60_000, 80_000)], ..picture(vec![(0, 25_280), (120_000, 40_300)]) };
         let note = note_of("aud", Some(&p));
-        assert_eq!(note, "aud vid 0:25280 120000:40300 !60000-80000 sure=90 len=200000 cuts=1");
+        assert_eq!(note, "aud vid 0:25280 120000:40300 !60000-80000 sure=90 len=200000 cuts=2");
         let back = noted(&note, "aud").unwrap().unwrap();
         assert_eq!(back, p);
         assert!(back_shows(&note, 59_999) && !back_shows(&note, 60_000) && back_shows(&note, 80_000));
@@ -3589,7 +3603,7 @@ mod tests {
         assert_eq!(due_again(old, "aud").map(|p| p.id), Some("vid".to_owned()));
         // Once compared it is marked, and never due again, whatever it says.
         let marked = note_of("aud", noted(old, "aud").unwrap().as_ref());
-        assert!(marked.ends_with(" cuts=1") && due_again(&marked, "aud").is_none());
+        assert!(marked.ends_with(" cuts=2") && due_again(&marked, "aud").is_none());
         assert_eq!(noted(&marked, "aud"), noted(old, "aud"));
         // Every other note stays as it is: nothing missing, a short stretch, none,
         // one for other audio, one from before the places were settled.
@@ -3601,6 +3615,40 @@ mod tests {
         let playing = Spend::Playing("spotify:track:x");
         assert!(looks_again(playing, true, 1));
         assert!(!looks_again(playing, true, 0) && !looks_again(playing, false, 40) && !looks_again(Spend::Listed, true, 40));
+    }
+
+    #[test]
+    fn a_note_from_before_scenes_landed_is_compared_again_once() {
+        // Cowboys as noted (cuts=1): whole parts off on the ten-second grid inside the
+        // video, a scene two bars on, cuts back, and the tail past the video's end.
+        let cowboys = "aud vid 0:3400 87200:3500 164800:8900 212100:3600 262800:-1700 !10000-100000 !110000-120000 !160000-190000 !200000-210000 !212100-217400 !250000-323500 sure=0 len=290000 cuts=1";
+        let p = due_again(cowboys, "aud").expect("grid stretches inside the video");
+        assert_eq!((p.id.as_str(), p.pieces.len(), p.off.len()), ("vid", 5, 6));
+        // Runaway's: two pieces, grid stretches between them.
+        assert!(due_again("aud vid 0:20941 197800:21008 !0-30000 !80000-120000 !460000-548000 sure=17 len=509000 cuts=1", "aud").is_some());
+        // A clean one (nothing off), and one whose only stretches are cuts told to a
+        // fifth of a second, or the tail past the video's end: never looked at again.
+        for note in [
+            "aud vid 0:6729 sure=83 len=200000 cuts=1",
+            "aud vid 0:10822 198160:-24546 !162792-198160 !300000-339060 sure=83 len=280000 cuts=1",
+            "aud vid 0:10822 !162792-198160 sure=83 len=290000 cuts=1",
+            // (The tail on the grid, but its first ten seconds past the video's end.)
+            "aud vid 0:5000 !190000-230000 sure=50 len=200000 cuts=1",
+            // (Its length not known: where the video ends can't be told.)
+            "aud vid 0:5000 !40000-50000 sure=50 len=0 cuts=1",
+            "aud none",
+            "other vid 0:3400 !10000-100000 sure=0 len=290000 cuts=1",
+        ] {
+            assert!(due_again(note, "aud").is_none(), "{note}");
+        }
+        // Compared again, it is noted "cuts=2", and never due again, whatever it says.
+        let marked = note_of("aud", Some(&p));
+        assert!(marked.ends_with(" cuts=2") && due_again(&marked, "aud").is_none(), "{marked}");
+        assert_eq!(noted(&marked, "aud"), noted(cowboys, "aud"));
+        assert!(due_again("aud vid 0:3400 !10000-100000 sure=0 len=290000 cuts=3", "aud").is_none());
+        // A note without "cuts=" is as before: due with ten seconds or more off.
+        assert!(due_again("aud vid 0:14000 !60000-339000 sure=90 len=305000", "aud").is_some());
+        assert!(due_again("aud vid 0:14000 !60000-69999 sure=90 len=305000", "aud").is_none());
     }
 
     #[test]
