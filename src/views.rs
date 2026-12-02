@@ -4607,11 +4607,11 @@ impl App {
         let room = ctx.content_rect().size();
         let width = modal_width(room.x, 40.0, 300.0, 460.0);
         let offline = crate::net::working_offline();
-        let sent = matches!(d.outcome, Some(Ok(())));
+        let sent = d.sent();
+        // (Nothing changes while it's being sent, or once it's gone.)
+        let locked = d.locked();
         let body = d.body();
         let (mut send, mut close, mut copy, mut want_close) = (false, false, false, false);
-        let warn_id = egui::Id::unique("feedback-unsent");
-        let warn = ctx.data(|m| m.get_temp::<bool>(warn_id)).unwrap_or(false);
         let shown = centered_modal(ctx, "feedback", |ui| {
             ui.set_width(width);
             ui.horizontal(|ui| {
@@ -4627,7 +4627,9 @@ impl App {
             ui.add_space(12.0);
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 200.0).max(220.0)).show(ui, |ui| {
                 let now = Category::ALL.iter().position(|c| *c == d.category).unwrap_or(0);
-                if let Some(at) = crate::settings::segmented(ui, &Category::ALL.map(Category::label), now) {
+                if let Some(at) = crate::settings::segmented(ui, &Category::ALL.map(Category::label), now)
+                    && !locked
+                {
                     d.category = Category::ALL[at];
                 }
                 ui.add_space(12.0);
@@ -4644,19 +4646,29 @@ impl App {
                         Category::Feature => "What would you like noobify to do?",
                         Category::Feedback => "What's on your mind?",
                     };
-                    let busy = d.sending();
-                    ui.add(egui::TextEdit::multiline(&mut d.message).hint_text(hint).desired_rows(5).desired_width(f32::INFINITY).char_limit(MESSAGE_MAX).margin(margin).interactive(!busy));
+                    let message = ui.add(egui::TextEdit::multiline(&mut d.message).hint_text(hint).desired_rows(5).desired_width(f32::INFINITY).char_limit(MESSAGE_MAX).margin(margin).interactive(!locked));
+                    // The keys go to the message from the start (Space types, not pauses).
+                    if d.just_opened {
+                        if message.has_focus() || locked {
+                            d.just_opened = false;
+                        } else {
+                            message.request_focus();
+                        }
+                    }
                     let count = chars(&d.message);
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         ui.label(RichText::new(format!("{count} / {MESSAGE_MAX}")).size(11.5).color(if count >= MESSAGE_MAX { p.accent2 } else { p.dim }));
                     });
                     ui.add_space(6.0);
-                    ui.add(egui::TextEdit::singleline(&mut d.contact).hint_text("Discord handle or email (optional, if you'd like a reply)").desired_width(f32::INFINITY).char_limit(CONTACT_MAX).margin(margin).interactive(!busy));
+                    let contact = ui.add(egui::TextEdit::singleline(&mut d.contact).hint_text("Discord handle or email (optional, if you'd like a reply)").desired_width(f32::INFINITY).char_limit(CONTACT_MAX).margin(margin).interactive(!locked));
+                    if message.changed() || contact.changed() {
+                        d.edited();
+                    }
                 });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    if crate::settings::switch(ui, d.include) && !d.sending() {
+                    if crate::settings::switch(ui, d.include) && !locked {
                         d.include = !d.include;
                     }
                     ui.add(Label::new(RichText::new("Include technical details (version, Windows build, recent error)").size(12.5).color(p.text)).wrap());
@@ -4680,20 +4692,28 @@ impl App {
                 (Some(Err(e)), _) => Some((e.words(), theme::danger())),
                 _ if offline => Some((crate::feedback::Failure::Offline.words(), p.dim)),
                 (None, Err(e)) if *e != Problem::Empty => Some((e.words(), p.accent2)),
-                _ if warn => Some(("Not sent yet \u{2014} Send it, copy it, or Cancel to let it go.".to_owned(), p.accent2)),
                 _ => None,
             };
             if let Some((words, color)) = said {
                 ui.add_space(10.0);
                 ui.add(Label::new(RichText::new(words).size(12.5).color(color)).wrap());
             }
+            // Closing asked for with a message not sent: said on a line of its own, under
+            // whatever else is said.
+            if d.warning() {
+                ui.add_space(6.0);
+                ui.add(Label::new(RichText::new("Not sent yet \u{2014} Send it, copy it, or Cancel to let it go.").size(12.5).color(p.accent2)).wrap());
+            }
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                // Not sent: what was written can be kept.
-                let kept = !sent && !d.message.trim().is_empty() && (offline || matches!(d.outcome, Some(Err(_))));
-                if kept {
-                    copy = pill(ui, "Copy report", false, "Copy all of it, to send another way");
+                // Written and not sent: it can be kept, whatever happens to the form.
+                if d.copyable() {
+                    let just = d.copied.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+                    copy = pill(ui, if just { "Copied" } else { "Copy report" }, false, "Copy all of it, to send another way");
+                    if just {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if sent {
@@ -4702,23 +4722,24 @@ impl App {
                     }
                     let ready = body.is_ok() && !offline && !d.sending();
                     let why_not = if offline {
-                        "Turn off Work offline to send"
+                        "Turn off Work offline to send".to_owned()
                     } else if d.sending() {
-                        "Sending\u{2026}"
+                        "Sending\u{2026}".to_owned()
                     } else {
-                        "Write a message first"
+                        body.as_ref().err().map_or_else(String::new, |e| e.words())
                     };
                     let label = if d.sending() { "Sending\u{2026}" } else { "Send" };
-                    send = pill_enabled(ui, label, true, ready, "Send it to noobify's developer", why_not).clicked() && ready;
+                    send = pill_enabled(ui, label, true, ready, "Send it to noobify's developer", &why_not).clicked() && ready;
                     close |= pill(ui, "Cancel", false, "Close without sending");
                 });
             });
         });
         if copy {
             ctx.copy_text(d.copy_text());
+            d.copied = Some(std::time::Instant::now());
         }
         if send {
-            ctx.data_mut(|m| m.remove_temp::<bool>(warn_id));
+            d.warned = false;
             let wake = ctx.clone();
             d.send(move || wake.request_repaint());
         }
@@ -4732,11 +4753,10 @@ impl App {
             if sent || d.message.trim().is_empty() {
                 close = true;
             } else {
-                ctx.data_mut(|m| m.insert_temp(warn_id, true));
+                d.warned = true;
             }
         }
         if close {
-            ctx.data_mut(|m| m.remove_temp::<bool>(warn_id));
             self.feedback = None;
         }
     }

@@ -274,7 +274,9 @@ pub fn diagnostics(f: &Facts) -> String {
         // One line, and no secret noobify knows of (`secrets::redacted`).
         let line = crate::secrets::redacted(&error.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | "));
         text.push_str("\nLast error: ");
-        text.push_str(&clamp(&line, ERROR_MAX));
+        // Scrubbed before it's cut: a token cut short at the cut would be too short to
+        // be known for one afterwards.
+        text.push_str(&clamp(&scrub(&line), ERROR_MAX));
     }
     clamp(scrub(&text).trim(), DIAGNOSTICS_MAX)
 }
@@ -379,7 +381,8 @@ fn send_with(url: &str, body: &str, working_offline: bool) -> Result<(), Failure
     if !url.starts_with("https://") && !local {
         return Err(Failure::Unreachable);
     }
-    let agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(PATIENCE)).http_status_as_error(false).https_only(!local));
+    // (No redirects: a 307 or 308 would send the report again, to wherever it pointed.)
+    let agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(PATIENCE)).max_redirects(0).http_status_as_error(false).https_only(!local));
     let answer = agent.post(url).header("User-Agent", crate::update::USER_AGENT).header("Content-Type", "application/json").send(body.as_bytes());
     let mut answer = match answer {
         Ok(answer) => answer,
@@ -416,6 +419,13 @@ pub struct Draft {
     pending: Option<Pending>,
     /// What the last Send came to: Ok once sent.
     pub outcome: Option<Result<(), Failure>>,
+    /// Closing was asked for with a message written and not sent: said until the
+    /// message is sent or emptied.
+    pub warned: bool,
+    /// When "Copy report" was last clicked, to say "Copied" for a moment.
+    pub copied: Option<std::time::Instant>,
+    /// Just opened: the message box takes the keys (so Space types, not pauses).
+    pub just_opened: bool,
 }
 
 impl Draft {
@@ -434,7 +444,41 @@ impl Draft {
             diagnostics: diagnostics(facts),
             pending: None,
             outcome: None,
+            warned: false,
+            copied: None,
+            just_opened: true,
         }
+    }
+
+    pub fn sent(&self) -> bool {
+        matches!(self.outcome, Some(Ok(())))
+    }
+
+    /// Nothing can be changed while it's being sent, or once it's gone.
+    pub fn locked(&self) -> bool {
+        self.sending() || self.sent()
+    }
+
+    /// The message or contact was changed: what a failed Send said is old news.
+    pub fn edited(&mut self) {
+        if matches!(self.outcome, Some(Err(_))) {
+            self.outcome = None;
+        }
+        self.copied = None;
+        if self.message.trim().is_empty() {
+            self.warned = false;
+        }
+    }
+
+    /// Whether "Not sent yet" is said: closing was asked for, and there is still an
+    /// unsent message.
+    pub fn warning(&self) -> bool {
+        self.warned && !self.sent() && !self.message.trim().is_empty()
+    }
+
+    /// Whether "Copy report" is offered: a message written and not sent.
+    pub fn copyable(&self) -> bool {
+        !self.sent() && !self.message.trim().is_empty()
     }
 
     /// The JSON Send would send.
@@ -446,11 +490,12 @@ impl Draft {
         self.pending.is_some()
     }
 
-    /// The report as text, for "Copy report": all of it, nothing more.
+    /// The report as text, for "Copy report": all of it, nothing more, scrubbed as the
+    /// details are (a path or key pasted into the message stays behind).
     pub fn copy_text(&self) -> String {
-        let mut text = format!("{}\n\n{}", self.category.label(), self.message.trim());
+        let mut text = format!("{}\n\n{}", self.category.label(), scrub(self.message.trim()));
         if !self.contact.trim().is_empty() {
-            text.push_str(&format!("\n\nContact: {}", self.contact.trim()));
+            text.push_str(&format!("\n\nContact: {}", scrub(self.contact.trim())));
         }
         if self.include {
             text.push_str(&format!("\n\nTechnical details:\n{}", self.diagnostics));
@@ -541,6 +586,50 @@ mod tests {
         assert!(chars(&clamp(&"é".repeat(2000), DIAGNOSTICS_MAX)) == DIAGNOSTICS_MAX);
     }
 
+    /// A token where the error line is cut is scrubbed whole first: no piece of it is
+    /// left short enough to pass for words.
+    #[test]
+    fn a_token_at_the_errors_cut_is_scrubbed_before_it() {
+        let token = format!("Q{}", "7".repeat(39));
+        // The token's 40 characters run from 480 to 520, across the cut at 500.
+        let error = format!("{}{token} after", "ab ".repeat(160));
+        assert_eq!(chars(&error[..error.find('Q').unwrap()]), 480);
+        let d = diagnostics(&Facts { error: Some(error), ..Default::default() });
+        assert!(!d.contains("Q7") && !d.contains("777"), "{d}");
+        assert!(d.contains("[removed]"), "{d}");
+    }
+
+    /// What the form says and offers, as it is used.
+    #[test]
+    fn the_forms_states_follow_what_happens() {
+        let mut d = Draft::with_facts(false, &Facts::default());
+        assert!(d.just_opened && !d.copyable() && !d.locked());
+        d.message = "See C:\\Users\\kim\\x and Bearer abc".into();
+        d.contact = "/home/kim".into();
+        assert!(d.copyable());
+        let copied = d.copy_text();
+        assert!(!copied.contains("kim") && !copied.contains("abc"), "{copied}");
+        // Closing asked for with a message: warned, until it's emptied.
+        d.warned = true;
+        assert!(d.warning());
+        // A failed send is forgotten once the message is changed.
+        d.outcome = Some(Err(Failure::Limited));
+        d.copied = Some(std::time::Instant::now());
+        d.edited();
+        assert!(d.outcome.is_none() && d.copied.is_none() && d.warning());
+        d.message.clear();
+        d.edited();
+        assert!(!d.warned && !d.warning() && !d.copyable());
+        // Sent: nothing more can be changed, copied or warned of.
+        d.message = "Hi".into();
+        d.warned = true;
+        d.outcome = Some(Ok(()));
+        assert!(d.sent() && d.locked() && !d.copyable() && !d.warning());
+        // A success isn't forgotten by an edit.
+        d.edited();
+        assert!(d.sent());
+    }
+
     #[test]
     fn the_ask_is_the_servers_shape() {
         let json: serde_json::Value = serde_json::from_str(&body(Category::Bug, "  It broke  ", "", None).unwrap()).unwrap();
@@ -572,9 +661,9 @@ mod tests {
         assert!(most.len() <= BODY_MAX, "{}", most.len());
     }
 
-    /// A stand-in for the server on this PC: answers each ask with `status` and `body`,
-    /// and hands back what it was asked.
-    fn server(status: u16, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    /// A stand-in for the server on this PC: answers one ask with `status`, `headers`
+    /// (each ending in CRLF) and `body`, and hands back what it was asked.
+    fn server_with(status: u16, headers: String, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -605,12 +694,35 @@ mod tests {
                 200 => "OK",
                 429 => "Too Many Requests",
                 400 => "Bad Request",
+                301 => "Moved Permanently",
+                302 => "Found",
+                303 => "See Other",
+                307 => "Temporary Redirect",
+                308 => "Permanent Redirect",
                 _ => "Bad Gateway",
             };
-            let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            let _ = stream.write_all(format!("HTTP/1.1 {status} {reason}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
             let _ = tx.send(String::from_utf8_lossy(&asked).into_owned());
         });
         (format!("http://127.0.0.1:{port}/api/feedback"), rx)
+    }
+
+    fn server(status: u16, body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        server_with(status, String::new(), body)
+    }
+
+    /// No redirect is followed, of any kind: the report (or an ask in its place) would
+    /// go elsewhere.
+    #[test]
+    fn a_redirect_is_not_followed() {
+        let json = body(Category::Feedback, "Hi", "", None).unwrap();
+        for status in [301, 302, 303, 307, 308] {
+            let (elsewhere, asked_elsewhere) = server(200, r#"{"ok":true}"#);
+            let (url, asked) = server_with(status, format!("Location: {elsewhere}\r\n"), "");
+            assert_eq!(send_with(&url, &json, false), Err(Failure::Unreachable), "{status}");
+            assert!(asked.recv_timeout(Duration::from_secs(10)).is_ok());
+            assert!(asked_elsewhere.recv_timeout(Duration::from_millis(300)).is_err(), "{status}: the redirect was followed");
+        }
     }
 
     fn header<'a>(asked: &'a str, name: &str) -> Option<&'a str> {
