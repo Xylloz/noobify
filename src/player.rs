@@ -1432,8 +1432,10 @@ enum Refusal {
 ///
 /// `premium`: `None` while Spotify hasn't said what the account is (a brand-new session
 /// hears it a moment after connecting): never taken as free, so never the account's.
-/// `transient`: Spotify turned the song away for a while only (see `Probe`): tried on
-/// Spotify again, `tries` times so far, up to `SPOTIFY_RETRIES`; then this song's.
+/// `transient`: Spotify turned the song away for a while only (`Probe::Transient`):
+/// tried on Spotify again, `tries` times so far, up to `SPOTIFY_RETRIES`; then this
+/// song's. A song Spotify described fine (`Probe::Described`) is not transient: what
+/// failed came after its description, and none of the retries it was given helped.
 fn refusal_of(premium: Option<bool>, streamed: bool, stand_in: bool, transient: bool, tries: u32) -> Refusal {
     if transient && !stand_in {
         if let Some(after) = SPOTIFY_RETRIES.get(tries as usize) {
@@ -1609,9 +1611,14 @@ struct Refused {
 /// What Spotify answers when asked for a song again after its player was refused it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Probe {
-    /// For a while only (too many asks, a network hiccup, no answer in time; or now
-    /// described with its audio after all): the song is tried on Spotify again.
+    /// For a while only (too many asks, a network hiccup, no answer in time): the song
+    /// is tried on Spotify again.
     Transient(String),
+    /// Described with its audio after all: what failed came after the song's
+    /// description (its key, its file), which asking again doesn't change, so the song
+    /// takes its audio from elsewhere at once (see `refusal_of`). Two of these in a row,
+    /// on different songs, leave Spotify's playback alone for a while (`Engine::audio_down`).
+    Described(String),
     /// The song's own: not available here, or no audio at all.
     Refused(String),
     /// Nothing to ask with (no session).
@@ -1813,7 +1820,7 @@ async fn probe_item(session: &Session, uri: SpotifyUri) -> Probe {
             } else if item.files.is_empty() && !alternatives {
                 Probe::Refused("no audio file".to_owned())
             } else {
-                Probe::Transient("described with its audio when asked again".to_owned())
+                Probe::Described("described with its audio when asked again".to_owned())
             }
         }
     }
@@ -5330,6 +5337,60 @@ mod tests {
         assert!(transient_error(K::FailedPrecondition, "status code 429"));
         assert!(!transient_error(K::NotFound, ""));
         assert!(!transient_error(K::PermissionDenied, ""));
+    }
+
+    /// A song Spotify described fine when asked again (`Probe::Described`), its player
+    /// refusing it all the same, takes its audio from elsewhere at once: what failed came
+    /// after the description, which asking again doesn't change. Only a real transient
+    /// (a 429, no answer in time, the network) is tried on Spotify again, as before; a
+    /// free account and a stand-in are as they were. (On the old code a described song
+    /// was `Transient`: tried twice more, 4 s of pauses and two failed loads each song.)
+    #[test]
+    fn a_song_spotify_described_fine_goes_elsewhere_at_once_a_transient_is_tried_again() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let refused = |engine: &mut Engine, state: &Arc<Mutex<State>>, song: &str, premium: Option<bool>, probe: Probe| {
+            state.locked().loading = true;
+            state.locked().failed = false;
+            let load = engine.loads.load(Ordering::SeqCst);
+            engine.refusal(Refused { load, song: song.to_owned(), premium, probe });
+        };
+        // Described, Premium: this song alone, at once, never tried again.
+        let (mut engine, _tx, mut lanes, state) = test_engine();
+        let song = "spotify:track:0described0fine0a";
+        refused(&mut engine, &state, song, Some(true), Probe::Described("described".into()));
+        assert!(engine.passed_over.contains(song), "not passed over at once");
+        assert_eq!(engine.spotify_tries.get(song), None, "tried again");
+        assert_eq!(engine.spotify_retry, None, "a retry waits");
+        assert!(!engine.refused, "taken as the account's");
+        assert!(sent_to_self(&mut lanes, |c| matches!(c, Cmd::LoadCurrent(_))).is_some(), "not loaded again from elsewhere");
+        // The account's kind not said yet: the same.
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        refused(&mut engine, &state, song, None, Probe::Described("described".into()));
+        assert!(engine.passed_over.contains(song) && engine.spotify_tries.get(song).is_none() && !engine.refused);
+
+        // A real transient: tried again after 1 s, then 3 s, then this song alone.
+        assert_eq!(SPOTIFY_RETRIES, [std::time::Duration::from_secs(1), std::time::Duration::from_secs(3)]);
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        let song = "spotify:track:0turned0away0a0while";
+        for (tries, verdict) in [(0, Refusal::Retry(SPOTIFY_RETRIES[0])), (1, Refusal::Retry(SPOTIFY_RETRIES[1])), (2, Refusal::ThisSong)] {
+            assert_eq!(refusal_of(Some(true), false, false, true, tries), verdict);
+            refused(&mut engine, &state, song, Some(true), Probe::Transient("HTTP 429".into()));
+            if tries < 2 {
+                assert_eq!(engine.spotify_tries.get(song), Some(&(tries + 1)));
+                assert!(!engine.passed_over.contains(song), "passed over before its retries");
+            }
+        }
+        assert!(engine.passed_over.contains(song), "not passed over after its retries");
+
+        // A free account: the account's. A stand-in: this song's.
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        refused(&mut engine, &state, "spotify:track:0free0account", Some(false), Probe::Refused("free".into()));
+        assert!(engine.refused, "a free account not the account's");
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        refused(&mut engine, &state, "soundcloud:0stood0in", Some(true), Probe::Described("described".into()));
+        assert!(engine.passed_over.contains("soundcloud:0stood0in") && !engine.refused);
+        assert_eq!(refusal_of(Some(true), false, true, false, 0), Refusal::ThisSong);
     }
 
     /// A song passed over (its audio from elsewhere) is so for `PASSED_OVER_FOR`, then
