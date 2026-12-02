@@ -3,7 +3,7 @@
 // runs in this process.
 //   node relay/test-feedback.mjs
 import relay, { StatsCounter } from "./src/index.js";
-import { scrub, unfenced } from "./src/feedback.js";
+import { scrub, unfenced, clamp } from "./src/feedback.js";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -152,8 +152,54 @@ for (const [category, title, color, ip] of [
   check(d && !d.includes("abc.def-ghi") && d.includes("Bearer [removed]"), "a Bearer token is removed");
   check(d && !/discord(app)?\.com\/api/.test(d) && d.includes("[removed webhook]"), "Discord webhook addresses are removed (diagnostics and message)");
   check(d && !d.includes("A".repeat(32)) && d.includes("key [removed]"), "a 32+ character secret-looking run is removed");
-  check(d && d.includes("C:/Users/someone/AppData/Roaming/noobify/noobify.log"), "an ordinary path is left as it is");
+  check(d && d.includes("C:/Users/[user]/AppData/Roaming/noobify/noobify.log") && !d.includes("someone"), "a path keeps its shape, its user name removed");
   check(unfenced("````") === "`\u200b`\u200b`\u200b`" && scrub("Bearer x") === "Bearer [removed]", "unfenced and scrub on their own");
+}
+
+// Home folders: the user name taken out, on Windows, macOS and Linux.
+const raw = String.raw;
+check(scrub(raw`C:\Users\Alice\AppData\Roaming\noobify\noobify.log`) === raw`C:\Users\[user]\AppData\Roaming\noobify\noobify.log`, raw`Windows: C:\Users\<name>\ -> C:\Users\[user]\ `);
+check(scrub("D:/users/bob/Music") === "D:/users/[user]/Music" && scrub(raw`c:\\Users\\carol\\x`) === raw`c:\\Users\\[user]\\x`, "any drive, either slash (doubled too, as in JSON), any case");
+check(scrub("/Users/dana/Library/Logs/noobify.log") === "/Users/[user]/Library/Logs/noobify.log", "macOS: /Users/<name>/ -> /Users/[user]/");
+check(scrub("/home/erin/.config/noobify and /home/frank/x") === "/home/[user]/.config/noobify and /home/[user]/x", "Linux: /home/<name>/ -> /home/[user]/, every one");
+check(scrub(raw`C:\Program Files\noobify\noobify.exe`) === raw`C:\Program Files\noobify\noobify.exe`, "a path outside home folders is left as it is");
+
+// Whatever scrubbing and unfencing make of a valid ask, Discord's limits hold.
+{
+  const fences = (d) => (d.match(/```/g) || []).length;
+  const largest = async (body, ip, what) => {
+    fresh();
+    const bytes = new TextEncoder().encode(JSON.stringify(body)).length;
+    const { status } = await send(body, { ip });
+    const e = posts[0] && posts[0].body.embeds[0];
+    check(bytes <= 4096 && status === 200 && e, `${what}: a valid ask (${bytes} bytes) is posted`);
+    if (!e) return;
+    check(e.description.length <= 4096, `${what}: description ${e.description.length} <= 4096`);
+    check(fences(e.description) === (body.diagnostics ? 2 : 0) && (!body.diagnostics || e.description.endsWith("\n```")), `${what}: the code block opens and closes, once`);
+    check(!e.fields || e.fields.every((f) => f.value.length <= 1024), `${what}: every field <= 1024`);
+  };
+  await largest({ category: "bug", message: "`".repeat(2000), contact: "`".repeat(120), diagnostics: "`".repeat(1500) }, "192.0.2.110", "backticks at every limit");
+  await largest({ category: "bug", message: "Bearer x ".repeat(222), contact: "Bearer x ".repeat(13), diagnostics: "Bearer x\n".repeat(166) }, "192.0.2.111", "Bearer bursts");
+  await largest({ category: "bug", message: "`Bearer x ".repeat(200), diagnostics: "``Bearer y`".repeat(136) }, "192.0.2.112", "both at once");
+  check(clamp("ab😀cd", 4) === "ab…" && clamp("abc", 3) === "abc" && clamp("abcd", 3) === "ab…", "clamp cuts with an ellipsis, never inside a surrogate pair");
+}
+
+// The limit's memory is bounded: a flood of new addresses is turned away, not kept.
+{
+  const o = new StatsCounter({ storage: { get: async () => undefined, put: async () => {}, setAlarm: async () => {} } }, {});
+  check(o.maxSent === 10000, "at most 10,000 addresses held");
+  o.maxSent = 2;
+  const t0 = 1_000_000_000_000;
+  const okA = await o.allowFeedback("10.0.0.1", t0);
+  const okB = await o.allowFeedback("10.0.0.2", t0);
+  const full = await o.allowFeedback("10.0.0.3", t0 + 1000);
+  check(okA.ok && okB.ok && full.ok === false && full.retryAfter === 60 && o.sent.size === 2, "full: a new address is turned away (retry in 60 s), none evicted");
+  check((await o.allowFeedback("10.0.0.1", t0 + 2000)).ok === true, "an address already held is still judged by its own limit");
+  // Expired, but swept less than a minute ago: no sweep yet.
+  const t1 = t0 + 3600 * 1000 + 5000;
+  o.swept = t1 - 1000;
+  check((await o.allowFeedback("10.0.0.4", t1)).ok === false && o.sent.size === 2, "expired entries aren't swept again within a minute of the last sweep");
+  check((await o.allowFeedback("10.0.0.4", t1 + 60_000)).ok === true && o.sent.size === 1, "a minute later the sweep clears them and the new address is let in");
 }
 
 // Without the webhook (dev, tests), or the limiter: 503, nothing thrown.

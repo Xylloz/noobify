@@ -29,6 +29,14 @@ export const FEEDBACK_PER_HOUR = 3;
 const HOUR_MS = 3600 * 1000;
 // Versions told apart in a day; any more (a flood of made-up User-Agents) count as "other".
 const VERSIONS_KEPT = 20;
+// Hashes held in memory in a day, across every version: past this (a flood from ever
+// new addresses), no more are added or counted until the next UTC day, so memory and
+// work stay bounded whatever comes.
+export const MAX_SEEN = 50_000;
+// Addresses the feedback limit holds at once, and how often expired ones are swept out
+// (a sweep walks them all, so not on every ask).
+export const MAX_SENT = 10_000;
+const SWEEP_MS = 60_000;
 
 // Hands `what` to the counter after the answer, if there is one to hand it to; never
 // throws, never waits.
@@ -90,9 +98,13 @@ export class StatsCounter {
     // In memory alone: the day's salt and the hashes seen, by version.
     this.salt = null;
     this.seen = new Map();
+    this.seenCount = 0;
+    this.maxSeen = MAX_SEEN;
     // The feedback limit, in memory alone: hash of an address -> when it sent.
     this.feedbackSalt = null;
     this.sent = new Map();
+    this.maxSent = MAX_SENT;
+    this.swept = 0;
     this.loading = null;
   }
 
@@ -123,6 +135,7 @@ export class StatsCounter {
     const before = this.t;
     this.t = { day: today, users: {}, downloadsToday: 0, downloadsTotal: before ? before.downloadsTotal : 0 };
     this.seen = new Map();
+    this.seenCount = 0;
     this.salt = newSalt();
     await this.save();
     await this.state.storage.setAlarm(nextLook(now));
@@ -147,11 +160,14 @@ export class StatsCounter {
     if (!ip) return;
     let v = typeof version === "string" && version ? version : "unknown";
     if (!this.seen.has(v) && !(v in this.t.users) && Object.keys(this.t.users).length >= VERSIONS_KEPT) v = "other";
+    // (At the cap, nothing new is counted, so nothing is hashed either.)
+    if (this.seenCount >= this.maxSeen) return;
     const h = await hashOf(this.salt, ip, v);
     let set = this.seen.get(v);
     if (!set) this.seen.set(v, (set = new Set()));
     if (set.has(h)) return;
     set.add(h);
+    this.seenCount++;
     this.t.users[v] = (this.t.users[v] || 0) + 1;
     await this.save();
   }
@@ -168,8 +184,15 @@ export class StatsCounter {
     if (!this.feedbackSalt) this.feedbackSalt = newSalt();
     const h = await hashOf(this.feedbackSalt, "feedback", ip || "");
     const times = (this.sent.get(h) || []).filter((t) => now - t < HOUR_MS);
-    if (this.sent.size > 1000) {
-      for (const [k, ts] of this.sent) if (!ts.some((t) => now - t < HOUR_MS)) this.sent.delete(k);
+    if (!this.sent.has(h) && this.sent.size >= this.maxSent) {
+      if (now - this.swept >= SWEEP_MS) {
+        this.swept = now;
+        for (const [k, ts] of this.sent) if (!ts.some((t) => now - t < HOUR_MS)) this.sent.delete(k);
+      }
+      // Still full: feedback from that many addresses in an hour is a flood, not people
+      // writing in. Turned away (not evicting anyone, which would let a flood reset an
+      // address's own limit), which also keeps the webhook under Discord's own limits.
+      if (this.sent.size >= this.maxSent) return { ok: false, retryAfter: 60 };
     }
     if (times.length >= FEEDBACK_PER_HOUR) {
       this.sent.set(h, times);
@@ -208,6 +231,9 @@ export class StatsCounter {
 // (the bucket's own domain). Every other file there (the setup programs, the zips)
 // never reaches this.
 export async function manifestFile(request, env, ctx, key, base) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("GET or HEAD only\n", { status: 405, headers: { allow: "GET, HEAD" } });
+  }
   let answer;
   try {
     answer = await fromBucket(request, env, key);

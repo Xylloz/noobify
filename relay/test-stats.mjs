@@ -235,5 +235,37 @@ check(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59)) === "2026-12-01" && new Date(nex
   check(exe.status === 404 && b.got.length === 3 && asked.length === 0, "a setup program's path isn't served by the relay (the bucket's domain serves it)");
 }
 
+// The day's hashes are bounded: past the cap, nothing new is held or counted until
+// the next UTC day.
+{
+  const { object, ns } = counter();
+  const env = { STATS: ns, RELEASES: bucket() };
+  check(object.maxSeen === 50000, "at most 50,000 hashes held in a day");
+  object.maxSeen = 3;
+  for (let i = 1; i <= 5; i++) await check1("/latest.json", { env, ip: `198.51.100.${i}`, agent: i % 2 ? "noobify/0.5.0" : "noobify/0.5.1" });
+  await check1("/latest.json", { env, ip: "198.51.100.1", agent: "noobify/0.5.0" });
+  const held = [...object.seen.values()].reduce((n, s) => n + s.size, 0);
+  const counted = Object.values(object.t.users).reduce((n, c) => n + c, 0);
+  check(held === 3 && object.seenCount === 3 && counted === 3, "five addresses with a cap of 3: 3 held and counted, the rest not");
+  const real = Date.now;
+  Date.now = () => real() + 24 * 3600 * 1000;
+  try {
+    await check1("/latest.json", { env, ip: "198.51.100.9" });
+  } finally {
+    Date.now = real;
+  }
+  check(object.seenCount === 1 && JSON.stringify(object.t.users) === '{"0.5.0":1}', "the next UTC day starts the count over");
+}
+
+// Only GET and HEAD reach the bucket or the downloads' domain.
+for (const method of ["POST", "PUT", "DELETE"]) {
+  const b = bucket();
+  const { ns } = counter();
+  asked = [];
+  const ctx = later();
+  const answer = await relay.fetch(new Request(`${BASE}/latest.json`, { method, headers: { "cf-connecting-ip": "203.0.113.5" } }), { STATS: ns, RELEASES: b }, ctx);
+  check(answer.status === 405 && answer.headers.get("allow") === "GET, HEAD" && b.got.length === 0 && asked.length === 0 && ctx.work.length === 0, `${method} /latest.json: 405, Allow: GET, HEAD, nothing fetched or counted`);
+}
+
 console.log(failed ? `${failed} failed` : "all ok");
 process.exit(failed ? 1 : 0);

@@ -55,6 +55,8 @@ const chars = (s) => [...s].length;
 // Secrets that have no business in a report, taken out of it whatever sent them.
 export function scrub(text) {
   return text
+    .replace(/([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s]+/gi, "$1[user]")
+    .replace(/(\/(?:Users|home)\/)[^/\s]+/g, "$1[user]")
     .replace(/https?:\/\/(?:[\w-]+\.)*discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\S*/gi, "[removed webhook]")
     .replace(/\bBearer\s+\S+/gi, "Bearer [removed]")
     .replace(/[A-Za-z0-9_\-+=]{32,}/g, "[removed]");
@@ -64,6 +66,20 @@ export function scrub(text) {
 export function unfenced(text) {
   return text.replace(/`(?=`)/g, "`​");
 }
+
+// At most `max` UTF-16 units of `text` (what Discord's limits count, or more), cut
+// with "…" and never inside a surrogate pair.
+export function clamp(text, max) {
+  if (text.length <= max) return text;
+  let cut = text.slice(0, max - 1);
+  if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+  return cut + "…";
+}
+// What scrubbing and unfencing may grow each part to: with the headings, the
+// description stays within Discord's 4096 characters, and a field within its 1024.
+export const MESSAGE_SHOWN = 2200;
+export const DIAGNOSTICS_SHOWN = 1800;
+export const CONTACT_SHOWN = 1024;
 
 // The ask, checked: { category, message, contact?, diagnostics?, trap } or an error.
 export function checked(body) {
@@ -90,10 +106,12 @@ export function checked(body) {
 // What Discord is sent for it.
 export function embedFor(f, now = new Date()) {
   const kind = CATEGORIES[f.category];
-  let description = unfenced(scrub(f.message));
-  if (f.diagnostics) description += "\n\n**Diagnostics**\n```\n" + unfenced(scrub(f.diagnostics)) + "\n```";
+  let description = clamp(unfenced(scrub(f.message)), MESSAGE_SHOWN);
+  // (Cut before the closing fence goes on, so the block always closes. Unfenced text
+  // has no two backticks side by side, and a cut can't make two.)
+  if (f.diagnostics) description += "\n\n**Diagnostics**\n```\n" + clamp(unfenced(scrub(f.diagnostics)), DIAGNOSTICS_SHOWN) + "\n```";
   const embed = { title: kind.title, color: kind.color, description, timestamp: now.toISOString() };
-  if (f.contact) embed.fields = [{ name: "Contact", value: unfenced(scrub(f.contact)) }];
+  if (f.contact) embed.fields = [{ name: "Contact", value: clamp(unfenced(scrub(f.contact)), CONTACT_SHOWN) }];
   return { allowed_mentions: { parse: [] }, embeds: [embed] };
 }
 
