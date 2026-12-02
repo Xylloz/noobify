@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+// YouTube Music's "Songs" read for matching: removable on its own (see its file).
+mod ytm_songs;
+
 /// Why yt-dlp did not start, in terms of the copy of noobify this is.
 fn missing() -> String {
     if own_tools().is_some() {
@@ -1596,7 +1599,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
 fn long_card(t: &Track) -> Card {
     let (id, secs) = (video_id(t), t.duration_ms / 1000);
     let length = if secs >= 3600 { format!("{} h {} min", secs / 3600, secs % 3600 / 60) } else { format!("{} min", secs / 60) };
-    Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new(), by: Vec::new(), added: 0 }
+    Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new(), by: Vec::new(), added: 0, explicit: false }
 }
 
 /// What is being played a lot right now, around what the listener plays.
@@ -1794,9 +1797,9 @@ pub fn video_card(t: &Track) -> Card {
     let id = t.uri.trim_start_matches("youtube:");
     if is_sound(&t.uri) {
         // Marked, so it is plain where a cover leads.
-        return Card { id: watch_url(id), name: t.name.clone(), sub: format!("SoundCloud · {}", t.artists), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: Vec::new(), added: 0 };
+        return Card { id: watch_url(id), name: t.name.clone(), sub: format!("SoundCloud · {}", t.artists), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: Vec::new(), added: 0, explicit: false };
     }
-    Card { id: watch_url(id), name: t.name.clone(), sub: t.artists.clone(), art: thumb(id), date: String::new(), by: Vec::new(), added: 0 }
+    Card { id: watch_url(id), name: t.name.clone(), sub: t.artists.clone(), art: thumb(id), date: String::new(), by: Vec::new(), added: 0, explicit: false }
 }
 
 /// What YouTube adds to Home.
@@ -1993,7 +1996,7 @@ fn direct_playlists_now(topic: &str) -> Vec<Card> {
             let name = l["metadata"]["lockupMetadataViewModel"]["title"]["content"].as_str()?;
             let art = l["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]["sources"][0]["url"].as_str().map(str::to_owned);
             let by = lockup_text(l, 0, 0);
-            Some(Card { id: format!("https://www.youtube.com/playlist?list={id}"), name: name.to_owned(), sub: if by.is_empty() { "Playlist".into() } else { by.to_owned() }, art, date: String::new(), by: Vec::new(), added: 0 })
+            Some(Card { id: format!("https://www.youtube.com/playlist?list={id}"), name: name.to_owned(), sub: if by.is_empty() { "Playlist".into() } else { by.to_owned() }, art, date: String::new(), by: Vec::new(), added: 0, explicit: false })
         })
         .take(14)
         .collect()
@@ -2057,7 +2060,7 @@ pub fn playlists(topic: &str) -> Vec<Card> {
             let url = e["url"].as_str().filter(|u| u.contains("list="))?;
             let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
             let by = channel(e);
-            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0 })
+            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0, explicit: false })
         })
         .collect()
 }
@@ -3246,6 +3249,9 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
     }
     let key = matched_key(&track.uri, match_spotify)?;
     let query = if artist.is_empty() && track.uri.starts_with("spotify:local:") { track.name.clone() } else { format!("{artist} - {}", track.name) };
+    if track.explicit {
+        note_explicit(&query);
+    }
     Some(Source::Match(query, track.duration_ms / 1000, key))
 }
 
@@ -3429,8 +3435,8 @@ pub fn gated_count() -> usize {
 /// Whether a SoundCloud upload is kept as this search's match for the month (see
 /// `searched`), for the e2e rate-limit stress test.
 #[cfg(feature = "e2e")]
-pub fn match3_soundcloud(query: &str, secs: u32) -> bool {
-    kept_only::<Vec<String>>(&format!("match3 {query} {secs}")).is_some_and(|ids| ids.iter().any(|id| is_sound(id)))
+pub fn matched_soundcloud(query: &str, secs: u32) -> bool {
+    kept_only::<Vec<String>>(&match_name(query, secs)).is_some_and(|ids| ids.iter().any(|id| is_sound(id)))
 }
 
 /// How many of these songs `ensure_for` was asked for (a download begun, or joined),
@@ -4039,7 +4045,7 @@ pub(crate) fn kind_of(track: &Track, spend: Spend) -> Option<crate::video::Kind>
             || {
                 crate::pool::scope(|s| {
                     let listed = s.spawn(|| music_videos(&query));
-                    note_record_kinds(&query);
+                    let _ = note_record_kinds(&query);
                     listed.join().ok().flatten().is_some().then_some(())
                 })
             },
@@ -4091,16 +4097,33 @@ fn candidates(query: &str) -> Vec<(String, String, String, f64, f64)> {
     entries(&found).map(|v| (text(&v["id"]), text(&v["title"]), channel(v), v["duration"].as_f64().unwrap_or(0.0), v["view_count"].as_f64().unwrap_or(0.0))).filter(|c| c.0.len() == 11).collect()
 }
 
+/// YouTube Music's last few "Songs" answers, by the words searched (see `note_record_kinds`).
+static ANSWERED: Mutex<Vec<(String, Arc<Vec<Value>>)>> = Mutex::new(Vec::new());
+
 /// What YouTube Music's "Songs" for a search say each one is (a song, a music video),
-/// remembered (see `kind_of`). Nothing else of the answer is kept: songs are matched
-/// to YouTube's own uploads alone (see `searched`).
-fn note_record_kinds(query: &str) {
+/// remembered (see `kind_of`); and its rows, for matching (see `searched`). Empty when
+/// it could not be asked. One answer serves both: the last few are kept for the
+/// session, by the words searched (`kind_of` and `searched` word a song alike but for
+/// the dash), so a song looked up both ways asks once.
+fn note_record_kinds(query: &str) -> Arc<Vec<Value>> {
+    let words = query.replace(" - ", " ").to_lowercase();
+    if let Some((_, rows)) = ANSWERED.lock().unwrap().iter().find(|(w, _)| *w == words) {
+        return rows.clone();
+    }
     // (`params` is the Songs filter.)
-    let Some(v) = music_search(query, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D") else { return };
+    let Some(v) = music_search(query, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D") else { return Arc::default() };
     let mut found = Vec::new();
     find(&v, "musicResponsiveListItemRenderer", &mut found);
     // (What YouTube says each one is comes with the answer: remembered, for free.)
     crate::video::note_kinds(found.iter().filter_map(|v| Some((v["playlistItemData"]["videoId"].as_str()?.to_owned(), row_kind(v)?))));
+    let rows = Arc::new(found.into_iter().cloned().collect::<Vec<Value>>());
+    let mut answered = ANSWERED.lock().unwrap();
+    answered.retain(|(w, _)| *w != words);
+    answered.push((words, rows.clone()));
+    if answered.len() > 16 {
+        answered.remove(0);
+    }
+    rows
 }
 
 /// For the probe: every search result for a song with how well it fits.
@@ -4122,12 +4145,38 @@ fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
     ids
 }
 
+/// Under what a search's match is kept (see `searched`). ("match3": only YouTube's
+/// own search was asked, and a "- Topic" channel counted as the label's only when named
+/// for the artist.)
+fn match_name(query: &str, secs: u32) -> String {
+    format!("match3 {query} {secs}")
+}
+
+/// Searches (as `source_for` words them) for songs their catalogue says are explicit:
+/// their explicit record is held higher still (see `ytm_songs`).
+static EXPLICIT: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Notes that the song searched for as `query` is explicit, as its catalogue says.
+fn note_explicit(query: &str) {
+    let mut known = EXPLICIT.lock().unwrap();
+    if !known.contains(query) {
+        // (Begun afresh past a few thousand: the songs about to play note theirs again.)
+        if known.len() >= 4096 {
+            known.clear();
+        }
+        known.insert(query.to_owned());
+    }
+}
+
+/// Whether the song searched for as `query` is known to be explicit.
+fn wants_explicit(query: &str) -> bool {
+    EXPLICIT.lock().unwrap().contains(query)
+}
+
 /// The videos a search finds for a song, the best fit first. Found once and kept for
 /// a month.
 fn searched(query: &str, secs: u32) -> Vec<String> {
-    // ("match3": since only YouTube's own search is asked, not YouTube Music's, and a
-    // "- Topic" channel counts as the label's only when it is named for the artist.)
-    let name = format!("match3 {query} {secs}");
+    let name = match_name(query, secs);
     // While YouTube refuses this computer only what was found before is had: nothing
     // is asked, and nothing found meanwhile (SoundCloud's alone, YouTube unasked) is
     // kept for the month as the song's match.
@@ -4136,9 +4185,15 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
     }
     kept(&name, 720, |ids: &Vec<String>| ids.is_empty() || refused(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-        // (YouTube's uploads hold the label's own, "Artist - Topic", among them.)
-        let found = candidates(query);
+        // The uploads on YouTube and the records on YouTube Music, asked at once.
+        // (YouTube's uploads hold the label's own, "Artist - Topic", among them; only
+        // YouTube Music's say which record is explicit.)
+        let (found, rows) = crate::pool::scope(|s| {
+            let rows = s.spawn(|| note_record_kinds(query));
+            (candidates(query), rows.join().unwrap_or_default())
+        });
         let mut scored: Vec<(f32, String)> = found.iter().filter_map(|(id, name, by, length, plays)| Some((fit_of(artist, title, secs, name, by, *length, *plays)?, id.clone()))).collect();
+        ytm_songs::rescore(artist, title, secs, wants_explicit(query), &rows, &mut scored);
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         // When YouTube has no upload that is clearly the song (or is not answering),
         // SoundCloud may: its free-to-play uploads are held to the same measure and ranked
@@ -6188,7 +6243,7 @@ mod tests {
         crate::limits::tests::open(&YOUTUBE);
         crate::limits::tests::open(&SOUNDCLOUD);
         // (The fits a search would find, kept as `searched` keeps them.)
-        let fits = |query: &str, ids: &[&str]| drop(kept_anew(&format!("match3 {query} 200"), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
+        let fits = |query: &str, ids: &[&str]| drop(kept_anew(&match_name(query, 200), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
         let song = |n: u32| Source::Match(format!("Fit{n} Artist - Fit{n} Song"), 200, format!("sp-fit14test{n}"));
         let sent = |n: u32| -> Vec<&'static str> { SENT.lock().unwrap().iter().filter(|(k, _)| *k == format!("sp-fit14test{n}")).map(|(_, by)| *by).collect() };
         let counted = || ASKED_HERE.with(|here| std::mem::take(&mut *here.borrow_mut()));
@@ -6261,7 +6316,7 @@ mod tests {
         *GUARD_WAITS.lock().unwrap() = None;
         crate::limits::tests::open(&SOUNDCLOUD);
         for n in 1..=4 {
-            let _ = std::fs::remove_file(kept_file(&format!("match3 Fit{n} Artist - Fit{n} Song 200")));
+            let _ = std::fs::remove_file(kept_file(&match_name(&format!("Fit{n} Artist - Fit{n} Song"), 200)));
         }
     }
 
@@ -6622,55 +6677,28 @@ mod tests {
         assert!((elsewhere - covered - 0.25).abs() < 0.001, "{covered} against {elsewhere}");
     }
 
-    /// What `searched_asks_youtube_alone` was asked, by address.
-    static ONE_DANCE_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    /// YouTube's search answering "One Dance" with the song itself and the covers above.
-    fn one_dance_answers(url: &str, _: Option<&Value>) -> Option<Value> {
-        ONE_DANCE_ASKED.lock().unwrap().push(url.to_owned());
-        if !url.starts_with("https://www.youtube.com/youtubei/v1/search") {
-            return None;
-        }
-        let video = |id: &str, title: &str, by: &str, length: &str, views: &str| serde_json::json!({ "videoRenderer": { "videoId": id, "title": { "runs": [{ "text": title }] }, "ownerText": { "runs": [{ "text": by }] }, "lengthText": { "simpleText": length }, "viewCountText": { "simpleText": views } } });
-        Some(serde_json::json!({ "contents": [
+    /// Matching stands without YouTube Music: with no "Songs" answer at all (as once
+    /// `ytm_songs` is retired), "One Dance" is still matched from YouTube's own uploads,
+    /// the song itself first and the covers after it.
+    #[test]
+    fn searched_matches_from_youtubes_uploads_alone_without_youtube_music() {
+        use super::tests_web::{matched, video};
+        let web = vec![
             video("Uva3ynLVKXg", "One Dance (Piano Version) [Originally performed by Drake feat. Kyla & Wizkid] (feat. Kyla & Wizkid)", "Karaoke Studio Sessions", "2:54", "125 views"),
             video("KrgalYMImJE", "One Dance", "Vchenay", "2:51", "14,000 views"),
             video("Tb5R8HcCK-M", "One Dance", "8-Bit Misfits", "2:54", "10,000 views"),
             video("ki0Ocze98U8", "Drake - One Dance (Lyrics) ft. Wizkid & Kyla", "Billion Stars", "2:55", "447,800,000 views"),
             video("FOqKN-ouAUE", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Drake Media", "2:55", "48,500,000 views"),
             video("mym4sKoAnKs", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Dymnd", "2:57", "50,700,000 views"),
-        ] }))
-    }
-
-    /// A song is matched from YouTube's own search alone: nothing is asked of YouTube
-    /// Music, and of "One Dance" the song itself comes first, the covers after it.
-    #[test]
-    fn searched_asks_youtube_alone() {
-        let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
-        crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
-        ONE_DANCE_ASKED.lock().unwrap().clear();
-        *ANSWERS.lock().unwrap() = Some(one_dance_answers);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
-        let tag = crate::limits::Tag { run: 0x0d00_0000_0000 | (nanos & 0xffff_ffff), ..Default::default() };
-        let ids = crate::limits::with_tag(tag, || {
-            let ids = super::searched("Drake, Wizkid, Kyla - One Dance", 174);
-            // (What this run kept, its own: left behind for nobody.)
-            for kept in ["match3 Drake, Wizkid, Kyla - One Dance 174", "search EgIQAQ%3D%3D drake, wizkid, kyla - one dance"] {
-                let file = kept_file(kept);
-                assert!(file.exists(), "{kept}");
-                let _ = std::fs::remove_file(file);
+        ];
+        let real = ["mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"];
+        for explicit in [false, true] {
+            let ids = matched("Drake, Wizkid, Kyla - One Dance", 174, web.clone(), None, explicit);
+            assert!(real.contains(&ids[0].as_str()), "{ids:?}");
+            let last_real = ids.iter().rposition(|id| real.contains(&id.as_str())).unwrap();
+            for cover in ["Uva3ynLVKXg", "KrgalYMImJE", "Tb5R8HcCK-M"] {
+                assert!(ids.iter().position(|id| id == cover).is_none_or(|at| at > last_real), "{cover}: {ids:?}");
             }
-            ids
-        });
-        *ANSWERS.lock().unwrap() = None;
-        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
-        let asked = std::mem::take(&mut *ONE_DANCE_ASKED.lock().unwrap());
-        assert!(!asked.is_empty() && asked.iter().all(|url| !url.contains("music.youtube.com")), "{asked:?}");
-        assert!(["mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"].contains(&ids[0].as_str()), "{ids:?}");
-        let last_real = ids.iter().rposition(|id| ["mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"].contains(&id.as_str())).unwrap();
-        for cover in ["Uva3ynLVKXg", "KrgalYMImJE", "Tb5R8HcCK-M"] {
-            assert!(ids.iter().position(|id| id == cover).is_none_or(|at| at > last_real), "{cover}: {ids:?}");
         }
     }
 
@@ -7052,7 +7080,7 @@ pub(crate) mod gate_tests {
         limits::tests::hold(&limits::YOUTUBE);
         limits::tests::hold(&limits::SOUNDCLOUD);
         let query = "Poisontest Artist - Poisontest Song";
-        let name = format!("match3 {query} 200");
+        let name = match_name(query, 200);
         let _ = std::fs::remove_file(kept_file(&name));
         assert!(searched(query, 200).is_empty());
         assert!(!kept_file(&name).exists(), "a match was kept while YouTube refused");
@@ -7444,6 +7472,9 @@ mod coldstart_tests {
     #[test]
     fn songs_spotify_streams_are_never_fetched_from_youtube_ahead() {
         let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // (Saving is turned away while YouTube refuses: the gates are this test's.)
+        let _gates = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -7517,5 +7548,67 @@ mod coldstart_tests {
         assert!(time_for_a_try(&fresh));
         let left = time_left(&fresh).unwrap();
         assert!(left <= PLAYING_BUDGET && left > PLAYING_BUDGET - Duration::from_secs(5));
+    }
+}
+
+/// A song's match as `searched` makes it, with YouTube's search and YouTube Music's
+/// "Songs" answering what a test says: for the tests here and `ytm_songs`'s.
+#[cfg(test)]
+pub(crate) mod tests_web {
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+
+    /// A row of YouTube's own search.
+    pub(crate) fn video(id: &str, title: &str, by: &str, length: &str, views: &str) -> Value {
+        json!({ "videoRenderer": { "videoId": id, "title": { "runs": [{ "text": title }] }, "ownerText": { "runs": [{ "text": by }] }, "lengthText": { "simpleText": length }, "viewCountText": { "simpleText": views } } })
+    }
+
+    static WEB: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    static SONGS: Mutex<Option<Vec<Value>>> = Mutex::new(None);
+    /// Every address `matched` asked, the last time.
+    pub(crate) static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn answers(url: &str, _: Option<&Value>) -> Option<Value> {
+        ASKED.lock().unwrap().push(url.to_owned());
+        if url.starts_with("https://www.youtube.com/youtubei/v1/search") {
+            return Some(json!({ "contents": WEB.lock().unwrap().clone() }));
+        }
+        if url.starts_with("https://music.youtube.com/youtubei/v1/search") {
+            return SONGS.lock().unwrap().clone().map(|rows| json!({ "contents": rows }));
+        }
+        None
+    }
+
+    /// What `searched` matches "artist - title" of `secs` seconds to, with YouTube's
+    /// search answering `web` and YouTube Music's "Songs" `songs` (`None`: no answer),
+    /// the song known to be explicit when `explicit` says so. SoundCloud is held, so
+    /// nothing else comes in; what this run keeps is its own, and thrown away.
+    pub(crate) fn matched(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, explicit: bool) -> Vec<String> {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
+        *WEB.lock().unwrap() = web;
+        *SONGS.lock().unwrap() = songs;
+        ASKED.lock().unwrap().clear();
+        super::ANSWERED.lock().unwrap().clear();
+        if explicit {
+            super::note_explicit(query);
+        }
+        *super::ANSWERS.lock().unwrap() = Some(answers);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let tag = crate::limits::Tag { run: 0x0e00_0000_0000 | (nanos & 0xffff_ffff), ..Default::default() };
+        let ids = crate::limits::with_tag(tag, || {
+            let ids = super::searched(query, secs);
+            for kept in [super::match_name(query, secs), format!("search EgIQAQ%3D%3D {}", query.to_lowercase())] {
+                let file = super::kept_file(&kept);
+                assert!(file.exists(), "{kept}");
+                let _ = std::fs::remove_file(file);
+            }
+            ids
+        });
+        *super::ANSWERS.lock().unwrap() = None;
+        super::EXPLICIT.lock().unwrap().remove(query);
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        ids
     }
 }

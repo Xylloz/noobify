@@ -311,7 +311,7 @@ fn seeds() -> &'static Mutex<HashMap<String, Track>> {
 /// The card that opens this song's radio.
 pub fn card(t: &Track) -> Card {
     seeds().lock().unwrap().insert(t.uri.clone(), t.clone());
-    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0 }
+    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0, explicit: false }
 }
 
 /// The songs of the lists radio cards were made for, by card id, while known (from the
@@ -328,7 +328,7 @@ fn lists() -> &'static Mutex<HashMap<String, Vec<Track>>> {
 /// playlist: any other list of songs, by its page's link). `songs`: the list's songs,
 /// when at hand.
 pub fn list_card(kind: &str, id: &str, name: &str, art: Option<String>, songs: Option<&[Track]>) -> Card {
-    let card = Card { id: format!("radio:{kind}:{id}"), name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: Vec::new(), added: 0 };
+    let card = Card { id: format!("radio:{kind}:{id}"), name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: Vec::new(), added: 0, explicit: false };
     if let Some(songs) = songs {
         keep_list(&card, songs.to_vec());
     }

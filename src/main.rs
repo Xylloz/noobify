@@ -2523,6 +2523,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
                 date: String::new(),
                 by: t.credits.clone(),
                 added: 0,
+                explicit: false,
             });
         }
     }
@@ -2537,7 +2538,7 @@ fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
 fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
     // (A YouTube channel or SoundCloud profile is known by its link.)
     let uri = if catalog::is_found(id) || id.starts_with("https://") { id.to_owned() } else { format!("spotify:artist:{id}") };
-    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())], added: 0 }
+    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())], added: 0, explicit: false }
 }
 
 impl App {

@@ -2072,7 +2072,7 @@ impl App {
                             if let Some((id, sub)) = &followable {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
-                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: (*sub).into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0 };
+                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: (*sub).into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0, explicit: false };
                                 // (An artist of several accounts is followed when any of them is.)
                                 let pages: Vec<String> = std::iter::once(id.clone()).chain(self.page.kin.iter().map(|m| m.page.clone())).collect();
                                 let following = crate::kinship::followed(&pages, &self.artists);

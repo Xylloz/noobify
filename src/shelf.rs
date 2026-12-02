@@ -259,7 +259,7 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
                 Some(art) => Some(art),
                 None => first_cover(&session, &list.id).await,
             };
-            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new(), by: Vec::new(), added: list.added })
+            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new(), by: Vec::new(), added: list.added, explicit: false })
         }
     })
     .await;
@@ -277,6 +277,7 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
                 date: format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day()),
                 by: album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect(),
                 added,
+                explicit: false,
             })
         }
     })
@@ -285,7 +286,7 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
         let session = session.clone();
         async move {
             let artist = librespot_metadata::Artist::get(&session, &uri).await.ok()?;
-            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new(), by: Vec::new(), added })
+            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new(), by: Vec::new(), added, explicit: false })
         }
     })
     .await;

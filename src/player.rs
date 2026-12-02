@@ -4151,7 +4151,7 @@ impl Engine {
                 };
                 let date = format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day());
                 let by = album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect();
-                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date, by, added: 0 }))
+                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date, by, added: 0, explicit: false }))
             });
         }
         let mut cards: Vec<(usize, Card)> = jobs.join_all().await.into_iter().flatten().collect();
@@ -4185,6 +4185,7 @@ impl Engine {
             date: format!("{:04}", album.date.year()),
             by: album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect(),
             added: 0,
+            explicit: false,
         };
         Ok(Album { card, tracks })
     }
@@ -4233,6 +4234,7 @@ impl Engine {
                     channel: String::new(),
                     added_at: 0,
                     from: None,
+                    explicit: false,
                 })
             })
             .collect())
@@ -4527,6 +4529,8 @@ fn track_from(t: &librespot_metadata::Track) -> Track {
         art: image("ab67616d00004851"),
         art_big: image("ab67616d00001e02"),
         duration_ms: t.duration.max(0) as u32,
+        // (librespot's own mark, read here and nowhere else: see `Track::explicit`.)
+        explicit: t.is_explicit,
         uploader: String::new(),
         channel: String::new(),
         added_at: 0,

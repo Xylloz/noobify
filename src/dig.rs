@@ -1171,7 +1171,7 @@ pub fn by_name(name: &str) -> Option<&'static Crate> {
 
 /// The card for a crate; `art` is a cover from one of its songs.
 pub fn card(cr: &Crate, art: Option<String>) -> Card {
-    Card { id: format!("crate:{}", cr.name), name: cr.name.into(), sub: cr.place.into(), art, date: String::new(), by: Vec::new(), added: 0 }
+    Card { id: format!("crate:{}", cr.name), name: cr.name.into(), sub: cr.place.into(), art, date: String::new(), by: Vec::new(), added: 0, explicit: false }
 }
 
 /// A crate's songs: single tracks, one per uploader, none that were already played

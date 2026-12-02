@@ -86,6 +86,7 @@ fn track(v: &Value, album: Option<&Value>) -> Option<Track> {
         art: album["cover_medium"].as_str().map(str::to_owned),
         art_big: album["cover_xl"].as_str().or(album["cover_big"].as_str()).map(str::to_owned),
         duration_ms: v["duration"].as_u64().unwrap_or(0) as u32 * 1000,
+        explicit: v["explicit_lyrics"].as_bool().unwrap_or(false),
         uploader: String::new(),
         channel: String::new(),
         added_at: 0,
@@ -104,7 +105,7 @@ pub fn song(uri: &str) -> Option<Track> {
 
 /// A cover to click for a song from the catalogue.
 pub fn song_card(t: &Track) -> Card {
-    Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0 }
+    Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0, explicit: false }
 }
 
 /// The addresses of Deezer's grey stand-in for an artist with no picture: one with no
@@ -153,13 +154,13 @@ fn artist_card(v: &Value) -> Option<Card> {
     if let Some(n) = v["nb_fan"].as_u64() {
         FANS.note(&id, n);
     }
-    Some(Card { id, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: picture(v, &["picture_big", "picture_medium"]), by: Vec::new(), date: String::new(), added: 0 })
+    Some(Card { id, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: picture(v, &["picture_big", "picture_medium"]), by: Vec::new(), date: String::new(), added: 0, explicit: false })
 }
 
 fn album_card(v: &Value, by: &str) -> Option<Card> {
     let by = v["artist"]["name"].as_str().unwrap_or(by);
     let named = id_of(&v["artist"]).map(|id| vec![(by.to_owned(), id)]).unwrap_or_default();
-    Some(Card { by: named, id: id_of(v)?, name: v["title"].as_str()?.to_owned(), sub: by.to_owned(), art: v["cover_big"].as_str().or(v["cover_medium"].as_str()).map(str::to_owned), date: v["release_date"].as_str().unwrap_or_default().to_owned(), added: 0 })
+    Some(Card { by: named, id: id_of(v)?, name: v["title"].as_str()?.to_owned(), sub: by.to_owned(), art: v["cover_big"].as_str().or(v["cover_medium"].as_str()).map(str::to_owned), date: v["release_date"].as_str().unwrap_or_default().to_owned(), added: 0, explicit: v["explicit_lyrics"].as_bool().unwrap_or(false) })
 }
 
 /// The artist of this name, when the catalogue has one that is spelled the same.
@@ -649,6 +650,22 @@ pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
 mod tests {
     fn copy(name: &str, artists: &str, album: &str, album_id: &str) -> Track {
         Track { uri: format!("deezer:{album_id}{name}"), name: name.into(), artists: artists.into(), album: album.into(), album_id: album_id.into(), ..Default::default() }
+    }
+
+    /// Deezer marks an explicit song and album with `explicit_lyrics`, as its search,
+    /// its albums and their song lists answer (its clean edit of "HUMBLE." is `false`).
+    #[test]
+    fn deezer_says_which_songs_and_albums_are_explicit() {
+        let song = |explicit: serde_json::Value| {
+            let v = serde_json::json!({ "id": 350171311, "title": "HUMBLE.", "duration": 177, "explicit_lyrics": explicit, "explicit_content_lyrics": 1, "artist": { "id": 525046, "name": "Kendrick Lamar" }, "album": { "id": 40569221, "title": "DAMN." } });
+            super::track(&v, None).unwrap()
+        };
+        assert!(song(true.into()).explicit);
+        assert!(!song(false.into()).explicit);
+        assert!(!song(serde_json::Value::Null).explicit);
+        let album = |explicit: bool| super::album_card(&serde_json::json!({ "id": 40569221, "title": "DAMN.", "explicit_lyrics": explicit, "artist": { "id": 525046, "name": "Kendrick Lamar" } }), "").unwrap();
+        assert!(album(true).explicit);
+        assert!(!album(false).explicit);
     }
 
     #[test]

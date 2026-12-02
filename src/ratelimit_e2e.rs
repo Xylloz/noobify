@@ -29,7 +29,7 @@ static YT_FETCHES: AtomicUsize = AtomicUsize::new(0);
 /// What each SoundCloud fetch sent, by track id, in order.
 static SERVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static NOTICES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// The songs played (`rl-play`), as their searches are worded, for `match3`.
+/// The songs played (`rl-play`), as their searches are worded, for `youtube::match_name`.
 static PLAYED: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 static STORMS: AtomicU64 = AtomicU64::new(0);
 
@@ -122,7 +122,7 @@ fn report(player: &PlayerHandle) -> Value {
     let current = s.current().cloned();
     let (failed, error, sounds) = (s.failed, s.error.clone(), s.playing && !s.loading);
     drop(s);
-    let poisoned = lock(&PLAYED).iter().filter(|(q, secs)| crate::youtube::match3_soundcloud(q, *secs)).count();
+    let poisoned = lock(&PLAYED).iter().filter(|(q, secs)| crate::youtube::matched_soundcloud(q, *secs)).count();
     serde_json::json!({
         "yt_attempts": crate::limits::e2e_counts::attempts("YouTube"),
         "yt_fetches": YT_FETCHES.load(Ordering::Relaxed),

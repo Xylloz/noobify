@@ -50,6 +50,12 @@ pub struct Track {
     /// Larger cover for cards and the now-playing panel.
     pub art_big: Option<String>,
     pub duration_ms: u32,
+    /// Marked explicit by its catalogue (Spotify's `explicit`, Deezer's
+    /// `explicit_lyrics`): the record as it was made, swearing and all. False when not,
+    /// or not known. What matching wants a record's explicit copy by (see
+    /// `youtube::source_for`), and what a music video's audio is chosen by (see
+    /// `video::plays_own_sound`).
+    pub explicit: bool,
     /// When the song was put in the list it is shown in (a playlist, the liked songs),
     /// in unix seconds; 0 when that isn't known. Set as each list is read, from what
     /// Spotify or the times kept here say, and for a song put in a playlist here, when
@@ -87,6 +93,9 @@ pub struct Card {
     /// When it was put in the library, in unix seconds (0 when not known), for the
     /// library's Recently added.
     pub added: u64,
+    /// An album marked explicit by its catalogue (Deezer's `explicit_lyrics`; Spotify's
+    /// albums carry no such mark, only their songs). False when not, or not known.
+    pub explicit: bool,
 }
 
 #[derive(Default)]
@@ -160,6 +169,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         art,
         art_big,
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
+        explicit: v["explicit"].as_bool().unwrap_or(false),
         uploader: String::new(),
         channel: String::new(),
         added_at: 0,
@@ -176,6 +186,7 @@ fn album_card(v: &Value) -> Option<Card> {
         date: s(&v["release_date"]),
         by: v["artists"].as_array().into_iter().flatten().map(|a| (s(&a["name"]), s(&a["id"]))).collect(),
         added: 0,
+        explicit: false,
     })
 }
 
@@ -231,6 +242,7 @@ fn artist_card(v: &Value) -> Option<Card> {
         date: String::new(),
         by: Vec::new(),
         added: 0,
+        explicit: false,
     })
 }
 
@@ -243,6 +255,7 @@ fn playlist_card(v: &Value) -> Option<Card> {
         date: String::new(),
         by: Vec::new(),
         added: 0,
+        explicit: false,
     })
 }
 
@@ -429,6 +442,28 @@ fn played(v: &Value) -> Vec<(Track, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A song's explicit mark is read from the Web API's `explicit` (as its track
+    /// object has it); a song without one is not explicit. Spotify's albums have no
+    /// such mark.
+    #[test]
+    fn spotify_says_which_songs_are_explicit() {
+        let song = |explicit: Option<bool>| {
+            let mut v = serde_json::json!({ "uri": "spotify:track:7KXjTSCq5nL1LoYtL7XAwS", "name": "HUMBLE.", "duration_ms": 177000, "artists": [{ "name": "Kendrick Lamar", "id": "2YZyLoL8N0Wb9xBt1NhZWg" }], "album": { "name": "DAMN.", "id": "4eLPsYPBmXABThSJ821sqY", "images": [] } });
+            if let Some(e) = explicit {
+                v["explicit"] = e.into();
+            }
+            track(&v, None).unwrap()
+        };
+        assert!(song(Some(true)).explicit);
+        assert!(!song(Some(false)).explicit);
+        assert!(!song(None).explicit);
+        let album = album_card(&serde_json::json!({ "id": "4eLPsYPBmXABThSJ821sqY", "name": "DAMN.", "artists": [], "images": [], "release_date": "2017-04-14" })).unwrap();
+        assert!(!album.explicit);
+        // (Kept before the mark was: read back as not explicit.)
+        let old: Track = serde_json::from_str(r#"{"uri":"spotify:track:x","name":"Song"}"#).unwrap();
+        assert!(!old.explicit);
+    }
 
     #[test]
     fn top_lists_are_asked_for_over_each_range() {
