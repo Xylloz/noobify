@@ -7563,8 +7563,22 @@ fn now_layout(top: Rect, wide: bool, has_words: bool, theater: bool, share: f32,
     } else {
         Rect::from_min_max(pos2(info.right() + 40.0, info.top()), pos2(top.right(), info.bottom()))
     };
+    // On a wide page the lyrics are held to a measure that reads comfortably, and the
+    // picture and lyrics together are centred in it, rather than lines lost at the left
+    // of a column running to the far edge. (Not stacked, nor in Theater, where the
+    // video fills the room.)
+    if has_words && !stacked && !theater && lyrics.width() > NOW_LYRICS_MOST {
+        let by = vec2((lyrics.width() - NOW_LYRICS_MOST) / 2.0, 0.0);
+        let lyrics = Rect::from_min_size(lyrics.min + by, vec2(NOW_LYRICS_MOST, lyrics.height()));
+        return NowLayout { side, art: art.translate(by), info: info.translate(by), text: text.translate(by), lyrics, stacked };
+    }
     NowLayout { side, art, info, text, lyrics, stacked }
 }
+
+/// The widest Now Playing's lyrics are beside the picture, in points: a sung line of
+/// some 60 letters. Wider than they are in the usual window (1280 by 800, at most 823
+/// points, with two lines of samples under the cover), so that one doesn't move.
+const NOW_LYRICS_MOST: f32 = 840.0;
 
 /// Now Playing's visualiser, `tall`, along the bottom of `full` (see `now_full`).
 fn now_viz_area(full: Rect, tall: f32) -> Rect {
@@ -11790,6 +11804,39 @@ fn now_playing_s_usual_layout_is_where_it_always_was() {
         }
     );
     assert!((video.side - 528.21).abs() < 1e-2 && (video.lyrics.width() - 553.79).abs() < 1e-2, "{video:?}");
+    // Nor with lines of samples under the cover, or the video at its least share: the
+    // lyrics stay short of their measure, from the cover to the page's right edge.
+    for (wide, share, fact_lines) in [(false, 0.5, 1), (false, 0.5, 2), (true, 0.3, 0), (true, 0.3, 2)] {
+        let l = now_layout(top, wide, true, false, share, fact_lines);
+        assert!(l.lyrics.width() < NOW_LYRICS_MOST && l.info.left() == top.left() && l.lyrics.right() == top.right(), "{l:?}");
+    }
+}
+
+/// In a wide window the lyrics are held to a measure and centred with the picture;
+/// Theater and a narrow (stacked) page are as before.
+#[cfg(test)]
+#[test]
+fn now_playing_s_lyrics_are_held_to_a_measure_in_a_wide_window() {
+    // A maximised 2560 by 1440 window: a page some 2400 points wide.
+    let top = Rect::from_min_size(pos2(98.0, 104.0), vec2(2400.0, 1000.0));
+    let l = now_layout(top, false, true, false, 0.5, 0);
+    assert_eq!(l.side, 520.0);
+    assert_eq!(l.lyrics.width(), NOW_LYRICS_MOST);
+    let margin = (2400.0 - 520.0 - 40.0 - NOW_LYRICS_MOST) / 2.0;
+    assert_eq!(l.art.left(), top.left() + margin);
+    assert_eq!(l.lyrics.right(), top.right() - margin);
+    assert_eq!(l.art.top(), top.top());
+    // The video too, at its share of the page.
+    let v = now_layout(top, true, true, false, 0.5, 0);
+    assert_eq!(v.lyrics.width(), NOW_LYRICS_MOST);
+    assert!((v.info.left() - top.left() - (top.right() - v.lyrics.right())).abs() < 1e-3);
+    // Theater keeps the lyrics running to the edge.
+    let t = now_layout(top, true, true, true, 0.7, 0);
+    assert_eq!((t.info.left(), t.lyrics.right()), (top.left(), top.right()));
+    // Stacked, as before.
+    let narrow = Rect::from_min_size(top.min, vec2(600.0, 700.0));
+    let st = now_layout(narrow, false, true, false, 0.5, 0);
+    assert!(st.stacked && st.lyrics.left() == narrow.left() && st.lyrics.right() == narrow.right());
 }
 
 /// However wide or tall the page, Now Playing's picture, its words and the lyrics
@@ -11832,6 +11879,18 @@ fn now_playing_s_layout_holds_on_any_page() {
                         }
                         // (As before this test: a stacked video is sized by the page's height
                         // alone, so in a page narrower than that it runs past the right edge.)
+                        // Beside the picture (outside Theater) the lyrics are held to their
+                        // measure, and the two are centred in the page; in Theater they
+                        // run to its right edge.
+                        if has_words && !l.stacked {
+                            if theater {
+                                assert_eq!(l.lyrics.right(), top.right(), "{said}");
+                            } else {
+                                assert!(l.lyrics.width() <= NOW_LYRICS_MOST + 1e-3, "{said}");
+                                assert!(((l.info.left() - top.left()) - (top.right() - l.lyrics.right())).abs() < 1e-2, "{said}");
+                                assert!((l.lyrics.left() - l.info.right() - 40.0).abs() < 1e-3, "{said}");
+                            }
+                        }
                         let fits = top.height() >= now_art_least(wide, has_words, l.stacked) + now_text_h(theater, fact_lines) && !(l.stacked && wide && l.side > top.width());
                         if fits {
                             for r in [l.art, l.info, l.text] {
