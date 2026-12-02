@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>noobify: all your music, one quiet player</title>
-<meta name="description" content="A free, local-first music player for Windows. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No account, no cloud, no tracking.">
+<meta name="description" content="A free, open-source music player for Windows, native and written in Rust. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no tracking.">
 <link rel="canonical" href="https://noobify.xyz/">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0b0d15">
@@ -35,6 +35,70 @@
 <script src="/v/d/d.js"></script>
 <script src="/js/clips.js" defer></script>
 <script src="/js/send.js" defer></script>
+<!-- For search engines and AI search: what noobify is, and the FAQ below word for word
+     (site/test-routes.mjs checks each answer against the page). Data, never run. -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "name": "Noobify",
+      "description": "A lightweight, open-source music player for Windows, native and written in Rust. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no tracking.",
+      "softwareVersion": "0.5.0",
+      "operatingSystem": "Windows 10, Windows 11",
+      "applicationCategory": "MultimediaApplication",
+      "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+      "url": "https://noobify.xyz",
+      "downloadUrl": "https://noobify.xyz/download",
+      "codeRepository": "https://github.com/Xylloz/noobify",
+      "sameAs": ["https://github.com/Xylloz/noobify"],
+      "image": "https://noobify.xyz/img/og.jpg",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "How much memory does it use?",
+          "acceptedAnswer": { "@type": "Answer", "text": "About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was back at about 61 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives." }
+        },
+        {
+          "@type": "Question",
+          "name": "Does it work offline?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Your own files always play. Songs you've already played from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and skips the rest until it's back. Work offline in Settings keeps it off the internet whenever you choose." }
+        },
+        {
+          "@type": "Question",
+          "name": "Do I need Spotify?",
+          "acceptedAnswer": { "@type": "Answer", "text": "No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a Spotify account on the free plan plays whatever you pick, in any order." }
+        },
+        {
+          "@type": "Question",
+          "name": "Does it work with Discord?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. With Discord open, your profile shows the song you're playing. When you host a listening party, your status gets a button to join it, and friends can ask to join from there. One switch in Settings turns all of it off." }
+        },
+        {
+          "@type": "Question",
+          "name": "Is it free?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes, completely. No ads, no paid tier, no account." }
+        },
+        {
+          "@type": "Question",
+          "name": "What data do you keep?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (%APPDATA%\\noobify). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The privacy page has the details." }
+        },
+        {
+          "@type": "Question",
+          "name": "Is it open source?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes. noobify is written in Rust and licensed under the GNU GPL, version 3. The source is on GitHub." }
+        }
+      ]
+    }
+  ]
+}
+</script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -90,6 +154,7 @@
       <li>No account, ever</li>
       <li>Plays offline</li>
       <li>~51 MB RAM · ~14 ms pages</li>
+      <li>Open source, GPL-3.0</li>
     </ul>
   </div>
   <p class="cover-credit">Cover: Skyline's city, by <a href="https://catzz.work">catzz.work</a></p>
@@ -788,7 +853,7 @@
         </details>
         <details>
           <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a free Spotify account plays whatever you pick, in any order.</p>
+          <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a Spotify account on the free plan plays whatever you pick, in any order.</p>
         </details>
       </div>
       <div class="tile faq-col reveal">
@@ -819,6 +884,10 @@
         <details>
           <summary>Do my friends need anything to join a party?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>Just noobify. The invite link offers it to anyone who doesn't have it yet. No accounts and no Premium.</p>
+        </details>
+        <details>
+          <summary>Is it open source?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Yes. noobify is written in Rust and licensed under the GNU GPL, version 3. <a class="link" href="https://github.com/Xylloz/noobify">The source is on GitHub</a>.</p>
         </details>
       </div>
     </div>
@@ -864,7 +933,7 @@
   <div class="wrap foot-in">
     <div class="foot-brand">
       <a class="brand" href="#top"><img src="/favicon.svg" width="24" height="24" alt=""><span>noob<span class="ify">ify</span></span></a>
-      <p>A free, local-first music player for Windows.</p>
+      <p>A free, open-source, local-first music player for Windows.</p>
     </div>
     <nav class="foot-nav" aria-label="More">
       <div>
@@ -872,6 +941,7 @@
         <ul>
           <li><a href="/download">Download</a></li>
           <li><a href="/releases">Releases</a></li>
+          <li><a href="https://github.com/Xylloz/noobify">Source code</a></li>
         </ul>
       </div>
       <div>

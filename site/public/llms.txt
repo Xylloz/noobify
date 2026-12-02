@@ -1,0 +1,67 @@
+# noobify
+
+> noobify is a lightweight, open-source music player for Windows 10 and 11, written in Rust as a native desktop app (no browser engine inside). It plays your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library, one queue and one search. It plays offline, shows timed lyrics and lined-up music videos, and runs Discord listening parties. No ads, no account, no analytics. Licensed under the GNU GPL, version 3.
+
+- Current version: 0.5.0 (stable)
+- Platform: Windows 10 or 11, 64-bit. Installs without admin rights and keeps itself up to date.
+- License: GPL-3.0-only
+- Price: none. No ads, no paid tier, no noobify account.
+
+## Links
+
+- [Website](https://noobify.xyz/): features, memory figures, comparison and FAQ
+- [Download](https://noobify.xyz/download): the newest Windows installer
+- [Releases](https://noobify.xyz/releases): every version and what changed in it
+- [Privacy](https://noobify.xyz/privacy): everything noobify talks to, and what the listening-party relay keeps
+- [Source code](https://github.com/Xylloz/noobify): the GPL-3.0 source on GitHub
+
+## Memory and speed
+
+Measured on Windows 11 in Task Manager (private working set), late 2026:
+
+- About 51 MB with nothing playing, in one process.
+- Under 100 MB while playing music (about 51–95 MB idle or playing).
+- About 75 MB after five hours running.
+- About 280–300 MB while decoding a 1080p music video, only while it is being watched. After five 1080p music videos in a row it settles back to about 61 MB.
+- For comparison on the same PC: Spotify Desktop's idle homepage took about 656 MB across 7 processes, and a paused YouTube watch page in Chrome about 544 MB across 13 processes.
+- Pages open on the next frame (about 14 ms); a 2,400-song library loads in about 30 ms. Your own files and saved songs start the moment you press play.
+- Settings shows noobify's memory, the same figure Task Manager gives.
+
+## What it plays
+
+- Your own music files: drag files or whole folders onto any playlist; they play from where they are, with their tags and covers.
+- YouTube, including what only exists there: remixes, sped-up edits, live sets, covers.
+- SoundCloud: tracks, plus your SoundCloud likes and playlists.
+- Spotify: sign in and your playlists, liked songs and albums come over. A Spotify account on the free plan plays whatever you pick, in any order. Spotify is optional.
+- All of these can sit in the same playlist and play one after another.
+
+## Offline
+
+- Your own files always play.
+- Songs you have played from YouTube or SoundCloud are kept on your disk; liked and saved songs stay for good, and a whole playlist can be downloaded.
+- With no internet, noobify plays what is on your PC and skips the rest until it is back. "Work offline" in Settings keeps it off the internet whenever you choose.
+- "Use it offline" on the first screen sets it up for your own music folders only.
+
+## Lyrics and music videos
+
+- Synced lyrics follow the song, word by word when the timing is there.
+- The official music video plays beside them, lined up with the record.
+- A "Music video audio" setting (Auto, Always studio, Always video) decides whether the studio recording or the video's own audio plays under a video, so an explicit song can stay explicit under a clean video.
+
+## Discord and listening parties
+
+- With Discord open, your profile shows the song you are playing.
+- Host a listening party and friends listen in sync: one shared queue, live reactions, and a recap card at the end. Your Discord status gets a button to join.
+- Friends need only noobify: no accounts and no Spotify Premium.
+- One switch in Settings turns Discord features off.
+
+## Privacy
+
+- No noobify account, no ads, no analytics or tracking. Nothing reports what you play.
+- Your library, playlists, likes, stats and settings are plain files in `%APPDATA%\noobify` on your PC.
+- noobify talks to YouTube, Spotify, SoundCloud and other music services directly from your PC; nothing passes through noobify's servers.
+- The one service noobify runs is a small relay for listening parties. It passes the song and who is in the party, and the room is wiped when it ends.
+
+## Not affiliated
+
+noobify is not affiliated with Spotify, YouTube, SoundCloud or Google.

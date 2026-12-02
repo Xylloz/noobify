@@ -7,7 +7,7 @@
 // `run_worker_first` (wrangler.toml: a path missing there never reaches the script, and
 // Cloudflare answers it with the site's "not found" page):
 //   node test-routes.mjs
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import site from "./src/index.js";
 import relay from "../relay/src/index.js";
 
@@ -157,6 +157,72 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/rele
 for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json", "/releases/x", "/api", "/api/other", "/l", "/lists", "/songs", "/playlist"]) {
   const { by } = await ask(path);
   check(by === "site" && !runs(path), `${path} is the site's`);
+}
+
+// What search engines and AI search read: robots.txt, the sitemap and llms.txt are the
+// site's own files, said in UTF-8 with the type _headers gives them (Cloudflare serves a
+// file with the headers _headers names over its own; the file being there in public/ and
+// reaching ASSETS is what makes it a 200), and the page's structured data says what the
+// page says.
+{
+  const read = (f) => readFileSync(here(f), "utf8");
+  for (const path of ["/robots.txt", "/sitemap.xml", "/llms.txt"]) {
+    const { by } = await ask(path);
+    check(by === "site" && !runs(path) && read(`./public${path}`).length > 0, `${path} is a file of the site's`);
+  }
+  // _headers: each path's block, its lines indented under it.
+  const blocks = new Map();
+  let at = null;
+  for (const line of read("./public/_headers").split(/\r?\n/)) {
+    if (!line.trim() || line.trim().startsWith("#")) continue;
+    if (!/^\s/.test(line)) blocks.set((at = line.trim()), []);
+    else blocks.get(at).push(line.trim());
+  }
+  const typed = { "/robots.txt": "text/plain; charset=utf-8", "/sitemap.xml": "application/xml; charset=utf-8", "/llms.txt": "text/plain; charset=utf-8" };
+  for (const [path, type] of Object.entries(typed)) {
+    check((blocks.get(path) || []).filter((l) => /^content-type:/i.test(l)).join() === `Content-Type: ${type}`, `${path} is served as ${type}`);
+  }
+
+  const robots = read("./public/robots.txt");
+  const agents = [...robots.matchAll(/^User-agent:\s*(\S+)\s*\nAllow: \/\s*$/gm)].map((m) => m[1]);
+  check(["*", "Googlebot", "Bingbot", "OAI-SearchBot", "PerplexityBot", "ClaudeBot", "Claude-SearchBot"].every((a) => agents.includes(a)) && !/^Disallow/im.test(robots), "robots.txt welcomes every crawler, search and AI search by name, and turns none away");
+  check(/^Sitemap: https:\/\/noobify\.xyz\/sitemap\.xml$/m.test(robots), "robots.txt names the sitemap");
+
+  const sitemap = read("./public/sitemap.xml");
+  const urls = [...sitemap.matchAll(/<url><loc>([^<]+)<\/loc><lastmod>([^<]+)<\/lastmod><\/url>/g)];
+  check(sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>') && sitemap.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">') && sitemap.trim().endsWith("</urlset>") && (sitemap.match(/<url>/g) || []).length === urls.length, "sitemap.xml is a sitemap, every entry whole");
+  const locs = urls.map((m) => m[1]);
+  check(["https://noobify.xyz/", "https://noobify.xyz/releases", "https://noobify.xyz/privacy", "https://noobify.xyz/llms.txt"].every((u) => locs.includes(u)) && urls.every((m) => m[2] === "2026-12-02" && m[1].startsWith("https://noobify.xyz/")), "sitemap.xml lists the home page, releases, privacy and llms.txt, at noobify.xyz");
+
+  const llms = read("./public/llms.txt");
+  check(/^# noobify\r?\n/.test(llms) &&/^> /m.test(llms) && ["https://noobify.xyz/", "https://noobify.xyz/download", "https://noobify.xyz/releases", "https://github.com/Xylloz/noobify"].every((u) => llms.includes(`(${u})`)), "llms.txt is a fact sheet with the site, download, releases and source links");
+
+  // The page's head, and its structured data.
+  const home = read("./public/index.html");
+  check(home.includes('<link rel="canonical" href="https://noobify.xyz/">') && /<meta name="description" content="[^"]{50,}">/.test(home), "the page names its canonical address and describes itself");
+  const image = (home.match(/<meta property="og:image" content="https:\/\/noobify\.xyz(\/[^"]+)">/) || [])[1];
+  check(image && read(`./public${image}`).length > 0 && home.includes(`<meta name="twitter:image" content="https://noobify.xyz${image}">`), "its share picture is a file of the site's");
+  const ld = [...home.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+  const graph = ld.flatMap((d) => d["@graph"] || [d]);
+  const app = graph.find((n) => n["@type"] === "SoftwareApplication") || {};
+  const want = { name: "Noobify", softwareVersion: "0.5.0", operatingSystem: "Windows 10, Windows 11", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
+  check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", "its SoftwareApplication data names noobify 0.5.0, free, GPL-3.0, with its download and source");
+  const cargo = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8");
+  check(new RegExp(`^version = "${app.softwareVersion}"\\r?$`, "m").test(cargo),"the version it gives is Cargo.toml's");
+  // Every question in the data is one the page shows, answered the same, word for word.
+  const text = (html) => html.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
+  const shown = new Map([...home.matchAll(/<summary>([^<]*)<svg[\s\S]*?<\/summary>\s*<p>([\s\S]*?)<\/p>\s*<\/details>/g)].map((m) => [text(m[1]), text(m[2])]));
+  const faq = graph.find((n) => n["@type"] === "FAQPage")?.mainEntity || [];
+  check(faq.length >= 5 && faq.every((q) => q["@type"] === "Question" && shown.get(q.name) === q.acceptedAnswer?.text), `its FAQPage data (${faq.length} questions) matches the page's own questions and answers`);
+  for (const q of faq) if (shown.get(q.name) !== q.acceptedAnswer?.text) console.log("     differs:", q.name);
+
+  // Every address the site's own text files name is on a public host it means to name:
+  // nothing staging or internal slips in.
+  const hosts = new Set(["noobify.xyz", "downloads.noobify.xyz", "github.com", "catzz.work", "www.gnu.org", "openfontlicense.org", "scripts.sil.org", "schema.org", "www.sitemaps.org", "www.w3.org", "www.cloudflare.com"]);
+  const textual = /\.(html|txt|xml|css|js|json|webmanifest|svg)$|\/_headers$/;
+  const files = readdirSync(here("./public/"), { recursive: true }).map((f) => `./public/${String(f).replace(/\\/g, "/")}`).filter((f) => textual.test(f));
+  const strays = files.flatMap((f) => [...read(f).matchAll(/https?:\/\/([a-z0-9.-]+)/gi)].map((m) => m[1].toLowerCase()).filter((h) => !hosts.has(h)).map((h) => `${f}: ${h}`));
+  check(files.length > 5 && strays.length === 0, `every address in the site's ${files.length} text files is on a known public host${strays.length ? ": " + strays.join(", ") : ""}`);
 }
 
 // The two lists say the same.
