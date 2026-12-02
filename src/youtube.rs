@@ -3934,6 +3934,52 @@ fn ask_songs(query: &str) -> Vec<Track> {
     found
 }
 
+/// How likely an upload (`t`, its channel in `artists`, played `plays` times) found
+/// for "artist - title" of `secs` seconds is the song's music video, for ranking them
+/// (see `official_videos`): its plays (on a log scale), a minute off the song's length
+/// costing as much as ten times fewer plays, the artist's own channel (or a VEVO one)
+/// ahead, and the record with a still ("official audio") far behind. Its title's words
+/// count too (see `video_words`).
+fn video_likely(artist: &str, title: &str, secs: u32, t: &Track, plays: u64) -> f64 {
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let own_channel = |channel: &str| {
+        let (channel, artist) = (squash(channel), squash(artist.split(',').next().unwrap_or(artist)));
+        !artist.is_empty() && (channel.contains(&artist) || channel.ends_with("vevo"))
+    };
+    let off_by = if secs == 0 { 0.0 } else { (t.duration_ms as f64 / 1000.0 - secs as f64).abs() };
+    let own = own_channel(&t.artists);
+    let mut score = (plays as f64 + 1.0).ln() - off_by / 60.0 * 10f64.ln() + if own { 1.0 } else { 0.0 };
+    if still_titled(&t.name) && !still_titled(title) {
+        score -= 1000.0;
+    }
+    score + video_words(artist, title, &t.name, own)
+}
+
+/// Words in a music video's title that say it is the cleaned-up cut ("Clean", "Radio
+/// Edit", "Bleeped"…): such a video is put behind as if a thousand times less played.
+const CLEANED_UP: [&str; 5] = ["clean", "censored", "radio edit", "tv edit", "bleeped"];
+/// Words in a music video's title that say it is the cut as it was made ("Explicit",
+/// "Uncensored"…): put ahead as if a hundred times more played, but only on the
+/// artist's own channel or a VEVO one, so a fan's re-upload never comes before the
+/// real video by saying so.
+const AS_MADE: [&str; 4] = ["explicit", "uncensored", "dirty", "unrated"];
+
+/// What a music video's title (`name`) says of which cut it is, on the scale of
+/// `video_likely`: none of it for a word the song's own title (or its artist's name,
+/// "Clean Bandit") has too. `own`: the artist's own channel, or a VEVO one. (YouTube's
+/// listings carry no explicit mark for videos: the title is all there is.)
+fn video_words(artist: &str, title: &str, name: &str, own: bool) -> f64 {
+    let said = |word: &str| times_said(name, word) > times_said(title, word) + times_said(artist, word);
+    let mut score = 0.0;
+    if CLEANED_UP.iter().any(|w| said(w)) {
+        score -= 1000f64.ln();
+    }
+    if own && AS_MADE.iter().any(|w| said(w)) {
+        score += 100f64.ln();
+    }
+    score
+}
+
 /// The official music videos there are for the song `title` by `artist` (`secs`
 /// long, 0 if not known), the likeliest first: each one's id and length in seconds.
 /// Only what YouTube itself marks as an official music video counts, and it has to
@@ -3949,7 +3995,9 @@ fn ask_songs(query: &str) -> Vec<Track> {
 /// minute longer weighs as much as a tenth of the plays, so a short film, a live take
 /// or an extended cut goes behind the video proper. One titled as the audio, the
 /// lyrics or a visualiser is the record with a still or words over it: those come
-/// after every real video, for a song that has nothing else.
+/// after every real video, for a song that has nothing else. A title saying it is the
+/// cleaned-up cut goes behind, and one saying it is the explicit cut, on the artist's
+/// own channel or VEVO, ahead (see `video_words`).
 pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend) -> Option<(Vec<(String, u32)>, bool)> {
     let query = format!("{artist} - {title}");
     // YouTube's own search knows each upload's full title ("... (Official Video)");
@@ -3974,19 +4022,7 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend
     // the featured artist is on.)
     let plain = Some(crate::lyrics::unbracketed(title)).filter(|plain| !plain.is_empty()).unwrap_or(title.to_owned());
     let fitting = |t: &Track, plays: u64| fit_of(artist, &plain, 0, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64).is_some();
-    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let own_channel = |channel: &str| {
-        let (channel, artist) = (squash(channel), squash(artist.split(',').next().unwrap_or(artist)));
-        !artist.is_empty() && (channel.contains(&artist) || channel.ends_with("vevo"))
-    };
-    let likely = |t: &Track, plays: u64| {
-        let off_by = if secs == 0 { 0.0 } else { (t.duration_ms as f64 / 1000.0 - secs as f64).abs() };
-        let mut score = (plays as f64 + 1.0).ln() - off_by / 60.0 * 10f64.ln() + if own_channel(&t.artists) { 1.0 } else { 0.0 };
-        if still_titled(&t.name) && !still_titled(title) {
-            score -= 1000.0;
-        }
-        score
-    };
+    let likely = |t: &Track, plays: u64| video_likely(artist, title, secs, t, plays);
     // (score, id, seconds)
     let mut found: Vec<(f64, String, u32)> = uploads.iter().filter(|(t, plays)| fitting(t, *plays)).map(|(t, plays)| (likely(t, *plays), video_id(t), t.duration_ms / 1000)).collect();
     // What only YouTube Music listed has the record's title for a name, which cannot
@@ -6468,6 +6504,37 @@ mod tests {
         assert!(!swap_waits(&track) && read(&key, "stale").is_none() && read(&key, "ok").is_some() && own_audio(&key));
         *PLAYING.lock().unwrap() = None;
         *FAKE_DOWNLOAD.lock().unwrap() = None;
+    }
+
+    /// A music video's title saying it is the cleaned-up cut puts it behind the video
+    /// proper, however much more played; one saying it is the explicit cut comes ahead,
+    /// but only on the artist's own channel or VEVO: a fan's re-upload saying so never
+    /// outranks the real video. A word the song's own title or artist has counts for
+    /// nothing ("Clean" by Taylor Swift, Clean Bandit, "Dirty Laundry").
+    #[test]
+    fn a_videos_title_words_say_which_cut_it_is_guarded() {
+        let video = |name: &str, channel: &str, plays: u64| super::video_likely("Kendrick Lamar", "HUMBLE.", 177, &Track { name: name.into(), artists: channel.into(), duration_ms: 184_000, ..Default::default() }, plays);
+        let proper = video("Kendrick Lamar - HUMBLE.", "KendrickLamarVEVO", 100_000_000);
+        for clean in ["Kendrick Lamar - HUMBLE. (Clean)", "Kendrick Lamar - HUMBLE. (Censored)", "HUMBLE. (Radio Edit)", "HUMBLE. [TV Edit]", "HUMBLE. - Bleeped"] {
+            assert!(video(clean, "KendrickLamarVEVO", 1_000_000_000) < proper, "{clean}");
+        }
+        // The cut as it was made, on the artist's own channel or VEVO, comes first...
+        for made in ["Kendrick Lamar - HUMBLE. (Explicit)", "HUMBLE. (Uncensored)", "HUMBLE. (Dirty)", "HUMBLE. (Unrated Version)"] {
+            assert!(video(made, "KendrickLamarVEVO", 20_000_000) > proper, "{made}");
+            assert!(video(made, "Kendrick Lamar", 20_000_000) > proper, "{made}");
+            // ...and a fan's re-upload saying so, as played, never does.
+            assert!(video(made, "Rap Uploads HD", 100_000_000) < proper, "{made}");
+            assert_eq!(super::video_words("Kendrick Lamar", "HUMBLE.", made, false), 0.0, "{made}");
+        }
+        // ("Uncensored" is not "censored".)
+        assert!(super::video_words("Kendrick Lamar", "HUMBLE.", "HUMBLE. (Uncensored)", true) > 0.0);
+        // Words of the song's own.
+        assert_eq!(super::video_words("Taylor Swift", "Clean", "Taylor Swift - Clean (Official Video)", true), 0.0);
+        assert_eq!(super::video_words("Clean Bandit", "Rather Be", "Clean Bandit - Rather Be ft. Jess Glynne (Official Video)", true), 0.0);
+        assert!(super::video_words("Clean Bandit", "Rather Be", "Clean Bandit - Rather Be (Clean)", true) < 0.0);
+        assert_eq!(super::video_words("Carrie Underwood", "Dirty Laundry", "Carrie Underwood - Dirty Laundry (Official Video)", true), 0.0);
+        // Nothing said: as before.
+        assert_eq!(super::video_words("Kendrick Lamar", "HUMBLE.", "Kendrick Lamar - HUMBLE. (Official Video)", true), 0.0);
     }
 
     /// The matcher raised to 4 (YouTube Music's explicit records again): a song banked
