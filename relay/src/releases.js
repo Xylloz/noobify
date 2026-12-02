@@ -143,7 +143,8 @@ a{color:var(--accent-2)}
 .bar-in{display:flex;align-items:center;gap:8px 18px;min-height:60px;flex-wrap:wrap}
 .brand{display:inline-flex;align-items:center;gap:9px;min-height:44px;font:600 18px var(--mono);letter-spacing:-.02em;color:var(--text);text-decoration:none}
 .brand img{width:26px;height:26px}
-.brand span{color:var(--accent)}
+.brand b{font-weight:inherit}
+.brand b span{color:var(--accent)}
 .nav{display:flex;gap:2px 14px;flex-wrap:wrap;margin-right:auto}
 .nav a{display:inline-flex;align-items:center;min-height:44px;padding:0 4px;font:500 14px var(--mono);color:var(--dim);text-decoration:none}
 .nav a:hover,.nav a[aria-current]{color:var(--text)}
@@ -301,7 +302,7 @@ function page(body, status, cache) {
 <style>
 ${STYLE}
 </style></head><body>
-<header class="bar"><div class="wrap bar-in"><a class="brand" href="${GET}"><img src="${ICON}" alt="" width="26" height="26">noob<span>ify</span></a><nav class="nav" aria-label="Site"><a href="${GET}">Home</a><a href="/releases" aria-current="page">Releases</a><a href="${SOURCE}">GitHub</a></nav><a class="btn btn-sm" href="/download">Download</a></div></header>
+<header class="bar"><div class="wrap bar-in"><a class="brand" href="${GET}"><img src="${ICON}" alt="" width="26" height="26"><b>noob<span>ify</span></b></a><nav class="nav" aria-label="Site"><a href="${GET}">Home</a><a href="/releases" aria-current="page">Releases</a><a href="${SOURCE}">GitHub</a></nav><a class="btn btn-sm" href="/download">Download</a></div></header>
 <main class="wrap">
 <div class="intro"><p class="eyebrow">Changelog</p><h1>Releases</h1><p class="lede">Every version of noobify, newest first. noobify keeps itself up to date; these are here to read what changed, or to check a download against its SHA-256.</p></div>
 ${body}
@@ -314,6 +315,7 @@ if (navigator.clipboard) {
 }
 const tabs = document.querySelectorAll(".filter a");
 for (const t of tabs) t.addEventListener("click", (e) => {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
   e.preventDefault();
   const c = t.dataset.channel;
   for (const o of tabs) o === t ? o.setAttribute("aria-current", "true") : o.removeAttribute("aria-current");
