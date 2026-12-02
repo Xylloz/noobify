@@ -5,7 +5,7 @@
 
 use crate::api::Track;
 use crate::theme::{self, pal};
-use crate::video::{Choice, Picture, Sound, UnplacedKind};
+use crate::video::{Choice, MvAudio, Picture, Sound, UnplacedKind};
 use eframe::egui::{self, Align, Color32, FontId, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use std::time::Duration;
 
@@ -60,6 +60,8 @@ pub(crate) struct AudioStatusInput {
     pub plays_own_sound: bool,
     pub picture_clean: bool,
     pub spotify_streams: bool,
+    /// Settings' "Music video audio", which a song left on Auto follows.
+    pub global: MvAudio,
     pub lyrics_on_video: bool,
     pub unplaced_reason: Option<UnplacedKind>,
 }
@@ -101,14 +103,14 @@ pub(crate) fn audio_status(s: &AudioStatusInput) -> StatusText {
             (false, line)
         }
     };
-    let auto_reason = if s.sound == Sound::Auto && s.auto_video {
-        if s.spotify_streams && s.picture_clean {
-            Some("Auto uses video audio for Spotify streams")
-        } else {
-            Some("Auto uses video audio because this video has intros or cuts")
-        }
-    } else {
-        None
+    let auto_reason = match (s.sound, s.global) {
+        (Sound::Auto, MvAudio::Studio) => Some("Auto follows Settings: Always studio audio"),
+        (Sound::Auto, MvAudio::Video) => Some("Auto follows Settings: Always video audio"),
+        // (A Spotify stream under a clean video plays the studio copy lined up with it:
+        // only one not downloaded yet goes to the video's audio.)
+        (Sound::Auto, MvAudio::Auto) if s.auto_video && s.spotify_streams && s.picture_clean => Some("Auto uses video audio until the studio copy lined up with this video is downloaded"),
+        (Sound::Auto, MvAudio::Auto) if s.auto_video => Some("Auto uses video audio because this video has a long intro or cuts"),
+        _ => None,
     };
     StatusText { spinner, primary, auto_reason }
 }
@@ -174,6 +176,7 @@ pub(crate) fn show(ui: &mut Ui, s: &SyncState<'_>) -> Option<SyncAction> {
             plays_own_sound: plays_own,
             picture_clean: picture.clean(),
             spotify_streams: s.spotify_streams,
+            global: crate::video::mv_audio(),
             lyrics_on_video: s.lyrics_on_video,
             unplaced_reason: s.unplaced_reason,
         });
@@ -288,7 +291,7 @@ fn segmented_sound(ui: &mut Ui, width: f32, active: Sound) -> Option<Sound> {
     ui.painter().rect_stroke(track_rect, 8.0, Stroke::new(1.0, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
 
     let items = [
-        (Sound::Auto, "Auto", "Uses studio audio when it lines up cleanly, or video audio for Spotify streams and videos with intros or cuts"),
+        (Sound::Auto, "Auto", "Follows Settings > Music video audio; there on Auto, uses studio audio when it lines up cleanly, or video audio for videos with a long intro or cuts"),
         (Sound::Song, "Song", "Always play the studio track's audio under the video"),
         (Sound::Video, "Video", "Always play the music video's own audio"),
     ];
@@ -478,6 +481,7 @@ mod tests {
             plays_own_sound: false,
             picture_clean: true,
             spotify_streams: false,
+            global: MvAudio::Auto,
             lyrics_on_video: false,
             unplaced_reason: None,
         }
@@ -485,7 +489,8 @@ mod tests {
 
     #[test]
     fn clean_spotify_mv_explains_spotify_streams_accurately() {
-        // Fixes the old false "doesn't line up with this video cleanly" message on clean Spotify MVs.
+        // Fixes the old false "doesn't line up with this video cleanly" message on clean
+        // Spotify MVs. (Only a stream whose studio copy isn't downloaded is on video audio.)
         let s = audio_status(&AudioStatusInput {
             sound: Sound::Auto,
             voiced: true,
@@ -497,8 +502,20 @@ mod tests {
         });
         assert!(!s.spinner);
         assert_eq!(s.primary, "Playing video audio \u{b7} lyrics synced to song");
-        assert_eq!(s.auto_reason, Some("Auto uses video audio for Spotify streams"));
+        assert_eq!(s.auto_reason, Some("Auto uses video audio until the studio copy lined up with this video is downloaded"));
         assert!(!s.auto_reason.unwrap().contains("doesn't line up"));
+    }
+
+    /// A song left on Auto says it follows "Music video audio" when that is set; a song
+    /// with its own choice says nothing of it.
+    #[test]
+    fn auto_says_it_follows_the_global_setting() {
+        let studio = audio_status(&AudioStatusInput { global: MvAudio::Studio, ..base_status() });
+        assert_eq!(studio.auto_reason, Some("Auto follows Settings: Always studio audio"));
+        let video = audio_status(&AudioStatusInput { global: MvAudio::Video, voiced: true, auto_video: true, plays_own_sound: true, ..base_status() });
+        assert_eq!(video.auto_reason, Some("Auto follows Settings: Always video audio"));
+        let own = audio_status(&AudioStatusInput { sound: Sound::Song, global: MvAudio::Video, ..base_status() });
+        assert_eq!(own.auto_reason, None);
     }
 
     #[test]
@@ -522,7 +539,7 @@ mod tests {
             ..base_status()
         });
         assert_eq!(pieced.primary, "Playing video audio \u{b7} lyrics synced to song");
-        assert_eq!(pieced.auto_reason, Some("Auto uses video audio because this video has intros or cuts"));
+        assert_eq!(pieced.auto_reason, Some("Auto uses video audio because this video has a long intro or cuts"));
 
         let captions = audio_status(&AudioStatusInput {
             sound: Sound::Video,

@@ -67,6 +67,10 @@ pub struct State {
     /// which video that is, and how long it is (ms, 0 if not known): see
     /// `video::voice`. The song then runs by the video's clock and to its length.
     voice: Option<(String, String, u32)>,
+    /// The song (by uri), streamed by Spotify, playing in its place the bank's copy its
+    /// music video was lined up with, as the record's sound under that video (see
+    /// `video::copy_under_picture`).
+    copy: Option<String>,
     /// Counts each switch of sound let go by the player itself, and each start of a
     /// song: one asked of it (see `PlayerHandle::revoice`) is no longer on its way, and
     /// may be asked again.
@@ -150,6 +154,12 @@ impl State {
     /// `video::voice`): its clock is then the video's.
     pub fn voiced(&self) -> Option<&str> {
         self.voice.as_ref().filter(|(uri, ..)| self.current().is_some_and(|t| t.uri == *uri)).map(|(_, id, _)| id.as_str())
+    }
+
+    /// Whether the song playing, one Spotify streams, plays the copy its video was lined
+    /// up with in place of the stream (see `video::copy_under_picture`).
+    pub fn copied(&self) -> bool {
+        self.copy.as_ref().is_some_and(|uri| self.current().is_some_and(|t| t.uri == *uri))
     }
 
     /// How long the song playing is, in ms (0 if not known): its video's length while
@@ -2054,6 +2064,7 @@ impl PlayerHandle {
             picks: Default::default(),
             mine: Default::default(),
             voice: None,
+            copy: None,
             revoices: 0,
             smart: Default::default(),
             hints: Default::default(),
@@ -2615,6 +2626,7 @@ impl PlayerHandle {
             s.index = None;
             s.mine.clear();
             s.voice = None;
+            s.copy = None;
             s.fresh_run();
             (s.playing, s.loading, s.ended, s.failed, s.slow, s.error) = (false, false, false, false, None, None);
             s.set_pos(0);
@@ -2819,6 +2831,9 @@ struct Staged {
     /// The video whose sound it is, and its length: what `State::voice` becomes as it
     /// takes over. `None`: the record's.
     voice: Option<(String, u32)>,
+    /// The record's sound from the copy its video was lined up with, in place of
+    /// Spotify's stream: what `State::copy` becomes as it takes over.
+    copy: bool,
     picture: crate::video::Picture,
     choice: crate::video::Choice,
     /// Where it is staged, on its own clock.
@@ -3361,6 +3376,7 @@ impl Engine {
             let Some(source) = self.youtube_source(track) else { return false };
             (source, None)
         };
+        let copy = !to_video && self.plays_copy(track);
         self.yt_count += 1;
         let number = self.yt_count;
         let choice = crate::video::choice(track);
@@ -3371,7 +3387,7 @@ impl Engine {
             notify();
         });
         crate::trace(&format!("audio: {} staged at {at} ms to take over", if to_video { "the music video's own sound" } else { "the record's sound" }));
-        self.staged = Some(Staged { number, playback, source, uri: track.uri.clone(), voice, picture, choice, at, tries: 0, seen: None });
+        self.staged = Some(Staged { number, playback, source, uri: track.uri.clone(), voice, copy, picture, choice, at, tries: 0, seen: None });
         true
     }
 
@@ -3489,6 +3505,7 @@ impl Engine {
         youtube::now_playing(&st.source);
         let mut s = self.state.locked();
         st.playback.pause(!s.playing);
+        s.copy = (st.voice.is_none() && st.copy).then(|| st.uri.clone());
         s.voice = st.voice.map(|(id, ms)| (st.uri.clone(), id, ms));
         s.set_pos(st.at);
         drop(s);
@@ -3595,7 +3612,12 @@ impl Engine {
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
         // A song whose music video is shown with its own sound plays that.
         let voice = crate::video::voice(&track).filter(|(id, _)| crate::net::up() || youtube::is_here(&youtube::Source::Video(id.clone(), None)));
-        self.state.locked().voice = voice.as_ref().map(|(id, ms)| (track.uri.clone(), id.clone(), *ms));
+        {
+            let copy = voice.is_none() && self.plays_copy(&track);
+            let mut s = self.state.locked();
+            s.voice = voice.as_ref().map(|(id, ms)| (track.uri.clone(), id.clone(), *ms));
+            s.copy = copy.then(|| track.uri.clone());
+        }
         let mut source = match voice {
             Some((id, ms)) => {
                 crate::trace(&format!("audio: the music video's own sound, {id} ({ms} ms)"));
@@ -3742,7 +3764,21 @@ impl Engine {
 
     /// Where to get this track's audio from YouTube, or `None` for Spotify's own
     /// streaming. Spotify songs go to YouTube once Spotify has refused this app the audio.
+    /// A Spotify song whose video shows with the record's sound plays the copy that
+    /// video was lined up with, from the bank, in place of the stream (see
+    /// `video::copy_under_picture`).
     fn youtube_source(&self, track: &Track) -> Option<youtube::Source> {
+        self.song_source(track).or_else(|| self.plays_copy(track).then(|| youtube::source_for(track, true)).flatten())
+    }
+
+    /// Whether `youtube_source` gives the song its video's lined-up copy, in place of
+    /// Spotify's stream, which it would play otherwise.
+    fn plays_copy(&self, track: &Track) -> bool {
+        crate::video::copy_under_picture(track) && self.song_source(track).is_none()
+    }
+
+    /// `youtube_source` as the song itself has it, its video aside.
+    fn song_source(&self, track: &Track) -> Option<youtube::Source> {
         self.sync_spotify_streams();
         // (Offline, a Spotify song whose YouTube copy is in the bank plays that: Spotify
         // can't stream it now.)
@@ -4806,6 +4842,7 @@ mod tests {
             picks: Default::default(),
             mine: Default::default(),
             voice: None,
+            copy: None,
             revoices: 0,
             smart: Default::default(),
             hints: Default::default(),
@@ -5441,7 +5478,7 @@ mod tests {
         held(&mut engine);
         let uri = state.locked().current().unwrap().uri.clone();
         let picture = crate::video::Picture { id: "x".into(), pieces: vec![(0, 0)], off: Vec::new(), sure: 100, len_ms: 0, own: true };
-        engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri, voice: None, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
+        engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri, voice: None, copy: false, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
         engine.take_over();
         assert!(engine.yt.is_some(), "the staged sound didn't take over");
         assert!(!crate::jobs::foreground_loading(), "held back after another sound took over");
@@ -6068,6 +6105,7 @@ mod steady_ten {
                 picks: Default::default(),
                 mine: Default::default(),
                 voice: None,
+                copy: None,
                 revoices: 0,
                 smart: Default::default(),
                 hints: Default::default(),

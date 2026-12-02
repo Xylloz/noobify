@@ -980,6 +980,19 @@ impl App {
     /// other sound's clock. Asked once for each change, while the song plays.
     fn revoice(&mut self, player: &crate::player::PlayerHandle, t: &Track, picture: &crate::video::Picture, choice: crate::video::Choice, voiced: bool, pos: u32, playing: bool) {
         let want = self.video_on && !crate::youtube::refused() && crate::video::plays_own_sound(t, picture, choice);
+        // A song Spotify streams, its video watched with the record's sound: the copy
+        // the video was lined up with takes over from the stream, from the same place
+        // in the song, once the picture has shown a moment (see
+        // `video::copy_under_picture`). The song plays on with it to its end.
+        if self.video_on && !want && !voiced && crate::video::copy_under_picture(t) && !player.state.locked().copied() {
+            let rendered = self.video.as_ref().is_some_and(|(id, video, shown)| *id == picture.id && shown.is_some() && !video.failed());
+            let asking = (t.uri.clone(), false);
+            if playing && rendered && self.gate_in.dwell_met && self.revoicing.as_ref() != Some(&asking) {
+                self.revoicing = Some(asking);
+                player.revoice(&t.uri, false, pos);
+            }
+            return;
+        }
         if want == voiced {
             // Taken back before it was made (the Video switch flipped back, say): it
             // isn't made after all.

@@ -479,6 +479,7 @@ pub(crate) enum Row {
     Equalizer,
     Lyrics,
     Videos,
+    VideoAudio,
     Skips,
     Offline,
     Theme,
@@ -546,12 +547,13 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 48] = [
+static ROWS: [Entry; 49] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
     e(Row::Videos, Tab::Playback, "Music videos", "Plays the official video instead of the cover.", "mv clip performance memory cpu"),
+    e(Row::VideoAudio, Tab::Playback, "Music video audio", "Sound under a music video, unless a song has its own Sync choice.", "mv sound studio clean explicit sync"),
     e(Row::Skips, Tab::Playback, "Learn from skips", "Songs and artists skipped early step back and recover later. Never hides liked songs.", "recommendations suggestions skip memory reset forgive cooled down taste"),
     e(Row::Offline, Tab::Playback, "Work offline", "Keeps noobify off the internet: only local and downloaded songs play.", "network airplane no wifi"),
     e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline"),
@@ -1385,7 +1387,7 @@ impl App {
     }
 
     fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if f.any(&[Row::Normalize, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::Skips, Row::Offline]) {
+        if f.any(&[Row::Normalize, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
             card(ui, |ui| self.playback_card(ui, ctx, cfg, f));
         }
     }
@@ -1435,6 +1437,19 @@ impl App {
                 (self.video_on, self.video_focus) = (at != 2, at == 1);
                 let (on, focus) = (self.video_on, self.video_focus);
                 config::update(|c| (c.video, c.video_focus) = (on, focus));
+            }
+        }
+        if f.shows(Row::VideoAudio) {
+            let e = entry(Row::VideoAudio);
+            use crate::video::MvAudio;
+            const AUDIO: [MvAudio; 3] = [MvAudio::Auto, MvAudio::Studio, MvAudio::Video];
+            let now = AUDIO.iter().position(|a| *a == crate::video::mv_audio()).unwrap_or(0);
+            let mut pick = None;
+            row(ui, e.title, e.about, |ui| pick = segmented(ui, &["Auto", "Always studio", "Always video"], now));
+            if let Some(at) = pick {
+                let audio = AUDIO[at];
+                crate::video::set_mv_audio(audio);
+                config::update(|c| c.video_audio = audio);
             }
         }
         if f.shows(Row::Skips) {
@@ -2725,6 +2740,7 @@ mod tests {
     fn the_rows_that_moved_are_on_their_new_tabs() {
         let on = |row: Row| (entry(row).tab, entry(row).advanced);
         assert_eq!(on(Row::Videos), (Tab::Playback, false));
+        assert_eq!(on(Row::VideoAudio), (Tab::Playback, false));
         assert_eq!(on(Row::Skips), (Tab::Playback, false));
         assert_eq!(on(Row::Offline), (Tab::Playback, false));
         for viz in [Row::VizStyle, Row::VizAcross, Row::VizBar, Row::VizColors, Row::LowPower] {

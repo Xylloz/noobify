@@ -2658,6 +2658,7 @@ impl App {
                 // Songs imported by name alone are looked up, gently (see `resolve`).
                 resolve::start();
                 youtube::set_levelling(config::load().level());
+                video::set_mv_audio(config::load().video_audio);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
                 // full) go on, from each page's last copy.
