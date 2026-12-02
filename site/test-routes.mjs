@@ -159,7 +159,7 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/rele
   const to = (page, text) => [...page.matchAll(/<a[^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g)].filter((m) => m[2] === text).map((m) => m[1]);
   check(to(home, "What's new").join() === "/releases,/releases" && to(home, "Releases").join() === "/releases" && to(privacy, "Releases").join() === "/releases", "the site's \"What's new\" and \"Releases\" links lead to noobify.xyz/releases");
   check(!home.includes("noobify-releases/releases") && !privacy.includes("noobify-releases/releases"), "none of them to GitHub's list");
-  check(to(home, "Ask on GitHub").join() === "https://github.com/Xylloz/noobify-releases/issues" && to(home, "Report a problem").join() === to(home, "Ask on GitHub").join() && to(privacy, "Report a problem").join() === to(home, "Ask on GitHub").join(), "questions and problems still go to GitHub's issues");
+  check(to(home, "Ask on GitHub").join() === "https://github.com/Xylloz/noobify/issues" && to(home, "Report a problem").join() === to(home, "Ask on GitHub").join() && to(privacy, "Report a problem").join() === to(home, "Ask on GitHub").join(), "questions and problems still go to GitHub's issues");
 }
 
 // And the site's own don't.

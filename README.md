@@ -18,8 +18,6 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
   <a href="#memory-measured"><img src="https://img.shields.io/badge/idle%20RAM-~51%20MB-2ea44f" alt="About 51 MB of RAM when idle"></a>
   <a href="https://noobify.xyz"><img src="https://img.shields.io/badge/website-noobify.xyz-8A2BE2" alt="Website: noobify.xyz"></a>
-  <!-- Discord: once noobify's server exists, drop its invite badge here, for example
-  <a href="https://discord.gg/INVITE"><img src="https://img.shields.io/discord/SERVER_ID?logo=discord&label=Discord" alt="Discord"></a> -->
 </p>
 
 <p align="center">
@@ -47,9 +45,9 @@ noobify isn't code signed yet. Every version, and what changed in it, is on
 ## Why noobify
 
 We got tired of choosing between listening on YouTube, which was never built for music,
-and the Spotify desktop app, which is heavy and keeps the good stuff behind Premium. So
-we made our own: one native program that draws its own window, with no browser engine
-inside.
+and the Spotify desktop app, which is a whole browser engine for one catalog. Our music
+was split across apps and tabs. So we made our own: one native program that draws its own
+window, with no browser engine inside, and plays all of it in one place.
 
 ### Memory, measured
 
@@ -107,9 +105,8 @@ your own files and saved songs start the moment you press play.
 - **SoundCloud**: tracks sit in the same library and queue as everything else, your
   SoundCloud likes and playlists show up in your library, and search has a SoundCloud tab.
 - **Spotify**: sign in and your playlists, liked songs and albums come straight over, even
-  playlists with thousands of songs. A Spotify account on the free plan plays whatever
-  you pick, in any order. noobify only reads your account and never changes anything in
-  it. Spotify is optional.
+  playlists with thousands of songs. noobify only reads your account and never changes
+  anything in it. Spotify is optional.
 
 A Spotify playlist, a YouTube-only remix, a SoundCloud upload and an MP3 off your drive can
 sit in the same playlist and play one after another. Your queue and your stats don't care
@@ -135,15 +132,15 @@ saved, so an explicit song stays explicit under a clean video.
 
 - **Listening parties**: send a link and listen in sync with your friends. One shared
   queue, live reactions, and a recap card when the night ends. Friends need only noobify:
-  no accounts, no Premium.
+  no noobify account required.
 - **Your Discord status**: with Discord open, your profile shows the song you're playing,
   and while you host a party it has a button to join it.
 - One switch in Settings turns all of it off.
 
 ### No ads, no account, no tracking
 
-There's no noobify account, and there never will be. No ads, trackers or analytics, in the
-app or on the website. See [License and privacy](#license-and-privacy).
+There's no noobify account, and there never will be. No ads, no tracking or third-party
+analytics, in the app or on the website. See [License and privacy](#license-and-privacy).
 
 ### Also in there
 
@@ -187,25 +184,9 @@ with the `dist` profile and makes `dist/Noobify-<version>.zip` (portable) and, w
 comes with yt-dlp, ffmpeg and Deno, so nothing else has to be installed to run it.
 `./package.sh --check` only says which Inno Setup and tools a build would use.
 
-### Demo mode and screenshots
+### Demo mode
 
-`--demo` runs with example songs and no accounts. These flags go well with it:
-
-| Flag | What it does |
-| --- | --- |
-| `--now` | Opens Now Playing |
-| `--page liked\|album\|artist` | Opens that page |
-| `--stats [span] --stats-all` | Opens listening stats |
-| `--stats-open N` | Opens stats with a section expanded |
-| `--theme N` | 0 Desktop, 1 Dark, 2 Midnight, 3 Light, 4 Ember, 5 Skyline |
-| `--size WxH` | Sets the window size |
-| `--no-queue` | Hides the queue panel |
-| `--no-lyrics` | Hides the lyrics on Now Playing |
-
-Set `NOOBIFY_DEMO_ART` to a folder of covers (`01.jpg`, `02.jpg` and so on) and the demo
-uses them, with a visualiser that moves without sound. If the folder also has a `set.json`
-(real songs, covers, artist photos and lyrics), the demo uses those instead of its own
-songs. That's how demo screenshots are made.
+Run with `--demo` to try noobify with sample songs and no accounts.
 
 ## Checks
 
@@ -222,36 +203,6 @@ To run it before every push:
 ```
 git config core.hooksPath .githooks
 ```
-
-## Releasing
-
-1. Bump `version` in `Cargo.toml`.
-2. Write its section of `CHANGELOG.md`: a one-line summary, then **New**, **Improved**,
-   **Changed** and **Fixed**. The app's What's new window and the update offer both come
-   from this.
-3. Commit, then run `./release.sh --publish`, in WSL or Git Bash.
-
-`release.sh` takes it from there, on your own machine, in a couple of minutes:
-
-- runs the tests
-- builds with the `dist` profile and packages the zip and the installer (`package.sh`:
-  Inno Setup 6, [`installer.iss`](installer.iss), and the tools it keeps between builds)
-- uploads to noobify's downloads (a Cloudflare R2 bucket served at
-  `https://downloads.noobify.xyz`, with `wrangler`): the version's files first, then
-  `releases.json` and `latest.json`, which installed copies read
-- tags the commit
-
-`./release.sh --publish --also-github` also mirrors the release to
-[noobify-releases](https://github.com/Xylloz/noobify-releases) with `gh`, where copies up
-to 0.5.0-beta.15 look for updates.
-
-Pushing a version tag still runs [`.github/workflows/release.yml`](.github/workflows/release.yml),
-which builds on GitHub and publishes to GitHub's releases alone. Code signing through
-SignPath is wired in there. It turns on once the project's SignPath variables are set. See
-[`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
-
-For a hotfix, add a fourth number: `version = "0.3.6+1"`, tagged `v0.3.6.1`. `release.sh`
-explains the details.
 
 ## Layout
 
@@ -273,9 +224,11 @@ explains the details.
 | `src/discord.rs`, `along.rs`, `link.rs` | Discord status, listening along, `noobify://` links |
 | `src/panel.rs`, `keys.rs` | Windows' media panel, keyboard shortcuts |
 | `src/update.rs`, `news.rs` | Updates, and What's new |
+| `src/feedback.rs` | The in-app feedback form |
 | `src/stats.rs`, `lastfm.rs` | Listening stats, Last.fm |
 | `src/mem.rs`, `jobs.rs` | Memory tracking (`--trace`), background job scheduling |
 | `relay/` | The listen-along relay and the "Play on noobify" page (Cloudflare Worker) |
+| `site/` | noobify.xyz: the website's pages, and the Worker that hands the relay its paths |
 | `assets/` | Fonts and the Skyline picture |
 
 ## The relay
@@ -291,7 +244,6 @@ Discord.
 cd relay
 npx wrangler dev                      # local, on :8787
 node test.mjs http://127.0.0.1:8787   # a host and two listeners against it
-npx wrangler deploy
 ```
 
 To point a build at a local relay, set `NOOBIFY_RELAY=http://127.0.0.1:8787`.
@@ -305,7 +257,7 @@ will notice the change, add a line for it in `CHANGELOG.md` under the next versi
 
 ## License and privacy
 
-**Privacy.** noobify has no account, no ads, no analytics and no telemetry: nothing
+**Privacy.** noobify has no account, no ads, no tracking or third-party analytics: nothing
 reports what you play. Your library, playlists, likes, listening stats and settings are
 plain files in `%APPDATA%\noobify` on your PC; uninstall and delete that folder and it's
 all gone. noobify talks to YouTube, Spotify, SoundCloud and the other services it uses

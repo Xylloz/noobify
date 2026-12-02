@@ -6,12 +6,14 @@ compatibility_date = "2026-10-01"
 
 # To count update checks, the relay answers those two files at noobify's downloads in
 # place of the bucket's own domain: these two exact paths, nothing else there (the setup
-# programs and zips stay served by the bucket alone). Off until turned on on purpose:
-# uncomment, then deploy the relay. (Here, above every [table], as TOML wants.)
-# routes = [
-#   { pattern = "downloads.noobify.xyz/latest.json", zone_name = "noobify.xyz" },
-#   { pattern = "downloads.noobify.xyz/latest-experimental.json", zone_name = "noobify.xyz" },
-# ]
+# programs and zips stay served by the bucket alone). On from 0.5.1. (Here, above every
+# [table], as TOML wants.) The relay's own default Cloudflare name stays on alongside them,
+# said outright, for copies that still ask it (src/along.rs).
+workers_dev = true
+routes = [
+  { pattern = "downloads.noobify.xyz/latest.json", zone_name = "noobify.xyz" },
+  { pattern = "downloads.noobify.xyz/latest-experimental.json", zone_name = "noobify.xyz" },
+]
 
 # The Discord profile widget (src/discord.js): noobify's Discord application (its id
 # is no secret). Its client secret and bot token are Worker secrets, set once with

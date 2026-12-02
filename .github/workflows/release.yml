@@ -1,15 +1,10 @@
-# Builds, signs and publishes a release when a version tag is pushed:
+# Builds and publishes a release when a version tag is pushed:
 #   git tag v0.3.3 && git push origin v0.3.3
-# The same scripts as a release made by hand (package.sh, release.sh), in steps, so
-# that noobify.exe is signed before it is packaged and the setup program before its
-# checksum goes into latest.json.
+# The same scripts as a release made by hand (package.sh, release.sh), in steps.
 #
 # Set up once, in the repository's Settings:
 #   secret   RELEASES_TOKEN        a token that may create releases in RELEASE_REPO
 #                                  (fine-grained: Contents read and write, that repo only)
-#   secret   SIGNPATH_API_TOKEN    SignPath's CI user token
-#   variable SIGNPATH_ORGANIZATION_ID
-# Until SignPath is set up, the build runs unsigned, as releases have so far.
 #
 # Nothing else runs here: pushes are checked on the developer's machine first
 # (check.sh, through .githooks/pre-push), in a minute instead of twenty.
@@ -37,8 +32,6 @@ env:
   # release built by hand (release.sh). Built into noobify.exe by the cargo step, so
   # set here, not left to release.sh.
   NOOBIFY_UPDATE_URL: https://downloads.noobify.xyz/latest.json
-  SIGNPATH_PROJECT: noobify
-  SIGNPATH_POLICY: release-signing
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -80,29 +73,6 @@ jobs:
           cp "$(find fetch/ffmpeg -maxdepth 2 -name LICENSE | head -1)" tools/ffmpeg-LICENSE.txt
           ls -l tools
 
-      # noobify.exe is signed before it is packaged, so the zip and the installer both
-      # carry the signed one.
-      - name: Hand noobify.exe over for signing
-        id: unsigned-exe
-        if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: noobify-exe
-          path: target/dist/noobify.exe
-
-      - name: Sign noobify.exe
-        if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v1
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
-          artifact-configuration-slug: exe
-          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: target/dist
-
       - name: Inno Setup
         run: |
           [ -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
@@ -112,27 +82,6 @@ jobs:
           NOOBIFY_SKIP_BUILD: "1"
           NOOBIFY_TOOLS: dist/ci/tools
         run: ./package.sh
-
-      - name: Hand the setup program over for signing
-        id: unsigned-setup
-        if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: noobify-setup
-          path: dist/Noobify-*-setup.exe
-
-      - name: Sign the setup program
-        if: github.ref_type == 'tag' && vars.SIGNPATH_ORGANIZATION_ID != ''
-        uses: signpath/github-action-submit-signing-request@v1
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
-          artifact-configuration-slug: setup
-          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: dist
 
       # A run started by hand builds and keeps the files without publishing.
       - name: Keep the files
@@ -149,8 +98,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           PYTHON: python
-          # The setup program went through SignPath (above) when it is set up.
-          NOOBIFY_SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && '1' || '' }}
         # (To GitHub's releases alone: the bucket at downloads.noobify.xyz is published
         # to from the developer's machine, see release.sh.)
         run: ./release.sh --packaged --publish --github-only

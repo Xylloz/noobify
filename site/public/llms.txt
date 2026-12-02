@@ -1,11 +1,11 @@
 # noobify
 
-> noobify is a lightweight, open-source music player for Windows 10 and 11, written in Rust as a native desktop app (no browser engine inside). It plays your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library, one queue and one search. It plays offline, shows timed lyrics and lined-up music videos, and runs Discord listening parties. No ads, no account, no analytics. Licensed under the GNU GPL, version 3.
+> noobify is a lightweight, open-source music player for Windows 10 and 11, written in Rust as a native desktop app (no browser engine inside). It plays your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library, one queue and one search. It plays offline, shows timed lyrics and lined-up music videos, and runs Discord listening parties. No ads, no noobify account, no tracking. Licensed under the GNU GPL, version 3.
 
 - Current version: 0.5.0 (stable)
 - Platform: Windows 10 or 11, 64-bit. Installs without admin rights and keeps itself up to date.
 - License: GPL-3.0-only
-- Price: none. No ads, no paid tier, no noobify account.
+- Price: free. noobify itself has no ads, no paid tier and no noobify account.
 
 ## Links
 
@@ -32,7 +32,7 @@ Measured on Windows 11 in Task Manager (private working set), late 2026:
 - Your own music files: drag files or whole folders onto any playlist; they play from where they are, with their tags and covers.
 - YouTube, including what only exists there: remixes, sped-up edits, live sets, covers.
 - SoundCloud: tracks, plus your SoundCloud likes and playlists.
-- Spotify: sign in and your playlists, liked songs and albums come over. A Spotify account on the free plan plays whatever you pick, in any order. Spotify is optional.
+- Spotify: sign in and your playlists, liked songs and albums come over. noobify only reads your account and never changes anything in it. Spotify is optional.
 - All of these can sit in the same playlist and play one after another.
 
 ## Offline
@@ -52,12 +52,13 @@ Measured on Windows 11 in Task Manager (private working set), late 2026:
 
 - With Discord open, your profile shows the song you are playing.
 - Host a listening party and friends listen in sync: one shared queue, live reactions, and a recap card at the end. Your Discord status gets a button to join.
-- Friends need only noobify: no accounts and no Spotify Premium.
+- Friends need only noobify: no noobify account required.
 - One switch in Settings turns Discord features off.
 
 ## Privacy
 
-- No noobify account, no ads, no analytics or tracking. Nothing reports what you play.
+- No noobify account, no ads, no tracking or third-party analytics. Nothing reports what you play.
+- Update checks are counted as approximate daily users per version, deduplicated in memory with a daily-rotating salt; no IPs, device IDs or cross-day history are stored. The in-app feedback form is opt-in: what you write is sent only when you click Send.
 - Your library, playlists, likes, stats and settings are plain files in `%APPDATA%\noobify` on your PC.
 - noobify talks to YouTube, Spotify, SoundCloud and other music services directly from your PC; nothing passes through noobify's servers.
 - The one service noobify runs is a small relay for listening parties. It passes the song and who is in the party, and the room is wiped when it ends.

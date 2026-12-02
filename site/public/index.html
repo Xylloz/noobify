@@ -72,7 +72,7 @@
         {
           "@type": "Question",
           "name": "Do I need Spotify?",
-          "acceptedAnswer": { "@type": "Answer", "text": "No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a Spotify account on the free plan plays whatever you pick, in any order." }
+          "acceptedAnswer": { "@type": "Answer", "text": "No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over. noobify only reads your Spotify account and never changes anything in it." }
         },
         {
           "@type": "Question",
@@ -82,7 +82,7 @@
         {
           "@type": "Question",
           "name": "Is it free?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes, completely. No ads, no paid tier, no account." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Yes, completely. noobify has no ads, no paid tier and no noobify account." }
         },
         {
           "@type": "Question",
@@ -264,7 +264,7 @@
           <div class="tile-copy">
             <p class="tag">Listening parties</p>
             <h3>Press play together.</h3>
-            <p>Send a link and listen in sync with up to 10 friends. One shared queue, live reactions, and a chaptered recap card when the night ends. No Premium, no accounts.</p>
+            <p>Send a link and listen in sync with up to 10 friends. One shared queue, live reactions, and a chaptered recap card when the night ends. Friends need only noobify: no noobify account required.</p>
           </div>
           <div class="clip clip-party" data-clip="party">
             <picture>
@@ -608,7 +608,7 @@
         <dl class="rows">
           <div><dt>Your song on your profile</dt><dd>With Discord open, your profile shows what you're playing: the song, its cover and how far in you are. One switch in Settings turns it off.</dd></div>
           <div><dt>Join, from Discord</dt><dd>Host a listening party and your status gets a button to join it. Friends ask to join from there, and you let them in.</dd></div>
-          <div><dt>Free for everyone in it</dt><dd>Up to 10 people, with one queue, reactions and a recap at the end. Nobody needs Premium or an account.</dd></div>
+          <div><dt>Free for everyone in it</dt><dd>Up to 10 people, with one queue, reactions and a recap at the end. Friends need only noobify, no noobify account.</dd></div>
         </dl>
       </article>
       <article class="tile p-tile reveal">
@@ -658,87 +658,18 @@
         </div>
       </fieldset>
       <table class="compare">
-        <caption class="sr">noobify compared with Spotify, YouTube Music and a plain local music player, on the free version of each</caption>
+        <caption class="sr">noobify compared with Spotify's desktop app, YouTube Music on the web and a plain local music player</caption>
         <colgroup><col class="c-feat"><col class="c-us"><col><col><col></colgroup>
         <thead>
           <tr>
             <td></td>
             <th scope="col" class="us"><span class="us-name"><img src="/favicon.svg" width="20" height="20" alt="">noobify</span><span class="th-sub">Free, for Windows</span></th>
-            <th scope="col" data-col="spotify">Spotify<span class="th-sub">Free plan</span></th>
-            <th scope="col" data-col="ytm">YouTube Music<span class="th-sub">Free plan</span></th>
+            <th scope="col" data-col="spotify">Spotify<span class="th-sub">Desktop app</span></th>
+            <th scope="col" data-col="ytm">YouTube Music<span class="th-sub">Web / desktop</span></th>
             <th scope="col" data-col="local">Local player<span class="th-sub">Any plain one</span></th>
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <th scope="row">Account needed</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>None</span><small>Only needed to bring in your Spotify library — and a free account plays any song on demand, in any order.</small></td>
-            <td data-col="spotify"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>A Spotify account</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>A Google account</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>None</span></td>
-          </tr>
-          <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Only Spotify songs need one: your own, and a free one works.</p></details></td>
-          </tr>
-          <tr>
-            <th scope="row">Ads</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>None</span></td>
-            <td data-col="spotify"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Yes, unless Premium</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Yes, unless Premium</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually none</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Plays files from your PC</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, where they are</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>In the desktop app</span></td>
-            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>After uploading them</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Streams Spotify, YouTube and SoundCloud</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>All three, in one queue</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Its own catalog</span></td>
-            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Its own catalog</span></td>
-            <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Offline listening</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span><small>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk.</small></td>
-            <td data-col="spotify"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Premium only</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Premium only</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your files</span></td>
-          </tr>
-          <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk.</p></details></td>
-          </tr>
-          <tr>
-            <th scope="row">A real Windows app</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, native</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Chromium inside</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, a web app</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Listen together</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Free, up to 10</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Premium to start one</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
-            <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Where your library lives</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your disk</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Spotify's servers</span></td>
-            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Google's servers</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your disk</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Phone apps</th>
-            <td class="us"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, Windows only</span></td>
-            <td data-col="spotify"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
-            <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
-            <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
-          </tr>
           <tr>
             <th scope="row">Memory in Task Manager</th>
             <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>~51 MB idle</span></td>
@@ -749,10 +680,78 @@
           <tr class="why">
             <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Under 100 MB while playing audio, about 280–300 MB while decoding a 1080p music video, and back to about 61 MB once it stops. Spotify: 7 processes on its homepage. For reference, a single paused YouTube watch page in Chrome took ~544 MB across 13 processes.</p></details></td>
           </tr>
+          <tr>
+            <th scope="row">Plays files from your PC</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, where they are</span></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>In the desktop app</span></td>
+            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>After uploading them</span></td>
+            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
+          </tr>
+          <tr>
+            <th scope="row">One queue for every source</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Files, YouTube, SoundCloud, Spotify</span><small>Your own files, YouTube and SoundCloud, plus your Spotify playlists if you sign in.</small></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Its own catalog</span></td>
+            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Its own catalog</span></td>
+            <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Your files only</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Your library, on your PC</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your disk, works offline</span><small>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk.</small></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Spotify's servers</span></td>
+            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Google's servers</span></td>
+            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your disk</span></td>
+          </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk. <b>Work offline</b> in Settings keeps noobify off the internet whenever you choose.</p></details></td>
+          </tr>
+          <tr>
+            <th scope="row">Synced lyrics and music videos</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Word by word, beside the video</span></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Varies by song and region</span></td>
+            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Varies by song and region</span></td>
+            <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
+          </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Lyrics follow the song, word by word when the timing's there, and the official music video plays beside them, lined up with the record.</p></details></td>
+          </tr>
+          <tr>
+            <th scope="row">Listening parties and Discord status</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Up to 10, with Discord status</span></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Spotify listeners only</span></td>
+            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
+            <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
+          </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Send a link and listen in sync: one shared queue, live reactions and a recap at the end. Friends need only noobify, and your Discord status shows the song and a button to join.</p></details></td>
+          </tr>
+          <tr>
+            <th scope="row">A real Windows app</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, native</span></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Chromium inside</span></td>
+            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, a web app</span></td>
+            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually</span></td>
+          </tr>
+          <tr>
+            <th scope="row">Account and license</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Open source, no account</span></td>
+            <td data-col="spotify"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>A Spotify account</span></td>
+            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>A Google account</span></td>
+            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually none</span></td>
+          </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no tracking. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
+          </tr>
+          <tr>
+            <th scope="row">Phone apps</th>
+            <td class="us"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, Windows only</span></td>
+            <td data-col="spotify"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
+            <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
+            <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
+          </tr>
         </tbody>
       </table>
       <div class="cmp-foot">
-        <p>Spotify and YouTube Music as on their free plans in late 2026. Plans differ by country and change over time. Memory measured as Windows Task Manager private working set on Windows 11, late 2026.</p>
+        <p>Spotify and YouTube Music as in late 2026. Their features differ by country and change over time. Memory measured as Windows Task Manager private working set on Windows 11, late 2026.</p>
         <ul class="key" aria-hidden="true"><li class="a a-good"><i></i>Yes</li><li class="a a-catch"><i></i>With a catch</li><li class="a a-no"><i></i>No</li></ul>
       </div>
     </div>
@@ -835,13 +834,13 @@
   <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="faq-h">Questions</h2>
-      <p>Something else? <a class="link" href="https://github.com/Xylloz/noobify-releases/issues">Ask on GitHub</a>.</p>
+      <p>Something else? <a class="link" href="https://github.com/Xylloz/noobify/issues">Ask on GitHub</a>.</p>
     </header>
     <div class="faq">
       <div class="tile faq-col reveal">
         <details>
           <summary>Is it free?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes, completely. No ads, no paid tier, no account.</p>
+          <p>Yes, completely. noobify has no ads, no paid tier and no noobify account.</p>
         </details>
         <details>
           <summary>Can I use it just for my own music files?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -853,7 +852,7 @@
         </details>
         <details>
           <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a Spotify account on the free plan plays whatever you pick, in any order.</p>
+          <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over. noobify only reads your Spotify account and never changes anything in it.</p>
         </details>
       </div>
       <div class="tile faq-col reveal">
@@ -883,7 +882,7 @@
         </details>
         <details>
           <summary>Do my friends need anything to join a party?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Just noobify. The invite link offers it to anyone who doesn't have it yet. No accounts and no Premium.</p>
+          <p>Just noobify. The invite link offers it to anyone who doesn't have it yet. No noobify account required.</p>
         </details>
         <details>
           <summary>Is it open source?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -947,7 +946,7 @@
       <div>
         <p class="tag">Help</p>
         <ul>
-          <li><a href="https://github.com/Xylloz/noobify-releases/issues">Report a problem</a></li>
+          <li><a href="https://github.com/Xylloz/noobify/issues">Report a problem</a></li>
           <li><a href="/privacy">Privacy</a></li>
         </ul>
       </div>
