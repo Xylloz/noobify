@@ -6,6 +6,25 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0
+
+The first stable 0.5.0: playback comes first on a large Spotify library's first start, YouTube limits never leak and songs play from SoundCloud on the first click, clean and explicit versions match properly with a new Music video audio setting, and Now Playing sizes itself across narrow, short and wide windows.
+
+### New
+- **Music video audio**: A new setting in Settings → Playback (**Auto**, **Always studio** or **Always video**) for every song without its own Sync choice. On Auto, a Spotify Premium song under a music video that lines up cleanly plays the record you have saved, so an explicit song stays explicit under a clean video.
+- **The 0.5.0 milestone**: Everything from the 0.5.0 betas arrives together for everyone: the redesigned Settings, intent-aware blending of YouTube and SoundCloud uploads in recommendations, everyday memory under 100 MB with a music video's decoding memory given back when you stop watching, and noobify now licensed under the GPL-3.0 with its credits and attributions in the README.
+
+### Improved
+- **Large Spotify libraries on first start**: While a big library is still syncing, the song you click plays first and promptly, library lookups wait their turn, and songs Spotify streams to your Premium account are never fetched from YouTube ahead of time.
+- **Clean vs. explicit versions**: Matching recognises explicit records again (using Spotify and Deezer's explicit marks and YouTube Music's explicit badge), puts clean, censored and radio-edit music videos behind the real one, and only puts an "explicit" video ahead when it's on the artist's own channel or VEVO. Songs matched before heal to the right version on their own.
+- **Now Playing sizing**: Lyrics are sized from your font's measured letter width, held to a comfortable measure and centred on wide windows, the visualiser gives way on short windows so the cover keeps its space, and Interface size steps follow the monitor the window is on and come back to the exact size you started from.
+- **Smart Shuffle**: Switching to a new playlist brings its first suggestions at once, and a cleared **Next up** stays cleared instead of refilling when a batch arrives.
+
+### Fixed
+- **YouTube limits**: While YouTube is holding noobify back, nothing more is asked of it, a song you click plays from SoundCloud on the first try (the studio record first, explicit before clean, with the closest full take only as a one-off said so), and playback recovers quickly once the limit lifts.
+- **Music videos on slow connections**: A video still downloading is no longer marked failed after a few seconds, and a failed one is opened once more instead of leaving the thumbnail up for the whole song.
+- **Spotify refusing playback**: A song Spotify refuses for good now plays from your saved copy or YouTube straight away with no retry loop, and if Spotify keeps refusing songs, noobify leaves it alone for a few minutes and plays elsewhere before quietly trying again.
+
 ## 0.5.0-beta.20
 
 Overhauled Settings, recommendations, music-video/lyrics sync, and app-wide popovers, moved audio matching completely off YouTube Music, and added a player-bar Audio/EQ popover, narrow-window queue drawer, and full-screen video HUD.
