@@ -479,6 +479,8 @@ pub struct Fit {
     /// stretches compared finely that agree on it (see `settle`; the least sure
     /// piece's).
     pub sure: f32,
+    /// Every part's score as counted (see `PartScore`), for the trace only.
+    pub scored: Vec<PartScore>,
 }
 
 impl Fit {
@@ -691,7 +693,7 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
         }
     }
     if places.is_empty() {
-        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0, off: Vec::new(), sure: 0.0 });
+        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0, off: Vec::new(), sure: 0.0, scored: Vec::new() });
     }
     // How alike every part is at every such place, and the best way through them.
     let at = |k: usize, lag: i64| (lag - 1..=lag + 1).map(|lag| alike(song, video, lag, starts[k], starts[k] + PART)).fold(0.0f32, f32::max);
@@ -791,7 +793,19 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
         }
         left.into_iter().max_by_key(|(a, b)| b - a).filter(|(a, b)| b - a >= PART / 2)
     };
-    let agrees: Vec<bool> = (0..parts).map(|k| sounding[k] && outside(k).is_some_and(|(a, b)| (-1..=1).any(|lag| alike(song, &seen, lag, a, b) >= SAME))).collect();
+    // Each part's best likeness at its piece's place (±1 step), over what of it lies
+    // outside the cuts (the whole part when that is too little to count it by).
+    let best = |a: usize, b: usize| (-1..=1).map(|lag| alike(song, &seen, lag, a, b)).fold(0.0f32, f32::max);
+    let scored: Vec<PartScore> = (0..parts)
+        .map(|k| {
+            let kept = outside(k);
+            let (a, b) = kept.unwrap_or((starts[k], (starts[k] + PART).min(song.len())));
+            let score = best(a, b);
+            let cut = cuts.iter().any(|&(c, d)| c < starts[k] + PART && d > starts[k]);
+            PartScore { score, sounding: sounding[k], agrees: sounding[k] && kept.is_some() && score >= SAME, cut }
+        })
+        .collect();
+    let agrees: Vec<bool> = scored.iter().map(|p| p.agrees).collect();
     let agreeing = agrees.iter().filter(|a| **a).count();
     // What the video doesn't have: the cuts, and the sounding parts that don't agree
     // (what of each lies outside a cut), joined where they meet. (The last part
@@ -810,7 +824,34 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
             _ => off.push((from, to)),
         }
     }
-    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing, off, sure: 0.0 })
+    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing, off, sure: 0.0, scored })
+}
+
+/// How one ten-second part of the song came out in `line_up`, for the trace only.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PartScore {
+    /// Its best likeness to the video at its piece's place, ±1 step.
+    pub score: f32,
+    pub sounding: bool,
+    pub agrees: bool,
+    /// Whether a cut overlaps it.
+    pub cut: bool,
+}
+
+/// The parts' scores and the pieces' places in one line, for the trace: `k:score`
+/// for each part, `-` for a silent one, then `c` where a cut overlaps it and `!` where
+/// it sounds and doesn't agree; then each piece as `from ms@lag ms`. Only numbers.
+fn part_scores(scored: &[PartScore], pieces: &[(u32, i32)]) -> String {
+    let parts: Vec<String> = scored
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let score = if p.sounding { format!("{:.2}", p.score) } else { "-".to_owned() };
+            format!("{k}:{score}{}{}", if p.cut { "c" } else { "" }, if p.sounding && !p.agrees { "!" } else { "" })
+        })
+        .collect();
+    let lags: Vec<String> = pieces.iter().map(|(from, lag)| format!("{from}@{lag}")).collect();
+    format!("parts: {} (lag ms per piece: {})", parts.join(" "), lags.join(" "))
 }
 
 /// Whether a video's picture moves, told from what yt-dlp lists of its streams (each
@@ -997,7 +1038,7 @@ fn compared_again(old: &Picture, song: &[f32], fetch: &mut dyn FnMut(&str) -> Fe
         say(format!("{}: compared again, its place stays as noted", old.id));
         return Some(old.clone());
     };
-    say(format!("{}: compared again, {} of {} parts agree in {} piece(s), {:.0}% sure", old.id, fit.agreeing, fit.parts, fit.pieces.len(), fit.sure * 100.0));
+    say(format!("{}: compared again, {} of {} parts agree in {} piece(s), {:.0}% sure; {}", old.id, fit.agreeing, fit.parts, fit.pieces.len(), fit.sure * 100.0, part_scores(&fit.scored, &fit.pieces)));
     Some(Picture { id: old.id.clone(), pieces: fit.pieces, off: fit.off, sure: (fit.sure * 100.0).round() as u8, len_ms: (sound.len() * 1000 / RATE) as u32, own: false })
 }
 
@@ -1993,7 +2034,7 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
         let pieces: Vec<String> = fit.pieces.iter().map(|(from, later)| format!("from {:.1} s of the song {:+.3} s", *from as f32 / 1000.0, *later as f32 / 1000.0)).collect();
         let off: Vec<String> = fit.off.iter().map(|(from, to)| format!("{:.0}-{:.0} s", *from as f32 / 1000.0, *to as f32 / 1000.0)).collect();
         let verdict = if !fit.holds() { "not this song's video" } else if fit.clean() { "lines up: the record plays under it" } else { "its own telling: plays with its own sound" };
-        say(format!("{id} ({secs} s): {} of {} parts agree, {}{}, {:.0}% sure: {verdict}", fit.agreeing, fit.parts, pieces.join("; "), if off.is_empty() { String::new() } else { format!(", cover over {}", off.join(", ")) }, fit.sure * 100.0));
+        say(format!("{id} ({secs} s): {} of {} parts agree, {}{}, {:.0}% sure: {verdict}; {}", fit.agreeing, fit.parts, pieces.join("; "), if off.is_empty() { String::new() } else { format!(", cover over {}", off.join(", ")) }, fit.sure * 100.0, part_scores(&fit.scored, &fit.pieces)));
         let len_ms = (sound.len() * 1000 / RATE) as u32;
         fit.holds().then(|| Picture { id: id.to_owned(), pieces: fit.pieces, off: fit.off, sure: (fit.sure * 100.0).round() as u8, len_ms, own: false })
     };
@@ -3698,6 +3739,31 @@ mod tests {
         assert_eq!(fit.pieces.len(), 2, "{fit:?}");
         assert!(fit.pieces[0].1.abs_diff(500) <= 2 && fit.pieces[1].1.abs_diff(21_611) <= 2, "{fit:?}");
         assert!(fit.holds() && !fit.clean(), "{fit:?}");
+    }
+
+    #[test]
+    fn part_scores_are_one_line_of_numbers() {
+        let p = |score: f32, sounding: bool, agrees: bool, cut: bool| PartScore { score, sounding, agrees, cut };
+        let scored = [p(0.824, true, true, false), p(0.415, true, false, false), p(0.0, false, false, false), p(0.3, true, false, true), p(0.61, true, true, true)];
+        let line = part_scores(&scored, &[(0, 3400), (87_200, 3500), (262_800, -1700)]);
+        assert_eq!(line, "parts: 0:0.82 1:0.41! 2:- 3:0.30c! 4:0.61c (lag ms per piece: 0@3400 87200@3500 262800@-1700)");
+        assert!(!line.contains('\n'));
+        assert_eq!(part_scores(&[], &[]), "parts:  (lag ms per piece: )");
+    }
+
+    #[test]
+    fn part_scores_follow_what_line_up_counted() {
+        let song = music(11, 60.0);
+        // The record behind half a second of lead: every part agrees, well over SAME.
+        let mut video = vec![0.0; RATE / 2];
+        video.extend(copied(&song, 5));
+        let fit = align(&song, &video).unwrap();
+        assert_eq!(fit.scored.len(), 6, "{fit:?}");
+        assert_eq!(fit.scored.iter().filter(|p| p.agrees).count(), fit.agreeing, "{fit:?}");
+        assert!(fit.scored.iter().all(|p| p.sounding && p.agrees && !p.cut && p.score >= SAME), "{fit:?}");
+        // Another recording: nothing agrees, and each sounding part's score is under SAME.
+        let fit = align(&song, &music(12, 70.0)).unwrap();
+        assert!(fit.scored.iter().all(|p| !p.agrees && p.score < SAME), "{fit:?}");
     }
 
     #[test]
