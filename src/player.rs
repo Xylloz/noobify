@@ -965,8 +965,11 @@ impl State {
 
     /// The batch asked for came with `found`: kept unseen, and Next up topped up from
     /// it (as `autoplay_start`). A batch for what played before the listener started
-    /// something else is let go; then, if a song started meanwhile wanted one, it is
-    /// the batch to ask for now.
+    /// something else is let go; then, if the run now wanted one meanwhile (a song
+    /// started, or smart shuffle turned on, while it was on its way), it is the batch
+    /// to ask for now: at once, the wait between batches being the new run's own (see
+    /// `autoplay::Picks::new_run`). (Nothing wanted, nothing asked: Next up cleared
+    /// stays cleared until a song starts.)
     /// `gated`: the service the batch is asked of was limiting noobify (its gate shut),
     /// so an empty batch is one that couldn't be asked, asked again by
     /// `autoplay_retry` once it can be, not one with nothing new.
@@ -6935,11 +6938,15 @@ mod steady_ten {
         sim.ask(ask);
         sim.tick(3_000);
         assert!(suggestions_ahead(&sim).len() >= 6, "{:?}", sim.coming());
-        // Off and on again within GAP_MS, the batch used up: not asked again yet.
-        sim.s.picks.new_run();
+        // Another list started within GAP_MS of that ask: its first batch is asked at
+        // once (the gap is the run's own), not only a song or two minutes later.
+        sim.s.play_list((0..40).map(|i| by(&format!("m{i}"), &format!("band{}", i % 4), &format!("tune {i}"))).collect(), 0);
+        let first = sim.s.smart_turned_on(true, GAP_MS - 1, &un).expect("a new list asks at once");
+        assert!(first.seed.uri.starts_with('m') && sim.s.picks.asking());
+        // Clicked off and on again meanwhile: still one on its way, nothing more asked.
         sim.s.set_smart(false, &un);
         sim.s.set_smart(true, &un);
-        assert!(sim.s.smart_turned_on(true, GAP_MS - 1, &un).is_none());
+        assert!(sim.s.smart_turned_on(true, GAP_MS, &un).is_none());
         // Listening along: never.
         assert!(sim.s.smart_turned_on(false, 10 * GAP_MS, &un).is_none());
         // With songs waiting enough for the places to come: nothing asked.
@@ -6947,6 +6954,32 @@ mod steady_ten {
         s.picks.keep_first((0..30).map(|i| song(&format!("x{i}"))).collect());
         s.set_smart(true, &un);
         assert!(s.smart_turned_on(true, 0, &un).is_none() && !s.picks.asking());
+    }
+
+    /// A list started while a batch for what played before is on its way: once that
+    /// batch is back (and let go), the new list's own is asked for then and there, not
+    /// a song later, and only then (one at a time).
+    #[test]
+    fn a_batch_for_the_list_before_coming_back_asks_for_the_new_lists_own() {
+        let mut sim = Sim::new(Way::Steady, 3_000);
+        sim.s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("song {i}"))).collect();
+        let un = |_: &Track| false;
+        sim.s.cycle_shuffle(&un);
+        sim.s.cycle_shuffle(&un);
+        let ask = sim.s.smart_turned_on(true, 0, &un).expect("asked at once");
+        sim.ask(ask);
+        // Another list, a second later: the batch before is still on its way.
+        sim.tick(1_000);
+        sim.s.play_list((0..40).map(|i| by(&format!("m{i}"), &format!("band{}", i % 4), &format!("tune {i}"))).collect(), 0);
+        assert!(sim.s.smart_turned_on(true, 1_000, &un).is_none(), "one on its way");
+        assert_eq!(sim.asks.len(), 1);
+        // It comes back: let go, and the new list's own asked for at once.
+        sim.tick(3_000);
+        assert_eq!(sim.asks.len(), 2, "asked again for the new list");
+        assert!(sim.s.picks.asking());
+        assert!(sim.flying.iter().all(|(_, a)| a.seed.uri.starts_with('m')), "for the new list");
+        sim.tick(6_000);
+        assert!(suggestions_ahead(&sim).len() >= 6, "{:?}", sim.coming());
     }
 
     #[test]

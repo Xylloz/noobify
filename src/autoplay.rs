@@ -107,10 +107,16 @@ impl Picks {
     }
 
     /// The listener started something else, or cleared the queue: the songs waiting go,
-    /// and a batch on its way is for nothing.
+    /// and a batch on its way is for nothing. The wait between batches is the run's
+    /// own: the new one asks for its first at once (nothing of the last run waits for
+    /// it), and batches that brought nothing for the last run don't lengthen its waits.
+    /// One on its way still keeps any other from being asked until it is back (see
+    /// `answered`).
     pub fn new_run(&mut self) {
         self.reserve.clear();
         self.run += 1;
+        self.last_ask = None;
+        (self.empty, self.empty_seed) = (0, None);
     }
 
     /// A song started (or was taken out of the queue by the listener): it isn't picked
@@ -371,6 +377,45 @@ mod tests {
         assert_eq!(p.reserved(), 0);
         assert!(!p.asking());
         assert_eq!(p.empty, 0, "not counted as a batch with nothing");
+    }
+
+    /// A list started within two minutes of an ask for what played before asks for its
+    /// own first batch at once (the gap is the run's own); and a batch on its way, for
+    /// either run, still keeps any other from being asked until it is back.
+    #[test]
+    fn a_new_run_asks_at_once_but_still_one_batch_at_a_time() {
+        let mut p = Picks::default();
+        let ask = p.asked(song("a"), 0);
+        p.answered(&ask, vec![song("x")], |_| true);
+        assert!(!p.may_ask("b", false, 10_000), "the same run: two minutes apart");
+        p.new_run();
+        assert!(p.may_ask("b", false, 10_000), "a new run: at once");
+        let first = p.asked(song("b"), 10_000);
+        assert!(!p.may_ask("c", false, 11_000), "one on its way");
+        // Another list started while that one is on its way: still one at a time.
+        p.new_run();
+        assert!(!p.may_ask("c", false, 12_000), "one on its way, for the run before");
+        assert_eq!(p.answered(&first, vec![song("y")], |_| true), (false, true));
+        assert!(p.may_ask("c", false, 13_000), "back: the new run asks at once");
+    }
+
+    /// Within a run, after its first batch, asks stay `GAP_MS` apart, and a batch with
+    /// nothing new still lengthens the wait; a new run starts from the shortest.
+    #[test]
+    fn within_a_run_asks_stay_apart_and_an_empty_batch_backs_off() {
+        let mut p = Picks::default();
+        p.new_run();
+        let ask = p.asked(song("a"), 5_000);
+        p.answered(&ask, vec![song("x")], |_| true);
+        assert!(!p.may_ask("b", false, 5_000 + GAP_MS - 1));
+        assert!(p.may_ask("b", false, 5_000 + GAP_MS));
+        let ask = p.asked(song("b"), 5_000 + GAP_MS);
+        p.answered(&ask, vec![], |_| true);
+        assert!(!p.may_ask("c", false, 5_000 + 3 * GAP_MS - 1), "nothing new: twice the wait");
+        assert!(p.may_ask("c", false, 5_000 + 3 * GAP_MS));
+        assert!(!p.may_ask("b", true, 5_000 + GAP_MS + 1), "nor that song again with nothing left");
+        p.new_run();
+        assert_eq!(p.gap(), GAP_MS, "a new run: the shortest wait again");
     }
 
     #[test]
