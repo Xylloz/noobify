@@ -954,13 +954,21 @@ impl App {
         {
             player.revoice_cancel(&uri);
         }
-        let (cur, playing, loading, pos, revoices) = {
+        let (cur, playing, loading, pos, revoices, voiced_now) = {
             let s = player.state.locked();
-            (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.revoices())
+            (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.revoices(), s.voiced().is_some())
         };
         // A switch asked and let go by the player (or a song started since): it may be
         // asked again.
         settle_revoicing(&mut self.revoicing, &mut self.revoice_seen, revoices);
+        // A switch from Spotify's stream to the copy under the video on its way, as the
+        // video stops being watched (a blur, a minimize, Now Playing left): let go, as a
+        // switch to the video's own sound is (see `revoice`).
+        if !gate.showing && !voiced_now && self.revoicing.as_ref().is_some_and(|(of, to_video)| !*to_video && cur.as_deref() == Some(of.as_str())) {
+            if let Some((uri, _)) = self.revoicing.take() {
+                player.revoice_cancel(&uri);
+            }
+        }
         // A song switched to another version: the player stops and loads it, and once
         // it plays its video and words are asked about again, for the new audio.
         if let Some(uri) = rematch_settled(&mut self.rematched, cur.as_deref(), loading, playing, pos) {

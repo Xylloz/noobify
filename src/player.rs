@@ -2834,6 +2834,9 @@ struct Staged {
     /// The record's sound from the copy its video was lined up with, in place of
     /// Spotify's stream: what `State::copy` becomes as it takes over.
     copy: bool,
+    /// Whether the sound it takes over from is the video's own (`State::voice`): its
+    /// clock is then the video's, else the record's (see `live_on`).
+    from_video: bool,
     picture: crate::video::Picture,
     choice: crate::video::Choice,
     /// Where it is staged, on its own clock.
@@ -2847,19 +2850,31 @@ struct Staged {
 
 impl Staged {
     fn live(&self, s: &State) -> u32 {
-        live_on(self.voice.is_some(), &self.picture, self.choice, s.position_ms())
+        live_on(self.from_video, self.voice.is_some(), &self.picture, self.choice, s.position_ms())
     }
 
     fn lead(&self) -> u32 {
         lead_for(&self.source, self.tries)
     }
+
+    /// Whether it is made only while the video is watched: to the video's own sound,
+    /// or from Spotify's stream to the copy under the video (see `take_over`).
+    fn focus_gated(&self) -> bool {
+        self.voice.is_some() || !self.from_video
+    }
 }
 
-/// Where the song playing now (`pos`, on the clock of the sound playing) is on the
-/// clock of the other: the video's (`to_video`) or the record's (see
-/// `video::video_clock`).
-fn live_on(to_video: bool, picture: &crate::video::Picture, choice: crate::video::Choice, pos: u32) -> u32 {
-    if to_video { crate::video::video_clock(picture, choice, pos) } else { crate::video::song_clock(picture, choice, pos) }
+/// Where the song playing now (`pos`, on the clock of the sound playing: the video's
+/// when `from_video`, else the record's) is on the clock of the sound taking over: the
+/// video's (`to_video`) or the record's (see `video::video_clock`). From one record's
+/// sound to another's (Spotify's stream to the copy its video was lined up with) the
+/// clock is the same: `pos` as it is.
+fn live_on(from_video: bool, to_video: bool, picture: &crate::video::Picture, choice: crate::video::Choice, pos: u32) -> u32 {
+    match (from_video, to_video) {
+        (false, true) => crate::video::video_clock(picture, choice, pos),
+        (true, false) => crate::video::song_clock(picture, choice, pos),
+        _ => pos,
+    }
 }
 
 /// How far ahead of where the song is a sound is staged (`tries` times staged again
@@ -3256,6 +3271,15 @@ impl Engine {
                     self.state.locked().revoices += 1;
                     return;
                 }
+                // From Spotify's stream to the copy its video was lined up with: only while
+                // the video is watched and that copy is what goes under it, and never by
+                // starting the stream again (`load_at`) when it isn't.
+                let voiced = self.state.locked().voiced().is_some();
+                if !to_video && !voiced && (!crate::video::is_voicing() || !self.plays_copy(&track)) {
+                    crate::trace("audio: the switch to the copy under the video let go: it isn't being watched, or isn't what goes with it");
+                    self.state.locked().revoices += 1;
+                    return;
+                }
                 if seamless && self.stage(&track, to_video) {
                     return;
                 }
@@ -3370,7 +3394,9 @@ impl Engine {
             }
             (source, Some((picture.id.clone(), picture.len_ms)))
         } else {
-            if crate::standin::ready(track).is_some() {
+            // (As `load_at` has it: a song whose own copy is here plays that, not its
+            // stand-in.)
+            if !youtube::is_banked(track) && crate::standin::ready(track).is_some() {
                 return false;
             }
             let Some(source) = self.youtube_source(track) else { return false };
@@ -3380,14 +3406,18 @@ impl Engine {
         self.yt_count += 1;
         let number = self.yt_count;
         let choice = crate::video::choice(track);
-        let at = live_on(to_video, &picture, choice, self.state.locked().position_ms()) + lead_for(&source, 0);
+        let (from_video, pos) = {
+            let s = self.state.locked();
+            (s.voiced().is_some(), s.position_ms())
+        };
+        let at = live_on(from_video, to_video, &picture, choice, pos) + lead_for(&source, 0);
         let (tx, notify) = (self.tx.clone(), self.notify.clone());
         let playback = youtube::play_staged(source.clone(), at, self.volume.clone(), move |ev| {
             let _ = tx.send(Cmd::Yt(number, ev));
             notify();
         });
         crate::trace(&format!("audio: {} staged at {at} ms to take over", if to_video { "the music video's own sound" } else { "the record's sound" }));
-        self.staged = Some(Staged { number, playback, source, uri: track.uri.clone(), voice, copy, picture, choice, at, tries: 0, seen: None });
+        self.staged = Some(Staged { number, playback, source, uri: track.uri.clone(), voice, copy, from_video, picture, choice, at, tries: 0, seen: None });
         true
     }
 
@@ -3486,10 +3516,11 @@ impl Engine {
         if self.state.locked().current().is_none_or(|t| t.uri != st.uri) {
             return;
         }
-        // Never to the video's sound while it isn't watched (the window lost the focus,
-        // or Now Playing was left, since it was asked): the song plays on as it is.
-        if st.voice.is_some() && !crate::video::is_voicing() {
-            crate::trace("audio: the switch to the video's sound let go: it isn't being watched");
+        // Never to the video's sound, nor from Spotify's stream to the copy under the
+        // video, while it isn't watched (the window lost the focus, or Now Playing was
+        // left, since it was asked): the song plays on as it is.
+        if st.focus_gated() && !crate::video::is_voicing() {
+            crate::trace("audio: the switch of sound let go: the video isn't being watched");
             self.state.locked().revoices += 1;
             return;
         }
@@ -5475,13 +5506,61 @@ mod tests {
         engine.events_ended();
         assert!(!crate::jobs::foreground_loading(), "held back after Spotify's player went");
         // The staged sound (the video's or the record's) takes over from Spotify's.
+        // (Staged as from the video's sound: a switch from Spotify's stream is made only
+        // while the video is watched, see `the_stream_gives_way_to_the_copy_only_while_watched`.)
         held(&mut engine);
         let uri = state.locked().current().unwrap().uri.clone();
         let picture = crate::video::Picture { id: "x".into(), pieces: vec![(0, 0)], off: Vec::new(), sure: 100, len_ms: 0, own: true };
-        engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri, voice: None, copy: false, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
+        engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri, voice: None, copy: false, from_video: true, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
         engine.take_over();
         assert!(engine.yt.is_some(), "the staged sound didn't take over");
         assert!(!crate::jobs::foreground_loading(), "held back after another sound took over");
+    }
+
+    /// Spotify's stream giving way to the copy its video was lined up with carries on
+    /// from the same place in the song: both are the record's sound, on its clock. Only
+    /// a switch to or from the video's own sound moves to the other clock. (On the old
+    /// code the stream at 1:00 under a video with a 15 s intro went back to 0:45.)
+    #[test]
+    fn the_stream_gives_way_to_the_copy_at_the_same_place() {
+        let picture = crate::video::Picture { id: "vid".into(), pieces: vec![(0, 15_000)], off: Vec::new(), sure: 100, len_ms: 300_000, own: false };
+        let choice = crate::video::Choice::default();
+        assert_eq!(live_on(false, false, &picture, choice, 60_000), 60_000);
+        assert_eq!(live_on(true, true, &picture, choice, 60_000), 60_000);
+        assert_eq!(live_on(false, true, &picture, choice, 60_000), crate::video::video_clock(&picture, choice, 60_000));
+        assert_eq!(live_on(true, false, &picture, choice, 75_000), crate::video::song_clock(&picture, choice, 75_000));
+        assert_ne!(crate::video::song_clock(&picture, choice, 75_000), 75_000, "the intro moves the clocks apart");
+    }
+
+    /// A switch from Spotify's stream to the copy under the video is made only while the
+    /// video is watched: asked, or staged, once it no longer is (a blur, a minimize, Now
+    /// Playing left), it is let go, and the stream plays on. Never started again from
+    /// the stream (`load_at`) in its place. (Tests never watch a video: `is_voicing` is
+    /// off.)
+    #[test]
+    fn the_stream_gives_way_to_the_copy_only_while_watched() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        assert!(!crate::video::is_voicing());
+        let uri = state.locked().current().unwrap().uri.clone();
+        // Staged, and the video left before it was due: let go, nothing takes over.
+        let picture = crate::video::Picture { id: "vid".into(), pieces: vec![(0, 15_000)], off: Vec::new(), sure: 100, len_ms: 0, own: false };
+        engine.staged = Some(Staged { number: 1, playback: youtube::Playback::idle_for_tests(), source: youtube::Source::Video("0c0ld5tart0".into(), None), uri: uri.clone(), voice: None, copy: true, from_video: false, picture, choice: Default::default(), at: 0, tries: 0, seen: None });
+        let before = state.locked().revoices();
+        engine.take_over();
+        assert!(engine.yt.is_none() && engine.staged.is_none(), "the copy took over while the video wasn't watched");
+        assert_eq!(state.locked().revoices(), before + 1, "let go without saying so");
+        assert!(!state.locked().copied());
+        // Asked (seamless or not) while it isn't watched: let go, the stream not loaded again.
+        for seamless in [true, false] {
+            let (before, loads) = (state.locked().revoices(), engine.spotify_loads);
+            rt.block_on(engine.command(Cmd::Revoice(uri.clone(), false, 60_000, seamless)));
+            assert_eq!(state.locked().revoices(), before + 1);
+            assert!(!state.locked().loading, "started again (load_at)");
+            assert_eq!(engine.spotify_loads, loads);
+            assert!(engine.staged.is_none() && engine.yt.is_none());
+        }
     }
 
     /// A song given up on at the limit (`Overdue`, which leaves the load number as it
