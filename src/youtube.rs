@@ -4489,8 +4489,10 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
 /// older matcher or other search words (kept before `MATCHER` was written, say) would
 /// be matched to now. Its audio is played as it is meanwhile: asking cost a search, a
 /// second or two, before a song in the bank could start. One that names another
-/// upload now is marked (`.stale`) and fetched afresh the next time it is wanted; no
-/// answer (offline, say) leaves it alone, to be looked at another time.
+/// upload now is marked (`.stale`) and its new match brought in beside it at once (see
+/// `rematch`), not left for the next time the song is wanted: the old match would
+/// otherwise play on for several more plays. No answer (offline, say) leaves it alone,
+/// to be looked at another time.
 fn recheck(key: &str, query: &str, secs: u32, now: &str) {
     static LOOKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     {
@@ -4502,20 +4504,35 @@ fn recheck(key: &str, query: &str, secs: u32, now: &str) {
     }
     let (key, query, now) = (key.to_owned(), query.to_owned(), now.to_owned());
     crate::jobs::later(crate::jobs::Pri::Idle, move || {
-        let base = bank().join(&key);
         // (Not asked while YouTube refuses, or near its limit: looked at another time.)
         if !refused() && pace() != Pace::Hot {
-            if let Some(best) = ranked(&query, secs, &key, false).into_iter().next() {
-                let had = std::fs::read_to_string(base.with_extension("id")).ok();
-                if base.with_extension("ok").exists() && had.as_deref().map(str::trim) != Some(best.as_str()) {
-                    crate::trace(&format!("audio: {key} would be matched to {best} now; fetched afresh next time"));
-                    let _ = crate::config::save(base.with_extension("stale"), b"");
-                }
-                let _ = crate::config::save(base.with_extension("q"), &now);
-            }
+            recheck_now(&key, &query, secs, &now);
         }
         LOOKING.lock().unwrap().retain(|k| *k != key);
     });
+}
+
+/// `recheck`'s look, made now (its turn behind everything else come, and YouTube
+/// neither refusing nor near its limit). A new match found is brought in beside the
+/// audio in this same turn (see `rematch_by`).
+fn recheck_now(key: &str, query: &str, secs: u32, now: &str) {
+    let base = bank().join(key);
+    // (A version chosen by hand meanwhile stays: see `ensure_for`.)
+    if base.with_extension("pick").exists() {
+        let _ = crate::config::save(base.with_extension("q"), now);
+        return;
+    }
+    let Some(best) = ranked(query, secs, key, false).into_iter().next() else { return };
+    let had = std::fs::read_to_string(base.with_extension("id")).ok();
+    let other = base.with_extension("ok").exists() && had.as_deref().map(str::trim) != Some(best.as_str());
+    if other {
+        crate::trace(&format!("audio: {key} would be matched to {best} now; brought in beside it"));
+        let _ = crate::config::save(base.with_extension("stale"), b"");
+    }
+    let _ = crate::config::save(base.with_extension("q"), now);
+    if other {
+        rematch_by(key, Source::Match(query.to_owned(), secs, key.to_owned()), |job| job());
+    }
 }
 
 /// Brings in the new match of a song found to be matched to another upload since (a
@@ -4525,10 +4542,17 @@ fn recheck(key: &str, query: &str, secs: u32, now: &str) {
 /// halfway would otherwise leave the song with no audio at all, and a downloaded
 /// list one song short until YouTube answered again. Behind everything else.
 fn rematch(key: &str, source: Source) {
+    rematch_by(key, source, |job| crate::jobs::later(crate::jobs::Pri::Idle, job));
+}
+
+/// `rematch`, its download handed to `run`: queued behind everything else, or run in
+/// the turn already given to it (see `recheck_now`).
+fn rematch_by(key: &str, source: Source, run: impl FnOnce(Box<dyn FnOnce() + Send + 'static>)) {
     static COMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let base = bank().join(key);
-    // Whole already (it came while the song played): in its place now.
-    if PLAYING.lock().unwrap().as_deref() != Some(key) && swapped(key) {
+    // Whole already (it came while the song played): in its place now, unless a song is
+    // playing from the old file this moment (then as the song next starts).
+    if !streaming(key) && swapped(key) {
         let _ = std::fs::remove_file(base.with_extension("stale"));
         return;
     }
@@ -4543,14 +4567,14 @@ fn rematch(key: &str, source: Source) {
         coming.push(key.to_owned());
     }
     let key = key.to_owned();
-    crate::jobs::later(crate::jobs::Pri::Idle, move || {
+    run(Box::new(move || {
         crate::trace(&format!("audio: {key} was matched to another upload since; that one comes in beside it"));
         // (Once in its place, no `.swapok` is left: the new match is the song's now.)
         if matches!(swap_in(source), Brought::Got) && !base.with_extension("swapok").exists() {
             let _ = std::fs::remove_file(base.with_extension("stale"));
         }
         COMING.lock().unwrap().retain(|k| *k != key);
-    });
+    }));
 }
 
 /// The download of this song under way, if there is one. One that was let go of is
@@ -5457,7 +5481,9 @@ fn swap_files(dir: &std::path::Path, key: &str) -> bool {
         let _ = std::fs::remove_file(base.with_extension("id"));
     }
     let _ = crate::config::save(base.with_extension("ok"), b"");
-    for ext in ["swapok", "temp"] {
+    // (What was worked out from the old upload goes with it: its music video's note,
+    // kept under the old upload's id, and the old audio's tempo, key and map.)
+    for ext in ["swapok", "temp", "video", "info", "map"] {
         let _ = std::fs::remove_file(base.with_extension(ext));
     }
     true
@@ -5526,8 +5552,8 @@ pub fn swap_in(source: Source) -> Brought {
         }
         let _ = crate::config::save(base.with_extension("swapok"), b"");
     }
-    // (Not the song playing: it takes YouTube's the next time it starts.)
-    if PLAYING.lock().unwrap().as_deref() != Some(key.as_str()) {
+    // (Not while a song plays from the old file: it takes this the next time it starts.)
+    if !streaming(&key) {
         swapped(&key);
     }
     Brought::Got
@@ -5560,6 +5586,37 @@ fn swap_as_it_starts(key: &str) {
 
 /// The song playing, by key (see `drop_stand_in`).
 static PLAYING: Mutex<Option<String>> = Mutex::new(None);
+
+/// The songs being played from their file in the bank this moment, by key, once for
+/// each playback (a song started again is held alongside the playback letting go of
+/// it). Only while one is, is a whole new copy kept waiting beside the audio (see
+/// `swap_in`): `PLAYING` stays the last song started after it has ended, which kept
+/// the copy out until another song had played.
+static STREAMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether a song is being played from `key`'s file this moment (see `STREAMING`).
+fn streaming(key: &str) -> bool {
+    STREAMING.lock().unwrap().iter().any(|k| k == key)
+}
+
+/// Holds `key` among the songs being played (see `STREAMING`) until dropped.
+struct Streaming(String);
+
+impl Streaming {
+    fn hold(key: String) -> Streaming {
+        STREAMING.lock().unwrap().push(key.clone());
+        Streaming(key)
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        let mut streaming = STREAMING.lock().unwrap();
+        if let Some(at) = streaming.iter().position(|k| *k == self.0) {
+            streaming.remove(at);
+        }
+    }
+}
 
 /// Plays `source`. `hold(ready_for)` says whether the start waits a while longer once
 /// the sound has been ready that long (for the song's music video: `video::may_start`).
@@ -5623,7 +5680,11 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
         if let Source::File(path) = &source {
             crate::e2e::fetching(path, &shared.stop);
         }
-        swap_as_it_starts(&key_of(&source));
+        let key = key_of(&source);
+        swap_as_it_starts(&key);
+        // (From here until it has been let go of, the file is this song's: nothing is
+        // swapped in under it.)
+        let _streaming = Streaming::hold(key);
         let cache = ensure_for(source, listener, true);
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
@@ -6421,11 +6482,13 @@ mod tests {
         // takes its place the next time the song starts.
         stand_in_here("dlplaying01", true);
         *PLAYING.lock().unwrap() = Some("dlplaying01".into());
+        let held = Streaming::hold("dlplaying01".into());
         assert!(matches!(bring(song("dlplaying01")), Brought::Got));
         assert_eq!(read("dlplaying01", "audio").as_deref(), Some("soundcloud's audio"));
         tidy_stand_ins();
         assert_eq!(read("dlplaying01", "audio").as_deref(), Some("soundcloud's audio"));
         assert!(read("dlplaying01", "swapok").is_some());
+        drop(held);
         drop_stand_in(&song("dlplaying01"), true);
         assert_eq!(read("dlplaying01", "audio").as_deref(), Some("youtube's audio"));
         assert!(!is_stand_in("dlplaying01") && read("dlplaying01", "temp").is_none());
@@ -6495,10 +6558,12 @@ mod tests {
         // Chosen while the song plays: it waits beside it, and takes its place as the
         // song starts again.
         *PLAYING.lock().unwrap() = Some(key.clone());
+        let held = Streaming::hold(key.clone());
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the third version".into());
         assert!(use_version(&track, Some("thirdversion1".into())).is_ok());
         assert_eq!(read(&key, "audio").as_deref(), Some("the new version"));
         assert!(swap_waits(&track) && read(&key, "stale").is_some());
+        drop(held);
         swap_as_it_starts(&key);
         assert_eq!(read(&key, "audio").as_deref(), Some("the third version"));
         assert!(!swap_waits(&track) && read(&key, "stale").is_none() && read(&key, "ok").is_some() && own_audio(&key));
@@ -6568,6 +6633,129 @@ mod tests {
         banked(|set| set.remove(key));
     }
 
+    /// A banked song with its search's answer kept (as a search found it), its notes
+    /// beside it: the old upload's id, its music video's note, tempo and map.
+    fn banked_match(key: &str, query: &str, secs: u32, id: &str, asked: &str, answer: &[&str]) -> Source {
+        let _ = std::fs::create_dir_all(bank());
+        let base = bank().join(key);
+        std::fs::write(base.with_extension("audio"), "the old match").unwrap();
+        std::fs::write(base.with_extension("ok"), "").unwrap();
+        std::fs::write(base.with_extension("id"), id).unwrap();
+        std::fs::write(base.with_extension("q"), asked).unwrap();
+        for ext in ["video", "info", "map"] {
+            std::fs::write(base.with_extension(ext), format!("worked out from {id}")).unwrap();
+        }
+        let page = kept_file(&match_name(query, secs));
+        let _ = std::fs::create_dir_all(page.parent().unwrap());
+        std::fs::write(page, serde_json::to_vec(&(crate::now_secs(), answer)).unwrap()).unwrap();
+        banked(|set| set.insert(key.to_owned()));
+        Source::Match(query.into(), secs, key.into())
+    }
+
+    fn unbank(key: &str) {
+        let base = bank().join(key);
+        for ext in ["audio", "ok", "id", "q", "video", "info", "map", "pick", "stale", "swap", "swapid", "swapok", "loud"] {
+            let _ = std::fs::remove_file(base.with_extension(ext));
+        }
+        banked(|set| set.remove(key));
+    }
+
+    /// The matcher raised: a banked song the search now matches to another upload has
+    /// that upload brought in by the look itself, and in its place at once when nothing
+    /// plays it, with no second time the song is wanted (it used to wait for two more
+    /// plays, the old match heard meanwhile). What was worked out from the old upload
+    /// (its music video's note, tempo, key, map) goes with it.
+    #[cfg(windows)]
+    #[test]
+    fn a_recheck_brings_the_new_match_in_at_once() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let (key, query) = ("sp-recheckswap01", "Artist - Recheck Swap");
+        let source = banked_match(key, query, 200, "oldmatch002", &format!("m3 {query}"), &["newmatch002"]);
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the new match".into());
+        recheck_now(key, query, 200, &format!("{MATCHER} {query}"));
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+        assert_eq!(read(key, "audio").as_deref(), Some("the new match"));
+        assert_eq!(read(key, "id").as_deref(), Some("newmatch002"));
+        assert_eq!(read(key, "q"), Some(format!("{MATCHER} {query}")));
+        assert!(read(key, "ok").is_some() && own_audio(key));
+        for ext in ["stale", "swap", "swapid", "swapok", "video", "info", "map"] {
+            assert!(read(key, ext).is_none(), "{ext} left behind");
+        }
+        assert!(!ENSURED.lock().unwrap().contains(&key.to_owned()), "brought in with no second ensure");
+        drop(source);
+        unbank(key);
+    }
+
+    /// A look that finds the same upload leaves the audio, and all that was worked out
+    /// from it, as it was: nothing downloaded. Nor is a version chosen by hand touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_recheck_with_the_same_answer_or_a_hand_pick_changes_nothing() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let (key, query) = ("sp-rechecksame01", "Artist - Recheck Same");
+        banked_match(key, query, 200, "samematch01", &format!("m3 {query}"), &["samematch01"]);
+        let (picked, picked_query) = ("sp-recheckpick01", "Artist - Recheck Pick");
+        banked_match(picked, picked_query, 200, "pickedvid02", &format!("m3 {picked_query}"), &["othermatch2"]);
+        std::fs::write(bank().join(picked).with_extension("pick"), "pickedvid02").unwrap();
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo not this".into());
+        recheck_now(key, query, 200, &format!("{MATCHER} {query}"));
+        recheck_now(picked, picked_query, 200, &format!("{MATCHER} {picked_query}"));
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+        for (key, id, query) in [(key, "samematch01", query), (picked, "pickedvid02", picked_query)] {
+            assert_eq!(read(key, "audio").as_deref(), Some("the old match"), "{key}");
+            assert_eq!(read(key, "id").as_deref(), Some(id));
+            assert_eq!(read(key, "q"), Some(format!("{MATCHER} {query}")));
+            for ext in ["stale", "swap", "swapid", "swapok"] {
+                assert!(read(key, ext).is_none(), "{key}: {ext}");
+            }
+            for ext in ["video", "info", "map"] {
+                assert!(read(key, ext).is_some(), "{key}: {ext} kept");
+            }
+            assert!(!SENT.lock().unwrap().iter().any(|(k, _)| k == key), "{key}: nothing downloaded");
+        }
+        assert_eq!(read(picked, "pick").as_deref(), Some("pickedvid02"));
+        unbank(key);
+        unbank(picked);
+    }
+
+    /// A new match that came whole while its song played takes its place the next time
+    /// that same song is loaded, without another song played first (the last song
+    /// started stays the "song playing" after it ends, which used to keep it out); but
+    /// never while a song is playing from the old file.
+    #[cfg(windows)]
+    #[test]
+    fn a_waiting_swap_lands_on_the_same_songs_next_load_never_under_it() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let (key, query) = ("sp-sameloadswap1", "Artist - Same Load");
+        let source = banked_match(key, query, 200, "oldmatch003", &format!("{MATCHER} {query}"), &["newmatch003"]);
+        let base = bank().join(key);
+        std::fs::write(base.with_extension("swap"), "the new match").unwrap();
+        std::fs::write(base.with_extension("swapid"), "newmatch003").unwrap();
+        std::fs::write(base.with_extension("swapok"), "").unwrap();
+        std::fs::write(base.with_extension("stale"), "").unwrap();
+        *PLAYING.lock().unwrap() = Some(key.into());
+
+        // Being played from its file: it waits beside it.
+        let held = Streaming::hold(key.into());
+        let _ = ensure(source.clone());
+        assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
+        assert!(read(key, "swapok").is_some() && read(key, "stale").is_some());
+        drop(held);
+
+        // Ended (still the last song started): its next load takes the new one.
+        let _ = ensure(source);
+        assert_eq!(read(key, "audio").as_deref(), Some("the new match"));
+        assert_eq!(read(key, "id").as_deref(), Some("newmatch003"));
+        for ext in ["stale", "swap", "swapid", "swapok", "video", "info", "map"] {
+            assert!(read(key, ext).is_none(), "{ext} left behind");
+        }
+        *PLAYING.lock().unwrap() = None;
+        unbank(key);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_songs_own_audio_goes_only_for_a_whole_copy() {
@@ -6602,8 +6790,10 @@ mod tests {
         // the next time the song starts.
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the new match".into());
         *PLAYING.lock().unwrap() = Some(key.into());
+        let held = Streaming::hold(key.into());
         assert!(matches!(swap_in(source.clone()), Brought::Got));
         assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
+        drop(held);
         *PLAYING.lock().unwrap() = None;
         *FAKE_DOWNLOAD.lock().unwrap() = None;
         let _ = ensure(source);
