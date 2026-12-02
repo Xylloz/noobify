@@ -4147,9 +4147,10 @@ fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
 
 /// Under what a search's match is kept (see `searched`). ("match3": only YouTube's
 /// own search was asked, and a "- Topic" channel counted as the label's only when named
-/// for the artist.)
+/// for the artist; "match4": YouTube Music's records are asked beside it again, the
+/// explicit one before its clean twin.)
 fn match_name(query: &str, secs: u32) -> String {
-    format!("match3 {query} {secs}")
+    format!("match4 {query} {secs}")
 }
 
 /// Searches (as `source_for` words them) for songs their catalogue says are explicit:
@@ -4229,8 +4230,9 @@ fn track_id(v: &Value) -> Option<String> {
 /// when the matcher would now choose differently (2: by every credited artist, and
 /// the record as it was made over the cleaned-up one; 3: YouTube's uploads alone, a
 /// "- Topic" channel the label's only when named for the artist, and covers on a
-/// piano or by a karaoke act's channel marked down).
-const MATCHER: &str = "m3";
+/// piano or by a karaoke act's channel marked down; 4: YouTube Music's records asked
+/// again beside the uploads, the explicit one first, so the clean ones 3 matched heal).
+const MATCHER: &str = "m4";
 
 static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
 /// In tests (and the e2e stress test), every song `ensure_for` was asked for, by key.
@@ -6466,6 +6468,37 @@ mod tests {
         assert!(!swap_waits(&track) && read(&key, "stale").is_none() && read(&key, "ok").is_some() && own_audio(&key));
         *PLAYING.lock().unwrap() = None;
         *FAKE_DOWNLOAD.lock().unwrap() = None;
+    }
+
+    /// The matcher raised to 4 (YouTube Music's explicit records again): a song banked
+    /// under 3 is looked at afresh, but one whose version was chosen by hand keeps it,
+    /// its audio untouched and nothing searched for it; it is only noted as seen by 4.
+    #[test]
+    fn a_hand_picked_version_survives_the_m4_rematch() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        assert_eq!(MATCHER, "m4");
+        assert!(match_name("Artist - Song", 200).starts_with("match4 "));
+        let _ = std::fs::create_dir_all(bank());
+        let key = "sp-m4pickkept0001";
+        let base = bank().join(key);
+        let source = Source::Match("Artist - Song".into(), 200, key.into());
+        std::fs::write(base.with_extension("audio"), "the version chosen").unwrap();
+        std::fs::write(base.with_extension("ok"), "").unwrap();
+        std::fs::write(base.with_extension("id"), "pickedvid01").unwrap();
+        std::fs::write(base.with_extension("q"), "m3 Artist - Song").unwrap();
+        std::fs::write(base.with_extension("pick"), "pickedvid01").unwrap();
+        banked(|set| set.insert(key.to_owned()));
+        let cache = ensure(source);
+        assert!(cache.done.load(Ordering::Relaxed));
+        assert_eq!(read(key, "audio").as_deref(), Some("the version chosen"));
+        assert_eq!(read(key, "pick").as_deref(), Some("pickedvid01"));
+        assert!(read(key, "stale").is_none());
+        assert_eq!(read(key, "q").as_deref(), Some("m4 Artist - Song"));
+        for ext in ["audio", "ok", "id", "q", "pick"] {
+            let _ = std::fs::remove_file(base.with_extension(ext));
+        }
+        banked(|set| set.remove(key));
     }
 
     #[cfg(windows)]
