@@ -214,8 +214,8 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const ld = [...home.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
   const graph = ld.flatMap((d) => d["@graph"] || [d]);
   const app = graph.find((n) => n["@type"] === "SoftwareApplication") || {};
-  const want = { name: "Noobify", softwareVersion: "0.5.0", operatingSystem: "Windows 10, Windows 11", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
-  check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", "its SoftwareApplication data names noobify 0.5.0, free, GPL-3.0, with its download and source");
+  const want = { name: "Noobify", softwareVersion: "0.5.1", operatingSystem: "Windows 10, Windows 11", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
+  check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", "its SoftwareApplication data names noobify 0.5.1, free, GPL-3.0, with its download and source");
   const cargo = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8");
   check(new RegExp(`^version = "${app.softwareVersion}"\\r?$`, "m").test(cargo),"the version it gives is Cargo.toml's");
   // Every question in the data is one the page shows, answered the same, word for word.

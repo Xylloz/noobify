@@ -4660,7 +4660,7 @@ impl App {
                         ui.label(RichText::new(format!("{count} / {MESSAGE_MAX}")).size(11.5).color(if count >= MESSAGE_MAX { p.accent2 } else { p.dim }));
                     });
                     ui.add_space(6.0);
-                    let contact = ui.add(egui::TextEdit::singleline(&mut d.contact).hint_text("Discord handle or email (optional, if you'd like a reply)").desired_width(f32::INFINITY).char_limit(CONTACT_MAX).margin(margin).interactive(!locked));
+                    let contact = ui.add(egui::TextEdit::singleline(&mut d.contact).hint_text("Discord handle or email (optional, for a reply)").desired_width(f32::INFINITY).char_limit(CONTACT_MAX).margin(margin).interactive(!locked));
                     if message.changed() || contact.changed() {
                         d.edited();
                     }

@@ -6,6 +6,20 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.1
+
+Send feedback from inside noobify, music video lyrics that stay lit through the whole song, and steadier video alignment.
+
+### New
+- **Send feedback**: A form in Settings → Updates, and a **Report** link on real error notices, sends a bug report or idea straight from noobify. Technical details are optional, scrubbed of anything personal and shown word for word before you send, and **Copy report** works offline.
+
+### Improved
+- **Music videos and lyrics in sync**: Timed lyrics stay lit through verses whose mix differs slightly from the studio track, while true skits, intros and stretches past the song's end still step aside. Music videos lined up before re-check once in the background when played.
+- **Update checks**: noobify names its version when it checks for an update, so releases can be counted in aggregate. No IP address, ID or tracking is stored.
+
+### Fixed
+- **Music video alignment**: Videos no longer jump to false two-bar loop scenes, and lyrics no longer blink off on timing adjustments under two seconds.
+
 ## 0.5.0
 
 The first stable 0.5.0, everything since 0.4.5 in one: listening parties that outlive their host with invite links, reactions and recaps, a redesigned Settings, Search and Home, smart shuffle and radio from anything, offline mode and music folders, music videos and lyrics in sync, and a player that keeps playing when YouTube or Spotify hold back.
