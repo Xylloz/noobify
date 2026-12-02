@@ -218,6 +218,7 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", "its SoftwareApplication data names noobify 0.5.1, free, GPL-3.0, with its download and source");
   const cargo = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8");
   check(new RegExp(`^version = "${app.softwareVersion}"\\r?$`, "m").test(cargo),"the version it gives is Cargo.toml's");
+  check(llms.includes(`- Current version: ${app.softwareVersion} `), "llms.txt gives the same current version");
   // Every question in the data is one the page shows, answered the same, word for word.
   const text = (html) => html.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
   const shown = new Map([...home.matchAll(/<summary>([^<]*)<svg[\s\S]*?<\/summary>\s*<p>([\s\S]*?)<\/p>\s*<\/details>/g)].map((m) => [text(m[1]), text(m[2])]));

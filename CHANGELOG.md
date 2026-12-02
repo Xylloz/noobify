@@ -11,7 +11,7 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 Send feedback from inside noobify, music video lyrics that stay lit through the whole song, and steadier video alignment.
 
 ### New
-- **Send feedback**: A form in Settings → Updates, and a **Report** link on real error notices, sends a bug report or idea straight from noobify. Technical details are optional, scrubbed of anything personal and shown word for word before you send, and **Copy report** works offline.
+- **Send feedback**: A form in Settings → Updates, and a Report link on real error notices, sends a bug report or idea straight from noobify. Technical details are optional, scrubbed of anything personal and shown word for word before you send, and Copy report works offline.
 
 ### Improved
 - **Music videos and lyrics in sync**: Timed lyrics stay lit through verses whose mix differs slightly from the studio track, while true skits, intros and stretches past the song's end still step aside. Music videos lined up before re-check once in the background when played.
