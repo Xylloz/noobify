@@ -2727,12 +2727,12 @@ fn knock_now(door: &str, song: &str, pass: &str) {
 }
 
 /// The door and pass (empty when it has none) of a party's invite link, as pasted in
-/// the search box: `<site>/p/<door>?k=<pass>`, on noobify's site or the relay's own
-/// name. `None` for anything else.
+/// the search box: `<site>/p/<door>?k=<pass>`, on noobify's site (or a local relay's, `NOOBIFY_RELAY`).
+/// `None` for anything else.
 pub fn party_link(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     let site = site();
-    let rest = [site.as_str(), "https://noobify.xyz", "https://www.noobify.xyz", "https://relay.example.invalid"].iter().find_map(|s| text.strip_prefix(s))?;
+    let rest = [site.as_str(), "https://noobify.xyz", "https://www.noobify.xyz"].iter().find_map(|s| text.strip_prefix(s))?;
     let rest = rest.strip_prefix("/p/")?;
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let door = path.split('#').next().unwrap_or_default().trim_end_matches('/');
@@ -4834,7 +4834,7 @@ mod tests {
         let door = "pastedoor0123456789abc";
         let pass = "pass0123456789abcdefghij";
         let site = super::site();
-        for link in [format!("{site}/p/{door}?k={pass}"), format!("  https://noobify.xyz/p/{door}/?k={pass}#x "), format!("https://www.noobify.xyz/p/{door}?x=1&k={pass}"), format!("https://relay.example.invalid/p/{door}?k={pass}")] {
+        for link in [format!("{site}/p/{door}?k={pass}"), format!("  https://noobify.xyz/p/{door}/?k={pass}#x "), format!("https://www.noobify.xyz/p/{door}?x=1&k={pass}")] {
             assert_eq!(super::party_link(&link), Some((door.to_owned(), pass.to_owned())), "{link}");
         }
         // Without a pass (a listener's invite), or a pass that isn't one: the door alone.
