@@ -425,9 +425,13 @@ const FINE_SAME: f32 = 0.3;
 /// How many of a piece's stretches have to agree on its place (to 6 ms) for the
 /// record's sound to be played under the picture (see `clean`).
 const SURE: f32 = 0.66;
-/// The longest opening a video may have before the song and still be the record's
-/// own edit: a breath of silence or a label's card. Longer is a scene of its own.
-const LEAD_MS: i32 = 3000;
+/// The longest opening a video may have before the song and still be shown under the
+/// record's sound: a breath of silence, a label's card, or an intro of its own (a
+/// logo, a few lines spoken before the beat), which the picture then starts after (see
+/// `start_in`), lined up to the ms. Longer is a short film of its own, told with its
+/// own sound. Apart from how far a nudge goes (`NUDGE_MAX_MS`): an intro the record
+/// may sit behind says nothing of how far off a lined-up picture may be.
+const LEAD_MS: i32 = 30_000;
 
 /// The outline of a sound: for every `hop_ms`, how much louder it got than the step
 /// before (never less than nothing), with the average taken off. Drum hits and
@@ -496,7 +500,7 @@ impl Fit {
 /// Whether a video is the record's own edit, lined up surely enough to be shown under
 /// the record's sound: the song in one piece, all of it there, opening no more than
 /// `LEAD_MS` before the song (or a second into it), and its place agreed on by most of
-/// the stretches compared. Anything else (an intro, a scene, a cut verse, a place
+/// the stretches compared. Anything else (a short film before it, a scene, a cut verse, a place
 /// only roughly known) is the video's own telling of the song, and is shown with its
 /// own sound, which is in step with it by nature.
 fn clean(pieces: &[(u32, i32)], off: &[(u32, u32)], sure: f32) -> bool {
@@ -1024,10 +1028,11 @@ pub struct Choice {
 /// picture by itself only when its place is settled to the ms (`clean`: a 60 ms reach
 /// either side of the 20 ms outline's place); what a nudge is for beyond that is the
 /// listener's own sense of it, a decoder's delay, or a place chosen by hand where the
-/// match was rough. A picture further out than the longest intro the record may sit
-/// behind (`LEAD_MS`) isn't a little off but lined up with the wrong part of the video,
-/// which no nudge mends: another version is ("Wrong version?").
-pub const NUDGE_MAX_MS: i32 = LEAD_MS;
+/// match was rough. A picture further out than three seconds isn't a little off but
+/// lined up with the wrong part of the video, which no nudge mends: another version is
+/// ("Wrong version?"). Its own, not `LEAD_MS`: a longer intro allowed under the record
+/// doesn't make a lined-up picture any further off.
+pub const NUDGE_MAX_MS: i32 = 3000;
 
 impl Choice {
     /// This choice with the nudge moved by `by` ms, kept within `NUDGE_MAX_MS`.
@@ -3385,9 +3390,9 @@ mod tests {
         assert_eq!(fit.pieces.len(), 1, "{fit:?}");
         assert!(fit.pieces[0].1.abs_diff(7783) <= 2, "{fit:?}");
         assert!(fit.holds() && fit.sure >= 0.9, "{fit:?}");
-        // The record lines up, but the video opens with a scene of its own: it plays
-        // with its own sound.
-        assert!(!fit.clean(), "{fit:?}");
+        // The record lines up behind an intro of the video's own: the record's sound
+        // plays under it, the picture starting after the intro.
+        assert!(fit.clean(), "{fit:?}");
         // Behind a breath of silence it is the record's own edit, played under it.
         let video = [silence(1234), copied(&song, 5)].concat();
         let fit = align(&song, &video).unwrap();
@@ -3396,6 +3401,21 @@ mod tests {
         let fit = align(&song, &copied(&song, 6)[RATE * 437 / 1000..]).unwrap();
         assert!((fit.pieces[0].1 + 437).abs() <= 2, "{fit:?}");
         assert!(fit.clean(), "{fit:?}");
+    }
+
+    /// How long an intro a video may open with under the record's sound (`LEAD_MS`)
+    /// and how far a nudge goes (`NUDGE_MAX_MS`) are each their own: the intro let in
+    /// is half a minute, the nudge stays three seconds.
+    #[test]
+    fn the_intro_let_in_is_apart_from_the_nudge() {
+        assert_eq!(NUDGE_MAX_MS, 3000);
+        assert_eq!(LEAD_MS, 30_000);
+        assert!(clean(&[(0, 7_783)], &[], 1.0) && clean(&[(0, 29_500)], &[], 1.0) && clean(&[(0, -900)], &[], 1.0));
+        assert!(!clean(&[(0, 31_000)], &[], 1.0) && !clean(&[(0, -1_100)], &[], 1.0));
+        // (Nor is anything else of it relaxed: a scene, a cut verse, a rough place.)
+        assert!(!clean(&[(0, 5_000), (60_000, 80_000)], &[], 1.0) && !clean(&[(0, 5_000)], &[(10_000, 20_000)], 1.0) && !clean(&[(0, 5_000)], &[], 0.5));
+        assert_eq!(Choice::default().nudged(10_000).nudge_ms, 3000);
+        assert_eq!(Choice::default().nudged(-10_000).nudge_ms, -3000);
     }
 
     #[test]
@@ -3506,7 +3526,7 @@ mod tests {
         let track = Track { uri: "deezer:1".into(), ..Default::default() };
         let clean = Picture { sure: 100, ..picture(vec![(0, 900)]) };
         assert!(clean.clean() && !plays_own_sound(&track, &clean, Choice::default()));
-        for rough in [Picture { sure: 50, ..clean.clone() }, picture(vec![(0, 9_000)]), Picture { off: vec![(10_000, 20_000)], ..clean.clone() }] {
+        for rough in [Picture { sure: 50, ..clean.clone() }, picture(vec![(0, 31_000)]), Picture { off: vec![(10_000, 20_000)], ..clean.clone() }] {
             assert!(plays_own_sound(&track, &rough, Choice::default()), "{rough:?}");
             assert!(!plays_own_sound(&track, &rough, Choice { sound: Sound::Song, ..Choice::default() }));
         }
