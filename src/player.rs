@@ -4,7 +4,7 @@
 use crate::Locked;
 use crate::api::{Album, Api, Card, Track};
 use crate::youtube;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::Metadata;
 use librespot_playback::{
@@ -1400,10 +1400,14 @@ const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(8);
 /// Whose a song Spotify wouldn't hand over is (`PlayerEvent::Unavailable`).
 #[derive(Debug, PartialEq)]
 enum Refusal {
-    /// This song's alone: it takes its audio from elsewhere, the rest still from Spotify.
+    /// This song's alone: it takes its audio from elsewhere (for `PASSED_OVER_FOR`), the
+    /// rest still from Spotify.
     ThisSong,
     /// The account's: every Spotify song takes its audio from elsewhere from now on.
     Account,
+    /// No one's: Spotify turned it away for a while only (too many asks, the network);
+    /// it is asked of Spotify again after this long.
+    Retry(std::time::Duration),
 }
 
 /// Whose a refusal is: the song's where Spotify streams to this account otherwise
@@ -1412,8 +1416,19 @@ enum Refusal {
 /// audio is Premium's only; or this app refused before anything came). Taken as the
 /// account's, one song kept from a region sent every Spotify song after it to YouTube
 /// for the rest of the session, spending YouTube's hourly allowance.
-fn refusal_of(premium: bool, streamed: bool, stand_in: bool) -> Refusal {
-    if premium || streamed || stand_in { Refusal::ThisSong } else { Refusal::Account }
+///
+/// `premium`: `None` while Spotify hasn't said what the account is (a brand-new session
+/// hears it a moment after connecting): never taken as free, so never the account's.
+/// `transient`: Spotify turned the song away for a while only (see `Probe`): tried on
+/// Spotify again, `tries` times so far, up to `SPOTIFY_RETRIES`; then this song's.
+fn refusal_of(premium: Option<bool>, streamed: bool, stand_in: bool, transient: bool, tries: u32) -> Refusal {
+    if transient && !stand_in {
+        if let Some(after) = SPOTIFY_RETRIES.get(tries as usize) {
+            return Refusal::Retry(*after);
+        }
+        return Refusal::ThisSong;
+    }
+    if premium != Some(false) || streamed || stand_in { Refusal::ThisSong } else { Refusal::Account }
 }
 
 /// Spotify is no longer this window's (signed out, its sign-in turned down, or none):
@@ -1443,7 +1458,22 @@ static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
 
 /// Whether this song's sound is Spotify's own stream, not YouTube's copy in the bank.
 pub fn spotify_streams(t: &Track) -> bool {
+    #[cfg(feature = "e2e")]
+    if t.uri.starts_with("spotify:track:") && PRETEND_PREMIUM.load(Ordering::Relaxed) {
+        return true;
+    }
     t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)
+}
+
+/// The e2e cold-start stress test's Premium account, as far as YouTube's fetching ahead
+/// goes (`spotify_streams`, and the player's `youtube_source`, as with a Premium
+/// session): its run is sealed, with no Spotify account to say so.
+#[cfg(feature = "e2e")]
+static PRETEND_PREMIUM: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "e2e")]
+pub(crate) fn pretend_premium(on: bool) {
+    PRETEND_PREMIUM.store(on, Ordering::Relaxed);
 }
 
 /// Whether Spotify streams to this account at all (any of its songs plays here).
@@ -1480,8 +1510,17 @@ enum Cmd {
     Album(String, std::sync::mpsc::Sender<Result<Album, String>>),
     /// News from the YouTube playback with this number.
     Yt(u64, youtube::Event),
-    /// The connected session, and the runtime it lives on.
-    Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
+    /// The connected session, and the runtime it lives on, for an asker who waits for
+    /// it until the time given: one asked for after that is not connected for.
+    Session(Instant, std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
+    /// The connecting begun with this number (see `Engine::begin_connect`) is over.
+    Connected(u64, Result<Session, String>),
+    /// What Spotify said of a song it wouldn't hand over (see `Engine::probe_refusal`),
+    /// for the load it was refused in.
+    Refused(Refused),
+    /// For the e2e stress test: Spotify refused this song, as its player says it.
+    #[cfg(feature = "e2e")]
+    E2eUnavailable(String),
     /// Swap this song's YouTube match for another version.
     Rematch(Track, Option<String>),
     /// Switch the song (by uri), if it is still the one playing, to its music video's
@@ -1506,6 +1545,292 @@ enum Cmd {
     Overdue(u64, u64, bool),
 }
 
+impl Cmd {
+    /// Whether the listener hears or waits on it (see `CmdTx`): a song started, played,
+    /// paused, sought, its sound switched, said slow or given up on, news of what plays,
+    /// Spotify connected (which songs wait on). The rest are reads through the session.
+    fn foreground(&self) -> bool {
+        match self {
+            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Connected(..) | Cmd::Refused(_) => true,
+            #[cfg(feature = "e2e")]
+            Cmd::E2eUnavailable(_) => true,
+            Cmd::Connect | Cmd::Session(..) | Cmd::Radio(..) | Cmd::Artist(..) | Cmd::Similar(..) | Cmd::Albums(..) | Cmd::Releases(..) | Cmd::Album(..) | Cmd::Ahead | Cmd::Picks(_) => false,
+        }
+    }
+
+    /// Its name, for the e2e stress test's measure of how soon each is taken up.
+    #[cfg(any(test, feature = "e2e"))]
+    fn kind(&self) -> &'static str {
+        match self {
+            Cmd::LoadCurrent(_) => "LoadCurrent",
+            Cmd::Play => "Play",
+            Cmd::Pause => "Pause",
+            Cmd::Seek(..) => "Seek",
+            Cmd::Yt(..) => "Yt",
+            Cmd::Overdue(..) => "Overdue",
+            Cmd::Connected(..) => "Connected",
+            Cmd::Refused(_) => "Refused",
+            _ => "other",
+        }
+    }
+}
+
+/// What Spotify said of a song it wouldn't hand over, found out beside the loop.
+struct Refused {
+    /// The load it was refused in: one since replaced says nothing of the song now on.
+    load: u64,
+    song: String,
+    /// Whether the account is Premium, as Spotify said once it was asked (`None`: it
+    /// hadn't said yet, `PRODUCT_INFO_WAIT` after).
+    premium: Option<bool>,
+    /// Why, as Spotify answered when asked for the song again (see `probe_item`).
+    probe: Probe,
+}
+
+/// What Spotify answers when asked for a song again after its player was refused it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Probe {
+    /// For a while only (too many asks, a network hiccup, no answer in time; or now
+    /// described with its audio after all): the song is tried on Spotify again.
+    Transient(String),
+    /// The song's own: not available here, or no audio at all.
+    Refused(String),
+    /// Nothing to ask with (no session).
+    Unknown,
+}
+
+/// How long a song Spotify refused waits for the account's kind (Premium or free),
+/// which a brand-new session hears a moment after connecting.
+const PRODUCT_INFO_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long Spotify is given to describe a refused song again.
+const PROBE_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// A song Spotify refused for a while only is tried on Spotify again after each of these.
+const SPOTIFY_RETRIES: [std::time::Duration; 2] = [std::time::Duration::from_secs(1), std::time::Duration::from_secs(3)];
+/// How long a song passed over (taking its audio from elsewhere) stays so before Spotify
+/// is asked for it again: a snag of a moment never sticks for the whole session.
+const PASSED_OVER_FOR: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Songs Spotify wouldn't hand over while it streams others to this account, each with
+/// when: those alone take their audio from elsewhere, for `PASSED_OVER_FOR`.
+#[derive(Default)]
+struct PassedOver(std::collections::HashMap<String, Instant>);
+
+impl PassedOver {
+    fn insert(&mut self, song: String) {
+        self.insert_at(song, Instant::now());
+    }
+
+    fn insert_at(&mut self, song: String, now: Instant) {
+        self.0.retain(|_, at| now.saturating_duration_since(*at) < PASSED_OVER_FOR);
+        self.0.insert(song, now);
+    }
+
+    fn contains(&self, song: &str) -> bool {
+        self.contains_at(song, Instant::now())
+    }
+
+    fn contains_at(&self, song: &str, now: Instant) -> bool {
+        self.0.get(song).is_some_and(|at| now.saturating_duration_since(*at) < PASSED_OVER_FOR)
+    }
+
+    #[cfg(any(test, feature = "e2e"))]
+    fn len_at(&self, now: Instant) -> usize {
+        self.0.values().filter(|at| now.saturating_duration_since(**at) < PASSED_OVER_FOR).count()
+    }
+}
+
+/// A command on its way, with when it was sent.
+struct Sent {
+    at: Instant,
+    cmd: Cmd,
+}
+
+/// Foreground commands sent and not yet taken up, and a wake for whoever waits on them
+/// (see `Engine::connect`).
+#[derive(Default)]
+struct FgSignal {
+    pending: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+/// Where the player's commands go: what the listener hears and waits on (see
+/// `Cmd::foreground`) has a lane of its own, always read first (see `Engine::run`), so
+/// a song started, a pause or a song given up on never waits behind reads through the
+/// session, nor behind Spotify being connected to.
+#[derive(Clone)]
+struct CmdTx {
+    fg: UnboundedSender<Sent>,
+    bg: UnboundedSender<Sent>,
+    signal: Arc<FgSignal>,
+}
+
+impl CmdTx {
+    fn send(&self, cmd: Cmd) -> Result<(), tokio::sync::mpsc::error::SendError<Cmd>> {
+        let back = |e: tokio::sync::mpsc::error::SendError<Sent>| tokio::sync::mpsc::error::SendError(e.0.cmd);
+        let sent = Sent { at: Instant::now(), cmd };
+        if sent.cmd.foreground() {
+            self.signal.pending.fetch_add(1, Ordering::SeqCst);
+            self.fg.send(sent).map_err(|e| {
+                self.signal.pending.fetch_sub(1, Ordering::SeqCst);
+                back(e)
+            })?;
+            self.signal.notify.notify_waiters();
+            Ok(())
+        } else {
+            self.bg.send(sent).map_err(back)
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.fg.is_closed()
+    }
+}
+
+/// The engine's ends of the two lanes (see `CmdTx`).
+struct Lanes {
+    fg: UnboundedReceiver<Sent>,
+    bg: UnboundedReceiver<Sent>,
+    signal: Arc<FgSignal>,
+}
+
+impl Lanes {
+    /// The next command waiting, the foreground's first (for tests).
+    #[cfg(test)]
+    fn try_recv(&mut self) -> Result<Cmd, tokio::sync::mpsc::error::TryRecvError> {
+        match self.fg.try_recv() {
+            Ok(sent) => {
+                self.signal.pending.fetch_sub(1, Ordering::SeqCst);
+                Ok(sent.cmd)
+            }
+            Err(_) => self.bg.try_recv().map(|sent| sent.cmd),
+        }
+    }
+}
+
+fn lanes() -> (CmdTx, Lanes) {
+    let ((fg, fg_rx), (bg, bg_rx)) = (unbounded_channel(), unbounded_channel());
+    let signal = Arc::new(FgSignal::default());
+    (CmdTx { fg, bg, signal: signal.clone() }, Lanes { fg: fg_rx, bg: bg_rx, signal })
+}
+
+/// How soon each foreground command was taken up after it was sent, in µs, by kind
+/// (the e2e stress test's measure; the newest `DISPATCH_KEPT`).
+#[cfg(any(test, feature = "e2e"))]
+static DISPATCH: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+#[cfg(any(test, feature = "e2e"))]
+const DISPATCH_KEPT: usize = 20_000;
+
+#[cfg(any(test, feature = "e2e"))]
+fn note_dispatch(sent: &Sent) {
+    let us = u32::try_from(sent.at.elapsed().as_micros()).unwrap_or(u32::MAX);
+    let mut kept = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= DISPATCH_KEPT {
+        kept.remove(0);
+    }
+    kept.push((sent.cmd.kind(), us));
+}
+
+/// What `note_dispatch` kept, taken (for the e2e stress test).
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) fn take_dispatch() -> Vec<(&'static str, u32)> {
+    std::mem::take(&mut *DISPATCH.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// In tests and the e2e stress test: Spotify is connected to by waiting this long and
+/// then failing, as a Spotify that doesn't answer does (no network is used).
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) static CONNECT_HANGS: Mutex<Option<std::time::Duration>> = Mutex::new(None);
+
+/// In tests and the e2e stress test: what Spotify answers when a refused song is asked
+/// for again, and whether the account is Premium (see `judge_refusal`).
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) static PROBE_SAYS: Mutex<Option<fn(&str) -> (Option<bool>, Probe)>> = Mutex::new(None);
+
+/// What the player holds now, for the e2e stress test: songs passed over, whether
+/// Spotify refused the account, and songs being tried on Spotify again.
+#[cfg(feature = "e2e")]
+pub(crate) static REFUSALS: Mutex<(usize, bool, usize)> = Mutex::new((0, false, 0));
+
+/// Opens a session: the token (which may go to Spotify for a fresh one) and the
+/// session itself, beside the player's loop (see `Engine::begin_connect`).
+async fn open_session(api: Option<Api>) -> Result<Session, String> {
+    #[cfg(any(test, feature = "e2e"))]
+    {
+        let hangs = *CONNECT_HANGS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hangs) = hangs {
+            tokio::time::sleep(hangs).await;
+            return Err("Spotify did not answer".to_owned());
+        }
+    }
+    let token = tokio::task::spawn_blocking(move || api.ok_or("Spotify is not connected".to_owned()).and_then(|api| api.token())).await.map_err(|e| e.to_string())?;
+    crate::session::open(token).await.inspect_err(|e| {
+        if crate::net::offline_words(e) {
+            crate::net::failed("spotify.com", crate::net::Failure::Unreachable);
+        }
+    })
+}
+
+/// Whether an error Spotify gave is for a while only: too many asks (librespot's own
+/// limit, or Spotify's 429), no answer in time, the network, or a fault of its own.
+fn transient_error(kind: librespot_core::error::ErrorKind, said: &str) -> bool {
+    use librespot_core::error::ErrorKind as K;
+    matches!(kind, K::ResourceExhausted | K::Unavailable | K::DeadlineExceeded | K::Aborted | K::Cancelled | K::Internal | K::Unknown) || said.contains("429")
+}
+
+/// Asks Spotify for a refused song again, as its player does before it loads it: what
+/// it answers says whether the refusal was for a while only (see `Probe`).
+async fn probe_item(session: &Session, uri: SpotifyUri) -> Probe {
+    match tokio::time::timeout(PROBE_WITHIN, librespot_metadata::audio::AudioItem::get_file(session, uri)).await {
+        Err(_) => Probe::Transient("Spotify took too long to describe it".to_owned()),
+        Ok(Err(e)) if transient_error(e.kind, &e.to_string()) => Probe::Transient(e.to_string()),
+        Ok(Err(e)) => Probe::Refused(e.to_string()),
+        Ok(Ok(item)) => {
+            let alternatives = item.alternatives.as_ref().is_some_and(|a| !a.is_empty());
+            if item.availability.is_err() && !alternatives {
+                Probe::Refused("not available to this account".to_owned())
+            } else if item.files.is_empty() && !alternatives {
+                Probe::Refused("no audio file".to_owned())
+            } else {
+                Probe::Transient("described with its audio when asked again".to_owned())
+            }
+        }
+    }
+}
+
+/// Whether the account is Premium, once Spotify has said (`None` until then): a
+/// brand-new session hears it a moment after connecting, so up to `PRODUCT_INFO_WAIT`.
+async fn premium_once_said(session: &Session) -> Option<bool> {
+    let began = Instant::now();
+    loop {
+        if let Some(kind) = session.get_user_attribute("type") {
+            return Some(kind == "premium");
+        }
+        if began.elapsed() >= PRODUCT_INFO_WAIT {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Why Spotify refused a song: whether the account is Premium, and what it answers
+/// asked for the song again (see `Probe`).
+async fn judge_refusal(session: Option<Session>, song: &str) -> (Option<bool>, Probe) {
+    #[cfg(any(test, feature = "e2e"))]
+    {
+        let says = *PROBE_SAYS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(says) = says {
+            return says(song);
+        }
+    }
+    let Some(session) = session else { return (None, Probe::Unknown) };
+    let premium = premium_once_said(&session).await;
+    let probe = match SpotifyUri::from_uri(song) {
+        Ok(uri) => probe_item(&session, uri).await,
+        Err(_) => Probe::Unknown,
+    };
+    (premium, probe)
+}
+
 /// How long Spotify, once it couldn't be connected to, is left alone before a song
 /// tries it again: each try holds the player up for as long as Spotify takes to not
 /// answer (half a minute, see `session::open`), which every song in a row would
@@ -1515,6 +1840,11 @@ enum Cmd {
 const SPOTIFY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
 /// The longest it is left alone, however often it failed.
 const SPOTIFY_BACKOFF_MOST: std::time::Duration = std::time::Duration::from_secs(480);
+
+/// What `Engine::connect` says when it stops waiting for Spotify to be connected to, the
+/// listener having asked for something else meanwhile (which comes first): connecting
+/// goes on beside the loop, and the song that waited is loaded again once it is over.
+const CONNECT_LET_GO: &str = "Spotify is still being connected to";
 
 /// Spotify as the player last found it, for the songs coming up (see
 /// `Engine::connect_for_song`): since when it couldn't be connected to, with what it
@@ -1616,7 +1946,7 @@ fn clock_ms() -> u64 {
 /// Each time this PC is back online (see `net`), the player's turns: first of all, the
 /// song that stopped for want of the internet goes on (and stand-ins found meanwhile,
 /// this PC's files alone, are let go of); then Spotify's session is opened again.
-fn back_online(state: Arc<Mutex<State>>, tx: UnboundedSender<Cmd>, loads: Arc<AtomicU64>, no_spotify: bool) {
+fn back_online(state: Arc<Mutex<State>>, tx: CmdTx, loads: Arc<AtomicU64>, no_spotify: bool) {
     use crate::net::Turn;
     crate::pool::spawn(move || {
         let mut seen = crate::net::returns();
@@ -1638,7 +1968,7 @@ fn back_online(state: Arc<Mutex<State>>, tx: UnboundedSender<Cmd>, loads: Arc<At
 }
 
 /// Asks the engine to start the current song (see `Cmd::LoadCurrent`).
-fn load_current(tx: &UnboundedSender<Cmd>, loads: &AtomicU64) {
+fn load_current(tx: &CmdTx, loads: &AtomicU64) {
     let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = tx.send(Cmd::LoadCurrent(n));
 }
@@ -1647,7 +1977,7 @@ fn load_current(tx: &UnboundedSender<Cmd>, loads: &AtomicU64) {
 /// version): one the `listener` started themselves is still theirs (see
 /// `PlayerHandle::load_chosen`), so that failing again it stays, saying why, and has
 /// the listener's own go at YouTube. One that came up by itself stays that.
-fn load_again(tx: &UnboundedSender<Cmd>, loads: &AtomicU64, chosen: &AtomicU64, listener: bool) {
+fn load_again(tx: &CmdTx, loads: &AtomicU64, chosen: &AtomicU64, listener: bool) {
     let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
     if listener {
         chosen.store(n, Ordering::SeqCst);
@@ -1674,7 +2004,7 @@ pub struct Artist {
 #[derive(Clone)]
 pub struct PlayerHandle {
     pub state: Arc<Mutex<State>>,
-    tx: UnboundedSender<Cmd>,
+    tx: CmdTx,
     loads: Arc<AtomicU64>,
     /// The load the listener asked for themselves (see `load_chosen`).
     chosen: Arc<AtomicU64>,
@@ -1721,7 +2051,7 @@ impl PlayerHandle {
         state.locked().restore_modes(cfg.shuffle, cfg.repeat);
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
-        let (tx, rx) = unbounded_channel();
+        let (tx, rx) = lanes();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -1760,6 +2090,14 @@ impl PlayerHandle {
             waits: 0,
             spotify_down: Default::default(),
             staged: None,
+            connecting: None,
+            connects: 0,
+            session_waiters: Vec::new(),
+            after_connect: None,
+            spotify_tries: Default::default(),
+            spotify_retry: None,
+            spotify_wait: None,
+            waited_on: None,
         };
         crate::pool::spawn(move || rt.block_on(engine.run(rx)));
         back_online(state.clone(), tx.clone(), loads.clone(), no_spotify);
@@ -2241,6 +2579,18 @@ impl PlayerHandle {
     /// For a test (`stop` in e2e-in.txt, see src/e2e.rs): nothing chosen any more, as
     /// before anything was played, and what played let go (`Engine::load` drops the
     /// playback when there is no song to start).
+    /// The session gone invalid, as for the e2e stress test: connected again.
+    #[cfg(feature = "e2e")]
+    pub fn e2e_reconnect(&self) {
+        let _ = self.tx.send(Cmd::Connect);
+    }
+
+    /// Spotify's player wouldn't hand over `song`, as for the e2e stress test.
+    #[cfg(feature = "e2e")]
+    pub fn e2e_unavailable(&self, song: String) {
+        let _ = self.tx.send(Cmd::E2eUnavailable(song));
+    }
+
     #[cfg(feature = "e2e")]
     pub fn e2e_stop(&self) {
         {
@@ -2307,8 +2657,9 @@ impl PlayerHandle {
     /// `ask` runs beside it. Blocks: call from a worker thread.
     pub fn through<T, F: Future<Output = T>>(&self, ask: impl FnOnce(Session) -> F) -> Result<T, String> {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.tx.send(Cmd::Session(tx)).map_err(|e| e.to_string())?;
-        let (session, runtime) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())??;
+        let within = std::time::Duration::from_secs(30);
+        self.tx.send(Cmd::Session(Instant::now() + within, tx)).map_err(|e| e.to_string())?;
+        let (session, runtime) = rx.recv_timeout(within).map_err(|_| "Spotify did not answer".to_owned())??;
         // However it goes, it ends: a request that never answers would otherwise leave
         // a page loading for good.
         runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(120), ask(session)).await }).map_err(|_| "Spotify took too long to answer. Try again in a moment.".to_owned())
@@ -2360,7 +2711,7 @@ impl PlayerHandle {
 const META_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Engine {
-    tx: UnboundedSender<Cmd>,
+    tx: CmdTx,
     /// How many times the current song was asked for (see `Cmd::LoadCurrent`).
     loads: Arc<AtomicU64>,
     chosen: Arc<AtomicU64>,
@@ -2374,8 +2725,8 @@ struct Engine {
     refused: bool,
     /// Songs Spotify wouldn't hand over while it streams others to this account (one
     /// kept from its region, taken down): those alone take their audio from elsewhere
-    /// (see `refusal_of`).
-    passed_over: std::collections::HashSet<String>,
+    /// for a while (see `refusal_of`, `PASSED_OVER_FOR`).
+    passed_over: PassedOver,
     /// Whether Spotify has streamed a song to this app since it started.
     streamed: bool,
     state: Arc<Mutex<State>>,
@@ -2420,6 +2771,28 @@ struct Engine {
     /// The song's other sound, getting ready to take over from the one playing (see
     /// `stage`).
     staged: Option<Staged>,
+    /// The connecting under way, if any (see `begin_connect`): its number, and where
+    /// what came of it is said.
+    connecting: Option<(u64, tokio::sync::watch::Receiver<Option<Result<Session, String>>>)>,
+    /// How many connectings were begun.
+    connects: u64,
+    /// What waits for the session being connected (reads through it: see `with_session`).
+    session_waiters: Vec<Box<dyn FnOnce(Result<Session, String>) + Send>>,
+    /// The load whose song was waiting for Spotify to be connected to when the listener
+    /// asked for something else meanwhile (see `connect`): loaded again once connected.
+    after_connect: Option<u64>,
+    /// How many times each song Spotify turned away for a while was tried again (see
+    /// `refusal_of`).
+    spotify_tries: std::collections::HashMap<String, u32>,
+    /// The load that is a song tried on Spotify again (see `Cmd::Refused`): its wait
+    /// (`expect_start`) goes on as it was, so tries never stretch the limit.
+    spotify_retry: Option<u64>,
+    /// Held while Spotify's player gets the song ready: work in the background waits
+    /// meanwhile (see `jobs::song_waited`).
+    spotify_wait: Option<crate::jobs::Waited>,
+    /// What the song of this load is being waited on from: YouTube's (or another)
+    /// source, or `None` for Spotify's own stream (said by `Cmd::Overdue`).
+    waited_on: Option<(u64, Option<youtube::Source>)>,
 }
 
 /// A song's other sound (its music video's own, or the record's again), getting ready
@@ -2508,11 +2881,23 @@ async fn next_event(events: &mut Option<PlayerEventChannel>) -> Option<PlayerEve
 }
 
 impl Engine {
-    async fn run(mut self, mut rx: UnboundedReceiver<Cmd>) {
+    /// One command at a time: the listener's lane first, always (see `CmdTx`), then
+    /// what Spotify's player says, then reads through the session.
+    async fn run(mut self, mut lanes: Lanes) {
         loop {
             tokio::select! {
-                cmd = rx.recv() => match cmd {
-                    Some(cmd) => self.command(cmd).await,
+                biased;
+                sent = lanes.fg.recv() => match sent {
+                    Some(sent) => {
+                        lanes.signal.pending.fetch_sub(1, Ordering::SeqCst);
+                        #[cfg(any(test, feature = "e2e"))]
+                        note_dispatch(&sent);
+                        // (With `--trace`: what the listener asked for should never wait.)
+                        if sent.at.elapsed() > std::time::Duration::from_secs(1) {
+                            crate::trace(&format!("player: a command of the listener's waited {} ms to be taken up", sent.at.elapsed().as_millis()));
+                        }
+                        self.command(sent.cmd).await;
+                    }
                     None => break,
                 },
                 ev = next_event(&mut self.events) => match ev {
@@ -2522,6 +2907,14 @@ impl Engine {
                         self.player = None;
                     }
                 },
+                sent = lanes.bg.recv() => match sent {
+                    Some(sent) => self.command(sent.cmd).await,
+                    None => break,
+                },
+            }
+            #[cfg(feature = "e2e")]
+            {
+                *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()) = (self.passed_over.len_at(Instant::now()), self.refused, self.spotify_tries.values().filter(|&&n| n > 0).count());
             }
             (self.notify)();
         }
@@ -2548,20 +2941,96 @@ impl Engine {
         self.connect().await
     }
 
-    /// Makes sure there is a live session and player, reconnecting if the old one dropped.
-    async fn connect(&mut self) -> Result<Arc<Player>, String> {
+    /// The live session and player, if there are both.
+    fn alive(&self) -> Option<Arc<Player>> {
         let alive = self.session.as_ref().is_some_and(|s| !s.is_invalid());
-        if let (true, Some(p)) = (alive, &self.player) {
-            return Ok(p.clone());
+        self.player.clone().filter(|_| alive)
+    }
+
+    /// Why Spotify isn't connected to at all now (no account, offline), if so.
+    fn not_tried(&self) -> Option<String> {
+        // (A test's own Spotify, connected to without any network: see `CONNECT_HANGS`.)
+        #[cfg(any(test, feature = "e2e"))]
+        if CONNECT_HANGS.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return None;
         }
         if self.no_spotify {
-            return Err("Spotify is not connected".into());
+            return Some("Spotify is not connected".into());
         }
         // Offline, Spotify isn't tried (nor waited on): it is connected again once back.
         if !crate::net::allows("spotify.com") {
-            return Err(crate::net::OFFLINE.into());
+            return Some(crate::net::OFFLINE.into());
         }
-        let connected = self.connect_now().await;
+        None
+    }
+
+    /// Makes sure there is a live session and player, reconnecting if the old one
+    /// dropped. Connecting runs beside the loop (see `begin_connect`), and is waited for
+    /// here only until the listener asks for something else: then `CONNECT_LET_GO`, and
+    /// the song waiting for it is loaded again once connected (see `connected`).
+    async fn connect(&mut self) -> Result<Arc<Player>, String> {
+        if let Some(p) = self.alive() {
+            return Ok(p);
+        }
+        if let Some(why) = self.not_tried() {
+            return Err(why);
+        }
+        let mut told = self.begin_connect();
+        let number = self.connects;
+        let signal = self.tx.signal.clone();
+        let got = loop {
+            if let Some(got) = told.borrow().clone() {
+                break got;
+            }
+            let notified = signal.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if signal.pending.load(Ordering::SeqCst) > 0 {
+                return Err(CONNECT_LET_GO.to_owned());
+            }
+            tokio::select! {
+                biased;
+                changed = told.changed() => if changed.is_err() {
+                    break Err("Spotify did not answer".to_owned());
+                },
+                () = &mut notified => {}
+            }
+        };
+        match self.connected(number, got) {
+            Some(connected) => connected,
+            None => self.alive().ok_or_else(|| "Not connected to Spotify".to_owned()),
+        }
+    }
+
+    /// Begins connecting to Spotify beside the loop, unless it already is: one connecting
+    /// at a time, whoever asks, and what comes of it is said to all (`Cmd::Connected`, and
+    /// the receiver given).
+    fn begin_connect(&mut self) -> tokio::sync::watch::Receiver<Option<Result<Session, String>>> {
+        if let Some((_, told)) = &self.connecting {
+            return told.clone();
+        }
+        self.connects += 1;
+        let number = self.connects;
+        let (tell, told) = tokio::sync::watch::channel(None);
+        self.connecting = Some((number, told.clone()));
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let got = open_session(api).await;
+            let _ = tell.send(Some(got.clone()));
+            let _ = tx.send(Cmd::Connected(number, got));
+        });
+        told
+    }
+
+    /// The connecting of this number is over: its session taken up (or why not noted, so
+    /// songs don't wait on Spotify again for a while), what waited on it answered, and a
+    /// song left waiting for it loaded again. `None` if this was said already.
+    fn connected(&mut self, number: u64, got: Result<Session, String>) -> Option<Result<Arc<Player>, String>> {
+        if self.connecting.as_ref().map(|(n, _)| *n) != Some(number) {
+            return None;
+        }
+        self.connecting = None;
+        let connected = got.map(|session| self.take_up(session));
         match &connected {
             Ok(_) => self.spotify_down.clear(),
             Err(why) => {
@@ -2569,18 +3038,43 @@ impl Engine {
                 crate::trace(&format!("player: Spotify couldn't be connected to ({why}); songs don't wait on it again for {} s", self.spotify_down.wait().as_secs()));
             }
         }
-        connected
+        let session = match &connected {
+            Ok(_) => self.session.clone().ok_or_else(|| "Not connected to Spotify".to_owned()),
+            Err(why) => Err(why.clone()),
+        };
+        for waiter in std::mem::take(&mut self.session_waiters) {
+            waiter(session.clone());
+        }
+        if let Some(n) = self.after_connect.take()
+            && n == self.loads.load(Ordering::SeqCst)
+            && self.state.locked().loading
+            && !self.state.locked().failed
+        {
+            let _ = self.tx.send(Cmd::LoadCurrent(n));
+        }
+        Some(connected)
     }
 
-    async fn connect_now(&mut self) -> Result<Arc<Player>, String> {
-        // (Asking for the token may go to Spotify for a fresh one, which must not hold up the others at work here.)
-        let api = self.api.clone();
-        let token = tokio::task::spawn_blocking(move || api.ok_or("Spotify is not connected".to_owned()).and_then(|api| api.token())).await.map_err(|e| e.to_string())?;
-        let session = crate::session::open(token).await.inspect_err(|e| {
-            if crate::net::offline_words(e) {
-                crate::net::failed("spotify.com", crate::net::Failure::Unreachable);
-            }
-        })?;
+    /// Gives `then` the live session: at once if there is one, or once connected (one
+    /// connecting for all who wait: see `begin_connect`), never holding up the loop.
+    /// While Spotify was found unreachable a moment ago (see `SpotifyDown`), it is told
+    /// so at once rather than trying again for each read.
+    fn with_session(&mut self, then: Box<dyn FnOnce(Result<Session, String>) + Send>) {
+        if let (Some(_), Some(session)) = (self.alive(), &self.session) {
+            return then(Ok(session.clone()));
+        }
+        if let Some(why) = self.not_tried() {
+            return then(Err(why));
+        }
+        if let Some(why) = self.spotify_down.holds(Instant::now()) {
+            return then(Err(why.to_owned()));
+        }
+        self.session_waiters.push(then);
+        self.begin_connect();
+    }
+
+    /// Takes up a session just opened: the player is given it (or made for it).
+    fn take_up(&mut self, session: Session) -> Arc<Player> {
         let player = match &self.player {
             Some(p) if !p.is_invalid() => {
                 p.set_session(session.clone());
@@ -2606,7 +3100,7 @@ impl Engine {
         };
         self.session = Some(session);
         self.player = Some(player.clone());
-        Ok(player)
+        player
     }
 
     async fn command(&mut self, cmd: Cmd) {
@@ -2620,11 +3114,20 @@ impl Engine {
                 // (Asked at the start and each time this PC is back online, see
                 // `back_online`: what Spotify failed at before says nothing of it now,
                 // so it is tried here at once, and its back-off begins anew.)
+                // (Beside the loop: what comes of it is `Cmd::Connected`.)
                 self.spotify_down.clear();
-                if let Err(e) = self.connect().await {
-                    log::warn!("connecting ahead to spotify: {e}");
+                if self.alive().is_none() && self.not_tried().is_none() {
+                    self.begin_connect();
                 }
             }
+            Cmd::Connected(number, got) => {
+                if let Some(Err(e)) = self.connected(number, got) {
+                    log::warn!("connecting to spotify: {e}");
+                }
+            }
+            Cmd::Refused(refused) => self.refusal(refused),
+            #[cfg(feature = "e2e")]
+            Cmd::E2eUnavailable(song) => self.probe_refusal(song),
             Cmd::LoadCurrent(n) => {
                 if n != self.loads.load(Ordering::SeqCst) {
                     return; // a newer ask is on its way, for the song landed on
@@ -2691,18 +3194,21 @@ impl Engine {
                     self.staged = None;
                 }
             }
-            Cmd::Session(reply) => {
-                let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
-                let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
-            }
+            // (The asker gave up already: nothing is connected for it.)
+            Cmd::Session(within, _) if Instant::now() >= within => {}
+            Cmd::Session(within, reply) => self.with_session(Box::new(move |session| {
+                if Instant::now() < within {
+                    let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
+                }
+            })),
             // Spotify's pages are read beside the loop (see `aside`): one slow to answer
             // never holds up Play, Pause, a seek or the end of a song.
-            Cmd::Artist(id, reply) => self.aside(reply, move |s| async move { Self::artist(s, &id).await }).await,
-            Cmd::Similar(id, named, reply) => self.aside(reply, move |s| async move { Self::similar(s, &id, named).await }).await,
-            Cmd::Albums(ids, reply) => self.aside(reply, move |s| async move { Self::albums(s, &ids, false).await }).await,
-            Cmd::Album(id, reply) => self.aside(reply, move |s| async move { Self::album(s, &id).await }).await,
-            Cmd::Releases(id, most, reply) => self.aside(reply, move |s| async move { Self::releases(s, &id, most).await }).await,
-            Cmd::Radio(uri, reply) => self.aside(reply, move |s| async move { Self::radio(&s, &uri).await }).await,
+            Cmd::Artist(id, reply) => self.aside(reply, move |s| async move { Self::artist(s, &id).await }),
+            Cmd::Similar(id, named, reply) => self.aside(reply, move |s| async move { Self::similar(s, &id, named).await }),
+            Cmd::Albums(ids, reply) => self.aside(reply, move |s| async move { Self::albums(s, &ids, false).await }),
+            Cmd::Album(id, reply) => self.aside(reply, move |s| async move { Self::album(s, &id).await }),
+            Cmd::Releases(id, most, reply) => self.aside(reply, move |s| async move { Self::releases(s, &id, most).await }),
+            Cmd::Radio(uri, reply) => self.aside(reply, move |s| async move { Self::radio(&s, &uri).await }),
             Cmd::Yt(number, ev) => self.youtube_event(number, ev),
             Cmd::Overdue(wait, n, _) if self.waiting != Some(wait) || n != self.loads.load(Ordering::SeqCst) => {}
             Cmd::Overdue(_, _, last) => {
@@ -2712,7 +3218,13 @@ impl Engine {
                     s.current().filter(|_| s.loading && !s.failed).cloned()
                 };
                 let Some(track) = track else { return };
-                let why = match self.youtube_source(&track) {
+                // Said of what the song is actually being waited on from (see `waited_on`).
+                let n = self.loads.load(Ordering::SeqCst);
+                let source = match self.waited_on.clone() {
+                    Some((of, source)) if of == n => source,
+                    _ => self.youtube_source(&track),
+                };
+                let why = match source {
                     Some(source) => youtube::why_slow(&source),
                     None => "Spotify is slow to start this song".to_owned(),
                 };
@@ -2722,6 +3234,7 @@ impl Engine {
                     // Stopped for good (a download still trying is let go of), so the
                     // song can be played again afresh, or another version picked.
                     crate::trace(&format!("player: gave up on {} after {} s: {why}", track.uri, LIMIT.as_secs()));
+                    self.spotify_wait = None;
                     if let Some(p) = &self.player {
                         p.stop();
                     }
@@ -2747,6 +3260,8 @@ impl Engine {
                     return;
                 }
                 match (self.connect().await, cmd) {
+                    // (The listener asked for something else meanwhile: that comes first.)
+                    (Err(e), _) if e == CONNECT_LET_GO => crate::trace("player: a play, pause or seek let go of to hear the next ask; Spotify connects meanwhile"),
                     (Err(e), _) => self.fail(e),
                     (Ok(p), Cmd::Play) => p.play(),
                     (Ok(p), Cmd::Pause) => p.pause(),
@@ -2923,8 +3438,14 @@ impl Engine {
         self.yt = None;
         self.staged = None;
         self.spotify_loaded = None;
+        self.spotify_wait = None;
         let Some(track) = self.state.locked().current().cloned() else { return };
         let n = self.loads.load(Ordering::SeqCst);
+        // (A song tried on Spotify again: its wait goes on as it was, see `Cmd::Refused`.)
+        let retry = self.spotify_retry.take() == Some(n) && self.waiting.is_some();
+        if self.after_connect.is_some_and(|of| of != n) {
+            self.after_connect = None;
+        }
         // (Started by the listener themselves: see `PlayerHandle::load_chosen`.)
         self.listener = self.chosen.load(Ordering::SeqCst) == n;
         if self.listener {
@@ -2983,7 +3504,9 @@ impl Engine {
         }
         // However the song comes, it either starts, fails with why, or is given up on
         // at the limit, saying why: a song never just loads for ever.
-        self.expect_start(n);
+        if !retry {
+            self.expect_start(n);
+        }
         // A file of this PC's that isn't where it was, nor where its id says: the search
         // of the folders around it (tens of thousands of files, on a drive that may be
         // slow or unplugged) is made off this thread, and the song started again with
@@ -3030,8 +3553,15 @@ impl Engine {
             self.play_elsewhere(&track, source, n, held);
             return;
         }
+        self.waited_on = Some((n, None));
         let asked = Instant::now();
         let connected = self.connect_for_song().await;
+        // The listener asked for something else while Spotify was being connected to:
+        // that came first, and this song is loaded again once connected (`connected`).
+        if connected.as_ref().is_err_and(|e| e == CONNECT_LET_GO) {
+            self.after_connect = Some(n);
+            return;
+        }
         // (Connecting can take most of the song's wait by itself, Spotify slow to
         // answer: the wait is the song's own, begun once Spotify has been asked for it.
         // The one begun above would give up on a song only just asked for.)
@@ -3042,6 +3572,9 @@ impl Engine {
             (Ok(player), Ok(uri)) => {
                 self.spotify_loads += 1;
                 self.spotify_loaded = Some(uri.clone());
+                // Work in the background waits while Spotify gets it ready (see
+                // `jobs::song_waited`), till it plays or is refused.
+                self.spotify_wait = Some(crate::jobs::song_waited());
                 player.load(uri, !held, start_ms);
             }
             // Online, but Spotify can't be connected to (it is down, or its sign-in has
@@ -3086,6 +3619,8 @@ impl Engine {
         if let Some(p) = &self.player {
             p.stop();
         }
+        self.spotify_wait = None;
+        self.waited_on = Some((n, Some(source.clone())));
         self.yt_count += 1;
         // Its music video, when shown, is on its way with the sound, which waits a
         // moment for its first pictures (see `video::starting`).
@@ -3142,12 +3677,59 @@ impl Engine {
         // can't stream it now.)
         let offline_copy = !crate::net::up() && track.uri.starts_with("spotify:track:") && youtube::is_banked(track);
         let passed_over = self.passed_over.contains(&track.uri);
+        // (The e2e stress test's Premium account, with no session to say so: its songs
+        // are Spotify's own, as a Premium session's are, see `pretend_premium`.)
+        #[cfg(feature = "e2e")]
+        if !passed_over && track.uri.starts_with("spotify:track:") && PRETEND_PREMIUM.load(Ordering::Relaxed) {
+            return None;
+        }
         youtube::source_for(track, passed_over || spotify_songs_elsewhere(self.no_spotify, self.refused || self.free(), offline_copy))
     }
 
-    /// Whether Spotify said this account is Premium.
-    fn premium(&self) -> bool {
-        self.session.as_ref().and_then(|s| s.get_user_attribute("type")).as_deref() == Some("premium")
+    /// A song Spotify's player wouldn't hand over: asked of Spotify again beside the loop
+    /// (and the account's kind waited for a moment, if Spotify hasn't said it yet), so a
+    /// refusal for a while only (too many asks at once, the network) is tried again
+    /// rather than sent elsewhere; what it says comes back as `Cmd::Refused`.
+    fn probe_refusal(&mut self, song: String) {
+        let (load, session, tx) = (self.loads.load(Ordering::SeqCst), self.session.clone(), self.tx.clone());
+        crate::trace(&format!("player: Spotify wouldn't hand over {song}; asking it why"));
+        tokio::spawn(async move {
+            let (premium, probe) = judge_refusal(session, &song).await;
+            let _ = tx.send(Cmd::Refused(Refused { load, song, premium, probe }));
+        });
+    }
+
+    /// What Spotify said of a song it wouldn't hand over (see `probe_refusal`, `refusal_of`).
+    fn refusal(&mut self, refused: Refused) {
+        let Refused { load, song, premium, probe } = refused;
+        if load != self.loads.load(Ordering::SeqCst) {
+            return; // the song since replaced
+        }
+        let tries = self.spotify_tries.get(&song).copied().unwrap_or(0);
+        let stand_in = !song.starts_with("spotify:track:");
+        let verdict = refusal_of(premium, self.streamed, stand_in, matches!(probe, Probe::Transient(_)), tries);
+        crate::trace(&format!("player: Spotify's refusal of {song}: {probe:?} (Premium: {premium:?}; tried again {tries} times): {verdict:?}"));
+        match verdict {
+            Refusal::Retry(after) => {
+                self.spotify_tries.insert(song, tries + 1);
+                self.spotify_retry = Some(load);
+                let (tx, loads) = (self.tx.clone(), self.loads.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(after).await;
+                    if loads.load(Ordering::SeqCst) == load {
+                        let _ = tx.send(Cmd::LoadCurrent(load));
+                    }
+                });
+                return;
+            }
+            Refusal::ThisSong => {
+                self.spotify_tries.remove(&song);
+                self.passed_over.insert(song);
+            }
+            Refusal::Account => self.refused = true,
+        }
+        // (Still the listener's own, if they started it: see `load_again`.)
+        load_again(&self.tx, &self.loads, &self.chosen, self.listener);
     }
 
     /// Whether the account is a free one: Spotify streams its audio to Premium only, so
@@ -3390,28 +3972,22 @@ impl Engine {
         librespot_metadata::Artist::get(session, &uri).await.map_err(|e| e.to_string())
     }
 
-    /// The live session, connecting first if need be.
-    async fn spotify(&mut self) -> Result<Session, String> {
-        self.connect().await?;
-        self.session.clone().ok_or_else(|| "Not connected to Spotify".to_owned())
-    }
-
     /// Answers `reply` with what `ask` reads through the session, on a task of its own
     /// rather than in the loop, given as long as the asker waits for it (`META_WITHIN`).
-    /// Only connecting, which playing needs as much, is waited for here.
-    async fn aside<T: Send + 'static, F: Future<Output = Result<T, String>> + Send + 'static>(&mut self, reply: std::sync::mpsc::Sender<Result<T, String>>, ask: impl FnOnce(Session) -> F) {
-        let session = match self.spotify().await {
-            Ok(session) => session,
+    /// Not even connecting is waited for here (see `with_session`).
+    fn aside<T: Send + 'static, F: Future<Output = Result<T, String>> + Send + 'static>(&mut self, reply: std::sync::mpsc::Sender<Result<T, String>>, ask: impl FnOnce(Session) -> F + Send + 'static) {
+        self.with_session(Box::new(move |session| match session {
+            Ok(session) => {
+                let job = ask(session);
+                tokio::spawn(async move {
+                    let got = tokio::time::timeout(META_WITHIN, job).await.unwrap_or_else(|_| Err("Spotify did not answer".to_owned()));
+                    let _ = reply.send(got);
+                });
+            }
             Err(e) => {
                 let _ = reply.send(Err(e));
-                return;
             }
-        };
-        let job = ask(session);
-        tokio::spawn(async move {
-            let got = tokio::time::timeout(META_WITHIN, job).await.unwrap_or_else(|_| Err("Spotify did not answer".to_owned()));
-            let _ = reply.send(got);
-        });
+        }));
     }
 
     /// An artist read through the playback session: the picture, the most played songs
@@ -3622,6 +4198,10 @@ impl Engine {
                 self.streamed = true;
                 self.failures = 0;
                 self.waiting = None;
+                self.spotify_wait = None;
+                if let Some(song) = s.current().map(|t| t.uri.clone()) {
+                    self.spotify_tries.remove(&song);
+                }
                 s.slow = None;
                 s.set_playing(true, false, position_ms);
             }
@@ -3631,6 +4211,7 @@ impl Engine {
                 let held = s.loading && s.current().is_some_and(|t| crate::along::primed(&t.uri));
                 s.slow = None;
                 self.waiting = None;
+                self.spotify_wait = None;
                 s.set_playing(false, held, position_ms);
             }
             PlayerEvent::Seeked { position_ms, .. }
@@ -3640,6 +4221,7 @@ impl Engine {
                 s.accrue_heard();
                 s.playing = false;
                 s.pos_at = Instant::now();
+                self.spotify_wait = None;
             }
             PlayerEvent::TrackChanged { audio_item } => {
                 // Radio tracks arrive without a length.
@@ -3656,17 +4238,16 @@ impl Engine {
                 }
             }
             PlayerEvent::Unavailable { .. } if retry_elsewhere(self.api.is_some(), elsewhere) => {
-                // Spotify would not hand this app the audio: find it elsewhere, this
-                // song alone or every Spotify song from now on (see `refusal_of`).
+                // Spotify would not hand this app the audio: asked why first (see
+                // `probe_refusal`), then tried again, or found elsewhere, this song alone
+                // or every Spotify song from now on (see `refusal_of`).
+                drop(s);
+                self.spotify_wait = None;
                 let song = refused_song.map(|t| t.uri).unwrap_or_default();
-                match refusal_of(self.premium(), self.streamed, !song.starts_with("spotify:track:")) {
-                    Refusal::ThisSong => drop(self.passed_over.insert(song)),
-                    Refusal::Account => self.refused = true,
-                }
-                // (Still the listener's own, if they started it: see `load_again`.)
-                load_again(&self.tx, &self.loads, &self.chosen, self.listener);
+                self.probe_refusal(song);
             }
             PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
+                self.spotify_wait = None;
                 let unavailable = matches!(ev, PlayerEvent::Unavailable { .. });
                 let name = s.current().map(|t| t.name.clone()).unwrap_or_default();
                 let more = s.advance(!unavailable);
@@ -3731,6 +4312,7 @@ pub(crate) async fn tracks_or_gaps(session: &Session, uris: &[SpotifyUri]) -> Ve
             let (session, uri) = (session.clone(), uris[i].clone());
             jobs.spawn(async move {
                 let _turn = LOOKUPS.acquire().await;
+                lookup_turn().await;
                 let asked = tokio::time::timeout(std::time::Duration::from_secs(15), librespot_metadata::Track::get(&session, &uri));
                 (i, asked.await.ok().and_then(|t| t.ok()))
             });
@@ -3757,6 +4339,79 @@ pub(crate) async fn tracks_or_gaps(session: &Session, uris: &[SpotifyUri]) -> Ve
 /// songs being filled in behind and a playlist being opened share these, and leave
 /// the playback session room for the music itself.
 static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+/// librespot lets a session ask Spotify's servers `SPOTIFY_BUCKET` times at once, then
+/// `SPOTIFY_REFILL_PER_SEC` a second (vendor/librespot-core http_client.rs), and what is
+/// over is turned away at once, the music's own asks too: a song asked for then is
+/// refused. Songs looked up go at `LOOKUP_PER_SEC` after a burst of `LOOKUP_BURST`, well
+/// under that, so most of it (`PLAYBACK_RESERVE`) is always left for the music.
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) const SPOTIFY_BUCKET: f64 = 300.0;
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) const SPOTIFY_REFILL_PER_SEC: f64 = 10.0;
+pub(crate) const LOOKUP_BURST: f64 = 100.0;
+pub(crate) const LOOKUP_PER_SEC: f64 = 6.0;
+/// The share of librespot's allowance songs looked up never take (at least 40%).
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) const PLAYBACK_RESERVE: f64 = 0.4;
+
+/// A token bucket: `burst` at once, `per_sec` after.
+pub(crate) struct Bucket {
+    burst: f64,
+    per_sec: f64,
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    pub(crate) fn new(burst: f64, per_sec: f64, now: Instant) -> Self {
+        Self { burst, per_sec, tokens: burst, at: now }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let gained = now.saturating_duration_since(self.at).as_secs_f64() * self.per_sec;
+        self.tokens = (self.tokens + gained).min(self.burst);
+        self.at = self.at.max(now);
+    }
+
+    /// Takes one, if there is one; else how long until there is.
+    pub(crate) fn take(&mut self, now: Instant) -> Result<(), std::time::Duration> {
+        self.refill(now);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            Ok(())
+        } else {
+            Err(std::time::Duration::from_secs_f64((1.0 - self.tokens) / self.per_sec))
+        }
+    }
+
+    /// How many are left now.
+    #[cfg(any(test, feature = "e2e"))]
+    pub(crate) fn left(&mut self, now: Instant) -> f64 {
+        self.refill(now);
+        self.tokens
+    }
+}
+
+/// The pace songs are looked up at (see `SPOTIFY_BUCKET`).
+static LOOKUP_PACE: Mutex<Option<Bucket>> = Mutex::new(None);
+
+/// Waits until a song may be looked up: while a song is getting ready to be heard,
+/// not at all (see `jobs::foreground_loading`; for at most `LIMIT`, as the player gives
+/// up on it then anyway), then at `LOOKUP_PER_SEC`.
+pub(crate) async fn lookup_turn() {
+    let began = Instant::now();
+    while crate::jobs::foreground_loading() && began.elapsed() < LIMIT {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    loop {
+        let wait = LOOKUP_PACE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| Bucket::new(LOOKUP_BURST, LOOKUP_PER_SEC, Instant::now())).take(Instant::now());
+        match wait {
+            Ok(()) => return,
+            Err(wait) => tokio::time::sleep(wait).await,
+        }
+    }
+}
 
 /// Of these songs, the Spotify ones looked up before, as they were, in order; the
 /// others left out. Asks nothing.
@@ -4079,7 +4734,7 @@ mod tests {
     #[test]
     fn play_on_a_song_that_failed_tries_it_again() {
         let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
-        let (tx, mut rx) = unbounded_channel();
+        let (tx, mut rx) = lanes();
         let state = Arc::new(Mutex::new(State { failed: true, error: Some("couldn't".into()), ..state(2) }));
         let handle = PlayerHandle { state: state.clone(), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() };
         handle.toggle();
@@ -4282,10 +4937,10 @@ mod tests {
     /// queue doesn't move on. One that came up by itself is still passed over.
     #[test]
     fn a_clicked_song_started_again_is_still_the_listeners() {
-        let (tx, mut rx) = unbounded_channel();
+        let (tx, mut rx) = lanes();
         let (loads, chosen) = (AtomicU64::new(0), AtomicU64::new(0));
         // (As `Engine::load` reads it: the listener's when `chosen` is this load.)
-        let listeners = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Cmd>| {
+        let listeners = |rx: &mut Lanes| {
             let Ok(Cmd::LoadCurrent(n)) = rx.try_recv() else { panic!("not started again") };
             assert_eq!(n, loads.load(Ordering::SeqCst));
             chosen.load(Ordering::SeqCst) == n
@@ -4441,10 +5096,10 @@ mod tests {
     /// app's refused before anything came: every Spotify song goes elsewhere.
     #[test]
     fn one_song_spotify_wont_hand_over_to_premium_goes_elsewhere_alone() {
-        assert_eq!(refusal_of(true, false, false), Refusal::ThisSong, "Premium");
-        assert_eq!(refusal_of(false, true, false), Refusal::ThisSong, "streamed already");
-        assert_eq!(refusal_of(false, false, true), Refusal::ThisSong, "a stand-in");
-        assert_eq!(refusal_of(false, false, false), Refusal::Account, "free, or refused before anything came");
+        assert_eq!(refusal_of(Some(true), false, false, false, 0), Refusal::ThisSong, "Premium");
+        assert_eq!(refusal_of(Some(false), true, false, false, 0), Refusal::ThisSong, "streamed already");
+        assert_eq!(refusal_of(Some(false), false, true, false, 0), Refusal::ThisSong, "a stand-in");
+        assert_eq!(refusal_of(Some(false), false, false, false, 0), Refusal::Account, "free, or refused before anything came");
         // Passed over, that song alone is matched on YouTube; the others still stream.
         let song = |id: &str| Track { uri: format!("spotify:track:{id}"), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
         let (gone, other) = (song("6rqhFgbbKwnb9MLmUQDhG6"), song("4uLU6hMCjMI75M1A2tKUQC"));
@@ -4457,6 +5112,245 @@ mod tests {
         assert!(youtube::source_for(&other, spotify_songs_elsewhere(false, true, false)).is_some());
         let unnamed = Track { uri: gone.uri.clone(), ..Default::default() };
         assert!(!retry_elsewhere(true, youtube::source_for(&unnamed, true).is_some()));
+    }
+
+    /// A brand-new session hears the account's kind (Premium or free) a moment after
+    /// connecting: a song refused before then is never taken as the account's refusal,
+    /// which sent every Spotify song after it to YouTube for the rest of the session.
+    /// (On the old code, `premium()` read that unknown as `false`: `Account`.)
+    #[test]
+    fn a_refusal_before_spotify_said_the_accounts_kind_is_never_the_accounts() {
+        assert_ne!(refusal_of(None, false, false, false, 0), Refusal::Account, "the account's kind not said yet");
+        assert_eq!(refusal_of(None, false, false, false, 0), Refusal::ThisSong);
+        assert_ne!(refusal_of(None, false, false, true, 0), Refusal::Account, "rate limited, kind not said yet");
+        // Only a free account Spotify said is free refuses for the account.
+        assert_eq!(refusal_of(Some(false), false, false, false, 0), Refusal::Account);
+    }
+
+    /// Spotify turning a song away for a while only (librespot's own limit of asks,
+    /// Spotify's 429, the network) is tried on Spotify again, a couple of times, with a
+    /// pause; never passed over (nor the account refused) at the first go.
+    #[test]
+    fn a_song_turned_away_for_a_while_is_tried_on_spotify_again_before_anything_else() {
+        assert_eq!(refusal_of(Some(true), false, false, true, 0), Refusal::Retry(SPOTIFY_RETRIES[0]));
+        assert_eq!(refusal_of(None, false, false, true, 1), Refusal::Retry(SPOTIFY_RETRIES[1]));
+        assert_eq!(refusal_of(Some(false), false, false, true, 0), Refusal::Retry(SPOTIFY_RETRIES[0]), "even an account not known to stream");
+        assert_eq!(refusal_of(Some(true), false, false, true, 2), Refusal::ThisSong, "turned away each time: that song alone, for a while");
+        assert_eq!(refusal_of(None, false, false, true, 9), Refusal::ThisSong);
+        assert_eq!(refusal_of(Some(true), false, true, true, 0), Refusal::ThisSong, "a stand-in is no song of Spotify's own to try again");
+        // What librespot says when its own allowance is spent, or Spotify's 429.
+        use librespot_core::error::ErrorKind as K;
+        assert!(transient_error(K::ResourceExhausted, "rate limited for at least another 2 seconds"));
+        assert!(transient_error(K::Unavailable, ""));
+        assert!(transient_error(K::DeadlineExceeded, ""));
+        assert!(transient_error(K::FailedPrecondition, "status code 429"));
+        assert!(!transient_error(K::NotFound, ""));
+        assert!(!transient_error(K::PermissionDenied, ""));
+    }
+
+    /// A song passed over (its audio from elsewhere) is so for `PASSED_OVER_FOR`, then
+    /// asked of Spotify again: a snag of a moment never sticks for the session. (On the
+    /// old code `passed_over` was a set nothing ever took a song out of.)
+    #[test]
+    fn a_song_passed_over_is_asked_of_spotify_again_after_ten_minutes() {
+        let now = Instant::now();
+        let mut passed = PassedOver::default();
+        passed.insert_at("spotify:track:6rqhFgbbKwnb9MLmUQDhG6".into(), now);
+        assert!(passed.contains_at("spotify:track:6rqhFgbbKwnb9MLmUQDhG6", now));
+        assert!(passed.contains_at("spotify:track:6rqhFgbbKwnb9MLmUQDhG6", now + std::time::Duration::from_secs(599)));
+        assert!(!passed.contains_at("spotify:track:6rqhFgbbKwnb9MLmUQDhG6", now + PASSED_OVER_FOR), "expired after 10 minutes");
+        assert!(!passed.contains_at("spotify:track:4uLU6hMCjMI75M1A2tKUQC", now));
+        assert_eq!(PASSED_OVER_FOR, std::time::Duration::from_secs(600));
+        // An old one is let go of as another comes, not kept for ever.
+        passed.insert_at("spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), now + PASSED_OVER_FOR);
+        assert_eq!(passed.0.len(), 1);
+        assert_eq!(passed.len_at(now + PASSED_OVER_FOR), 1);
+    }
+
+    /// librespot's own allowance (300 asks, 10 more a second, the rest turned away at
+    /// once, the music's own asks too), simulated: 2,000 songs looked up through
+    /// `LOOKUP_PACE`'s pace, each ask taken from it, never leave it under
+    /// `PLAYBACK_RESERVE`, and a song's own ask, made at any moment, always gets through.
+    /// Paced as before (16 at once, ~150 ms each, no pace at all), it ran dry within
+    /// seconds and the song was refused.
+    #[test]
+    fn two_thousand_songs_looked_up_never_spend_the_musics_share_of_spotifys_allowance() {
+        let start = Instant::now();
+        let ms = |n: u64| start + std::time::Duration::from_millis(n);
+        // Old: 16 at once, 150 ms each, ~107 asks a second with no pace.
+        let mut shared = Bucket::new(SPOTIFY_BUCKET, SPOTIFY_REFILL_PER_SEC, start);
+        let (mut t, mut dry) = (0u64, false);
+        for n in 0..2000u64 {
+            t = n / 16 * 150;
+            if shared.take(ms(t)).is_err() {
+                dry = true;
+                break;
+            }
+        }
+        assert!(dry && t < 5_000, "unpaced, the allowance ran dry within seconds (at {t} ms)");
+        // New: each ask waits its turn at the pace, then takes from the allowance; a
+        // song's own probe every 250 ms, and the least ever left, kept.
+        let mut shared = Bucket::new(SPOTIFY_BUCKET, SPOTIFY_REFILL_PER_SEC, start);
+        let mut pace = Bucket::new(LOOKUP_BURST, LOOKUP_PER_SEC, start);
+        let (mut t, mut least, mut probes, mut next_probe) = (0u64, SPOTIFY_BUCKET, 0, 0u64);
+        let mut asked = 0;
+        while asked < 2000 {
+            while next_probe <= t {
+                assert!(shared.take(ms(next_probe)).is_ok(), "the song's own ask was turned away at {next_probe} ms");
+                probes += 1;
+                next_probe += 250;
+            }
+            match pace.take(ms(t)) {
+                Ok(()) => {
+                    assert!(shared.take(ms(t)).is_ok(), "a song looked up was turned away at {t} ms");
+                    asked += 1;
+                    least = least.min(shared.left(ms(t)));
+                }
+                Err(wait) => t += wait.as_millis().max(1) as u64,
+            }
+        }
+        assert!(least >= SPOTIFY_BUCKET * PLAYBACK_RESERVE, "only {least} of {SPOTIFY_BUCKET} left for the music");
+        assert!(probes > 1000, "the probe ran throughout ({probes})");
+        // A song getting ready holds the looking up back altogether.
+        let song = crate::jobs::song_waited();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let held = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_millis(400), lookup_turn()).await.is_err() });
+        assert!(held, "a song looked up while a song was getting ready");
+        drop(song);
+        let went = rt.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(2), lookup_turn()).await.is_ok() });
+        assert!(went, "still held once the song was ready");
+    }
+
+    /// An engine of its own, with no Spotify account but as if it had one (so it tries
+    /// to connect), its lanes, and its state.
+    fn test_engine() -> (Engine, CmdTx, Lanes, Arc<Mutex<State>>) {
+        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
+        let (tx, lanes) = lanes();
+        let state = Arc::new(Mutex::new(state(3)));
+        let engine = Engine {
+            tx: tx.clone(),
+            loads: Default::default(),
+            chosen: Default::default(),
+            volume: Default::default(),
+            yt: None,
+            yt_count: 0,
+            api: None,
+            refused: false,
+            passed_over: Default::default(),
+            streamed: false,
+            state: state.clone(),
+            mixer,
+            no_spotify: false,
+            notify: Arc::new(|| {}),
+            session: None,
+            player: None,
+            events: None,
+            spotify_loads: 0,
+            spotify_heard: (0, None),
+            spotify_loaded: None,
+            no_preload: Default::default(),
+            sought: None,
+            listener: false,
+            failures: 0,
+            notice: None,
+            waiting: None,
+            waits: 0,
+            spotify_down: Default::default(),
+            staged: None,
+            connecting: None,
+            connects: 0,
+            session_waiters: Vec::new(),
+            after_connect: None,
+            spotify_tries: Default::default(),
+            spotify_retry: None,
+            spotify_wait: None,
+            waited_on: None,
+        };
+        (engine, tx, lanes, state)
+    }
+
+    /// Spotify not answering (connecting hangs) and a flood of reads through the session
+    /// queued (each of which, on the old code, connected again in the loop, in turn,
+    /// for up to a minute each): what the listener does (a song given up on, Play,
+    /// Pause, a song started) is still taken up within 100 ms, in the listener's lane.
+    #[test]
+    fn the_listeners_commands_never_wait_behind_connecting_or_reads_through_the_session() {
+        let _hold = CONNECT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        *CONNECT_HANGS.lock().unwrap() = Some(std::time::Duration::from_secs(30));
+        take_dispatch();
+        let (engine, tx, lanes, state) = test_engine();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let handle = rt.spawn(engine.run(lanes));
+        // A flood of reads through the session: one connecting for them all, beside the loop.
+        let mut replies = Vec::new();
+        for _ in 0..200 {
+            let (reply, rx) = std::sync::mpsc::channel();
+            tx.send(Cmd::Session(Instant::now() + std::time::Duration::from_secs(30), reply)).unwrap();
+            replies.push(rx);
+        }
+        // And stale ones, whose askers gave up: never connected for.
+        for _ in 0..200 {
+            let (reply, _) = std::sync::mpsc::channel();
+            tx.send(Cmd::Session(Instant::now(), reply)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // The listener: a song given up on, play, pause, a song started (nothing to load
+        // into the player here: it has no current song's source, see `state(3)`).
+        state.locked().loading = false;
+        let began = Instant::now();
+        tx.send(Cmd::Overdue(0, 0, true)).unwrap();
+        tx.send(Cmd::Play).unwrap();
+        tx.send(Cmd::Pause).unwrap();
+        tx.send(Cmd::Seek(0, 0)).unwrap();
+        while take_dispatch_peek() < 4 && began.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let taken = take_dispatch();
+        assert!(taken.len() >= 4, "only {} of the listener's commands taken up in {:?}", taken.len(), began.elapsed());
+        for (kind, us) in &taken {
+            assert!(*us < 100_000, "{kind} waited {us} µs");
+        }
+        // The reads still waiting are answered once connecting is over, not one by one.
+        assert!(replies.iter().all(|rx| rx.try_recv().is_err()), "answered before connecting was over");
+        *CONNECT_HANGS.lock().unwrap() = None;
+        handle.abort();
+    }
+
+    /// One test at a time sets how connecting goes (`CONNECT_HANGS`).
+    static CONNECT_TEST: Mutex<()> = Mutex::new(());
+
+    fn take_dispatch_peek() -> usize {
+        DISPATCH.lock().unwrap().len()
+    }
+
+    /// Reads through the session while Spotify was found unreachable a moment ago are
+    /// told so at once, not connected for again each (the old code tried for each one,
+    /// in the loop); and one connecting is shared by everyone waiting.
+    #[test]
+    fn reads_through_the_session_share_one_connecting_and_the_back_off() {
+        let _hold = CONNECT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        *CONNECT_HANGS.lock().unwrap() = Some(std::time::Duration::from_millis(300));
+        let (engine, tx, lanes, _state) = test_engine();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let handle = rt.spawn(engine.run(lanes));
+        let ask = || {
+            let (reply, rx) = std::sync::mpsc::channel();
+            tx.send(Cmd::Session(Instant::now() + std::time::Duration::from_secs(30), reply)).unwrap();
+            rx
+        };
+        let began = Instant::now();
+        let waiting: Vec<_> = (0..50).map(|_| ask()).collect();
+        for rx in &waiting {
+            let got = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("answered");
+            assert!(got.is_err());
+        }
+        assert!(began.elapsed() < std::time::Duration::from_secs(2), "50 reads took {:?}: one connecting each?", began.elapsed());
+        // Found unreachable: the next read is told at once.
+        let again = Instant::now();
+        assert!(ask().recv_timeout(std::time::Duration::from_secs(5)).expect("answered").is_err());
+        assert!(again.elapsed() < std::time::Duration::from_millis(200), "connected for again: {:?}", again.elapsed());
+        *CONNECT_HANGS.lock().unwrap() = None;
+        handle.abort();
     }
 
     #[test]
@@ -6057,7 +6951,7 @@ mod steady_ten {
 
     fn handle_of(s: State) -> PlayerHandle {
         let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
-        let (tx, _rx) = unbounded_channel();
+        let (tx, _rx) = lanes();
         PlayerHandle { state: Arc::new(Mutex::new(s)), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() }
     }
 

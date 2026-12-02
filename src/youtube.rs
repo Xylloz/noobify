@@ -2291,6 +2291,7 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
 
 /// One song's audio in the song bank: a file on disk that is complete, or still
 /// arriving. Once a song is in the bank it starts at once and seeks instantly.
+#[derive(Default)]
 pub struct Cache {
     path: std::path::PathBuf,
     bytes: std::sync::atomic::AtomicU64,
@@ -2309,6 +2310,17 @@ pub struct Cache {
     /// Nothing came because this PC couldn't reach the internet: "couldn't tell", never
     /// the song's failure (see `net`).
     offline: AtomicBool,
+    /// The song being played waits for it (begun for it, or joined by it since: see
+    /// `promote`): it never waits behind background work, skips the pause between
+    /// tries, and is tried only while there is time left (`deadline`).
+    playing: AtomicBool,
+    /// The listener started that song themselves: their one go of their own while
+    /// YouTube limits noobify (see `limits::Limiter::try_for_listener`).
+    listener: AtomicBool,
+    /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
+    /// try is begun that couldn't end before then, so a song that can't be had says why
+    /// rather than being cut off by the player's timeout.
+    deadline: Mutex<Option<std::time::Instant>>,
 }
 
 impl Cache {
@@ -2912,7 +2924,7 @@ pub(crate) fn fetching_for_test(key: &str, on: bool) {
     let mut active = ACTIVE.lock().unwrap();
     active.retain(|(k, _)| k != key);
     if on {
-        let cache = Cache { path: bank().join(key).with_extension("audio"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() };
+        let cache = Cache { path: bank().join(key).with_extension("audio"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() };
         active.push((key.to_owned(), Arc::new(cache)));
     }
 }
@@ -3246,7 +3258,19 @@ pub fn export(track: &Track, kind: u8, folder: &std::path::Path, named: Option<&
 
 /// Starts fetching a song's audio into the bank, so it is on its way (or there) by the
 /// time the user has said where to save it.
+/// Not for a song Spotify streams to this account: its sound never comes from YouTube,
+/// so fetching it only spent YouTube's patience (and this PC's) on nothing. (Saving
+/// one as a file is the listener's own ask: `fetch_for_saving`.)
 pub fn fetch_ahead(track: &Track) {
+    if crate::player::spotify_streams(track) {
+        return;
+    }
+    fetch_for_saving(track);
+}
+
+/// `fetch_ahead`, for a song the listener asked to save as a file: fetched whatever
+/// plays it here.
+pub fn fetch_for_saving(track: &Track) {
     if refused() && !is_sound(&track.uri) {
         return;
     }
@@ -3255,12 +3279,25 @@ pub fn fetch_ahead(track: &Track) {
     }
 }
 
+/// How many of these songs `ensure_for` was asked for (a download begun, or joined),
+/// for the e2e stress test's asserts.
+#[cfg(feature = "e2e")]
+pub fn ensured_of(tracks: &[Track]) -> usize {
+    let asked: std::collections::HashSet<String> = ENSURED.lock().unwrap().iter().cloned().collect();
+    tracks.iter().filter_map(|t| source_for(t, true)).filter(|s| asked.contains(&key_of(s))).count()
+}
+
 /// Gets ready for the songs most likely to be played from a page just opened (its
 /// first few, in order): the first one's audio starts arriving, and for the next few
 /// records the upload to play is worked out, so that a click on any of them has less
 /// left to wait for. One download and a handful of quick searches per page.
+/// Songs Spotify streams to this account are left out: their sound never comes from
+/// YouTube.
 pub fn warm(tracks: &[Track]) {
-    let tracks: Vec<Track> = tracks.iter().take(5).cloned().collect();
+    let tracks: Vec<Track> = tracks.iter().take(5).filter(|t| !crate::player::spotify_streams(t)).cloned().collect();
+    if tracks.is_empty() {
+        return;
+    }
     crate::jobs::later(crate::jobs::Pri::Soon, move || {
         for (n, t) in tracks.iter().enumerate() {
             if n == 0 {
@@ -3980,6 +4017,9 @@ fn track_id(v: &Value) -> Option<String> {
 const MATCHER: &str = "m3";
 
 static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
+/// In tests (and the e2e stress test), every song `ensure_for` was asked for, by key.
+#[cfg(any(test, feature = "e2e"))]
+static ENSURED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Why a local file of `size` bytes (`None`: it isn't there) can't be played, in words;
 /// empty when it can.
@@ -4001,24 +4041,58 @@ fn second_go(strict: bool, matched: bool, got: bool, listeners_turn: bool, picke
 
 /// The banked audio for `source`, starting its download if it is not there yet.
 pub fn ensure(source: Source) -> Arc<Cache> {
-    ensure_for(source, false)
+    ensure_for(source, false, false)
+}
+
+/// How long a song being played has for its tries, of the player's `LIMIT` (60 s): the
+/// rest is the player's margin for starting the sound once it is here.
+pub(crate) const PLAYING_BUDGET: Duration = Duration::from_secs(50);
+/// The shortest try begun for a song being played: with less left, it says why now.
+const SHORTEST_TRY: Duration = Duration::from_secs(4);
+
+/// The song being played (by the `listener` themselves, or not) now waits for this
+/// download, begun for it or for the bank before: it is promoted (see `Cache::playing`).
+fn promote(cache: &Cache, listener: bool) {
+    if listener {
+        cache.listener.store(true, Ordering::Relaxed);
+    }
+    if !cache.playing.swap(true, Ordering::Relaxed) {
+        cache.deadline.lock().unwrap().get_or_insert_with(|| std::time::Instant::now() + PLAYING_BUDGET);
+    }
+}
+
+/// How long is left before the song being played is given up on, for this download;
+/// `None` for one only the bank wants.
+fn time_left(cache: &Cache) -> Option<Duration> {
+    cache.playing.load(Ordering::Relaxed).then(|| cache.deadline.lock().unwrap().map_or(PLAYING_BUDGET, |d| d.saturating_duration_since(std::time::Instant::now())))
+}
+
+/// Whether another try has time to be made before the song being played is given up on.
+fn time_for_a_try(cache: &Cache) -> bool {
+    time_left(cache).is_none_or(|left| left >= SHORTEST_TRY)
 }
 
 /// `ensure`, for a song the `listener` started themselves (clicked, skipped to): while
 /// YouTube limits noobify, one not here yet has a real go of its own first (see
 /// `limits::Limiter::try_for_listener`), which, if the song comes, opens the gate.
-fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
+/// `playing`: for the song being played (see `promote`).
+fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     // A local file plays where it is: never downloaded, never thrown away after.
     if let Source::File(path) = source {
         let size = std::fs::metadata(&path).map(|m| m.len()).ok();
         let why = file_why(size);
         let size = size.unwrap_or(0);
-        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
+        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default(), ..Default::default() });
     }
     let key = key_of(&source);
+    #[cfg(any(test, feature = "e2e"))]
+    ENSURED.lock().unwrap().push(key.clone());
     let path = bank().join(format!("{key}.audio"));
     let complete = path.with_extension("ok"); // written only once the whole file is saved
     if let Some(cache) = running(&key) {
+        if playing {
+            promote(&cache, listener);
+        }
         return cache;
     }
     // Found to be another song since (see `recheck`), or another version chosen by hand
@@ -4052,53 +4126,79 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
         if cache.cancel.load(Ordering::Relaxed) {
             // Let go of just now: once it has cleared out, this starts afresh.
             drop(active);
-            return ensure_for(source, listener);
+            return ensure_for(source, listener, playing);
+        }
+        if playing {
+            promote(cache, listener);
         }
         return cache.clone();
     }
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
-            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
+            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default(), ..Default::default() });
         }
     }
     let _ = std::fs::create_dir_all(bank());
-    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() });
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });
+    if playing {
+        promote(&cache, listener);
+    }
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
     crate::pool::spawn(move || {
         let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
         // While YouTube limits noobify, a song the listener started has one go of its own
         // first (the thorough way: it is the one go), and if it comes, YouTube answers.
+        // (Also a download begun for the bank that the listener's song joined since,
+        // see `promote`: so asked again before each step, as that may come at any time.)
         let service = service_of(&source);
         // (The SoundCloud uploads asked for this song, each once: see `download`.)
         let mut sounds = Vec::new();
-        let turn = (listener && std::ptr::eq(service, &crate::limits::YOUTUBE) && held_off(&source)).then(|| service.try_for_listener()).flatten();
-        if let Some(turn) = turn {
-            // (YouTube answers again only if it was YouTube that sent the song: the
-            // upload that fits it best may be SoundCloud's, which says nothing of it.)
-            if fill_by(&job, &source, false, Some(turn), &mut sounds).is_some_and(|from| std::ptr::eq(from, service)) {
-                service.listener_got_through();
+        let mut had_turn = false;
+        let mut listeners_turn = |sounds: &mut Vec<String>| {
+            if had_turn || !empty() || !job.listener.load(Ordering::Relaxed) || !std::ptr::eq(service, &crate::limits::YOUTUBE) || !held_off(&source) {
+                return;
             }
-        }
+            had_turn = true;
+            if let Some(turn) = service.try_for_listener() {
+                // (YouTube answers again only if it was YouTube that sent the song: the
+                // upload that fits it best may be SoundCloud's, which says nothing of it.)
+                if fill_by(&job, &source, false, Some(turn), sounds).is_some_and(|from| std::ptr::eq(from, service)) {
+                    service.listener_got_through();
+                }
+            }
+        };
+        listeners_turn(&mut sounds);
         // The quick way first, then the thorough one for the few videos that need it.
         // (Nothing is asked of YouTube while it refuses this computer: straight to
         // another upload, from SoundCloud.)
-        if empty() && !held_off(&source) {
+        if empty() && !held_off(&source) && time_for_a_try(&job) {
             fill_by(&job, &source, true, None, &mut sounds);
         }
+        listeners_turn(&mut sounds);
         // (SoundCloud's has one way only: the thorough way is YouTube's JavaScript step,
         // so asking again was the same request twice more, over a minute's wait in all.
         // The same goes for SoundCloud's upload fitting a matched song: `sounds`.)
         let one_way = std::ptr::eq(service, &crate::limits::SOUNDCLOUD);
-        if empty() && !one_way && !held_off(&source) && !gated(&source) {
+        if empty() && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
             fill_by(&job, &source, false, None, &mut sounds);
         }
-        if empty() && !one_way && !held_off(&source) && !gated(&source) {
+        if empty() && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             // YouTube now and then refuses a download outright; another go usually works.
-            std::thread::sleep(Duration::from_millis(1500));
-            fill_by(&job, &source, false, None, &mut sounds);
+            // (Straight away for the song being played: it is waited for.)
+            if !job.playing.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            if time_for_a_try(&job) {
+                fill_by(&job, &source, false, None, &mut sounds);
+            }
+        }
+        // Out of time for the song being played, with nothing come and nothing said:
+        // said as what it is, before the player's own limit cuts it off.
+        if empty() && !time_for_a_try(&job) && job.why.lock().unwrap().is_empty() {
+            *job.why.lock().unwrap() = format!("{} didn't send this song in time", service.name);
         }
         // While refused the stand-in is SoundCloud's, kept only until YouTube answers
         // (decided now: the refusal may well have lapsed by the time it's here).
@@ -4121,9 +4221,14 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
         if empty() && one_way && job.why.lock().unwrap().is_empty() {
             *job.why.lock().unwrap() = SOUND_EMPTY.into();
         }
+        // (Taken off the list while it cleared out, a fresh one in its place, see
+        // `running`: the file is that one's now.)
+        let listed = ACTIVE.lock().unwrap().iter().any(|(_, c)| Arc::ptr_eq(c, &job));
         if job.cancel.load(Ordering::Relaxed) {
             crate::trace("audio: skipped past, download stopped");
-            let _ = std::fs::remove_file(&job.path);
+            if listed {
+                let _ = std::fs::remove_file(&job.path);
+            }
         } else if job.bytes.load(Ordering::Relaxed) > 0 && !job.whole.load(Ordering::Relaxed) {
             // Cut off partway: what came still plays, but isn't kept as the song, so
             // the next time it is played it comes afresh, whole.
@@ -4136,7 +4241,7 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
         } else {
             let _ = std::fs::remove_file(&job.path);
         }
-        ACTIVE.lock().unwrap().retain(|(k, _)| *k != key);
+        ACTIVE.lock().unwrap().retain(|(_, c)| !Arc::ptr_eq(c, &job));
         job.done.store(true, Ordering::Relaxed);
     });
     cache
@@ -4212,11 +4317,29 @@ fn rematch(key: &str, source: Source) {
 
 /// The download of this song under way, if there is one. One that was let go of is
 /// waited out (it stops within moments), so a fresh one never shares its file.
+/// Waited out for at most `CLEARING_MOST`: one let go of in the middle of a step that
+/// can't be cut short (a search) clears only once that step ends, and coming back to
+/// the song must not wait all that while. Past it, the old one is taken off the list
+/// (it finishes on its own, its file thrown away: see `ensure_for`) and a fresh one
+/// starts in its place.
 fn running(key: &str) -> Option<Arc<Cache>> {
+    running_within(key, CLEARING_MOST)
+}
+
+/// How long `running` waits for a download let go of to clear out.
+const CLEARING_MOST: Duration = Duration::from_secs(3);
+
+fn running_within(key: &str, most: Duration) -> Option<Arc<Cache>> {
+    let began = std::time::Instant::now();
     loop {
         let found = ACTIVE.lock().unwrap().iter().find(|(k, _)| k == key).map(|(_, c)| c.clone());
         match found {
-            Some(c) if c.cancel.load(Ordering::Relaxed) => std::thread::sleep(Duration::from_millis(20)),
+            Some(c) if c.cancel.load(Ordering::Relaxed) && began.elapsed() < most => std::thread::sleep(Duration::from_millis(20)),
+            Some(c) if c.cancel.load(Ordering::Relaxed) => {
+                crate::trace("audio: a download let go of hasn't cleared out yet; a fresh one starts in its place");
+                ACTIVE.lock().unwrap().retain(|(_, other)| !Arc::ptr_eq(other, &c));
+                return None;
+            }
             other => return other,
         }
     }
@@ -4585,6 +4708,19 @@ fn guard_waits(quick: bool) -> (Duration, Duration) {
     (FIRST_BYTES[usize::from(!quick)], STALLED)
 }
 
+/// How long a download only the bank wants waits for its place (see
+/// `jobs::background_slot`) before it starts anyway, a song left loading meanwhile:
+/// the player gives up on that one at its limit.
+const BACKGROUND_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Whether downloads only the bank wants wait for their place (see `fill_by`). Not in
+/// unit tests, whose downloads all run side by side, unless a test asks for it.
+static BACKGROUND_GATE: AtomicBool = AtomicBool::new(!cfg!(test));
+
+fn background_gated() -> bool {
+    BACKGROUND_GATE.load(Ordering::Relaxed)
+}
+
 fn fill(cache: &Cache, source: &Source, quick: bool) {
     fill_by(cache, source, quick, None, &mut Vec::new());
 }
@@ -4605,6 +4741,23 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
     for strict in [true, false] {
         if cache.cancel.load(Ordering::Relaxed) {
             return None;
+        }
+        // A download only the bank wants starts no yt-dlp while a song is getting ready
+        // to be heard, and only a few run at once (see `jobs::background_slot`). The
+        // song being played never waits here, nor one it joined meanwhile.
+        let _slot = match background_gated() && !cache.playing.load(Ordering::Relaxed) {
+            true => {
+                let slot = crate::jobs::background_slot(&|| cache.cancel.load(Ordering::Relaxed) || cache.playing.load(Ordering::Relaxed), BACKGROUND_PATIENCE);
+                if cache.cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                slot
+            }
+            false => None,
+        };
+        // (No try for the song being played that couldn't end before it is given up on.)
+        if !time_for_a_try(cache) {
+            break;
         }
         let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
         let (mut child, pass, of) = match download(source, strict, quick, id_note.as_deref(), turn, sounds) {
@@ -4656,6 +4809,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             // download open without sending anything).
             scope.spawn(|| {
                 let (first, stalled) = guard_waits(quick);
+                // (For the song being played, no longer than it has left: see `time_left`.)
+                let first = time_left(cache).map_or(first, |left| first.min(left));
                 let (mut seen, mut since) = (cache.bytes.load(Ordering::Relaxed), std::time::Instant::now());
                 while !over.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(200));
@@ -5042,7 +5197,7 @@ pub fn swap_in(source: Source) -> Brought {
             }
             swapping.push((key.clone(), stop.clone()));
         }
-        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() };
+        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() };
         let over = AtomicBool::new(false);
         crate::pool::scope(|scope| {
             // Paused, YouTube limiting noobify meanwhile, or another version chosen:
@@ -5154,8 +5309,9 @@ pub fn play_staged(source: Source, at_ms: u32, volume: Arc<AtomicU32>, on: impl 
 fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static, ctl: Arc<Ctl>) -> Playback {
     let shared = ctl.clone();
     crate::pool::spawn(move || {
-        // Everything queued waits until this song has started.
-        let mut waited = crate::jobs::waited();
+        // Everything queued waits until this song has started (and work in the
+        // background, between its steps: see `jobs::foreground_loading`).
+        let mut waited = crate::jobs::song_waited();
         // A song not on this PC is asked of YouTube once the listener stays on it: at
         // once as usual, a moment after a quick skip, and longer the faster noobify has
         // been asking lately, so songs skipped through cost nothing.
@@ -5178,7 +5334,7 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
             crate::e2e::fetching(path, &shared.stop);
         }
         swap_as_it_starts(&key_of(&source));
-        let cache = ensure_for(source, listener);
+        let cache = ensure_for(source, listener, true);
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
             if !shared.stop.load(Ordering::Relaxed) {
@@ -5534,7 +5690,7 @@ mod tests {
     /// A download as `fill` is given it, into a file of its own.
     fn job(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));
-        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() }
+        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() }
     }
 
     /// Runs `fill` with `fake` for yt-dlp, its guard waiting `waits` (for the first
@@ -6925,5 +7081,113 @@ mod more_like_tests {
         assert_eq!(level_gain(-20.0, -3.0, Level::Off), None);
         assert_eq!(level_gain(-70.0, -40.0, Level::Normal), None);
         assert_eq!(level_gain(-70.0, -40.0, Level::Loud), None);
+    }
+}
+
+#[cfg(test)]
+mod coldstart_tests {
+    use super::*;
+
+    /// A Spotify song as a page lists it, banked whole already (so that, asked for, it
+    /// is found here and nothing is fetched or searched: no test reaches YouTube).
+    fn banked_spotify_song(id: &str) -> (Track, String) {
+        let track = Track { uri: format!("spotify:track:{id}"), name: format!("Coldstart {id}"), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
+        let source = source_for(&track, true).expect("a song with a name is matched");
+        let key = key_of(&source);
+        let _ = std::fs::create_dir_all(bank());
+        let base = bank().join(&key);
+        std::fs::write(base.with_extension("audio"), b"audio").unwrap();
+        std::fs::write(base.with_extension("ok"), b"").unwrap();
+        if let Source::Match(query, ..) = &source {
+            std::fs::write(base.with_extension("q"), format!("{MATCHER} {query}")).unwrap();
+        }
+        (track, key)
+    }
+
+    fn ensured(key: &str) -> usize {
+        ENSURED.lock().unwrap().iter().filter(|k| *k == key).count()
+    }
+
+    /// A song Spotify streams to this account never takes its audio from YouTube, so a
+    /// row hovered over (`fetch_ahead`) or a page opened (`warm`) asks YouTube nothing
+    /// for it: no `ensure`, so no download and no `audio` ask. (On the old code both
+    /// went to `ensure` for every song, Premium or not.) Saving one as a file still
+    /// fetches it: the listener asked for that.
+    #[test]
+    fn songs_spotify_streams_are_never_fetched_from_youtube_ahead() {
+        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::player::spotify_streams_for_tests(false);
+            }
+        }
+        let _reset = Reset;
+        let (track, key) = banked_spotify_song("0c0ld5tart0premium0ahead");
+        crate::player::spotify_streams_for_tests(true);
+        assert!(crate::player::spotify_streams(&track));
+        fetch_ahead(&track);
+        warm(std::slice::from_ref(&track));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(ensured(&key), 0, "fetched from YouTube a song Spotify streams");
+        // Saving it as a file: the listener's own ask.
+        fetch_for_saving(&track);
+        assert_eq!(ensured(&key), 1);
+        // Not streamed (signed out, free): still fetched ahead as before.
+        crate::player::spotify_streams_for_tests(false);
+        fetch_ahead(&track);
+        assert_eq!(ensured(&key), 2);
+    }
+
+    /// The song being played joining a download begun for the bank (a hover, a page
+    /// warmed) promotes it: it is the song's now, with the listener's turn and the
+    /// song's time budget, and never waits behind background work.
+    #[test]
+    fn the_song_played_promotes_a_download_begun_for_the_bank() {
+        let key = "coldstartpromote0001".to_owned();
+        let background = Arc::new(Cache { path: std::env::temp_dir().join("noobify-test-coldstart-promote.audio"), ..Default::default() });
+        ACTIVE.lock().unwrap().push((key.clone(), background.clone()));
+        assert!(!background.playing.load(Ordering::Relaxed) && time_left(&background).is_none());
+        let joined = ensure_for(Source::Video(key.clone(), None), true, true);
+        assert!(Arc::ptr_eq(&joined, &background), "a second download of the same song");
+        assert!(background.playing.load(Ordering::Relaxed), "not promoted");
+        assert!(background.listener.load(Ordering::Relaxed), "no listener's turn");
+        let left = time_left(&background).expect("a time budget");
+        assert!(left <= PLAYING_BUDGET && left > PLAYING_BUDGET - Duration::from_secs(5));
+        ACTIVE.lock().unwrap().retain(|(k, _)| *k != key);
+    }
+
+    /// A download let go of that hasn't cleared out (stuck in a step that can't be cut
+    /// short) is waited out for a moment only: coming back to the song never spins on
+    /// it unboundedly (the old `running` looped until it cleared, however long).
+    #[test]
+    fn coming_back_to_a_song_never_waits_long_for_its_old_download_to_clear() {
+        let key = "coldstartstuck0001".to_owned();
+        let stuck = Arc::new(Cache { cancel: AtomicBool::new(true), ..Default::default() });
+        ACTIVE.lock().unwrap().push((key.clone(), stuck.clone()));
+        let began = std::time::Instant::now();
+        assert!(running_within(&key, Duration::from_millis(300)).is_none());
+        assert!(began.elapsed() < Duration::from_secs(3), "waited {:?}", began.elapsed());
+        assert!(!ACTIVE.lock().unwrap().iter().any(|(_, c)| Arc::ptr_eq(c, &stuck)), "still listed: a fresh one would wait on it");
+        assert_eq!(CLEARING_MOST, Duration::from_secs(3));
+    }
+
+    /// The song being played is tried only while there is time left before the player
+    /// gives up on it, so a song that can't be had says why itself, inside the limit;
+    /// a download for the bank alone has no such budget.
+    #[test]
+    fn tries_for_the_song_played_fit_inside_the_players_limit() {
+        assert!(PLAYING_BUDGET + SHORTEST_TRY <= Duration::from_secs(60), "the budget must fit inside player::LIMIT");
+        let bank_only = Cache::default();
+        assert!(time_for_a_try(&bank_only) && time_left(&bank_only).is_none());
+        let late = Cache::default();
+        promote(&late, false);
+        *late.deadline.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(2));
+        assert!(!time_for_a_try(&late), "a try begun with 2 s left would be cut off by the player");
+        let fresh = Cache::default();
+        promote(&fresh, false);
+        assert!(time_for_a_try(&fresh));
+        let left = time_left(&fresh).unwrap();
+        assert!(left <= PLAYING_BUDGET && left > PLAYING_BUDGET - Duration::from_secs(5));
     }
 }

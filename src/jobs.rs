@@ -29,6 +29,8 @@ type Job = (Pri, Box<dyn FnOnce() + Send + 'static>);
 
 /// Things being waited for right now.
 static WAITED: AtomicUsize = AtomicUsize::new(0);
+/// Of those, songs getting ready to be heard (see `song_waited`).
+static SONGS_WAITED: AtomicUsize = AtomicUsize::new(0);
 /// When the last of them finished.
 static QUIET_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 /// How long things must have been quiet before work with no hurry starts.
@@ -69,13 +71,16 @@ pub fn fetch(pri: Pri, job: impl FnOnce() + Send + 'static) {
 
 /// Held while the listener waits for something; work queued behind it starts once
 /// it is dropped.
-pub struct Waited(bool);
+pub struct Waited(bool, bool);
 
 impl Waited {
     /// What was waited for is here (or will not come), before the guard goes.
     pub fn done(&mut self) {
         if std::mem::take(&mut self.0) {
             WAITED.fetch_sub(1, Ordering::Relaxed);
+            if std::mem::take(&mut self.1) {
+                SONGS_WAITED.fetch_sub(1, Ordering::Relaxed);
+            }
             *QUIET_SINCE.lock().unwrap() = Some(Instant::now());
         }
     }
@@ -90,12 +95,79 @@ impl Drop for Waited {
 /// The listener is waiting for something: until the guard goes, queued work holds back.
 pub fn waited() -> Waited {
     WAITED.fetch_add(1, Ordering::Relaxed);
-    Waited(true)
+    Waited(true, false)
+}
+
+/// `waited`, for a song getting ready to be heard (YouTube's until its start is here,
+/// Spotify's from its load until it plays or is refused): until the guard goes, work
+/// behind it also holds back between its steps (see `foreground_loading`).
+pub fn song_waited() -> Waited {
+    SONGS_WAITED.fetch_add(1, Ordering::Relaxed);
+    WAITED.fetch_add(1, Ordering::Relaxed);
+    Waited(true, true)
 }
 
 /// Whether something is being waited for.
 pub fn busy() -> bool {
     WAITED.load(Ordering::Relaxed) > 0
+}
+
+/// Whether a song is getting ready to be heard right now (see `song_waited`): work in
+/// the background (the library's songs looked up, downloads into the bank) waits
+/// between its steps, and starts no new download, while one is.
+pub fn foreground_loading() -> bool {
+    SONGS_WAITED.load(Ordering::Relaxed) > 0
+}
+
+/// How many downloads in the background (not the song being played) run at once.
+pub const BACKGROUND_DOWNLOADS: usize = 2;
+/// Background downloads running now (see `background_slot`).
+static BACKGROUND_RUNNING: Mutex<usize> = Mutex::new(0);
+static BACKGROUND_FREED: Condvar = Condvar::new();
+/// The most background downloads seen running at once while a song was getting ready.
+static BACKGROUND_PEAK_WHILE_LOADING: AtomicUsize = AtomicUsize::new(0);
+
+/// A background download's place among the few allowed at once; given back as it goes.
+pub struct Slot(());
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut running = BACKGROUND_RUNNING.lock().unwrap();
+        *running = running.saturating_sub(1);
+        BACKGROUND_FREED.notify_all();
+    }
+}
+
+/// A place for a background download to start: once no song is getting ready to be
+/// heard and fewer than `BACKGROUND_DOWNLOADS` run. `None` once `skip` says it no
+/// longer needs one (it was let go of, or the song is now the one being played, which
+/// never waits here), or after `most` (a song left loading must not hold everything
+/// back for good: it is given up on at the player's limit anyway).
+pub fn background_slot(skip: &dyn Fn() -> bool, most: Duration) -> Option<Slot> {
+    let began = Instant::now();
+    let mut running = BACKGROUND_RUNNING.lock().unwrap();
+    loop {
+        if skip() {
+            return None;
+        }
+        let over = began.elapsed() >= most;
+        if (!foreground_loading() || over) && *running < BACKGROUND_DOWNLOADS {
+            *running += 1;
+            if foreground_loading() {
+                BACKGROUND_PEAK_WHILE_LOADING.fetch_max(*running, Ordering::Relaxed);
+            }
+            return Some(Slot(()));
+        }
+        // (Full: waits for one to finish, which each download's stall guard bounds.)
+        running = BACKGROUND_FREED.wait_timeout(running, Duration::from_millis(100)).unwrap().0;
+    }
+}
+
+/// How many background downloads run now, and the most seen at once while a song was
+/// getting ready (for the e2e stress test and its asserts).
+#[cfg(feature = "e2e")]
+pub fn background_counts() -> (usize, usize) {
+    (*BACKGROUND_RUNNING.lock().unwrap(), BACKGROUND_PEAK_WHILE_LOADING.load(Ordering::Relaxed))
 }
 
 /// Runs `job` when its turn comes (see the module's notes).
@@ -174,6 +246,34 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+
+    /// While a song gets ready to be heard, a background download starts no yt-dlp
+    /// (until `most`, the player's limit); and never more than `BACKGROUND_DOWNLOADS`
+    /// run at once. One no longer needing its place (let go of, or now the song played)
+    /// stops waiting at once.
+    #[test]
+    fn background_downloads_hold_back_for_the_song_and_run_a_few_at_a_time() {
+        let song = song_waited();
+        assert!(foreground_loading());
+        let began = Instant::now();
+        let slot = background_slot(&|| false, Duration::from_millis(300));
+        assert!(slot.is_some() && began.elapsed() >= Duration::from_millis(300), "started while the song was getting ready ({:?})", began.elapsed());
+        let began = Instant::now();
+        assert!(background_slot(&|| true, Duration::from_secs(30)).is_none() && began.elapsed() < Duration::from_secs(1));
+        drop(song);
+        let second = background_slot(&|| false, Duration::from_secs(30));
+        assert!(second.is_some());
+        // Two running: the third waits for one of them to finish.
+        let freed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(slot);
+        });
+        let began = Instant::now();
+        let third = background_slot(&|| false, Duration::from_millis(50));
+        assert!(third.is_some() && began.elapsed() >= Duration::from_millis(400), "a third ran beside two ({:?})", began.elapsed());
+        freed.join().unwrap();
+        drop((second, third));
+    }
 
     #[test]
     fn queued_work_waits_for_what_is_waited_for() {

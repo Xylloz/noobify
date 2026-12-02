@@ -14,6 +14,8 @@ mod autoplay;
 mod blend;
 #[cfg(feature = "e2e")]
 mod e2e;
+#[cfg(feature = "e2e")]
+mod coldstart;
 mod profile;
 mod link;
 mod share;
@@ -5231,7 +5233,7 @@ impl App {
                 let _ = tx.send(Msg::Toast(text));
                 ctx.request_repaint();
             };
-            youtube::fetch_ahead(&track);
+            youtube::fetch_for_saving(&track);
             let start = youtube::exports();
             let name = youtube::export_name(&track);
             #[cfg(windows)]

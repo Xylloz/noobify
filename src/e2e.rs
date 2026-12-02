@@ -568,6 +568,13 @@ fn run() {
                     said("! no player yet");
                     continue;
                 };
+                // The cold-start stress test's lines (see `coldstart`).
+                if let Some(done) = crate::coldstart::line(what, rest, &player) {
+                    if let Err(why) = done {
+                        said(&format!("! {why}"));
+                    }
+                    continue;
+                }
                 let done = match what {
                     "name" => {
                         crate::along::set_me(rest);
