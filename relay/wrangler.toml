@@ -22,11 +22,12 @@ routes = [
 # and never written here.
 [vars]
 DISCORD_CLIENT_ID = "1573427918020026541"
-# What noobify.xyz/download hands out: "experimental" (the newest release, betas
-# included) until 0.5.0 is stable, then "stable". It is read from the manifests at
-# https://downloads.noobify.xyz (release.sh puts them there); DOWNLOAD_BASE, set here,
-# would name another place.
-DOWNLOAD = "experimental"
+# What noobify.xyz/download hands out: "stable", the newest stable release (0.5.x is
+# stable, so no beta is handed out), or "experimental", the newest release, betas
+# included, while one is better than the last stable one. It is read from the
+# manifests at https://downloads.noobify.xyz (release.sh puts them there);
+# DOWNLOAD_BASE, set here, would name another place.
+DOWNLOAD = "stable"
 
 [[durable_objects.bindings]]
 name = "ROOMS"

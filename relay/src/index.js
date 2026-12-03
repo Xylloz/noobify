@@ -198,6 +198,13 @@ async function manifestAt(url) {
   }
 }
 
+// Link-preview unfurlers and web crawlers, by their User-Agent: they fetch a link to
+// show or index it, not to download anything.
+const PREVIEW_BOT = /discordbot|slackbot|twitterbot|facebookexternalhit|facebot|linkedinbot|whatsapp|telegrambot|redditbot|embedly|applebot|googlebot|bingbot|duckduckbot|meta-externalagent|pinterestbot|skypeuripreview|iframely/i;
+export function isPreviewBot(agent) {
+  return typeof agent === "string" && PREVIEW_BOT.test(agent);
+}
+
 const sorry = (status, text) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "60" } });
 
 // "/download": the newest setup program itself, so a link can start the download in
@@ -207,8 +214,14 @@ const sorry = (status, text) => new Response(text, { status, headers: { "content
 // noobify itself updates from (latest.json and latest-experimental.json under
 // `downloadBase`), kept for a minute. With no manifest to be had the answer is a 503;
 // with one that names anything but that version's setup program under the base, a 502.
-// Neither sends anyone anywhere.
-async function download(env, ctx) {
+// Neither sends anyone anywhere. Only GET and HEAD are answered (anything else is a
+// 405), and only a GET is counted: never a HEAD, another Worker's ask (as in
+// `manifestFile`), or a link-preview bot or crawler (`isPreviewBot`), which still gets
+// the redirect so embeds and link checks keep working.
+async function download(request, env, ctx) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("GET or HEAD only\n", { status: 405, headers: { allow: "GET, HEAD", "cache-control": "no-store" } });
+  }
   const base = downloadBase(env);
   const [stable, early] = await Promise.all([manifestAt(`${base}/latest.json`), env.DOWNLOAD === "experimental" ? manifestAt(`${base}/latest-experimental.json`) : "none"]);
   const found = [stable, early].filter((m) => m && m !== "none");
@@ -221,7 +234,9 @@ async function download(env, ctx) {
   }
   const newest = setups.reduce((a, b) => (newer(b.version, a.version) ? b : a));
   // (Counted after the answer, see stats.js.)
-  tally(env, ctx, "download", { version: newest.version });
+  if (request.method === "GET" && !request.headers.get("cf-worker") && !isPreviewBot(request.headers.get("user-agent"))) {
+    tally(env, ctx, "download", { version: newest.version });
+  }
   return new Response(null, { status: 302, headers: { location: newest.url, "cache-control": "public, max-age=60" } });
 }
 export default {
@@ -267,7 +282,7 @@ export default {
       return await listPage(request, env, url, listed[1]);
     }
     if (url.pathname === "/download") {
-      return download(env, ctx);
+      return download(request, env, ctx);
     }
     if (url.pathname === "/get") {
       return Response.redirect(GET, 302);

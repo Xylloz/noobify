@@ -1,7 +1,7 @@
 // "/download" and "/get", with no network at all: the manifests noobify's downloads
 // would answer with are stood in for here, and every address asked for is written down.
 //   node relay/test-download.mjs
-import relay, { downloadBase, setupFrom, MANIFEST_KEPT } from "./src/index.js";
+import relay, { downloadBase, setupFrom, isPreviewBot, MANIFEST_KEPT } from "./src/index.js";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -120,6 +120,79 @@ const to = (answer) => answer.headers.get("location");
   check(to(answer) === `${other}/v0.5.1/Noobify-0.5.1-setup.exe` && asked.join() === `${other}/latest.json`, "download: from the base that was set");
   answer = await get("/download", { DOWNLOAD_BASE: other }, { [`${other}/latest.json`]: manifest("0.5.1") });
   check(answer.status === 502 && !to(answer), "and never from another, noobify's own downloads included");
+}
+
+// Counting: only a GET, never a HEAD, another Worker's ask, or a link-preview bot or
+// crawler; every one of those still gets the redirect. Anything but GET or HEAD is a 405.
+{
+  const BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+  const out = { [`${BASE}/latest.json`]: manifest("0.5.1") };
+  const counter = () => {
+    const counted = [];
+    const env = {
+      STATS: {
+        idFromName: (name) => name,
+        get: () => ({ fetch: async (url, how) => counted.push([String(url), JSON.parse(how.body)]) }),
+      },
+    };
+    const waits = [];
+    const ctx = { waitUntil: (p) => waits.push(p) };
+    return { env, ctx, counted, settle: () => Promise.all(waits) };
+  };
+  const ask = async (method, headers = {}) => {
+    const c = counter();
+    online = out;
+    asked = [];
+    const answer = await relay.fetch(new Request("https://noobify.xyz/download", { method, headers }), c.env, c.ctx);
+    await c.settle();
+    return { answer, counted: c.counted };
+  };
+
+  let { answer, counted } = await ask("GET", { "user-agent": BROWSER });
+  check(answer.status === 302 && to(answer) === `${BASE}/v0.5.1/Noobify-0.5.1-setup.exe` && answer.headers.get("cache-control") === "public, max-age=60", "download: a browser's GET is sent to the setup program");
+  check(counted.length === 1 && counted[0][0] === "https://stats/download" && counted[0][1].version === "0.5.1", "and counted once, as that version (+1)");
+
+  ({ answer, counted } = await ask("HEAD", { "user-agent": BROWSER }));
+  check(answer.status === 302 && to(answer) === `${BASE}/v0.5.1/Noobify-0.5.1-setup.exe` && answer.headers.get("cache-control") === "public, max-age=60" && answer.body === null, "download: a HEAD gets the same redirect, with no body");
+  check(counted.length === 0, "and is not counted (0)");
+
+  for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+    ({ answer, counted } = await ask(method, { "user-agent": BROWSER }));
+    check(answer.status === 405 && answer.headers.get("allow") === "GET, HEAD" && answer.headers.get("cache-control") === "no-store" && !to(answer), `download: a ${method} is a 405, GET and HEAD allowed`);
+    check(counted.length === 0 && asked.length === 0, `(${method}: not counted, and no manifest asked for)`);
+  }
+
+  const bots = [
+    "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+    "Twitterbot/1.0",
+    "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+    "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+    "TelegramBot (like TwitterBot)",
+    "WhatsApp/2.23.20.0 A",
+    "Mozilla/5.0 (compatible; redditbot/1.0; +http://www.reddit.com/feedback)",
+    "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+  ];
+  for (const bot of bots) {
+    ({ answer, counted } = await ask("GET", { "user-agent": bot }));
+    check(answer.status === 302 && to(answer) === `${BASE}/v0.5.1/Noobify-0.5.1-setup.exe`, `download: ${bot.slice(0, 40)} still gets the redirect`);
+    check(counted.length === 0, "but is not counted (0)");
+  }
+  ({ answer, counted } = await ask("GET", { "user-agent": BROWSER, "cf-worker": "example.com" }));
+  check(answer.status === 302 && counted.length === 0, "download: another Worker's GET gets the redirect, not counted (0)");
+
+  for (const bot of ["discordbot/2.0", "SLACKBOT", "Facebot", "LinkedInBot/1.0", "Embedly", "Applebot/0.1", "bingbot/2.0", "DuckDuckBot/1.1", "meta-externalagent/1.1", "Pinterestbot/1.0", "SkypeUriPreview Preview/0.5", "Iframely/1.3.1"]) {
+    check(isPreviewBot(bot), `${bot} is a preview bot or crawler`);
+  }
+  for (const not of [BROWSER, "noobify/0.5.1", "curl/8.5.0", "", null, undefined, 5]) {
+    check(!isPreviewBot(not), `${JSON.stringify(not) ?? "undefined"} is not`);
+  }
+}
+
+// DOWNLOAD "stable" (as wrangler.toml sets it): latest-experimental.json is never asked
+// for, even with a beta newer than the stable release out.
+{
+  const answer = await get("/download", { DOWNLOAD: "stable" }, { [`${BASE}/latest.json`]: manifest("0.5.1"), [`${BASE}/latest-experimental.json`]: manifest("0.6.0-beta.3") });
+  check(answer.status === 302 && to(answer) === `${BASE}/v0.5.1/Noobify-0.5.1-setup.exe` && asked.join() === `${BASE}/latest.json`, "download: DOWNLOAD stable hands out the stable release and never asks for the beta's manifest");
 }
 
 // "/get": the site, as before; nothing is asked of anyone.
