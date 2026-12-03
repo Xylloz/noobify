@@ -115,7 +115,9 @@ check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" &
   // What is written down: numbers alone; no address, no hash, no salt.
   const written = JSON.stringify([...storage.kept.entries()]);
   check(!/203\.0\.113/.test(written) && !written.includes(object.salt) && ![...object.seen.values()].some((s) => [...s].some((h) => written.includes(h))), "storage holds no address, hash or salt");
-  check([...storage.kept.keys()].sort().join() === "liveMessageId,tally" && /^\d{15,25}$/.test(storage.kept.get("liveMessageId")) && Object.keys(storage.kept.get("tally")).sort().join() === "day,downloadsToday,downloadsTotal,users", "storage holds only the day, users by version and download counts");
+  // (Plus the live message's id, and "liveDirty" while an edit waits for its minute: here,
+  // after several checks inside one minute, it does.)
+  check([...storage.kept.keys()].sort().join() === "liveDirty,liveMessageId,tally" && storage.kept.get("liveDirty") === true && /^\d{15,25}$/.test(storage.kept.get("liveMessageId")) && Object.keys(storage.kept.get("tally")).sort().join() === "day,downloadsToday,downloadsTotal,users", "storage holds only the day, users by version and download counts (and the live message's id and waiting flag)");
   check([...object.seen.values()].every((s) => [...s].every((h) => /^[0-9a-f]{16}$/.test(h))), "in memory, 16-hex-char salted hashes only");
   check(storage.alarms.length >= 1 && storage.alarms[0] === nextLook(Date.now()) && new Date(storage.alarms[0]).toISOString().endsWith("T00:05:00.000Z"), "an alarm at 00:05 UTC the next day");
 

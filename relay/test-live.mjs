@@ -156,7 +156,7 @@ function counter(env = { STATS_WEBHOOK_URL: HOOK }) {
   const hits = [object.hit("192.0.2.1", "0.5.1"), object.hit("192.0.2.2", "0.5.1"), object.hit("192.0.2.3", "0.5.0")];
   // And two forced syncs while the POST is still out (as /api/stats/sync could).
   await new Promise((r) => setTimeout(r, 10));
-  const forced = [object.syncLive(clock, { force: true }), object.syncLive(clock, { force: true })];
+  const forced = [object.syncLive(clock), object.syncLive(clock)];
   release();
   await Promise.all([...hits, ...forced]);
   check(creates().length === 1, `three hits and two syncs at once on a cold object: ${creates().length} POST ?wait=true (one)`);
@@ -209,6 +209,65 @@ function counter(env = { STATS_WEBHOOK_URL: HOOK }) {
   check(creates().length === 0 && storage.alarms.at(-1) === nextLook(clock), "no second live message; the next alarm the next day");
 }
 
+// The object evicted inside the minute: the waiting edit is kept in storage, and the
+// alarm that wakes a fresh object over it still makes it.
+{
+  reset();
+  const { object, storage } = counter();
+  await object.hit("203.0.113.1", "0.5.1");
+  check(!storage.kept.has("liveDirty"), "an edit made at once leaves no liveDirty in storage");
+  clock += 5000;
+  await object.hit("203.0.113.2", "0.5.1");
+  check(storage.kept.get("liveDirty") === true, "a hit within the minute: liveDirty kept in storage");
+  const woken = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: HOOK });
+  calls = [];
+  clock += LIVE_EDIT_MIN_MS;
+  await woken.alarm();
+  check(edits().length === 1 && edits()[0].content.includes("Users today: 2 (0.5.1: 2)"), "a fresh object's alarm makes the waiting edit, with both users");
+  check(!storage.kept.has("liveDirty") && storage.alarms.at(-1) === nextLook(clock), "then liveDirty is gone from storage, the alarm back at the next day's look");
+}
+
+// Midnight seen first by /api/stats, with Discord busy: the live edit is tried again in
+// a minute, not tomorrow.
+{
+  reset();
+  const { object, storage } = counter();
+  await object.hit("203.0.113.1", "0.5.1");
+  answer = async (method, url) => (method === "PATCH" ? new Response("{}", { status: 429 }) : discord(method, url));
+  clock = nextLook(clock);
+  await object.peek();
+  check(archives().length === 1 && object.dirtyLive === true, "after midnight, peek posts the day message; the live edit, a 429, waits");
+  check(storage.alarms.at(-1) === clock + LIVE_EDIT_MIN_MS && storage.kept.get("liveDirty") === true, "the alarm a minute later (not tomorrow 00:05 UTC)");
+  answer = discord;
+  calls = [];
+  clock += LIVE_EDIT_MIN_MS;
+  await object.alarm();
+  check(edits().length === 1 && edits()[0].content.includes("Users today: 0") && !storage.kept.has("liveDirty"), "the retry shows the new day from 0");
+}
+
+// A failing edit slower than the minute: the retry alarm is still a minute ahead, never
+// already past.
+{
+  reset();
+  const { object, storage } = counter();
+  await object.hit("203.0.113.1", "0.5.1");
+  answer = async (method, url) => {
+    if (method !== "PATCH") return discord(method, url);
+    clock += 90_000;
+    return new Response("{}", { status: 503 });
+  };
+  clock += LIVE_EDIT_MIN_MS;
+  await object.hit("203.0.113.2", "0.5.1");
+  const at = storage.alarms.at(-1);
+  check(object.dirtyLive === true && at >= clock + LIVE_EDIT_MIN_MS && at > clock, `a 503 after 90 s: the retry alarm ${(at - clock) / 1000} s ahead (>= 60 s), not in the past`);
+  object.lastLiveEdit = 0;
+  await object.arm(clock);
+  check(storage.alarms.at(-1) >= clock + 1000, "any waiting alarm is at least a second ahead");
+}
+
+// liveUrls never builds an edit URL from something that isn't a message id.
+check(liveUrls(HOOK, "../../x").edit === undefined && liveUrls(HOOK, "123").edit === undefined, "liveUrls: no edit URL for an id that isn't one");
+
 // No webhook: counting as before, nothing sent.
 {
   reset();
@@ -237,7 +296,8 @@ const auth = { authorization: `Bearer ${TOKEN}` };
   for (const [path, method] of [["/api/stats", "GET"], ["/api/stats/sync", "POST"]]) {
     const off = await ask(path, { method, headers: auth, env: { STATS: ns } });
     const blank = await ask(path, { method, headers: auth, env: { STATS: ns, STATS_READ_TOKEN: "" } });
-    check(off.status === 404 && blank.status === 404 && off.headers.get("cache-control") === "no-store", `${path}: 404 when STATS_READ_TOKEN is unset or empty`);
+    const spaces = await ask(path, { method, headers: { authorization: "Bearer  " }, env: { STATS: ns, STATS_READ_TOKEN: "  \t " } });
+    check(off.status === 404 && blank.status === 404 && spaces.status === 404 && off.headers.get("cache-control") === "no-store", `${path}: 404 when STATS_READ_TOKEN is unset, empty or only spaces`);
     const wrongMethod = method === "GET" ? "POST" : "GET";
     const offOther = await ask(path, { method: wrongMethod, env: { STATS: ns } });
     check(offOther.status === 404, `${path}: ${wrongMethod} unconfigured is a 404 too (not a 405)`);
@@ -259,7 +319,7 @@ const auth = { authorization: `Bearer ${TOKEN}` };
   const text = await r.text();
   const got = JSON.parse(text);
   check(r.status === 200 && r.headers.get("cache-control") === "no-store" && r.headers.get("content-type") === "application/json", "GET /api/stats with the token: 200 JSON, no-store");
-  check(JSON.stringify(got) === JSON.stringify({ day: "2026-12-04", users: { "0.5.1": 1, "0.5.0": 1 }, usersTotal: 2, downloadsToday: 1, downloadsTotal: 1, text: summary(object.t), liveMessage: true }), "today's numbers exactly:\n" + text);
+  check(JSON.stringify(got) === JSON.stringify({ day: object.t.day, users: { "0.5.1": 1, "0.5.0": 1 }, usersTotal: 2, downloadsToday: 1, downloadsTotal: 1, text: summary(object.t), liveMessage: true }), "today's numbers exactly:\n" + text);
   check(JSON.stringify([...storage.kept.entries()]) === before && object.seenCount === seenBefore && calls.length === 0, "looking changes nothing, and calls Discord not at all");
   check(!text.includes(object.salt) && !text.includes(object.liveMessageId) && !/203\.0\.113/.test(text) && ![...object.seen.values()].some((s) => [...s].some((h) => text.includes(h))) && !/seen|salt/.test(text), "no address, hash, salt or message id in it");
 

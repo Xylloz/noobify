@@ -120,7 +120,7 @@ export function figures(t) {
 export function liveUrls(webhook, id) {
   const create = new URL(webhook);
   create.searchParams.set("wait", "true");
-  if (!id) return { create: create.toString() };
+  if (!id || !SNOWFLAKE.test(String(id))) return { create: create.toString() };
   const edit = new URL(webhook);
   edit.pathname = `${edit.pathname.replace(/\/+$/, "")}/messages/${id}`;
   return { create: create.toString(), edit: edit.toString() };
@@ -148,6 +148,9 @@ export class StatsCounter {
     this.liveMessageId = null;
     this.lastLiveEdit = 0;
     this.dirtyLive = false;
+    // Whether storage says the live message is waiting ("liveDirty"), so an alarm that
+    // wakes a fresh object still shows the minute's last counts.
+    this.dirtyKept = false;
     this.livePromise = null;
     this.liveAgain = false;
   }
@@ -159,6 +162,8 @@ export class StatsCounter {
         this.t = kept && typeof kept === "object" ? kept : null;
         const id = await this.state.storage.get("liveMessageId");
         this.liveMessageId = typeof id === "string" && SNOWFLAKE.test(id) ? id : null;
+        this.dirtyKept = Boolean(await this.state.storage.get("liveDirty"));
+        this.dirtyLive = this.dirtyLive || this.dirtyKept;
       })();
     }
     await this.loading;
@@ -185,7 +190,6 @@ export class StatsCounter {
     this.seenCount = 0;
     this.salt = newSalt();
     await this.save();
-    await this.state.storage.setAlarm(nextLook(now));
     if (before) {
       await this.post(summary(before));
       if (this.webhook()) {
@@ -194,6 +198,8 @@ export class StatsCounter {
         await this.syncLive(now);
       }
     }
+    // (After the live edit: one that failed is tried again in a minute, not tomorrow.)
+    await this.arm(Date.now());
     return true;
   }
 
@@ -213,9 +219,8 @@ export class StatsCounter {
   // none yet (or it was deleted in Discord). One at a time: a call while one is under
   // way waits for it, and one more runs after it, so two calls at once never post two
   // messages. True when Discord took it.
-  // (`force`, from /api/stats/sync, is the caller skipping the minute; the minute itself
-  // is kept by the callers, `changed` and `alarm`.)
-  syncLive(now = Date.now(), { force = false } = {}) {
+  // (The minute is kept by the callers, `changed` and `alarm`; /api/stats/sync skips it.)
+  syncLive(now = Date.now()) {
     if (this.livePromise) {
       this.liveAgain = true;
       return this.livePromise;
@@ -276,16 +281,26 @@ export class StatsCounter {
 
   // Discord busy or unreachable (429, 5xx, a network failure): tried again at the next
   // minute's alarm. Anything else (the webhook gone) is not retried until the next count.
+  // The minute counts from when the try ended, so a slow failure never arms an alarm
+  // already past.
   failed(status) {
+    this.lastLiveEdit = Date.now();
     if (status === 0 || status === 429 || status >= 500) this.dirtyLive = true;
     return false;
   }
 
   // The next alarm: the end of the live message's minute when today's numbers wait to be
-  // shown, else the next day's look.
+  // shown (and always in the future), else the next day's look. Storage is told whether
+  // they wait ("liveDirty", only while they do), for an object woken by that alarm.
   async arm(now) {
     const next = nextLook(now);
-    await this.state.storage.setAlarm(this.dirtyLive && this.webhook() ? Math.min(this.lastLiveEdit + LIVE_EDIT_MIN_MS, next) : next);
+    const waiting = Boolean(this.dirtyLive && this.webhook());
+    if (waiting !== this.dirtyKept) {
+      if (waiting) await this.state.storage.put("liveDirty", true);
+      else await this.state.storage.delete("liveDirty");
+      this.dirtyKept = waiting;
+    }
+    await this.state.storage.setAlarm(waiting ? Math.min(Math.max(now + 1000, this.lastLiveEdit + LIVE_EDIT_MIN_MS), next) : next);
   }
 
   // Today's numbers changed: the live message edited now, or at the end of its minute.
@@ -324,7 +339,7 @@ export class StatsCounter {
     await this.roll(now);
     this.lastLiveEdit = now;
     this.dirtyLive = false;
-    const synced = await this.syncLive(now, { force: true });
+    const synced = await this.syncLive(now);
     await this.arm(Date.now());
     return { ok: true, synced, ...figures(this.t), liveMessage: Boolean(this.liveMessageId) };
   }
@@ -413,7 +428,7 @@ export class StatsCounter {
 // address, a hash, a salt, or the live message's id.
 export async function statsRoute(request, env, path) {
   const plain = (status, text, more = {}) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...more } });
-  const token = env && typeof env.STATS_READ_TOKEN === "string" ? env.STATS_READ_TOKEN : "";
+  const token = env && typeof env.STATS_READ_TOKEN === "string" ? env.STATS_READ_TOKEN.trim() : "";
   if (!token) return plain(404, "not found\n");
   if (!(await bearerIs(request.headers.get("authorization"), token))) return plain(401, "unauthorized\n", { "www-authenticate": "Bearer" });
   const method = path === "/api/stats" ? "GET" : "POST";
