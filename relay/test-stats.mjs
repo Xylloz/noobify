@@ -16,13 +16,27 @@ const HOOK = "https://hooks.example/stats";
 const MANIFEST = JSON.stringify({ version: "0.5.0", url: `${BASE}/v0.5.0/Noobify-0.5.0-setup.exe`, sha256: "ab".repeat(32), notes: "", page: "https://noobify.xyz/" });
 
 // Everything "online": Discord's webhook (written down) and the downloads' own domain.
+// The day's message is a plain POST to the webhook (`posts`); the live message is a POST
+// with ?wait=true or a PATCH of …/messages/<id> (`live`), answered by `liveAnswer`.
 let posts = [];
 let asked = [];
+let live = [];
+let nextId = 100000000000000001n;
+const discordLive = async (method, url) => {
+  if (method === "POST") return Response.json({ id: String(nextId++), content: "" });
+  return Response.json({ id: url.split("/messages/")[1].split("?")[0] });
+};
+let liveAnswer = discordLive;
 globalThis.fetch = async (input, how = {}) => {
   const url = typeof input === "string" ? input : input.url;
   if (url === HOOK) {
     posts.push(JSON.parse(how.body));
     return new Response(null, { status: 204 });
+  }
+  if (url.startsWith("https://hooks.example/")) {
+    const body = JSON.parse(how.body);
+    live.push({ method: how.method, url, content: body.content, allowed_mentions: body.allowed_mentions });
+    return liveAnswer(how.method, url);
   }
   asked.push(url);
   if (url === `${BASE}/latest.json` || url === `${BASE}/latest-experimental.json`) return new Response(MANIFEST, { status: 200, headers: { "content-type": "application/json" } });
@@ -43,11 +57,11 @@ const bucket = (fail = false) => ({
 });
 
 // The one StatsCounter, over storage held here (so what it writes can be looked at).
-function counter() {
+function counter(hook = HOOK) {
   const kept = new Map();
   const alarms = [];
-  const storage = { kept, alarms, get: async (k) => structuredClone(kept.get(k)), put: async (k, v) => void kept.set(k, structuredClone(v)), setAlarm: async (t) => void alarms.push(t) };
-  const object = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: HOOK });
+  const storage = { kept, alarms, get: async (k) => structuredClone(kept.get(k)), put: async (k, v) => void kept.set(k, structuredClone(v)), delete: async (k) => kept.delete(k), setAlarm: async (t) => void alarms.push(t) };
+  const object = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: hook });
   let names = [];
   const ns = { names, idFromName: (n) => (names.push(n), n), get: () => ({ fetch: (url, init) => object.fetch(new Request(url, init)) }) };
   return { object, storage, ns };
@@ -101,7 +115,7 @@ check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" &
   // What is written down: numbers alone; no address, no hash, no salt.
   const written = JSON.stringify([...storage.kept.entries()]);
   check(!/203\.0\.113/.test(written) && !written.includes(object.salt) && ![...object.seen.values()].some((s) => [...s].some((h) => written.includes(h))), "storage holds no address, hash or salt");
-  check([...storage.kept.keys()].join() === "tally" && Object.keys(storage.kept.get("tally")).sort().join() === "day,downloadsToday,downloadsTotal,users", "storage holds only the day, users by version and download counts");
+  check([...storage.kept.keys()].sort().join() === "liveMessageId,tally" && /^\d{15,25}$/.test(storage.kept.get("liveMessageId")) && Object.keys(storage.kept.get("tally")).sort().join() === "day,downloadsToday,downloadsTotal,users", "storage holds only the day, users by version and download counts");
   check([...object.seen.values()].every((s) => [...s].every((h) => /^[0-9a-f]{16}$/.test(h))), "in memory, 16-hex-char salted hashes only");
   check(storage.alarms.length >= 1 && storage.alarms[0] === nextLook(Date.now()) && new Date(storage.alarms[0]).toISOString().endsWith("T00:05:00.000Z"), "an alarm at 00:05 UTC the next day");
 

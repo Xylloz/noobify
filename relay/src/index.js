@@ -69,7 +69,7 @@ import { clean } from "./clean.js";
 import { discord } from "./discord.js";
 import { releasesPage } from "./releases.js";
 import { feedback } from "./feedback.js";
-import { manifestFile, tally } from "./stats.js";
+import { manifestFile, tally, statsRoute } from "./stats.js";
 export { StatsCounter } from "./stats.js";
 
 
@@ -235,6 +235,10 @@ export default {
     // The feedback form (see feedback.js).
     if (url.pathname === "/api/feedback") {
       return await feedback(request, env);
+    }
+    // Today's numbers, for the owner alone (see stats.js).
+    if (url.pathname === "/api/stats" || url.pathname === "/api/stats/sync") {
+      return await statsRoute(request, env, url.pathname);
     }
     if (url.pathname === "/play") {
       // (At a party's door, what it plays now.)

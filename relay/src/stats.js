@@ -18,6 +18,12 @@
 //
 // Counting never holds up or changes an answer: it runs after the answer is made, in
 // `ctx.waitUntil`, and any failure of it is dropped (`tally`).
+//
+// Besides the day's message, one more message in the same channel shows today's numbers
+// as they are (`liveSummary`): posted once, then edited in place (no ping, no new
+// message), so it can be pinned. An edit is made at most once a minute
+// (LIVE_EDIT_MIN_MS): a count in between waits for an alarm at the end of that minute.
+// Its Discord message id is kept in storage ("liveMessageId"); it is no one's data.
 
 // One object counts everything ("stats"); another, by another name, keeps the feedback
 // form's hourly limit (see feedback.js), with a salt of its own.
@@ -37,6 +43,10 @@ export const MAX_SEEN = 50_000;
 // (a sweep walks them all, so not on every ask).
 export const MAX_SENT = 10_000;
 const SWEEP_MS = 60_000;
+// The live message is edited at most this often.
+export const LIVE_EDIT_MIN_MS = 60_000;
+// A Discord message id.
+const SNOWFLAKE = /^\d{15,25}$/;
 
 // Hands `what` to the counter after the answer, if there is one to hand it to; never
 // throws, never waits.
@@ -81,12 +91,39 @@ async function hashOf(salt, ...parts) {
 
 const newSalt = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 
-// The day's message, as posted.
-export function summary(t) {
+// "Users today: 5 (0.5.1: 3 · 0.5.0: 1 · unknown: 1)" and the downloads' line.
+function lines(t) {
   const versions = Object.entries(t.users).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   const total = versions.reduce((n, [, c]) => n + c, 0);
   const by = versions.length ? ` (${versions.map(([v, c]) => `${v}: ${c}`).join(" · ")})` : "";
-  return `**Noobify Daily Stats — ${t.day}**\nUsers today: ${total}${by}\nDownloads: +${t.downloadsToday} today (${t.downloadsTotal} total)`;
+  return `Users today: ${total}${by}\nDownloads: +${t.downloadsToday} today (${t.downloadsTotal} total)`;
+}
+
+// The day's message, as posted.
+export function summary(t) {
+  return `**Noobify Daily Stats — ${t.day}**\n${lines(t)}`;
+}
+
+// The live message, as it is edited: today so far, and when (Discord shows "<t:…:R>"
+// as "2 minutes ago").
+export function liveSummary(t, now) {
+  return `**Noobify Live Stats — ${t.day} (UTC)**\n${lines(t)}\nUpdated <t:${Math.floor(now / 1000)}:R>`;
+}
+
+// Today's numbers alone, as /api/stats answers them.
+export function figures(t) {
+  return { day: t.day, users: { ...t.users }, usersTotal: Object.values(t.users).reduce((n, c) => n + c, 0), downloadsToday: t.downloadsToday, downloadsTotal: t.downloadsTotal };
+}
+
+// The webhook's URL for creating the live message (?wait=true, so Discord answers with
+// it) and for editing it (…/messages/<id>), any query it has (?thread_id=…) kept.
+export function liveUrls(webhook, id) {
+  const create = new URL(webhook);
+  create.searchParams.set("wait", "true");
+  if (!id) return { create: create.toString() };
+  const edit = new URL(webhook);
+  edit.pathname = `${edit.pathname.replace(/\/+$/, "")}/messages/${id}`;
+  return { create: create.toString(), edit: edit.toString() };
 }
 
 export class StatsCounter {
@@ -106,6 +143,13 @@ export class StatsCounter {
     this.maxSent = MAX_SENT;
     this.swept = 0;
     this.loading = null;
+    // The live message: its id, when it was last edited, whether today's numbers have
+    // changed since, and the edit under way (one at a time).
+    this.liveMessageId = null;
+    this.lastLiveEdit = 0;
+    this.dirtyLive = false;
+    this.livePromise = null;
+    this.liveAgain = false;
   }
 
   async load() {
@@ -113,6 +157,8 @@ export class StatsCounter {
       this.loading = (async () => {
         const kept = await this.state.storage.get("tally");
         this.t = kept && typeof kept === "object" ? kept : null;
+        const id = await this.state.storage.get("liveMessageId");
+        this.liveMessageId = typeof id === "string" && SNOWFLAKE.test(id) ? id : null;
       })();
     }
     await this.loading;
@@ -123,13 +169,14 @@ export class StatsCounter {
   }
 
   // Starts the day when there is none, and moves to a new one when `now` is in it: the
-  // day before is posted, its hashes and salt dropped.
+  // day before is posted, its hashes and salt dropped, and the live message shows the
+  // new day from 0. True when it moved to a new day.
   async roll(now) {
     await this.load();
     const today = utcDay(now);
     if (this.t && this.t.day === today) {
       if (!this.salt) this.salt = newSalt();
-      return;
+      return false;
     }
     // (All of this before the first await: a second call meanwhile finds the new day.)
     const before = this.t;
@@ -139,7 +186,19 @@ export class StatsCounter {
     this.salt = newSalt();
     await this.save();
     await this.state.storage.setAlarm(nextLook(now));
-    if (before) await this.post(summary(before));
+    if (before) {
+      await this.post(summary(before));
+      if (this.webhook()) {
+        this.dirtyLive = false;
+        this.lastLiveEdit = now;
+        await this.syncLive(now);
+      }
+    }
+    return true;
+  }
+
+  webhook() {
+    return (this.env && this.env.STATS_WEBHOOK_URL) || "";
   }
 
   async post(content) {
@@ -150,9 +209,124 @@ export class StatsCounter {
     } catch {}
   }
 
+  // The live message, made to show today as it is now: edited, or posted when there is
+  // none yet (or it was deleted in Discord). One at a time: a call while one is under
+  // way waits for it, and one more runs after it, so two calls at once never post two
+  // messages. True when Discord took it.
+  // (`force`, from /api/stats/sync, is the caller skipping the minute; the minute itself
+  // is kept by the callers, `changed` and `alarm`.)
+  syncLive(now = Date.now(), { force = false } = {}) {
+    if (this.livePromise) {
+      this.liveAgain = true;
+      return this.livePromise;
+    }
+    this.livePromise = (async () => {
+      let ok = false;
+      let at = now;
+      try {
+        do {
+          this.liveAgain = false;
+          ok = await this.pushLive(at);
+          at = Date.now();
+        } while (this.liveAgain);
+      } finally {
+        this.livePromise = null;
+      }
+      return ok;
+    })();
+    return this.livePromise;
+  }
+
+  async pushLive(now) {
+    const hook = this.webhook();
+    if (!hook) return false;
+    await this.load();
+    if (!this.t) return false;
+    let urls;
+    try {
+      urls = liveUrls(hook, this.liveMessageId);
+    } catch {
+      return false;
+    }
+    const how = (method) => ({ method, headers: { "content-type": "application/json" }, body: JSON.stringify({ content: liveSummary(this.t, now), allowed_mentions: { parse: [] } }) });
+    try {
+      if (urls.edit) {
+        const r = await fetch(urls.edit, how("PATCH"));
+        if (r.ok) return true;
+        if (r.status !== 404) return this.failed(r.status);
+        // Deleted in Discord: forgotten, and a new one posted.
+        this.liveMessageId = null;
+        await this.state.storage.delete("liveMessageId");
+      }
+      const r = await fetch(urls.create, how("POST"));
+      if (!r.ok) return this.failed(r.status);
+      let id = "";
+      try {
+        const made = await r.json();
+        id = made && made.id != null ? String(made.id) : "";
+      } catch {}
+      if (!SNOWFLAKE.test(id)) return false;
+      this.liveMessageId = id;
+      await this.state.storage.put("liveMessageId", id);
+      return true;
+    } catch {
+      return this.failed(0);
+    }
+  }
+
+  // Discord busy or unreachable (429, 5xx, a network failure): tried again at the next
+  // minute's alarm. Anything else (the webhook gone) is not retried until the next count.
+  failed(status) {
+    if (status === 0 || status === 429 || status >= 500) this.dirtyLive = true;
+    return false;
+  }
+
+  // The next alarm: the end of the live message's minute when today's numbers wait to be
+  // shown, else the next day's look.
+  async arm(now) {
+    const next = nextLook(now);
+    await this.state.storage.setAlarm(this.dirtyLive && this.webhook() ? Math.min(this.lastLiveEdit + LIVE_EDIT_MIN_MS, next) : next);
+  }
+
+  // Today's numbers changed: the live message edited now, or at the end of its minute.
+  async changed(now) {
+    this.dirtyLive = true;
+    if (!this.webhook()) return;
+    if (now - this.lastLiveEdit >= LIVE_EDIT_MIN_MS) {
+      this.lastLiveEdit = now;
+      this.dirtyLive = false;
+      await this.syncLive(now);
+    }
+    await this.arm(now);
+  }
+
   async alarm() {
+    const now = Date.now();
+    const rolled = await this.roll(now);
+    if (!rolled && this.dirtyLive && this.webhook()) {
+      this.lastLiveEdit = now;
+      this.dirtyLive = false;
+      await this.syncLive(now);
+    }
+    await this.arm(Date.now());
+  }
+
+  // Today's numbers, for /api/stats: nothing counted, nothing private.
+  async peek() {
     await this.roll(Date.now());
-    await this.state.storage.setAlarm(nextLook(Date.now()));
+    return { ...figures(this.t), text: summary(this.t), liveMessage: Boolean(this.liveMessageId) };
+  }
+
+  // The live message made now, whatever the minute (for /api/stats/sync, to post it
+  // once to pin it).
+  async syncNow() {
+    const now = Date.now();
+    await this.roll(now);
+    this.lastLiveEdit = now;
+    this.dirtyLive = false;
+    const synced = await this.syncLive(now, { force: true });
+    await this.arm(Date.now());
+    return { ok: true, synced, ...figures(this.t), liveMessage: Boolean(this.liveMessageId) };
   }
 
   async hit(ip, version) {
@@ -170,6 +344,7 @@ export class StatsCounter {
     this.seenCount++;
     this.t.users[v] = (this.t.users[v] || 0) + 1;
     await this.save();
+    await this.changed(Date.now());
   }
 
   async download() {
@@ -177,6 +352,7 @@ export class StatsCounter {
     this.t.downloadsToday++;
     this.t.downloadsTotal++;
     await this.save();
+    await this.changed(Date.now());
   }
 
   // Whether one more feedback from `ip` is allowed this hour (and counts it if so).
@@ -217,11 +393,58 @@ export class StatsCounter {
       await this.download();
       return new Response(null, { status: 204 });
     }
+    if (pathname === "/peek") {
+      return Response.json(await this.peek());
+    }
+    if (pathname === "/sync-live") {
+      return Response.json(await this.syncNow());
+    }
     if (pathname === "/feedback-allow") {
       return Response.json(await this.allowFeedback(body.ip));
     }
     return new Response("not found\n", { status: 404 });
   }
+}
+
+// /api/stats (GET: today's numbers) and /api/stats/sync (POST: the live message made
+// now), for the owner alone: `Authorization: Bearer <STATS_READ_TOKEN>` (a Worker
+// secret), and only that header (never a query or a cookie). With no secret set both
+// are a 404, as if they weren't there. Only today's counts ever come out: never an
+// address, a hash, a salt, or the live message's id.
+export async function statsRoute(request, env, path) {
+  const plain = (status, text, more = {}) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...more } });
+  const token = env && typeof env.STATS_READ_TOKEN === "string" ? env.STATS_READ_TOKEN : "";
+  if (!token) return plain(404, "not found\n");
+  if (!(await bearerIs(request.headers.get("authorization"), token))) return plain(401, "unauthorized\n", { "www-authenticate": "Bearer" });
+  const method = path === "/api/stats" ? "GET" : "POST";
+  if (request.method !== method) return plain(405, `${method} only\n`, { allow: method });
+  if (!env.STATS) return plain(503, "stats aren't counted here\n");
+  try {
+    const stub = env.STATS.get(env.STATS.idFromName(STATS_NAME));
+    const r = await stub.fetch(`https://stats/${path === "/api/stats" ? "peek" : "sync-live"}`, { method: "POST" });
+    if (!r.ok) return plain(503, "stats can't be reached right now\n");
+    return new Response(await r.text(), { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  } catch {
+    return plain(503, "stats can't be reached right now\n");
+  }
+}
+
+// Whether `header` is "Bearer <token>", compared in constant time: both sides hashed
+// first, so the comparison is always of 32 bytes whatever their lengths.
+export async function bearerIs(header, token) {
+  const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(header || "");
+  const given = m ? m[1] : "";
+  const digest = async (s) => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+  const [a, b] = await Promise.all([digest(given), digest(token)]);
+  let same;
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    same = crypto.subtle.timingSafeEqual(a, b);
+  } else {
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+    same = diff === 0;
+  }
+  return Boolean(m) && same;
 }
 
 // latest.json and latest-experimental.json at noobify's downloads, when the relay is

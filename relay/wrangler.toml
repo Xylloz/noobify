@@ -80,6 +80,10 @@ simple = { limit = 10, period = 60 }
 # Their Discord webhooks are Worker secrets, never written here:
 #   npx wrangler@4 secret put FEEDBACK_WEBHOOK_URL
 #   npx wrangler@4 secret put STATS_WEBHOOK_URL
+# STATS_WEBHOOK_URL also gets one live message, edited in place at most once a minute
+# (pin it). GET /api/stats shows today's numbers, and POST /api/stats/sync makes the live
+# message now, both only with `Authorization: Bearer <STATS_READ_TOKEN>`; unset, both 404:
+#   npx wrangler@4 secret put STATS_READ_TOKEN
 [[durable_objects.bindings]]
 name = "STATS"
 class_name = "StatsCounter"
