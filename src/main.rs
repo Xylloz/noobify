@@ -81,6 +81,7 @@ mod brainz;
 mod art;
 mod output;
 mod transitions;
+mod analyze;
 mod captions;
 mod closing;
 mod dig;
