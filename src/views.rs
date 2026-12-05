@@ -11238,11 +11238,24 @@ fn source_of(t: &Track) -> (&'static str, Color32) {
 
 /// The strip between two songs of a list played as a mix, for the seam between them
 /// (see `track_rows`).
-const SEAM_H: f32 = 18.0;
+const SEAM_H: f32 = 26.0;
 
-/// How tall a seam's editor is, open between two songs: taller where its parts wrap.
+/// How tall a seam's editor is, open between two songs: taller where its mode chips or
+/// preview note wrap onto a second line.
 fn seam_editor_h(width: f32) -> f32 {
-    if width < 600.0 { 214.0 } else { 178.0 }
+    if width < 460.0 {
+        268.0
+    } else if width < 600.0 {
+        238.0
+    } else {
+        208.0
+    }
+}
+
+/// The editor card inside its allocated `room`: inset horizontally, with extra room below
+/// so the next song starts cleanly underneath it.
+fn seam_editor_card(room: Rect) -> Rect {
+    Rect::from_min_max(pos2(room.left() + 10.0, room.top() + 4.0), pos2(room.right() - 10.0, room.bottom() - 8.0))
 }
 
 /// A list played as a mix, as its song table shows it (see `transitions`): its seams,
@@ -11317,6 +11330,13 @@ fn half_secs(ms: u32) -> f32 {
     (ms as f32 / 500.0).round() / 2.0
 }
 
+/// The text on a seam's pill: what it is (or "Mix") and an arrow pointing down while its
+/// editor is open.
+fn seam_pill_words(edge: Option<&crate::transitions::TransitionEdge>, open: bool) -> String {
+    let arrow = if open { '\u{25be}' } else { '\u{25b8}' };
+    format!("{} {arrow}", edge.map_or_else(|| "Mix".to_owned(), seam_words))
+}
+
 /// The pill on the seam after `row` (from `from` into `to`): what it is, quietly
 /// "Mix" while it follows the list's own way. Clicked, its editor opens (or closes).
 fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, from: &Track) {
@@ -11324,10 +11344,10 @@ fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, fr
     let edge = mix.mix.edge(&from.uri, &to.uri, mix.slot(row));
     let open = mix.open == Some(row);
     let trying = mix.preview.key == mix.key(row) && mix.preview.stage != crate::player::PreviewStage::Idle;
-    let words = format!("{} \u{25b8}", edge.map_or_else(|| "Mix".to_owned(), seam_words));
+    let words = seam_pill_words(edge, open);
     let ink = if edge.is_some() || trying { p.accent } else { p.dim };
     let galley = ui.painter().layout_no_wrap(words, FontId::proportional(10.5), ink);
-    let size = vec2(galley.size().x + 14.0, (strip.height() - 3.0).max(12.0));
+    let size = vec2(galley.size().x + 14.0, (strip.height() - 6.0).clamp(12.0, 18.0));
     let pill = snap(ui, Rect::from_min_size(pos2(strip.left(), strip.center().y - size.y / 2.0), size));
     let resp = ui.interact(pill, ui.scope_id().with(("seam", row)), Sense::click());
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, 0.12);
@@ -11352,7 +11372,8 @@ fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, fr
 /// The editor of the seam after `row`, open in `room` between `from` and `to`: its way,
 /// how long the two blend, where the first is left and the next started, a preview of
 /// it, and a way back to the list's own. Each change is kept as it is made.
-fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track, to: &Track) {
+/// Returns the card rect and the inner content's used rect.
+fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track, to: &Track) -> (Rect, Rect) {
     use crate::player::PreviewStage;
     use crate::transitions::{self as tr, TransitionEdge, TransitionMode};
     let p = pal();
@@ -11364,24 +11385,26 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
     let own = mix.mix.resolve(&from.uri, &to.uri, slot);
     let mut e = kept.clone().or(own).unwrap_or(TransitionEdge { mode: TransitionMode::Fade, fade_secs: if global > 0 { global } else { tr::DEFAULT_FADE_SECS }, ..Default::default() });
     (e.from_uri, e.to_uri, e.from_slot) = (from.uri.clone(), to.uri.clone(), slot);
-    let card = snap(ui, room.shrink2(vec2(10.0, 4.0)));
+    let card = snap(ui, seam_editor_card(room));
     ui.painter().rect(card, 8.0, p.hover.gamma_multiply(0.55), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink2(vec2(14.0, 10.0))).layout(Layout::top_down(Align::Min)));
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink2(vec2(14.0, 12.0))).layout(Layout::top_down(Align::Min)));
+    inner.set_clip_rect(inner.clip_rect().intersect(card));
     let ui = &mut inner;
     ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
     let mut changed = false;
     // Which two songs, and a way to close it.
     ui.horizontal(|ui| {
         let words = format!("{}  \u{2192}  {}", from.name, to.name);
-        let room = (ui.available_width() - 30.0).max(40.0);
-        let (at, _) = ui.allocate_exact_size(vec2(room, 16.0), Sense::hover());
+        let close_w = ui.painter().layout_no_wrap("Close".to_owned(), FontId::proportional(11.5), p.dim).size().x;
+        let title_w = (ui.available_width() - close_w - ui.spacing().item_spacing.x - 2.0).max(40.0);
+        let (at, _) = ui.allocate_exact_size(vec2(title_w, 16.0), Sense::hover());
         text_in(ui, at, &words, 12.0, p.dim);
         if ui.link(RichText::new("Close").size(11.5).color(p.dim)).clicked() {
             mix.set_open(ui, None);
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for mode in TransitionMode::ALL {
             if chip_response(ui, mode.name(), e.mode == mode).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mode.hint()).clicked() && e.mode != mode {
                 e.mode = mode;
@@ -11392,7 +11415,7 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
             }
         }
     });
-    let width = (ui.available_width() - 120.0).clamp(80.0, 280.0);
+    let width = (ui.available_width() - 160.0).clamp(80.0, 280.0);
     egui::Grid::new(("seam-grid", &key)).num_columns(2).spacing(vec2(14.0, 5.0)).show(ui, |ui| {
         ui.spacing_mut().slider_width = width;
         let cut = e.mode == TransitionMode::HardCut;
@@ -11418,6 +11441,8 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
     if changed {
         tr::set_edge(mix.list, e.clone());
     }
+    let note = mix.preview.note.as_deref().filter(|_| mix.preview.key == key);
+    let mut note_below = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let trying = (mix.preview.key == key).then_some(mix.preview.stage).filter(|s| *s != PreviewStage::Idle);
@@ -11435,10 +11460,23 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
         if pill_enabled(ui, "Reset", false, kept.is_some(), "Back to this list's own way between songs", "This seam follows the list's own way").clicked() {
             tr::reset_edge(mix.list, &from.uri, &to.uri, slot);
         }
-        if let Some(note) = mix.preview.note.as_deref().filter(|_| mix.preview.key == key) {
-            ui.label(RichText::new(note).size(11.5).color(p.dim));
+        if let Some(note) = note {
+            let note_w = ui.painter().layout_no_wrap(note.to_owned(), FontId::proportional(11.5), p.dim).size().x;
+            if note_w <= ui.available_width() {
+                ui.label(RichText::new(note).size(11.5).color(p.dim));
+            } else if room.width() < 600.0 {
+                note_below = true;
+            } else {
+                ui.add(egui::Label::new(RichText::new(note).size(11.5).color(p.dim)).truncate()).on_hover_text(note);
+            }
         }
     });
+    if note_below {
+        if let Some(note) = note {
+            ui.add(egui::Label::new(RichText::new(note).size(11.5).color(p.dim)).truncate()).on_hover_text(note);
+        }
+    }
+    (card, ui.min_rect())
 }
 
 /// The bar under a list's header while it plays as a mix: its own way between songs
@@ -11523,8 +11561,8 @@ fn rows_in_view(top: f32, pitch: f32, open: Option<usize>, editor_h: f32, clip: 
 #[cfg(test)]
 #[test]
 fn an_open_seam_editor_stays_drawn_with_its_row_scrolled_above() {
-    // Rows 50 apart from y 100; the seam after row 3 open, its editor 300 tall.
-    let (top, pitch, editor_h, n) = (100.0, 50.0, 300.0, 20);
+    // Rows with the live Mix strip height, and the open editor's live height at normal width.
+    let (top, pitch, editor_h, n) = (100.0, ROW_H + SEAM_H, seam_editor_h(800.0), 20);
     let ed_top = top + 4.0 * pitch;
     // Scrolled 10 below where row 3's editor starts: row 3 (and its editor) still drawn.
     let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + 10.0..=ed_top + 410.0, n);
@@ -11533,10 +11571,71 @@ fn an_open_seam_editor_stays_drawn_with_its_row_scrolled_above() {
     let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h - 1.0..=ed_top + editor_h + 200.0, n);
     assert!(first <= 3 && 3 < last, "{first}..{last}");
     // The editor scrolled past: the rows under it only.
-    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h + 60.0..=ed_top + editor_h + 260.0, n);
+    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h + pitch + 10.0..=ed_top + editor_h + 6.0 * pitch, n);
     assert_eq!((first, last), (5, 10));
-    // Nothing open: as ever.
-    assert_eq!(rows_in_view(top, pitch, None, 0.0, 225.0..=425.0, n), (2, 7));
+    // Mix off (no strip, no open editor): as ever.
+    assert_eq!(rows_in_view(top, ROW_H, None, 0.0, top + 2.0 * ROW_H + 5.0..=top + 7.0 * ROW_H - 5.0, n), (2, 7));
+}
+
+#[cfg(test)]
+#[test]
+fn seam_pill_arrow_and_editor_fit_across_widths() {
+    use crate::player::{PreviewStage, PreviewState};
+    use crate::transitions::{PlaylistMix, TransitionEdge, TransitionMode};
+
+    // Strip gives the 18 px pill clear breathing room above and below.
+    assert!(SEAM_H >= 24.0, "SEAM_H too cramped: {SEAM_H}");
+    // Pill flips its arrow while its editor is open.
+    assert_eq!(seam_pill_words(None, false), "Mix \u{25b8}");
+    assert_eq!(seam_pill_words(None, true), "Mix \u{25be}");
+    let custom = TransitionEdge { mode: TransitionMode::BassSwap, fade_secs: 6, ..Default::default() };
+    assert_eq!(seam_pill_words(Some(&custom), false), "Bass Swap \u{b7} 6s \u{25b8}");
+    assert_eq!(seam_pill_words(Some(&custom), true), "Bass Swap \u{b7} 6s \u{25be}");
+
+    // Narrow panes reserve more height than wide ones for wrapped chips and notes.
+    assert!(seam_editor_h(360.0) > seam_editor_h(520.0));
+    assert!(seam_editor_h(520.0) > seam_editor_h(800.0));
+
+    // Rendered headless in egui across narrow and wide widths, with and without preview notes:
+    // every control stays inside the card with generous bottom room and clear margin before row 2.
+    let from = Track { uri: "spotify:track:a".into(), name: "First Track With A Long Title".into(), ..Default::default() };
+    let to = Track { uri: "spotify:track:b".into(), name: "Second Track With A Long Title".into(), ..Default::default() };
+    let list = "mix-ui-polish-test";
+    let playlist_mix = PlaylistMix { enabled: true, ..Default::default() };
+    let uris = vec![from.uri.as_str(), to.uri.as_str()];
+    let key = format!("{list}\u{1f}0\u{1f}{:?}", uris.get(0..2));
+    let notes = [
+        None,
+        Some("Download both songs to preview this seam."),
+        Some("Couldn't preview this seam: a much longer error message that must never spill past the card edges"),
+    ];
+    for width in [360.0_f32, 420.0, 520.0, 600.0, 900.0] {
+        for note in notes {
+            let ctx = egui::Context::default();
+            let h = seam_editor_h(width);
+            let room = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, h));
+            let mix = MixRows {
+                list,
+                mix: &playlist_mix,
+                uris: uris.clone(),
+                open: Some(0),
+                preview: PreviewState { stage: PreviewStage::Idle, key: key.clone(), note: note.map(str::to_owned) },
+                player: None,
+            };
+            let mut got = (Rect::NOTHING, Rect::NOTHING);
+            // Run two frames so egui::Grid settles its measured column widths.
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 40.0, h + 40.0))), ..Default::default() }, |ui| {
+                    got = seam_editor(ui, room, &mix, 0, &from, &to);
+                });
+                out.textures_delta.clear();
+            }
+            let (card, used) = got;
+            assert!(room.bottom() - card.bottom() >= 8.0, "width={width} note={note:?}: bottom gap {} < 8", room.bottom() - card.bottom());
+            assert!(card.bottom() - used.bottom() >= 12.0, "width={width} note={note:?}: inner bottom room {} < 12 (card={}, used={})", card.bottom() - used.bottom(), card.bottom(), used.bottom());
+            assert!(used.right() <= card.right() - 10.0, "width={width} note={note:?}: horizontal overflow used.right()={} card.right()={}", used.right(), card.right());
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
