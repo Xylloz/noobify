@@ -85,6 +85,11 @@ pub(crate) fn forget_failed() {
 
 /// This song couldn't be had, for this reason.
 fn note_failure(key: &str, why: &str) {
+    // (The drive the songs are on isn't connected: no song's fault, and nothing is
+    // written, nor its folder made afresh elsewhere.)
+    if !crate::bank_place::ready() {
+        return;
+    }
     let now = crate::now_secs();
     failed(|all| {
         let note = Failure::after(all.get(key), why, now);
@@ -571,6 +576,16 @@ fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failure_is_not_noted_while_the_banks_drive_is_away() {
+        let key = "sp-note-while-unplugged-test";
+        crate::bank_place::pretend(false, true);
+        note_failure(key, "Could not play this video");
+        crate::bank_place::pretend(false, false);
+        assert_eq!(failure(key), None, "no backoff against the song");
+        assert!(!note_file(key).exists(), "nothing written");
+    }
 
     #[test]
     fn a_song_that_keeps_failing_is_tried_less_and_less() {

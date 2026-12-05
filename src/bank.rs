@@ -499,6 +499,10 @@ fn remove(key: &str) -> bool {
 /// Empties the bank of everything but saved and liked songs (and anything playing or
 /// arriving right now).
 pub fn clear_unsaved() {
+    // (Not while it moves, nor while its drive isn't connected: see `tidy`.)
+    if crate::bank_place::moving() || !crate::bank_place::ready() {
+        return;
+    }
     let busy = crate::youtube::busy();
     for s in songs().iter().filter(|s| !s.saved && !busy.contains(&s.key)) {
         remove(&s.key);
@@ -510,6 +514,23 @@ pub fn clear_unsaved() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_waits_while_it_moves_or_its_drive_is_away() {
+        let dir = crate::youtube::bank_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("sp-clear-guard-test");
+        std::fs::write(base.with_extension("audio"), b"song").unwrap();
+        std::fs::write(base.with_extension("ok"), b"").unwrap();
+        for (moving, unplugged) in [(true, false), (false, true)] {
+            crate::bank_place::pretend(moving, unplugged);
+            clear_unsaved();
+            crate::bank_place::pretend(false, false);
+            assert!(base.with_extension("audio").exists() && base.with_extension("ok").exists(), "moving {moving}, unplugged {unplugged}");
+        }
+        let _ = std::fs::remove_file(base.with_extension("audio"));
+        let _ = std::fs::remove_file(base.with_extension("ok"));
+    }
 
     #[test]
     fn the_room_is_measured_where_the_bank_is() {

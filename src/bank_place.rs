@@ -87,6 +87,10 @@ pub fn present(dir: &Path, custom: bool) -> bool {
 
 /// Whether the bank can be written to now (see `present`).
 pub fn ready() -> bool {
+    #[cfg(test)]
+    if TEST_UNPLUGGED.with(|c| c.get()) {
+        return false;
+    }
     let p = place();
     present(&p.dir, p.custom)
 }
@@ -116,8 +120,7 @@ pub fn missing_said(dir: &Path) -> String {
 
 /// Why the bank can't be written to now, if it can't.
 pub fn trouble() -> Option<String> {
-    let p = place();
-    (!present(&p.dir, p.custom)).then(|| missing_said(&p.dir))
+    (!ready()).then(|| missing_said(&place().dir))
 }
 
 /// What a move does to files: everything it touches goes through this, so a test can
@@ -181,11 +184,32 @@ fn files_by_key(dir: &Path) -> BTreeMap<String, Vec<PathBuf>> {
     out
 }
 
+/// `path` with "." and ".." worked out by its words alone (nothing asked of the disk,
+/// which may not be there), each separator the same.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// `path` as the disk knows it, to compare: what of it exists, resolved, and the rest
-/// as written (a folder not yet made); no case on Windows.
+/// as written (a folder not yet made, or a drive not connected); no case on Windows,
+/// one kind of separator, and no `\\?\` before it.
 fn plain(path: &Path) -> String {
+    let path = lexical(path);
     let mut rest = Vec::new();
-    let mut at = path.to_owned();
+    let mut at = path.clone();
     let found = loop {
         if let Ok(real) = std::fs::canonicalize(&at) {
             break real;
@@ -195,34 +219,56 @@ fn plain(path: &Path) -> String {
                 rest.push(name);
                 at = up.to_owned();
             }
-            _ => break path.to_owned(),
+            // Nothing of it is there (a drive unplugged): it as written, whole, and
+            // nothing joined onto it again.
+            _ => {
+                rest.clear();
+                break path.clone();
+            }
         }
     };
     let full = rest.into_iter().rev().fold(found, |p, n| p.join(n));
-    let s = full.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
-    if cfg!(windows) { s.to_lowercase() } else { s }
+    let mut s = full.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        s = s.replace('/', "\\");
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{unc}");
+        } else if let Some(local) = s.strip_prefix(r"\\?\") {
+            s = local.to_owned();
+        }
+        s = s.to_lowercase();
+    }
+    s.trim_end_matches(['\\', '/']).to_owned()
+}
+
+/// Whether `inner` is `outer` itself, or inside it (see `plain`).
+fn same_or_inside(outer: &Path, inner: &Path) -> (bool, bool) {
+    let (a, b) = (plain(outer), plain(inner));
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+    (a == b, b.starts_with(&format!("{a}{sep}")))
 }
 
 /// Whether the bank in `from` may move to `to`: not where it is already, not into
 /// itself (each pass would copy the copies), only somewhere that can be written to,
 /// and only with room for every song.
 pub fn check(from: &Path, to: &Path, fs: &dyn Fs) -> Result<(), String> {
-    let (a, b) = (plain(from), plain(to));
-    if a == b {
+    let (same, inside) = same_or_inside(from, to);
+    if same {
         return Err("Your songs are already kept there.".to_owned());
     }
-    if b.starts_with(&format!("{a}{}", std::path::MAIN_SEPARATOR)) || b.starts_with(&format!("{a}/")) {
+    if inside {
         return Err("That folder is inside the song bank itself. Pick a folder outside it.".to_owned());
     }
-    if fs.probe(to).is_err() {
-        return Err(format!("noobify can't save to {}: it's read-only, or you don't have permission. Pick another folder.", to.display()));
-    }
+    // (Room first: a move refused for it leaves no empty folder behind.)
     let needed: u64 = files_by_key(from).values().flatten().filter_map(|f| fs.len(f).ok()).sum();
     if let Some(free) = fs.free(to) {
         if free < needed + MARGIN {
             let gb = |b: u64| format!("{:.1} GB", b as f64 / 1e9);
             return Err(format!("{} has {} free, and your songs take {}. Free up some space there, or pick another drive.", drive_name(to), gb(free), gb(needed + MARGIN)));
         }
+    }
+    if fs.probe(to).is_err() {
+        return Err(format!("noobify can't save to {}: it's read-only, or you don't have permission. Pick another folder.", to.display()));
     }
     Ok(())
 }
@@ -341,7 +387,31 @@ static SAID: Mutex<String> = Mutex::new(String::new());
 
 /// Whether the bank is being moved (it is then left alone by the tidy).
 pub fn moving() -> bool {
+    #[cfg(test)]
+    if TEST_MOVING.with(|c| c.get()) {
+        return true;
+    }
     MOVING.load(Ordering::Relaxed)
+}
+
+// A move, or a drive unplugged, for this test thread alone (the real ones are shared
+// by every test running at once).
+#[cfg(test)]
+thread_local! {
+    static TEST_MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_UNPLUGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn pretend(moving: bool, unplugged: bool) {
+    TEST_MOVING.with(|c| c.set(moving));
+    TEST_UNPLUGGED.with(|c| c.set(unplugged));
+}
+
+/// Why nothing new can come into the bank just now (its drive isn't connected, or it is
+/// being moved), if so.
+pub fn paused_why() -> Option<String> {
+    trouble().or_else(|| moving().then(|| "Your songs are being moved. This one can play once they're in their new place.".to_owned()))
 }
 
 /// What the move under way, or the last one, says.
@@ -371,20 +441,62 @@ fn switch(to: &Path, from: Option<&Path>) {
 /// Brings over what a move left behind (songs in use as it went, or a drive
 /// unplugged at the time), if anything: on starting, and with each tidy.
 pub fn follow() {
-    let from = crate::config::load().bank_from;
-    if from.is_empty() || moving() || !ready() {
+    if moving() {
         return;
+    }
+    follow_now();
+}
+
+/// What bringing over what a move left behind came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Followed {
+    /// Nothing was left, or all of it came.
+    Done,
+    /// Where it was left isn't there (a drive unplugged, or gone for good).
+    Away(PathBuf),
+    /// This many songs are still there: in use, or with no room for them yet.
+    Left(PathBuf, usize),
+}
+
+/// `follow`'s work, from `from` (empty: nothing left behind) to `to`.
+fn follow_from(from: &str, to: &Path, guard: Guard) -> Followed {
+    if from.is_empty() {
+        return Followed::Done;
     }
     let from = PathBuf::from(from);
     if !from.is_dir() {
-        return;
+        return Followed::Away(from);
     }
-    let left = drain(&from, &current(), &Disk, &unless_busy);
-    if left == 0 {
+    match drain(&from, to, &Disk, guard) {
+        0 => Followed::Done,
+        left => Followed::Left(from, left),
+    }
+}
+
+/// `follow`, also while a move is under way (the move's own first step).
+fn follow_now() -> Followed {
+    if !ready() {
+        return Followed::Done;
+    }
+    let from = crate::config::load().bank_from;
+    let out = follow_from(&from, &current(), &unless_busy);
+    if out == Followed::Done && !from.is_empty() {
         crate::config::update(|c| c.bank_from.clear());
         crate::trace("song bank: the last songs left behind by its move came over");
         crate::youtube::forget_all_banked();
         crate::downloads::forget_failed();
+    }
+    out
+}
+
+/// Whether a new move may go ahead after what an earlier one left behind was looked at,
+/// and anything to add to what it says. Songs left on a drive that isn't there any more
+/// never hold every later move back: they stay where they are, untouched, and are said.
+fn may_move(followed: &Followed) -> Result<Option<String>, String> {
+    match followed {
+        Followed::Done => Ok(None),
+        Followed::Away(from) => Ok(Some(format!("The songs a move left in {} weren't brought along: it isn't connected. They're still there.", from.display()))),
+        Followed::Left(from, n) => Err(format!("{n} songs from the last move are still in {}: in use right now, or there's no room for them yet. Try again in a moment, or free up some space.", from.display())),
     }
 }
 
@@ -413,9 +525,11 @@ fn move_now(to: &Path) -> Result<String, String> {
         return Ok(format!("Songs now go to {}. The ones on {} come over by themselves once it's connected again.", to.display(), drive_name(&here.dir)));
     }
     // What an earlier move left behind comes first: the bank is never in three places.
-    follow();
-    if !crate::config::load().bank_from.is_empty() {
-        return Err("A few songs from the last move are still playing or coming in. Try again in a moment.".to_owned());
+    let followed = follow_now();
+    let note = may_move(&followed)?;
+    if let Followed::Away(from) = &followed {
+        crate::trace(&format!("song bank: {} isn't there; its songs stay in it and are no longer followed", from.display()));
+        crate::config::update(|c| c.bank_from.clear());
     }
     check(&here.dir, to, &Disk)?;
     say("Moving your songs…".to_owned());
@@ -427,10 +541,14 @@ fn move_now(to: &Path) -> Result<String, String> {
         crate::config::update(|c| c.bank_from.clear());
     }
     crate::trace(&format!("song bank: moved to {} ({} files; {} songs in use follow later)", to.display(), copied.files, left));
-    Ok(if left == 0 {
+    let said = if left == 0 {
         format!("Your songs are now kept in {}.", to.display())
     } else {
         format!("Your songs are now kept in {}. {left} in use right now follow in a moment.", to.display())
+    };
+    Ok(match note {
+        Some(note) => format!("{said} {note}"),
+        None => said,
     })
 }
 
@@ -573,8 +691,10 @@ mod tests {
         assert!(check(&from, &file.join("songbank"), &Disk).unwrap_err().contains("read-only"));
         // Too little room.
         let tight = Other { free: Some(10), ..Default::default() };
-        let said = check(&from, &dir("refuse-room").join("songbank"), &tight).unwrap_err();
+        let roomless = dir("refuse-room").join("songbank");
+        let said = check(&from, &roomless, &tight).unwrap_err();
         assert!(said.contains("free"), "{said}");
+        assert!(!roomless.exists(), "a move refused for room leaves no empty folder behind");
         // A sibling whose name only begins the same is not inside it.
         let mut sib = from.clone().into_os_string();
         sib.push("-two");
@@ -605,6 +725,75 @@ mod tests {
         let ops = fs.ops.borrow();
         assert!(ops.iter().all(|o| o.starts_with("copy ") || o.starts_with("remove ")), "{ops:?}");
         assert_eq!(ops.iter().filter(|o| o.starts_with("copy ")).count(), 10, "each copied once: the drain only removes");
+    }
+
+    #[test]
+    fn what_a_move_left_behind_comes_along_during_a_later_move() {
+        let (from, to) = (dir("follow-a"), dir("follow-b"));
+        bank_of(&from, &["sp-left-1", "sp-left-2"]);
+        // (The later move is under way on this thread: `follow` would wait, its own
+        // first step doesn't.)
+        pretend(true, false);
+        assert!(moving());
+        let out = follow_from(&from.display().to_string(), &to, &free_guard);
+        pretend(false, false);
+        assert_eq!(out, Followed::Done);
+        assert_eq!(names(&to).len(), 6);
+        assert!(!from.exists());
+        assert_eq!(may_move(&out), Ok(None));
+        assert_eq!(follow_from("", &to, &free_guard), Followed::Done);
+    }
+
+    #[test]
+    fn songs_left_on_a_drive_that_is_gone_never_hold_moves_back() {
+        let to = dir("follow-dead");
+        let gone = r"Q:\noobify-test-unplugged\songbank";
+        let out = follow_from(gone, &to, &free_guard);
+        assert_eq!(out, Followed::Away(PathBuf::from(gone)));
+        let note = may_move(&out).expect("a later move goes ahead").expect("and says so");
+        assert!(note.contains("isn't connected") && note.contains("still there"), "{note}");
+        assert!(names(&to).is_empty());
+        // Songs merely in use say so, and why, for a moment.
+        let said = may_move(&Followed::Left(PathBuf::from(gone), 2)).unwrap_err();
+        assert!(said.contains("in use") && said.contains("room"), "{said}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_on_an_unplugged_drive_compare_as_written() {
+        assert_eq!(plain(Path::new(r"Q:\Music\songbank")), r"q:\music\songbank", "never joined on twice");
+        assert_eq!(plain(Path::new(r"Q:/Music/./Old/../songbank/")), r"q:\music\songbank");
+        assert_eq!(plain(Path::new(r"Q:\..\Music")), r"q:\music");
+        assert_eq!(same_or_inside(Path::new(r"Q:\Music"), Path::new(r"q:/music/")), (true, false));
+        assert_eq!(same_or_inside(Path::new(r"Q:\Music"), Path::new(r"Q:\Music\inner\songbank")), (false, true));
+        assert_eq!(same_or_inside(Path::new(r"Q:\Music"), Path::new(r"Q:\Music\a\..\..\Music")), (true, false));
+        assert_eq!(same_or_inside(Path::new(r"Q:\Music"), Path::new(r"Q:\Music-two")), (false, false));
+        let fs = Other::default();
+        assert!(check(Path::new(r"Q:\Music"), Path::new(r"Q:/Music/inner"), &fs).unwrap_err().contains("inside"));
+        assert!(check(Path::new(r"Q:\Music\x\.."), Path::new(r"Q:\Music"), &fs).unwrap_err().contains("already"));
+    }
+
+    #[test]
+    fn paths_here_compare_through_dots_and_either_slash() {
+        let d = dir("lexical");
+        assert_eq!(same_or_inside(&d, &d.join("a").join("..")), (true, false));
+        assert_eq!(same_or_inside(&d, &d.join(".").join("songbank")), (false, true));
+        let mixed = PathBuf::from(format!("{}/later/songbank", d.display()));
+        assert_eq!(same_or_inside(&d, &mixed), (false, true));
+        // Resolved (`\\?\` on Windows) or as written, it is the same folder.
+        let real = std::fs::canonicalize(&d).unwrap();
+        assert_eq!(plain(&real), plain(&d));
+        assert_eq!(same_or_inside(&real, &d.join("x")), (false, true));
+    }
+
+    #[test]
+    fn nothing_new_comes_in_while_it_moves_or_its_drive_is_away() {
+        pretend(true, false);
+        assert!(paused_why().is_some_and(|w| w.contains("being moved")));
+        pretend(false, true);
+        assert!(!ready() && trouble().is_some() && paused_why().is_some_and(|w| w.contains("isn't connected")));
+        pretend(false, false);
+        assert!(paused_why().is_none());
     }
 
     #[test]

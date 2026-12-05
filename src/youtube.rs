@@ -4415,7 +4415,8 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     }
     // The drive the bank was put on isn't connected: nothing is fetched into it (nor
     // anywhere else instead) until it is back, and the player says so.
-    if let Some(why) = crate::bank_place::trouble() {
+    // (Nor while it is being moved: the bank switches under it.)
+    if let Some(why) = crate::bank_place::paused_why() {
         return Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });
     }
     let _ = std::fs::create_dir_all(bank());

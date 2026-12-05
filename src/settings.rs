@@ -1945,6 +1945,8 @@ impl App {
                 let said = match clear {
                     // (While a downloaded page's list of songs isn't here, which songs are
                     // saved isn't known, and nothing is cleared: see `bank::saved_for_keeping`.)
+                    Some(Clear::Songs) if crate::bank_place::moving() => Some("Nothing cleared: your songs are being moved. Try again once that's done"),
+                    Some(Clear::Songs) if !crate::bank_place::ready() => Some("Nothing cleared: the drive your songs are kept on isn't connected"),
                     Some(Clear::Songs) if !crate::bank::saved_known() => Some("Nothing cleared: open your downloaded playlists once, then try again"),
                     Some(Clear::Songs) => {
                         crate::pool::spawn(crate::bank::clear_unsaved);
