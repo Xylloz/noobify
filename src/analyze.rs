@@ -76,6 +76,12 @@ fn samples(ms: f64) -> f64 {
     ms * SR as f64 / 1000.0
 }
 
+/// A decoded sample as the reading takes it: nothing where it isn't a number, and kept
+/// within ±16 (far past full scale), so no sum of its squares can overflow.
+fn sample(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(-16.0, 16.0) } else { 0.0 }
+}
+
 /// To three places, so the reading stays small in the file.
 fn r3(x: f32) -> f32 {
     (x * 1000.0).round() / 1000.0
@@ -251,6 +257,9 @@ struct Edge {
 
 impl Edge {
     fn of(pcm: &[f32], start_ms: f64) -> Edge {
+        // (Never a NaN or an infinity read on into the reading, however broken the file.)
+        let clean: std::borrow::Cow<[f32]> = if pcm.iter().all(|v| sample(*v) == *v) { pcm.into() } else { pcm.iter().map(|v| sample(*v)).collect::<Vec<_>>().into() };
+        let pcm: &[f32] = &clean;
         let rms = pcm.chunks(RMS_HOP).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt()).collect();
         // How many times louder the `RISE_WINDOW` from each block on is than the one
         // just before it (in nats): sharpest where an onset starts, and long enough
@@ -516,7 +525,7 @@ fn refine(fine: &[f32], around: f32) -> Option<Grid> {
     if v0 <= 0.0 {
         return None;
     }
-    let (vm, vp) = (fold(p, (phi - 1.0).rem_euclid(p)), fold(p, phi + 1.0));
+    let (vm, vp) = (fold(p, (phi - 1.0).rem_euclid(p)), fold(p, (phi + 1.0).rem_euclid(p)));
     let den = vm - 2.0 * v0 + vp;
     let d = if den < 0.0 { (0.5 * (vm - vp) / den).clamp(-0.5, 0.5) as f64 } else { 0.0 };
     Some(Grid { bpm, period: p * FINE_HOP as f64, phase: (phi + d) * FINE_HOP as f64 })
@@ -760,44 +769,121 @@ fn duration_of(stderr: &str) -> Option<u32> {
     let stamp = rest.split(',').next()?.trim();
     let mut parts = stamp.split(':');
     let (h, m, s) = (parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?);
-    Some(((h * 3600.0 + m * 60.0 + s) * 1000.0).round() as u32)
-}
-
-/// Part of a file, decoded mono at `SR` by noobify's own ffmpeg (no window), with the
-/// file's length as ffmpeg reads it.
-fn decode(path: &Path, before_input: &[&str]) -> Option<(Vec<f32>, Option<u32>)> {
-    let mut cmd = crate::youtube::tool("ffmpeg");
-    cmd.args(["-hide_banner", "-nostdin", "-nostats"]).args(before_input).arg("-i").arg(path);
-    cmd.args(["-vn", "-sn", "-dn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "pipe:1"]);
-    let out = crate::procs::output_within(&mut cmd, std::time::Duration::from_secs(60)).ok()?;
-    if !out.status.success() {
-        crate::trace(&format!("analyze: ffmpeg could not read {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()));
+    if [h, m, s].iter().any(|v| v.is_sign_negative()) {
         return None;
     }
-    let length = duration_of(&String::from_utf8_lossy(&out.stderr));
-    let bytes = out.stdout;
-    let pcm = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    Some((pcm, length))
+    let total = (h * 3600.0 + m * 60.0 + s) * 1000.0;
+    (total.is_finite() && total > 0.0 && total < u32::MAX as f64).then(|| total.round() as u32)
+}
+
+/// The most a decoded edge may be (bytes): `OUTRO_SECS` and a little over, mono `f32`.
+/// A broken or looping file that would give more is stopped there.
+const MAX_PCM_BYTES: usize = (OUTRO_SECS as usize + 5) * SR as usize * 4;
+/// How much of ffmpeg's account of itself is kept (bytes): its input's length is near
+/// the start; the rest is read and let go of, so it never stops on a full pipe.
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// The longest an edge may take to decode.
+const DECODE_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `secs` of a file, decoded mono at `SR` by noobify's own ffmpeg (no window), from
+/// its start or from where `before_input` seeks it to, with the file's length as
+/// ffmpeg reads it. None, with ffmpeg ended, where it fails, takes longer than
+/// `DECODE_WITHIN` or gives more than `MAX_PCM_BYTES`.
+fn decode(path: &Path, before_input: &[&str], secs: u32) -> Option<(Vec<f32>, Option<u32>)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut cmd = crate::youtube::tool("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin", "-nostats"]).args(before_input).arg("-i").arg(path);
+    cmd.args(["-t", &secs.to_string(), "-vn", "-sn", "-dn", "-ac", "1", "-ar", &SR.to_string(), "-f", "f32le", "pipe:1"]);
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        crate::procs::kill(&mut child);
+        let _ = child.wait();
+        return None;
+    };
+    // Its output, no more than one byte past the most taken (that byte says it was too
+    // much); its account of itself read to its end, only its start kept.
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    crate::pool::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take(MAX_PCM_BYTES as u64 + 1).read_to_end(&mut bytes);
+        let _ = out_tx.send(bytes);
+    });
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    crate::pool::spawn(move || {
+        let (mut kept, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..n.min(room)]);
+        }
+        let _ = err_tx.send(kept);
+    });
+    let stop = |child: &mut std::process::Child, why: &str| {
+        crate::procs::kill(child);
+        let _ = child.wait();
+        crate::trace(&format!("analyze: stopped reading {}: {why}", path.display()));
+        None
+    };
+    let begun = std::time::Instant::now();
+    let mut bytes: Option<Vec<u8>> = None;
+    let status = loop {
+        if bytes.is_none() {
+            bytes = out_rx.try_recv().ok();
+        }
+        if bytes.as_ref().is_some_and(|b| b.len() > MAX_PCM_BYTES) {
+            return stop(&mut child, "it gave more sound than asked for");
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return stop(&mut child, &e.to_string()),
+        }
+        if begun.elapsed() > DECODE_WITHIN {
+            return stop(&mut child, "it took too long");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    // (Ended: its pipes close with it, unless something it started still holds them.)
+    let bytes = match bytes {
+        Some(b) => b,
+        None => out_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_default(),
+    };
+    let stderr = String::from_utf8_lossy(&err_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_default()).into_owned();
+    if !status.success() {
+        crate::trace(&format!("analyze: ffmpeg could not read {}: {}", path.display(), stderr.lines().last().unwrap_or_default()));
+        return None;
+    }
+    if bytes.len() > MAX_PCM_BYTES {
+        return None;
+    }
+    let pcm = bytes.chunks_exact(4).map(|c| sample(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect();
+    Some((pcm, duration_of(&stderr)))
 }
 
 /// Reads the song in `path` (`length_hint_ms` long, where known: else as ffmpeg reads
-/// it). Only its edges are decoded, one after the other, each let go of once read.
+/// it). Only its edges are decoded, one after the other, each let go of once read; a
+/// song shorter than the intro read is read once, as both its edges.
 pub fn analyze_file(path: &Path, length_hint_ms: Option<u32>) -> Option<TrackAnalysis> {
-    let (intro, read_len) = decode(path, &["-t", &INTRO_SECS.to_string()])?;
+    let (intro, read_len) = decode(path, &[], INTRO_SECS)?;
     if intro.is_empty() {
         return None;
     }
     let intro_ms = ms(intro.len() as f64);
     let ie = Edge::of(&intro, 0.0);
     drop(intro);
-    let (outro, _) = decode(path, &["-sseof", &format!("-{OUTRO_SECS}")])?;
+    // (Shorter than the intro read: all of it was decoded, and its length is that.)
+    if intro_ms < (INTRO_SECS * 1000) as f64 - 100.0 {
+        return analyze(&ie, &ie, intro_ms.round() as u32);
+    }
+    let (outro, _) = decode(path, &["-sseof", &format!("-{OUTRO_SECS}")], OUTRO_SECS + 1)?;
+    if outro.is_empty() {
+        return None;
+    }
     let outro_ms = ms(outro.len() as f64);
-    // (Shorter than the intro read: its length is what was decoded.)
-    let length = if intro_ms < (INTRO_SECS * 1000) as f64 - 100.0 {
-        intro_ms.round() as u32
-    } else {
-        length_hint_ms.filter(|l| *l > 0).or(read_len)?.max(outro_ms.round() as u32)
-    };
+    let length = length_hint_ms.filter(|l| *l > 0).or(read_len)?.max(outro_ms.round() as u32);
     let oe = Edge::of(&outro, (length as f64 - outro_ms).max(0.0));
     drop(outro);
     analyze(&ie, &oe, length)
@@ -1452,5 +1538,54 @@ mod tests {
         let err = "Input #0, ogg, from 'x.opus':\n  Duration: 00:03:21.45, start: 0.000000, bitrate: 128 kb/s\n";
         assert_eq!(duration_of(err), Some(201_450));
         assert_eq!(duration_of("nothing"), None);
+        assert_eq!(duration_of("  Duration: 00:00:00.00, start: 0"), None);
+        assert_eq!(duration_of("  Duration: -00:00:05.00, start: 0"), None);
+        assert_eq!(duration_of("  Duration: NaN:00:05.00, start: 0"), None);
+        assert_eq!(duration_of("  Duration: N/A, start: 0"), None);
+    }
+
+    /// Every number in a reading is a number, and it comes back from its file as it went.
+    fn round_trips(a: &TrackAnalysis) {
+        let floats = [a.body_rms, a.bpm.unwrap_or(0.0), a.bpm_conf, a.bar_conf, a.outro_bass, a.intro_bass, a.outro_energy, a.intro_energy, a.key_conf];
+        assert!(floats.iter().all(|f| f.is_finite()), "{a:?}");
+        let json = serde_json::to_string(a).unwrap();
+        assert!(!json.contains("null"), "{json}");
+        assert_eq!(&serde_json::from_str::<TrackAnalysis>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn broken_samples_never_reach_the_reading() {
+        let mut pcm = Song::new(124.0).render();
+        let n = pcm.len();
+        // (A few hundred, here and there: spread out evenly they would be a beat of their own.)
+        let mut at = 12_345usize;
+        for i in 0..400 {
+            at = (at * 1_103_515_245 + 12_345) % n;
+            pcm[at] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e30][i % 4];
+        }
+        let intro = &pcm[..samples((INTRO_SECS * 1000) as f64) as usize];
+        let outro = &pcm[n - samples((OUTRO_SECS * 1000) as f64) as usize..];
+        let a = analyze_edges(intro, outro, ms(n as f64).round() as u32).expect("read");
+        round_trips(&a);
+        assert!(near(a.bpm.unwrap() as f64, 124.0, 1.0), "{a:?}");
+        // All of it broken: nothing to read, rather than a reading of nonsense.
+        let broken = vec![f32::NAN; samples(40_000.0) as usize];
+        assert_eq!(analyze_edges(&broken, &broken, 40_000), None);
+    }
+
+    #[test]
+    fn a_song_shorter_than_the_intro_read_is_read_once() {
+        let mut song = Song::new(124.0);
+        song.length_ms = 20_000.0;
+        let pcm = song.render();
+        // (As `analyze_file` reads it: one edge, both ends.)
+        let ie = Edge::of(&pcm, 0.0);
+        let a = analyze(&ie, &ie, ms(pcm.len() as f64).round() as u32).expect("read");
+        round_trips(&a);
+        assert_eq!(a.length_ms, 20_000);
+        assert!(near(a.bpm.unwrap() as f64, 124.0, 1.0), "{a:?}");
+        assert!(near(a.intro_beat_ms.unwrap() as f64, song.first_beat(), 12.0), "{a:?}");
+        assert!(near(a.outro_beat_ms.unwrap() as f64, song.last_downbeat(), 12.0), "{a:?}");
+        assert!(a.trim_in_ms < a.length_ms && a.trim_out_ms < a.length_ms);
     }
 }
