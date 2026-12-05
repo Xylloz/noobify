@@ -475,6 +475,7 @@ impl Tab {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Row {
     Normalize,
+    Crossfade,
     Autoplay,
     Equalizer,
     Lyrics,
@@ -548,8 +549,9 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 50] = [
+static ROWS: [Entry; 51] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
+    e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
@@ -937,6 +939,11 @@ fn level_chip(level: config::Level) -> usize {
 }
 
 /// What Volume normalization says at each level.
+/// What the Crossfade slider shows at `secs`.
+fn crossfade_label(secs: u8) -> String {
+    if secs == 0 { "Off".into() } else { format!("{secs} s") }
+}
+
 fn normalize_about(level: config::Level) -> &'static str {
     match level {
         config::Level::Off => "Each song plays as loud as it was made.",
@@ -1389,7 +1396,7 @@ impl App {
     }
 
     fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if f.any(&[Row::Normalize, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
+        if f.any(&[Row::Normalize, Row::Crossfade, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
             card(ui, |ui| self.playback_card(ui, ctx, cfg, f));
         }
     }
@@ -1405,6 +1412,20 @@ impl App {
                 youtube::set_levelling(level);
                 config::update(|c| c.set_level(level));
             }
+        }
+        // Off, or how many seconds each song blends into the next (see `player::crossfade_for`).
+        if f.shows(Row::Crossfade) {
+            let e = entry(Row::Crossfade);
+            row(ui, e.title, e.about, |ui| {
+                let mut secs = (crate::player::crossfade_ms() / 1000) as u8;
+                let slider = ui.add(egui::Slider::new(&mut secs, 0..=crate::player::CROSSFADE_MAX_SECS).custom_formatter(|v, _| crossfade_label(v as u8)));
+                if slider.changed() {
+                    crate::player::set_crossfade(secs);
+                }
+                if slider.drag_stopped() || slider.lost_focus() {
+                    config::update(|c| c.crossfade_secs = secs);
+                }
+            });
         }
         if f.shows(Row::Autoplay) {
             let e = entry(Row::Autoplay);
@@ -2830,6 +2851,23 @@ mod tests {
         for deep in [Row::AudioDelay, Row::VizUnfocused, Row::Experimental, Row::Older, Row::OwnSpotify, Row::Discogs, Row::AppData] {
             assert_eq!(on(deep), (Tab::Updates, true));
         }
+    }
+
+    /// Crossfade sits on Playback right after normalization, found by its own name and
+    /// by the words people use for it; its slider says Off at 0, else the seconds.
+    #[test]
+    fn crossfade_is_found_on_playback_after_normalization() {
+        assert_eq!((entry(Row::Crossfade).tab, entry(Row::Crossfade).advanced), (Tab::Playback, false));
+        let at = |row: Row| ROWS.iter().position(|e| e.row == row).unwrap();
+        assert_eq!(at(Row::Crossfade), at(Row::Normalize) + 1);
+        for query in ["crossfade", "Crossfade", "fade", "blend", "transition", "overlap", "repeat"] {
+            assert!(matching(query).contains(&Row::Crossfade), "{query:?} doesn't find Crossfade: {:?}", matching(query));
+        }
+        let found = Filter::new("crossfade", &all());
+        assert!(found.searching && found.shows(Row::Crossfade) && found.in_tab(Tab::Playback));
+        assert_eq!(crossfade_label(0), "Off");
+        assert_eq!(crossfade_label(1), "1 s");
+        assert_eq!(crossfade_label(12), "12 s");
     }
 
     #[test]

@@ -1941,6 +1941,18 @@ fn highlight(ui: &mut Ui, label: &str, play: Option<&Play>, name: &str, line: &s
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// Whether a song `dur_ms` long, heard for `heard_ms`, that starts over has come round
+/// on Repeat one: heard nine tenths of it, or (blended into itself over the crossfade
+/// asked for, `crossfade_ms`, never more than a third of it: see
+/// `player::effective_crossfade_ms`) all but that and a moment more.
+pub(crate) fn came_round(heard_ms: u32, dur_ms: u32, crossfade_ms: u32) -> bool {
+    if dur_ms == 0 {
+        return false;
+    }
+    let blended = dur_ms.saturating_sub(crossfade_ms.min(dur_ms / 3) + 2_000);
+    heard_ms >= (dur_ms * 9 / 10).min(if crossfade_ms > 0 { blended } else { u32::MAX })
+}
+
 impl App {
     /// Opens the page of an artist or album clicked in the rankings, looked up by name
     /// in the background as a song's artist link is (see `crate::artist_named`); a
@@ -1999,8 +2011,9 @@ impl App {
                     crate::genres::heard(&h.track, (h.ms / 1000) as u64, Some(pos));
                 }
             }
-            // On repeat, the song starting over is a listen of its own.
-            let again = moved < -5000 && pos < 5000 && h.track.duration_ms > 0 && h.ms >= h.track.duration_ms * 9 / 10;
+            // On repeat, the song starting over is a listen of its own (blended into
+            // itself, a crossfade's length before its end).
+            let again = moved < -5000 && pos < 5000 && came_round(h.ms, h.track.duration_ms, crate::player::crossfade_ms());
             (h.pos, h.seen) = (pos, now);
             if !again {
                 return;
@@ -2425,6 +2438,24 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Repeat one, a song that blended into itself a crossfade before its end still
+    /// came round (a listen of its own, scrobbled); one jumped back to early didn't.
+    #[test]
+    fn a_song_blended_into_itself_on_repeat_one_is_a_listen_of_its_own() {
+        // 60 s, a 12 s crossfade: it starts over 12 s before its end, 48 s heard.
+        assert!(came_round(48_000, 60_000, 12_000));
+        assert!(!came_round(48_000, 60_000, 0), "without a crossfade, nine tenths are needed");
+        assert!(came_round(54_000, 60_000, 0));
+        // A long song: the crossfade asked for, less a moment.
+        assert!(came_round(190_000, 200_000, 8_000));
+        // Never for a jump back from early on, crossfade or not.
+        assert!(!came_round(20_000, 60_000, 12_000));
+        assert!(!came_round(100_000, 200_000, 12_000));
+        // (A third of it at most, as the blend itself is.)
+        assert!(!came_round(10_000, 30_000, 12_000));
+        assert!(!came_round(5_000, 0, 12_000), "a song of no known length");
+    }
 
     fn listen(uri: &str, name: &str, artist: &str, credit: &str) -> Play {
         Play { uri: uri.into(), name: name.into(), artist: artist.into(), credit: credit.into(), ..Default::default() }

@@ -220,28 +220,248 @@ fn held<T: cpal::SizedSample + cpal::FromSample<f32>>(hooks: fault::Hooks, out: 
     true
 }
 
+/// How two songs trade places over a crossfade (see `TransitionSpec`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FadeCurve {
+    /// A quarter of a cosine out and a quarter of a sine in: the two gains' squares
+    /// always add up to one, so the blend keeps the loudness of either song (no dip of
+    /// 3 dB halfway, as straight lines give), and each starts and ends flat (no click).
+    #[default]
+    EqualPower,
+}
+
+impl FadeCurve {
+    /// The (outgoing, incoming) gains at `t` through the fade (0: its start, 1: its end).
+    pub fn gains(self, t: f32) -> (f32, f32) {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            FadeCurve::EqualPower => {
+                let a = t * std::f32::consts::FRAC_PI_2;
+                (a.cos().max(0.0), a.sin().max(0.0))
+            }
+        }
+    }
+}
+
+/// How one song gives way to the next: how long the two sound together, and along
+/// which curve (see `Deck::claim`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionSpec {
+    pub fade_secs: f32,
+    pub curve: FadeCurve,
+}
+
+impl TransitionSpec {
+    /// The listener's crossfade of `ms`, as songs blend into the next.
+    pub fn crossfade(ms: u32) -> Self {
+        Self { fade_secs: ms as f32 / 1000.0, curve: FadeCurve::EqualPower }
+    }
+
+    /// The fade's length in frames at `rate`.
+    fn frames(&self, rate: u32) -> u64 {
+        (self.fade_secs.max(0.0) as f64 * rate as f64).round() as u64
+    }
+}
+
+/// Frames of sound let go of at once (a skip, a seek) that still play, fading out,
+/// and frames of the sound after a cut that fade in: about 5 ms, so a cut never clicks.
+const RAMP: usize = 256;
+
+/// The song giving way in a crossfade: what it still has queued, and how far through
+/// its fade it is.
+struct FadingDeck {
+    id: u64,
+    queue: VecDeque<f32>,
+    /// Its song has come to its end: once its queue is empty it is over, fade or not.
+    done: bool,
+    fade_pos: u64,
+    fade_total: u64,
+    curve: FadeCurve,
+}
+
+impl FadingDeck {
+    fn gain(&self) -> f32 {
+        self.curve.gains(self.fade_pos as f32 / self.fade_total.max(1) as f32).0
+    }
+}
+
+/// The two decks the speakers play from: the song playing (`primary`), and the one
+/// it took over from while that fades out (`fading`).
+struct Decks {
+    /// The deck playing (0: none).
+    primary_id: u64,
+    /// Its stereo samples waiting to be played, left then right.
+    primary: VecDeque<f32>,
+    /// The primary's rise over a crossfade: where it is, how long, along what. `None`
+    /// for a song started, sought or let go on as usual.
+    primary_fade: Option<(u64, u64, FadeCurve)>,
+    fading: Option<FadingDeck>,
+    /// The deck last made to fade out: it says so when it finds itself over.
+    last_faded: u64,
+    /// Sound let go of at once, faded out already, played over what comes.
+    tail: VecDeque<f32>,
+    /// How far the primary's fade-in after a cut has got (`RAMP`: all the way).
+    ramp: usize,
+}
+
+impl Decks {
+    fn new() -> Self {
+        Self { primary_id: 0, primary: VecDeque::new(), primary_fade: None, fading: None, last_faded: 0, tail: VecDeque::new(), ramp: RAMP }
+    }
+
+    /// The primary's gain over its rise (1 when not rising).
+    fn rise(&self) -> f32 {
+        self.primary_fade.map_or(1.0, |(pos, total, curve)| curve.gains(pos as f32 / total.max(1) as f32).1)
+    }
+
+    /// Fades the first `RAMP` frames of `queue` out (from `gain`) into `tail`, under
+    /// what is there already, and drops the rest.
+    fn let_go(tail: &mut VecDeque<f32>, queue: &mut VecDeque<f32>, gain: f32) {
+        let frames = (queue.len() / 2).min(RAMP);
+        for i in 0..frames {
+            let g = gain * (1.0 - (i + 1) as f32 / frames as f32);
+            let (l, r) = (queue[2 * i] * g, queue[2 * i + 1] * g);
+            if tail.len() >= 2 * i + 2 {
+                tail[2 * i] += l;
+                tail[2 * i + 1] += r;
+            } else {
+                tail.push_back(l);
+                tail.push_back(r);
+            }
+        }
+        queue.clear();
+    }
+
+    /// Lets the primary go (faded out), and the next sound queued fades in.
+    fn drop_primary(&mut self) {
+        let gain = self.rise();
+        Self::let_go(&mut self.tail, &mut self.primary, gain);
+        self.primary_fade = None;
+        self.ramp = 0;
+    }
+
+    /// Lets the fading deck go at once (faded out).
+    fn drop_fading(&mut self) {
+        if let Some(mut f) = self.fading.take() {
+            let gain = f.gain();
+            Self::let_go(&mut self.tail, &mut f.queue, gain);
+        }
+    }
+
+    /// Both decks let go of (a seek, a skip): faded out in a moment, never cut.
+    fn clear(&mut self) {
+        self.drop_primary();
+        self.drop_fading();
+    }
+
+    /// Deck `id` takes over as the one playing. With a fade (`frames` long, along
+    /// `curve`), the one playing now fades out under it as it rises; without one (or
+    /// with nothing playing), whatever was playing is let go of.
+    fn claim(&mut self, id: u64, fade: Option<(u64, FadeCurve)>) {
+        match fade.filter(|(frames, _)| *frames > 0 && self.primary_id != 0) {
+            Some((total, curve)) => {
+                self.drop_fading();
+                let queue = std::mem::take(&mut self.primary);
+                self.fading = Some(FadingDeck { id: self.primary_id, queue, done: false, fade_pos: 0, fade_total: total, curve });
+                self.last_faded = self.primary_id;
+                self.primary_fade = Some((0, total, curve));
+                self.ramp = RAMP;
+            }
+            None => self.clear(),
+        }
+        self.primary_id = id;
+    }
+
+    /// The queue deck `id` writes to, if it still plays.
+    fn queue_of(&mut self, id: u64) -> Option<&mut VecDeque<f32>> {
+        if self.primary_id == id {
+            return Some(&mut self.primary);
+        }
+        self.fading.as_mut().filter(|f| f.id == id).map(|f| &mut f.queue)
+    }
+
+    /// The next stereo frame: the primary (risen as far as it has got), the fading
+    /// deck under it, and what was let go of. Where the two decks overlap, the sum's
+    /// peaks are rounded off (`eq::soft`), coming in smoothly as the overlap begins,
+    /// so two loud songs never clip, and one alone is left exactly as it is.
+    fn frame(&mut self, primary: &mut fault::Pace, fading: &mut fault::Pace) -> (f32, f32) {
+        let had = !self.primary.is_empty();
+        let (mut l, mut r) = primary.frame(&mut self.primary);
+        let mut g = self.rise();
+        if let Some((pos, total, _)) = self.primary_fade.as_mut() {
+            *pos += 1;
+            if *pos >= *total {
+                self.primary_fade = None;
+            }
+        }
+        if self.ramp < RAMP {
+            self.ramp += had as usize;
+            g *= self.ramp as f32 / RAMP as f32;
+        }
+        (l, r) = (l * g, r * g);
+        let mut overlap = 0.0;
+        if let Some(f) = self.fading.as_mut() {
+            let (out, rise) = f.curve.gains(f.fade_pos as f32 / f.fade_total.max(1) as f32);
+            let (fl, fr) = fading.frame(&mut f.queue);
+            (l, r) = (l + fl * out, r + fr * out);
+            // (Fully rounded off once the two gains add up to a little over one: two
+            // songs each within full scale then stay within it, see `soft`.)
+            overlap = ((out + rise - 1.0) / 0.02).clamp(0.0, 1.0);
+            f.fade_pos += 1;
+            if f.fade_pos >= f.fade_total || (f.done && f.queue.is_empty()) {
+                self.fading = None;
+            }
+        }
+        if self.tail.len() >= 2 {
+            l += self.tail.pop_front().unwrap_or(0.0);
+            r += self.tail.pop_front().unwrap_or(0.0);
+        }
+        if overlap > 0.0 {
+            l += (crate::eq::soft(l) - l) * overlap;
+            r += (crate::eq::soft(r) - r) * overlap;
+        }
+        (l, r)
+    }
+}
+
+/// One frame of the speakers' callback: the gain glides a step towards `target`, and
+/// both decks give their next frame, summed (see `Decks::frame`). None while paused and
+/// faded out: both are held where they are, their fades too, until played on.
+fn tick(decks: &mut Decks, paused: bool, gain: &mut f32, target: f32, primary: &mut fault::Pace, fading: &mut fault::Pace) -> Option<(f32, f32)> {
+    *gain += (target - *gain) * 0.002;
+    if paused && *gain < 0.0005 {
+        return None;
+    }
+    Some(decks.frame(primary, fading))
+}
+
 struct Shared {
-    /// Stereo samples waiting to be played, left then right.
-    queue: Mutex<VecDeque<f32>>,
+    decks: Mutex<Decks>,
     paused: AtomicBool,
     /// Set when the device goes away (unplugged, or the default device changed).
     broken: AtomicBool,
     /// Bits of an `f32` between 0 and 1.
     volume: Arc<AtomicU32>,
-    /// Frames the device asked for while playing and the queue had none, once sound
-    /// had begun: the sound broke up (`dry_ms`).
+    /// Frames the device asked for while playing and the primary deck had none, once
+    /// sound had begun: the sound broke up (`dry_ms`).
     dry: AtomicU64,
     begun: AtomicBool,
 }
 
-pub struct Output {
+/// The speakers, open: one stream for every song played through them, kept open while
+/// any deck plays (see `Deck`), so one song can blend into the next. (cpal's stream
+/// can't leave the thread that opened it: it is held by a thread of its own, which
+/// lets it go as this is dropped.)
+struct Output {
     shared: Arc<Shared>,
     /// Samples per second the device runs at; decode to exactly this.
-    pub rate: u32,
-    /// How many samples the queue may hold: about a fifth of a second.
+    rate: u32,
+    /// How many samples a deck's queue may hold: about a fifth of a second.
     room: usize,
-    watch: Watch,
-    _stream: cpal::Stream,
+    watch: Mutex<Watch>,
+    /// Dropped, the thread holding the stream lets it go.
+    close: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Some speakers, told apart by Windows' own id for them. (Not by name: two can share
@@ -424,20 +644,45 @@ pub fn device_rate() -> Option<u32> {
 
 impl Output {
     /// Opens the device to play through (see `output_device`), falling back to
-    /// Windows' default if the one picked won't open.
-    pub fn open(volume: Arc<AtomicU32>) -> Result<Self, String> {
-        open_on(|device| Self::open_device(volume.clone(), device))
+    /// Windows' default if the one picked won't open: on a thread of its own, which
+    /// holds the stream until this is dropped.
+    fn open(volume: Arc<AtomicU32>) -> Result<Self, String> {
+        let (said, told) = std::sync::mpsc::channel();
+        let (close, closed) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::Builder::new()
+            .name("speakers".into())
+            .spawn(move || match open_on(|device| Self::open_device(volume.clone(), device)) {
+                Ok((stream, opened)) => {
+                    let _ = said.send(Ok(opened));
+                    // (Until `close` is dropped.)
+                    let _ = closed.recv();
+                    drop(stream);
+                }
+                Err(e) => {
+                    let _ = said.send(Err(e));
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let opened = told.recv().map_err(|_| "The speakers couldn't be opened".to_owned()).and_then(|got| got);
+        match opened {
+            Ok((shared, rate, watch)) => Ok(Self { shared, rate, room: rate as usize * 2 / 5, watch: Mutex::new(watch), close: Some(close), holder: Some(holder) }),
+            Err(e) => {
+                let _ = holder.join();
+                Err(e)
+            }
+        }
     }
 
-    fn open_device(volume: Arc<AtomicU32>, device: cpal::Device) -> Result<Self, String> {
+    #[allow(clippy::type_complexity)]
+    fn open_device(volume: Arc<AtomicU32>, device: cpal::Device) -> Result<(cpal::Stream, (Arc<Shared>, u32, Watch)), String> {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
         let watch = Watch::new(Some(Speakers::Device(device.clone())));
         // (The device's own rate, but for a test's `device-switch`: see `fault`.)
         let hooks = watch.hooks;
         let rate = hooks.rate(config.sample_rate().0);
-        let pace = hooks.pace(config.sample_rate().0);
-        let shared = Arc::new(Shared { queue: Mutex::new(VecDeque::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
+        let paces = (hooks.pace(config.sample_rate().0), hooks.pace(config.sample_rate().0));
+        let shared = Arc::new(Shared { decks: Mutex::new(Decks::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
         let (fill, fail) = (shared.clone(), shared.clone());
         let on_error = move |_| fail.broken.store(true, Ordering::Relaxed);
         // One callback for every sample format: it produces floats, `convert` fits them.
@@ -448,7 +693,7 @@ impl Output {
             shared: Arc<Shared>,
             on_error: impl FnMut(cpal::StreamError) + Send + 'static,
             hooks: fault::Hooks,
-            mut pace: fault::Pace,
+            (mut pace, mut fading_pace): (fault::Pace, fault::Pace),
         ) -> Result<cpal::Stream, cpal::BuildStreamError> {
             // The gain glides to the volume setting, so moving the slider never clicks.
             let mut gain = 0.0f32;
@@ -466,28 +711,29 @@ impl Output {
                         return;
                     }
                     let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
+                    let paused = shared.paused.load(Ordering::Relaxed);
                     // (A test run plays everything, but silently.)
-                    let target = if shared.paused.load(Ordering::Relaxed) || silent() { 0.0 } else { crate::player::loudness(v) };
+                    let target = if paused || silent() { 0.0 } else { crate::player::loudness(v) };
                     eq.sync(rate);
-                    let mut queue = shared.queue.locked();
+                    let mut decks = shared.decks.locked();
                     let (mut dry, begun) = (0, shared.begun.load(Ordering::Relaxed));
-                    if !queue.is_empty() {
+                    if !decks.primary.is_empty() {
                         crate::speed::sounding();
                     }
                     for frame in out.chunks_mut(channels) {
-                        gain += (target - gain) * 0.002;
-                        let (l, r) = if shared.paused.load(Ordering::Relaxed) && gain < 0.0005 {
-                            (0.0, 0.0) // paused and faded out: hold the queue as it is
-                        } else {
-                            dry += (begun && queue.is_empty() && !shared.paused.load(Ordering::Relaxed)) as u64;
-                            let (l, r) = pace.frame(&mut queue);
-                            let (l, r) = eq.run(l, r);
-                            heard.push((l + r) * 0.5); // for the visualiser, before the volume
-                            (l * gain, r * gain)
+                        let (l, r) = match tick(&mut decks, paused, &mut gain, target, &mut pace, &mut fading_pace) {
+                            // The equaliser and the visualiser, then the volume, as for one song.
+                            Some((l, r)) => {
+                                dry += (begun && decks.primary.is_empty() && !paused) as u64;
+                                let (l, r) = eq.run(l, r);
+                                heard.push((l + r) * 0.5); // for the visualiser, before the volume
+                                (l * gain, r * gain)
+                            }
+                            None => (0.0, 0.0),
                         };
                         place(frame, l, r);
                     }
-                    drop(queue);
+                    drop(decks);
                     if dry > 0 {
                         shared.dry.fetch_add(dry, Ordering::Relaxed);
                     }
@@ -499,30 +745,100 @@ impl Output {
         }
         let stream_config: cpal::StreamConfig = config.clone().into();
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fill, on_error, hooks, pace),
-            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fill, on_error, hooks, pace),
-            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fill, on_error, hooks, pace),
-            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fill, on_error, hooks, pace),
+            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fill, on_error, hooks, paces),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fill, on_error, hooks, paces),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fill, on_error, hooks, paces),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fill, on_error, hooks, paces),
             other => return Err(format!("Unsupported audio format {other:?}")),
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
         fault::opened("output", rate);
-        Ok(Self { shared, rate, room: rate as usize * 2 / 5, watch, _stream: stream })
+        Ok((stream, (shared, rate, watch)))
+    }
+
+    fn broken(&self) -> bool {
+        self.shared.broken.load(Ordering::Relaxed)
+    }
+
+    /// Counts the speakers as gone once Windows plays through others (looked at about
+    /// once a second), so they are opened again just as after a stream error.
+    fn watch(&self) {
+        if self.watch.locked().moved(default_speakers) {
+            crate::trace("audio: the default speakers changed");
+            self.shared.broken.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Output {
+    /// The stream is let go of, and the speakers with it, before this returns.
+    fn drop(&mut self) {
+        drop(self.close.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
+}
+
+/// The speakers open now, if any deck still plays through them (see `Deck`): opened by
+/// the first deck to claim them, let go of with the last.
+static MIXER: Mutex<std::sync::Weak<Output>> = Mutex::new(std::sync::Weak::new());
+
+/// How many decks were claimed: each has the next number.
+static DECKS: AtomicU64 = AtomicU64::new(0);
+
+/// One song's place in the speakers (see `Decks`): what it writes is heard while it is
+/// the one playing, or the one fading out under the next. Taken over by another (a
+/// song started, or the sound of the same song switched), it is let go of.
+pub struct Deck {
+    out: Arc<Output>,
+    id: u64,
+    /// Samples per second the speakers run at; decode to exactly this.
+    pub rate: u32,
+}
+
+impl Deck {
+    /// Takes over the speakers (opening them, if none are open or those are gone) as
+    /// the song playing. With `fade`, the song playing until now fades out under this
+    /// one as it rises (see `Decks::claim`); without, it is let go of at once.
+    pub fn claim(volume: &Arc<AtomicU32>, fade: Option<TransitionSpec>) -> Result<Deck, String> {
+        let id = DECKS.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut mixer = MIXER.locked();
+        let out = match mixer.upgrade().filter(|out| !out.broken()) {
+            Some(out) => out,
+            None => {
+                let out = Arc::new(Output::open(volume.clone())?);
+                *mixer = Arc::downgrade(&out);
+                out
+            }
+        };
+        Ok(Self::take(out, id, fade))
+    }
+
+    /// Deck `id` takes over `out` (see `claim`).
+    fn take(out: Arc<Output>, id: u64, fade: Option<TransitionSpec>) -> Deck {
+        out.shared.decks.locked().claim(id, fade.map(|f| (f.frames(out.rate), f.curve)));
+        out.shared.begun.store(false, Ordering::Relaxed);
+        Deck { rate: out.rate, out, id }
     }
 
     /// Queues stereo samples, waiting while the queue is full. Returns false if the
-    /// device went away or `give_up` said to stop waiting.
+    /// device went away, this deck plays no more, or `give_up` said to stop waiting.
     pub fn write(&self, samples: &[f32], give_up: impl Fn() -> bool) -> bool {
         loop {
             if self.broken() {
                 return false;
             }
             {
-                let mut queue = self.shared.queue.locked();
-                if queue.len() < self.room {
+                let mut decks = self.out.shared.decks.locked();
+                let primary = decks.primary_id == self.id;
+                let Some(queue) = decks.queue_of(self.id) else { return false };
+                if queue.len() < self.out.room {
                     queue.extend(samples.iter().copied());
-                    self.shared.begun.store(true, Ordering::Relaxed);
+                    if primary {
+                        self.out.shared.begun.store(true, Ordering::Relaxed);
+                    }
                     return true;
                 }
             }
@@ -535,48 +851,112 @@ impl Output {
 
     /// Frames queued but not yet heard.
     pub fn waiting(&self) -> u64 {
-        (self.shared.queue.locked().len() / 2) as u64
+        self.out.shared.decks.locked().queue_of(self.id).map_or(0, |q| (q.len() / 2) as u64)
     }
 
-    /// Drops what is queued, so a seek or skip is heard at once. (The silence until
-    /// the sound from there comes is not the sound breaking up.)
+    fn primary(&self) -> bool {
+        self.out.shared.decks.locked().primary_id == self.id
+    }
+
+    /// Whether this deck plays no more: faded out all the way, or taken over from.
+    pub fn gone(&self) -> bool {
+        let mut decks = self.out.shared.decks.locked();
+        decks.queue_of(self.id).is_none()
+    }
+
+    /// Whether this deck was made to fade out under the next song (it may be over).
+    pub fn faded(&self) -> bool {
+        self.out.shared.decks.locked().last_faded == self.id
+    }
+
+    /// Drops what is queued, so a seek or skip is heard at once (the deck fading out
+    /// under this one too). (The silence until the sound from there comes is not the
+    /// sound breaking up.)
     pub fn clear(&self) {
-        self.shared.queue.locked().clear();
-        self.shared.begun.store(false, Ordering::Relaxed);
-        crate::speed::cleared();
+        let mut decks = self.out.shared.decks.locked();
+        if decks.primary_id == self.id {
+            decks.clear();
+            drop(decks);
+            self.out.shared.begun.store(false, Ordering::Relaxed);
+            crate::speed::cleared();
+        } else if decks.fading.as_ref().is_some_and(|f| f.id == self.id) {
+            decks.drop_fading();
+        }
     }
 
     /// How long, in all, the sound has broken up since the speakers opened (ms): the
     /// device asked for more while nothing was queued, as when what feeds it stalled.
     pub fn dry_ms(&self) -> u64 {
-        self.shared.dry.load(Ordering::Relaxed) * 1000 / self.rate as u64
+        self.out.shared.dry.load(Ordering::Relaxed) * 1000 / self.out.rate as u64
     }
 
+    /// Pauses (or plays on) both decks together; only the song playing can.
     pub fn pause(&self, on: bool) {
-        self.shared.paused.store(on, Ordering::Relaxed);
+        if self.primary() {
+            self.out.shared.paused.store(on, Ordering::Relaxed);
+        }
     }
 
     pub fn broken(&self) -> bool {
-        self.shared.broken.load(Ordering::Relaxed)
+        self.out.broken()
     }
 
-    /// Counts the speakers as gone once Windows plays through others (looked at about
-    /// once a second), so they are opened again just as after a stream error.
+    /// See `Output::watch`.
     pub fn watch(&self) {
-        if self.watch.moved(default_speakers) {
-            crate::trace("audio: the default speakers changed");
-            self.shared.broken.store(true, Ordering::Relaxed);
-        }
+        self.out.watch();
     }
 
-    /// Lets the last queued sound play out, for a song that reached its end.
+    /// Lets the last queued sound play out, for a song that reached its end. (Fading
+    /// out, it is over once that has played, however far its fade had got.)
     pub fn drain(&self, give_up: impl Fn() -> bool) {
-        while self.waiting() > 0 && !self.broken() && !give_up() {
+        if let Some(f) = self.out.shared.decks.locked().fading.as_mut().filter(|f| f.id == self.id) {
+            f.done = true;
+        }
+        while self.waiting() > 0 && !self.broken() && !self.gone() && !give_up() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+
+    /// The speakers went away while this was the song playing: they are opened again
+    /// (as found now) and it plays on, at their rate. False if another song has taken
+    /// them over since (it plays no more).
+    pub fn reopen(&mut self, volume: &Arc<AtomicU32>) -> Result<bool, String> {
+        let mut mixer = MIXER.locked();
+        let out = match mixer.upgrade().filter(|out| !out.broken()) {
+            Some(out) if Arc::ptr_eq(&out, &self.out) => out,
+            // Opened again by another deck since: this plays on through them, unless
+            // one plays through them already.
+            Some(out) if out.shared.decks.locked().primary_id != 0 => return Ok(false),
+            Some(out) => out,
+            None => {
+                let out = Arc::new(Output::open(volume.clone())?);
+                *mixer = Arc::downgrade(&out);
+                out
+            }
+        };
+        if !Arc::ptr_eq(&out, &self.out) {
+            out.shared.decks.locked().claim(self.id, None);
+            out.shared.begun.store(false, Ordering::Relaxed);
+            self.rate = out.rate;
+            self.out = out;
+        }
+        Ok(true)
+    }
 }
 
+impl Drop for Deck {
+    /// What it still has queued is let go of (faded out); the deck fading out under it
+    /// plays on. The last deck gone, the speakers are let go of.
+    fn drop(&mut self) {
+        let mut decks = self.out.shared.decks.locked();
+        if decks.primary_id == self.id {
+            decks.drop_primary();
+            decks.primary_id = 0;
+        } else if decks.fading.as_ref().is_some_and(|f| f.id == self.id) {
+            decks.drop_fading();
+        }
+    }
+}
 /// Hands the visualiser what a device's callback just played (and empties `heard`).
 fn show(from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32) {
     if !heard.is_empty() {
@@ -1387,5 +1767,202 @@ mod tests {
         assert!(!silenced(true, true));
         assert!(!silenced(false, false));
         assert!(!silenced(false, true));
+    }
+
+    // ---- The two decks (crossfade) ----
+
+    fn paces() -> (fault::Pace, fault::Pace) {
+        (fault::Hooks::now().pace(48_000), fault::Hooks::now().pace(48_000))
+    }
+
+    /// Speakers with no device behind them, for what the decks do (no stream: the
+    /// callback is `tick`, driven by the test).
+    fn speakers() -> Arc<Output> {
+        let shared = Arc::new(Shared { decks: Mutex::new(Decks::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume: Arc::new(AtomicU32::new(1f32.to_bits())), dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
+        Arc::new(Output { shared, rate: 48_000, room: 48_000 * 2 / 5, watch: Mutex::new(Watch::new(None)), close: None, holder: None })
+    }
+
+    fn deck(out: &Arc<Output>, id: u64, fade: Option<TransitionSpec>) -> Deck {
+        Deck::take(out.clone(), id, fade)
+    }
+
+    /// `frames` stereo frames of a steady level.
+    fn level(frames: usize, at: f32) -> Vec<f32> {
+        vec![at; frames * 2]
+    }
+
+    /// The equal-power curve keeps the blend's power whole all the way through (no dip
+    /// halfway), and starts and ends where the songs are, without a jump.
+    #[test]
+    fn an_equal_power_fade_keeps_its_power_and_never_jumps() {
+        let curve = FadeCurve::EqualPower;
+        assert_eq!(curve.gains(0.0), (1.0, 0.0));
+        let (out, rise) = curve.gains(1.0);
+        assert!(out.abs() < 1e-6 && (rise - 1.0).abs() < 1e-6);
+        let steps = 48_000;
+        let mut last = curve.gains(0.0);
+        for i in 0..=steps {
+            let (out, rise) = curve.gains(i as f32 / steps as f32);
+            assert!((out * out + rise * rise - 1.0).abs() < 1e-6, "power {} at {i}", out * out + rise * rise);
+            // (A step a frame never more than the slope of a quarter sine allows.)
+            assert!((out - last.0).abs() < 1e-4 && (rise - last.1).abs() < 1e-4, "a jump at {i}");
+            last = (out, rise);
+        }
+        // Flat where each song is alone: the outgoing at the start, the incoming at the end.
+        assert!(1.0 - curve.gains(0.001).0 < 1e-5 && 1.0 - curve.gains(0.999).1 < 1e-5);
+        // (Outside 0..1 it holds at its ends.)
+        assert_eq!(curve.gains(-1.0), curve.gains(0.0));
+        assert_eq!(curve.gains(2.0), curve.gains(1.0));
+        assert_eq!(TransitionSpec::crossfade(6_000).frames(48_000), 288_000);
+    }
+
+    /// Two songs at full scale blended never go past full scale: where they overlap,
+    /// the sum's peaks are rounded off; a song alone is left exactly as it is.
+    #[test]
+    fn two_loud_songs_blended_never_clip() {
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        let fade = TransitionSpec::crossfade(100); // 4800 frames
+        let wave = |n: usize, hz: f32| (0..n).flat_map(|i| { let x = (std::f32::consts::TAU * hz * i as f32 / 48_000.0).sin(); [x, x] }).collect::<Vec<f32>>();
+        out.shared.decks.locked().primary.extend(wave(6_000, 440.0));
+        let b = deck(&out, 2, Some(fade));
+        out.shared.decks.locked().primary.extend(wave(6_000, 554.0));
+        let (mut pa, mut pb) = paces();
+        let mut decks = out.shared.decks.locked();
+        let mut peak = 0.0f32;
+        for _ in 0..4_800 {
+            let (l, r) = decks.frame(&mut pa, &mut pb);
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        assert!(peak <= 1.0, "clipped at {peak}");
+        assert!(peak > 0.9, "rounded off too far ({peak})");
+        assert!(decks.fading.is_none(), "still fading after its fade");
+        // The song alone again: untouched.
+        let x = decks.primary[0];
+        assert_eq!(decks.frame(&mut pa, &mut pb).0, x);
+        drop(decks);
+        drop((a, b));
+    }
+
+    /// Paused (and faded out), both decks are held where they are, fades too; played
+    /// on, they carry on from there together.
+    #[test]
+    fn a_pause_holds_both_decks_together() {
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        assert!(a.write(&level(20_000, 0.5), || true));
+        let b = deck(&out, 2, Some(TransitionSpec::crossfade(1_000)));
+        assert!(b.write(&level(20_000, 0.5), || true));
+        assert!(a.faded() && !a.gone() && !b.gone());
+        let (mut pa, mut pb) = paces();
+        let mut decks = out.shared.decks.locked();
+        let mut gain = 1.0;
+        for _ in 0..100 {
+            assert!(tick(&mut decks, false, &mut gain, 1.0, &mut pa, &mut pb).is_some());
+        }
+        // Paused: the gain glides down, then nothing moves.
+        while tick(&mut decks, true, &mut gain, 0.0, &mut pa, &mut pb).is_some() {}
+        let held = (decks.primary.len(), decks.fading.as_ref().map(|f| (f.queue.len(), f.fade_pos)), decks.primary_fade);
+        for _ in 0..10_000 {
+            assert!(tick(&mut decks, true, &mut gain, 0.0, &mut pa, &mut pb).is_none());
+        }
+        assert_eq!((decks.primary.len(), decks.fading.as_ref().map(|f| (f.queue.len(), f.fade_pos)), decks.primary_fade), held, "a deck moved while paused");
+        // Played on: both move again, in step.
+        assert!(tick(&mut decks, false, &mut gain, 1.0, &mut pa, &mut pb).is_some());
+        assert_eq!(decks.primary.len(), held.0 - 2);
+        assert_eq!(decks.fading.as_ref().map(|f| f.fade_pos), held.1.map(|(_, at)| at + 1));
+        drop(decks);
+        drop((a, b));
+    }
+
+    /// A seek or skip (`clear`) lets go of both decks at once, faded out over a few ms
+    /// rather than cut, and the sound after it fades in.
+    #[test]
+    fn a_clear_lets_go_of_both_decks_without_a_click() {
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        assert!(a.write(&level(4_000, 0.8), || true));
+        let b = deck(&out, 2, Some(TransitionSpec::crossfade(1_000)));
+        assert!(b.write(&level(4_000, 0.8), || true));
+        let (mut pa, mut pb) = paces();
+        for _ in 0..1_000 {
+            out.shared.decks.locked().frame(&mut pa, &mut pb);
+        }
+        b.clear();
+        assert!(a.gone() && a.faded(), "the song fading out still plays");
+        assert_eq!((b.waiting(), a.waiting()), (0, 0));
+        let mut decks = out.shared.decks.locked();
+        assert!(decks.fading.is_none() && decks.primary_fade.is_none());
+        assert!(decks.tail.len() <= RAMP * 2);
+        // What was let go of fades down to nothing, a small step at a time.
+        let mut last = decks.frame(&mut pa, &mut pb).0;
+        while !decks.tail.is_empty() {
+            let (l, _) = decks.frame(&mut pa, &mut pb);
+            assert!((l - last).abs() < 0.02, "a click: {last} to {l}");
+            last = l;
+        }
+        assert!(last.abs() < 0.02);
+        // The sound after the cut rises from silence.
+        decks.primary.extend(level(RAMP * 2, 0.8));
+        let first = decks.frame(&mut pa, &mut pb).0;
+        assert!(first < 0.01, "the sound after a cut came in at {first}");
+        drop(decks);
+        // Written to once let go of, a deck takes nothing.
+        assert!(!a.write(&level(10, 0.5), || true));
+        drop((a, b));
+    }
+
+    /// The song fading out that comes to its end empties and is over, its fade or not,
+    /// while the song playing plays on without a break.
+    #[test]
+    fn a_song_fading_out_that_ends_drains_without_holding_the_next_up() {
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        assert!(a.write(&level(500, 0.3), || true));
+        let b = deck(&out, 2, Some(TransitionSpec::crossfade(1_000)));
+        assert!(b.write(&level(4_000, 0.3), || true));
+        out.shared.decks.locked().fading.as_mut().unwrap().done = true;
+        let (mut pa, mut pb) = paces();
+        for _ in 0..500 {
+            out.shared.decks.locked().frame(&mut pa, &mut pb);
+        }
+        assert!(a.gone() && a.faded(), "a song ended and emptied still fades");
+        assert!(!b.gone());
+        assert_eq!(b.waiting(), 3_500, "the song playing held up");
+        // Its fade-in goes on to the end.
+        assert!(out.shared.decks.locked().primary_fade.is_some());
+        a.drain(|| false);
+        drop((a, b));
+    }
+
+    /// A deck that takes over without a fade lets the one before go at once (it is
+    /// gone, not fading); one let go of (dropped) gives its place up, leaving the
+    /// deck fading under it alone.
+    #[test]
+    fn a_deck_taken_over_from_plays_no_more() {
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        assert!(a.write(&level(100, 0.3), || true));
+        let b = deck(&out, 2, None);
+        assert!(a.gone() && !a.faded());
+        assert!(!a.write(&level(10, 0.3), || true));
+        assert!(b.write(&level(100, 0.3), || true));
+        // B blended into by C, then C let go of: B fades on alone.
+        let c = deck(&out, 3, Some(TransitionSpec::crossfade(500)));
+        assert!(b.faded() && !b.gone());
+        drop(c);
+        assert!(!b.gone());
+        assert_eq!(out.shared.decks.locked().primary_id, 0);
+        // A fade into nothing (no song playing) is no fade.
+        drop(b);
+        let d = deck(&out, 4, Some(TransitionSpec::crossfade(500)));
+        assert!(out.shared.decks.locked().primary_fade.is_none() && out.shared.decks.locked().fading.is_none());
+        // Only the song playing pauses the speakers.
+        let e = deck(&out, 5, Some(TransitionSpec::crossfade(500)));
+        d.pause(true);
+        assert!(!out.shared.paused.load(Ordering::Relaxed));
+        e.pause(true);
+        assert!(out.shared.paused.load(Ordering::Relaxed));
+        drop((d, e));
     }
 }

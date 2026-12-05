@@ -104,7 +104,7 @@ impl Eq {
 /// Leaves a sample alone up to 0.8 of full scale and bends what is above towards 1,
 /// so a boosted peak is rounded off, not cut off.
 #[inline]
-fn soft(x: f32) -> f32 {
+pub(crate) fn soft(x: f32) -> f32 {
     const KNEE: f32 = 0.8;
     if x.abs() <= KNEE { x } else { x.signum() * (KNEE + (1.0 - KNEE) * ((x.abs() - KNEE) / (1.0 - KNEE)).tanh()) }
 }

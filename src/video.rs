@@ -1553,6 +1553,11 @@ pub fn known_picture_due(track: &Track) -> bool {
 /// off, or out of sight, nothing is fetched, and a song starts as soon as its sound.
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
+/// Whether the music video is on screen as songs start (see `WATCHING`).
+pub fn watching() -> bool {
+    WATCHING.load(Ordering::Relaxed)
+}
+
 pub fn set_watching(on: bool) {
     if WATCHING.swap(on, Ordering::Relaxed) && !on {
         READY.lock().unwrap().take();

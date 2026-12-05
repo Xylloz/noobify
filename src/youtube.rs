@@ -2237,6 +2237,16 @@ struct Ctl {
     decoder: Mutex<Option<Child>>,
     /// Staged to take over from the sound playing (see `play_staged`).
     staged: AtomicBool,
+    /// How it takes over the speakers once let go (see `Playback::crossfade_in`):
+    /// fading in over the song playing, or (`None`) at once.
+    fade: Mutex<Option<crate::output::TransitionSpec>>,
+    /// The song's audio, while it plays (not held by this, so a song skipped past is
+    /// still let go of: see `let_go`).
+    cache: Mutex<std::sync::Weak<Cache>>,
+    /// How long the song's whole file is (ms, read from it: see `Playback::probe`), 0
+    /// until known.
+    length_ms: AtomicU32,
+    probing: AtomicBool,
 }
 
 impl Ctl {
@@ -2264,6 +2274,44 @@ impl Playback {
     pub fn seek(&self, ms: u32) {
         *self.0.seek.lock().unwrap() = Some(ms);
         self.0.interrupt();
+    }
+
+    /// Lets a sound got ready by `play_crossfade` (or `play_staged`) go: it takes over
+    /// the speakers, rising over the song playing as that fades out (`fade`), or at once.
+    pub fn crossfade_in(&self, fade: Option<crate::output::TransitionSpec>) {
+        *self.0.fade.lock().unwrap() = fade;
+        self.0.paused.store(false, Ordering::Relaxed);
+    }
+
+    /// The song's audio, while it plays and all of it is here (see `play_crossfade`).
+    pub(crate) fn whole_cache(&self) -> Option<Arc<Cache>> {
+        self.0.cache.lock().unwrap().upgrade().filter(|c| c.done.load(Ordering::Relaxed) && c.whole.load(Ordering::Relaxed))
+    }
+
+    /// Whether all of the song's audio is here (so its real length can be read).
+    pub fn whole(&self) -> bool {
+        self.whole_cache().is_some()
+    }
+
+    /// The length of the song's whole file (ms), once `probe` has read it; else 0.
+    pub fn length_ms(&self) -> u32 {
+        self.0.length_ms.load(Ordering::Relaxed)
+    }
+
+    /// Reads the length of the song's file (see `file_length`), once all of it is here,
+    /// beside the caller: `length_ms` says it once read. Once a playback.
+    pub fn probe(&self) {
+        let Some(cache) = self.whole_cache() else { return };
+        if self.0.probing.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (ctl, path) = (self.0.clone(), cache.path.clone());
+        drop(cache);
+        crate::pool::spawn(move || {
+            if let Some(ms) = file_length(&path) {
+                ctl.length_ms.store(ms, Ordering::Relaxed);
+            }
+        });
     }
 }
 
@@ -3040,6 +3088,12 @@ pub(crate) fn bank_dir() -> std::path::PathBuf {
 pub(crate) fn busy() -> Vec<String> {
     let mut busy: Vec<String> = ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
     busy.extend(SWAPPING.lock().unwrap().iter().map(|(k, _)| k.clone()));
+    // (And those playing, two at once as one song blends into the next.)
+    for key in STREAMING.lock().unwrap().iter() {
+        if !busy.contains(key) {
+            busy.push(key.clone());
+        }
+    }
     busy
 }
 
@@ -3501,6 +3555,11 @@ pub fn length_of(track: &Track) -> Option<u32> {
     if there && !path.with_extension("ok").exists() {
         return None;
     }
+    file_length(&path)
+}
+
+/// How long the audio in a file is (ms), as ffmpeg reads it; None where it can't say.
+fn file_length(path: &std::path::Path) -> Option<u32> {
     // Asked for no output, ffmpeg describes the file and stops.
     let said = tool("ffmpeg").args(["-hide_banner", "-i"]).arg(path).stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?.stderr;
     let said = String::from_utf8_lossy(&said);
@@ -5655,7 +5714,7 @@ pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl F
     // one not in the bank yet is asked of YouTube only once they stop on it.
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let skipping = LAST.lock().unwrap().replace(std::time::Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-    start(source, listener, skipping, volume, hold, on, Arc::new(Ctl::default()))
+    start(source, listener, skipping, volume, hold, on, Arc::new(Ctl::default()), None)
 }
 
 /// `source` is the song's sound from now on (another of the same song taking over: see
@@ -5675,10 +5734,23 @@ pub fn now_playing(source: &Source) {
 /// playing (see `now_playing`) until it takes over.
 pub fn play_staged(source: Source, at_ms: u32, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
     let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(at_ms)), ..Default::default() };
-    start(source, false, false, volume, |_| false, on, Arc::new(ctl))
+    start(source, false, false, volume, |_| false, on, Arc::new(ctl), None)
 }
 
-fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static, ctl: Arc<Ctl>) -> Playback {
+/// Gets the next song (`source`) ready to blend in from its start as the song playing
+/// ends (see `player::Engine::crossfade_check`): its decoder started and its first
+/// sound read while the other plays on, said ready by `Event::Paused(0)`, and let go by
+/// `Playback::crossfade_in`. Not `play`: it is no skip (see `LAST`), and the listener
+/// didn't start it. The same song again (Repeat one) plays from the audio the one
+/// playing has (`again`, all of it here): nothing is looked for or fetched.
+pub fn play_crossfade(source: Source, again: Option<&Playback>, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+    let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(0)), ..Default::default() };
+    let reuse = again.and_then(Playback::whole_cache).filter(|c| key_of(&source) == c.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default() || matches!(&source, Source::File(p) if *p == c.path));
+    start(source, false, false, volume, |_| false, on, Arc::new(ctl), reuse)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static, ctl: Arc<Ctl>, reuse: Option<Arc<Cache>>) -> Playback {
     let shared = ctl.clone();
     crate::pool::spawn(move || {
         // Everything queued waits until this song has started (and work in the
@@ -5688,6 +5760,7 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
         // once as usual, a moment after a quick skip, and longer the faster noobify has
         // been asking lately, so songs skipped through cost nothing.
         let settle = match pace() {
+            _ if reuse.is_some() => 0,
             Pace::Calm if skipping => 8,
             Pace::Calm => 0,
             Pace::Busy => 30,
@@ -5708,11 +5781,20 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
             crate::e2e::fetching(path, &shared.stop);
         }
         let key = key_of(&source);
-        swap_as_it_starts(&key);
+        // (Not while it plays already, as the song blending into itself on Repeat one
+        // does: the copy waits for the next start, rather than this for it.)
+        if reuse.is_none() && !streaming(&key) {
+            swap_as_it_starts(&key);
+        }
         // (From here until it has been let go of, the file is this song's: nothing is
         // swapped in under it.)
         let _streaming = Streaming::hold(key);
-        let cache = ensure_for(source, listener, true);
+        // (The same song again, all of it here: its audio as it is, never fetched.)
+        let cache = match reuse {
+            Some(cache) => cache,
+            None => ensure_for(source, listener, true),
+        };
+        *shared.cache.lock().unwrap() = Arc::downgrade(&cache);
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
             if !shared.stop.load(Ordering::Relaxed) {
@@ -5838,16 +5920,16 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
             break;
         }
     }
-    // One song owns the speakers at a time: a new one waits here until the last has
-    // gone quiet and let go, so two never sound over each other.
-    static OUTPUT: Mutex<()> = Mutex::new(());
-    let _speakers = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
     if stopped() {
         return Ok(());
     }
-    let mut out = crate::output::Output::open(volume.clone())?;
-    crate::trace(&format!("speakers open at {} Hz", out.rate));
-    let (mut from_ms, mut dry_told) = (primed.as_ref().map_or(0, |p| p.0), 0u64);
+    // The speakers are shared by every song (see `output::Deck`): this one takes them
+    // over, blending in over the song playing when let go to (`Playback::crossfade_in`),
+    // else at once; the one before it, if still there, is let go of.
+    let fade = ctl.fade.lock().unwrap().take();
+    let mut out = crate::output::Deck::claim(volume, fade)?;
+    crate::trace(&format!("speakers at {} Hz{}", out.rate, fade.map(|f| format!(", blending in over {:.1} s", f.fade_secs)).unwrap_or_default()));
+    let (mut from_ms, mut dry_told) = (primed.as_ref().map_or(0, |p| p.0), out.dry_ms());
     loop {
         let rate = out.rate as u64;
         let mut bytes = [0u8; FRAMES * 8];
@@ -5925,6 +6007,14 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
             if stopped() {
                 break None;
             }
+            // Faded out all the way under the next song (or taken over from): over.
+            // (Said, so the player lets go of it; it moves nothing on.)
+            if out.gone() {
+                if out.faded() {
+                    on(Event::Ended);
+                }
+                break None;
+            }
             if let Some(ms) = ctl.seek.lock().unwrap().take() {
                 out.clear();
                 break Some(ms);
@@ -5932,10 +6022,18 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
             // (Windows sends no stream error when only the default device changes.)
             out.watch();
             if out.broken() {
-                dry_told = 0;
+                // A song fading out as the speakers change is let go of there: the
+                // song after it plays on through the new ones.
+                if out.faded() {
+                    on(Event::Ended);
+                    break None;
+                }
                 // The speakers changed (unplugged, or another device chosen): open
                 // the new ones and carry on from the same spot at their rate.
-                out = crate::output::Output::open(volume.clone())?;
+                if !out.reopen(volume)? {
+                    break None;
+                }
+                dry_told = out.dry_ms();
                 break Some(pos);
             }
             if following && done() {
@@ -5978,6 +6076,11 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 }
                 out.drain(|| stopped() || ctl.seek.lock().unwrap().is_some());
                 if stopped() {
+                    break None;
+                }
+                // Faded out under the next song, which has taken its place: over.
+                if out.faded() {
+                    on(Event::Ended);
                     break None;
                 }
                 if let Some(ms) = ctl.seek.lock().unwrap().take() {
@@ -6043,10 +6146,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
         }
         match next {
             Some(ms) => from_ms = ms,
-            None => {
-                out.clear();
-                return Ok(());
-            }
+            // (What it still has queued is let go of, faded out: see `Deck`'s drop.)
+            None => return Ok(()),
         }
     }
 }
@@ -6055,6 +6156,23 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A song being played from the bank is busy (never tidied away under it), for as
+    /// long as any playback of it holds it: two at once, as a song blends into itself
+    /// on Repeat one, hold it till the last lets go.
+    #[test]
+    fn songs_playing_are_busy_until_the_last_playback_lets_go() {
+        let key = "busy-while-blending-test";
+        assert!(!busy().iter().any(|k| k == key));
+        let first = Streaming::hold(key.into());
+        let second = Streaming::hold(key.into());
+        assert!(streaming(key) && busy().iter().any(|k| k == key));
+        assert_eq!(busy().iter().filter(|k| *k == key).count(), 1, "listed twice");
+        drop(first);
+        assert!(busy().iter().any(|k| k == key), "let go of while still playing");
+        drop(second);
+        assert!(!streaming(key) && !busy().iter().any(|k| k == key));
+    }
 
     /// A sound staged further on in a file still arriving waits for all of it; from
     /// its start, or with all of it here, it doesn't.
