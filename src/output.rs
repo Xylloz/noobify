@@ -435,6 +435,19 @@ fn tick(decks: &mut Decks, paused: bool, gain: &mut f32, target: f32, primary: &
     Some(decks.frame(primary, fading))
 }
 
+/// `tick`, counting into `dry` a frame the device asked for that the primary deck had
+/// none for, once sound had begun (see `Shared::dry`). Looked at before the frame is
+/// taken: the last frame queued, played, is no break in the sound.
+#[allow(clippy::too_many_arguments)]
+fn tick_counted(decks: &mut Decks, paused: bool, begun: bool, dry: &mut u64, gain: &mut f32, target: f32, primary: &mut fault::Pace, fading: &mut fault::Pace) -> Option<(f32, f32)> {
+    let starved = begun && !paused && decks.primary.is_empty();
+    let frame = tick(decks, paused, gain, target, primary, fading);
+    if frame.is_some() {
+        *dry += starved as u64;
+    }
+    frame
+}
+
 struct Shared {
     decks: Mutex<Decks>,
     paused: AtomicBool,
@@ -721,10 +734,9 @@ impl Output {
                         crate::speed::sounding();
                     }
                     for frame in out.chunks_mut(channels) {
-                        let (l, r) = match tick(&mut decks, paused, &mut gain, target, &mut pace, &mut fading_pace) {
+                        let (l, r) = match tick_counted(&mut decks, paused, begun, &mut dry, &mut gain, target, &mut pace, &mut fading_pace) {
                             // The equaliser and the visualiser, then the volume, as for one song.
                             Some((l, r)) => {
-                                dry += (begun && decks.primary.is_empty() && !paused) as u64;
                                 let (l, r) = eq.run(l, r);
                                 heard.push((l + r) * 0.5); // for the visualiser, before the volume
                                 (l * gain, r * gain)
@@ -802,9 +814,15 @@ impl Deck {
     /// Takes over the speakers (opening them, if none are open or those are gone) as
     /// the song playing. With `fade`, the song playing until now fades out under this
     /// one as it rises (see `Decks::claim`); without, it is let go of at once.
-    pub fn claim(volume: &Arc<AtomicU32>, fade: Option<TransitionSpec>) -> Result<Deck, String> {
+    /// None once `stop` says the song was let go of (skipped past): looked at while the
+    /// speakers are held, so a song let go of never takes them over from the one after
+    /// it, nor opens them.
+    pub fn claim(volume: &Arc<AtomicU32>, fade: Option<TransitionSpec>, stop: &AtomicBool) -> Result<Option<Deck>, String> {
         let id = DECKS.fetch_add(1, Ordering::Relaxed) + 1;
         let mut mixer = MIXER.locked();
+        if stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         let out = match mixer.upgrade().filter(|out| !out.broken()) {
             Some(out) => out,
             None => {
@@ -813,7 +831,12 @@ impl Deck {
                 out
             }
         };
-        Ok(Self::take(out, id, fade))
+        Ok(Self::take_unless(out, id, fade, stop))
+    }
+
+    /// Deck `id` takes over `out` (see `take`), unless `stop` says its song was let go of.
+    fn take_unless(out: Arc<Output>, id: u64, fade: Option<TransitionSpec>, stop: &AtomicBool) -> Option<Deck> {
+        (!stop.load(Ordering::SeqCst)).then(|| Self::take(out, id, fade))
     }
 
     /// Deck `id` takes over `out` (see `claim`).
@@ -1770,6 +1793,42 @@ mod tests {
     }
 
     // ---- The two decks (crossfade) ----
+
+    /// A song let go of (skipped past) before it took the speakers never takes them
+    /// over from the one playing, nor opens them; one still wanted does.
+    #[test]
+    fn a_song_let_go_of_never_takes_the_speakers_over() {
+        let stop = AtomicBool::new(true);
+        assert!(Deck::claim(&Arc::new(AtomicU32::new(0)), None, &stop).unwrap().is_none());
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        out.shared.decks.locked().primary.extend(level(10, 0.5));
+        assert!(Deck::take_unless(out.clone(), 2, None, &stop).is_none());
+        assert!(!a.gone() && a.waiting() == 10, "the song playing was let go of");
+        assert_eq!(out.shared.decks.locked().primary_id, 1);
+        let b = Deck::take_unless(out.clone(), 3, None, &AtomicBool::new(false)).expect("a song still wanted takes over");
+        assert!(a.gone() && !b.gone());
+    }
+
+    /// The last frame queued, played, is no break in the sound; a frame asked for once
+    /// nothing is queued is (and none while paused).
+    #[test]
+    fn the_last_frame_queued_is_no_break_in_the_sound() {
+        let mut decks = Decks::new();
+        decks.claim(1, None);
+        decks.primary.extend(level(2, 0.5));
+        let (mut pa, mut pb) = paces();
+        let (mut gain, mut dry) = (1.0, 0);
+        for _ in 0..2 {
+            tick_counted(&mut decks, false, true, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
+        }
+        assert_eq!(dry, 0, "the chunk's last frame was counted as a break");
+        tick_counted(&mut decks, false, true, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
+        assert_eq!(dry, 1);
+        tick_counted(&mut decks, false, false, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
+        tick_counted(&mut decks, true, true, &mut dry, &mut gain, 0.0, &mut pa, &mut pb);
+        assert_eq!(dry, 1, "counted before sound began, or while paused");
+    }
 
     fn paces() -> (fault::Pace, fault::Pace) {
         (fault::Hooks::now().pace(48_000), fault::Hooks::now().pace(48_000))

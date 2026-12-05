@@ -1552,6 +1552,9 @@ enum Cmd {
     /// Time to look again whether the song playing blends into the next (see
     /// `Engine::crossfade_check`), for the look-ahead with this number.
     Crossfade(u64),
+    /// The crossfade was changed in Settings: the song playing blends by it from now on
+    /// (see `Engine::crossfade_changed`).
+    CrossfadeChanged,
     /// The song (by uri) is to keep the sound it plays now after all: one staged to take
     /// over from it is let go.
     RevoiceCancel(String),
@@ -1577,7 +1580,7 @@ impl Cmd {
     /// Spotify connected (which songs wait on). The rest are reads through the session.
     fn foreground(&self) -> bool {
         match self {
-            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
+            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
             #[cfg(feature = "e2e")]
             Cmd::E2eUnavailable(_) => true,
             Cmd::Connect | Cmd::Session(..) | Cmd::Radio(..) | Cmd::Artist(..) | Cmd::Similar(..) | Cmd::Albums(..) | Cmd::Releases(..) | Cmd::Album(..) | Cmd::Ahead | Cmd::Picks(_) | Cmd::AccountKind => false,
@@ -2097,6 +2100,7 @@ impl PlayerHandle {
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
         let (tx, rx) = lanes();
+        *CROSSFADE_TELL.lock().unwrap() = Some(tx.clone());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -3361,6 +3365,7 @@ impl Engine {
             }
             Cmd::RevoiceGo(number) => self.revoice_due(number),
             Cmd::Crossfade(look) => self.crossfade_check(look),
+            Cmd::CrossfadeChanged => self.crossfade_changed(),
             Cmd::RevoiceCancel(uri) => {
                 if self.staged.as_ref().is_some_and(|st| st.uri == uri) {
                     crate::trace("audio: the switch of sound was taken back before it was made");
@@ -3427,11 +3432,22 @@ impl Engine {
                 if matches!(cmd, Cmd::Seek(..)) {
                     self.crossfade_cancel();
                 }
+                // The song fading out under the next is paused and played on with it:
+                // still the one heard while the next hasn't taken the speakers over yet
+                // (paused alone once it has, it is held as it is, and gone on with).
+                if let Some((_, fading)) = &self.fading_yt {
+                    fading.pause(matches!(cmd, Cmd::Pause));
+                }
                 if let Some((_, yt)) = &self.yt {
                     match cmd {
                         Cmd::Seek(_, ms) => yt.seek(ms),
                         other => yt.pause(matches!(other, Cmd::Pause)),
                     }
+                    return;
+                }
+                // (The blend begun and the next song not started yet: the song fading
+                // out is all there is to pause, and it was, above.)
+                if self.fading_yt.is_some() {
                     return;
                 }
                 // Nothing is loaded to play, pause or seek in (the song failed, or its
@@ -3610,7 +3626,7 @@ impl Engine {
         self.spotify_wait = None;
         youtube::now_playing(&st.source);
         let mut s = self.state.locked();
-        st.playback.pause(!s.playing);
+        st.playback.crossfade_in(None, !s.playing);
         s.copy = (st.voice.is_none() && st.copy).then(|| st.uri.clone());
         s.voice = st.voice.map(|(id, ms)| (st.uri.clone(), id, ms));
         s.set_pos(st.at);
@@ -3843,12 +3859,18 @@ impl Engine {
             let wake = self.notify.clone();
             drop(crate::video::starting(track, false, move || wake()));
             youtube::now_playing(&source);
-            st.playback.crossfade_in(Some(spec));
+            // (Paused meanwhile, the song fading out with it: it comes in paused, and
+            // both are held where they are until played on.)
+            let paused = !self.state.locked().playing || self.fading_yt.as_ref().is_some_and(|(_, p)| p.paused());
+            st.playback.crossfade_in(Some(spec), paused);
             self.yt = Some((st.number, st.playback));
             self.ahead(track);
             return;
         }
         self.fading_yt = None;
+        // The song before is let go of before this one starts: its sound, not yet in
+        // the speakers, never takes them over from this one (see `output::Deck::claim`).
+        drop(self.yt.take());
         self.yt_count += 1;
         // Its music video, when shown, is on its way with the sound, which waits a
         // moment for its first pictures (see `video::starting`).
@@ -3883,6 +3905,16 @@ impl Engine {
         if crossfade_ms() > 0 {
             self.crossfade_check(self.xf_gen);
         }
+    }
+
+    /// The crossfade was changed in Settings: the song playing blends into the next by
+    /// it at once (turned off, nothing is got ready for it any more), rather than from
+    /// the next song's start.
+    fn crossfade_changed(&mut self) {
+        if crossfade_ms() == 0 {
+            self.crossfade_staged = None;
+        }
+        self.crossfade_plan();
     }
 
     /// Looks whether the song playing blends into the next again in `ms`.
@@ -3921,6 +3953,10 @@ impl Engine {
         }
         let len = playing.length_ms();
         if len == 0 {
+            // (Its length couldn't be read: it plays out, and isn't read again.)
+            if playing.unprobable() {
+                return;
+            }
             playing.probe();
             return self.crossfade_after(500);
         }
@@ -5028,7 +5064,22 @@ pub const CROSSFADE_MAX_SECS: u8 = 12;
 
 /// Songs blend into the next over `secs` from now on (0: they don't).
 pub fn set_crossfade(secs: u8) {
-    CROSSFADE_SECS.store(secs.min(CROSSFADE_MAX_SECS), Ordering::Relaxed);
+    let secs = secs.min(CROSSFADE_MAX_SECS);
+    let before = CROSSFADE_SECS.swap(secs, Ordering::Relaxed);
+    crossfade_tell(CROSSFADE_TELL.lock().unwrap().as_ref(), before, secs);
+}
+
+/// Where the player takes its commands (see `set_crossfade`), once started.
+static CROSSFADE_TELL: Mutex<Option<CmdTx>> = Mutex::new(None);
+
+/// Tells the player (`tx`, once started) the crossfade changed, `before` to `now` (s),
+/// so the song playing blends by it at once; not when it didn't.
+fn crossfade_tell(tx: Option<&CmdTx>, before: u8, now: u8) {
+    if before != now
+        && let Some(tx) = tx
+    {
+        let _ = tx.send(Cmd::CrossfadeChanged);
+    }
 }
 
 /// The crossfade asked for (ms; 0: off).
@@ -6049,6 +6100,57 @@ mod tests {
         assert!(engine.crossfade_staged.as_ref().is_some_and(|st| st.ready));
         engine.youtube_event(4, youtube::Event::Failed("unreadable".into()));
         assert!(engine.crossfade_staged.is_none());
+    }
+
+    /// A pause as the blend hands over to the next song holds both: the song fading
+    /// out, still the one heard, is paused at once, and the next comes in paused. Played
+    /// on, both go on. Not paused, the next comes in playing.
+    #[test]
+    fn a_pause_as_the_blend_hands_over_holds_both_songs() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        state.locked().playing = true;
+        let n = engine.loads.load(Ordering::SeqCst);
+        blending(&mut engine, n);
+        rt.block_on(engine.command(Cmd::Pause));
+        assert!(engine.fading_yt.as_ref().is_some_and(|(_, p)| p.paused()), "the song heard played on, paused");
+        let track = Track { uri: "t1".into(), ..Default::default() };
+        engine.play_elsewhere(&track, youtube::Source::File("C:/blend/t1.flac".into()), n, false);
+        assert!(engine.yt.as_ref().is_some_and(|(number, p)| *number == 2 && p.paused()), "the next came in playing");
+        rt.block_on(engine.command(Cmd::Play));
+        assert!(engine.fading_yt.as_ref().is_some_and(|(_, p)| !p.paused()) && engine.yt.as_ref().is_some_and(|(_, p)| !p.paused()));
+        // Not paused: it comes in playing.
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        state.locked().playing = true;
+        let n = engine.loads.load(Ordering::SeqCst);
+        blending(&mut engine, n);
+        engine.play_elsewhere(&track, youtube::Source::File("C:/blend/t1.flac".into()), n, false);
+        assert!(engine.yt.as_ref().is_some_and(|(_, p)| !p.paused()));
+    }
+
+    /// The crossfade changed in Settings: the song playing blends by it at once (its
+    /// look-ahead begun again), and turned off, the next got ready is let go. Told only
+    /// when it changed.
+    #[test]
+    fn a_crossfade_changed_in_settings_counts_for_the_song_playing() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (tx, mut lanes) = lanes();
+        crossfade_tell(Some(&tx), 0, 0);
+        assert!(lanes.try_recv().is_err(), "told when nothing changed");
+        crossfade_tell(None, 0, 6);
+        crossfade_tell(Some(&tx), 0, 6);
+        assert!(sent_to_self(&mut lanes, |c| matches!(c, Cmd::CrossfadeChanged)).is_some());
+        let (mut engine, _tx, _lanes, _state) = test_engine();
+        engine.yt = Some((8, youtube::Playback::idle_for_tests()));
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 9, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), ready: true });
+        let look = engine.xf_gen;
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        assert!(engine.xf_gen > look, "the song playing's look-ahead wasn't begun again");
+        if crossfade_ms() == 0 {
+            assert!(engine.crossfade_staged.is_none(), "turned off, the next got ready was kept");
+        }
     }
 
     fn blending(engine: &mut Engine, go: u64) {

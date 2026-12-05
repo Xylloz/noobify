@@ -2247,12 +2247,26 @@ struct Ctl {
     /// until known.
     length_ms: AtomicU32,
     probing: AtomicBool,
+    /// The song's file was read and its length couldn't be: it isn't read again.
+    unprobable: AtomicBool,
+    /// A staged sound let go (see `Playback::crossfade_in`): it takes the speakers over,
+    /// playing or paused as `paused` says (released while paused, it stays paused).
+    released: AtomicBool,
 }
 
 impl Ctl {
     fn interrupt(&self) {
         if let Some(child) = self.decoder.lock().unwrap().as_mut() {
             let _ = child.kill();
+        }
+    }
+
+    /// What reading the length of the song's file found (see `Playback::probe`): none,
+    /// and it is never read again.
+    fn found_length(&self, ms: Option<u32>) {
+        match ms {
+            Some(ms) => self.length_ms.store(ms, Ordering::Relaxed),
+            None => self.unprobable.store(true, Ordering::Relaxed),
         }
     }
 }
@@ -2278,9 +2292,22 @@ impl Playback {
 
     /// Lets a sound got ready by `play_crossfade` (or `play_staged`) go: it takes over
     /// the speakers, rising over the song playing as that fades out (`fade`), or at once.
-    pub fn crossfade_in(&self, fade: Option<crate::output::TransitionSpec>) {
+    /// `paused` (the listener paused meanwhile), it takes them over paused: both songs
+    /// are held where they are until played on.
+    pub fn crossfade_in(&self, fade: Option<crate::output::TransitionSpec>, paused: bool) {
         *self.0.fade.lock().unwrap() = fade;
-        self.0.paused.store(false, Ordering::Relaxed);
+        self.0.paused.store(paused, Ordering::SeqCst);
+        self.0.released.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether it was paused (or is held before its start).
+    pub fn paused(&self) -> bool {
+        self.0.paused.load(Ordering::Relaxed)
+    }
+
+    /// Whether its file's length was read and couldn't be (see `probe`).
+    pub fn unprobable(&self) -> bool {
+        self.0.unprobable.load(Ordering::Relaxed)
     }
 
     /// The song's audio, while it plays and all of it is here (see `play_crossfade`).
@@ -2307,17 +2334,14 @@ impl Playback {
         }
         let (ctl, path) = (self.0.clone(), cache.path.clone());
         drop(cache);
-        crate::pool::spawn(move || {
-            if let Some(ms) = file_length(&path) {
-                ctl.length_ms.store(ms, Ordering::Relaxed);
-            }
-        });
+        crate::pool::spawn(move || ctl.found_length(file_length(&path)));
     }
 }
 
 impl Drop for Playback {
     fn drop(&mut self) {
-        self.0.stop.store(true, Ordering::Relaxed);
+        // (Seen by its thread as it claims the speakers: see `output::Deck::claim`.)
+        self.0.stop.store(true, Ordering::SeqCst);
         self.0.interrupt();
     }
 }
@@ -3103,7 +3127,9 @@ pub(crate) fn busy() -> Vec<String> {
 pub(crate) fn unless_busy(key: &str, delete: impl FnOnce() -> bool) -> bool {
     let active = ACTIVE.lock().unwrap();
     let swapping = SWAPPING.lock().unwrap();
-    if active.iter().any(|(k, _)| k == key) || swapping.iter().any(|(k, _)| k == key) {
+    // (Nor while it plays: two at once, as one song blends into the next.)
+    let streaming = STREAMING.lock().unwrap();
+    if active.iter().any(|(k, _)| k == key) || swapping.iter().any(|(k, _)| k == key) || streaming.iter().any(|k| k == key) {
         return false;
     }
     delete()
@@ -5806,6 +5832,18 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
     Playback(ctl)
 }
 
+/// The speakers' rate a staged sound is got ready at (see `play_staged`), at `rate`
+/// (None: no speakers to ask); None for a sound not staged. Staged with no speakers to
+/// ask, it fails (so the player lets it go and the song playing plays on), rather than
+/// taking the speakers over before it is let go.
+fn staged_rate(staged: bool, rate: Option<u32>) -> Result<Option<u32>, String> {
+    match (staged, rate) {
+        (false, _) => Ok(None),
+        (true, Some(rate)) => Ok(Some(rate)),
+        (true, None) => Err("no speakers to get the sound to switch to ready for".into()),
+    }
+}
+
 /// Whether a sound staged at `at_ms` waits for the rest of its file (`done`: all of it
 /// has come): from its start it can follow the file as it grows, from further on it
 /// can't (see `stream`).
@@ -5825,7 +5863,7 @@ fn unreadable(from_ms: u32, frames: u64) -> bool {
 
 fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
-    let stopped = || ctl.stop.load(Ordering::Relaxed);
+    let stopped = || ctl.stop.load(Ordering::SeqCst);
     let done = || cache.done.load(Ordering::Relaxed);
     // Wait for the start of the file, which holds its index.
     while cache.bytes.load(Ordering::Relaxed) < 96 * 1024 && !done() {
@@ -5862,9 +5900,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
     // the speakers the other still has, and it says so. Staged elsewhere (a seek), it
     // starts again there. Let go, it is heard as soon as the speakers are its own.
     let mut primed: Option<(u32, u32, bool, std::process::ChildStdout, Vec<u8>)> = None;
-    if ctl.staged.load(Ordering::Relaxed)
-        && let Some(rate) = crate::output::device_rate()
-    {
+    if let Some(rate) = staged_rate(ctl.staged.load(Ordering::Relaxed), crate::output::device_rate())? {
         let mut at = ctl.seek.lock().unwrap().take().unwrap_or(0);
         loop {
             if stopped() {
@@ -5904,7 +5940,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 return Err("the sound to switch to couldn't be read".into());
             }
             on(Event::Paused(at));
-            while ctl.paused.load(Ordering::Relaxed) && !stopped() && ctl.seek.lock().unwrap().is_none() {
+            while !ctl.released.load(Ordering::SeqCst) && !stopped() && ctl.seek.lock().unwrap().is_none() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             if let Some(ms) = ctl.seek.lock().unwrap().take() {
@@ -5927,7 +5963,11 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
     // over, blending in over the song playing when let go to (`Playback::crossfade_in`),
     // else at once; the one before it, if still there, is let go of.
     let fade = ctl.fade.lock().unwrap().take();
-    let mut out = crate::output::Deck::claim(volume, fade)?;
+    // (Let go of meanwhile, it never takes them from the song after it.)
+    let Some(mut out) = crate::output::Deck::claim(volume, fade, &ctl.stop)? else {
+        let_go_decoder();
+        return Ok(());
+    };
     crate::trace(&format!("speakers at {} Hz{}", out.rate, fade.map(|f| format!(", blending in over {:.1} s", f.fade_secs)).unwrap_or_default()));
     let (mut from_ms, mut dry_told) = (primed.as_ref().map_or(0, |p| p.0), out.dry_ms());
     loop {
@@ -5952,7 +5992,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
         let (mut frames, mut announced, mut paused) = (0u64, false, false);
         let mut told: Option<(u32, std::time::Instant)> = None;
         let mut samples = [0f32; FRAMES * 2];
-        out.pause(false);
+        // (Paused, as a staged sound let go while the listener paused, it stays so.)
+        out.pause(ctl.paused.load(Ordering::Relaxed));
         // A decoder that waits for more of the file may sit in a read that never
         // returns (nothing it can decode yet), where the check for the whole file
         // having arrived is never reached: once it has, the waiting one is stopped,
@@ -6172,6 +6213,60 @@ mod tests {
         assert!(busy().iter().any(|k| k == key), "let go of while still playing");
         drop(second);
         assert!(!streaming(key) && !busy().iter().any(|k| k == key));
+    }
+
+    /// A song playing (two at once, as one blends into the next) is never taken out of
+    /// the bank: the delete isn't even run.
+    #[test]
+    fn a_song_playing_is_never_taken_out_of_the_bank() {
+        let key = "unless-busy-while-streaming".to_owned();
+        let held = Streaming::hold(key.clone());
+        let ran = std::cell::Cell::new(false);
+        assert!(!unless_busy(&key, || {
+            ran.set(true);
+            true
+        }));
+        assert!(!ran.get(), "deleted while it played");
+        drop(held);
+        assert!(unless_busy(&key, || true));
+    }
+
+    /// A staged sound with no speakers to ask the rate of fails, rather than taking the
+    /// speakers over from the song playing before it is let go.
+    #[test]
+    fn a_staged_sound_with_no_speakers_fails_rather_than_taking_them() {
+        assert_eq!(staged_rate(true, None).map_err(|_| ()), Err(()));
+        assert_eq!(staged_rate(true, Some(48_000)), Ok(Some(48_000)));
+        assert_eq!(staged_rate(false, None), Ok(None));
+        assert_eq!(staged_rate(false, Some(48_000)), Ok(None));
+    }
+
+    /// A staged sound let go while the listener paused takes the speakers over paused;
+    /// let go while playing, playing. (Held, it isn't let go at all.)
+    #[test]
+    fn a_staged_sound_let_go_while_paused_stays_paused() {
+        let p = Playback(Arc::new(Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), ..Default::default() }));
+        assert!(!p.0.released.load(Ordering::SeqCst) && p.paused());
+        p.crossfade_in(Some(crate::output::TransitionSpec::crossfade(6_000)), true);
+        assert!(p.0.released.load(Ordering::SeqCst) && p.paused(), "unpaused as it was let go");
+        assert!(p.0.fade.lock().unwrap().is_some());
+        p.crossfade_in(None, false);
+        assert!(p.0.released.load(Ordering::SeqCst) && !p.paused());
+    }
+
+    /// A file whose length can't be read isn't read again (and again, every half a
+    /// second until the song ends).
+    #[test]
+    fn a_file_whose_length_cant_be_read_isnt_read_again() {
+        let p = Playback(Arc::new(Ctl::default()));
+        p.0.probing.store(true, Ordering::Relaxed);
+        p.0.found_length(None);
+        assert!(p.unprobable() && p.length_ms() == 0);
+        p.probe();
+        assert!(p.0.probing.load(Ordering::Relaxed));
+        let q = Playback(Arc::new(Ctl::default()));
+        q.0.found_length(Some(201_000));
+        assert!(!q.unprobable() && q.length_ms() == 201_000);
     }
 
     /// A sound staged further on in a file still arriving waits for all of it; from
