@@ -1886,6 +1886,18 @@ impl App {
         // An artist's page lists the five best known songs until asked for all ten;
         // playing from it plays them all either way. A channel's lists all its uploads.
         let rows = if artist.is_some() && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
+        // A playlist (or the liked songs) can be played as a mix (see `transitions`): its
+        // header has a Mix chip, and while it's on, its seams show between its songs.
+        let mix_now = match &self.nav {
+            Some(Nav::Playlist(c)) => crate::transitions::list_id(Kind::Playlist, &c.id),
+            Some(Nav::Liked) => crate::transitions::list_id(Kind::Liked, ""),
+            _ => None,
+        }
+        .map(|list| {
+            let m = crate::transitions::mix(&list);
+            (list, m)
+        });
+        let mix_on = mix_now.clone().filter(|(_, m)| m.enabled);
         // Album pages share one cover, so per-row thumbnails would only repeat it.
         let thumbs = !matches!(self.nav, Some(Nav::Album(_)));
 
@@ -2076,6 +2088,13 @@ impl App {
                             }
                             if self.download_button(ui) {
                                 act = Some(Act::Download);
+                            }
+                            if let Some((list, m)) = &mix_now {
+                                let words = if m.custom() { "Mix {2022}" } else { "Mix" };
+                                let hint = if m.enabled { "Playing as a mix: each song hands over to the next as its seam says. Click to play it as usual" } else { "Play this list as a mix: choose how each song hands over to the next" };
+                                if chip_response(ui, words, m.enabled).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                                    crate::transitions::set_enabled(list, !m.enabled);
+                                }
                             }
                             // Liked Songs and Spotify's playlists: ask Spotify now for what
                             // changed, instead of when it's next due.
@@ -2504,6 +2523,10 @@ impl App {
                     ui.add_space(12.0);
                 }
             }
+            if let Some((list, m)) = mix_on.as_ref().filter(|_| !self.page.tracks.is_empty()) {
+                mix_bar(ui, list, m);
+                ui.add_space(8.0);
+            }
             // (A search lists its songs in full only on its Songs tab.)
             if !shown.is_empty() && (!searching || self.search_tab.1 == 1) {
                 if round {
@@ -2516,7 +2539,9 @@ impl App {
                 let picked = self.picks_page();
                 let kept = self.nav.as_ref().and_then(crate::page_key).is_some_and(|k| config::load().kept_pages.contains(&k));
                 let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept };
-                track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
+                // A playlist played as a mix shows its seams (see `transitions`).
+                let mut mix = mix_on.as_ref().map(|(list, m)| MixRows::new(ui, list, m, &self.page.tracks, rows, self.player.as_ref()));
+                track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, mix.as_mut());
                 // A search goes on as far as it's scrolled: YouTube's next page comes in
                 // once the end of the list is near.
                 if let Some(Nav::Search(q)) = &self.nav {
@@ -11211,18 +11236,294 @@ fn source_of(t: &Track) -> (&'static str, Color32) {
     (place.name(), colour)
 }
 
-fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&str>, animate: bool, thumbs: bool, info: &RowInfo, act: &mut Option<Act>) {
+/// The strip between two songs of a list played as a mix, for the seam between them
+/// (see `track_rows`).
+const SEAM_H: f32 = 18.0;
+
+/// How tall a seam's editor is, open between two songs: taller where its parts wrap.
+fn seam_editor_h(width: f32) -> f32 {
+    if width < 600.0 { 214.0 } else { 178.0 }
+}
+
+/// A list played as a mix, as its song table shows it (see `transitions`): its seams,
+/// the one open in its editor, and the seam being tried out.
+struct MixRows<'a> {
+    list: &'a str,
+    mix: &'a crate::transitions::PlaylistMix,
+    /// The songs' uris in the order shown, which is the order they play in.
+    uris: Vec<&'a str>,
+    /// The seam open in its editor: the one after this row.
+    open: Option<usize>,
+    preview: crate::player::PreviewState,
+    player: Option<&'a crate::player::PlayerHandle>,
+}
+
+impl<'a> MixRows<'a> {
+    fn new(ui: &Ui, list: &'a str, mix: &'a crate::transitions::PlaylistMix, tracks: &'a [Track], shown: &[usize], player: Option<&'a crate::player::PlayerHandle>) -> Self {
+        let uris: Vec<&str> = shown.iter().map(|&i| tracks[i].uri.as_str()).collect();
+        // (Open only while the same two songs are still either side of it.)
+        let open = ui.data(|d| d.get_temp::<(usize, String, String)>(mix_open_id(list))).filter(|(row, from, to)| uris.get(*row) == Some(&from.as_str()) && uris.get(row + 1) == Some(&to.as_str())).map(|(row, ..)| row);
+        let preview = crate::player::preview_state();
+        if preview.stage != crate::player::PreviewStage::Idle {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+        Self { list, mix, uris, open, preview, player }
+    }
+
+    /// Where the seam after `row` is kept (see `transitions::slot_for`).
+    fn slot(&self, row: usize) -> Option<usize> {
+        crate::transitions::slot_for(&self.uris, row)
+    }
+
+    /// The seam after `row`, as the preview knows it.
+    fn key(&self, row: usize) -> String {
+        format!("{}\u{1f}{}\u{1f}{:?}", self.list, row, self.uris.get(row..row + 2))
+    }
+
+    /// The seam after `row` opened in its editor (or closed: `None`).
+    fn set_open(&self, ui: &Ui, row: Option<usize>) {
+        let id = mix_open_id(self.list);
+        match row.and_then(|r| Some((r, self.uris.get(r)?.to_string(), self.uris.get(r + 1)?.to_string()))) {
+            Some(open) => ui.data_mut(|d| {
+                d.insert_temp(id, open);
+            }),
+            None => ui.data_mut(|d| {
+                d.remove::<(usize, String, String)>(id);
+            }),
+        }
+    }
+}
+
+fn mix_open_id(list: &str) -> egui::Id {
+    egui::Id::unique(("mix-open", list))
+}
+
+/// A seam made by hand, in a few words.
+fn seam_words(e: &crate::transitions::TransitionEdge) -> String {
+    use crate::transitions::TransitionMode;
+    // (A blend of no length, nothing trimmed: the songs simply follow on.)
+    if !e.acts() {
+        return "No blend".to_owned();
+    }
+    let mut words = if e.mode == TransitionMode::HardCut { e.mode.name().to_owned() } else { format!("{} \u{b7} {}s", e.mode.name(), e.fade_secs) };
+    if e.out_trim_ms > 0 || e.in_offset_ms > 0 {
+        words.push_str(" \u{b7} trimmed");
+    }
+    words
+}
+
+/// Seconds, to a half, as the editor's sliders say them.
+fn half_secs(ms: u32) -> f32 {
+    (ms as f32 / 500.0).round() / 2.0
+}
+
+/// The pill on the seam after `row` (from `from` into `to`): what it is, quietly
+/// "Mix" while it follows the list's own way. Clicked, its editor opens (or closes).
+fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, from: &Track) {
+    let p = pal();
+    let edge = mix.mix.edge(&from.uri, &to.uri, mix.slot(row));
+    let open = mix.open == Some(row);
+    let trying = mix.preview.key == mix.key(row) && mix.preview.stage != crate::player::PreviewStage::Idle;
+    let words = format!("{} \u{25b8}", edge.map_or_else(|| "Mix".to_owned(), seam_words));
+    let ink = if edge.is_some() || trying { p.accent } else { p.dim };
+    let galley = ui.painter().layout_no_wrap(words, FontId::proportional(10.5), ink);
+    let size = vec2(galley.size().x + 14.0, (strip.height() - 3.0).max(12.0));
+    let pill = snap(ui, Rect::from_min_size(pos2(strip.left(), strip.center().y - size.y / 2.0), size));
+    let resp = ui.interact(pill, ui.scope_id().with(("seam", row)), Sense::click());
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, 0.12);
+    let (fill, edge_ink) = if edge.is_some() || trying {
+        (p.accent.gamma_multiply(0.12 + 0.14 * lit), p.accent.gamma_multiply(0.35 + 0.3 * lit))
+    } else {
+        (p.hover.gamma_multiply(0.5 + 0.5 * lit), p.border.gamma_multiply(0.45 + 0.55 * lit))
+    };
+    ui.painter().rect(pill, pill.height() / 2.0, fill, Stroke::new(1.0, edge_ink), egui::StrokeKind::Inside);
+    let at = pill.center() - galley.size() / 2.0;
+    let px = ui.pixels_per_point();
+    ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, ink);
+    let hint = match edge {
+        Some(e) => format!("{}. Click to change how these two songs hand over", e.mode.hint()),
+        None => "Follows this list's own way between songs. Click to set this seam".to_owned(),
+    };
+    if hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &hint).clicked() {
+        mix.set_open(ui, if open { None } else { Some(row) });
+    }
+}
+
+/// The editor of the seam after `row`, open in `room` between `from` and `to`: its way,
+/// how long the two blend, where the first is left and the next started, a preview of
+/// it, and a way back to the list's own. Each change is kept as it is made.
+fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track, to: &Track) {
+    use crate::player::PreviewStage;
+    use crate::transitions::{self as tr, TransitionEdge, TransitionMode};
+    let p = pal();
+    let slot = mix.slot(row);
+    let key = mix.key(row);
+    let kept = mix.mix.edge(&from.uri, &to.uri, slot).cloned();
+    // A seam not made yet starts as the list's own way (or else Settings' crossfade).
+    let global = (crate::player::crossfade_ms() / 1000) as u8;
+    let own = mix.mix.resolve(&from.uri, &to.uri, slot);
+    let mut e = kept.clone().or(own).unwrap_or(TransitionEdge { mode: TransitionMode::Fade, fade_secs: if global > 0 { global } else { tr::DEFAULT_FADE_SECS }, ..Default::default() });
+    (e.from_uri, e.to_uri, e.from_slot) = (from.uri.clone(), to.uri.clone(), slot);
+    let card = snap(ui, room.shrink2(vec2(10.0, 4.0)));
+    ui.painter().rect(card, 8.0, p.hover.gamma_multiply(0.55), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card.shrink2(vec2(14.0, 10.0))).layout(Layout::top_down(Align::Min)));
+    let ui = &mut inner;
+    ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
+    let mut changed = false;
+    // Which two songs, and a way to close it.
+    ui.horizontal(|ui| {
+        let words = format!("{}  \u{2192}  {}", from.name, to.name);
+        let room = (ui.available_width() - 30.0).max(40.0);
+        let (at, _) = ui.allocate_exact_size(vec2(room, 16.0), Sense::hover());
+        text_in(ui, at, &words, 12.0, p.dim);
+        if ui.link(RichText::new("Close").size(11.5).color(p.dim)).clicked() {
+            mix.set_open(ui, None);
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for mode in TransitionMode::ALL {
+            if chip_response(ui, mode.name(), e.mode == mode).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mode.hint()).clicked() && e.mode != mode {
+                e.mode = mode;
+                if mode != TransitionMode::HardCut && e.fade_secs == 0 {
+                    e.fade_secs = if global > 0 { global } else { tr::DEFAULT_FADE_SECS };
+                }
+                changed = true;
+            }
+        }
+    });
+    let width = (ui.available_width() - 120.0).clamp(80.0, 280.0);
+    egui::Grid::new(("seam-grid", &key)).num_columns(2).spacing(vec2(14.0, 5.0)).show(ui, |ui| {
+        ui.spacing_mut().slider_width = width;
+        let cut = e.mode == TransitionMode::HardCut;
+        ui.label(RichText::new("Blend").size(12.0).color(if cut { p.dim.gamma_multiply(0.6) } else { p.text }));
+        let mut secs = if cut { 0 } else { e.fade_secs };
+        let blend = ui.add_enabled(!cut, egui::Slider::new(&mut secs, 0..=tr::MAX_FADE_SECS).suffix(" s"));
+        let blend = if cut { blend.on_disabled_hover_text("A hard cut doesn't blend") } else { blend.on_hover_text("How long the two songs sound together") };
+        if blend.changed() {
+            e.fade_secs = secs;
+            changed = true;
+        }
+        ui.end_row();
+        for (label, hint, ms) in [("Exit early", "Leave this song this long before its end", &mut e.out_trim_ms), ("Start next at", "Start the next song this far in", &mut e.in_offset_ms)] {
+            ui.label(RichText::new(label).size(12.0).color(p.text));
+            let mut secs = half_secs(*ms);
+            if ui.add(egui::Slider::new(&mut secs, 0.0..=tr::MAX_TRIM_MS as f32 / 1000.0).step_by(0.5).suffix(" s")).on_hover_text(hint).changed() {
+                *ms = (secs * 1000.0).round() as u32;
+                changed = true;
+            }
+            ui.end_row();
+        }
+    });
+    if changed {
+        tr::set_edge(mix.list, e.clone());
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let trying = (mix.preview.key == key).then_some(mix.preview.stage).filter(|s| *s != PreviewStage::Idle);
+        let (words, hint) = match trying {
+            Some(PreviewStage::Loading) => ("Loading\u{2026}", "Getting both songs ready. Click to stop"),
+            Some(_) => ("Stop", "Stop the preview"),
+            None => ("Preview", "Hear this seam: a few seconds of this song into the next. What's playing pauses"),
+        };
+        let party = crate::along::following().is_some() || crate::along::started();
+        if pill_enabled(ui, words, trying.is_some(), mix.player.is_some() && !party, hint, "Previews are off in a listening party").clicked() {
+            if let Some(player) = mix.player {
+                if trying.is_some() { player.stop_preview() } else { player.preview_transition(&key, from, to, &e) }
+            }
+        }
+        if pill_enabled(ui, "Reset", false, kept.is_some(), "Back to this list's own way between songs", "This seam follows the list's own way").clicked() {
+            tr::reset_edge(mix.list, &from.uri, &to.uri, slot);
+        }
+        if let Some(note) = mix.preview.note.as_deref().filter(|_| mix.preview.key == key) {
+            ui.label(RichText::new(note).size(11.5).color(p.dim));
+        }
+    });
+}
+
+/// The bar under a list's header while it plays as a mix: its own way between songs
+/// (or Settings' crossfade), how many seams are made by hand, and a way to undo them all.
+fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
+    use crate::transitions::{self as tr, TransitionMode};
+    let p = pal();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (dot, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 3.0, p.accent);
+        ui.label(RichText::new("Between songs").size(12.0).color(p.dim));
+        let now = m.default_mode.map_or("Use global", TransitionMode::name);
+        egui::ComboBox::from_id_salt(("mix-default", list)).selected_text(RichText::new(now).size(12.0)).width(104.0).show_ui(ui, |ui| {
+            let global = crate::player::crossfade_ms() / 1000;
+            let said = if global > 0 { format!("Settings' crossfade ({global} s)") } else { "Settings' crossfade (off)".to_owned() };
+            if ui.selectable_label(m.default_mode.is_none(), "Use global").on_hover_text(said).clicked() {
+                tr::set_default(list, None, None);
+            }
+            for mode in TransitionMode::ALL {
+                if ui.selectable_label(m.default_mode == Some(mode), mode.name()).on_hover_text(mode.hint()).clicked() {
+                    tr::set_default(list, Some(mode), m.default_fade_secs);
+                }
+            }
+        });
+        if let Some(mode) = m.default_mode.filter(|mode| *mode != TransitionMode::HardCut) {
+            let mut secs = m.default_fade_secs.unwrap_or(tr::DEFAULT_FADE_SECS);
+            ui.spacing_mut().slider_width = 110.0;
+            if ui.add(egui::Slider::new(&mut secs, 1..=tr::MAX_FADE_SECS).suffix(" s")).on_hover_text("How long songs blend, where no seam says otherwise").changed() {
+                tr::set_default(list, Some(mode), Some(secs));
+            }
+        }
+        let n = m.edges.len();
+        ui.label(RichText::new(if n == 0 { "No custom seams".to_owned() } else { format!("{n} custom seam{}", if n == 1 { "" } else { "s" }) }).size(12.0).color(p.dim));
+        if m.custom() {
+            let asking = egui::Id::unique(("mix-reset", list));
+            if ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
+                ui.label(RichText::new("Undo every seam and the list's own way?").size(12.0).color(p.text));
+                if pill_danger(ui, "Reset all", "Every seam back to the list's own way, and the list back to Settings' crossfade") {
+                    tr::clear(list);
+                    ui.data_mut(|d| {
+                        d.remove::<bool>(asking);
+                    });
+                }
+                if ui.link(RichText::new("Cancel").size(12.0)).clicked() {
+                    ui.data_mut(|d| {
+                        d.remove::<bool>(asking);
+                    });
+                }
+            } else if ui.link(RichText::new("Reset all").size(12.0)).on_hover_text("Every seam back to the list's own way").clicked() {
+                ui.data_mut(|d| d.insert_temp(asking, true));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&str>, animate: bool, thumbs: bool, info: &RowInfo, act: &mut Option<Act>, mut mix: Option<&mut MixRows>) {
     const HEADER: f32 = 26.0;
     let p = pal();
     let width = ui.available_width();
     // (Compact: each song on one line, a small cover beside it.)
     let compact = info.view.compact;
     let row_h = if compact { COMPACT_ROW_H } else { ROW_H };
-    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + shown.len() as f32 * row_h), Sense::hover());
+    // A list played as a mix has a slim strip between each two songs for the seam
+    // between them, and the seam open in its editor right under it; else none of this.
+    let seam_h = if mix.is_some() { SEAM_H } else { 0.0 };
+    let open = mix.as_ref().and_then(|m| m.open).filter(|o| o + 1 < shown.len());
+    let editor_h = if open.is_some() { seam_editor_h(width) } else { 0.0 };
+    let pitch = row_h + seam_h;
+    let height = shown.len() as f32 * row_h + shown.len().saturating_sub(1) as f32 * seam_h + editor_h;
+    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + height), Sense::hover());
     let clip = ui.clip_rect();
     let top = area.top() + HEADER;
-    let first = ((clip.top() - top) / row_h).floor().max(0.0) as usize;
-    let last = (((clip.bottom() - top) / row_h).ceil().max(0.0) as usize).min(shown.len());
+    // Where row `row` starts, and which row is at `y` (in rows, from the first).
+    let row_y = |row: usize| top + row as f32 * pitch + if open.is_some_and(|o| row > o) { editor_h } else { 0.0 };
+    let row_at = |y: f32| {
+        let mut rel = y - top;
+        if let Some(o) = open.filter(|o| rel >= (o + 1) as f32 * pitch) {
+            rel = (rel - editor_h).max((o + 1) as f32 * pitch);
+        }
+        rel / pitch
+    };
+    let first = row_at(clip.top()).floor().max(0.0) as usize;
+    let last = (row_at(clip.bottom()).ceil().max(0.0) as usize).min(shown.len());
 
     // Column edges: number, title (with artist beneath), album, date added, the heart,
     // duration, and the ⋯ of everything else.
@@ -11279,7 +11580,16 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     for row in first..last {
         let index = shown[row];
         let t = &tracks[index];
-        let rect = snap(ui, Rect::from_min_size(pos2(area.left(), top + row as f32 * row_h), vec2(width, row_h)));
+        let rect = snap(ui, Rect::from_min_size(pos2(area.left(), row_y(row)), vec2(width, row_h)));
+        // The seam after this song, and its editor when open.
+        if let Some(mix) = mix.as_deref_mut().filter(|_| row + 1 < shown.len()) {
+            let strip = Rect::from_min_size(pos2(area.left() + cols[1] + 10.0, rect.bottom()), vec2((width - cols[1] - 10.0).max(0.0), seam_h));
+            seam_pill(ui, strip, mix, row, &tracks[shown[row + 1]], t);
+            if open == Some(row) {
+                let room = Rect::from_min_size(pos2(area.left(), rect.bottom() + seam_h), vec2(width, editor_h));
+                seam_editor(ui, room, mix, row, t, &tracks[shown[row + 1]]);
+            }
+        }
         if t.unloaded() {
             gap_row(ui, rect, row, t, index, &cell, info, act);
             continue;

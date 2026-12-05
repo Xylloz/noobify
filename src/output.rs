@@ -243,23 +243,244 @@ impl FadeCurve {
     }
 }
 
-/// How one song gives way to the next: how long the two sound together, and along
-/// which curve (see `Deck::claim`).
+pub use crate::transitions::TransitionMode;
+
+/// How one song gives way to the next: how long the two sound together, along which
+/// curve, and in which way (see `Deck::claim` and `shape`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransitionSpec {
     pub fade_secs: f32,
     pub curve: FadeCurve,
+    pub mode: TransitionMode,
 }
 
 impl TransitionSpec {
     /// The listener's crossfade of `ms`, as songs blend into the next.
+    #[cfg(test)]
     pub fn crossfade(ms: u32) -> Self {
-        Self { fade_secs: ms as f32 / 1000.0, curve: FadeCurve::EqualPower }
+        Self::of(TransitionMode::Fade, ms)
+    }
+
+    /// A hand-over of `ms` in the way `mode` (a hard cut is no blend, whatever its length).
+    pub fn of(mode: TransitionMode, ms: u32) -> Self {
+        let ms = if mode == TransitionMode::HardCut { 0 } else { ms };
+        Self { fade_secs: ms as f32 / 1000.0, curve: FadeCurve::EqualPower, mode }
     }
 
     /// The fade's length in frames at `rate`.
     fn frames(&self, rate: u32) -> u64 {
         (self.fade_secs.max(0.0) as f64 * rate as f64).round() as u64
+    }
+}
+
+/// One deck's sound over a hand-over, in parts each with its own gain: as it is
+/// (`dry`), its lows and highs either side of `SPLIT_HZ` (`lo`, `hi`, which add up to
+/// all of it), and its highs above `BRIGHT_HZ` alone (`bright`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeckMix {
+    pub dry: f32,
+    pub lo: f32,
+    pub hi: f32,
+    pub bright: f32,
+}
+
+impl DeckMix {
+    fn dry(g: f32) -> Self {
+        Self { dry: g, ..Default::default() }
+    }
+
+    /// How loud its lows and its highs are, all told.
+    pub fn bands(&self) -> (f32, f32) {
+        (self.dry + self.lo, self.dry + self.hi + self.bright)
+    }
+
+    /// About how loud it is (for sound let go of at once).
+    fn level(&self) -> f32 {
+        let (lo, hi) = self.bands();
+        lo.max(hi).clamp(0.0, 1.0)
+    }
+}
+
+/// Where Bass Swap parts the lows from the highs (Hz).
+pub const SPLIT_HZ: f32 = 220.0;
+
+/// What Rise's next song comes in as at first: its highs above this alone (Hz).
+pub const BRIGHT_HZ: f32 = 2_000.0;
+
+/// How far `t` is from `a` to `b`, from 0 to 1.
+fn span(t: f32, a: f32, b: f32) -> f32 {
+    ((t - a) / (b - a)).clamp(0.0, 1.0)
+}
+
+/// An S-curve from 0 to 1, flat at both ends.
+fn ease(u: f32) -> f32 {
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn power_out(u: f32) -> f32 {
+    (u.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).cos().max(0.0)
+}
+
+fn power_in(u: f32) -> f32 {
+    (u.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin().max(0.0)
+}
+
+/// The (outgoing, incoming) decks' parts at `t` through a hand-over in the way `mode`.
+/// Each starts where the songs are (the one going all there, as it is; the one coming
+/// silent) and ends so (the one coming all there, as it is), and moves smoothly between,
+/// so a hand-over never clicks at its start, its end, or anywhere in it.
+pub fn shape(mode: TransitionMode, t: f32) -> (DeckMix, DeckMix) {
+    let t = t.clamp(0.0, 1.0);
+    match mode {
+        // (Exactly as the crossfade always was. A hard cut has no blend to shape.)
+        TransitionMode::Fade | TransitionMode::HardCut => {
+            let (out, rise) = FadeCurve::EqualPower.gains(t);
+            (DeckMix::dry(out), DeckMix::dry(rise))
+        }
+        // The one going holds on at full until two thirds through, then fades; the one
+        // coming is all there a third of the way in.
+        TransitionMode::Overlap => (DeckMix::dry(power_out(span(t, 0.65, 1.0))), DeckMix::dry(power_in(span(t, 0.0, 0.35)))),
+        // Up to 0.45 the next song's highs come in, its lows held back; the lows swap
+        // over to 0.55 (equal power, so two kicks are never both there); then the highs
+        // of the one going fade. Each deck is parted into lows and highs only while it
+        // has to be: the one going from as it is just before the swap, the one coming
+        // back to as it is just after (where both its parts are whole, so the change
+        // can't be heard as a step).
+        TransitionMode::BassSwap => {
+            let parted = ease(span(t, 0.30, 0.45));
+            let out = DeckMix { dry: 1.0 - parted, lo: parted * power_out(span(t, 0.45, 0.55)), hi: parted * power_out(span(t, 0.55, 1.0)), bright: 0.0 };
+            let whole = ease(span(t, 0.55, 0.70));
+            let rise = DeckMix { dry: whole, lo: (1.0 - whole) * power_in(span(t, 0.45, 0.55)), hi: (1.0 - whole) * power_in(span(t, 0.0, 0.45)), bright: 0.0 };
+            (out, rise)
+        }
+        // The next song swells in from its highs alone to its whole sound, as the one
+        // going dips away under it.
+        TransitionMode::Rise => {
+            let (g, whole) = (power_in(t), ease(t));
+            (DeckMix::dry(power_out(t)), DeckMix { dry: g * whole, bright: g * (1.0 - whole), ..Default::default() })
+        }
+    }
+}
+
+/// A second-order filter (RBJ's), run in f64 so a low corner at a high rate stays true.
+#[derive(Clone, Copy, Debug, Default)]
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    z: [f64; 2],
+}
+
+impl Biquad {
+    /// A Butterworth low-pass (`high`: high-pass) at `hz`, from rest.
+    fn butterworth(hz: f32, rate: u32, high: bool) -> Self {
+        let w = std::f64::consts::TAU * (hz as f64 / rate.max(1) as f64).min(0.49);
+        let (cos, alpha) = (w.cos(), w.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2));
+        let a0 = 1.0 + alpha;
+        let b = if high { [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0] } else { [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0] };
+        Self { b: b.map(|v| v / a0), a: [-2.0 * cos / a0, (1.0 - alpha) / a0], z: [0.0; 2] }
+    }
+
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let x = x as f64;
+        let y = self.b[0] * x + self.z[0];
+        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
+        self.z[1] = self.b[2] * x - self.a[1] * y;
+        y as f32
+    }
+}
+
+/// A stereo Linkwitz-Riley crossover (two Butterworths each way): its lows and highs
+/// add up to the whole of the sound, only shifted in phase.
+#[derive(Clone, Copy, Debug)]
+struct Split {
+    lo: [[Biquad; 2]; 2],
+    hi: [[Biquad; 2]; 2],
+}
+
+impl Split {
+    fn new(hz: f32, rate: u32) -> Self {
+        let (lo, hi) = (Biquad::butterworth(hz, rate, false), Biquad::butterworth(hz, rate, true));
+        Self { lo: [[lo; 2]; 2], hi: [[hi; 2]; 2] }
+    }
+
+    /// The lows, then the highs, of a stereo frame.
+    #[inline]
+    fn run(&mut self, l: f32, r: f32) -> ((f32, f32), (f32, f32)) {
+        fn part(f: &mut [Biquad; 2], x: f32) -> f32 {
+            let y = f[0].run(x);
+            f[1].run(y)
+        }
+        let [lo_l, lo_r] = &mut self.lo;
+        let [hi_l, hi_r] = &mut self.hi;
+        ((part(lo_l, l), part(lo_r, r)), (part(hi_l, l), part(hi_r, r)))
+    }
+}
+
+/// What shapes both decks over a hand-over in any way but a plain fade (see `shape`):
+/// the filters each deck's sound goes through, run every frame of it so they never
+/// start in the middle of being heard.
+struct Shaper {
+    mode: TransitionMode,
+    out_split: Split,
+    in_split: Split,
+    in_bright: [Biquad; 2],
+}
+
+impl Shaper {
+    fn new(mode: TransitionMode, rate: u32) -> Option<Box<Self>> {
+        matches!(mode, TransitionMode::BassSwap | TransitionMode::Overlap | TransitionMode::Rise).then(|| {
+            let bright = Biquad::butterworth(BRIGHT_HZ, rate, true);
+            Box::new(Self { mode, out_split: Split::new(SPLIT_HZ, rate), in_split: Split::new(SPLIT_HZ, rate), in_bright: [bright; 2] })
+        })
+    }
+
+    /// One deck's frame, its parts each at its gain.
+    #[inline]
+    fn apply(mode: TransitionMode, mix: DeckMix, split: &mut Split, bright: Option<&mut [Biquad; 2]>, l: f32, r: f32) -> (f32, f32) {
+        let (mut yl, mut yr) = (l * mix.dry, r * mix.dry);
+        if mode == TransitionMode::BassSwap {
+            let ((ll, lr), (hl, hr)) = split.run(l, r);
+            yl += ll * mix.lo + hl * mix.hi;
+            yr += lr * mix.lo + hr * mix.hi;
+        }
+        if let Some(f) = bright.filter(|_| mode == TransitionMode::Rise) {
+            yl += f[0].run(l) * mix.bright;
+            yr += f[1].run(r) * mix.bright;
+        }
+        (yl, yr)
+    }
+
+    fn outgoing(&mut self, l: f32, r: f32, t: f32) -> (f32, f32) {
+        Self::apply(self.mode, shape(self.mode, t).0, &mut self.out_split, None, l, r)
+    }
+
+    fn incoming(&mut self, l: f32, r: f32, t: f32) -> (f32, f32) {
+        Self::apply(self.mode, shape(self.mode, t).1, &mut self.in_split, Some(&mut self.in_bright), l, r)
+    }
+
+    /// How far the sum's peaks are rounded off at `t`: fully once either band of the
+    /// two decks adds up to a little over one (see `Decks::frame`).
+    fn overlap(&self, t: f32) -> f32 {
+        let (out, rise) = shape(self.mode, t);
+        let ((ol, oh), (il, ih)) = (out.bands(), rise.bands());
+        (((ol + il).max(oh + ih) - 1.0) / 0.02).clamp(0.0, 1.0)
+    }
+}
+
+/// A hand-over as the decks take it: its length in frames, its curve and way, and the
+/// speakers' rate (for its filters).
+#[derive(Clone, Copy, Debug)]
+struct Blend {
+    frames: u64,
+    curve: FadeCurve,
+    mode: TransitionMode,
+    rate: u32,
+}
+
+impl Blend {
+    fn of(spec: TransitionSpec, rate: u32) -> Self {
+        Self { frames: spec.frames(rate), curve: spec.curve, mode: spec.mode, rate }
     }
 }
 
@@ -302,16 +523,32 @@ struct Decks {
     tail: VecDeque<f32>,
     /// How far the primary's fade-in after a cut has got (`RAMP`: all the way).
     ramp: usize,
+    /// Over a hand-over in any way but a plain fade: what shapes both decks (see `shape`).
+    shaper: Option<Box<Shaper>>,
 }
 
 impl Decks {
     fn new() -> Self {
-        Self { primary_id: 0, primary: VecDeque::new(), primary_fade: None, fading: None, last_faded: 0, tail: VecDeque::new(), ramp: RAMP }
+        Self { primary_id: 0, primary: VecDeque::new(), primary_fade: None, fading: None, last_faded: 0, tail: VecDeque::new(), ramp: RAMP, shaper: None }
     }
 
     /// The primary's gain over its rise (1 when not rising).
     fn rise(&self) -> f32 {
-        self.primary_fade.map_or(1.0, |(pos, total, curve)| curve.gains(pos as f32 / total.max(1) as f32).1)
+        self.primary_fade.map_or(1.0, |(pos, total, curve)| {
+            let t = pos as f32 / total.max(1) as f32;
+            match &self.shaper {
+                Some(sh) => shape(sh.mode, t).1.level(),
+                None => curve.gains(t).1,
+            }
+        })
+    }
+
+    /// The fading deck's gain where its fade has got.
+    fn fading_gain(&self) -> f32 {
+        self.fading.as_ref().map_or(0.0, |f| match &self.shaper {
+            Some(sh) => shape(sh.mode, f.fade_pos as f32 / f.fade_total.max(1) as f32).0.level(),
+            None => f.gain(),
+        })
     }
 
     /// Fades the first `RAMP` frames of `queue` out (from `gain`) into `tail`, under
@@ -338,13 +575,22 @@ impl Decks {
         Self::let_go(&mut self.tail, &mut self.primary, gain);
         self.primary_fade = None;
         self.ramp = 0;
+        self.settle();
     }
 
     /// Lets the fading deck go at once (faded out).
     fn drop_fading(&mut self) {
+        let gain = self.fading_gain();
         if let Some(mut f) = self.fading.take() {
-            let gain = f.gain();
             Self::let_go(&mut self.tail, &mut f.queue, gain);
+        }
+        self.settle();
+    }
+
+    /// The hand-over's shaping is let go of once neither deck is in it any more.
+    fn settle(&mut self) {
+        if self.primary_fade.is_none() && self.fading.is_none() {
+            self.shaper = None;
         }
     }
 
@@ -357,16 +603,18 @@ impl Decks {
     /// Deck `id` takes over as the one playing. With a fade (`frames` long, along
     /// `curve`), the one playing now fades out under it as it rises; without one (or
     /// with nothing playing), whatever was playing is let go of.
-    fn claim(&mut self, id: u64, fade: Option<(u64, FadeCurve)>) {
-        match fade.filter(|(frames, _)| *frames > 0 && self.primary_id != 0) {
-            Some((total, curve)) => {
+    fn claim(&mut self, id: u64, fade: Option<Blend>) {
+        match fade.filter(|b| b.frames > 0 && self.primary_id != 0) {
+            Some(Blend { frames: total, curve, mode, rate }) => {
                 self.drop_fading();
                 let queue = std::mem::take(&mut self.primary);
                 self.fading = Some(FadingDeck { id: self.primary_id, queue, done: false, fade_pos: 0, fade_total: total, curve });
                 self.last_faded = self.primary_id;
                 self.primary_fade = Some((0, total, curve));
                 self.ramp = RAMP;
+                self.shaper = Shaper::new(mode, rate);
             }
+            // (A hard cut, too: what was playing fades out over a few ms, never cut.)
             None => self.clear(),
         }
         self.primary_id = id;
@@ -387,7 +635,14 @@ impl Decks {
     fn frame(&mut self, primary: &mut fault::Pace, fading: &mut fault::Pace) -> (f32, f32) {
         let had = !self.primary.is_empty();
         let (mut l, mut r) = primary.frame(&mut self.primary);
-        let mut g = self.rise();
+        // Shaped over a hand-over in another way than a plain fade (see `shape`).
+        let mut g = match (self.shaper.as_mut(), self.primary_fade) {
+            (Some(sh), Some((pos, total, _))) => {
+                (l, r) = sh.incoming(l, r, pos as f32 / total.max(1) as f32);
+                1.0
+            }
+            _ => self.rise(),
+        };
         if let Some((pos, total, _)) = self.primary_fade.as_mut() {
             *pos += 1;
             if *pos >= *total {
@@ -401,17 +656,28 @@ impl Decks {
         (l, r) = (l * g, r * g);
         let mut overlap = 0.0;
         if let Some(f) = self.fading.as_mut() {
-            let (out, rise) = f.curve.gains(f.fade_pos as f32 / f.fade_total.max(1) as f32);
+            let t = f.fade_pos as f32 / f.fade_total.max(1) as f32;
             let (fl, fr) = fading.frame(&mut f.queue);
-            (l, r) = (l + fl * out, r + fr * out);
-            // (Fully rounded off once the two gains add up to a little over one: two
-            // songs each within full scale then stay within it, see `soft`.)
-            overlap = ((out + rise - 1.0) / 0.02).clamp(0.0, 1.0);
+            match self.shaper.as_mut() {
+                Some(sh) => {
+                    let (ol, or) = sh.outgoing(fl, fr, t);
+                    (l, r) = (l + ol, r + or);
+                    overlap = sh.overlap(t);
+                }
+                None => {
+                    let (out, rise) = f.curve.gains(t);
+                    (l, r) = (l + fl * out, r + fr * out);
+                    // (Fully rounded off once the two gains add up to a little over one:
+                    // two songs each within full scale then stay within it, see `soft`.)
+                    overlap = ((out + rise - 1.0) / 0.02).clamp(0.0, 1.0);
+                }
+            }
             f.fade_pos += 1;
             if f.fade_pos >= f.fade_total || (f.done && f.queue.is_empty()) {
                 self.fading = None;
             }
         }
+        self.settle();
         if self.tail.len() >= 2 {
             l += self.tail.pop_front().unwrap_or(0.0);
             r += self.tail.pop_front().unwrap_or(0.0);
@@ -797,6 +1063,28 @@ impl Drop for Output {
 /// the first deck to claim them, let go of with the last.
 static MIXER: Mutex<std::sync::Weak<Output>> = Mutex::new(std::sync::Weak::new());
 
+/// The speakers a seam's preview plays through (see `Lane::Preview`), as `MIXER`.
+static PREVIEW_MIXER: Mutex<std::sync::Weak<Output>> = Mutex::new(std::sync::Weak::new());
+
+/// Which speakers a deck plays through: the songs played (`Main`), or a seam being
+/// tried out in a playlist's mix (`Preview`), on a stream of its own, so nothing of it
+/// ever takes the place of the song playing, which stays as it was, paused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lane {
+    #[default]
+    Main,
+    Preview,
+}
+
+impl Lane {
+    fn mixer(self) -> &'static Mutex<std::sync::Weak<Output>> {
+        match self {
+            Lane::Main => &MIXER,
+            Lane::Preview => &PREVIEW_MIXER,
+        }
+    }
+}
+
 /// How many decks were claimed: each has the next number.
 static DECKS: AtomicU64 = AtomicU64::new(0);
 
@@ -808,6 +1096,7 @@ pub struct Deck {
     id: u64,
     /// Samples per second the speakers run at; decode to exactly this.
     pub rate: u32,
+    lane: Lane,
 }
 
 impl Deck {
@@ -817,9 +1106,10 @@ impl Deck {
     /// None once `stop` says the song was let go of (skipped past): looked at while the
     /// speakers are held, so a song let go of never takes them over from the one after
     /// it, nor opens them.
-    pub fn claim(volume: &Arc<AtomicU32>, fade: Option<TransitionSpec>, stop: &AtomicBool) -> Result<Option<Deck>, String> {
+    /// On the speakers of `lane` (the songs played, or a seam's preview).
+    pub fn claim(lane: Lane, volume: &Arc<AtomicU32>, fade: Option<TransitionSpec>, stop: &AtomicBool) -> Result<Option<Deck>, String> {
         let id = DECKS.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut mixer = MIXER.locked();
+        let mut mixer = lane.mixer().locked();
         if stop.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -831,7 +1121,10 @@ impl Deck {
                 out
             }
         };
-        Ok(Self::take_unless(out, id, fade, stop))
+        Ok(Self::take_unless(out, id, fade, stop).map(|mut deck| {
+            deck.lane = lane;
+            deck
+        }))
     }
 
     /// Deck `id` takes over `out` (see `take`), unless `stop` says its song was let go of.
@@ -841,9 +1134,9 @@ impl Deck {
 
     /// Deck `id` takes over `out` (see `claim`).
     fn take(out: Arc<Output>, id: u64, fade: Option<TransitionSpec>) -> Deck {
-        out.shared.decks.locked().claim(id, fade.map(|f| (f.frames(out.rate), f.curve)));
+        out.shared.decks.locked().claim(id, fade.map(|f| Blend::of(f, out.rate)));
         out.shared.begun.store(false, Ordering::Relaxed);
-        Deck { rate: out.rate, out, id }
+        Deck { rate: out.rate, out, id, lane: Lane::Main }
     }
 
     /// Queues stereo samples, waiting while the queue is full. Returns false if the
@@ -944,7 +1237,7 @@ impl Deck {
     /// (as found now) and it plays on, at their rate. False if another song has taken
     /// them over since (it plays no more).
     pub fn reopen(&mut self, volume: &Arc<AtomicU32>) -> Result<bool, String> {
-        let mut mixer = MIXER.locked();
+        let mut mixer = self.lane.mixer().locked();
         let out = match mixer.upgrade().filter(|out| !out.broken()) {
             Some(out) if Arc::ptr_eq(&out, &self.out) => out,
             // Opened again by another deck since: this plays on through them, unless
@@ -1799,7 +2092,7 @@ mod tests {
     #[test]
     fn a_song_let_go_of_never_takes_the_speakers_over() {
         let stop = AtomicBool::new(true);
-        assert!(Deck::claim(&Arc::new(AtomicU32::new(0)), None, &stop).unwrap().is_none());
+        assert!(Deck::claim(Lane::Main, &Arc::new(AtomicU32::new(0)), None, &stop).unwrap().is_none());
         let out = speakers();
         let a = deck(&out, 1, None);
         out.shared.decks.locked().primary.extend(level(10, 0.5));
@@ -2023,5 +2316,144 @@ mod tests {
         e.pause(true);
         assert!(out.shared.paused.load(Ordering::Relaxed));
         drop((d, e));
+    }
+
+    /// `secs` of a stereo sine at `hz`, `amp` high, from its zero.
+    fn sine(secs: f32, hz: f32, rate: u32, amp: f32) -> Vec<f32> {
+        (0..(secs * rate as f32) as usize).flat_map(|i| {
+            let x = (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin() * amp;
+            [x, x]
+        }).collect()
+    }
+
+    /// Song A (`a_hz`) playing a moment, then song B (`b_hz`) taking over in the way
+    /// `mode` over `ms`, played through to after the hand-over: every frame heard.
+    fn hand_over(mode: TransitionMode, rate: u32, ms: u32, (a_hz, b_hz): (f32, f32), amp: f32) -> Vec<(f32, f32)> {
+        let mut decks = Decks::new();
+        let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+        decks.claim(1, None);
+        decks.ramp = RAMP;
+        decks.primary.extend(sine(2.0, a_hz, rate, amp));
+        let mut heard = Vec::new();
+        for _ in 0..rate / 10 {
+            heard.push(decks.frame(&mut pa, &mut pb));
+        }
+        decks.claim(2, Some(Blend::of(TransitionSpec::of(mode, ms), rate)));
+        decks.primary.extend(sine(2.0, b_hz, rate, amp));
+        for _ in 0..(rate as u64 * (ms as u64 + 200) / 1000) {
+            heard.push(decks.frame(&mut pa, &mut pb));
+        }
+        assert!(decks.fading.is_none() && decks.primary_fade.is_none() && decks.shaper.is_none(), "{mode:?}: still handing over after it");
+        heard
+    }
+
+    /// Every way, at either usual rate, gives sound (never a NaN or an infinity), and two
+    /// songs at full scale handed over never go past it.
+    #[test]
+    fn every_way_stays_finite_and_within_full_scale() {
+        for rate in [44_100, 48_000] {
+            for mode in TransitionMode::ALL {
+                let heard = hand_over(mode, rate, 1_000, (440.0, 554.0), 1.0);
+                assert!(heard.iter().all(|(l, r)| l.is_finite() && r.is_finite()), "{mode:?} at {rate}");
+                let peak = heard.iter().fold(0.0f32, |p, (l, r)| p.max(l.abs()).max(r.abs()));
+                assert!(peak <= 1.0, "{mode:?} at {rate} clipped at {peak}");
+                assert!(peak > 0.85, "{mode:?} at {rate} rounded off too far ({peak})");
+            }
+        }
+    }
+
+    /// Each way moves from one song to the other smoothly: its gains have no jump
+    /// anywhere (at its start, between its stages, at its end), and start and end where
+    /// the songs alone are; heard, slow waves through it never step.
+    #[test]
+    fn every_way_moves_without_a_step() {
+        for mode in TransitionMode::ALL {
+            let (out, rise) = shape(mode, 0.0);
+            assert_eq!(out.bands(), (1.0, 1.0), "{mode:?} doesn't start with the song going whole");
+            assert_eq!(rise.bands(), (0.0, 0.0), "{mode:?} doesn't start silent");
+            let (out, rise) = shape(mode, 1.0);
+            assert!(out.bands().0.abs() < 1e-6 && out.bands().1.abs() < 1e-6, "{mode:?} doesn't end with the song gone");
+            assert_eq!(rise, DeckMix::dry(1.0), "{mode:?} doesn't end on the next song as it is");
+            let steps = 10_000;
+            let mut last = shape(mode, 0.0);
+            for i in 1..=steps {
+                let now = shape(mode, i as f32 / steps as f32);
+                for (a, b) in [(last.0, now.0), (last.1, now.1)] {
+                    let d = (a.dry - b.dry).abs().max((a.lo - b.lo).abs()).max((a.hi - b.hi).abs()).max((a.bright - b.bright).abs());
+                    assert!(d < 0.003, "{mode:?} jumps by {d} at {}", i as f32 / steps as f32);
+                }
+                last = now;
+            }
+            // Heard: waves slow enough that any step in the gains would show.
+            for rate in [44_100, 48_000] {
+                let heard = hand_over(mode, rate, 500, (5.0, 7.0), 0.5);
+                let most = heard.windows(2).map(|w| (w[1].0 - w[0].0).abs()).fold(0.0f32, f32::max);
+                assert!(most < 0.004, "{mode:?} at {rate} steps by {most}");
+            }
+        }
+    }
+
+    /// The loudest a tone of `hz` comes out of a deck shaped at `t` (once its filters
+    /// have settled).
+    fn through(mode: TransitionMode, incoming: bool, t: f32, hz: f32) -> f32 {
+        let rate = 48_000;
+        let mut sh = Shaper::new(mode, rate).unwrap();
+        let wave = sine(1.0, hz, rate, 1.0);
+        let mut peak = 0.0f32;
+        for (i, x) in wave.chunks(2).enumerate() {
+            let (l, _) = if incoming { sh.incoming(x[0], x[1], t) } else { sh.outgoing(x[0], x[1], t) };
+            if i > rate as usize / 2 {
+                peak = peak.max(l.abs());
+            }
+        }
+        peak
+    }
+
+    /// Bass Swap keeps the lows apart: before the swap only the next song's highs come
+    /// in, after it only the song going's highs are left; at the swap the lows trade.
+    #[test]
+    fn bass_swap_keeps_the_lows_apart() {
+        let bass = |incoming, t| through(TransitionMode::BassSwap, incoming, t, 80.0);
+        let highs = |incoming, t| through(TransitionMode::BassSwap, incoming, t, 2_000.0);
+        assert!(bass(true, 0.40) < 0.05, "the next song's bass came in early: {}", bass(true, 0.40));
+        assert!(highs(true, 0.40) > 0.9, "the next song's highs held back: {}", highs(true, 0.40));
+        assert!(bass(false, 0.70) < 0.05, "the bass going stayed: {}", bass(false, 0.70));
+        assert!(highs(false, 0.70) > 0.8, "the highs going left early: {}", highs(false, 0.70));
+        // Before the swap the song going's bass is whole; after it, the next song's.
+        assert!(bass(false, 0.44) > 0.95 && bass(true, 0.56) > 0.95);
+        // Halfway through the swap each has about half its power.
+        let (o, i) = (bass(false, 0.50), bass(true, 0.50));
+        assert!((o * o + i * i - 1.0).abs() < 0.08, "the swap's power {}", o * o + i * i);
+    }
+
+    /// Rise brings the next song in thin (its lows held off), filling out to the whole
+    /// of it by the end.
+    #[test]
+    fn rise_comes_in_thin_and_fills_out() {
+        let at = |t, hz| through(TransitionMode::Rise, true, t, hz);
+        assert!(at(0.1, 80.0) < at(0.1, 4_000.0) * 0.2, "lows {} against highs {}", at(0.1, 80.0), at(0.1, 4_000.0));
+        assert!(at(0.3, 80.0) < at(0.3, 4_000.0) * 0.5);
+        assert!((at(1.0, 80.0) - 1.0).abs() < 0.01 && (at(1.0, 4_000.0) - 1.0).abs() < 0.01, "not whole at the end");
+        // Overlap keeps the song going whole most of the way.
+        assert!((through(TransitionMode::Overlap, false, 0.6, 440.0) - 1.0).abs() < 0.01);
+        assert!((through(TransitionMode::Overlap, true, 0.4, 440.0) - 1.0).abs() < 0.01);
+    }
+
+    /// A hard cut is no blend, however long it was asked to be: the song going fades out
+    /// over a few ms, the next is there at once.
+    #[test]
+    fn a_hard_cut_is_no_blend() {
+        let spec = TransitionSpec::of(TransitionMode::HardCut, 8_000);
+        assert_eq!(spec.fade_secs, 0.0);
+        assert_eq!(TransitionSpec::crossfade(6_000), TransitionSpec::of(TransitionMode::Fade, 6_000));
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        assert!(a.write(&level(4_000, 0.8), || true));
+        let b = deck(&out, 2, Some(spec));
+        assert!(a.gone() && !a.faded());
+        let decks = out.shared.decks.locked();
+        assert!(decks.fading.is_none() && decks.shaper.is_none() && decks.tail.len() <= RAMP * 2);
+        drop(decks);
+        drop((a, b));
     }
 }

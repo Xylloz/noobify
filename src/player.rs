@@ -1555,6 +1555,19 @@ enum Cmd {
     /// The crossfade was changed in Settings: the song playing blends by it from now on
     /// (see `Engine::crossfade_changed`).
     CrossfadeChanged,
+    /// A playlist's mix was changed (see `transitions`): the song playing hands over to
+    /// the next by it from now on, as for `CrossfadeChanged`.
+    MixChanged,
+    /// Try a seam of a playlist's mix out (see `PlayerHandle::preview_transition`).
+    Preview(Box<PreviewAsk>),
+    /// Stop the seam being tried out.
+    PreviewStop,
+    /// What a song of the seam tried out (that preview's number; the second song: true)
+    /// says.
+    PreviewYt(u64, bool, youtube::Event),
+    /// The seam tried out (by its number) moves on to its next stage (the step it was
+    /// asked for at: see `Engine::preview_after`).
+    PreviewStep(u64, u32),
     /// The song (by uri) is to keep the sound it plays now after all: one staged to take
     /// over from it is let go.
     RevoiceCancel(String),
@@ -1580,7 +1593,7 @@ impl Cmd {
     /// Spotify connected (which songs wait on). The rest are reads through the session.
     fn foreground(&self) -> bool {
         match self {
-            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
+            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
             #[cfg(feature = "e2e")]
             Cmd::E2eUnavailable(_) => true,
             Cmd::Connect | Cmd::Session(..) | Cmd::Radio(..) | Cmd::Artist(..) | Cmd::Similar(..) | Cmd::Albums(..) | Cmd::Releases(..) | Cmd::Album(..) | Cmd::Ahead | Cmd::Picks(_) | Cmd::AccountKind => false,
@@ -2146,6 +2159,8 @@ impl PlayerHandle {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            preview: None,
+            previews: 0,
             connecting: None,
             connects: 0,
             session_waiters: Vec::new(),
@@ -2516,6 +2531,22 @@ impl PlayerHandle {
         }
     }
 
+    /// Tries the seam `key` of a playlist's mix out: the end of `from` handing over to
+    /// `to` as `edge` says, a moment of each, on speakers of their own. The song playing
+    /// pauses for it; the queue, what was played and what was skipped are as they were.
+    /// Said as it goes by `preview_state`; stopped by `stop_preview`, or by anything
+    /// played (see `Engine::preview_stop`).
+    pub fn preview_transition(&self, key: &str, from: &Track, to: &Track, edge: &crate::transitions::TransitionEdge) {
+        set_preview(PreviewStage::Loading, key, None);
+        let ask = PreviewAsk { key: key.to_owned(), from: from.clone(), to: to.clone(), edge: edge.clone() };
+        let _ = self.tx.send(Cmd::Preview(Box::new(ask)));
+    }
+
+    /// Stops the seam being tried out (see `preview_transition`).
+    pub fn stop_preview(&self) {
+        let _ = self.tx.send(Cmd::PreviewStop);
+    }
+
     pub fn next(&self) {
         if crate::along::ask(crate::along::Ask::Next) {
             return;
@@ -2848,6 +2879,10 @@ struct Engine {
     xf_gen: u64,
     /// The load that starts the song blending in, and how it blends (see `load_at`).
     crossfade_go: Option<(u64, crate::output::TransitionSpec)>,
+    /// A seam of a playlist's mix being tried out (see `preview_start`).
+    preview: Option<PreviewRun>,
+    /// How many seams were tried out: each has the next number.
+    previews: u64,
     /// The connecting under way, if any (see `begin_connect`): its number, and where
     /// what came of it is said.
     connecting: Option<(u64, tokio::sync::watch::Receiver<Option<Result<Session, String>>>)>,
@@ -2880,6 +2915,8 @@ struct CrossfadeStaged {
     uri: String,
     /// Where it plays from (`youtube::key_of`): the song taken over only from there.
     key: String,
+    /// Where in it it starts (ms; a playlist's mix may start it in: see `transitions`).
+    at: u32,
     /// Its first sound is read: it can blend in at once.
     ready: bool,
 }
@@ -3295,6 +3332,8 @@ impl Engine {
                 if n != self.loads.load(Ordering::SeqCst) {
                     return; // a newer ask is on its way, for the song landed on
                 }
+                // (A song started stops a seam being tried out.)
+                self.preview_stop(None);
                 self.load().await;
                 // (Not for a song let go of while Spotify connects: it hasn't started,
                 // and is loaded again once connected, see `connected`.)
@@ -3365,7 +3404,11 @@ impl Engine {
             }
             Cmd::RevoiceGo(number) => self.revoice_due(number),
             Cmd::Crossfade(look) => self.crossfade_check(look),
-            Cmd::CrossfadeChanged => self.crossfade_changed(),
+            Cmd::CrossfadeChanged | Cmd::MixChanged => self.crossfade_changed(),
+            Cmd::Preview(ask) => self.preview_start(*ask),
+            Cmd::PreviewStop => self.preview_stop(None),
+            Cmd::PreviewYt(number, second, ev) => self.preview_event(number, second, ev),
+            Cmd::PreviewStep(number, step) => self.preview_step(number, step),
             Cmd::RevoiceCancel(uri) => {
                 if self.staged.as_ref().is_some_and(|st| st.uri == uri) {
                     crate::trace("audio: the switch of sound was taken back before it was made");
@@ -3427,6 +3470,11 @@ impl Engine {
             // Meant for a song since replaced (or started over).
             Cmd::Seek(n, _) if n != self.loads.load(Ordering::SeqCst) => {}
             Cmd::Play | Cmd::Pause | Cmd::Seek(..) => {
+                // Played on or jumped in, the song playing is heard again: a seam being
+                // tried out stops (a pause leaves it, the song playing paused for it).
+                if !matches!(cmd, Cmd::Pause) {
+                    self.preview_stop(None);
+                }
                 // A jump lets go of the song fading out and of the one got ready to
                 // blend in: the look-ahead begins again from where it lands.
                 if matches!(cmd, Cmd::Seek(..)) {
@@ -3902,16 +3950,23 @@ impl Engine {
     /// for its blend into the next begins again from where it is.
     fn crossfade_plan(&mut self) {
         self.xf_gen += 1;
-        if crossfade_ms() > 0 {
+        if crossfade_ms() > 0 || self.mixing() {
             self.crossfade_check(self.xf_gen);
         }
+    }
+
+    /// Whether the song playing was queued from a playlist whose mix is on (see
+    /// `transitions`): it may hand over to the next by it, crossfade or not.
+    fn mixing(&self) -> bool {
+        let list = self.state.locked().current().and_then(|t| crate::transitions::list_of(t.from.as_deref()));
+        list.is_some_and(|l| crate::transitions::mix(&l).enabled)
     }
 
     /// The crossfade was changed in Settings: the song playing blends into the next by
     /// it at once (turned off, nothing is got ready for it any more), rather than from
     /// the next song's start.
     fn crossfade_changed(&mut self) {
-        if crossfade_ms() == 0 {
+        if crossfade_ms() == 0 && !self.mixing() {
             self.crossfade_staged = None;
         }
         self.crossfade_plan();
@@ -3943,7 +3998,7 @@ impl Engine {
         }
         let cfg = crossfade_ms();
         let Some((_, playing)) = self.yt.as_ref() else { return };
-        if cfg == 0 {
+        if cfg == 0 && !self.mixing() {
             self.crossfade_staged = None;
             return;
         }
@@ -3960,7 +4015,7 @@ impl Engine {
             playing.probe();
             return self.crossfade_after(500);
         }
-        let (cur, next, pos, voiced, shuffle, repeat) = {
+        let (cur, next, pos, voiced, shuffle, repeat, slot) = {
             let s = self.state.locked();
             // (Paused: looked at again as it plays on.)
             if !s.playing || s.loading {
@@ -3970,9 +4025,14 @@ impl Engine {
             let next = if s.repeat == Repeat::Track { Some(cur.clone()) } else { s.coming(1).into_iter().next() };
             // (Not `position_ms`, which stops at the catalogue's length.)
             let pos = s.pos_ms.saturating_add(s.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32);
-            (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat)
+            let slot = s.index.and_then(|i| list_slot(&s.queue, i));
+            (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat, slot)
         };
-        let earliest = len.saturating_sub(cfg + CROSSFADE_PRIME_MS);
+        let party = crate::along::following().is_some() || crate::along::started();
+        // The seam made in the playlist both come from, if any (see `transitions`).
+        let seam = next.as_ref().and_then(|next| seam_between(&cur, next, slot, shuffle, repeat, party));
+        let lead = seam.as_ref().map_or(cfg, |e| e.out_trim_ms + e.fade_secs as u32 * 1000);
+        let earliest = len.saturating_sub(lead + CROSSFADE_PRIME_MS);
         if pos < earliest {
             return self.crossfade_after(earliest - pos);
         }
@@ -3988,39 +4048,38 @@ impl Engine {
         let repeat_one = repeat == Repeat::Track;
         let source = self.source_now(&next);
         let bars = CrossfadeBars {
-            party: crate::along::following().is_some() || crate::along::started(),
+            party,
             video: voiced || crate::video::voice(&next).is_some() || (crate::video::watching() && (crate::video::known_picture(&cur).is_some() || crate::video::known_picture(&next).is_some())),
             spotify: source.is_none(),
             not_here: !repeat_one && !source.as_ref().is_some_and(|s| matches!(s, youtube::Source::File(_)) || youtube::is_here(s)),
             album: album_runs_on(shuffle, repeat, &cur, &next),
         };
-        let fade = crossfade_for(cfg, len, if repeat_one { len } else { next.duration_ms }, bars);
-        let Some(source) = source.filter(|_| fade > 0) else { return again(self) };
-        let due = len - fade;
+        let plan = seam_plan(cfg, len, if repeat_one { len } else { next.duration_ms }, bars, seam.as_ref());
+        let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
+        let due = plan.due_ms;
         let prime = due.saturating_sub(CROSSFADE_PRIME_MS);
         if pos < prime {
             return self.crossfade_after(prime - pos);
         }
         let key = youtube::key_of(&source);
-        if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == next.uri && st.key == key) {
+        if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == next.uri && st.key == key && st.at == plan.in_ms) {
             self.yt_count += 1;
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
             // (The same song again: from the audio playing now, all of it here.)
             let same = self.yt.as_ref().map(|(_, p)| p).filter(|_| repeat_one);
-            let playback = youtube::play_crossfade(source, same, self.volume.clone(), move |ev| {
+            let playback = youtube::play_crossfade(source, plan.in_ms, same, self.volume.clone(), move |ev| {
                 let _ = tx.send(Cmd::Yt(number, ev));
                 notify();
             });
-            crate::trace(&format!("audio: {} got ready to blend in over {fade} ms", next.uri));
-            self.crossfade_staged = Some(CrossfadeStaged { number, playback, uri: next.uri.clone(), key, ready: false });
+            crate::trace(&format!("audio: {} got ready to come in at {} ms, {:?} over {} ms", next.uri, plan.in_ms, plan.mode, plan.fade_ms));
+            self.crossfade_staged = Some(CrossfadeStaged { number, playback, uri: next.uri.clone(), key, at: plan.in_ms, ready: false });
         }
         if pos < due {
             return self.crossfade_after(due - pos);
         }
         if self.crossfade_staged.as_ref().is_some_and(|st| st.ready) {
-            let fade = fade.min(left);
-            if fade >= CROSSFADE_LEAST_MS {
-                self.crossfade_begin(fade);
+            if let Some(spec) = plan.late(pos) {
+                self.crossfade_begin(spec);
             }
             return;
         }
@@ -4030,18 +4089,131 @@ impl Engine {
         }
     }
 
-    /// Begins the blend into the next song (got ready: `crossfade_staged`) over `fade`
-    /// ms: the queue moves on now, the song playing becomes the one fading out (what it
+    /// Tries a seam of a playlist's mix out (see `PlayerHandle::preview_transition`): the
+    /// song playing pauses (and stays where it is, in the queue as it was), and the two
+    /// songs are got ready on speakers of their own, the first from a moment before the
+    /// seam, the next from where the seam starts it. Only songs whose audio is here: a
+    /// preview never asks YouTube for anything.
+    fn preview_start(&mut self, ask: PreviewAsk) {
+        self.preview_stop(None);
+        let refuse = |why: &str| set_preview(PreviewStage::Idle, &ask.key, Some(why.to_owned()));
+        if crate::along::following().is_some() || crate::along::started() {
+            return refuse("Previews are off in a listening party.");
+        }
+        let here = |s: &youtube::Source| matches!(s, youtube::Source::File(_)) || youtube::is_here(s);
+        let (Some(a), Some(b)) = (self.source_now(&ask.from).filter(here), self.source_now(&ask.to).filter(here)) else {
+            return refuse("Download both songs to preview this seam.");
+        };
+        let Some(plan) = preview_plan(&ask.edge, ask.from.duration_ms, ask.to.duration_ms) else {
+            return refuse("This song's length isn't known yet.");
+        };
+        // (Paused as the listener would: played on, it goes on from where it was.)
+        if self.state.locked().playing {
+            let _ = self.tx.send(Cmd::Pause);
+        }
+        self.previews += 1;
+        let number = self.previews;
+        let play = |source: youtube::Source, at: u32, second: bool| {
+            let (tx, notify) = (self.tx.clone(), self.notify.clone());
+            youtube::play_preview(source, at, self.volume.clone(), move |ev| {
+                let _ = tx.send(Cmd::PreviewYt(number, second, ev));
+                notify();
+            })
+        };
+        let (a, b) = (play(a, plan.a_from_ms, false), play(b, plan.in_ms, true));
+        crate::trace(&format!("audio: previewing a seam, {:?} over {:.1} s, from {} ms into {} ms", plan.spec.mode, plan.spec.fade_secs, plan.a_from_ms, plan.in_ms));
+        self.preview = Some(PreviewRun { number, key: ask.key.clone(), plan, a, b, ready: (false, false), stage: PreviewStage::Loading, step: 0, waits: 0 });
+        set_preview(PreviewStage::Loading, &ask.key, None);
+        (self.notify)();
+    }
+
+    /// Stops the seam being tried out, if any: both its songs fade out in a moment
+    /// (`output::Deck`'s let go), and the speakers they had are closed. `note`: why, to
+    /// show (it couldn't go on).
+    fn preview_stop(&mut self, note: Option<String>) {
+        let run = self.preview.take();
+        if run.is_none() && note.is_none() {
+            return;
+        }
+        let key = run.as_ref().map(|r| r.key.clone()).unwrap_or_else(|| preview_state().key);
+        drop(run);
+        set_preview(PreviewStage::Idle, &key, note);
+        (self.notify)();
+    }
+
+    /// What a song of the seam tried out says: ready (the first is let go at once, on
+    /// its own speakers), or failed (the preview stops). Nothing else of it counts.
+    fn preview_event(&mut self, number: u64, second: bool, ev: youtube::Event) {
+        let Some(run) = self.preview.as_mut().filter(|r| r.number == number) else { return };
+        match ev {
+            youtube::Event::Failed(e) => self.preview_stop(Some(format!("Couldn't preview this seam: {e}"))),
+            youtube::Event::Paused(_) if second => run.ready.1 = true,
+            youtube::Event::Paused(_) if !run.ready.0 => {
+                run.ready.0 = true;
+                if run.stage == PreviewStage::Loading {
+                    run.a.crossfade_in(None, false);
+                    run.stage = PreviewStage::PlayingA;
+                    let lead = run.plan.lead_ms;
+                    set_preview(run.stage, &run.key.clone(), None);
+                    self.preview_after(lead);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The seam tried out moves on in `ms` (see `preview_step`).
+    fn preview_after(&mut self, ms: u32) {
+        let Some(run) = self.preview.as_mut() else { return };
+        run.step += 1;
+        let (tx, number, step) = (self.tx.clone(), run.number, run.step);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
+            let _ = tx.send(Cmd::PreviewStep(number, step));
+        });
+    }
+
+    /// The seam tried out moves on: at the seam the next song takes over as the seam
+    /// says (waiting a moment for it, if it isn't ready yet), plays on its own a moment
+    /// after the blend, and then the preview is over.
+    fn preview_step(&mut self, number: u64, step: u32) {
+        let Some(run) = self.preview.as_mut().filter(|r| r.number == number && r.step == step) else { return };
+        let next = match run.stage {
+            PreviewStage::PlayingA if !run.ready.1 => {
+                run.waits += 1;
+                if run.waits > 50 {
+                    return self.preview_stop(Some("The next song didn't get ready in time.".to_owned()));
+                }
+                return self.preview_after(100);
+            }
+            PreviewStage::PlayingA => {
+                run.b.crossfade_in(Some(run.plan.spec), false);
+                let fade = (run.plan.spec.fade_secs * 1000.0).round() as u32;
+                if fade > 0 { (PreviewStage::Transitioning, fade) } else { (PreviewStage::PlayingB, PREVIEW_TAIL_MS) }
+            }
+            PreviewStage::Transitioning => (PreviewStage::PlayingB, PREVIEW_TAIL_MS),
+            PreviewStage::PlayingB => return self.preview_stop(None),
+            PreviewStage::Idle | PreviewStage::Loading => return,
+        };
+        run.stage = next.0;
+        set_preview(run.stage, &run.key.clone(), None);
+        self.preview_after(next.1);
+        (self.notify)();
+    }
+
+    /// Begins the blend into the next song (got ready: `crossfade_staged`) as `spec`
+    /// says (a hard cut: at once): the queue moves on now, the song playing becomes the one fading out (what it
     /// says from here moves nothing: see `youtube_event`), and the next is started by
     /// the load this asks for, blending in (see `play_elsewhere`).
-    fn crossfade_begin(&mut self, fade: u32) {
+    fn crossfade_begin(&mut self, spec: crate::output::TransitionSpec) {
         if !self.state.locked().advance(true) {
             return;
         }
         self.fading_yt = self.yt.take();
         let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
-        self.crossfade_go = Some((n, crate::output::TransitionSpec::crossfade(fade)));
-        crate::trace(&format!("audio: blending into the next song over {fade} ms"));
+        self.crossfade_go = Some((n, spec));
+        crate::trace(&format!("audio: handing over to the next song, {:?} over {:.1} s", spec.mode, spec.fade_secs));
         let _ = self.tx.send(Cmd::LoadCurrent(n));
     }
 
@@ -5148,6 +5320,198 @@ pub(crate) fn crossfade_for(cfg_ms: u32, cur_ms: u32, next_ms: u32, bars: Crossf
     if bars.any() { 0 } else { effective_crossfade_ms(cfg_ms, cur_ms, next_ms) }
 }
 
+/// When and how the song playing hands over to the next (see `seam_plan`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SeamPlan {
+    pub mode: crate::transitions::TransitionMode,
+    /// How long the two blend (ms; none for a hard cut).
+    pub fade_ms: u32,
+    /// Where in the song playing the hand-over begins (ms).
+    pub due_ms: u32,
+    /// Where the song playing is left (its length, less what its seam trims off).
+    pub end_ms: u32,
+    /// Where the next song starts (ms).
+    pub in_ms: u32,
+    /// The seam leaves the song early or starts the next in.
+    pub trims: bool,
+}
+
+impl SeamPlan {
+    /// The hand-over begun at `pos` (due, or found late): what is left of the blend
+    /// before the song is left, a cut where the seam is one or a blend no longer fits
+    /// in a song left early all the same; none when a blend no longer fits at all (the
+    /// song plays out, and the next starts as usual).
+    pub(crate) fn late(&self, pos: u32) -> Option<crate::output::TransitionSpec> {
+        use crate::transitions::TransitionMode;
+        let cut = crate::output::TransitionSpec::of(TransitionMode::HardCut, 0);
+        if self.mode == TransitionMode::HardCut {
+            return Some(cut);
+        }
+        let fade = self.fade_ms.min(self.end_ms.saturating_sub(pos));
+        if fade >= CROSSFADE_LEAST_MS {
+            Some(crate::output::TransitionSpec::of(self.mode, fade))
+        } else if self.trims {
+            Some(cut)
+        } else {
+            None
+        }
+    }
+}
+
+/// How the song playing (`cur_ms` long) hands over to the next (`next_ms` long; 0: not
+/// known): by the seam of the playlist both came from (`seam`, see `transitions`), or
+/// else by Settings' crossfade (`cfg_ms`). A seam hands over even with the crossfade off;
+/// what it trims off either song is kept to half of it, so a short song is never
+/// skipped at once, and its blend to a third of what is left of either. Nothing while
+/// anything bars it (see `CrossfadeBars`).
+pub(crate) fn seam_plan(cfg_ms: u32, cur_ms: u32, next_ms: u32, bars: CrossfadeBars, seam: Option<&crate::transitions::TransitionEdge>) -> Option<SeamPlan> {
+    use crate::transitions::TransitionMode;
+    let Some(e) = seam.cloned().map(crate::transitions::TransitionEdge::sane) else {
+        let fade = crossfade_for(cfg_ms, cur_ms, next_ms, bars);
+        return (fade > 0).then_some(SeamPlan { mode: TransitionMode::Fade, fade_ms: fade, due_ms: cur_ms - fade, end_ms: cur_ms, in_ms: 0, trims: false });
+    };
+    if bars.any() {
+        return None;
+    }
+    if cur_ms < CROSSFADE_SHORTEST_MS {
+        return None;
+    }
+    let end = cur_ms - e.out_trim_ms.min(cur_ms / 2);
+    let in_ms = if next_ms > 0 { e.in_offset_ms.min(next_ms / 2) } else { e.in_offset_ms };
+    let mut fade = if e.mode == TransitionMode::HardCut { 0 } else { (e.fade_secs as u32 * 1000).min(end / 3) };
+    if next_ms > 0 {
+        fade = fade.min((next_ms - in_ms) / 3);
+    }
+    // (A blend of no length is a cut: made only where the seam asks for one, or trims.)
+    if fade == 0 && e.mode != TransitionMode::HardCut && end == cur_ms && in_ms == 0 {
+        return None;
+    }
+    let mode = if fade == 0 { TransitionMode::HardCut } else { e.mode };
+    Some(SeamPlan { mode, fade_ms: fade, due_ms: end - fade, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0 })
+}
+
+/// The seam between the song playing and the next made in the playlist both were queued
+/// from (see `transitions`): only played straight through (not shuffled, nor on Repeat
+/// one), and never in a listening party, where everyone starts each song together.
+/// `slot`: where the song playing is in the list (see `list_slot`).
+pub(crate) fn seam_between(cur: &Track, next: &Track, slot: Option<usize>, shuffle: bool, repeat: Repeat, party: bool) -> Option<crate::transitions::TransitionEdge> {
+    if shuffle || repeat == Repeat::Track || party {
+        return None;
+    }
+    let list = crate::transitions::list_of(cur.from.as_deref())?;
+    if crate::transitions::list_of(next.from.as_deref()).as_deref() != Some(list.as_str()) {
+        return None;
+    }
+    crate::transitions::resolve(&list, &cur.uri, &next.uri, slot)
+}
+
+/// Where the song at `index` of the queue is in the list it was queued from: how many
+/// of that list's songs come before it, in the run of them it is in (a list played is
+/// queued whole, as shown: see `arrange::queue`).
+pub(crate) fn list_slot(queue: &[Track], index: usize) -> Option<usize> {
+    let of = |t: &Track| crate::transitions::list_of(t.from.as_deref());
+    let list = of(queue.get(index)?)?;
+    let start = queue[..index].iter().rposition(|t| of(t).as_deref() != Some(list.as_str())).map_or(0, |at| at + 1);
+    Some(index - start)
+}
+
+/// A playlist's mix changed (see `transitions`): the song playing hands over by it.
+pub fn mix_changed() {
+    if let Some(tx) = CROSSFADE_TELL.lock().unwrap().as_ref() {
+        let _ = tx.send(Cmd::MixChanged);
+    }
+}
+
+/// How long the first song plays before the seam in a preview, and the next after the
+/// blend (ms).
+pub const PREVIEW_LEAD_MS: u32 = 4_000;
+pub const PREVIEW_TAIL_MS: u32 = 4_000;
+
+/// A seam to try out (see `PlayerHandle::preview_transition`): which (`key`, as the page
+/// knows it), between which two songs, made how.
+pub struct PreviewAsk {
+    pub key: String,
+    pub from: Track,
+    pub to: Track,
+    pub edge: crate::transitions::TransitionEdge,
+}
+
+/// How far a seam being tried out has got.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PreviewStage {
+    #[default]
+    Idle,
+    /// Both songs being got ready.
+    Loading,
+    /// The first song plays up to the seam.
+    PlayingA,
+    /// The two blend.
+    Transitioning,
+    /// The next song plays a moment on its own.
+    PlayingB,
+}
+
+/// The seam tried out, as the page shows it: how far it has got, which seam (its key),
+/// and why it couldn't be, if it couldn't.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviewState {
+    pub stage: PreviewStage,
+    pub key: String,
+    pub note: Option<String>,
+}
+
+static PREVIEW: Mutex<PreviewState> = Mutex::new(PreviewState { stage: PreviewStage::Idle, key: String::new(), note: None });
+
+/// The seam being tried out, if any (see `PlayerHandle::preview_transition`).
+pub fn preview_state() -> PreviewState {
+    PREVIEW.lock().unwrap().clone()
+}
+
+fn set_preview(stage: PreviewStage, key: &str, note: Option<String>) {
+    *PREVIEW.lock().unwrap() = PreviewState { stage, key: key.to_owned(), note };
+}
+
+/// How a seam is tried out: the first song from where it plays `lead_ms` before the
+/// hand-over, then the hand-over itself, into the next from where the seam starts it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviewPlan {
+    pub a_from_ms: u32,
+    pub lead_ms: u32,
+    pub spec: crate::output::TransitionSpec,
+    pub in_ms: u32,
+}
+
+/// The preview of `edge` between songs `a_ms` and `b_ms` long, as the seam would be
+/// played (a seam that wouldn't hand over at all is heard as the two run on, at the
+/// first's end); none when the first's length isn't known.
+pub(crate) fn preview_plan(edge: &crate::transitions::TransitionEdge, a_ms: u32, b_ms: u32) -> Option<PreviewPlan> {
+    use crate::transitions::TransitionMode;
+    if a_ms == 0 {
+        return None;
+    }
+    let plan = seam_plan(0, a_ms, b_ms, CrossfadeBars::default(), Some(edge)).unwrap_or(SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: a_ms, end_ms: a_ms, in_ms: 0, trims: false });
+    let a_from_ms = plan.due_ms.saturating_sub(PREVIEW_LEAD_MS);
+    Some(PreviewPlan { a_from_ms, lead_ms: plan.due_ms - a_from_ms, spec: crate::output::TransitionSpec::of(plan.mode, plan.fade_ms), in_ms: plan.in_ms })
+}
+
+/// A seam being tried out (see `Engine::preview_start`): both songs on speakers of
+/// their own (`output::Lane::Preview`), never in the queue, and nothing of them heard
+/// as played (no stats, no scrobbles, no skips).
+struct PreviewRun {
+    number: u64,
+    key: String,
+    plan: PreviewPlan,
+    a: youtube::Playback,
+    b: youtube::Playback,
+    /// Each song's first sound is read (the first's, then the next's).
+    ready: (bool, bool),
+    stage: PreviewStage,
+    /// The step it waits for (see `Cmd::PreviewStep`): any other is from before.
+    step: u32,
+    /// Steps waited for the next song to get ready.
+    waits: u32,
+}
+
 /// Settings changed which keys noobify holds: take them again, at once.
 pub fn hotkeys_changed() {
     KEYS_GEN.fetch_add(1, Ordering::Relaxed);
@@ -6091,7 +6455,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _in = rt.enter();
         let (mut engine, _tx, _lanes, state) = test_engine();
-        engine.crossfade_staged = Some(CrossfadeStaged { number: 4, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), ready: false });
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 4, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), at: 0, ready: false });
         engine.youtube_event(4, youtube::Event::Ended);
         engine.youtube_event(4, youtube::Event::Playing(0));
         assert_eq!(state.locked().index, Some(0));
@@ -6144,7 +6508,7 @@ mod tests {
         assert!(sent_to_self(&mut lanes, |c| matches!(c, Cmd::CrossfadeChanged)).is_some());
         let (mut engine, _tx, _lanes, _state) = test_engine();
         engine.yt = Some((8, youtube::Playback::idle_for_tests()));
-        engine.crossfade_staged = Some(CrossfadeStaged { number: 9, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), ready: true });
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 9, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), at: 0, ready: true });
         let look = engine.xf_gen;
         rt.block_on(engine.command(Cmd::CrossfadeChanged));
         assert!(engine.xf_gen > look, "the song playing's look-ahead wasn't begun again");
@@ -6155,7 +6519,7 @@ mod tests {
 
     fn blending(engine: &mut Engine, go: u64) {
         engine.fading_yt = Some((1, youtube::Playback::idle_for_tests()));
-        engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: youtube::key_of(&youtube::Source::File("C:/blend/t1.flac".into())), ready: true });
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: youtube::key_of(&youtube::Source::File("C:/blend/t1.flac".into())), at: 0, ready: true });
         engine.crossfade_go = Some((go, crate::output::TransitionSpec::crossfade(6_000)));
     }
 
@@ -6218,7 +6582,7 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _in = rt.enter();
         let (mut engine, _tx, _lanes, _state) = test_engine();
-        engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), ready: true });
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), at: 0, ready: true });
         engine.yt = Some((1, youtube::Playback::idle_for_tests()));
         // (The setting is the process's: only ever read here as off.)
         if crossfade_ms() == 0 {
@@ -6233,7 +6597,7 @@ mod tests {
 
     /// An engine of its own, with no Spotify account but as if it had one (so it tries
     /// to connect), its lanes, and its state.
-    fn test_engine() -> (Engine, CmdTx, Lanes, Arc<Mutex<State>>) {
+    pub(super) fn test_engine() -> (Engine, CmdTx, Lanes, Arc<Mutex<State>>) {
         let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
         let (tx, lanes) = lanes();
         let state = Arc::new(Mutex::new(state(3)));
@@ -6274,6 +6638,8 @@ mod tests {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            preview: None,
+            previews: 0,
             connecting: None,
             connects: 0,
             session_waiters: Vec::new(),
@@ -8402,5 +8768,197 @@ mod steady_ten {
         assert!(s.suggested("v:new") && !s.suggested(&p));
         assert!(s.once.contains("v:new"), "the chosen version plays once");
         assert!(!s.once.contains(&p), "the old version is forgotten");
+    }
+}
+
+/// A playlist played as a mix (see `transitions`): when and how each seam hands over,
+/// what bars one, and a seam tried out on its own.
+#[cfg(test)]
+mod mix_tests {
+    use super::*;
+    use crate::transitions::{self as tr, TransitionEdge, TransitionMode};
+
+    fn edge(mode: TransitionMode, fade_secs: u8, out_trim_ms: u32, in_offset_ms: u32) -> TransitionEdge {
+        TransitionEdge { from_uri: "a".into(), to_uri: "b".into(), from_slot: None, mode, fade_secs, out_trim_ms, in_offset_ms }
+    }
+
+    fn from_list(uri: &str, list: &str) -> Track {
+        let card = crate::api::Card { id: list.into(), ..Default::default() };
+        Track { uri: uri.into(), from: Some(Arc::new(crate::jump::Source { kind: crate::Kind::Playlist, card })), ..Default::default() }
+    }
+
+    const NO_BARS: CrossfadeBars = CrossfadeBars { party: false, video: false, spotify: false, not_here: false, album: false };
+
+    #[test]
+    fn a_seam_is_timed_from_its_trims() {
+        // A fade of 6 s, leaving the song 10 s early and starting the next 20 s in.
+        let plan = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::BassSwap, 6, 10_000, 20_000))).unwrap();
+        assert_eq!(plan, SeamPlan { mode: TransitionMode::BassSwap, fade_ms: 6_000, due_ms: 184_000, end_ms: 190_000, in_ms: 20_000, trims: true });
+        // No seam: Settings' crossfade as before, or nothing with it off.
+        let plain = seam_plan(5_000, 200_000, 180_000, NO_BARS, None).unwrap();
+        assert_eq!((plain.mode, plain.fade_ms, plain.due_ms, plain.in_ms, plain.trims), (TransitionMode::Fade, 5_000, 195_000, 0, false));
+        assert_eq!(seam_plan(0, 200_000, 180_000, NO_BARS, None), None);
+    }
+
+    #[test]
+    fn a_seam_hands_over_with_the_crossfade_off() {
+        let plan = seam_plan(0, 200_000, 0, NO_BARS, Some(&edge(TransitionMode::Rise, 8, 0, 0))).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms, plan.due_ms), (TransitionMode::Rise, 8_000, 192_000));
+        // A fade of no length, nothing trimmed: the songs simply follow on.
+        assert_eq!(seam_plan(0, 200_000, 0, NO_BARS, Some(&edge(TransitionMode::Fade, 0, 0, 0))), None);
+    }
+
+    #[test]
+    fn a_hard_cut_with_trims_cuts_where_the_song_is_left() {
+        let plan = seam_plan(4_000, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::HardCut, 6, 15_000, 3_000))).unwrap();
+        assert_eq!(plan, SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: 185_000, end_ms: 185_000, in_ms: 3_000, trims: true });
+        let cut = plan.late(185_000).unwrap();
+        assert_eq!((cut.mode, cut.fade_secs), (TransitionMode::HardCut, 0.0));
+        // A fade trimmed to nothing is a cut too.
+        let plan = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 0, 5_000, 0))).unwrap();
+        assert_eq!((plan.mode, plan.due_ms), (TransitionMode::HardCut, 195_000));
+    }
+
+    #[test]
+    fn a_seams_trims_and_blend_are_kept_to_the_songs() {
+        // Trims kept to half of either song; the blend to a third of what is left.
+        let plan = seam_plan(0, 40_000, 30_000, NO_BARS, Some(&edge(TransitionMode::Overlap, 12, 30_000, 30_000))).unwrap();
+        assert_eq!((plan.end_ms, plan.in_ms), (20_000, 15_000));
+        assert_eq!(plan.fade_ms, 5_000);
+        assert_eq!(plan.due_ms, 15_000);
+        // A song under 15 s never hands over by a seam.
+        assert_eq!(seam_plan(0, 14_000, 30_000, NO_BARS, Some(&edge(TransitionMode::Fade, 3, 0, 0))), None);
+    }
+
+    #[test]
+    fn anything_that_bars_a_blend_bars_a_seam() {
+        let seam = edge(TransitionMode::Fade, 6, 5_000, 5_000);
+        for bars in [CrossfadeBars { party: true, ..NO_BARS }, CrossfadeBars { video: true, ..NO_BARS }, CrossfadeBars { spotify: true, ..NO_BARS }, CrossfadeBars { album: true, ..NO_BARS }] {
+            assert_eq!(seam_plan(6_000, 200_000, 180_000, bars, Some(&seam)), None);
+        }
+    }
+
+    #[test]
+    fn a_seam_found_late_blends_what_is_left() {
+        let plan = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 10_000, 0))).unwrap();
+        assert_eq!(plan.late(184_000).unwrap().fade_secs, 6.0);
+        assert_eq!(plan.late(187_000).unwrap().fade_secs, 3.0);
+        // Too little left to blend: the song left early is cut.
+        assert_eq!(plan.late(189_500).unwrap().mode, TransitionMode::HardCut);
+        // Nothing trimmed and too little left: no hand-over at all.
+        let plain = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 0, 0))).unwrap();
+        assert_eq!(plain.late(199_500), None);
+    }
+
+    #[test]
+    fn only_a_list_played_straight_through_has_seams() {
+        crate::store::test_profile();
+        let list = "mix-tests-straight";
+        tr::set_enabled(list, true);
+        tr::set_edge(list, TransitionEdge { from_uri: "s1".into(), to_uri: "s2".into(), from_slot: None, mode: TransitionMode::Overlap, fade_secs: 4, out_trim_ms: 0, in_offset_ms: 0 });
+        let (a, b) = (from_list("s1", list), from_list("s2", list));
+        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::Off, false).map(|e| e.mode), Some(TransitionMode::Overlap));
+        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::All, false).map(|e| e.mode), Some(TransitionMode::Overlap));
+        assert!(seam_between(&a, &b, Some(0), true, Repeat::Off, false).is_none(), "shuffled");
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Track, false).is_none(), "on Repeat one");
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Off, true).is_none(), "in a party");
+        // Not from the same list, or not from a list at all.
+        assert!(seam_between(&a, &from_list("s2", "another"), Some(0), false, Repeat::Off, false).is_none());
+        assert!(seam_between(&a, &Track { uri: "s2".into(), ..Default::default() }, Some(0), false, Repeat::Off, false).is_none());
+        // Mix off: nothing, though the seam is kept.
+        tr::set_enabled(list, false);
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Off, false).is_none());
+        assert!(tr::mix(list).edge("s1", "s2", None).is_some());
+        tr::clear(list);
+    }
+
+    #[test]
+    fn a_songs_place_is_counted_within_its_lists_run() {
+        let queue = [from_list("x", "other"), from_list("a", "l"), from_list("b", "l"), from_list("a", "l"), Track { uri: "y".into(), ..Default::default() }, from_list("c", "l")];
+        assert_eq!(list_slot(&queue, 0), Some(0));
+        assert_eq!(list_slot(&queue, 1), Some(0));
+        assert_eq!(list_slot(&queue, 3), Some(2));
+        assert_eq!(list_slot(&queue, 4), None);
+        assert_eq!(list_slot(&queue, 5), Some(0));
+        assert_eq!(list_slot(&queue, 9), None);
+    }
+
+    #[test]
+    fn a_preview_leads_in_then_hands_over() {
+        let plan = preview_plan(&edge(TransitionMode::BassSwap, 6, 10_000, 20_000), 200_000, 180_000).unwrap();
+        assert_eq!((plan.a_from_ms, plan.lead_ms, plan.in_ms), (184_000 - PREVIEW_LEAD_MS, PREVIEW_LEAD_MS, 20_000));
+        assert_eq!((plan.spec.mode, plan.spec.fade_secs), (TransitionMode::BassSwap, 6.0));
+        // Near a song's start, the lead is what there is.
+        let plan = preview_plan(&edge(TransitionMode::HardCut, 0, 0, 0), 16_000, 0).unwrap();
+        assert_eq!((plan.a_from_ms, plan.lead_ms), (12_000, 4_000));
+        // A seam that wouldn't hand over is heard as a cut at the end.
+        let plan = preview_plan(&edge(TransitionMode::Fade, 0, 0, 0), 200_000, 0).unwrap();
+        assert_eq!((plan.spec.mode, plan.lead_ms, plan.a_from_ms), (TransitionMode::HardCut, PREVIEW_LEAD_MS, 196_000));
+        assert!(preview_plan(&edge(TransitionMode::Fade, 6, 0, 0), 0, 0).is_none());
+    }
+
+    /// (The seam tried out is said in one place for all: one test of it at a time.)
+    static ONE_PREVIEW: Mutex<()> = Mutex::new(());
+
+    fn previewing(engine: &mut Engine, key: &str) {
+        let plan = preview_plan(&edge(TransitionMode::Fade, 2, 0, 0), 200_000, 180_000).unwrap();
+        engine.previews += 1;
+        engine.preview = Some(PreviewRun { number: engine.previews, key: key.into(), plan, a: youtube::Playback::idle_for_tests(), b: youtube::Playback::idle_for_tests(), ready: (true, true), stage: PreviewStage::PlayingA, step: 1, waits: 0 });
+        set_preview(PreviewStage::PlayingA, key, None);
+    }
+
+    #[test]
+    fn playing_stops_a_preview_and_leaves_the_queue_as_it_was() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let _one = ONE_PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut engine, _tx, _lanes, state) = tests::test_engine();
+        let before = { let s = state.locked(); (s.queue.iter().map(|t| t.uri.clone()).collect::<Vec<_>>(), s.index, s.heard_ms) };
+        previewing(&mut engine, "mix-tests-play");
+        rt.block_on(engine.command(Cmd::Play));
+        assert!(engine.preview.is_none());
+        assert_eq!(preview_state().stage, PreviewStage::Idle);
+        let after = { let s = state.locked(); (s.queue.iter().map(|t| t.uri.clone()).collect::<Vec<_>>(), s.index, s.heard_ms) };
+        assert_eq!(before, after);
+        // Stopped as asked, or by a seek.
+        previewing(&mut engine, "mix-tests-stop");
+        rt.block_on(engine.command(Cmd::PreviewStop));
+        assert!(engine.preview.is_none());
+        previewing(&mut engine, "mix-tests-seek");
+        rt.block_on(engine.command(Cmd::Seek(0, 1_000)));
+        assert!(engine.preview.is_none());
+    }
+
+    #[test]
+    fn a_preview_moves_through_its_stages_and_ends() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let _one = ONE_PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut engine, _tx, _lanes, _state) = tests::test_engine();
+        previewing(&mut engine, "mix-tests-stages");
+        let number = engine.previews;
+        // A step from before is passed over.
+        engine.preview_step(number, 0);
+        assert_eq!(engine.preview.as_ref().map(|r| r.stage), Some(PreviewStage::PlayingA));
+        let step = |engine: &mut Engine| {
+            let at = engine.preview.as_ref().unwrap().step;
+            engine.preview_step(number, at);
+        };
+        step(&mut engine);
+        assert_eq!(engine.preview.as_ref().map(|r| r.stage), Some(PreviewStage::Transitioning));
+        step(&mut engine);
+        assert_eq!(engine.preview.as_ref().map(|r| r.stage), Some(PreviewStage::PlayingB));
+        step(&mut engine);
+        assert!(engine.preview.is_none());
+        // The next not ready: it waits for it, then gives up.
+        previewing(&mut engine, "mix-tests-wait");
+        let number = engine.previews;
+        engine.preview.as_mut().unwrap().ready.1 = false;
+        for _ in 0..=50 {
+            let at = engine.preview.as_ref().unwrap().step;
+            engine.preview_step(number, at);
+        }
+        assert!(engine.preview.is_none());
+        assert!(preview_state().note.is_some());
     }
 }

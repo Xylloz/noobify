@@ -80,6 +80,7 @@ mod kinship;
 mod brainz;
 mod art;
 mod output;
+mod transitions;
 mod captions;
 mod closing;
 mod dig;

@@ -1,0 +1,396 @@
+//! How a playlist's songs run into each other when it is played as a mix: a way of
+//! handing over (and how long) for the whole list, and for any two songs in it, one
+//! after the other. Kept beside the lists, in `transitions.json`, never in them: the
+//! same for the listener's own playlists, Spotify's, imported ones, folders and the
+//! liked songs, and a list's own file is never written for it.
+//!
+//! A seam is known by the two songs either side of it (by uri), so it stays with them
+//! when songs are put in, taken out or moved; where the same song is in a list twice,
+//! the place of the first of the two (`from_slot`) tells its seams apart.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// The longest hand-over (s), as Settings' crossfade.
+pub const MAX_FADE_SECS: u8 = crate::player::CROSSFADE_MAX_SECS;
+
+/// The most a song may be left early by, or the next started into (ms).
+pub const MAX_TRIM_MS: u32 = 30_000;
+
+/// A list's own way given without a length: this long (s).
+pub const DEFAULT_FADE_SECS: u8 = 6;
+
+/// How one song hands over to the next (see `output::TransitionSpec`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TransitionMode {
+    /// Each fades into the other along an equal-power curve (as Settings' crossfade).
+    #[default]
+    Fade,
+    /// The next song's highs come in over this one's; halfway, the basses swap; then
+    /// this one's highs go. Two kick drums never play at once.
+    BassSwap,
+    /// Both play at full: this one holds on as the next comes in quickly, and only
+    /// then goes.
+    Overlap,
+    /// The next song rises in bright and thin, filling out to its full sound as this
+    /// one dips away under it.
+    Rise,
+    /// No blend: a clean cut from one to the next.
+    HardCut,
+}
+
+impl TransitionMode {
+    /// As the seam editor lists them.
+    pub const ALL: [TransitionMode; 5] = [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise, TransitionMode::HardCut];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TransitionMode::Fade => "Fade",
+            TransitionMode::BassSwap => "Bass Swap",
+            TransitionMode::Overlap => "Overlap",
+            TransitionMode::Rise => "Rise",
+            TransitionMode::HardCut => "Hard Cut",
+        }
+    }
+
+    /// What it does, in a line (the editor's hint).
+    pub fn hint(self) -> &'static str {
+        match self {
+            TransitionMode::Fade => "A smooth equal-power crossfade, as Settings' crossfade",
+            TransitionMode::BassSwap => "The next song's highs come in first, the basses swap halfway, so two kicks never clash",
+            TransitionMode::Overlap => "Both play at full: this song holds on while the next comes in fast",
+            TransitionMode::Rise => "The next song sweeps in bright and thin, filling out as this one dips away",
+            TransitionMode::HardCut => "A clean cut, no blend (Exit early and Start next at still apply)",
+        }
+    }
+
+    /// As it is kept in the file.
+    fn key(self) -> &'static str {
+        match self {
+            TransitionMode::Fade => "fade",
+            TransitionMode::BassSwap => "bass_swap",
+            TransitionMode::Overlap => "overlap",
+            TransitionMode::Rise => "rise",
+            TransitionMode::HardCut => "hard_cut",
+        }
+    }
+
+    /// From the file: one a later noobify kept that this one doesn't know is a fade.
+    fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|m| m.key() == key).unwrap_or_default()
+    }
+}
+
+impl Serialize for TransitionMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for TransitionMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::from_key(&String::deserialize(d)?))
+    }
+}
+
+/// One seam made by hand: from the song `from_uri` into `to_uri`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransitionEdge {
+    pub from_uri: String,
+    pub to_uri: String,
+    /// Where the first song is in the list (from 0), kept only where the same song is
+    /// in it more than once: which of its seams this is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_slot: Option<usize>,
+    pub mode: TransitionMode,
+    /// How long the two blend (s, up to `MAX_FADE_SECS`; none for a hard cut).
+    pub fade_secs: u8,
+    /// The first song left this long before its end (ms).
+    pub out_trim_ms: u32,
+    /// The next song started this far in (ms).
+    pub in_offset_ms: u32,
+}
+
+impl TransitionEdge {
+    /// Within what can be done: lengths kept to their limits, a hard cut no blend.
+    pub fn sane(mut self) -> Self {
+        self.fade_secs = if self.mode == TransitionMode::HardCut { 0 } else { self.fade_secs.min(MAX_FADE_SECS) };
+        self.out_trim_ms = self.out_trim_ms.min(MAX_TRIM_MS);
+        self.in_offset_ms = self.in_offset_ms.min(MAX_TRIM_MS);
+        self
+    }
+
+    fn is(&self, from: &str, to: &str, slot: Option<usize>) -> bool {
+        self.from_uri == from && self.to_uri == to && self.from_slot == slot
+    }
+
+    /// Whether it does anything at all (a fade of no length with nothing trimmed does not).
+    pub fn acts(&self) -> bool {
+        self.fade_secs > 0 || self.out_trim_ms > 0 || self.in_offset_ms > 0 || self.mode == TransitionMode::HardCut
+    }
+}
+
+/// A playlist's mix: whether it is on, its own way between any two songs, and the seams
+/// made by hand.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaylistMix {
+    /// Mix is on for the list (its seams shown, and played).
+    pub enabled: bool,
+    /// The list's own way between songs; none: Settings' crossfade.
+    pub default_mode: Option<TransitionMode>,
+    /// How long, for the list's own way (s; none: `DEFAULT_FADE_SECS`).
+    pub default_fade_secs: Option<u8>,
+    pub edges: Vec<TransitionEdge>,
+}
+
+impl PlaylistMix {
+    /// The list's own way, as a seam between `from` and `to`; none when it plays by
+    /// Settings' crossfade.
+    fn default_edge(&self, from: &str, to: &str) -> Option<TransitionEdge> {
+        if self.default_mode.is_none() && self.default_fade_secs.is_none() {
+            return None;
+        }
+        let mode = self.default_mode.unwrap_or_default();
+        let fade_secs = self.default_fade_secs.unwrap_or(DEFAULT_FADE_SECS);
+        Some(TransitionEdge { from_uri: from.to_owned(), to_uri: to.to_owned(), from_slot: None, mode, fade_secs, out_trim_ms: 0, in_offset_ms: 0 }.sane())
+    }
+
+    /// The seam made by hand from `from` into `to`, at `slot` if one is kept there, else
+    /// any between the two.
+    pub fn edge(&self, from: &str, to: &str, slot: Option<usize>) -> Option<&TransitionEdge> {
+        slot.and_then(|at| self.edges.iter().find(|e| e.is(from, to, Some(at)))).or_else(|| self.edges.iter().find(|e| e.from_uri == from && e.to_uri == to))
+    }
+
+    /// How the song `from` (at `slot` in the list) hands over to `to`: the seam made by
+    /// hand, else the list's own way. None (Settings' crossfade) while Mix is off.
+    pub fn resolve(&self, from: &str, to: &str, slot: Option<usize>) -> Option<TransitionEdge> {
+        if !self.enabled {
+            return None;
+        }
+        self.edge(from, to, slot).cloned().map(TransitionEdge::sane).or_else(|| self.default_edge(from, to))
+    }
+
+    /// Whether anything is made by hand here (the list's own way, or a seam).
+    pub fn custom(&self) -> bool {
+        self.default_mode.is_some() || self.default_fade_secs.is_some() || !self.edges.is_empty()
+    }
+}
+
+/// Every list's mix, by the list's id (see `list_id`).
+pub type TransitionStore = HashMap<String, PlaylistMix>;
+
+fn file() -> std::path::PathBuf {
+    crate::config::dir().join("transitions.json")
+}
+
+static MIXES: crate::store::Store<TransitionStore> = crate::store::Store::new(file, "your playlists' mixes");
+
+/// The id a list's mix is kept under, for the lists that keep one: a playlist (the
+/// listener's own, Spotify's, imported, a folder's) by its id, and the liked songs.
+pub fn list_id(kind: crate::Kind, card_id: &str) -> Option<String> {
+    match kind {
+        crate::Kind::Playlist if !card_id.is_empty() => Some(card_id.to_owned()),
+        crate::Kind::Liked => Some("liked".to_owned()),
+        _ => None,
+    }
+}
+
+/// The list a queued song was played from, as `list_id` has it.
+pub fn list_of(from: Option<&crate::jump::Source>) -> Option<String> {
+    from.and_then(|f| list_id(f.kind, &f.card.id))
+}
+
+/// The list's mix as kept (off, nothing made, if none).
+pub fn mix(list: &str) -> PlaylistMix {
+    MIXES.read(|all| all.get(list).cloned().unwrap_or_default())
+}
+
+/// How the song `from` (at `slot`) hands over to `to` in the list (see `PlaylistMix::resolve`).
+pub fn resolve(list: &str, from: &str, to: &str, slot: Option<usize>) -> Option<TransitionEdge> {
+    MIXES.read(|all| all.get(list).and_then(|m| m.resolve(from, to, slot)))
+}
+
+/// Changes the list's mix, and tells the player (the song playing may be at a seam
+/// changed). A mix left as it always was is not kept.
+fn change(list: &str, f: impl FnOnce(&mut PlaylistMix)) {
+    let changed = MIXES.edit_if(|all| {
+        let was = all.get(list).cloned().unwrap_or_default();
+        let mut now = was.clone();
+        f(&mut now);
+        let changed = now != was;
+        if now == PlaylistMix::default() {
+            all.remove(list);
+        } else {
+            all.insert(list.to_owned(), now);
+        }
+        (changed, changed)
+    });
+    if changed == Some(true) {
+        crate::player::mix_changed();
+    }
+}
+
+/// Mix on or off for the list (what was made for it is kept either way).
+pub fn set_enabled(list: &str, on: bool) {
+    change(list, |m| m.enabled = on);
+}
+
+/// The list's own way between songs (none: Settings' crossfade).
+pub fn set_default(list: &str, mode: Option<TransitionMode>, fade_secs: Option<u8>) {
+    let fade_secs = fade_secs.map(|s| if mode == Some(TransitionMode::HardCut) { 0 } else { s.min(MAX_FADE_SECS) });
+    change(list, |m| (m.default_mode, m.default_fade_secs) = (mode, fade_secs));
+}
+
+/// Keeps a seam made by hand, in place of any kept for the same two songs at the same slot.
+pub fn set_edge(list: &str, edge: TransitionEdge) {
+    let edge = edge.sane();
+    change(list, |m| match m.edges.iter_mut().find(|e| e.is(&edge.from_uri, &edge.to_uri, edge.from_slot)) {
+        Some(kept) => *kept = edge,
+        None => m.edges.push(edge),
+    });
+}
+
+/// The seam between the two songs (at `slot`) goes back to the list's own way.
+pub fn reset_edge(list: &str, from: &str, to: &str, slot: Option<usize>) {
+    change(list, |m| m.edges.retain(|e| !e.is(from, to, slot)));
+}
+
+/// Every seam made by hand, and the list's own way, gone (Mix stays as it is).
+pub fn clear(list: &str) {
+    change(list, |m| {
+        m.edges.clear();
+        m.default_mode = None;
+        m.default_fade_secs = None;
+    });
+}
+
+/// Where the seam after the song at `row` (of `uris`, the list as played) is kept: its
+/// place, only where that song is in the list more than once.
+pub fn slot_for(uris: &[&str], row: usize) -> Option<usize> {
+    let uri = uris.get(row)?;
+    (uris.iter().filter(|u| *u == uri).count() > 1).then_some(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(from: &str, to: &str, slot: Option<usize>, mode: TransitionMode, secs: u8) -> TransitionEdge {
+        TransitionEdge { from_uri: from.into(), to_uri: to.into(), from_slot: slot, mode, fade_secs: secs, ..Default::default() }
+    }
+
+    /// What older (and newer) noobifys wrote still reads: fields not there take their
+    /// defaults, ways not known are a fade, and a seam without a slot is written so.
+    #[test]
+    fn older_and_newer_files_read() {
+        let old: TransitionStore = serde_json::from_str(r#"{"p1":{"edges":[{"from_uri":"a","to_uri":"b"}]},"p2":{}}"#).unwrap();
+        assert_eq!(old["p1"].edges[0], TransitionEdge { from_uri: "a".into(), to_uri: "b".into(), ..Default::default() });
+        assert!(!old["p1"].enabled && old["p2"] == PlaylistMix::default());
+        let newer: TransitionStore = serde_json::from_str(r#"{"p":{"enabled":true,"default_mode":"spin_back","later":1,"edges":[{"from_uri":"a","to_uri":"b","mode":"bass_swap","fade_secs":8,"what":2}]}}"#).unwrap();
+        assert_eq!(newer["p"].default_mode, Some(TransitionMode::Fade));
+        assert_eq!(newer["p"].edges[0].mode, TransitionMode::BassSwap);
+        let written = serde_json::to_string(&edge("a", "b", None, TransitionMode::HardCut, 0)).unwrap();
+        assert!(!written.contains("from_slot") && written.contains("\"hard_cut\""), "{written}");
+        for m in TransitionMode::ALL {
+            assert_eq!(serde_json::from_str::<TransitionMode>(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+        }
+    }
+
+    /// A seam is found by both songs and, where the same song is in the list twice, by
+    /// its place; then by the two songs anywhere; then the list's own way; and nothing
+    /// at all while Mix is off.
+    #[test]
+    fn a_seam_is_found_by_its_songs_and_their_place() {
+        let mut m = PlaylistMix { enabled: true, ..Default::default() };
+        m.edges.push(edge("a", "b", Some(0), TransitionMode::BassSwap, 8));
+        m.edges.push(edge("a", "b", Some(4), TransitionMode::Rise, 4));
+        m.edges.push(edge("c", "d", None, TransitionMode::Overlap, 5));
+        assert_eq!(m.resolve("a", "b", Some(4)).unwrap().mode, TransitionMode::Rise);
+        assert_eq!(m.resolve("a", "b", Some(0)).unwrap().mode, TransitionMode::BassSwap);
+        // (A place since moved: the seam between the two songs, wherever.)
+        assert_eq!(m.resolve("a", "b", Some(9)).unwrap().mode, TransitionMode::BassSwap);
+        assert_eq!(m.resolve("c", "d", Some(7)).unwrap().fade_secs, 5);
+        // Nothing made for these two, nor for the list: Settings' crossfade.
+        assert_eq!(m.resolve("b", "c", None), None);
+        m.default_mode = Some(TransitionMode::Rise);
+        let own = m.resolve("b", "c", None).unwrap();
+        assert_eq!((own.mode, own.fade_secs, own.from_uri.as_str(), own.to_uri.as_str()), (TransitionMode::Rise, DEFAULT_FADE_SECS, "b", "c"));
+        m.default_fade_secs = Some(3);
+        assert_eq!(m.resolve("b", "c", None).unwrap().fade_secs, 3);
+        m.enabled = false;
+        assert_eq!(m.resolve("a", "b", Some(0)), None);
+        assert_eq!(m.resolve("b", "c", None), None);
+    }
+
+    /// Seams stay with their songs as songs are put in and moved, and a slot is only
+    /// kept for a song that is in the list more than once.
+    #[test]
+    fn seams_stay_with_their_songs_through_changes() {
+        let mut m = PlaylistMix { enabled: true, ..Default::default() };
+        let list = ["a", "b", "a", "c"];
+        assert_eq!(slot_for(&list, 0), Some(0));
+        assert_eq!(slot_for(&list, 1), None);
+        assert_eq!(slot_for(&list, 2), Some(2));
+        assert_eq!(slot_for(&list, 9), None);
+        m.edges.push(edge("a", "b", slot_for(&list, 0), TransitionMode::HardCut, 0));
+        m.edges.push(edge("a", "c", slot_for(&list, 2), TransitionMode::Overlap, 6));
+        m.edges.push(edge("b", "a", slot_for(&list, 1), TransitionMode::Rise, 6));
+        // A song put in first, and the list moved about: every seam still between its songs.
+        let moved = ["x", "b", "a", "x", "a", "b"];
+        let find = |from: &str, to: &str, row| m.resolve(from, to, slot_for(&moved, row)).map(|e| e.mode);
+        assert_eq!(find("b", "a", 1), Some(TransitionMode::Rise));
+        assert_eq!(find("a", "b", 4), Some(TransitionMode::HardCut));
+        assert_eq!(find("x", "a", 3), None);
+    }
+
+    /// Lengths are kept within limits, and a hard cut never blends.
+    #[test]
+    fn a_seam_is_kept_within_limits() {
+        let e = TransitionEdge { fade_secs: 40, out_trim_ms: 99_000, in_offset_ms: 31_000, ..edge("a", "b", None, TransitionMode::Fade, 0) }.sane();
+        assert_eq!((e.fade_secs, e.out_trim_ms, e.in_offset_ms), (MAX_FADE_SECS, MAX_TRIM_MS, MAX_TRIM_MS));
+        assert_eq!(edge("a", "b", None, TransitionMode::HardCut, 9).sane().fade_secs, 0);
+        assert!(edge("a", "b", None, TransitionMode::HardCut, 0).acts());
+        assert!(!edge("a", "b", None, TransitionMode::Fade, 0).acts());
+    }
+
+    /// Seams set, changed, reset and cleared are kept in the file, and a list's mix left
+    /// as it always was isn't kept at all.
+    #[test]
+    fn a_lists_mix_is_kept_and_cleared() {
+        crate::store::test_profile();
+        let list = "mix-test-list";
+        assert_eq!(mix(list), PlaylistMix::default());
+        set_enabled(list, true);
+        set_edge(list, edge("a", "b", None, TransitionMode::BassSwap, 8));
+        set_edge(list, edge("a", "b", None, TransitionMode::Overlap, 5));
+        set_edge(list, edge("b", "c", Some(1), TransitionMode::HardCut, 7));
+        set_default(list, Some(TransitionMode::Rise), Some(40));
+        let saved: TransitionStore = serde_json::from_str(&std::fs::read_to_string(file()).unwrap()).unwrap();
+        let kept = &saved[list];
+        assert!(kept.enabled);
+        assert_eq!(kept.edges.len(), 2, "the same seam twice kept once");
+        assert_eq!((kept.edges[0].mode, kept.edges[0].fade_secs), (TransitionMode::Overlap, 5));
+        assert_eq!(kept.edges[1].fade_secs, 0, "a hard cut never blends");
+        assert_eq!((kept.default_mode, kept.default_fade_secs), (Some(TransitionMode::Rise), Some(MAX_FADE_SECS)));
+        assert_eq!(resolve(list, "b", "c", Some(1)).unwrap().mode, TransitionMode::HardCut);
+        reset_edge(list, "b", "c", Some(1));
+        assert_eq!(resolve(list, "b", "c", Some(1)).unwrap().mode, TransitionMode::Rise, "back to the list's own way");
+        clear(list);
+        let left = mix(list);
+        assert!(left.enabled && !left.custom());
+        set_enabled(list, false);
+        assert!(!std::fs::read_to_string(file()).unwrap().contains(list), "a mix as it always was is kept");
+        // The lists' own files are never written for it.
+        assert!(!file().ends_with("library.json") && !file().ends_with("spotify-playlists.json"));
+    }
+
+    #[test]
+    fn a_lists_id() {
+        assert_eq!(list_id(crate::Kind::Playlist, "own:123").as_deref(), Some("own:123"));
+        assert_eq!(list_id(crate::Kind::Liked, "whatever").as_deref(), Some("liked"));
+        assert_eq!(list_id(crate::Kind::Album, "x"), None);
+        assert_eq!(list_id(crate::Kind::Playlist, ""), None);
+    }
+}

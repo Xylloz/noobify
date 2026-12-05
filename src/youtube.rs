@@ -2252,6 +2252,8 @@ struct Ctl {
     /// A staged sound let go (see `Playback::crossfade_in`): it takes the speakers over,
     /// playing or paused as `paused` says (released while paused, it stays paused).
     released: AtomicBool,
+    /// The speakers it plays through (a seam's preview has its own: see `play_preview`).
+    lane: crate::output::Lane,
 }
 
 impl Ctl {
@@ -5768,11 +5770,21 @@ pub fn play_staged(source: Source, at_ms: u32, volume: Arc<AtomicU32>, on: impl 
 /// sound read while the other plays on, said ready by `Event::Paused(0)`, and let go by
 /// `Playback::crossfade_in`. Not `play`: it is no skip (see `LAST`), and the listener
 /// didn't start it. The same song again (Repeat one) plays from the audio the one
-/// playing has (`again`, all of it here): nothing is looked for or fetched.
-pub fn play_crossfade(source: Source, again: Option<&Playback>, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
-    let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(0)), ..Default::default() };
+/// playing has (`again`, all of it here): nothing is looked for or fetched. A
+/// playlist's mix may have it start `at_ms` in (see `transitions`), else from its start.
+pub fn play_crossfade(source: Source, at_ms: u32, again: Option<&Playback>, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+    let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(at_ms)), ..Default::default() };
     let reuse = again.and_then(Playback::whole_cache).filter(|c| key_of(&source) == c.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default() || matches!(&source, Source::File(p) if *p == c.path));
     start(source, false, false, volume, |_| false, on, Arc::new(ctl), reuse)
+}
+
+/// Gets `source` ready to be heard from `at_ms` in a seam's preview (see
+/// `player::PlayerHandle::preview_transition`), as `play_staged` does, but on speakers of
+/// its own (`output::Lane::Preview`): let go by `Playback::crossfade_in`, it never takes
+/// the speakers of the song playing. Said ready by `Event::Paused(at_ms)`.
+pub fn play_preview(source: Source, at_ms: u32, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+    let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(at_ms)), lane: crate::output::Lane::Preview, ..Default::default() };
+    start(source, false, false, volume, |_| false, on, Arc::new(ctl), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5964,7 +5976,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
     // else at once; the one before it, if still there, is let go of.
     let fade = ctl.fade.lock().unwrap().take();
     // (Let go of meanwhile, it never takes them from the song after it.)
-    let Some(mut out) = crate::output::Deck::claim(volume, fade, &ctl.stop)? else {
+    let Some(mut out) = crate::output::Deck::claim(ctl.lane, volume, fade, &ctl.stop)? else {
         let_go_decoder();
         return Ok(());
     };
