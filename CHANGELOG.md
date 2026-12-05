@@ -6,6 +6,21 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.4-beta.1
+
+Playlist Mix (experimental): DJ-style transitions between a playlist's songs, heard in sync by everyone at a listening party.
+
+### New
+- **Playlist Mix (experimental)**: Give any playlist DJ transitions from its new Mix bar, choosing for each seam between two songs one of five real-time blends (**Fade**, **Bass Swap**, **Overlap**, **Rise** or **Hard Cut**) in an inline seam editor. **Preview** plays a seam on its own lane from songs already on your computer, using no YouTube checks and leaving your queue alone, and every Mix is saved in `transitions.json`.
+- **Listening party Mix**: The host sends a short cue for each transition, so guests warm up the next song early and hear the host's crossfades and Mix blends on the beat, together. Guests on 0.5.3 or earlier still play along as before.
+
+### Improved
+- **Seam editor polish**: The inline seam editor no longer overflows the playlist, and the seam pills between songs are spaced evenly.
+
+### Fixed
+- **Feedback drawer**: Cancelling a report or hitting an error now leaves the Feedback drawer in a clean state, ready to try again.
+- **Reliability**: Wider offline test coverage for the listening-party relay and noobify.xyz.
+
 ## 0.5.3
 
 Crossfade: songs blend smoothly into the next, and Repeat One blends a song into itself.
