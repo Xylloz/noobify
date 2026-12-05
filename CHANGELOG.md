@@ -6,6 +6,22 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.4-beta.2
+
+Better Mix transitions, global Crossfade style in Settings, shareable Mix playlists, and shuffle/duration fixes.
+
+### New
+- **Global Crossfade style**: Choose **Fade**, **Bass Swap**, **Overlap**, or **Rise** right under Crossfade in **Settings -> Playback**, used across queues, Repeat One, and Listening Parties whenever a playlist's own Mix doesn't override it.
+- **Shareable Mix playlists**: Sharing a Mix-enabled playlist now includes its transitions in the link so friends hear your Mix immediately on play and keep it when saving to their library.
+
+### Improved
+- **Upgraded Mix DSP**: Replaced the static Rise filter with a true logarithmic resonant filter sweep and outgoing wash-out, eliminated a 220 Hz phase dip in Bass Swap, added smooth S-curve easing to Fade, and eased mid-range crowding in Overlap.
+- **Cleaner Mix bar**: Removed the redundant Hard Cut choice from the playlist Mix bar and relabeled per-seam cuts to **No blend**.
+
+### Fixed
+- **Track end timing**: Reconciled playbar, seeking, and seam Preview with the real cached audio length so songs no longer play past the end of the progress bar when metadata is shorter than the file.
+- **Shuffled Mix & live re-plan**: Shuffled and Smart Shuffle playlists now keep their Mix bar default between songs, and toggling Shuffle, Repeat, or editing Up Next immediately re-plans the upcoming transition.
+
 ## 0.5.4-beta.1
 
 Playlist Mix (experimental): DJ-style transitions between a playlist's songs, heard in sync by everyone at a listening party.

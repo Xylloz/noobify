@@ -300,6 +300,7 @@ impl DeckMix {
     }
 
     /// Its filters all at rest: what comes out is the sound times its gain.
+    #[cfg(test)]
     pub fn whole(&self) -> bool {
         self.lows == 1.0 && self.sweep == 0.0 && self.mid == 1.0
     }

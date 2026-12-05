@@ -215,7 +215,7 @@ fn opened_mix(raw: &serde_json::Value, wire_to_opened: &[Option<usize>], uris: &
         let (Some(at), Some(mode)) = (e["at"].as_u64().map(|a| a as usize), known(&e["mode"])) else {
             continue;
         };
-        let (Some(Some(from)), Some(Some(to))) = (wire_to_opened.get(at), wire_to_opened.get(at + 1)) else {
+        let (Some(Some(from)), Some(Some(to))) = (wire_to_opened.get(at), at.checked_add(1).and_then(|n| wire_to_opened.get(n))) else {
             continue;
         };
         // (The same seam twice: the first.)
