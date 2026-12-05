@@ -748,12 +748,25 @@ pub struct PartyMixCue {
     pub mode: crate::transitions::TransitionMode,
     pub fade_ms: u32,
     pub in_ms: u32,
+    /// How long before its end the first song is left (ms; said, for a guest to see).
+    pub out_ms: u32,
+    /// Beat-locked: the next song glides in at this many times its speed (see
+    /// `output::TransitionSpec::tempo_glide`); an older guest blends at its own speed.
+    pub glide: Option<f32>,
 }
 
 impl PartyMixCue {
-    /// As the room is told of it (`now`'s `mix`).
+    /// As the room is told of it (`now`'s `mix`): always a way every guest knows, the one
+    /// Auto (DJ) picked, never Auto itself (an older noobify would take it as a fade).
     fn wire(&self) -> Value {
-        json!({"from": self.from_uri, "to": self.to_uri, "at": self.at_ms, "mode": self.mode.key(), "ms": self.fade_ms, "in_ms": self.in_ms})
+        let mut v = json!({"from": self.from_uri, "to": self.to_uri, "at": self.at_ms, "mode": self.mode.heard().key(), "ms": self.fade_ms, "in_ms": self.in_ms});
+        if self.out_ms > 0 {
+            v["out"] = json!(self.out_ms);
+        }
+        if let Some(r) = self.glide {
+            v["glide"] = json!(r);
+        }
+        v
     }
 
     /// From the room's word, which anyone could have sent: both songs named, a sane
@@ -767,7 +780,10 @@ impl PartyMixCue {
         let mode = TransitionMode::from_key(v["mode"].as_str().unwrap_or_default());
         let fade_ms = if mode == TransitionMode::HardCut { 0 } else { v["ms"].as_u64().unwrap_or(0).min(MIX_MOST_MS as u64) as u32 };
         let in_ms = v["in_ms"].as_u64().unwrap_or(0).min(MIX_IN_MOST_MS as u64) as u32;
-        Some(PartyMixCue { from_uri, to_uri, at_ms, mode, fade_ms, in_ms })
+        let out_ms = v["out"].as_u64().unwrap_or(0).min(MIX_IN_MOST_MS as u64) as u32;
+        // (Only a glide the player can make: else at its own speed.)
+        let glide = v["glide"].as_f64().map(|r| r as f32).filter(|r| (crate::output::GLIDE_MIN..=crate::output::GLIDE_MAX).contains(r) && fade_ms > 0);
+        Some(PartyMixCue { from_uri, to_uri, at_ms, mode: mode.heard(), fade_ms, in_ms, out_ms, glide })
     }
 }
 
@@ -782,17 +798,33 @@ static BLENDED: Mutex<Option<(String, i64)>> = Mutex::new(None);
 /// `until_ms`, `mode`'s way over `fade_ms`, the next coming in at `in_ms`: said to the
 /// room with the song (see `share_at`). Planned again with the moment moved less than
 /// the room's start is (see `share_at`), it stays as it was.
+#[cfg(test)]
 pub fn plan_mix(from: &Track, to: &Track, until_ms: u32, mode: crate::transitions::TransitionMode, fade_ms: u32, in_ms: u32) {
     plan_mix_at(now_ms(), from, to, until_ms, mode, fade_ms, in_ms)
 }
 
+/// `plan_mix` as the player planned it (`plan`, out of a song `len_ms` long): the way
+/// it resolved to (Auto (DJ)'s pick, never Auto), its length, where each song is left
+/// and started, and its glide.
+pub fn plan_seam(from: &Track, to: &Track, until_ms: u32, plan: &crate::player::SeamPlan, len_ms: u32) {
+    plan_mix_with(now_ms(), from, to, until_ms, plan.mode, plan.fade_ms, plan.in_ms, len_ms.saturating_sub(plan.end_ms), plan.tempo_glide)
+}
+
 /// `plan_mix` with the moment given (see `share_at`).
+#[cfg(test)]
 fn plan_mix_at(at: i64, from: &Track, to: &Track, until_ms: u32, mode: crate::transitions::TransitionMode, fade_ms: u32, in_ms: u32) {
+    plan_mix_with(at, from, to, until_ms, mode, fade_ms, in_ms, 0, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_mix_with(at: i64, from: &Track, to: &Track, until_ms: u32, mode: crate::transitions::TransitionMode, fade_ms: u32, in_ms: u32, out_ms: u32, glide: Option<f32>) {
     if following().is_some() {
         return; // the room is someone else's
     }
+    let mode = mode.heard();
     let fade_ms = if mode == crate::transitions::TransitionMode::HardCut { 0 } else { fade_ms.min(MIX_MOST_MS) };
-    let cue = PartyMixCue { from_uri: shareable(from).uri, to_uri: shareable(to).uri, at_ms: at + until_ms as i64, mode, fade_ms, in_ms: in_ms.min(MIX_IN_MOST_MS) };
+    let glide = glide.filter(|_| fade_ms > 0);
+    let cue = PartyMixCue { from_uri: shareable(from).uri, to_uri: shareable(to).uri, at_ms: at + until_ms as i64, mode, fade_ms, in_ms: in_ms.min(MIX_IN_MOST_MS), out_ms: out_ms.min(MIX_IN_MOST_MS), glide };
     let mut mix = MIX.lock().unwrap();
     let same = mix.as_ref().is_some_and(|was| PartyMixCue { at_ms: was.at_ms, ..cue.clone() } == *was && (was.at_ms - cue.at_ms).abs() < 1500);
     if !same {
@@ -5612,7 +5644,7 @@ mod tests {
     }
 
     fn mix_cue(from: &str, to: &str, at_ms: i64) -> super::PartyMixCue {
-        super::PartyMixCue { from_uri: from.into(), to_uri: to.into(), at_ms, mode: crate::transitions::TransitionMode::BassSwap, fade_ms: 6_000, in_ms: 12_000 }
+        super::PartyMixCue { from_uri: from.into(), to_uri: to.into(), at_ms, mode: crate::transitions::TransitionMode::BassSwap, fade_ms: 6_000, in_ms: 12_000, out_ms: 0, glide: None }
     }
 
     /// A blend goes to the room in a few words, read back as sent; read back warily
@@ -5654,6 +5686,20 @@ mod tests {
         for v in [json!(null), json!("mix"), json!({}), json!([1, 2])] {
             assert_eq!(PartyMixCue::heard(&v), None);
         }
+        // Auto (DJ)'s pick goes as the way it picked, never "auto"; a tempo glide and
+        // where the song going is left go too, read back only within what plays.
+        let auto = PartyMixCue { mode: TransitionMode::Auto, ..cue.clone() };
+        assert_eq!(auto.wire()["mode"], "fade");
+        let glide = PartyMixCue { out_ms: 4_000, glide: Some(0.953), ..cue.clone() };
+        let w = glide.wire();
+        assert_eq!((w["out"].as_u64(), w["glide"].as_f64().map(|r| (r * 1000.0).round())), (Some(4_000), Some(953.0)));
+        assert_eq!(PartyMixCue::heard(&w), Some(glide.clone()));
+        let mut far = w.clone();
+        far["glide"] = json!(1.4);
+        assert_eq!(PartyMixCue::heard(&far).unwrap().glide, None, "past what a glide goes to");
+        far["glide"] = json!(1.03);
+        far["mode"] = json!("hard_cut");
+        assert_eq!(PartyMixCue::heard(&far).unwrap().glide, None, "a cut glides for no time");
     }
 
     /// The room hears of the host's next blend with the song playing toward it: once
@@ -5677,9 +5723,10 @@ mod tests {
             plan_mix_at(t0, &a, &b, plan.due_ms - 150_000, plan.mode, plan.fade_ms, plan.in_ms);
             share_at(t0, Some((&a, 150_000, true)), std::slice::from_ref(&b), None);
             let mix = shared()["mix"].clone();
-            assert_eq!(mix, serde_json::json!({"from": a.uri, "to": b.uri, "at": t0 + 44_000, "mode": mode.key(), "ms": 6000, "in_ms": 0}), "{mode:?}");
+            // (Auto, with no seam read, is a fade: the room hears the way played.)
+            assert_eq!(mix, serde_json::json!({"from": a.uri, "to": b.uri, "at": t0 + 44_000, "mode": mode.heard().key(), "ms": 6000, "in_ms": 0}), "{mode:?}");
             let heard = PartyMixCue::heard(&mix).unwrap();
-            assert_eq!((heard.mode, heard.fade_ms), (mode, 6_000));
+            assert_eq!((heard.mode, heard.fade_ms), (mode.heard(), 6_000));
         }
         clear_mix();
     }

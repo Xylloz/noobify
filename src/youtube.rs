@@ -4948,6 +4948,39 @@ static AHEAD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
     *AHEAD.lock().unwrap() = now.into_iter().chain(&sources).map(key_of).collect();
     for source in sources {
+        bank_ahead(source);
+    }
+}
+
+/// Fetches the next song into the bank for Auto (DJ)'s seam into it (see
+/// `player::Engine::auto_prepare`), unless it is fetched ahead already (`ahead`: then
+/// nothing more is asked of YouTube for it). It alone: nothing else is fetched.
+pub fn prebank(source: Source) {
+    let key = key_of(&source);
+    {
+        let mut ahead = AHEAD.lock().unwrap();
+        if ahead.contains(&key) {
+            return;
+        }
+        ahead.push(key);
+    }
+    bank_ahead(source);
+}
+
+/// Where the audio of `source` is on this computer, all of it: a file of its own, or
+/// its copy in the bank.
+pub(crate) fn here_path(source: &Source) -> Option<std::path::PathBuf> {
+    match source {
+        Source::File(path) => path.exists().then(|| path.clone()),
+        _ if is_here(source) => Some(bank().join(format!("{}.audio", key_of(source)))),
+        _ => None,
+    }
+}
+
+/// One of the queue's next songs fetched into the bank while it is still wanted there
+/// (see `ahead`).
+fn bank_ahead(source: Source) {
+    {
         let key = key_of(&source);
         let wanted = move || AHEAD.lock().unwrap().contains(&key);
         crate::jobs::fetch(crate::jobs::Pri::Soon, move || {
@@ -6045,6 +6078,9 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
             }
         };
         let (mut frames, mut announced, mut paused) = (0u64, false, false);
+        // (Where it writes from, so where it is is known to the frame: a blend into the
+        // next song begins on the very frame planned, see `TransitionSpec::at_ms`.)
+        out.origin(from_ms);
         let mut told: Option<(u32, std::time::Instant)> = None;
         let mut samples = [0f32; FRAMES * 2];
         // (Paused, as a staged sound let go while the listener paused, it stays so.)

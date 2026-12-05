@@ -4124,6 +4124,22 @@ impl Engine {
         self.crossfade_go.is_some() || self.party_arm.is_some()
     }
 
+    /// Auto (DJ) nearing the seam from `cur` into `next` (`source`): the next is fetched
+    /// into the bank if it isn't here (it alone: nothing else is fetched or looked for
+    /// on YouTube for it), and each song whose audio is here is read beside the player,
+    /// once (never twice at a time); a reading that comes plans the blend again.
+    fn auto_prepare(&self, cur: &Track, next: &Track, source: Option<&youtube::Source>) {
+        if let Some(s) = source.filter(|s| !matches!(s, youtube::Source::File(_)) && !youtube::is_here(s)) {
+            youtube::prebank(s.clone());
+        }
+        let playing = self.source_now(cur);
+        for (track, source) in [(cur, playing.as_ref()), (next, source)] {
+            let Some(source) = source else { continue };
+            let Some(path) = youtube::here_path(source) else { continue };
+            crate::analyze::ensure_soon(&track.uri, youtube::key_of(source), path, mix_changed);
+        }
+    }
+
     /// Looks whether the song playing blends into the next again in `ms`.
     fn crossfade_after(&self, ms: u32) {
         let (tx, look) = (self.tx.clone(), self.xf_gen);
@@ -4192,7 +4208,10 @@ impl Engine {
         let seam = next.as_ref().and_then(|next| seam_between(&cur, next, slot, shuffle, repeat, party, suggested));
         let lead = seam.as_ref().map_or(cfg, |e| e.out_trim_ms + e.fade_secs as u32 * 1000);
         let early = if hosting { PARTY_MIX_LEAD_MS } else { 0 };
-        let earliest = len.saturating_sub(lead + CROSSFADE_PRIME_MS + early);
+        // Auto (DJ): looked at from `AUTO_PREP_MS` before the end, for the next song to
+        // be fetched (it alone) and both read in time (see `auto_prepare`).
+        let auto = auto_between(seam.as_ref(), cfg);
+        let earliest = len.saturating_sub(if auto { AUTO_PREP_MS.max(lead + CROSSFADE_PRIME_MS) } else { lead + CROSSFADE_PRIME_MS } + early);
         if pos < earliest {
             return self.crossfade_after(earliest - pos);
         }
@@ -4215,12 +4234,24 @@ impl Engine {
             not_here: !repeat_one && !source.as_ref().is_some_and(|s| matches!(s, youtube::Source::File(_)) || youtube::is_here(s)),
             album: album_runs_on(shuffle, repeat, &cur, &next),
         };
-        let plan = seam_plan(cfg, crossfade_mode(), len, if repeat_one { len } else { next.duration_ms }, bars, seam.as_ref());
+        let next_ms = if repeat_one { len } else { next.duration_ms };
+        // Auto (DJ): the next song (only it) got into the bank, and both read beside the
+        // player; once they are, it is planned again by their readings. Until then (or
+        // never read: a stream not here in time), a smooth fade, as `seam_plan` makes of
+        // Auto. A seam made by hand is never Auto: it is played as made.
+        if auto && !(bars.party || bars.video || bars.spotify || bars.album) {
+            self.auto_prepare(&cur, &next, source.as_ref());
+        }
+        let picked = auto.then(|| auto_pick(&cur.uri, &next.uri)).flatten().filter(|_| !bars.any() && len >= CROSSFADE_SHORTEST_MS);
+        let plan = match picked {
+            Some(d) => Some(crate::analyze::to_seam_plan(&d, len, next_ms)),
+            None => seam_plan(cfg, crossfade_mode(), len, next_ms, bars, seam.as_ref()),
+        };
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
         let due = plan.due_ms;
         // Hosting a party, the room is told how, and when (see `along::share_at`).
         if hosting {
-            crate::along::plan_mix(&cur, &next, due.saturating_sub(pos), plan.mode, plan.fade_ms, plan.in_ms);
+            crate::along::plan_seam(&cur, &next, due.saturating_sub(pos), &plan, len);
             self.mix_planned = true;
         }
         let prime = due.saturating_sub(CROSSFADE_PRIME_MS);
@@ -4244,11 +4275,13 @@ impl Engine {
         if let Some(st) = &self.crossfade_staged {
             st.playback.probe();
         }
-        if pos < due {
-            return self.crossfade_after(due - pos);
+        // Armed a moment early, on the very frame it is due (see `TransitionSpec::at_ms`):
+        // the speakers start it there, whenever this thread or the next song's wakes.
+        if pos + CROSSFADE_ARM_MS < due {
+            return self.crossfade_after(due - CROSSFADE_ARM_MS - pos);
         }
         if self.crossfade_staged.as_ref().is_some_and(|st| st.ready) {
-            if let Some(spec) = plan.late(pos) {
+            if let Some(spec) = armed(&plan, pos) {
                 self.crossfade_begin(spec);
             }
             return;
@@ -4525,7 +4558,9 @@ impl Engine {
                 // (Begun a moment late, what is left of the blend.)
                 let late = (now - go.local_at).max(0) as u32;
                 let fade = go.cue.fade_ms.saturating_sub(late);
-                let spec = if go.cue.mode == TransitionMode::HardCut || fade < CROSSFADE_LEAST_MS { crate::output::TransitionSpec::of(TransitionMode::HardCut, 0) } else { crate::output::TransitionSpec::of(go.cue.mode, fade) };
+                // (The host's glide, begun on time: late, each at its own speed.)
+                let glide = go.cue.glide.filter(|_| late <= PARTY_GLIDE_LATE_MS);
+                let spec = if go.cue.mode == TransitionMode::HardCut || fade < CROSSFADE_LEAST_MS { crate::output::TransitionSpec::of(TransitionMode::HardCut, 0) } else { crate::output::TransitionSpec::of(go.cue.mode, fade).glide(glide) };
                 self.party_arm = None;
                 self.party_begin(go, spec);
             }
@@ -5621,9 +5656,9 @@ thread_local! {
 static CROSSFADE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// The ways Settings' crossfade may blend, as Settings → Playback lists them.
-pub const CROSSFADE_MODES: [crate::transitions::TransitionMode; 4] = {
+pub const CROSSFADE_MODES: [crate::transitions::TransitionMode; 5] = {
     use crate::transitions::TransitionMode;
-    [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise]
+    [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise, TransitionMode::Auto]
 };
 
 /// A way Settings' crossfade may blend by: a hard cut (or anything else it can't) is a fade.
@@ -5650,6 +5685,50 @@ pub fn crossfade_mode() -> crate::transitions::TransitionMode {
 
 /// Songs shorter than this never blend (ms).
 const CROSSFADE_SHORTEST_MS: u32 = 15_000;
+
+/// How long before its blend the next song is armed to take over, on the frame the
+/// blend is due (see `armed`), ms: time for its thread to wake and take the speakers.
+const CROSSFADE_ARM_MS: u32 = 200;
+
+/// Listening along, how late a blend with the room may begin and still glide (ms).
+const PARTY_GLIDE_LATE_MS: u32 = 40;
+
+/// Auto (DJ): how long before the song playing ends the next is fetched into the bank
+/// (it alone, if it isn't here yet) and both are read, for their seam (ms).
+const AUTO_PREP_MS: u32 = 30_000;
+
+/// The hand-over by `plan`, looked at `pos` into the song playing: armed on its very
+/// frame while that is still to come; else begun now, as late as it is (see `late`).
+pub(crate) fn armed(plan: &SeamPlan, pos: u32) -> Option<crate::output::TransitionSpec> {
+    if pos < plan.due_ms {
+        plan.late(plan.due_ms).map(|spec| spec.starting_at(Some(plan.due_ms)))
+    } else {
+        plan.late(pos)
+    }
+}
+
+/// Whether the song playing hands over to the next by Auto (DJ): the seam's way (the
+/// list's own, as a seam made by hand never is), or with none, Settings' crossfade's
+/// while it is on (`cfg_ms`).
+pub(crate) fn auto_between(seam: Option<&crate::transitions::TransitionEdge>, cfg_ms: u32) -> bool {
+    use crate::transitions::TransitionMode;
+    match seam {
+        Some(e) => e.mode == TransitionMode::Auto,
+        None => cfg_ms > 0 && crossfade_mode() == TransitionMode::Auto,
+    }
+}
+
+/// What Auto (DJ) picks between the songs `from` and `to`, once both are read (see
+/// `analyze::of_uri`).
+pub(crate) fn auto_pick(from: &str, to: &str) -> Option<crate::analyze::AutoDecision> {
+    let (a, b) = (crate::analyze::of_uri(from)?, crate::analyze::of_uri(to)?);
+    Some(crate::analyze::auto_plan(&a, &b))
+}
+
+/// As a playlist's seam shows it (see `views::seam_pill`): `auto_pick`.
+pub fn auto_seam(from: &str, to: &str) -> Option<crate::analyze::AutoDecision> {
+    auto_pick(from, to)
+}
 
 /// How long before its blend the next song is got ready (its decoder started and its
 /// first sound read: see `youtube::play_crossfade`), ms.
@@ -5758,6 +5837,10 @@ pub(crate) struct SeamPlan {
     pub in_ms: u32,
     /// The seam leaves the song early or starts the next in.
     pub trims: bool,
+    /// Beat-locked: the next song glides in at this many times its speed (see
+    /// `output::TransitionSpec::tempo_glide`). Then the blend spans the first song's
+    /// beats from `due_ms` to `end_ms`, and sounds `fade_ms`.
+    pub tempo_glide: Option<f32>,
 }
 
 impl SeamPlan {
@@ -5770,6 +5853,11 @@ impl SeamPlan {
         let cut = crate::output::TransitionSpec::of(TransitionMode::HardCut, 0);
         if self.mode == TransitionMode::HardCut {
             return Some(cut);
+        }
+        // (A glide begun on time, beat on beat, whole; late, its beats are lost: each
+        // song plays at its own speed for what is left.)
+        if self.tempo_glide.is_some() && pos <= self.due_ms {
+            return Some(crate::output::TransitionSpec::of(self.mode, self.fade_ms).glide(self.tempo_glide));
         }
         let fade = self.fade_ms.min(self.end_ms.saturating_sub(pos));
         if fade >= CROSSFADE_LEAST_MS {
@@ -5792,7 +5880,7 @@ pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMod
     use crate::transitions::TransitionMode;
     let Some(e) = seam.cloned().map(crate::transitions::TransitionEdge::sane) else {
         let fade = crossfade_for(cfg_ms, cur_ms, next_ms, bars);
-        return (fade > 0).then_some(SeamPlan { mode: crossfade_mode_of(cfg_mode), fade_ms: fade, due_ms: cur_ms - fade, end_ms: cur_ms, in_ms: 0, trims: false });
+        return (fade > 0).then_some(SeamPlan { mode: crossfade_mode_of(cfg_mode).heard(), fade_ms: fade, due_ms: cur_ms - fade, end_ms: cur_ms, in_ms: 0, trims: false, tempo_glide: None });
     };
     if bars.any() {
         return None;
@@ -5811,7 +5899,7 @@ pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMod
         return None;
     }
     let mode = if fade == 0 { TransitionMode::HardCut } else { e.mode };
-    Some(SeamPlan { mode, fade_ms: fade, due_ms: end - fade, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0 })
+    Some(SeamPlan { mode: mode.heard(), fade_ms: fade, due_ms: end - fade, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0, tempo_glide: None })
 }
 
 /// The seam between the song playing and the next made in the playlist both were queued
@@ -5945,7 +6033,7 @@ pub(crate) fn preview_plan(edge: &crate::transitions::TransitionEdge, a_ms: u32,
     if a_ms == 0 {
         return None;
     }
-    let plan = seam_plan(0, TransitionMode::Fade, a_ms, b_ms, CrossfadeBars::default(), Some(edge)).unwrap_or(SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: a_ms, end_ms: a_ms, in_ms: 0, trims: false });
+    let plan = seam_plan(0, TransitionMode::Fade, a_ms, b_ms, CrossfadeBars::default(), Some(edge)).unwrap_or(SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: a_ms, end_ms: a_ms, in_ms: 0, trims: false, tempo_glide: None });
     let a_from_ms = plan.due_ms.saturating_sub(PREVIEW_LEAD_MS);
     Some(PreviewPlan { a_from_ms, lead_ms: plan.due_ms - a_from_ms, spec: crate::output::TransitionSpec::of(plan.mode, plan.fade_ms), in_ms: plan.in_ms })
 }
@@ -9327,11 +9415,86 @@ mod mix_tests {
     fn a_seam_is_timed_from_its_trims() {
         // A fade of 6 s, leaving the song 10 s early and starting the next 20 s in.
         let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::BassSwap, 6, 10_000, 20_000))).unwrap();
-        assert_eq!(plan, SeamPlan { mode: TransitionMode::BassSwap, fade_ms: 6_000, due_ms: 184_000, end_ms: 190_000, in_ms: 20_000, trims: true });
+        assert_eq!(plan, SeamPlan { mode: TransitionMode::BassSwap, fade_ms: 6_000, due_ms: 184_000, end_ms: 190_000, in_ms: 20_000, trims: true, tempo_glide: None });
         // No seam: Settings' crossfade as before, or nothing with it off.
         let plain = seam_plan(5_000, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None).unwrap();
         assert_eq!((plain.mode, plain.fade_ms, plain.due_ms, plain.in_ms, plain.trims), (TransitionMode::Fade, 5_000, 195_000, 0, false));
         assert_eq!(seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None), None);
+    }
+
+    /// The blend is armed a moment early on the very frame it is due (the speakers
+    /// start it there); found due already, it begins at once, as late as it is. A glide
+    /// begun on time is whole; late, each song plays at its own speed.
+    #[test]
+    fn a_blend_is_armed_on_its_frame() {
+        let plan = seam_plan(6_000, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None).unwrap();
+        let spec = armed(&plan, plan.due_ms - CROSSFADE_ARM_MS).unwrap();
+        assert_eq!((spec.at_ms, spec.fade_secs, spec.mode), (Some(194_000), 6.0, TransitionMode::Fade));
+        let late = armed(&plan, plan.due_ms + 500).unwrap();
+        assert_eq!((late.at_ms, late.fade_secs), (None, 5.5));
+        let cut = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::HardCut, 0, 15_000, 3_000))).unwrap();
+        assert_eq!(armed(&cut, 184_900).unwrap().at_ms, Some(185_000), "a cut on its frame too");
+        let glide = SeamPlan { mode: TransitionMode::BassSwap, fade_ms: 7_680, due_ms: 182_000, end_ms: 189_870, in_ms: 1_000, trims: true, tempo_glide: Some(0.953) };
+        let on_time = armed(&glide, 181_850).unwrap();
+        assert_eq!((on_time.tempo_glide, on_time.fade_secs, on_time.at_ms), (Some(0.953), 7.68, Some(182_000)), "a glide begun on time, whole");
+        let late = armed(&glide, 182_400).unwrap();
+        assert_eq!((late.tempo_glide, late.at_ms), (None, None), "late: no glide");
+    }
+
+    /// Auto (DJ): the list's own way (or Settings' with no seam) hands over by it; a seam
+    /// made by hand always wins; not read yet (or a song not here), a smooth fade as
+    /// long as the list's own way's length (6 s with none), or Settings' crossfade.
+    #[test]
+    fn auto_dj_resolves_and_falls_back_to_a_fade() {
+        let auto = edge(TransitionMode::Auto, 6, 0, 0);
+        assert!(auto_between(Some(&auto), 0) && auto_between(Some(&auto), 5_000));
+        assert!(!auto_between(Some(&edge(TransitionMode::BassSwap, 6, 0, 0)), 5_000), "a seam made by hand is played as made");
+        // The list's own way Auto, Mix on with Settings' crossfade off: a seam of Auto.
+        let mix = tr::PlaylistMix { enabled: true, default_mode: Some(TransitionMode::Auto), ..Default::default() };
+        let seam = mix.resolve("a", "b", None).unwrap();
+        assert_eq!((seam.mode, seam.fade_secs), (TransitionMode::Auto, tr::DEFAULT_FADE_SECS));
+        // A seam made by hand wins over it.
+        let mine = tr::PlaylistMix { edges: vec![edge(TransitionMode::Overlap, 5, 0, 0)], ..mix.clone() };
+        assert_eq!(mine.resolve("a", "b", None).unwrap().mode, TransitionMode::Overlap);
+        assert_eq!(mine.resolve("b", "a", None).unwrap().mode, TransitionMode::Auto);
+        // Not read: no pick, and the seam's plan is a smooth fade of its length.
+        assert!(auto_pick("spotify:track:never-read-a", "spotify:track:never-read-b").is_none());
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&seam)).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms, plan.due_ms, plan.tempo_glide), (TransitionMode::Fade, 6_000, 194_000, None));
+        // Settings' Auto with no seam: its crossfade's length, as a fade.
+        let plan = seam_plan(4_000, TransitionMode::Auto, 200_000, 180_000, NO_BARS, None).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Fade, 4_000));
+        // Barred as ever (a music video, an album straight through, Spotify's stream).
+        for bars in [CrossfadeBars { video: true, ..NO_BARS }, CrossfadeBars { album: true, ..NO_BARS }, CrossfadeBars { spotify: true, ..NO_BARS }] {
+            assert_eq!(seam_plan(4_000, TransitionMode::Auto, 200_000, 180_000, bars, Some(&seam)), None);
+        }
+        // Read: Auto's own pick, to the ms.
+        let read = |bpm: f32| crate::analyze::TrackAnalysis {
+            schema: crate::analyze::SCHEMA_VERSION,
+            length_ms: 200_000,
+            body_rms: 0.2,
+            trim_in_ms: 0,
+            trim_out_ms: 0,
+            bpm: Some(bpm),
+            bpm_conf: 0.9,
+            intro_beat_ms: Some(500),
+            outro_beat_ms: Some(196_000),
+            intro_drop_ms: None,
+            bar_conf: 0.5,
+            outro_bass: 0.6,
+            intro_bass: 0.6,
+            outro_energy: 0.8,
+            intro_energy: 0.8,
+            intro_cold_open: false,
+            outro_abrupt: false,
+            camelot: None,
+            key_conf: 0.0,
+        };
+        let d = crate::analyze::auto_plan(&read(122.0), &read(128.0));
+        let plan = crate::analyze::to_seam_plan(&d, 200_000, 200_000);
+        assert_eq!(plan.mode, TransitionMode::BassSwap);
+        assert!(plan.tempo_glide.is_some() && plan.end_ms == 196_000 && plan.in_ms == 500, "{plan:?}");
+        assert_eq!(armed(&plan, plan.due_ms - 100).unwrap().tempo_glide, plan.tempo_glide);
     }
 
     #[test]
@@ -9345,7 +9508,7 @@ mod mix_tests {
     #[test]
     fn a_hard_cut_with_trims_cuts_where_the_song_is_left() {
         let plan = seam_plan(4_000, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::HardCut, 6, 15_000, 3_000))).unwrap();
-        assert_eq!(plan, SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: 185_000, end_ms: 185_000, in_ms: 3_000, trims: true });
+        assert_eq!(plan, SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: 185_000, end_ms: 185_000, in_ms: 3_000, trims: true, tempo_glide: None });
         let cut = plan.late(185_000).unwrap();
         assert_eq!((cut.mode, cut.fade_secs), (TransitionMode::HardCut, 0.0));
         // A fade trimmed to nothing is a cut too.
@@ -9393,11 +9556,11 @@ mod mix_tests {
         crate::store::test_profile();
         for mode in CROSSFADE_MODES {
             let plan = seam_plan(5_000, mode, 200_000, 180_000, NO_BARS, None).unwrap();
-            assert_eq!((plan.mode, plan.fade_ms, plan.due_ms, plan.in_ms, plan.trims), (mode, 5_000, 195_000, 0, false), "{mode:?}");
+            assert_eq!((plan.mode, plan.fade_ms, plan.due_ms, plan.in_ms, plan.trims), (mode.heard(), 5_000, 195_000, 0, false), "{mode:?}");
             assert_eq!(plan.late(195_000), Some(TransitionSpec::of(mode, 5_000)));
             // Repeat one: the song into itself, by the same style.
             let again = seam_plan(5_000, mode, 200_000, 200_000, NO_BARS, None).unwrap();
-            assert_eq!((again.mode, again.fade_ms), (mode, 5_000), "{mode:?} on Repeat one");
+            assert_eq!((again.mode, again.fade_ms), (mode.heard(), 5_000), "{mode:?} on Repeat one");
             // Off is off whatever the style.
             assert_eq!(seam_plan(0, mode, 200_000, 180_000, NO_BARS, None), None);
         }
@@ -9573,7 +9736,7 @@ mod mix_tests {
 
     fn party_go(from: &str, to: &str, local_at: i64) -> crate::along::PartyMixGo {
         let song = |uri: &str| Track { uri: uri.into(), name: uri.into(), duration_ms: 200_000, ..Default::default() };
-        let cue = crate::along::PartyMixCue { from_uri: from.into(), to_uri: to.into(), at_ms: local_at, mode: crate::transitions::TransitionMode::Overlap, fade_ms: 6_000, in_ms: 12_000 };
+        let cue = crate::along::PartyMixCue { from_uri: from.into(), to_uri: to.into(), at_ms: local_at, mode: crate::transitions::TransitionMode::Overlap, fade_ms: 6_000, in_ms: 12_000, out_ms: 0, glide: None };
         crate::along::PartyMixGo { cue, from: song(from), to: song(to), local_at }
     }
 
@@ -9766,7 +9929,7 @@ mod mix_tests {
         assert!(lanes.try_recv().is_err(), "a hard cut asked of it is a fade: no change");
         crossfade_tell(Some(&tx), at(TransitionMode::Fade), at(TransitionMode::BassSwap));
         assert!(super::tests::sent_to_self(&mut lanes, |c| matches!(c, Cmd::CrossfadeChanged)).is_some());
-        assert_eq!(CROSSFADE_MODES.map(|m| at(m) as usize), [0, 1, 2, 3]);
+        assert_eq!(CROSSFADE_MODES.map(|m| at(m) as usize), [0, 1, 2, 3, 4]);
         crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(false)));
         let song = |uri: &str| Track { uri: uri.into(), name: uri.into(), duration_ms: 200_000, ..Default::default() };
         let (from, to) = (song("youtube:styleMMMMMM"), song("youtube:styleNNNNNN"));

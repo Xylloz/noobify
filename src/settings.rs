@@ -553,7 +553,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 static ROWS: [Entry; 52] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
-    e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise"),
+    e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
@@ -942,7 +942,7 @@ fn level_chip(level: config::Level) -> usize {
 
 /// What Volume normalization says at each level.
 /// Crossfade style's choices, in `player::CROSSFADE_MODES`' order.
-const CROSSFADE_STYLES: [&str; 4] = ["Fade", "Bass Swap", "Overlap", "Rise"];
+const CROSSFADE_STYLES: [&str; 5] = ["Fade", "Bass Swap", "Overlap", "Rise", "Auto (DJ)"];
 
 /// Which of Crossfade style's choices is lit for `mode`.
 fn crossfade_style_chip(mode: crate::transitions::TransitionMode) -> usize {
@@ -960,6 +960,7 @@ fn crossfade_style_about(mode: crate::transitions::TransitionMode, on: bool) -> 
         TransitionMode::BassSwap => "The next song's highs come in first, the basses swap halfway, so two kicks never clash.",
         TransitionMode::Overlap => "Both play at full: each song holds on while the next comes in fast.",
         TransitionMode::Rise => "The next song sweeps in bright and thin, filling out as this one dips away.",
+        TransitionMode::Auto => "Auto (DJ) picks the style, timing and cues for each pair of songs, beat on beat where it can (a smooth fade where it can't read them yet).",
         _ => "A smooth equal-power blend.",
     };
     format!("{does} A playlist with Mix on keeps its own.")
@@ -2884,7 +2885,7 @@ mod tests {
         assert_eq!((entry(Row::CrossfadeStyle).tab, entry(Row::CrossfadeStyle).advanced), (Tab::Playback, false));
         let at = |row: Row| ROWS.iter().position(|e| e.row == row).unwrap();
         assert_eq!(at(Row::CrossfadeStyle), at(Row::Crossfade) + 1);
-        for query in ["crossfade", "transition", "mix", "fade", "bass swap", "overlap", "rise", "dj", "Transition", "style"] {
+        for query in ["crossfade", "transition", "mix", "fade", "bass swap", "overlap", "rise", "dj", "Transition", "style", "auto", "automix", "beat", "bpm", "tempo"] {
             assert!(matching(query).contains(&Row::CrossfadeStyle), "{query:?} doesn't find Crossfade style: {:?}", matching(query));
         }
         for query in ["mix", "transition"] {

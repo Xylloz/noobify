@@ -109,8 +109,10 @@ export function tidy(body) {
 // How a list's songs hand over to each other, as its sharer played it (see
 // src/transitions.rs): a way for the whole list, and seams by place (`at`: the seam
 // after that song). The ways it may blend; and a seam's, a clean cut besides.
-export const MIX_MODES = ["fade", "bass_swap", "overlap", "rise"];
-export const SEAM_MODES = [...MIX_MODES, "hard_cut"];
+// A list's own way may be Auto (DJ) ("auto"): noobify picks each seam by the songs'
+// beats, fading for `fade_secs` (optional for it) until both are read. A seam's never is.
+export const MIX_MODES = ["fade", "bass_swap", "overlap", "rise", "auto"];
+export const SEAM_MODES = ["fade", "bass_swap", "overlap", "rise", "hard_cut"];
 // The longest blend (s), and the most a song is left early or the next started into (ms).
 export const MOST_FADE = 12;
 export const MOST_TRIM = 30000;
@@ -127,9 +129,10 @@ export function tidyMix(raw, origToKept, keptCount) {
   const mix = {};
   if (raw.mode !== undefined) {
     if (!MIX_MODES.includes(raw.mode)) return null;
-    if (!whole(raw.fade_secs, 1, MOST_FADE)) return null;
+    const optional = raw.mode === "auto" && raw.fade_secs === undefined;
+    if (!optional && !whole(raw.fade_secs, 1, MOST_FADE)) return null;
     mix.mode = raw.mode;
-    mix.fade_secs = raw.fade_secs;
+    if (!optional) mix.fade_secs = raw.fade_secs;
   }
   if (raw.edges !== undefined) {
     if (!Array.isArray(raw.edges) || raw.edges.length > MOST_SONGS) return null;

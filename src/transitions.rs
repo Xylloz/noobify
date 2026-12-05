@@ -37,6 +37,11 @@ pub enum TransitionMode {
     Rise,
     /// No blend: a clean cut from one to the next.
     HardCut,
+    /// Auto (DJ): the way, length and cues chosen per pair of songs by their readings
+    /// (see `analyze::auto_plan`), beat on beat where they can be; a smooth fade where
+    /// either isn't read yet. Never a seam's own (the editor makes those by hand), and
+    /// never heard as itself: the player resolves it to one of the others first.
+    Auto,
 }
 
 impl TransitionMode {
@@ -50,6 +55,7 @@ impl TransitionMode {
             TransitionMode::Overlap => "Overlap",
             TransitionMode::Rise => "Rise",
             TransitionMode::HardCut => "No blend",
+            TransitionMode::Auto => "Auto (DJ)",
         }
     }
 
@@ -61,6 +67,7 @@ impl TransitionMode {
             TransitionMode::Overlap => "Both play at full: this song holds on while the next comes in fast",
             TransitionMode::Rise => "The next song sweeps in bright and thin, filling out as this one dips away",
             TransitionMode::HardCut => "A clean cut, no blend (Exit early and Start next at still apply)",
+            TransitionMode::Auto => "Picks the blend, its length and the beat it starts on for each pair of songs, gliding their tempos together",
         }
     }
 
@@ -72,12 +79,19 @@ impl TransitionMode {
             TransitionMode::Overlap => "overlap",
             TransitionMode::Rise => "rise",
             TransitionMode::HardCut => "hard_cut",
+            TransitionMode::Auto => "auto",
         }
     }
 
     /// From the file: one a later noobify kept that this one doesn't know is a fade.
+    /// (An older one reads `auto` so too: a smooth fade.)
     pub(crate) fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|m| m.key() == key).unwrap_or_default()
+        Self::ALL.into_iter().chain([TransitionMode::Auto]).find(|m| m.key() == key).unwrap_or_default()
+    }
+
+    /// As heard: Auto (DJ), not resolved to a way to blend by, is a fade.
+    pub fn heard(self) -> Self {
+        if self == TransitionMode::Auto { TransitionMode::Fade } else { self }
     }
 }
 
@@ -195,7 +209,7 @@ impl PlaylistMix {
         let seams = self.edges.len();
         let seams = (seams > 0).then(|| format!("{seams} custom seam{}", if seams == 1 { "" } else { "s" }));
         let way = self.default_mode.map(|m| match m {
-            TransitionMode::HardCut => m.name().to_owned(),
+            TransitionMode::HardCut | TransitionMode::Auto => m.name().to_owned(),
             _ => format!("{} {}s", m.name(), self.default_fade_secs.filter(|&s| s > 0).unwrap_or(DEFAULT_FADE_SECS).min(MAX_FADE_SECS)),
         });
         match (way, seams) {

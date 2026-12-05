@@ -921,6 +921,41 @@ pub fn ensure_for(key: &str, path: &Path) -> Option<TrackAnalysis> {
     ensure_with(key, path, |p| analyze_file(p, None))
 }
 
+/// Songs' keys by their uri, as the player found their audio (see `ensure_soon`): what
+/// a playlist's seams look their readings up by (see `of_uri`).
+static KEYS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Songs being read beside the player now, by key, and those that couldn't be (not read
+/// again this run).
+static READING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// The reading of the song `uri`, if the player has read it.
+pub fn of_uri(uri: &str) -> Option<TrackAnalysis> {
+    let key = KEYS.lock().unwrap().get(uri).cloned()?;
+    get(&key)
+}
+
+/// The song `uri` (`key`, its audio at `path`) read beside the player (see `ensure_for`),
+/// unless it is read already, or being read: never twice at once, nor again after it
+/// couldn't be. `ready` once a reading is kept. Whether it was started.
+pub fn ensure_soon(uri: &str, key: String, path: PathBuf, ready: impl FnOnce() + Send + 'static) -> bool {
+    ensure_soon_with(uri, key, path, |p| analyze_file(p, None), ready)
+}
+
+fn ensure_soon_with(uri: &str, key: String, path: PathBuf, read: impl FnOnce(&Path) -> Option<TrackAnalysis> + Send + 'static, ready: impl FnOnce() + Send + 'static) -> bool {
+    KEYS.lock().unwrap().insert(uri.to_owned(), key.clone());
+    if get(&key).is_some() || !READING.lock().unwrap().insert(key.clone()) {
+        return false;
+    }
+    crate::pool::spawn(move || {
+        if ensure_with(&key, &path, read).is_some() {
+            READING.lock().unwrap().remove(&key);
+            ready();
+        }
+    });
+    true
+}
+
 fn ensure_with(key: &str, path: &Path, read: impl FnOnce(&Path) -> Option<TrackAnalysis>) -> Option<TrackAnalysis> {
     let bytes = std::fs::metadata(path).ok()?.len();
     let kept = READINGS.read(|r| r.get(key).filter(|k| k.bytes == bytes && k.analysis.schema == SCHEMA_VERSION).map(|k| k.analysis.clone()));
@@ -949,6 +984,12 @@ pub struct AutoDecision {
     pub bpm_delta_pct: Option<f32>,
     /// Their keys sit well together (or either key isn't known well enough to say).
     pub harmonic_ok: bool,
+    /// Beat-locked within 6%: the next song comes in at this many times its speed (the
+    /// first's tempo over its own, `0.94..=1.06`), both gliding to its own over the
+    /// blend, so their beats stay together all through it (see `output::Glide`). Then
+    /// `fade_ms` is how long the blend sounds, which the first song's beats it spans
+    /// last a little more or less than (see `to_seam_plan`).
+    pub tempo_glide: Option<f32>,
 }
 
 /// Two tempos, at the nearest of 1x, 2x and ½x: the next song's tempo times `ratio`
@@ -1015,6 +1056,58 @@ fn locked(a: &TrackAnalysis, b: &TrackAnalysis, m: Match, lo: f64, hi: f64, long
     Some((fade as u32, a.length_ms - a0.round() as u32, in_ms as u32))
 }
 
+/// How far apart two beat-locked songs' tempos may be for the next to glide in at the
+/// first's (6%: within `output::GLIDE_MIN..=GLIDE_MAX`), and for a `Rise` at all (14%).
+pub const GLIDE_DELTA: f64 = 0.06;
+pub const RISE_DELTA: f64 = 0.14;
+
+/// The next song's speed as it glides in (the first's tempo over the next's, at the
+/// nearest of 1x, 2x, ½x), where it is within the player's ±6% and far enough from one
+/// to be worth it.
+fn glide_of(a: &TrackAnalysis, b: &TrackAnalysis, m: Match) -> Option<f64> {
+    let r = a.bpm? as f64 / (b.bpm? as f64 * m.ratio);
+    let (lo, hi) = (crate::output::GLIDE_MIN as f64, crate::output::GLIDE_MAX as f64);
+    ((lo..=hi).contains(&r) && (r - 1.0).abs() > crate::output::GLIDE_EPS as f64).then_some(r)
+}
+
+/// A beat-locked blend over a tempo glide (see `output::Glide`): `n` beats of both songs
+/// (16 where the blend is no longer than `long_upto`, else 8; for `Overlap` and
+/// `BassSwap` an even number of both songs' bars, so t = 0, 0.5 and 1 fall on both
+/// downbeats), as long (ms, `lo..=hi`) as the glide makes them: `n` of the next's beats
+/// at its own tempo, times `output::glide_stretch`. Both songs play the same tempo at
+/// every frame, so their beats, together at t = 0, stay so (none of `locked`'s drift):
+/// the next comes in on its first downbeat (or, for a `Rise`, so its drop lands on
+/// t = 1), the first is left on its last. `((fade, out, in), glide)`.
+#[allow(clippy::too_many_arguments)]
+fn glided(a: &TrackAnalysis, b: &TrackAnalysis, m: Match, r: f64, mode: TransitionMode, lo: f64, hi: f64, long_upto: f64) -> Option<((u32, u32, u32), Option<f32>)> {
+    let pa = a.beat_ms()?;
+    let pb_eff = 60_000.0 / (b.bpm? as f64 * m.ratio);
+    let stretch = crate::output::glide_stretch(r);
+    let sounds = |n: u32| n as f64 * pb_eff * stretch;
+    let half_unit = if mode == TransitionMode::Rise { 1 } else { (4.0 * m.ratio.max(1.0)).round() as u32 };
+    let fits = |n: u32| (n / 2) % half_unit == 0 && sounds(n) >= lo * 0.99 && sounds(n) <= hi;
+    let n = if fits(16) && sounds(16) <= long_upto {
+        16
+    } else if fits(8) {
+        8
+    } else if fits(16) {
+        16
+    } else {
+        return None;
+    };
+    let (a0, b0) = (a.outro_beat_ms? as f64, b.intro_beat_ms? as f64);
+    // (The first song's beats the blend spans, and the next's own sound it plays.)
+    let (span_a, span_b) = (n as f64 * pa, n as f64 * pb_eff);
+    if a0 < span_a || a0 > a.length_ms as f64 {
+        return None;
+    }
+    let in_ms = match (mode, b.intro_drop_ms) {
+        (TransitionMode::Rise, Some(drop)) if drop as f64 > b0 + pb_eff && drop as f64 >= span_b => drop as f64 - span_b,
+        _ => b0,
+    };
+    Some(((sounds(n).round() as u32, a.length_ms - a0.round() as u32, in_ms.round() as u32), Some(r as f32)))
+}
+
 /// A `Rise`: 16 (or 8) of the next song's beats, 4..9 s, its drop landing on t = 1
 /// (where the sweep has let it go: `output::shape`), or with none, it comes in on its
 /// first downbeat (so t = 1 is a downbeat too). The first song is left on its last
@@ -1045,44 +1138,53 @@ fn sane(d: &AutoDecision, a: &TrackAnalysis, b: &TrackAnalysis) -> bool {
 }
 
 /// How song `a` should hand over to song `b`, by their readings:
-/// - beat-locked (both sure of their tempo, within 5% at 1x/2x/½x, keys sitting well
+/// - beat-locked (both sure of their tempo, within 6% at 1x/2x/½x, keys sitting well
 ///   together), `BassSwap` where both edges have strong bass, `Overlap` where the next
-///   comes in soft over the first's steady groove (within 4%), each timed downbeat to
-///   downbeat (see `locked`);
-/// - a `Rise` where their tempos are 5..11% apart, the next builds into a drop, or
-///   their keys or bass would clash (see `rise`);
-/// - otherwise (tempos far apart or not known) a `Fade` over the first's tail, or a cut
-///   where the next starts cold or the first ends on a hit.
+///   comes in soft over the first's steady groove, each timed downbeat to downbeat, the
+///   next gliding in at the first's tempo (`tempo_glide`, see `glided`), or at its own
+///   where the two are as good as the same (see `locked`);
+/// - a `Rise` where the next builds into a drop, or their keys or bass would clash
+///   (gliding in too, within 6%), or where their tempos are 6..14% apart (each at its
+///   own speed, so no voice is stretched: see `rise`);
+/// - otherwise (tempos further apart or not known) a `Fade` over the first's tail, or a
+///   cut where the next starts cold or the first ends on a hit.
 pub fn auto_plan(a: &TrackAnalysis, b: &TrackAnalysis) -> AutoDecision {
     let m = tempo_match(a, b);
     let bpm_delta_pct = m.map(|m| (m.delta * 1000.0).round() as f32 / 10.0);
     let harmonic_ok = key_distance(a, b).is_none_or(|d| d <= 2);
-    let decide = |mode, (fade_ms, out_trim_ms, in_offset_ms): (u32, u32, u32)| AutoDecision { mode, fade_ms, out_trim_ms, in_offset_ms, bpm_delta_pct, harmonic_ok };
+    let decide = |mode, (fade_ms, out_trim_ms, in_offset_ms): (u32, u32, u32)| AutoDecision { mode, fade_ms, out_trim_ms, in_offset_ms, bpm_delta_pct, harmonic_ok, tempo_glide: None };
     let sure = a.bpm_conf >= LOCK_CONF && b.bpm_conf >= LOCK_CONF;
     if let Some(m) = m.filter(|_| sure && a.outro_beat_ms.is_some() && b.intro_beat_ms.is_some()) {
         let builds = b.intro_drop_ms.zip(b.intro_beat_ms).is_some_and(|(d, i)| d as f64 > i as f64 + b.beat_ms().unwrap_or(0.0));
         let mut tries = Vec::new();
-        if m.delta <= 0.04 && harmonic_ok && !builds && b.intro_bass < WEAK_BASS && a.outro_energy >= 0.5 {
+        if m.delta <= GLIDE_DELTA && harmonic_ok && !builds && b.intro_bass < WEAK_BASS && a.outro_energy >= 0.5 {
             tries.push(TransitionMode::Overlap);
         }
-        if m.delta <= 0.05 && harmonic_ok && !builds && a.outro_bass >= STRONG_BASS && b.intro_bass >= STRONG_BASS {
+        if m.delta <= GLIDE_DELTA && harmonic_ok && !builds && a.outro_bass >= STRONG_BASS && b.intro_bass >= STRONG_BASS {
             tries.push(TransitionMode::BassSwap);
         }
-        if m.delta <= 0.11 {
+        if m.delta <= RISE_DELTA {
             tries.push(TransitionMode::Rise);
         }
+        // Within 6%, the next song glides in at the first's tempo (see `glided`); too
+        // near it to be worth one, both play at their own speed, beat on beat.
+        let glide = glide_of(a, b, m).filter(|_| m.delta <= GLIDE_DELTA);
         for mode in tries {
-            let timing = match mode {
-                TransitionMode::Overlap => locked(a, b, m, 4_000.0, 10_000.0, 10_000.0),
-                TransitionMode::BassSwap => locked(a, b, m, 3_000.0, 12_000.0, 10_000.0),
-                _ => rise(a, b),
+            let timing = match (mode, glide) {
+                (TransitionMode::Overlap, Some(r)) => glided(a, b, m, r, mode, 4_000.0, 10_000.0, 10_000.0),
+                (TransitionMode::BassSwap, Some(r)) => glided(a, b, m, r, mode, 3_000.0, 12_000.0, 10_000.0),
+                (_, Some(r)) => glided(a, b, m, r, mode, 3_960.0, 9_000.0, 9_000.0),
+                (TransitionMode::Overlap, None) => locked(a, b, m, 4_000.0, 10_000.0, 10_000.0).map(|t| (t, None)),
+                (TransitionMode::BassSwap, None) => locked(a, b, m, 3_000.0, 12_000.0, 10_000.0).map(|t| (t, None)),
+                // (Rise apart by more than 6%: each song at its own speed, no voice stretched.)
+                _ => rise(a, b).map(|t| (t, None)),
             };
-            if let Some(d) = timing.map(|t| decide(mode, t)).filter(|d| sane(d, a, b)) {
+            if let Some(d) = timing.map(|(t, r)| AutoDecision { tempo_glide: r, ..decide(mode, t) }).filter(|d| sane(d, a, b)) {
                 return d;
             }
         }
     }
-    let diverged = sure && m.is_some_and(|m| m.delta > 0.11);
+    let diverged = sure && m.is_some_and(|m| m.delta > RISE_DELTA);
     if diverged && (b.intro_cold_open || a.outro_abrupt) {
         let d = decide(TransitionMode::HardCut, (0, a.trim_out_ms, b.trim_in_ms));
         if sane(&d, a, b) {
@@ -1108,7 +1210,12 @@ pub(crate) fn to_seam_plan(d: &AutoDecision, cur_ms: u32, next_ms: u32) -> crate
     let in_ms = if next_ms > 0 { d.in_offset_ms.min(next_ms / 2) } else { d.in_offset_ms };
     let fade = if d.mode == TransitionMode::HardCut { 0 } else { d.fade_ms.min(end / 3) };
     let mode = if fade == 0 { TransitionMode::HardCut } else { d.mode };
-    crate::player::SeamPlan { mode, fade_ms: fade, due_ms: end - fade, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0 }
+    // Over a glide, the first song's beats the blend spans (its frames read faster or
+    // slower than it sounds): begun that much before its end. (Cut short, the beats it
+    // was timed by no longer fit: each plays at its own speed.)
+    let glide = d.tempo_glide.filter(|_| fade == d.fade_ms && mode != TransitionMode::HardCut);
+    let span = glide.map_or(fade, |r| (fade as f64 / (r as f64 * crate::output::glide_stretch(r as f64))).round() as u32).min(end);
+    crate::player::SeamPlan { mode, fade_ms: fade, due_ms: end - span, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0, tempo_glide: glide }
 }
 
 /// As a seam kept in a playlist's mix. Its blend is kept in whole seconds, so this is
@@ -1353,11 +1460,24 @@ mod tests {
 
     /// How far apart the two songs' beats are `t` of the way through the blend (ms),
     /// by their real beats, and which beat of its bar each is on.
+    /// Where each song is (ms into it) at `t` through the blend `d` makes: over a glide,
+    /// `t` goes as both songs' beats do (see `output::Glide`), each through its own span.
+    fn spans(d: &AutoDecision) -> (f64, f64) {
+        match d.tempo_glide {
+            Some(r) => {
+                let span_a = d.fade_ms as f64 / (r as f64 * crate::output::glide_stretch(r as f64));
+                (span_a, span_a * r as f64)
+            }
+            None => (d.fade_ms as f64, d.fade_ms as f64),
+        }
+    }
+
     fn apart(d: &AutoDecision, a: &Song, b: &Song, t: f64) -> (f64, i64, i64) {
         let end = a.length_ms.round() - d.out_trim_ms as f64;
         let (pa, pb) = (a.beat(), b.beat());
-        let pos_a = end - d.fade_ms as f64 + t * d.fade_ms as f64;
-        let pos_b = d.in_offset_ms as f64 + t * d.fade_ms as f64;
+        let (span_a, span_b) = spans(d);
+        let pos_a = end - span_a + t * span_a;
+        let pos_b = d.in_offset_ms as f64 + t * span_b;
         let ka = ((pos_a - a.first_beat()) / pa).round();
         let kb = ((pos_b - b.first_beat()) / pb).round();
         let (ea, eb) = (a.first_beat() + ka * pa - pos_a, b.first_beat() + kb * pb - pos_b);
@@ -1371,7 +1491,7 @@ mod tests {
         b.tonic = 7;
         let d = auto_plan(&a.read(), &b.read());
         assert_eq!(d.mode, TransitionMode::BassSwap, "{d:?}");
-        let beats = d.fade_ms as f64 / a.beat();
+        let beats = spans(&d).0 / a.beat();
         assert!(near(beats, 8.0, 0.05) || near(beats, 16.0, 0.05), "{beats} beats");
         let (at0, ka, kb) = apart(&d, &a, &b, 0.0);
         assert!(at0 <= 15.0 && ka == 0 && kb == 0, "t = 0: {at0} ms apart, beats {ka} and {kb}");
@@ -1483,6 +1603,95 @@ mod tests {
         let (good, clash) = (good.read(), clash.read());
         let (g, c) = (flow_score(&a, &good), flow_score(&a, &clash));
         assert!(g > c && g > 0.8 && (0.0..=1.0).contains(&c), "{g} vs {c}");
+    }
+
+    /// Beat-locked within 6%, the next glides in at the first's tempo: 122 into 128 BPM
+    /// (4.9% apart) bass-swaps over 8 or 16 beats of both, downbeat on downbeat at
+    /// t = 0, 0.5 and 1, its blend as long as the glide makes them; the plan begins it
+    /// that many of the first's beats before its last downbeat.
+    #[test]
+    fn a_glide_locks_tempos_within_six_percent() {
+        let (a, b) = (Song::new(122.0), Song::new(128.0));
+        let (ra, rb) = (a.read(), b.read());
+        let d = auto_plan(&ra, &rb);
+        assert_eq!(d.mode, TransitionMode::BassSwap, "{d:?}");
+        let r = d.tempo_glide.expect("a glide");
+        assert!((crate::output::GLIDE_MIN..=crate::output::GLIDE_MAX).contains(&r) && (r as f64 - ra.bpm.unwrap() as f64 / rb.bpm.unwrap() as f64).abs() < 1e-4, "{d:?}");
+        let (span_a, span_b) = spans(&d);
+        let beats = span_a / a.beat();
+        assert!(near(beats, 8.0, 0.05) || near(beats, 16.0, 0.05), "{beats} beats of the first");
+        assert!(near(span_b / b.beat(), beats, 0.05), "as many of the next's");
+        for t in [0.0, 0.5, 1.0] {
+            let (gap, ka, kb) = apart(&d, &a, &b, t);
+            assert!(gap <= 15.0 && ka == 0 && kb == 0, "t = {t}: {gap} ms apart, beats {ka} and {kb}");
+        }
+        // (Played: begun the first's span before its end, sounding `fade_ms`.)
+        let plan = to_seam_plan(&d, ra.length_ms, rb.length_ms);
+        assert_eq!(plan.tempo_glide, Some(r));
+        assert!(near((plan.end_ms - plan.due_ms) as f64, span_a, 1.0) && plan.fade_ms == d.fade_ms, "{plan:?}");
+        // Overlap glides too.
+        let mut soft = Song::new(126.0);
+        (soft.kick, soft.bass, soft.clicks, soft.tonic, soft.minor) = (false, 0.0, true, 9, true);
+        let d = auto_plan(&Song::new(121.0).read(), &soft.read());
+        assert_eq!(d.mode, TransitionMode::Overlap, "{d:?}");
+        assert!(d.tempo_glide.is_some(), "{d:?}");
+    }
+
+    /// 6..14% apart, a `Rise` at each song's own speed (no voice stretched); further, or
+    /// not sure of either tempo, a fade (or a cut into a cold open), never a glide.
+    #[test]
+    fn past_six_percent_nothing_glides() {
+        let d = auto_plan(&Song::new(120.0).read(), &Song::new(131.0).read());
+        assert_eq!((d.mode, d.tempo_glide), (TransitionMode::Rise, None), "{d:?}");
+        assert!(d.bpm_delta_pct.unwrap() > 6.0 && d.bpm_delta_pct.unwrap() <= 14.0);
+        let d = auto_plan(&Song::new(100.0).read(), &Song::new(120.0).read());
+        assert!(matches!(d.mode, TransitionMode::Fade | TransitionMode::HardCut) && d.tempo_glide.is_none(), "{d:?}");
+        let mut cold = Song::new(128.0);
+        cold.lead_ms = 500.0;
+        let d = auto_plan(&Song::new(100.0).read(), &cold.read());
+        assert_eq!((d.mode, d.tempo_glide), (TransitionMode::HardCut, None), "{d:?}");
+        let unsure = TrackAnalysis { bpm_conf: LOCK_CONF - 0.01, ..Song::new(124.0).read() };
+        let d = auto_plan(&unsure, &Song::new(125.0).read());
+        assert!(d.mode == TransitionMode::Fade && d.tempo_glide.is_none(), "{d:?}");
+        // (The same tempo: beat on beat at their own speed.)
+        let d = auto_plan(&Song::new(124.0).read(), &Song::new(124.0).read());
+        assert!(d.tempo_glide.is_none(), "{d:?}");
+    }
+
+    /// Read beside the player once: a song asked for while it is being read (or once it
+    /// couldn't be) isn't read again, and its uri finds its reading.
+    #[test]
+    fn a_song_is_read_once_at_a_time() {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dir = std::env::temp_dir().join(format!("noobify-ensure-soon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.audio");
+        std::fs::write(&path, b"not audio").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let key = format!("ensure-soon-{}", std::process::id());
+        let counted = reads.clone();
+        let started = ensure_soon_with("spotify:track:soon", key.clone(), path.clone(), move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            go_rx.lock().unwrap().recv().ok();
+            None
+        }, move || tx.send(()).unwrap());
+        assert!(started);
+        assert!(!ensure_soon_with("spotify:track:soon", key.clone(), path.clone(), |_| panic!("read twice at once"), || ()), "read twice at once");
+        go_tx.send(()).unwrap();
+        // (It couldn't be read: not again this run, nor said ready.)
+        for _ in 0..200 {
+            if reads.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(rx.try_recv().is_err());
+        assert!(!ensure_soon_with("spotify:track:soon", key, path, |_| panic!("read again"), || ()));
+        assert!(of_uri("spotify:track:soon").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

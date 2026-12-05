@@ -207,7 +207,10 @@ fn opened_mix(raw: &serde_json::Value, wire_to_opened: &[Option<usize>], uris: &
     let known = |v: &serde_json::Value| v.as_str().and_then(|k| TransitionMode::ALL.into_iter().find(|m| m.key() == k));
     let mut mix = PlaylistMix { enabled: true, ..Default::default() };
     let mut seen = std::collections::HashSet::new();
-    if let Some(mode) = known(&raw["mode"]).filter(|m| *m != TransitionMode::HardCut) {
+    // (The list's own way may be Auto (DJ), its length then only what it fades by until
+    // both songs are read, and sent or not: a seam's never is.)
+    let auto = raw["mode"].as_str() == Some(TransitionMode::Auto.key());
+    if let Some(mode) = known(&raw["mode"]).filter(|m| *m != TransitionMode::HardCut).or(auto.then_some(TransitionMode::Auto)) {
         mix.default_mode = Some(mode);
         mix.default_fade_secs = Some(raw["fade_secs"].as_u64().filter(|&s| s > 0).map_or(DEFAULT_FADE_SECS, |s| s.min(MAX_FADE_SECS as u64) as u8));
     }
@@ -1008,6 +1011,23 @@ mod tests {
         assert!(m.enabled);
         assert_eq!((m.default_mode, m.default_fade_secs), (Some(TransitionMode::Fade), Some(MAX_FADE_SECS)));
         assert_eq!(m.edges, [TransitionEdge { out_trim_ms: crate::transitions::MAX_TRIM_MS, ..seam(A, B, TransitionMode::HardCut, 0) }], "within limits, and the same seam once");
+    }
+
+    /// A list's own way of Auto (DJ) travels as "auto" and opens as it, its length sent
+    /// or not; its seams made by hand go with it as ever. A seam is never Auto.
+    #[test]
+    fn a_mix_by_auto_dj_travels_and_opens_as_it() {
+        let t = four();
+        let m = on(Some(TransitionMode::Auto), Some(6), vec![seam(B, C, TransitionMode::Overlap, 5)]);
+        let sent = list_share("Friday", &t, Some(&m)).body;
+        assert_eq!(sent["mix"]["mode"], "auto");
+        assert_eq!(opened(&sent).mix.as_ref(), Some(&m));
+        let tracks = serde_json::json!([{ "u": A, "t": "a" }, { "u": B, "t": "b" }]);
+        let mix_of = |mix: serde_json::Value| opened(&serde_json::json!({ "title": "x", "tracks": tracks, "mix": mix })).mix;
+        let bare = mix_of(serde_json::json!({ "mode": "auto" })).unwrap();
+        assert_eq!((bare.default_mode, bare.default_fade_secs, bare.edges.len()), (Some(TransitionMode::Auto), Some(DEFAULT_FADE_SECS), 0));
+        assert_eq!(mix_of(serde_json::json!({ "edges": [{ "at": 0, "mode": "auto", "fade_secs": 6 }] })), None, "a seam of Auto");
+        assert_ne!(list_share("x", &t, Some(&m)).key, list_share("x", &t, Some(&on(Some(TransitionMode::Fade), Some(6), m.edges.clone()))).key);
     }
 
     #[test]

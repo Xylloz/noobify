@@ -518,7 +518,7 @@ mod tests {
         let old: super::Config = serde_json::from_str(r#"{"volume":0.4,"crossfade_secs":6}"#).unwrap();
         assert_eq!((old.crossfade_secs, old.crossfade_mode), (6, TransitionMode::Fade));
         assert_eq!(super::Config::default().crossfade_mode, TransitionMode::Fade);
-        for mode in [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise] {
+        for mode in [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise, TransitionMode::Auto] {
             let set = super::Config { crossfade_secs: 8, crossfade_mode: mode, ..Default::default() };
             let text = serde_json::to_string(&set).unwrap();
             assert!(text.contains(&format!("\"crossfade_mode\":\"{}\"", mode.key())), "{text}");

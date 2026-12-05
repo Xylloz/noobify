@@ -11352,6 +11352,28 @@ fn half_secs(ms: u32) -> f32 {
     (ms as f32 / 500.0).round() / 2.0
 }
 
+/// Whether a list's seams not made by hand follow Auto (DJ): its own way, or with
+/// none, Settings' crossfade's while it is on.
+fn auto_mix(m: &crate::transitions::PlaylistMix) -> bool {
+    use crate::transitions::TransitionMode;
+    match m.default_mode {
+        Some(mode) => mode == TransitionMode::Auto,
+        None => crate::player::crossfade_mode() == TransitionMode::Auto && (m.default_fade_secs.is_some() || crate::player::crossfade_ms() > 0),
+    }
+}
+
+/// The text on a seam's pill following Auto (DJ): "Auto · Bass Swap 6s" once both songs
+/// are read (`picked`), else "Auto".
+fn auto_pill_words(picked: Option<&crate::analyze::AutoDecision>, open: bool) -> String {
+    use crate::transitions::TransitionMode;
+    let arrow = if open { '\u{25be}' } else { '\u{25b8}' };
+    let way = picked.map(|d| match d.mode {
+        TransitionMode::HardCut => format!(" \u{b7} {}", d.mode.name()),
+        mode => format!(" \u{b7} {} {}s", mode.name(), (d.fade_ms + 500) / 1000),
+    });
+    format!("Auto{} {arrow}", way.unwrap_or_default())
+}
+
 /// The text on a seam's pill: what it is (or "Mix") and an arrow pointing down while its
 /// editor is open.
 fn seam_pill_words(edge: Option<&crate::transitions::TransitionEdge>, open: bool) -> String {
@@ -11366,7 +11388,9 @@ fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, fr
     let edge = mix.mix.edge(&from.uri, &to.uri, mix.slot(row));
     let open = mix.open == Some(row);
     let trying = mix.preview.key == mix.key(row) && mix.preview.stage != crate::player::PreviewStage::Idle;
-    let words = seam_pill_words(edge, open);
+    // (A seam following the list's Auto (DJ): what it picked, once both songs are read.)
+    let auto = edge.is_none() && auto_mix(mix.mix);
+    let words = if auto { auto_pill_words(crate::player::auto_seam(&from.uri, &to.uri).as_ref(), open) } else { seam_pill_words(edge, open) };
     let ink = if edge.is_some() || trying { p.accent } else { p.dim };
     let galley = ui.painter().layout_no_wrap(words, FontId::proportional(10.5), ink);
     let size = vec2(galley.size().x + 14.0, (strip.height() - 6.0).clamp(12.0, 18.0));
@@ -11384,6 +11408,7 @@ fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, fr
     ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, ink);
     let hint = match edge {
         Some(e) => format!("{}. Click to change how these two songs hand over", e.mode.hint()),
+        None if auto => "Auto (DJ) picks how these two hand over, by their beats. Click to set this seam yourself".to_owned(),
         None => "Follows this list's own way between songs. Click to set this seam".to_owned(),
     };
     if hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &hint).clicked() {
@@ -11406,6 +11431,11 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
     let global = (crate::player::crossfade_ms() / 1000) as u8;
     let own = mix.mix.resolve(&from.uri, &to.uri, slot);
     let mut e = kept.clone().or(own).unwrap_or(TransitionEdge { mode: crate::player::crossfade_mode(), fade_secs: if global > 0 { global } else { tr::DEFAULT_FADE_SECS }, ..Default::default() });
+    // (Following Auto (DJ): it starts as what Auto picked for these two, once both are
+    // read, else as a fade; set by hand, it is this seam's own from then on.)
+    if e.mode == TransitionMode::Auto {
+        e = crate::player::auto_seam(&from.uri, &to.uri).map_or(TransitionEdge { mode: TransitionMode::Fade, ..e }, |d| crate::analyze::to_edge(&d, &from.uri, &to.uri));
+    }
     (e.from_uri, e.to_uri, e.from_slot) = (from.uri.clone(), to.uri.clone(), slot);
     let card = snap(ui, seam_editor_card(room));
     ui.painter().rect(card, 8.0, p.hover.gamma_multiply(0.55), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
@@ -11508,7 +11538,7 @@ const SEAM_MODES: [crate::transitions::TransitionMode; 5] = crate::transitions::
 /// The ways the playlist-wide Mix bar offers: those that blend (no blend at all is
 /// Settings' crossfade off). A list kept from before that says "hard_cut" still shows
 /// as "No blend", and its blend length is still hidden.
-const MIX_BAR_MODES: [crate::transitions::TransitionMode; 4] = crate::player::CROSSFADE_MODES;
+const MIX_BAR_MODES: [crate::transitions::TransitionMode; 5] = crate::player::CROSSFADE_MODES;
 
 fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
     use crate::transitions::{self as tr, TransitionMode};
@@ -11531,7 +11561,10 @@ fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
                 }
             }
         });
-        if let Some(mode) = m.default_mode.filter(|mode| *mode != TransitionMode::HardCut) {
+        // (Auto (DJ) picks each seam's length by its beats: no length to set.)
+        if m.default_mode == Some(TransitionMode::Auto) {
+            ui.label(RichText::new("Auto-picks blend & beat timing per seam").size(12.0).color(p.dim));
+        } else if let Some(mode) = m.default_mode.filter(|mode| *mode != TransitionMode::HardCut) {
             let mut secs = m.default_fade_secs.unwrap_or(tr::DEFAULT_FADE_SECS);
             ui.spacing_mut().slider_width = 110.0;
             if ui.add(egui::Slider::new(&mut secs, 1..=tr::MAX_FADE_SECS).suffix(" s")).on_hover_text("How long songs blend, where no seam says otherwise").changed() {
@@ -13184,7 +13217,7 @@ mod mix_mode_tests {
     #[test]
     fn the_mix_bar_hides_no_blend_and_a_seam_keeps_it() {
         assert!(!MIX_BAR_MODES.contains(&TransitionMode::HardCut));
-        assert_eq!(MIX_BAR_MODES.map(TransitionMode::name), ["Fade", "Bass Swap", "Overlap", "Rise"]);
+        assert_eq!(MIX_BAR_MODES.map(TransitionMode::name), ["Fade", "Bass Swap", "Overlap", "Rise", "Auto (DJ)"]);
         assert_eq!(SEAM_MODES.map(TransitionMode::name), ["Fade", "Bass Swap", "Overlap", "Rise", "No blend"]);
         // (Still written and read as it always was.)
         assert_eq!(TransitionMode::HardCut.key(), "hard_cut");

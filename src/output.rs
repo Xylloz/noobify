@@ -141,6 +141,11 @@ pub mod fault {
     }
 
     impl Pace {
+        /// Each frame as it is (for a few read outside the speakers' callback).
+        pub fn own() -> Self {
+            Self::new(1, 1)
+        }
+
         pub fn new(queued: u32, device: u32) -> Self {
             Self { step: queued.max(1) as f64 / device.max(1) as f64, at: 1.0, last: [0.0; 2], cur: [0.0; 2] }
         }
@@ -201,6 +206,10 @@ mod fault {
     pub struct Pace;
 
     impl Pace {
+        pub const fn own() -> Self {
+            Pace
+        }
+
         #[inline(always)]
         pub fn frame(&mut self, queue: &mut VecDeque<f32>) -> (f32, f32) {
             (queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0))
@@ -247,6 +256,27 @@ impl FadeCurve {
 
 pub use crate::transitions::TransitionMode;
 
+/// The slowest and fastest a song is ever played to meet another's tempo (±6%).
+pub const GLIDE_MIN: f32 = 0.94;
+pub const GLIDE_MAX: f32 = 1.06;
+/// Nearer one than this, a song plays at its own speed (no glide).
+pub const GLIDE_EPS: f32 = 0.0005;
+
+/// Over a tempo glide that starts the next song at `r` times its speed (see `Glide`),
+/// `∫₀¹ dt / (r + (1 − r)·ease(t))`: how many times longer the blend lasts than the
+/// next song's own sound it plays through (its beats, at its speed). Simpson's rule,
+/// 64 steps (the curve is smooth: far closer than a sample over any blend).
+pub fn glide_stretch(r: f64) -> f64 {
+    const N: usize = 64;
+    let f = |t: f64| 1.0 / (r + (1.0 - r) * (t * t * (3.0 - 2.0 * t)));
+    let h = 1.0 / N as f64;
+    let mut sum = f(0.0) + f(1.0);
+    for i in 1..N {
+        sum += f(i as f64 * h) * if i % 2 == 1 { 4.0 } else { 2.0 };
+    }
+    sum * h / 3.0
+}
+
 /// How one song gives way to the next: how long the two sound together, along which
 /// curve, and in which way (see `Deck::claim` and `shape`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,6 +284,14 @@ pub struct TransitionSpec {
     pub fade_secs: f32,
     pub curve: FadeCurve,
     pub mode: TransitionMode,
+    /// Beat-locked: the next song's speed as it comes in (the first's tempo over its
+    /// own, within `GLIDE_MIN..=GLIDE_MAX`), both decks gliding over the blend so their
+    /// beats stay on top of each other, the next landing on its own speed at the end
+    /// (see `Glide`). `None`: both play at their own speed.
+    pub tempo_glide: Option<f32>,
+    /// Where in the song going the blend begins (ms into it): the speakers start it on
+    /// that very frame (see `Decks::frame`). `None`: as soon as it is let go.
+    pub at_ms: Option<u32>,
 }
 
 impl TransitionSpec {
@@ -265,8 +303,22 @@ impl TransitionSpec {
 
     /// A hand-over of `ms` in the way `mode` (a hard cut is no blend, whatever its length).
     pub fn of(mode: TransitionMode, ms: u32) -> Self {
+        // (Auto (DJ) is resolved before it is heard: else, a fade.)
+        let mode = mode.heard();
         let ms = if mode == TransitionMode::HardCut { 0 } else { ms };
-        Self { fade_secs: ms as f32 / 1000.0, curve: FadeCurve::EqualPower, mode }
+        Self { fade_secs: ms as f32 / 1000.0, curve: FadeCurve::EqualPower, mode, tempo_glide: None, at_ms: None }
+    }
+
+    /// The same, the next song gliding in at `r` times its speed (see `tempo_glide`);
+    /// none for a cut, or a ratio too near one to be worth it.
+    pub fn glide(self, r: Option<f32>) -> Self {
+        let r = r.filter(|_| self.mode != TransitionMode::HardCut && self.fade_secs > 0.0).map(|r| r.clamp(GLIDE_MIN, GLIDE_MAX)).filter(|r| (r - 1.0).abs() > GLIDE_EPS);
+        Self { tempo_glide: r, ..self }
+    }
+
+    /// The same, begun on the frame `ms` into the song going (see `at_ms`).
+    pub fn starting_at(self, ms: Option<u32>) -> Self {
+        Self { at_ms: ms, ..self }
     }
 
     /// The fade's length in frames at `rate`.
@@ -374,7 +426,7 @@ pub fn shape(mode: TransitionMode, t: f32) -> (DeckMix, DeckMix) {
     let t = t.clamp(0.0, 1.0);
     match mode {
         // (A hard cut has no blend to shape.)
-        TransitionMode::Fade | TransitionMode::HardCut => {
+        TransitionMode::Fade | TransitionMode::HardCut | TransitionMode::Auto => {
             let (out, rise) = FadeCurve::EqualPower.gains(t);
             (DeckMix::dry(out), DeckMix::dry(rise))
         }
@@ -501,7 +553,7 @@ struct Shaper {
 impl Shaper {
     fn new(mode: TransitionMode, rate: u32) -> Option<Box<Self>> {
         let filters = match mode {
-            TransitionMode::Fade | TransitionMode::HardCut => return None,
+            TransitionMode::Fade | TransitionMode::HardCut | TransitionMode::Auto => return None,
             TransitionMode::BassSwap => Filters::LowKill { coefs: SvfCoefs::new(LOW_KILL_HZ, BUTTERWORTH_Q, rate), f: Default::default() },
             TransitionMode::Overlap => {
                 let g = (std::f64::consts::PI * CARVE_HZ as f64 / rate.max(1) as f64).tan();
@@ -594,12 +646,108 @@ struct Blend {
     curve: FadeCurve,
     mode: TransitionMode,
     rate: u32,
+    /// The next song's speed as it comes in (see `TransitionSpec::tempo_glide`).
+    glide: Option<f64>,
+    /// The song going's frame the blend begins on (see `TransitionSpec::at_ms`).
+    at: Option<u64>,
 }
 
 impl Blend {
     fn of(spec: TransitionSpec, rate: u32) -> Self {
-        Self { frames: spec.frames(rate), curve: spec.curve, mode: spec.mode, rate }
+        let glide = spec.tempo_glide.filter(|r| (r - 1.0).abs() > GLIDE_EPS).map(|r| r.clamp(GLIDE_MIN, GLIDE_MAX) as f64);
+        let at = spec.at_ms.map(|ms| (ms as f64 * rate as f64 / 1000.0).round() as u64);
+        Self { frames: spec.frames(rate), curve: spec.curve, mode: spec.mode, rate, glide, at }
     }
+}
+
+/// One deck read faster or slower than its own speed: Catmull-Rom (cubic Hermite)
+/// between the four frames about where it is, so a glide's sound stays smooth. All in
+/// place: nothing is allocated as the speakers play.
+#[derive(Clone, Copy, Debug)]
+struct Resampler {
+    /// The frames before, at, and the two after where it is (`h[1]`).
+    h: [[f32; 2]; 4],
+    /// How far it is from `h[1]` towards `h[2]`.
+    frac: f64,
+}
+
+impl Resampler {
+    /// Starting on the next frame of `queue`.
+    fn primed(queue: &mut VecDeque<f32>, pace: &mut fault::Pace) -> Self {
+        let mut take = || {
+            let (l, r) = pace.frame(queue);
+            [l, r]
+        };
+        let x0 = take();
+        let x1 = take();
+        let x2 = take();
+        Self { h: [x0, x0, x1, x2], frac: 0.0 }
+    }
+
+    /// The frame where it is, then on by `rate` of the queue's frames.
+    #[inline]
+    fn next(&mut self, rate: f64, queue: &mut VecDeque<f32>, pace: &mut fault::Pace) -> (f32, f32) {
+        let f = self.frac as f32;
+        let at = |c: usize| {
+            let [p0, p1, p2, p3] = [self.h[0][c], self.h[1][c], self.h[2][c], self.h[3][c]];
+            p1 + 0.5 * f * (p2 - p0 + f * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + f * (3.0 * (p1 - p2) + p3 - p0)))
+        };
+        let out = (at(0), at(1));
+        self.frac += rate.max(0.0);
+        while self.frac >= 1.0 {
+            self.h = [self.h[1], self.h[2], self.h[3], {
+                let (l, r) = pace.frame(queue);
+                [l, r]
+            }];
+            self.frac -= 1.0;
+        }
+        out
+    }
+
+    /// The frames it has read and not yet passed, from the nearest to where it is: read
+    /// from as they are, before the queue, as it plays at its own speed again.
+    fn left(&self) -> ([[f32; 2]; 3], u8) {
+        if self.frac < 0.5 { ([self.h[1], self.h[2], self.h[3]], 3) } else { ([self.h[2], self.h[3], [0.0; 2]], 2) }
+    }
+}
+
+/// A tempo glide over a beat-locked blend: the next song comes in at `r` times its
+/// speed (its beat on the first's), and both glide on one S-curve, `u = ease(t)`, the
+/// next to its own speed (`r + (1 − r)·u`), the first to the next's tempo
+/// (`1 + (1/r − 1)·u`): at every frame both play the same tempo, so beats that start
+/// together stay together. `t` goes as the beats do (each frame by the next's speed, so
+/// halfway through is half its beats in), and the blend's shape is taken at it.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    r: f64,
+    /// How far `t` goes for each of the next song's own frames played.
+    k: f64,
+    t: f64,
+    /// The song going (none once it is let go of) and the one coming.
+    a: Option<Resampler>,
+    /// (Read from its first frame queued.)
+    b: Option<Resampler>,
+}
+
+impl Glide {
+    /// The next song's speed now.
+    fn rate_b(&self) -> f64 {
+        let t = self.t;
+        self.r + (1.0 - self.r) * (t * t * (3.0 - 2.0 * t))
+    }
+}
+
+/// A song armed to take over on a frame of the one playing (see `Decks::frame`): its
+/// sound, queued meanwhile, and its blend's shaping, made ready beforehand so nothing
+/// is allocated as the speakers start it.
+struct Pending {
+    id: u64,
+    queue: VecDeque<f32>,
+    at: u64,
+    blend: Blend,
+    shaper: Option<Box<Shaper>>,
+    /// Its song's frame just after what it has queued (see `Deck::origin`).
+    end: Option<u64>,
 }
 
 /// Frames of sound let go of at once (a skip, a seek) that still play, fading out,
@@ -616,12 +764,6 @@ struct FadingDeck {
     fade_pos: u64,
     fade_total: u64,
     curve: FadeCurve,
-}
-
-impl FadingDeck {
-    fn gain(&self) -> f32 {
-        self.curve.gains(self.fade_pos as f32 / self.fade_total.max(1) as f32).0
-    }
 }
 
 /// The two decks the speakers play from: the song playing (`primary`), and the one
@@ -643,17 +785,57 @@ struct Decks {
     ramp: usize,
     /// Over a hand-over in any way but a plain fade: what shapes both decks (see `shape`).
     shaper: Option<Box<Shaper>>,
+    /// The primary's song's frame just after what it has queued, when it said where it
+    /// writes from (see `Deck::origin`): so where it is, to the frame, is known.
+    end: Option<u64>,
+    /// The primary's song has come to its end (all it has is queued).
+    done: bool,
+    /// The next song, armed to take over on a frame of the primary (see `Pending`).
+    pending: Option<Pending>,
+    /// Over a beat-locked blend: both decks' tempo glide (see `Glide`).
+    glide: Option<Glide>,
+    /// Frames a glide's end had read ahead, played before the primary's queue (see
+    /// `Resampler::left`): how many are left, from the back of `carry`.
+    carry: [[f32; 2]; 3],
+    carry_n: u8,
+    /// (Each deck's frame as read, before its gain and shaping, for the tests: the
+    /// primary's, then the fading deck's.)
+    #[cfg(test)]
+    read: [(f32, f32); 2],
 }
 
 impl Decks {
     fn new() -> Self {
-        Self { primary_id: 0, primary: VecDeque::new(), primary_fade: None, fading: None, last_faded: 0, tail: VecDeque::new(), ramp: RAMP, shaper: None }
+        Self {
+            primary_id: 0,
+            primary: VecDeque::new(),
+            primary_fade: None,
+            fading: None,
+            last_faded: 0,
+            tail: VecDeque::new(),
+            ramp: RAMP,
+            shaper: None,
+            end: None,
+            done: false,
+            pending: None,
+            glide: None,
+            carry: [[0.0; 2]; 3],
+            carry_n: 0,
+            #[cfg(test)]
+            read: [(0.0, 0.0); 2],
+        }
+    }
+
+    /// Where a blend's shape is, `pos` frames of `total` in: as its beats go, over a
+    /// tempo glide; else as the frames do.
+    fn blend_t(&self, pos: u64, total: u64) -> f32 {
+        self.glide.as_ref().map_or(pos as f32 / total.max(1) as f32, |g| g.t as f32)
     }
 
     /// The primary's gain over its rise (1 when not rising).
     fn rise(&self) -> f32 {
         self.primary_fade.map_or(1.0, |(pos, total, curve)| {
-            let t = pos as f32 / total.max(1) as f32;
+            let t = self.blend_t(pos, total);
             match &self.shaper {
                 Some(sh) => shape(sh.mode, t).1.level(),
                 None => curve.gains(t).1,
@@ -663,9 +845,12 @@ impl Decks {
 
     /// The fading deck's gain where its fade has got.
     fn fading_gain(&self) -> f32 {
-        self.fading.as_ref().map_or(0.0, |f| match &self.shaper {
-            Some(sh) => shape(sh.mode, f.fade_pos as f32 / f.fade_total.max(1) as f32).0.level(),
-            None => f.gain(),
+        self.fading.as_ref().map_or(0.0, |f| {
+            let t = self.blend_t(f.fade_pos, f.fade_total);
+            match &self.shaper {
+                Some(sh) => shape(sh.mode, t).0.level(),
+                None => f.curve.gains(t).0,
+            }
         })
     }
 
@@ -693,6 +878,10 @@ impl Decks {
         Self::let_go(&mut self.tail, &mut self.primary, gain);
         self.primary_fade = None;
         self.ramp = 0;
+        self.end = None;
+        self.done = false;
+        self.glide = None;
+        self.carry_n = 0;
         self.settle();
     }
 
@@ -702,6 +891,9 @@ impl Decks {
         if let Some(mut f) = self.fading.take() {
             Self::let_go(&mut self.tail, &mut f.queue, gain);
         }
+        if let Some(g) = self.glide.as_mut() {
+            g.a = None;
+        }
         self.settle();
     }
 
@@ -709,6 +901,20 @@ impl Decks {
     fn settle(&mut self) {
         if self.primary_fade.is_none() && self.fading.is_none() {
             self.shaper = None;
+            self.end_glide();
+        }
+    }
+
+    /// The next song plays at its own speed from here: what its glide had read ahead is
+    /// played first, as it is (see `Resampler::left`).
+    fn end_glide(&mut self) {
+        if let Some(b) = self.glide.take().and_then(|g| g.b) {
+            let (frames, n) = b.left();
+            // (Kept back to front: the nearest is taken first, from the back.)
+            for i in 0..n as usize {
+                self.carry[n as usize - 1 - i] = frames[i];
+            }
+            self.carry_n = n;
         }
     }
 
@@ -720,51 +926,165 @@ impl Decks {
 
     /// Deck `id` takes over as the one playing. With a fade (`frames` long, along
     /// `curve`), the one playing now fades out under it as it rises; without one (or
-    /// with nothing playing), whatever was playing is let go of.
+    /// with nothing playing), whatever was playing is let go of. A blend to begin on a
+    /// frame of the one playing still to come is armed, and begun on it (`frame`).
     fn claim(&mut self, id: u64, fade: Option<Blend>) {
+        // (Whatever was armed to take over is taken over from too.)
+        self.pending = None;
+        // (A cut too: made on its frame, as a blend is begun on it.)
+        if let Some(blend) = fade.filter(|_| self.primary_id != 0) {
+            if let (Some(at), Some(here)) = (blend.at, self.playhead()) {
+                if here < at {
+                    self.pending = Some(Pending { id, queue: VecDeque::new(), at, blend, shaper: Shaper::new(blend.mode, blend.rate), end: None });
+                    return;
+                }
+            }
+        }
+        let shaper = fade.and_then(|b| Shaper::new(b.mode, b.rate));
+        self.take_over(id, fade, shaper);
+    }
+
+    /// Deck `id` takes over as the one playing (see `claim`), its blend's shaping made
+    /// already (so nothing is allocated here as the speakers start an armed one).
+    fn take_over(&mut self, id: u64, fade: Option<Blend>, shaper: Option<Box<Shaper>>) {
         match fade.filter(|b| b.frames > 0 && self.primary_id != 0) {
-            Some(Blend { frames: total, curve, mode, rate }) => {
+            Some(Blend { frames: total, curve, glide, .. }) => {
                 self.drop_fading();
-                let queue = std::mem::take(&mut self.primary);
-                self.fading = Some(FadingDeck { id: self.primary_id, queue, done: false, fade_pos: 0, fade_total: total, curve });
+                self.end_glide();
+                self.carry_n = 0;
+                let mut queue = std::mem::take(&mut self.primary);
+                self.glide = glide.map(|r| {
+                    // (A glide only from songs at their own speed: one still gliding in
+                    // as the next comes is read from where it is.)
+                    Glide { r, k: glide_stretch(r) / total.max(1) as f64, t: 0.0, a: Some(Resampler::primed(&mut queue, &mut fault::Pace::own())), b: None }
+                });
+                self.fading = Some(FadingDeck { id: self.primary_id, queue, done: self.done, fade_pos: 0, fade_total: total, curve });
                 self.last_faded = self.primary_id;
                 self.primary_fade = Some((0, total, curve));
                 self.ramp = RAMP;
-                self.shaper = Shaper::new(mode, rate);
+                self.shaper = shaper;
             }
             // (A hard cut, too: what was playing fades out over a few ms, never cut.)
             None => self.clear(),
         }
         self.primary_id = id;
+        self.end = None;
+        self.done = false;
     }
 
-    /// The queue deck `id` writes to, if it still plays.
+    /// Where the primary is in its song (frames), if it said where it writes from.
+    fn playhead(&self) -> Option<u64> {
+        let queued = (self.primary.len() / 2) as u64 + self.carry_n as u64;
+        self.end.map(|end| end.saturating_sub(queued))
+    }
+
+    /// The armed song takes over now, if its frame has come (or the one playing has
+    /// nothing more to reach it with: its song ended first, or it went). Starts on the
+    /// very frame: the hand-over is exactly where it was planned, whenever the threads
+    /// feeding the speakers last woke.
+    fn start_due(&mut self) {
+        let Some(p) = &self.pending else { return };
+        let over = self.primary_id == 0 || (self.done && self.primary.is_empty() && self.carry_n == 0);
+        if over {
+            self.start_pending(false);
+        } else if self.playhead().is_none_or(|here| here >= p.at) {
+            self.start_pending(true);
+        }
+    }
+
+    /// The armed song takes over at once: blending in as planned (`blend`), or, with
+    /// nothing left of the one playing to blend with (or its start called off by a
+    /// pause, a seek or a skip of it), as a song started (the one before let go of,
+    /// faded out in a moment).
+    fn start_pending(&mut self, blend: bool) {
+        let Some(mut p) = self.pending.take() else { return };
+        let (fade, shaper) = if blend { (Some(p.blend), p.shaper.take()) } else { (None, None) };
+        self.take_over(p.id, fade, shaper);
+        std::mem::swap(&mut self.primary, &mut p.queue);
+        self.end = p.end;
+        // (Its first frames, over a glide, read through it from here.)
+        if let Some(g) = self.glide.as_mut() {
+            g.b = Some(Resampler::primed(&mut self.primary, &mut fault::Pace::own()));
+        }
+    }
+
+    /// The queue deck `id` writes to, if it still plays (or is armed to).
     fn queue_of(&mut self, id: u64) -> Option<&mut VecDeque<f32>> {
         if self.primary_id == id {
             return Some(&mut self.primary);
         }
+        if self.pending.as_ref().is_some_and(|p| p.id == id) {
+            return self.pending.as_mut().map(|p| &mut p.queue);
+        }
         self.fading.as_mut().filter(|f| f.id == id).map(|f| &mut f.queue)
+    }
+
+    /// Deck `id` queued `frames` more of its song (see `end`).
+    fn wrote(&mut self, id: u64, frames: u64) {
+        if self.primary_id == id {
+            self.end = self.end.map(|e| e + frames);
+        } else if let Some(p) = self.pending.as_mut().filter(|p| p.id == id) {
+            p.end = p.end.map(|e| e + frames);
+        }
+    }
+
+    /// Deck `id` writes its song from `frame` on (see `Deck::origin`). What it has
+    /// queued already (a decoder swapped in, the sound before still to play) keeps the
+    /// count it has.
+    fn origin(&mut self, id: u64, frame: u64) {
+        if self.primary_id == id {
+            if self.end.is_none() || (self.primary.is_empty() && self.carry_n == 0) {
+                self.end = Some(frame);
+            }
+        } else if let Some(p) = self.pending.as_mut().filter(|p| p.id == id) {
+            if p.end.is_none() || p.queue.is_empty() {
+                p.end = Some(frame);
+            }
+        }
     }
 
     /// The next stereo frame: the primary (risen as far as it has got), the fading
     /// deck under it, and what was let go of. Where the two decks overlap, the sum's
     /// peaks are rounded off (`eq::soft`), coming in smoothly as the overlap begins,
-    /// so two loud songs never clip, and one alone is left exactly as it is.
+    /// so two loud songs never clip, and one alone is left exactly as it is. A song
+    /// armed to take over does so on its frame first (`start_due`); over a tempo glide,
+    /// both decks are read at its speeds (`Glide`). Nothing is allocated here.
     fn frame(&mut self, primary: &mut fault::Pace, fading: &mut fault::Pace) -> (f32, f32) {
-        let had = !self.primary.is_empty();
-        let (mut l, mut r) = primary.frame(&mut self.primary);
+        self.start_due();
+        let had = self.carry_n > 0 || !self.primary.is_empty();
+        let glide = self.glide.as_ref().map(|g| (g.t as f32, g.rate_b(), g.r));
+        let (mut l, mut r) = match (self.glide.as_mut(), self.carry_n) {
+            (Some(g), _) => {
+                let rate = g.rate_b();
+                let queue = &mut self.primary;
+                g.b.get_or_insert_with(|| Resampler::primed(queue, primary)).next(rate, queue, primary)
+            }
+            (None, 0) => primary.frame(&mut self.primary),
+            (None, n) => {
+                self.carry_n = n - 1;
+                let [l, r] = self.carry[n as usize - 1];
+                (l, r)
+            }
+        };
+        #[cfg(test)]
+        {
+            self.read = [(l, r), (0.0, 0.0)];
+        }
         // Shaped over a hand-over in another way than a plain fade (see `shape`).
         let mut g = match (self.shaper.as_mut(), self.primary_fade) {
             (Some(sh), Some((pos, total, _))) => {
-                (l, r) = sh.incoming(l, r, pos as f32 / total.max(1) as f32);
+                let t = glide.map_or(pos as f32 / total.max(1) as f32, |g| g.0);
+                (l, r) = sh.incoming(l, r, t);
                 1.0
             }
             _ => self.rise(),
         };
+        let mut ended = false;
         if let Some((pos, total, _)) = self.primary_fade.as_mut() {
             *pos += 1;
             if *pos >= *total {
                 self.primary_fade = None;
+                ended = true;
             }
         }
         if self.ramp < RAMP {
@@ -774,8 +1094,15 @@ impl Decks {
         (l, r) = (l * g, r * g);
         let mut overlap = 0.0;
         if let Some(f) = self.fading.as_mut() {
-            let t = f.fade_pos as f32 / f.fade_total.max(1) as f32;
-            let (fl, fr) = fading.frame(&mut f.queue);
+            let t = glide.map_or(f.fade_pos as f32 / f.fade_total.max(1) as f32, |g| g.0);
+            let (fl, fr) = match (self.glide.as_mut().and_then(|g| g.a.as_mut()), glide) {
+                (Some(a), Some((_, rate_b, ratio))) => a.next(rate_b / ratio, &mut f.queue, fading),
+                _ => fading.frame(&mut f.queue),
+            };
+            #[cfg(test)]
+            {
+                self.read[1] = (fl, fr);
+            }
             match self.shaper.as_mut() {
                 Some(sh) => {
                     let (ol, or) = sh.outgoing(fl, fr, t);
@@ -794,6 +1121,13 @@ impl Decks {
             if f.fade_pos >= f.fade_total || (f.done && f.queue.is_empty()) {
                 self.fading = None;
             }
+        }
+        // The glide on a beat, as the next song's frames are: halfway is half its beats.
+        if let Some(g) = self.glide.as_mut() {
+            g.t = (g.t + g.k * g.rate_b()).min(1.0);
+        }
+        if ended {
+            self.end_glide();
         }
         self.settle();
         if self.tail.len() >= 2 {
@@ -1270,6 +1604,7 @@ impl Deck {
                 let Some(queue) = decks.queue_of(self.id) else { return false };
                 if queue.len() < self.out.room {
                     queue.extend(samples.iter().copied());
+                    decks.wrote(self.id, (samples.len() / 2) as u64);
                     if primary {
                         self.out.shared.begun.store(true, Ordering::Relaxed);
                     }
@@ -1283,13 +1618,17 @@ impl Deck {
         }
     }
 
+    /// What this deck writes next is its song from `ms` in (a song started, sought, or
+    /// gone on with from where it was): from it, where it is is known to the frame, for
+    /// the next song to take over on (see `TransitionSpec::at_ms`).
+    pub fn origin(&self, ms: u32) {
+        let frame = (ms as f64 * self.out.rate as f64 / 1000.0).round() as u64;
+        self.out.shared.decks.locked().origin(self.id, frame);
+    }
+
     /// Frames queued but not yet heard.
     pub fn waiting(&self) -> u64 {
         self.out.shared.decks.locked().queue_of(self.id).map_or(0, |q| (q.len() / 2) as u64)
-    }
-
-    fn primary(&self) -> bool {
-        self.out.shared.decks.locked().primary_id == self.id
     }
 
     /// Whether this deck plays no more: faded out all the way, or taken over from.
@@ -1308,6 +1647,10 @@ impl Deck {
     /// sound breaking up.)
     pub fn clear(&self) {
         let mut decks = self.out.shared.decks.locked();
+        // (Armed to take over: a seek of it calls its start off, and it takes over now.)
+        if decks.pending.as_ref().is_some_and(|p| p.id == self.id) {
+            decks.start_pending(false);
+        }
         if decks.primary_id == self.id {
             decks.clear();
             drop(decks);
@@ -1325,8 +1668,14 @@ impl Deck {
     }
 
     /// Pauses (or plays on) both decks together; only the song playing can.
+    /// Armed to take over (see `TransitionSpec::at_ms`), a pause calls its start off:
+    /// it takes over now (blending in as planned), and both are held where they are.
     pub fn pause(&self, on: bool) {
-        if self.primary() {
+        let mut decks = self.out.shared.decks.locked();
+        if on && decks.pending.as_ref().is_some_and(|p| p.id == self.id) {
+            decks.start_pending(true);
+        }
+        if decks.primary_id == self.id {
             self.out.shared.paused.store(on, Ordering::Relaxed);
         }
     }
@@ -1343,8 +1692,14 @@ impl Deck {
     /// Lets the last queued sound play out, for a song that reached its end. (Fading
     /// out, it is over once that has played, however far its fade had got.)
     pub fn drain(&self, give_up: impl Fn() -> bool) {
-        if let Some(f) = self.out.shared.decks.locked().fading.as_mut().filter(|f| f.id == self.id) {
-            f.done = true;
+        {
+            let mut decks = self.out.shared.decks.locked();
+            if decks.primary_id == self.id {
+                decks.done = true;
+            }
+            if let Some(f) = decks.fading.as_mut().filter(|f| f.id == self.id) {
+                f.done = true;
+            }
         }
         while self.waiting() > 0 && !self.broken() && !self.gone() && !give_up() {
             std::thread::sleep(Duration::from_millis(10));
@@ -1383,7 +1738,13 @@ impl Drop for Deck {
     /// plays on. The last deck gone, the speakers are let go of.
     fn drop(&mut self) {
         let mut decks = self.out.shared.decks.locked();
-        if decks.primary_id == self.id {
+        if decks.pending.as_ref().is_some_and(|p| p.id == self.id) {
+            decks.pending = None;
+        } else if decks.primary_id == self.id && decks.pending.is_some() {
+            // (The song armed to take over from it does so now: nothing is left to
+            // blend with.)
+            decks.start_pending(false);
+        } else if decks.primary_id == self.id {
             decks.drop_primary();
             decks.primary_id = 0;
         } else if decks.fading.as_ref().is_some_and(|f| f.id == self.id) {
@@ -2239,6 +2600,269 @@ mod tests {
         tick_counted(&mut decks, false, false, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
         tick_counted(&mut decks, true, true, &mut dry, &mut gain, 0.0, &mut pa, &mut pb);
         assert_eq!(dry, 1, "counted before sound began, or while paused");
+    }
+
+    /// Song A playing (said to write from `from_ms` in), `frames` of it queued, each
+    /// frame's left its own number (from `from_ms`'s frame) and its right one tenth.
+    fn playing_from(decks: &mut Decks, from_ms: u32, frames: usize, rate: u32) {
+        decks.claim(1, None);
+        decks.ramp = RAMP;
+        let first = (from_ms as u64 * rate as u64 / 1000) as usize;
+        decks.origin(1, first as u64);
+        for i in 0..frames {
+            decks.primary.extend([(first + i) as f32, 0.1]);
+        }
+        decks.wrote(1, frames as u64);
+    }
+
+    /// A blend armed for a frame of the song playing begins on that very frame: the
+    /// song coming is heard from its first frame the moment the one going reaches it,
+    /// however many frames were asked for at a time, or when its sound was queued.
+    #[test]
+    fn an_armed_blend_begins_on_its_frame() {
+        for mode in [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::HardCut] {
+            let rate = 48_000;
+            let mut decks = Decks::new();
+            let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+            playing_from(&mut decks, 10_000, rate as usize, rate);
+            // Due 10.25 s into A (frame 492 000): armed 50 ms before.
+            for _ in 0..(rate / 5) {
+                decks.frame(&mut pa, &mut pb);
+            }
+            let spec = TransitionSpec::of(mode, 4_000).starting_at(Some(10_250));
+            decks.claim(2, Some(Blend::of(spec, rate)));
+            assert!(decks.pending.is_some() && decks.primary_id == 1, "{mode:?}: not armed");
+            // Its sound queued (and said where from) after it was armed.
+            decks.origin(2, 0);
+            decks.queue_of(2).unwrap().extend(level(rate as usize, -0.5));
+            decks.wrote(2, rate as u64);
+            let mut n = 0;
+            while decks.primary_id == 1 {
+                assert!(decks.playhead().unwrap() <= 492_000, "{mode:?}: A played past its frame");
+                decks.frame(&mut pa, &mut pb);
+                n += 1;
+                assert!(n < rate, "{mode:?}: never begun");
+            }
+            // Begun on A's frame 492 000, to the frame: 2 400 more of A's, then B's first
+            // over A's 492 000 (A's next, 492 001, is the first it didn't play).
+            assert_eq!(decks.read[0], (-0.5, -0.5), "{mode:?}: B's first frame");
+            assert_eq!(n, 2_401, "{mode:?}: begun {} frames off", n as i64 - 2_401);
+            match mode {
+                TransitionMode::HardCut => assert!(decks.fading.is_none() && decks.primary_fade.is_none()),
+                _ => assert_eq!(decks.fading.as_ref().unwrap().queue.front(), Some(&492_001.0), "{mode:?}"),
+            }
+            assert_eq!(decks.playhead(), Some(1), "{mode:?}: B's own count");
+        }
+    }
+
+    /// Due already (or the song playing never said where it is), a blend begins at once.
+    #[test]
+    fn a_blend_due_already_begins_at_once() {
+        let rate = 48_000;
+        let mut decks = Decks::new();
+        playing_from(&mut decks, 10_000, 1_000, rate);
+        decks.claim(2, Some(Blend::of(TransitionSpec::of(TransitionMode::Fade, 4_000).starting_at(Some(9_000)), rate)));
+        assert!(decks.pending.is_none() && decks.primary_id == 2);
+        let mut decks = Decks::new();
+        decks.claim(1, None);
+        decks.primary.extend(level(1_000, 0.2));
+        decks.claim(2, Some(Blend::of(TransitionSpec::of(TransitionMode::Fade, 4_000).starting_at(Some(60_000)), rate)));
+        assert!(decks.pending.is_none() && decks.primary_id == 2, "nothing known of where A is: at once");
+    }
+
+    /// An armed start is called off cleanly: paused, it begins at once (both held where
+    /// they are); sought, it takes over at once as a song started, the one before let go
+    /// of; skipped, the song playing plays on as it was; the song playing ending first,
+    /// the next takes over as it runs out, nothing left to blend with.
+    #[test]
+    fn an_armed_start_is_called_off_cleanly() {
+        let rate = 48_000;
+        let spec = || Some(TransitionSpec::of(TransitionMode::BassSwap, 4_000).starting_at(Some(60_000)));
+        // Paused.
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        a.origin(1_000);
+        assert!(a.write(&level(4_000, 0.3), || true));
+        let b = deck(&out, 2, spec());
+        assert!(b.write(&level(4_000, 0.4), || true) && !b.gone() && b.waiting() == 4_000);
+        assert_eq!(out.shared.decks.locked().primary_id, 1, "not armed");
+        b.pause(false);
+        assert!(out.shared.decks.locked().pending.is_some(), "played on: still armed");
+        b.pause(true);
+        {
+            let d = out.shared.decks.locked();
+            assert!(d.pending.is_none() && d.primary_id == 2 && d.fading.as_ref().is_some_and(|f| f.id == 1) && d.shaper.is_some());
+        }
+        assert!(out.shared.paused.load(Ordering::Relaxed) && a.faded());
+        // Sought.
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        a.origin(1_000);
+        assert!(a.write(&level(4_000, 0.3), || true));
+        let b = deck(&out, 2, spec());
+        assert!(b.write(&level(4_000, 0.4), || true));
+        b.clear();
+        {
+            let d = out.shared.decks.locked();
+            assert!(d.pending.is_none() && d.primary_id == 2 && d.fading.is_none() && d.primary.is_empty() && !d.tail.is_empty());
+        }
+        assert!(a.gone() && !b.gone());
+        // Skipped (the next let go of): A plays on, as it was.
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        a.origin(1_000);
+        assert!(a.write(&level(4_000, 0.3), || true));
+        let b = deck(&out, 2, spec());
+        drop(b);
+        {
+            let d = out.shared.decks.locked();
+            assert!(d.pending.is_none() && d.primary_id == 1 && d.primary.len() == 8_000 && d.fading.is_none());
+        }
+        // A ends first (all it had played): the next takes over as it runs dry.
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        a.origin(1_000);
+        assert!(a.write(&level(100, 0.3), || true));
+        let b = deck(&out, 2, spec());
+        assert!(b.write(&level(4_000, 0.4), || true));
+        out.shared.decks.locked().done = true;
+        let (mut pa, mut pb) = paces();
+        for _ in 0..101 {
+            out.shared.decks.locked().frame(&mut pa, &mut pb);
+        }
+        {
+            let d = out.shared.decks.locked();
+            assert!(d.pending.is_none() && d.primary_id == 2 && d.primary_fade.is_none(), "taken over as A ran dry");
+        }
+        assert!(a.gone());
+        // A let go of (its song ended, or the player let it go) before the frame.
+        let out = speakers();
+        let a = deck(&out, 1, None);
+        a.origin(1_000);
+        assert!(a.write(&level(4_000, 0.3), || true));
+        let b = deck(&out, 2, spec());
+        assert!(b.write(&level(4_000, 0.4), || true));
+        drop(a);
+        let d = out.shared.decks.locked();
+        assert!(d.pending.is_none() && d.primary_id == 2 && d.primary.len() == 8_000);
+        drop(d);
+        let _ = rate;
+    }
+
+    /// A kick drum's thump, as a test hears it: a smooth bump `0.6` high, 33 frames wide.
+    fn kicks(frames: usize, every: f64, lead: f64) -> Vec<f32> {
+        let mut v = vec![0.0f32; frames];
+        let mut c = lead;
+        while c < frames as f64 + 16.0 {
+            let lo = (c - 16.0).ceil().max(0.0) as usize;
+            let hi = ((c + 16.0).floor() as usize).min(frames.saturating_sub(1));
+            for (i, x) in v.iter_mut().enumerate().take(hi + 1).skip(lo) {
+                *x += 0.6 * 0.5 * (1.0 + (std::f64::consts::PI * (i as f64 - c) / 16.0).cos()) as f32;
+            }
+            c += every;
+        }
+        v
+    }
+
+    /// Where the thumps are in `x` (frames, to a fraction: each peak's parabola).
+    fn thumps(x: &[f32]) -> Vec<f64> {
+        let mut at = Vec::new();
+        for i in 1..x.len().saturating_sub(1) {
+            if x[i] > 0.3 && x[i] >= x[i - 1] && x[i] > x[i + 1] {
+                let (a, b, c) = (x[i - 1] as f64, x[i] as f64, x[i + 1] as f64);
+                let d = a - 2.0 * b + c;
+                at.push(i as f64 + if d.abs() > 1e-12 { 0.5 * (a - c) / d } else { 0.0 });
+            }
+        }
+        at
+    }
+
+    /// 122 into 128 BPM, beat-locked over 16 beats by a glide (the next song in at
+    /// 122/128 of its speed): every kick of each lands with the other's, within 2 ms, at
+    /// t = 0, through t = 0.5 (the eighth) to t = 1 (the sixteenth, the blend's last
+    /// frame); after it, the next plays at its own speed, frame for frame; and nothing is
+    /// past full scale or not a number.
+    #[test]
+    fn a_tempo_glide_keeps_two_songs_kicks_together() {
+        let rate = 44_100u32;
+        let (pa_f, pb_f) = (rate as f64 * 60.0 / 122.0, rate as f64 * 60.0 / 128.0);
+        let r = 122.0f64 / 128.0;
+        let stretch = glide_stretch(r);
+        let fade_ms = (16.0 * pb_f * stretch / rate as f64 * 1000.0).round() as u32;
+        let spec = TransitionSpec::of(TransitionMode::Fade, fade_ms).glide(Some(r as f32));
+        assert_eq!(spec.tempo_glide, Some(r as f32));
+        let blend = Blend::of(spec, rate);
+        let lead = 40.0;
+        let mut decks = Decks::new();
+        let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+        decks.claim(1, None);
+        decks.ramp = RAMP;
+        let a = kicks(30 * rate as usize, pa_f, lead);
+        decks.primary.extend(a.iter().flat_map(|&k| [k, 0.0]));
+        decks.claim(2, Some(blend));
+        let b = kicks(30 * rate as usize, pb_f, lead);
+        // (Its right: its frame's own number, to tell it is read frame for frame after.)
+        decks.primary.extend(b.iter().enumerate().flat_map(|(i, &k)| [k, i as f32 * 1e-6]));
+        let total = blend.frames as usize;
+        let (mut heard_a, mut heard_b, mut half, mut out) = (Vec::new(), Vec::new(), None, Vec::new());
+        for n in 0..total + rate as usize {
+            let before = decks.glide.as_ref().map(|g| g.t);
+            let (l, rr) = decks.frame(&mut pa, &mut pb);
+            assert!(l.is_finite() && rr.is_finite() && l.abs() <= 1.0 && rr.abs() <= 1.0, "frame {n}: {l}, {rr}");
+            out.push((l, rr));
+            if n < total {
+                heard_b.push(decks.read[0].0);
+                heard_a.push(decks.read[1].0);
+            }
+            if before.is_some_and(|t| t < 0.5) && decks.glide.as_ref().is_some_and(|g| g.t >= 0.5) {
+                half = Some(n as f64);
+            }
+        }
+        let ms = |frames: f64| frames * 1000.0 / rate as f64;
+        let (ka, kb) = (thumps(&heard_a), thumps(&heard_b));
+        assert!(ka.len() >= 16 && kb.len() >= 16, "{} and {} kicks heard", ka.len(), kb.len());
+        for k in 0..16 {
+            assert!(ms((ka[k] - kb[k]).abs()) <= 2.0, "kick {k}: {:.2} ms apart", ms(ka[k] - kb[k]));
+        }
+        // t = 0: the first kicks where they were queued; t = 0.5: the eighth; t = 1: the
+        // sixteenth, at the blend's end (each `lead` frames of the next's in).
+        assert!(ms((kb[0] - lead / r).abs()) <= 2.0, "t = 0: {:.2} ms off", ms(kb[0] - lead / r));
+        let half = half.expect("halfway");
+        for k in [&ka, &kb] {
+            assert!(ms((k[8] - half).abs()) <= 2.0, "t = 0.5: the eighth kick {:.2} ms off", ms(k[8] - half));
+        }
+        let kb_all = thumps(&out[..].iter().map(|f| f.0).collect::<Vec<_>>());
+        let end = kb_all.iter().find(|&&f| f > total as f64 - 200.0).copied().unwrap();
+        assert!(ms((end - (total as f64 + lead)).abs()) <= 2.0, "t = 1: the sixteenth kick {:.2} ms off", ms(end - total as f64 - lead));
+        // After the blend: its own speed, every frame its next.
+        assert!(decks.glide.is_none() && decks.primary_fade.is_none());
+        let after: Vec<f64> = out[total + 10..].iter().map(|f| f.1 as f64 * 1e6).collect();
+        for w in after.windows(2) {
+            assert!((w[1] - w[0] - 1.0).abs() < 0.2 && (w[1] - w[1].round()).abs() < 0.2, "not frame for frame after the glide: {w:?}");
+        }
+    }
+
+    /// The glide's length: none for no glide, and the next song's own sound stretched
+    /// by as much as its slower (or faster) start makes it.
+    #[test]
+    fn a_glide_stretches_its_blend_as_its_tempos_say() {
+        assert!((glide_stretch(1.0) - 1.0).abs() < 1e-12);
+        // (∫ dt / (r + (1 − r)·ease) by many small steps.)
+        for r in [0.94, 0.953_125, 1.03, 1.06] {
+            let n = 200_000;
+            let sum: f64 = (0..n).map(|i| {
+                let t = (i as f64 + 0.5) / n as f64;
+                1.0 / (r + (1.0 - r) * t * t * (3.0 - 2.0 * t))
+            }).sum::<f64>() / n as f64;
+            assert!((glide_stretch(r) - sum).abs() < 1e-9, "{r}");
+        }
+        // Kept within ±6%, and none so near one it's no glide.
+        let spec = TransitionSpec::of(TransitionMode::BassSwap, 6_000);
+        assert_eq!(spec.glide(Some(0.9)).tempo_glide, Some(GLIDE_MIN));
+        assert_eq!(spec.glide(Some(1.2)).tempo_glide, Some(GLIDE_MAX));
+        assert_eq!(spec.glide(Some(1.0002)).tempo_glide, None);
+        assert_eq!(TransitionSpec::of(TransitionMode::HardCut, 0).glide(Some(0.97)).tempo_glide, None);
+        assert_eq!(TransitionSpec::of(TransitionMode::Auto, 6_000).mode, TransitionMode::Fade);
     }
 
     fn paces() -> (fault::Pace, fault::Pace) {

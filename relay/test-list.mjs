@@ -210,6 +210,9 @@ let id;
   })()).text();
   check(page.includes("3 songs · Mix"), "its page says it plays as a mix");
   check((await mixOf({ title: "None", tracks: songs })) === undefined && (await mixOf({ title: "Null", tracks: songs, mix: null })) === undefined, "no mix sent: none kept");
+  check(same(await mixOf({ title: "Auto", tracks: songs, mix: { mode: "auto", fade_secs: 6 } }), { mode: "auto", fade_secs: 6 }), "Auto (DJ) for the list, with a length to fade by, kept");
+  check(same(await mixOf({ title: "Auto bare", tracks: songs, mix: { mode: "auto" } }), { mode: "auto" }), "Auto (DJ) for the list, no length: kept");
+  check(same(await mixOf({ title: "Auto seams", tracks: four, mix: { mode: "auto", edges: seams } }), { mode: "auto", edges: seams }), "Auto (DJ) with seams made by hand, kept");
   check((await mixOf({ title: "Empty", tracks: songs, mix: {} })) === undefined && (await mixOf({ title: "No seams", tracks: songs, mix: { edges: [] } })) === undefined, "a mix of nothing: none kept");
   check((await mixOf({ title: "No-op", tracks: songs, mix: { edges: [{ at: 0, mode: "fade", fade_secs: 0 }] } })) === undefined, "a seam that does nothing: not kept");
   check((await mixOf({ title: "No way", tracks: songs, mix: { fade_secs: 6 } })) === undefined, "a length with no way: not kept");
@@ -225,6 +228,11 @@ let id;
     [{ mode: "fade", fade_secs: 13 }, "a way too long"],
     [{ mode: "fade", fade_secs: 2.5 }, "a way of part of a second"],
     [{ mode: "fade", fade_secs: "6" }, "a length as a string"],
+    [{ mode: "auto", fade_secs: 0 }, "Auto (DJ) of no length"],
+    [{ mode: "auto", fade_secs: 13 }, "Auto (DJ) too long"],
+    [{ mode: "auto", fade_secs: "6" }, "Auto (DJ)'s length as a string"],
+    [{ mode: "AUTO" }, "Auto (DJ) misspelt"],
+    [{ edges: [{ at: 0, mode: "auto", fade_secs: 3 }] }, "a seam of Auto (DJ)"],
     [{ edges: {} }, "seams not a list"],
     [{ edges: [null] }, "a seam that's nothing"],
     [{ edges: [[0]] }, "a seam that's an array"],
