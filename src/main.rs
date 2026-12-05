@@ -1125,6 +1125,7 @@ fn main() -> eframe::Result {
     wallpaper::BEAT.store(settings.wallpaper_beat, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     player::set_crossfade(settings.crossfade_secs);
+    player::set_crossfade_mode(settings.crossfade_mode);
     output::choose_device(&settings.output_device);
     youtube::keep_current();
     crate::pool::spawn(|| {

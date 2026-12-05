@@ -4117,7 +4117,7 @@ impl Engine {
             not_here: !repeat_one && !source.as_ref().is_some_and(|s| matches!(s, youtube::Source::File(_)) || youtube::is_here(s)),
             album: album_runs_on(shuffle, repeat, &cur, &next),
         };
-        let plan = seam_plan(cfg, len, if repeat_one { len } else { next.duration_ms }, bars, seam.as_ref());
+        let plan = seam_plan(cfg, crossfade_mode(), len, if repeat_one { len } else { next.duration_ms }, bars, seam.as_ref());
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
         let due = plan.due_ms;
         // Hosting a party, the room is told how, and when (see `along::share_at`).
@@ -5455,6 +5455,38 @@ pub fn crossfade_ms() -> u32 {
     CROSSFADE_SECS.load(Ordering::Relaxed) as u32 * 1000
 }
 
+/// How songs blend under Settings' crossfade (`Config::crossfade_mode`), as
+/// `TransitionMode::ALL`'s place: Fade unless set. Never a hard cut (Crossfade Off is one).
+static CROSSFADE_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The ways Settings' crossfade may blend, as Settings → Playback lists them.
+pub const CROSSFADE_MODES: [crate::transitions::TransitionMode; 4] = {
+    use crate::transitions::TransitionMode;
+    [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise]
+};
+
+/// A way Settings' crossfade may blend by: a hard cut (or anything else it can't) is a fade.
+pub fn crossfade_mode_of(mode: crate::transitions::TransitionMode) -> crate::transitions::TransitionMode {
+    if CROSSFADE_MODES.contains(&mode) { mode } else { crate::transitions::TransitionMode::Fade }
+}
+
+/// Songs blend by `mode` under Settings' crossfade from now on: the blend coming, if
+/// any, is planned again by it at once (as for `set_crossfade`).
+pub fn set_crossfade_mode(mode: crate::transitions::TransitionMode) {
+    let before = CROSSFADE_MODE.swap(crossfade_mode_at(mode), Ordering::Relaxed);
+    crossfade_tell(CROSSFADE_TELL.lock().unwrap().as_ref(), before, crossfade_mode_at(mode));
+}
+
+/// Where `mode` is kept among `CROSSFADE_MODES` (a fade's place for one it can't blend by).
+fn crossfade_mode_at(mode: crate::transitions::TransitionMode) -> u8 {
+    CROSSFADE_MODES.iter().position(|m| *m == crossfade_mode_of(mode)).unwrap_or(0) as u8
+}
+
+/// How songs blend under Settings' crossfade.
+pub fn crossfade_mode() -> crate::transitions::TransitionMode {
+    CROSSFADE_MODES.get(CROSSFADE_MODE.load(Ordering::Relaxed) as usize).copied().unwrap_or_default()
+}
+
 /// Songs shorter than this never blend (ms).
 const CROSSFADE_SHORTEST_MS: u32 = 15_000;
 
@@ -5591,15 +5623,15 @@ impl SeamPlan {
 
 /// How the song playing (`cur_ms` long) hands over to the next (`next_ms` long; 0: not
 /// known): by the seam of the playlist both came from (`seam`, see `transitions`), or
-/// else by Settings' crossfade (`cfg_ms`). A seam hands over even with the crossfade off;
+/// else by Settings' crossfade (`cfg_ms`, blending by `cfg_mode`). A seam hands over even with the crossfade off;
 /// what it trims off either song is kept to half of it, so a short song is never
 /// skipped at once, and its blend to a third of what is left of either. Nothing while
 /// anything bars it (see `CrossfadeBars`).
-pub(crate) fn seam_plan(cfg_ms: u32, cur_ms: u32, next_ms: u32, bars: CrossfadeBars, seam: Option<&crate::transitions::TransitionEdge>) -> Option<SeamPlan> {
+pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMode, cur_ms: u32, next_ms: u32, bars: CrossfadeBars, seam: Option<&crate::transitions::TransitionEdge>) -> Option<SeamPlan> {
     use crate::transitions::TransitionMode;
     let Some(e) = seam.cloned().map(crate::transitions::TransitionEdge::sane) else {
         let fade = crossfade_for(cfg_ms, cur_ms, next_ms, bars);
-        return (fade > 0).then_some(SeamPlan { mode: TransitionMode::Fade, fade_ms: fade, due_ms: cur_ms - fade, end_ms: cur_ms, in_ms: 0, trims: false });
+        return (fade > 0).then_some(SeamPlan { mode: crossfade_mode_of(cfg_mode), fade_ms: fade, due_ms: cur_ms - fade, end_ms: cur_ms, in_ms: 0, trims: false });
     };
     if bars.any() {
         return None;
@@ -5721,7 +5753,7 @@ pub(crate) fn preview_plan(edge: &crate::transitions::TransitionEdge, a_ms: u32,
     if a_ms == 0 {
         return None;
     }
-    let plan = seam_plan(0, a_ms, b_ms, CrossfadeBars::default(), Some(edge)).unwrap_or(SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: a_ms, end_ms: a_ms, in_ms: 0, trims: false });
+    let plan = seam_plan(0, TransitionMode::Fade, a_ms, b_ms, CrossfadeBars::default(), Some(edge)).unwrap_or(SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: a_ms, end_ms: a_ms, in_ms: 0, trims: false });
     let a_from_ms = plan.due_ms.saturating_sub(PREVIEW_LEAD_MS);
     Some(PreviewPlan { a_from_ms, lead_ms: plan.due_ms - a_from_ms, spec: crate::output::TransitionSpec::of(plan.mode, plan.fade_ms), in_ms: plan.in_ms })
 }
@@ -9027,62 +9059,106 @@ mod mix_tests {
     #[test]
     fn a_seam_is_timed_from_its_trims() {
         // A fade of 6 s, leaving the song 10 s early and starting the next 20 s in.
-        let plan = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::BassSwap, 6, 10_000, 20_000))).unwrap();
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::BassSwap, 6, 10_000, 20_000))).unwrap();
         assert_eq!(plan, SeamPlan { mode: TransitionMode::BassSwap, fade_ms: 6_000, due_ms: 184_000, end_ms: 190_000, in_ms: 20_000, trims: true });
         // No seam: Settings' crossfade as before, or nothing with it off.
-        let plain = seam_plan(5_000, 200_000, 180_000, NO_BARS, None).unwrap();
+        let plain = seam_plan(5_000, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None).unwrap();
         assert_eq!((plain.mode, plain.fade_ms, plain.due_ms, plain.in_ms, plain.trims), (TransitionMode::Fade, 5_000, 195_000, 0, false));
-        assert_eq!(seam_plan(0, 200_000, 180_000, NO_BARS, None), None);
+        assert_eq!(seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None), None);
     }
 
     #[test]
     fn a_seam_hands_over_with_the_crossfade_off() {
-        let plan = seam_plan(0, 200_000, 0, NO_BARS, Some(&edge(TransitionMode::Rise, 8, 0, 0))).unwrap();
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 0, NO_BARS, Some(&edge(TransitionMode::Rise, 8, 0, 0))).unwrap();
         assert_eq!((plan.mode, plan.fade_ms, plan.due_ms), (TransitionMode::Rise, 8_000, 192_000));
         // A fade of no length, nothing trimmed: the songs simply follow on.
-        assert_eq!(seam_plan(0, 200_000, 0, NO_BARS, Some(&edge(TransitionMode::Fade, 0, 0, 0))), None);
+        assert_eq!(seam_plan(0, TransitionMode::Fade, 200_000, 0, NO_BARS, Some(&edge(TransitionMode::Fade, 0, 0, 0))), None);
     }
 
     #[test]
     fn a_hard_cut_with_trims_cuts_where_the_song_is_left() {
-        let plan = seam_plan(4_000, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::HardCut, 6, 15_000, 3_000))).unwrap();
+        let plan = seam_plan(4_000, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::HardCut, 6, 15_000, 3_000))).unwrap();
         assert_eq!(plan, SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: 185_000, end_ms: 185_000, in_ms: 3_000, trims: true });
         let cut = plan.late(185_000).unwrap();
         assert_eq!((cut.mode, cut.fade_secs), (TransitionMode::HardCut, 0.0));
         // A fade trimmed to nothing is a cut too.
-        let plan = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 0, 5_000, 0))).unwrap();
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 0, 5_000, 0))).unwrap();
         assert_eq!((plan.mode, plan.due_ms), (TransitionMode::HardCut, 195_000));
     }
 
     #[test]
     fn a_seams_trims_and_blend_are_kept_to_the_songs() {
         // Trims kept to half of either song; the blend to a third of what is left.
-        let plan = seam_plan(0, 40_000, 30_000, NO_BARS, Some(&edge(TransitionMode::Overlap, 12, 30_000, 30_000))).unwrap();
+        let plan = seam_plan(0, TransitionMode::Fade, 40_000, 30_000, NO_BARS, Some(&edge(TransitionMode::Overlap, 12, 30_000, 30_000))).unwrap();
         assert_eq!((plan.end_ms, plan.in_ms), (20_000, 15_000));
         assert_eq!(plan.fade_ms, 5_000);
         assert_eq!(plan.due_ms, 15_000);
         // A song under 15 s never hands over by a seam.
-        assert_eq!(seam_plan(0, 14_000, 30_000, NO_BARS, Some(&edge(TransitionMode::Fade, 3, 0, 0))), None);
+        assert_eq!(seam_plan(0, TransitionMode::Fade, 14_000, 30_000, NO_BARS, Some(&edge(TransitionMode::Fade, 3, 0, 0))), None);
     }
 
     #[test]
     fn anything_that_bars_a_blend_bars_a_seam() {
         let seam = edge(TransitionMode::Fade, 6, 5_000, 5_000);
         for bars in [CrossfadeBars { party: true, ..NO_BARS }, CrossfadeBars { video: true, ..NO_BARS }, CrossfadeBars { spotify: true, ..NO_BARS }, CrossfadeBars { album: true, ..NO_BARS }] {
-            assert_eq!(seam_plan(6_000, 200_000, 180_000, bars, Some(&seam)), None);
+            assert_eq!(seam_plan(6_000, TransitionMode::Fade, 200_000, 180_000, bars, Some(&seam)), None);
         }
     }
 
     #[test]
     fn a_seam_found_late_blends_what_is_left() {
-        let plan = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 10_000, 0))).unwrap();
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 10_000, 0))).unwrap();
         assert_eq!(plan.late(184_000).unwrap().fade_secs, 6.0);
         assert_eq!(plan.late(187_000).unwrap().fade_secs, 3.0);
         // Too little left to blend: the song left early is cut.
         assert_eq!(plan.late(189_500).unwrap().mode, TransitionMode::HardCut);
         // Nothing trimmed and too little left: no hand-over at all.
-        let plain = seam_plan(0, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 0, 0))).unwrap();
+        let plain = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 0, 0))).unwrap();
         assert_eq!(plain.late(199_500), None);
+    }
+
+    /// Settings' crossfade blends by its style wherever no playlist's Mix says otherwise:
+    /// any queue, a list with Mix off, Repeat one; a Mix's own way and seams come first;
+    /// a hard cut asked of it is a fade, and what bars a blend still bars it.
+    #[test]
+    fn the_crossfade_style_blends_where_no_mix_says_otherwise() {
+        use crate::output::TransitionSpec;
+        crate::store::test_profile();
+        for mode in CROSSFADE_MODES {
+            let plan = seam_plan(5_000, mode, 200_000, 180_000, NO_BARS, None).unwrap();
+            assert_eq!((plan.mode, plan.fade_ms, plan.due_ms, plan.in_ms, plan.trims), (mode, 5_000, 195_000, 0, false), "{mode:?}");
+            assert_eq!(plan.late(195_000), Some(TransitionSpec::of(mode, 5_000)));
+            // Repeat one: the song into itself, by the same style.
+            let again = seam_plan(5_000, mode, 200_000, 200_000, NO_BARS, None).unwrap();
+            assert_eq!((again.mode, again.fade_ms), (mode, 5_000), "{mode:?} on Repeat one");
+            // Off is off whatever the style.
+            assert_eq!(seam_plan(0, mode, 200_000, 180_000, NO_BARS, None), None);
+        }
+        assert_eq!(seam_plan(5_000, TransitionMode::HardCut, 200_000, 180_000, NO_BARS, None).unwrap().mode, TransitionMode::Fade);
+        assert_eq!(crossfade_mode_of(TransitionMode::HardCut), TransitionMode::Fade);
+        assert_eq!(crossfade_mode_of(TransitionMode::Rise), TransitionMode::Rise);
+        for bars in [CrossfadeBars { video: true, ..NO_BARS }, CrossfadeBars { album: true, ..NO_BARS }, CrossfadeBars { not_here: true, ..NO_BARS }, CrossfadeBars { spotify: true, ..NO_BARS }, CrossfadeBars { party: true, ..NO_BARS }] {
+            assert_eq!(seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, bars, None), None);
+        }
+        // A list with Mix on: its seam, then its own way, come before the style.
+        let list = "mix-tests-global-style";
+        tr::set_enabled(list, true);
+        tr::set_edge(list, TransitionEdge { from_uri: "g1".into(), to_uri: "g2".into(), from_slot: None, mode: TransitionMode::Overlap, fade_secs: 4, out_trim_ms: 0, in_offset_ms: 0 });
+        tr::set_default(list, Some(TransitionMode::Rise), Some(8));
+        let (a, b, c) = (from_list("g1", list), from_list("g2", list), from_list("g3", list));
+        let seam = seam_between(&a, &b, Some(0), false, Repeat::Off, false);
+        let plan = seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, seam.as_ref()).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Overlap, 4_000));
+        let own = seam_between(&b, &c, Some(1), false, Repeat::Off, false);
+        let plan = seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, own.as_ref()).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Rise, 8_000));
+        // On Repeat one, or with Mix off, the style again.
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Track, false).is_none());
+        tr::set_enabled(list, false);
+        let seam = seam_between(&a, &b, Some(0), false, Repeat::Off, false);
+        assert!(seam.is_none());
+        assert_eq!(seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, seam.as_ref()).unwrap().mode, TransitionMode::BassSwap);
+        tr::clear(list);
     }
 
     #[test]
@@ -9404,5 +9480,43 @@ mod mix_tests {
         // Played on: nothing of before is said until it is planned again.
         rt.block_on(engine.command(Cmd::Play));
         assert!(crate::along::mix_planned().is_none(), "the blend from before the pause came back");
+    }
+
+    /// The crossfade's style changed in Settings while a blend is armed: the player is
+    /// told (only when it changed), and the blend is planned again from here, the room
+    /// no longer told of the one planned by the style before.
+    #[test]
+    fn a_crossfade_style_changed_plans_the_armed_blend_again() {
+        use crate::transitions::TransitionMode;
+        let _mix = crate::along::MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (tx, mut lanes) = lanes();
+        let at = crossfade_mode_at;
+        crossfade_tell(Some(&tx), at(TransitionMode::Rise), at(TransitionMode::Rise));
+        assert!(lanes.try_recv().is_err(), "told when the style didn't change");
+        crossfade_tell(Some(&tx), at(TransitionMode::HardCut), at(TransitionMode::Fade));
+        assert!(lanes.try_recv().is_err(), "a hard cut asked of it is a fade: no change");
+        crossfade_tell(Some(&tx), at(TransitionMode::Fade), at(TransitionMode::BassSwap));
+        assert!(super::tests::sent_to_self(&mut lanes, |c| matches!(c, Cmd::CrossfadeChanged)).is_some());
+        assert_eq!(CROSSFADE_MODES.map(|m| at(m) as usize), [0, 1, 2, 3]);
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(false)));
+        let song = |uri: &str| Track { uri: uri.into(), name: uri.into(), duration_ms: 200_000, ..Default::default() };
+        let (from, to) = (song("youtube:styleMMMMMM"), song("youtube:styleNNNNNN"));
+        let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+        {
+            let mut s = state.locked();
+            s.queue = vec![from.clone(), to.clone()];
+            s.index = Some(0);
+            (s.playing, s.loading) = (true, false);
+        }
+        engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+        crate::along::plan_mix(&from, &to, 40_000, TransitionMode::Fade, 6_000, 0);
+        engine.mix_planned = true;
+        let look = engine.xf_gen;
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        assert!(engine.xf_gen > look, "the armed blend's look-ahead wasn't begun again");
+        assert!(crate::along::mix_planned().is_none(), "the room is still told of the blend by the style before");
+        assert!(!engine.mix_planned);
     }
 }

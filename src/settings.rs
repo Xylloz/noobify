@@ -476,6 +476,7 @@ impl Tab {
 pub(crate) enum Row {
     Normalize,
     Crossfade,
+    CrossfadeStyle,
     Autoplay,
     Equalizer,
     Lyrics,
@@ -549,9 +550,10 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 51] = [
+static ROWS: [Entry; 52] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
+    e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise"),
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
@@ -939,6 +941,30 @@ fn level_chip(level: config::Level) -> usize {
 }
 
 /// What Volume normalization says at each level.
+/// Crossfade style's choices, in `player::CROSSFADE_MODES`' order.
+const CROSSFADE_STYLES: [&str; 4] = ["Fade", "Bass Swap", "Overlap", "Rise"];
+
+/// Which of Crossfade style's choices is lit for `mode`.
+fn crossfade_style_chip(mode: crate::transitions::TransitionMode) -> usize {
+    crate::player::CROSSFADE_MODES.iter().position(|m| *m == mode).unwrap_or(0)
+}
+
+/// What Crossfade style says: what the style picked does, or, with Crossfade Off,
+/// that it waits for it.
+fn crossfade_style_about(mode: crate::transitions::TransitionMode, on: bool) -> String {
+    use crate::transitions::TransitionMode;
+    if !on {
+        return "Applies once Crossfade is above 0 s. A playlist with Mix on keeps its own.".to_owned();
+    }
+    let does = match mode {
+        TransitionMode::BassSwap => "The next song's highs come in first, the basses swap halfway, so two kicks never clash.",
+        TransitionMode::Overlap => "Both play at full: each song holds on while the next comes in fast.",
+        TransitionMode::Rise => "The next song sweeps in bright and thin, filling out as this one dips away.",
+        _ => "A smooth equal-power blend.",
+    };
+    format!("{does} A playlist with Mix on keeps its own.")
+}
+
 /// What the Crossfade slider shows at `secs`.
 fn crossfade_label(secs: u8) -> String {
     if secs == 0 { "Off".into() } else { format!("{secs} s") }
@@ -1396,7 +1422,7 @@ impl App {
     }
 
     fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if f.any(&[Row::Normalize, Row::Crossfade, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
+        if f.any(&[Row::Normalize, Row::Crossfade, Row::CrossfadeStyle, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
             card(ui, |ui| self.playback_card(ui, ctx, cfg, f));
         }
     }
@@ -1426,6 +1452,23 @@ impl App {
                     config::update(|c| c.crossfade_secs = secs);
                 }
             });
+        }
+        // How Crossfade blends: picked even while it's Off, for when it's on (see
+        // `player::seam_plan`); a playlist's Mix keeps its own way.
+        if f.shows(Row::CrossfadeStyle) {
+            let e = entry(Row::CrossfadeStyle);
+            let (now, on) = (crate::player::crossfade_mode(), crate::player::crossfade_ms() > 0);
+            let mut pick = None;
+            row_wide(ui, e.title, &crossfade_style_about(now, on), |ui| {
+                if !on {
+                    ui.multiply_opacity(0.55);
+                }
+                pick = segmented(ui, &CROSSFADE_STYLES, crossfade_style_chip(now));
+            });
+            if let Some(mode) = pick.and_then(|at| crate::player::CROSSFADE_MODES.get(at).copied()) {
+                crate::player::set_crossfade_mode(mode);
+                config::update(|c| c.crossfade_mode = mode);
+            }
         }
         if f.shows(Row::Autoplay) {
             let e = entry(Row::Autoplay);
@@ -2831,6 +2874,31 @@ mod tests {
         assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library", "Connections", "Shortcuts", "Updates"]);
         // One word each, so the rail never cuts one off.
         assert!(Tab::ALL.iter().all(|t| !t.name().contains(' ')));
+    }
+
+    /// Crossfade style sits on Playback right under Crossfade, found by the words people
+    /// use for a blend, with Fade, Bass Swap, Overlap and Rise in the player's order.
+    #[test]
+    fn crossfade_style_is_under_crossfade_and_found_by_mix_words() {
+        use crate::transitions::TransitionMode;
+        assert_eq!((entry(Row::CrossfadeStyle).tab, entry(Row::CrossfadeStyle).advanced), (Tab::Playback, false));
+        let at = |row: Row| ROWS.iter().position(|e| e.row == row).unwrap();
+        assert_eq!(at(Row::CrossfadeStyle), at(Row::Crossfade) + 1);
+        for query in ["crossfade", "transition", "mix", "fade", "bass swap", "overlap", "rise", "dj", "Transition", "style"] {
+            assert!(matching(query).contains(&Row::CrossfadeStyle), "{query:?} doesn't find Crossfade style: {:?}", matching(query));
+        }
+        for query in ["mix", "transition"] {
+            let found = Filter::new(query, &all());
+            assert!(found.searching && found.shows(Row::CrossfadeStyle) && found.in_tab(Tab::Playback), "{query:?}");
+        }
+        assert_eq!(CROSSFADE_STYLES, crate::player::CROSSFADE_MODES.map(TransitionMode::name));
+        for (i, mode) in crate::player::CROSSFADE_MODES.into_iter().enumerate() {
+            assert_eq!(crossfade_style_chip(mode), i);
+            assert!(crossfade_style_about(mode, true).ends_with("A playlist with Mix on keeps its own."));
+        }
+        assert_eq!(crossfade_style_chip(TransitionMode::HardCut), 0);
+        assert!(crossfade_style_about(TransitionMode::Rise, false).starts_with("Applies once Crossfade is above 0 s."));
+        assert_ne!(crossfade_style_about(TransitionMode::Rise, true), crossfade_style_about(TransitionMode::Fade, true));
     }
 
     /// Where the approved map puts the rows that moved.

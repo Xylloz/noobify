@@ -152,7 +152,8 @@ impl PlaylistMix {
         if self.default_mode.is_none() && self.default_fade_secs.is_none() {
             return None;
         }
-        let mode = self.default_mode.unwrap_or_default();
+        // (No way kept: Settings' crossfade's.)
+        let mode = self.default_mode.unwrap_or_else(crate::player::crossfade_mode);
         // (No length kept, or none at all, a blend's own: a cut keeps none.)
         let fade_secs = self.default_fade_secs.filter(|&s| s > 0).unwrap_or(DEFAULT_FADE_SECS);
         Some(TransitionEdge { from_uri: from.to_owned(), to_uri: to.to_owned(), from_slot: None, mode, fade_secs, out_trim_ms: 0, in_offset_ms: 0 }.sane())
@@ -355,7 +356,7 @@ mod tests {
         pick(&mut m, TransitionMode::Rise);
         let own = m.resolve("a", "b", None).unwrap();
         assert_eq!((own.mode, own.fade_secs), (TransitionMode::Rise, DEFAULT_FADE_SECS));
-        let plan = seam_plan(0, 200_000, 180_000, CrossfadeBars::default(), Some(&own)).expect("a blend, not nothing");
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, CrossfadeBars::default(), Some(&own)).expect("a blend, not nothing");
         assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Rise, DEFAULT_FADE_SECS as u32 * 1000));
         // (A 0 kept by an older build, under a blend: its usual length.)
         m.default_fade_secs = Some(0);

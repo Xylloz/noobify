@@ -11383,7 +11383,7 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
     // A seam not made yet starts as the list's own way (or else Settings' crossfade).
     let global = (crate::player::crossfade_ms() / 1000) as u8;
     let own = mix.mix.resolve(&from.uri, &to.uri, slot);
-    let mut e = kept.clone().or(own).unwrap_or(TransitionEdge { mode: TransitionMode::Fade, fade_secs: if global > 0 { global } else { tr::DEFAULT_FADE_SECS }, ..Default::default() });
+    let mut e = kept.clone().or(own).unwrap_or(TransitionEdge { mode: crate::player::crossfade_mode(), fade_secs: if global > 0 { global } else { tr::DEFAULT_FADE_SECS }, ..Default::default() });
     (e.from_uri, e.to_uri, e.from_slot) = (from.uri.clone(), to.uri.clone(), slot);
     let card = snap(ui, seam_editor_card(room));
     ui.painter().rect(card, 8.0, p.hover.gamma_multiply(0.55), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
@@ -11492,7 +11492,7 @@ fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
         let now = m.default_mode.map_or("Use global", TransitionMode::name);
         egui::ComboBox::from_id_salt(("mix-default", list)).selected_text(RichText::new(now).size(12.0)).width(104.0).show_ui(ui, |ui| {
             let global = crate::player::crossfade_ms() / 1000;
-            let said = if global > 0 { format!("Settings' crossfade ({global} s)") } else { "Settings' crossfade (off)".to_owned() };
+            let said = if global > 0 { format!("Settings' crossfade ({}, {global} s)", crate::player::crossfade_mode().name()) } else { "Settings' crossfade (off)".to_owned() };
             if ui.selectable_label(m.default_mode.is_none(), "Use global").on_hover_text(said).clicked() {
                 tr::set_default(list, None, None);
             }

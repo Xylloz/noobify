@@ -141,6 +141,10 @@ pub struct Config {
     /// itself too (see `player::crossfade_for`). Off in a config from before it.
     #[serde(default)]
     pub crossfade_secs: u8,
+    /// How Settings' crossfade blends (Fade, Bass Swap, Overlap or Rise): Fade in a config
+    /// from before it, or one that says something this noobify can't blend by.
+    #[serde(default, deserialize_with = "crossfade_mode")]
+    pub crossfade_mode: crate::transitions::TransitionMode,
     /// Playlists, albums and artists the user does not want to see in noobify (id and
     /// name). Hidden here only: nothing about them changes on Spotify.
     pub hidden: Vec<(String, String)>,
@@ -250,9 +254,17 @@ pub struct Config {
     pub output_device: String,
 }
 
+/// `Config::crossfade_mode` as read: never a hard cut, and a fade for anything not
+/// known (so a config is never refused for it).
+fn crossfade_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::transitions::TransitionMode, D::Error> {
+    let read = serde_json::Value::deserialize(d)?;
+    let mode = read.as_str().map(crate::transitions::TransitionMode::from_key).unwrap_or_default();
+    Ok(crate::player::crossfade_mode_of(mode))
+}
+
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
     }
 }
 
@@ -496,6 +508,27 @@ mod tests {
         let set = super::Config { crossfade_secs: 8, ..Default::default() };
         let back: super::Config = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
         assert_eq!(back.crossfade_secs, 8);
+    }
+
+    /// Settings' crossfade blends by a fade in a config from before its style; each style
+    /// is kept, and a hard cut, a style not known or anything else read is a fade.
+    #[test]
+    fn a_config_from_before_crossfade_style_fades_and_keeps_each_style_once_set() {
+        use crate::transitions::TransitionMode;
+        let old: super::Config = serde_json::from_str(r#"{"volume":0.4,"crossfade_secs":6}"#).unwrap();
+        assert_eq!((old.crossfade_secs, old.crossfade_mode), (6, TransitionMode::Fade));
+        assert_eq!(super::Config::default().crossfade_mode, TransitionMode::Fade);
+        for mode in [TransitionMode::Fade, TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise] {
+            let set = super::Config { crossfade_secs: 8, crossfade_mode: mode, ..Default::default() };
+            let text = serde_json::to_string(&set).unwrap();
+            assert!(text.contains(&format!("\"crossfade_mode\":\"{}\"", mode.key())), "{text}");
+            let back: super::Config = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.crossfade_mode, mode);
+        }
+        for odd in [r#""hard_cut""#, r#""spin_back""#, "7", "null", "[1]", r#"{"a":1}"#] {
+            let read: super::Config = serde_json::from_str(&format!(r#"{{"crossfade_secs":4,"crossfade_mode":{odd}}}"#)).unwrap_or_else(|e| panic!("{odd}: {e}"));
+            assert_eq!((read.crossfade_secs, read.crossfade_mode), (4, TransitionMode::Fade), "{odd}");
+        }
     }
 
     #[test]

@@ -5660,6 +5660,30 @@ mod tests {
     /// planned, at the moment first planned (not moved each second by a moment's
     /// difference), and never while paused, held for a start together, for another
     /// song, once past, or once let go of. An older host says none: nothing changes.
+    /// A host blending by Settings' crossfade (no Mix) tells the room the style picked,
+    /// so a guest blends by the same, and reads it back as that style.
+    #[test]
+    fn the_room_hears_the_hosts_crossfade_style() {
+        use super::*;
+        use crate::player::{seam_plan, CrossfadeBars, CROSSFADE_MODES};
+        let _held = ROSTER_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (mix_song("youtube:styleAAAAAA"), mix_song("youtube:styleBBBBBB"));
+        let shared = || SHARED.lock().unwrap().clone().unwrap();
+        let t0 = 1_200_000_000_000i64;
+        for mode in CROSSFADE_MODES {
+            clear_mix();
+            let plan = seam_plan(6_000, mode, 200_000, 200_000, CrossfadeBars::default(), None).unwrap();
+            plan_mix_at(t0, &a, &b, plan.due_ms - 150_000, plan.mode, plan.fade_ms, plan.in_ms);
+            share_at(t0, Some((&a, 150_000, true)), std::slice::from_ref(&b), None);
+            let mix = shared()["mix"].clone();
+            assert_eq!(mix, serde_json::json!({"from": a.uri, "to": b.uri, "at": t0 + 44_000, "mode": mode.key(), "ms": 6000, "in_ms": 0}), "{mode:?}");
+            let heard = PartyMixCue::heard(&mix).unwrap();
+            assert_eq!((heard.mode, heard.fade_ms), (mode, 6_000));
+        }
+        clear_mix();
+    }
+
     #[test]
     fn the_room_hears_of_a_blend_only_while_the_song_plays_toward_it() {
         use super::*;
