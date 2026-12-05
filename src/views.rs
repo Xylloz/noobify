@@ -1477,7 +1477,7 @@ impl App {
         };
         let new_playlist = |app: &mut Self, ui: &Ui, at: Rect| {
             if ctl_at(ui, at, "new-playlist", "+", 17.0, p.dim, "New playlist").clicked() {
-                app.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), just_opened: true });
+                app.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), mix: None, just_opened: true });
             }
         };
         if rail {
@@ -1508,7 +1508,7 @@ impl App {
             ui.painter().circle_filled(round.center(), 18.0, if hit.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover });
             icon_at(ui, round.center(), "+", 17.0, if hit.hovered() { p.text } else { p.dim });
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), "New playlist").clicked() {
-                self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), just_opened: true });
+                self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), mix: None, just_opened: true });
             }
             ui.add_space(10.0);
             let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1729,7 +1729,7 @@ impl App {
             crate::pinned::set(&key, on);
         }
         if let Some(c) = rename {
-            self.dialog = Some(NameDialog { heading: "Rename playlist", text: c.name.clone(), rename: Some(c.id.clone()), with: Vec::new(), just_opened: true });
+            self.dialog = Some(NameDialog { heading: "Rename playlist", text: c.name.clone(), rename: Some(c.id.clone()), with: Vec::new(), mix: None, just_opened: true });
         }
         if let Some(id) = recover {
             self.edit(&ctx, Edit::Cover(id, true));
@@ -2030,6 +2030,10 @@ impl App {
                             }
                         }
                     }
+                    // A shared list plays as its sharer's mix: said, not changed here.
+                    if let Some(mix) = &self.page.shared_mix {
+                        ui.label(RichText::new(mix.summary()).size(12.0).color(p.dim)).on_hover_text("Plays as its sharer mixed it, each song handing over to the next. Save it to keep the mix as your own playlist's");
+                    }
                     if self.page.label == "crates" || self.page.label == "dig" {
                         // Digging through them, or the crates themselves four ways.
                         ui.add_space(10.0);
@@ -2132,7 +2136,7 @@ impl App {
                                 let name = self.page.title.trim().to_owned();
                                 let kept = self.playlists.iter().any(|c| c.name == name);
                                 if chip(ui, if kept { "In your library" } else { "Save to library" }, kept) && !kept {
-                                    act = Some(Act::Edit(Edit::Create(name, self.page.tracks.clone())));
+                                    act = Some(Act::Edit(Edit::Create(name, self.page.tracks.clone(), self.page.shared_mix.clone())));
                                     // A party's mix: its recap says it's saved, as it did
                                     // when saved from there.
                                     if let Some(Nav::YouTube(link)) = &self.nav
@@ -2149,7 +2153,7 @@ impl App {
                                 let visit = self.visit;
                                 let share = ui.push_id(share_button_salt(visit), |ui| chip_response(ui, "Share", false)).inner.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if share.clicked() {
-                                    let list = crate::share::list_share(self.page.title.trim_matches('"'), &self.page.tracks);
+                                    let list = crate::share::list_share(self.page.title.trim_matches('"'), &self.page.tracks, self.share_mix().as_ref());
                                     // (Sharing or deleting this one still: left to finish, as it was.)
                                     if !share_shown(self.share_seen.as_ref(), visit).is_some_and(|s| s.key == list.key && s.busy) {
                                         let link = crate::share::active(&list.key, crate::now_secs());
@@ -2182,7 +2186,12 @@ impl App {
                                 playlist_picker(&plus).show(|ui| {
                                     ui.label(RichText::new(format!("Save all {n} to a playlist")).color(p.dim));
                                     if let Some(pick) = playlist_choices(ui, &self.playlists, &name, || all.clone()) {
-                                        act = Some(pick);
+                                        // (A new playlist of a shared list's songs plays by
+                                        // its mix too; one already kept keeps its own.)
+                                        act = Some(match pick {
+                                            Act::Ask(d) => Act::Ask(NameDialog { mix: self.page.shared_mix.clone(), ..d }),
+                                            pick => pick,
+                                        });
                                     }
                                 });
                             }
@@ -2216,7 +2225,7 @@ impl App {
                                     }
                                     if let Some(id) = &list {
                                         if ui.button("Rename playlist").clicked() {
-                                            act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new(), just_opened: true }));
+                                            act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new(), mix: None, just_opened: true }));
                                             ui.close();
                                         }
                                         if ui.button("Change cover…").clicked() {
@@ -2993,13 +3002,13 @@ impl App {
             Act::Link(url) => crate::open_link(&url),
             Act::FindAlbum(t) => self.find_album(ctx, t),
             Act::ShareList(expiry) => {
-                let (tx, wake, title, tracks) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned(), self.page.tracks.clone());
-                let key = crate::share::list_share(&title, &self.page.tracks).key;
+                let (tx, wake, title, tracks, mix) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned(), self.page.tracks.clone(), self.share_mix());
+                let key = crate::share::list_share(&title, &self.page.tracks, mix.as_ref()).key;
                 if let Some(seen) = self.share_seen.as_mut().filter(|s| s.key == key) {
                     seen.busy = true;
                 }
                 crate::pool::spawn(move || {
-                    let msg = match crate::share::share_list(&title, &tracks, expiry) {
+                    let msg = match crate::share::share_list(&title, &tracks, mix.as_ref(), expiry) {
                         Ok(shared) => {
                             let (link, said) = share_said(&title, &shared);
                             crate::Msg::Shared { key, copy: link.is_some(), link, said }
@@ -3012,7 +3021,7 @@ impl App {
             }
             Act::DeleteShare => {
                 let (tx, wake, title) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned());
-                let key = crate::share::list_share(&title, &self.page.tracks).key;
+                let key = crate::share::list_share(&title, &self.page.tracks, self.share_mix().as_ref()).key;
                 if let Some(seen) = self.share_seen.as_mut().filter(|s| s.key == key) {
                     seen.busy = true;
                 }
@@ -4231,6 +4240,19 @@ impl App {
 
     /// The list whose page is open, if it's a list songs could be dropped into: Liked
     /// Songs or a playlist, as the library has it (its name as given here).
+    /// The mix the page's list is shared with (see `share::list_share`): a playlist's
+    /// or the liked songs' own, or a shared list's as it was opened. Every Share of the
+    /// page (its popover, sharing, deleting the link) goes by the same one, so its link
+    /// is the same.
+    pub(crate) fn share_mix(&self) -> Option<crate::transitions::PlaylistMix> {
+        match &self.nav {
+            Some(Nav::Playlist(c)) => crate::transitions::list_id(Kind::Playlist, &c.id).map(|list| crate::transitions::mix(&list)),
+            Some(Nav::Liked) => crate::transitions::list_id(Kind::Liked, "").map(|list| crate::transitions::mix(&list)),
+            Some(Nav::YouTube(url)) if url.starts_with(crate::SHARED_LIST) => self.page.shared_mix.clone(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn open_list(&self) -> Option<Card> {
         match &self.nav {
             Some(Nav::Liked) => Some(liked_card()),
@@ -4866,7 +4888,7 @@ impl App {
             let name = d.text.trim().to_owned();
             self.edit(ctx, match d.rename {
                 Some(id) => Edit::Rename(id, name),
-                None => Edit::Create(name, d.with),
+                None => Edit::Create(name, d.with, d.mix),
             });
         } else if cancel {
             self.dialog = None;
@@ -12066,7 +12088,7 @@ fn playlists_found<'a>(playlists: &'a [Card], find: &str) -> Vec<&'a Card> {
 fn playlist_choices(ui: &mut Ui, playlists: &[Card], name: &str, songs: impl Fn() -> Vec<Track>) -> Option<Act> {
     let mut act = None;
     if ui.button("+  New playlist").clicked() {
-        act = Some(Act::Ask(NameDialog { heading: "New playlist", text: name.to_owned(), rename: None, with: songs(), just_opened: true }));
+        act = Some(Act::Ask(NameDialog { heading: "New playlist", text: name.to_owned(), rename: None, with: songs(), mix: None, just_opened: true }));
         ui.close();
     }
     ui.separator();

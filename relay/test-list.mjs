@@ -184,6 +184,74 @@ let id;
   check((await ask(`/api/lists/${said.id}`)).status === 404, "a list past its time is 404");
 }
 
+// A list's mix (src/transitions.rs) kept as its sharer played it: a way for the list,
+// seams by place, or both; never anything else, and none at all when nothing is left.
+{
+  const mixOf = async (body) => {
+    const answer = await share(body);
+    if (answer.status !== 201) return answer.status;
+    const said = await answer.json();
+    return (await (await ask(`/api/lists/${said.id}`)).json()).mix;
+  };
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const four = [...songs, { u: "deezer:487484152", t: "Fourth", a: "X" }];
+  check(same(await mixOf({ title: "Way", tracks: songs, mix: { mode: "bass_swap", fade_secs: 6 } }), { mode: "bass_swap", fade_secs: 6 }), "a mix's way alone, kept");
+  const seams = [
+    { at: 0, mode: "rise", fade_secs: 8, out_trim_ms: 4000, in_offset_ms: 2000 },
+    { at: 2, mode: "hard_cut", fade_secs: 0 },
+  ];
+  check(same(await mixOf({ title: "Seams", tracks: four, mix: { edges: seams } }), { edges: seams }), "seams alone, kept");
+  check(same(await mixOf({ title: "Both", tracks: four, mix: { mode: "rise", fade_secs: 12, edges: seams } }), { mode: "rise", fade_secs: 12, edges: seams }), "a way and seams, kept");
+  const read = await mixOf({ title: "Extra", tracks: four, mix: { mode: "fade", fade_secs: 3, junk: "<script>", edges: [{ at: 1, mode: "overlap", fade_secs: 5, out_trim_ms: 0, from_uri: "local:C:/x.mp3", what: 1 }] } });
+  check(same(read, { mode: "fade", fade_secs: 3, edges: [{ at: 1, mode: "overlap", fade_secs: 5 }] }), "nothing kept of a mix but what is checked (no uris, no zero trims)");
+  const page = await (await (async () => {
+    const said = await (await share({ title: "Paged", tracks: songs, mix: { mode: "fade", fade_secs: 6 } })).json();
+    return ask(`/l/${said.id}`);
+  })()).text();
+  check(page.includes("3 songs · Mix"), "its page says it plays as a mix");
+  check((await mixOf({ title: "None", tracks: songs })) === undefined && (await mixOf({ title: "Null", tracks: songs, mix: null })) === undefined, "no mix sent: none kept");
+  check((await mixOf({ title: "Empty", tracks: songs, mix: {} })) === undefined && (await mixOf({ title: "No seams", tracks: songs, mix: { edges: [] } })) === undefined, "a mix of nothing: none kept");
+  check((await mixOf({ title: "No-op", tracks: songs, mix: { edges: [{ at: 0, mode: "fade", fade_secs: 0 }] } })) === undefined, "a seam that does nothing: not kept");
+  check((await mixOf({ title: "No way", tracks: songs, mix: { fade_secs: 6 } })) === undefined, "a length with no way: not kept");
+  check(same(await mixOf({ title: "Twice", tracks: songs, mix: { edges: [{ at: 0, mode: "rise", fade_secs: 4 }, { at: 0, mode: "fade", fade_secs: 9 }] } }), { edges: [{ at: 0, mode: "rise", fade_secs: 4 }] }), "the same seam twice: kept once");
+  for (const [bad, what] of [
+    [[], "an array"],
+    ["bass_swap", "a string"],
+    [7, "a number"],
+    [{ mode: "spin_back", fade_secs: 6 }, "a way not known"],
+    [{ mode: "hard_cut", fade_secs: 0 }, "a clean cut for the whole list"],
+    [{ mode: "fade" }, "a way with no length"],
+    [{ mode: "fade", fade_secs: 0 }, "a way of no length"],
+    [{ mode: "fade", fade_secs: 13 }, "a way too long"],
+    [{ mode: "fade", fade_secs: 2.5 }, "a way of part of a second"],
+    [{ mode: "fade", fade_secs: "6" }, "a length as a string"],
+    [{ edges: {} }, "seams not a list"],
+    [{ edges: [null] }, "a seam that's nothing"],
+    [{ edges: [[0]] }, "a seam that's an array"],
+    [{ edges: [{ at: -1, mode: "fade", fade_secs: 3 }] }, "a seam before the first song"],
+    [{ edges: [{ at: 2, mode: "fade", fade_secs: 3 }] }, "a seam after the last song"],
+    [{ edges: [{ at: "0", mode: "fade", fade_secs: 3 }] }, "a seam's place as a string"],
+    [{ edges: [{ at: 0, mode: "spin", fade_secs: 3 }] }, "a seam's way not known"],
+    [{ edges: [{ at: 0, mode: "hard_cut", fade_secs: 3 }] }, "a clean cut that blends"],
+    [{ edges: [{ at: 0, mode: "fade", fade_secs: 13 }] }, "a seam too long"],
+    [{ edges: [{ at: 0, mode: "fade", fade_secs: 3, out_trim_ms: 30001 }] }, "a song left too early"],
+    [{ edges: [{ at: 0, mode: "fade", fade_secs: 3, in_offset_ms: -1 }] }, "a song started before its start"],
+    [{ edges: new Array(MOST_SONGS + 1).fill({ at: 0, mode: "fade", fade_secs: 3 }) }, "more seams than a list may have songs"],
+  ]) {
+    check((await mixOf({ title: "Bad", tracks: songs, mix: bad })) === 400, `a mix that's ${what}: refused`);
+  }
+  // A listener's own file left out: seams by place follow their songs, and a seam that
+  // was either side of it (two songs no longer side by side) goes with it.
+  const withOwn = [songs[0], { u: "local:C:/Users/me/x.mp3", t: "Mine", a: "Me" }, songs[1], songs[2]];
+  const left = await mixOf({ title: "Own", tracks: withOwn, mix: { edges: [
+    { at: 0, mode: "rise", fade_secs: 4 },
+    { at: 1, mode: "overlap", fade_secs: 5 },
+    { at: 2, mode: "hard_cut", fade_secs: 0 },
+  ] } });
+  check(same(left, { edges: [{ at: 1, mode: "hard_cut", fade_secs: 0 }] }), "a file of one's own left out: its seams go, the rest move up");
+  check((await mixOf({ title: "Own only", tracks: withOwn, mix: { edges: [{ at: 0, mode: "rise", fade_secs: 4 }] } })) === undefined, "nothing left of a mix but seams by one's own file: none kept");
+}
+
 // Held to the rate limit.
 {
   left = 0;

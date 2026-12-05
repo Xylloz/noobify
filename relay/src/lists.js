@@ -78,12 +78,17 @@ export function tidy(body) {
   const title = clean(body.title, 200);
   if (!title) return null;
   const tracks = [];
+  // (Where each song asked for is in the list as kept, or -1 left out: what a mix's
+  // seams, by place, go by.)
+  const origToKept = [];
   for (const t of body.tracks) {
+    origToKept.push(-1);
     if (!t || typeof t !== "object") continue;
     const u = typeof t.u === "string" ? t.u : "";
     if (own(u)) continue;
     const name = clean(t.t, 200);
     if (!name) continue;
+    origToKept[origToKept.length - 1] = tracks.length;
     const song = { t: name };
     if (PLAYABLE.test(u)) song.u = u;
     const artists = clean(t.a, 200);
@@ -95,7 +100,63 @@ export function tidy(body) {
   const list = { v: 1, title, tracks };
   const by = clean(body.by, 64);
   if (by) list.by = by;
+  const mix = tidyMix(body.mix, origToKept, tracks.length);
+  if (mix === null) return null;
+  if (mix) list.mix = mix;
   return list;
+}
+
+// How a list's songs hand over to each other, as its sharer played it (see
+// src/transitions.rs): a way for the whole list, and seams by place (`at`: the seam
+// after that song). The ways it may blend; and a seam's, a clean cut besides.
+export const MIX_MODES = ["fade", "bass_swap", "overlap", "rise"];
+export const SEAM_MODES = [...MIX_MODES, "hard_cut"];
+// The longest blend (s), and the most a song is left early or the next started into (ms).
+export const MOST_FADE = 12;
+export const MOST_TRIM = 30000;
+
+const plain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const whole = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+
+// A list's mix as kept, made only of what is checked here: undefined for none (none
+// sent, or nothing left of it), null when what was sent isn't a mix. Seams are kept
+// only between two songs still side by side once songs are left out.
+export function tidyMix(raw, origToKept, keptCount) {
+  if (raw === undefined || raw === null) return undefined;
+  if (!plain(raw)) return null;
+  const mix = {};
+  if (raw.mode !== undefined) {
+    if (!MIX_MODES.includes(raw.mode)) return null;
+    if (!whole(raw.fade_secs, 1, MOST_FADE)) return null;
+    mix.mode = raw.mode;
+    mix.fade_secs = raw.fade_secs;
+  }
+  if (raw.edges !== undefined) {
+    if (!Array.isArray(raw.edges) || raw.edges.length > MOST_SONGS) return null;
+    const seams = new Map();
+    for (const e of raw.edges) {
+      if (!plain(e)) return null;
+      if (!whole(e.at, 0, origToKept.length - 2)) return null;
+      if (!SEAM_MODES.includes(e.mode)) return null;
+      const cut = e.mode === "hard_cut";
+      const fade = e.fade_secs === undefined ? 0 : e.fade_secs;
+      if (!whole(fade, 0, cut ? 0 : MOST_FADE)) return null;
+      const trims = {};
+      for (const k of ["out_trim_ms", "in_offset_ms"]) {
+        if (e[k] === undefined) continue;
+        if (!whole(e[k], 0, MOST_TRIM)) return null;
+        if (e[k] > 0) trims[k] = e[k];
+      }
+      // (A blend of no length with nothing trimmed does nothing.)
+      if (!cut && fade === 0 && !trims.out_trim_ms && !trims.in_offset_ms) continue;
+      const from = origToKept[e.at];
+      const to = origToKept[e.at + 1];
+      if (from < 0 || to !== from + 1 || to >= keptCount || seams.has(from)) continue;
+      seams.set(from, { at: from, mode: e.mode, fade_secs: fade, ...trims });
+    }
+    if (seams.size) mix.edges = [...seams.values()].sort((a, b) => a.at - b.at);
+  }
+  return mix.mode || mix.edges ? mix : undefined;
 }
 
 // Whether the address this came from may share again now (see SHARES in
@@ -192,7 +253,7 @@ export async function listPage(request, env, url, id) {
   const open = `noobify://list?id=${id}`;
   const download = new URL("/", url).href;
   const count = `${n} song${n === 1 ? "" : "s"}`;
-  const about = `${by ? `Shared by ${by} · ` : ""}${count}`;
+  const about = `${by ? `Shared by ${by} · ` : ""}${count}${list.mix ? " · Mix" : ""}`;
   const unfurl = `A playlist on noobify: ${count}${tracks.length ? `, starting with ${clean(tracks[0].t, 80)}` : ""}.`;
   const rows = tracks
     .slice(0, SHOWN)

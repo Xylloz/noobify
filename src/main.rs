@@ -280,6 +280,10 @@ struct Page {
     /// A search's top result, from every source at once (see `search::top_result`).
     #[serde(default)]
     hero: Option<Hero>,
+    /// A shared list's mix, as its sharer played it (see `share::Opened::mix`): played
+    /// by while it is open, kept with it when saved, and shared again with it.
+    #[serde(default)]
+    shared_mix: Option<crate::transitions::PlaylistMix>,
 }
 
 /// A search's top result as the page shows it: what it is (an artist, an album, a
@@ -450,8 +454,8 @@ enum Undo {
 }
 
 enum Edit {
-    /// A new playlist holding these songs.
-    Create(String, Vec<Track>),
+    /// A new playlist holding these songs (played as this mix, for a shared list's).
+    Create(String, Vec<Track>, Option<crate::transitions::PlaylistMix>),
     /// These songs go into this playlist.
     Add(Card, Vec<Track>),
     Remove(String, Track),
@@ -519,8 +523,18 @@ struct NameDialog {
     rename: Option<String>,
     /// Songs to put into the new playlist.
     with: Vec<Track>,
+    /// The mix the new playlist plays as (a shared list's, saved).
+    mix: Option<crate::transitions::PlaylistMix>,
     /// Focus the input field only on the first open frame so Tab can reach Cancel/Create.
     just_opened: bool,
+}
+
+/// The list a song played is noted as played from (for Home's Jump back in, and the
+/// library's Recently played): none in a party (everyone's pick, not a list this
+/// listener started), nor for a shared list's link, which stops working and is never
+/// one to jump back in to.
+fn played_from(track: &Track, party: bool) -> Option<jump::Source> {
+    track.from.as_deref().filter(|f| !party && !f.card.id.starts_with(SHARED_LIST)).cloned()
 }
 
 /// The seed card for a song's radio.
@@ -3893,7 +3907,9 @@ impl App {
                             sub.push_str(&format!(" \u{b7} {} known only by name left out", list.unplayable));
                         }
                         let title = if list.title.is_empty() { "Shared playlist".to_owned() } else { list.title };
-                        send(Msg::Page(id, Page { label: "shared list", title, sub, art: list.tracks.iter().find_map(|t| t.art.clone()), tracks: list.tracks, keepable: true, ..Default::default() }));
+                        // (Its mix played by while it's open, never kept unless it's saved.)
+                        crate::transitions::set_ephemeral(&url, list.mix.clone());
+                        send(Msg::Page(id, Page { label: "shared list", title, sub, art: list.tracks.iter().find_map(|t| t.art.clone()), tracks: list.tracks, keepable: true, shared_mix: list.mix, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if url.starts_with(APPLE_LIST) => {
@@ -4975,7 +4991,7 @@ impl App {
         // What a party plays is everyone's pick, not a list this listener started: its
         // songs count one by one.
         let party = along::following().is_some() || along::started();
-        let from = track.from.as_deref().filter(|_| !party).cloned();
+        let from = played_from(track, party);
         let (at, heard) = (now_secs(), jump::Heard { track: Track { from: None, ..track.clone() }, from });
         // (And the library's Recently played, by the same list.)
         arrange::note_play(heard.from.as_ref(), at);
@@ -5218,6 +5234,8 @@ impl App {
             Nav::Radio(c) => (Kind::Radio, with_art(c)),
             // (A release opened from a link is opened again by that link.)
             Nav::YouTube(url) if (page.label == "youtube" && page.keepable) || page.label == "album" => (Kind::YtList, own(url)),
+            // (A shared list: its songs played by its mix, see `transitions::list_id`.)
+            Nav::YouTube(url) if page.label == "shared list" && url.starts_with(SHARED_LIST) => (Kind::YtList, own(url)),
             _ => return None,
         };
         Some(jump::Source { kind, card })
@@ -5391,10 +5409,15 @@ impl App {
         let fetch = |songs: &[Track]| youtube::preload(jobs::Pri::Idle, songs.iter().filter(|t| youtube::is_track(&t.uri)).filter_map(|t| youtube::source_for(t, true)).collect());
         let mut undo = None;
         let done = match edit {
-            Edit::Create(name, with) => {
+            Edit::Create(name, with, mix) => {
                 fetch(&with);
                 let named = with.iter().any(|t| crate::resolve::is_named(&t.uri));
-                library::add(&library::create(&name).id, with);
+                let card = library::create(&name);
+                library::add(&card.id, with);
+                // (A shared list's mix, kept as the new playlist's own.)
+                if let Some(mix) = mix {
+                    crate::transitions::import_mix(&card.id, mix);
+                }
                 // (Songs known by name alone in it, from a page kept whole, are looked up.)
                 if named {
                     crate::resolve::wake();
@@ -6502,7 +6525,7 @@ impl App {
         }
         // `--new-playlist`: the dialog that names one, open, to look at.
         if crate::args::all().any(|a| a == "--new-playlist") {
-            self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), just_opened: true });
+            self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), mix: None, just_opened: true });
         }
         if crate::args::all().any(|a| a == "--no-lyrics") {
             self.show_lyrics = false;
@@ -7127,5 +7150,24 @@ mod soundcloud_late_tests {
         let views_code = &views_src[..views_src.find("#[cfg(test)]").unwrap()];
         assert!(!views_code.contains("Switching the version of"), "rematch start toast must stay removed");
         assert!(views_code.contains("Refreshing lyrics\\u{2026}"), "Refreshing lyrics toast must stay intact");
+    }
+}
+#[cfg(test)]
+mod shared_list_play_tests {
+    use super::*;
+
+    /// A shared list's songs play by its sharer's mix (see `transitions::list_id`), but
+    /// its link, which stops working, is never noted as a list to jump back in to.
+    #[test]
+    fn a_shared_list_plays_by_its_mix_but_is_never_jumped_back_in_to() {
+        let source = |id: &str, kind| Track { uri: "youtube:dQw4w9WgXcQ".into(), from: Some(std::sync::Arc::new(jump::Source { kind, card: Card { id: id.into(), ..Default::default() } })), ..Default::default() };
+        let shared = source(&format!("{SHARED_LIST}AbCdEfGh_-"), Kind::YtList);
+        assert!(played_from(&shared, false).is_none());
+        assert_eq!(crate::transitions::list_of(shared.from.as_deref()).as_deref(), Some("shared-list:AbCdEfGh_-"));
+        let own = source("own:1", Kind::Playlist);
+        assert_eq!(played_from(&own, false).map(|f| f.card.id).as_deref(), Some("own:1"));
+        assert!(played_from(&own, true).is_none(), "a party's song counts as itself");
+        // (Any other list from a link keeps no mix.)
+        assert_eq!(crate::transitions::list_id(Kind::YtList, "PLxyz"), None);
     }
 }

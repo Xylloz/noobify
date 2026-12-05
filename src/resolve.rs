@@ -369,6 +369,8 @@ pub fn replace(named: &str, found: &Track) {
                 *t = Track { added_at: t.added_at, from: None, ..found.clone() };
             }
         });
+        // (Its seams in the list's mix go with it: see `transitions`.)
+        crate::transitions::rekey_uri(&id, named, &found.uri);
     }
 }
 

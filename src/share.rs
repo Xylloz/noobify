@@ -92,17 +92,20 @@ pub struct ListShare {
 /// `tracks` under `title` as a list to share: none of the listener's own files, the
 /// rest each with where it plays from (when any noobify can find it there, see
 /// `link::linkable`; else its name alone), its title, artists and length; at most
-/// `MOST_SONGS` of them.
-pub fn list_share(title: &str, tracks: &[Track]) -> ListShare {
+/// `MOST_SONGS` of them; and how they hand over to each other where the list plays as
+/// a mix (`mix`, see `shared_mix`).
+pub fn list_share(title: &str, tracks: &[Track], mix: Option<&PlaylistMix>) -> ListShare {
     let title = crate::along::clean(title.trim_matches('"'), MOST);
     let mut songs = Vec::new();
     let mut skipped = 0;
     let mut hash = 0xcbf29ce484222325u64;
-    let mut mix = |s: &str| {
+    let mut hashed = |s: &str| {
         s.bytes().chain([0]).for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
     };
-    mix(&title);
-    for t in tracks {
+    hashed(&title);
+    // (Where each song sent is in the list: what the mix's seams go by.)
+    let mut kept_orig = Vec::new();
+    for (row, t) in tracks.iter().enumerate() {
         if own_file(&t.uri) {
             skipped += 1;
             continue;
@@ -118,17 +121,123 @@ pub fn list_share(title: &str, tracks: &[Track]) -> ListShare {
         }
         if crate::link::linkable(&t.uri) {
             song["u"] = t.uri.clone().into();
-            mix(&t.uri);
+            hashed(&t.uri);
         } else {
-            mix(&format!("{name}\u{1}{artists}"));
+            hashed(&format!("{name}\u{1}{artists}"));
         }
         if t.duration_ms > 0 {
             song["d"] = t.duration_ms.into();
         }
         songs.push(song);
+        kept_orig.push(row);
     }
     let kept = songs.len();
-    ListShare { body: serde_json::json!({ "title": title, "tracks": songs }), kept, skipped, key: format!("{hash:016x}") }
+    let mut body = serde_json::json!({ "title": title, "tracks": songs });
+    // (A list without a mix keeps the key it always had: its link is given again.)
+    if let Some(wire) = mix.and_then(|m| shared_mix(tracks, &kept_orig, m)) {
+        hashed(&format!("\u{2}mix{wire}"));
+        body["mix"] = wire;
+    }
+    ListShare { body, kept, skipped, key: format!("{hash:016x}") }
+}
+
+use crate::transitions::{DEFAULT_FADE_SECS, MAX_FADE_SECS, PlaylistMix, TransitionEdge, TransitionMode};
+
+/// How a list's songs hand over to each other, as it is shared: the list's own way
+/// (`mode`, `fade_secs`) and its seams made by hand, each by its place in the list as
+/// sent (`at`: the seam after that song). Never a song's uri, so never one of the
+/// listener's own files; and a seam only between two songs side by side in the list as
+/// played (none across a song left out). None while Mix is off, or with nothing to say.
+///
+/// A list played by Settings' crossfade ("Use global") is shared as it plays here: its
+/// way and length now, so a friend hears it as the sharer did.
+fn shared_mix(tracks: &[Track], kept_orig: &[usize], mix: &PlaylistMix) -> Option<serde_json::Value> {
+    if !mix.enabled {
+        return None;
+    }
+    let secs = |s: Option<u8>| s.filter(|&s| s > 0).unwrap_or(DEFAULT_FADE_SECS).min(MAX_FADE_SECS);
+    let way = match (mix.default_mode, mix.default_fade_secs.filter(|&s| s > 0)) {
+        // (A clean cut for the whole list is shared as its seams alone.)
+        (Some(TransitionMode::HardCut), _) => None,
+        (Some(mode), fade) => Some((mode, secs(fade))),
+        (None, Some(fade)) => Some((crate::player::crossfade_mode(), secs(Some(fade)))),
+        (None, None) => {
+            let ms = crate::player::crossfade_ms();
+            (ms > 0).then(|| (crate::player::crossfade_mode(), ((ms / 1000).clamp(1, MAX_FADE_SECS as u32)) as u8))
+        }
+    };
+    let uris: Vec<&str> = tracks.iter().map(|t| t.uri.as_str()).collect();
+    let mut edges = Vec::new();
+    for (at, pair) in kept_orig.windows(2).enumerate() {
+        let (from, to) = (pair[0], pair[1]);
+        if to != from + 1 {
+            continue;
+        }
+        let Some(e) = mix.edge(uris[from], uris[to], crate::transitions::slot_for(&uris, from)).cloned().map(TransitionEdge::sane).filter(TransitionEdge::acts) else {
+            continue;
+        };
+        let mut seam = serde_json::json!({ "at": at, "mode": e.mode.key(), "fade_secs": e.fade_secs });
+        if e.out_trim_ms > 0 {
+            seam["out_trim_ms"] = e.out_trim_ms.into();
+        }
+        if e.in_offset_ms > 0 {
+            seam["in_offset_ms"] = e.in_offset_ms.into();
+        }
+        edges.push(seam);
+    }
+    if way.is_none() && edges.is_empty() {
+        return None;
+    }
+    let mut wire = serde_json::json!({});
+    if let Some((mode, fade_secs)) = way {
+        wire["mode"] = mode.key().into();
+        wire["fade_secs"] = fade_secs.into();
+    }
+    if !edges.is_empty() {
+        wire["edges"] = edges.into();
+    }
+    Some(wire)
+}
+
+/// A shared list's mix (see `shared_mix`), as noobify reads anything from outside: only
+/// ways it knows, lengths within their limits, and seams only between two songs that
+/// opened side by side (`wire_to_opened`: where each song sent is among those opened,
+/// none for one left out). None with nothing left of it.
+fn opened_mix(raw: &serde_json::Value, wire_to_opened: &[Option<usize>], uris: &[&str]) -> Option<PlaylistMix> {
+    let known = |v: &serde_json::Value| v.as_str().and_then(|k| TransitionMode::ALL.into_iter().find(|m| m.key() == k));
+    let mut mix = PlaylistMix { enabled: true, ..Default::default() };
+    let mut seen = std::collections::HashSet::new();
+    if let Some(mode) = known(&raw["mode"]).filter(|m| *m != TransitionMode::HardCut) {
+        mix.default_mode = Some(mode);
+        mix.default_fade_secs = Some(raw["fade_secs"].as_u64().filter(|&s| s > 0).map_or(DEFAULT_FADE_SECS, |s| s.min(MAX_FADE_SECS as u64) as u8));
+    }
+    for e in raw["edges"].as_array().into_iter().flatten().take(MOST_SONGS) {
+        let (Some(at), Some(mode)) = (e["at"].as_u64().map(|a| a as usize), known(&e["mode"])) else {
+            continue;
+        };
+        let (Some(Some(from)), Some(Some(to))) = (wire_to_opened.get(at), wire_to_opened.get(at + 1)) else {
+            continue;
+        };
+        // (The same seam twice: the first.)
+        if *to != from + 1 || !seen.insert(*from) {
+            continue;
+        }
+        let ms = |v: &serde_json::Value| v.as_u64().unwrap_or(0).min(crate::transitions::MAX_TRIM_MS as u64) as u32;
+        let edge = TransitionEdge {
+            from_uri: uris[*from].to_owned(),
+            to_uri: uris[*to].to_owned(),
+            from_slot: crate::transitions::slot_for(uris, *from),
+            mode,
+            fade_secs: e["fade_secs"].as_u64().unwrap_or(0).min(MAX_FADE_SECS as u64) as u8,
+            out_trim_ms: ms(&e["out_trim_ms"]),
+            in_offset_ms: ms(&e["in_offset_ms"]),
+        }
+        .sane();
+        if edge.acts() {
+            mix.edges.push(edge);
+        }
+    }
+    mix.custom().then_some(mix)
 }
 
 /// A list's link as shared from this PC: what it is, when it stops working, and the
@@ -225,8 +334,8 @@ pub enum Shared {
 /// while it still works (for the time it was shared for), or a new one from the relay.
 /// Blocks: call from a worker thread. Goes through the one web client (see `http`), so
 /// it is refused while working offline and in sealed runs.
-pub fn share_list(title: &str, tracks: &[Track], expiry: Expiry) -> Result<Shared, String> {
-    let mut list = list_share(title, tracks);
+pub fn share_list(title: &str, tracks: &[Track], mix: Option<&PlaylistMix>, expiry: Expiry) -> Result<Shared, String> {
+    let mut list = list_share(title, tracks, mix);
     if list.kept == 0 {
         return Ok(if list.skipped > 0 { Shared::OnlyOwn } else { Shared::Empty });
     }
@@ -377,6 +486,9 @@ pub struct Opened {
     pub by: String,
     pub tracks: Vec<Track>,
     pub unplayable: usize,
+    /// How its songs hand over to each other, as its sharer played it (none: as this
+    /// listener's Settings say).
+    pub mix: Option<PlaylistMix>,
 }
 
 /// The list at `id`, from the relay. Blocks: call from a worker thread.
@@ -405,7 +517,10 @@ pub fn opened(list: &serde_json::Value) -> Opened {
     let text = |v: &serde_json::Value| crate::along::clean(v.as_str().unwrap_or_default(), MOST);
     let mut tracks = Vec::new();
     let mut unplayable = 0;
+    // (Where each song sent opened, if it did: what the mix's seams go by.)
+    let mut wire_to_opened = Vec::new();
     for t in list["tracks"].as_array().into_iter().flatten().take(MOST_SONGS) {
+        wire_to_opened.push(None);
         let uri = t["u"].as_str().unwrap_or_default();
         let name = text(&t["t"]);
         if name.is_empty() {
@@ -419,14 +534,18 @@ pub fn opened(list: &serde_json::Value) -> Opened {
                 unplayable += 1;
             } else {
                 let song = crate::resolve::ImpSong { name, artist: artists, dur_ms: duration_ms, ..Default::default() };
+                *wire_to_opened.last_mut().unwrap() = Some(tracks.len());
                 tracks.push(crate::resolve::track_for(&song));
             }
             continue;
         }
         let art = uri.strip_prefix("youtube:").map(|id| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+        *wire_to_opened.last_mut().unwrap() = Some(tracks.len());
         tracks.push(Track { uri: uri.to_owned(), name, artists, duration_ms, art, ..Default::default() });
     }
-    Opened { title: text(&list["title"]), by: crate::along::clean(list["by"].as_str().unwrap_or_default(), 64), tracks, unplayable }
+    let uris: Vec<&str> = tracks.iter().map(|t| t.uri.as_str()).collect();
+    let mix = list.get("mix").filter(|m| m.is_object()).and_then(|m| opened_mix(m, &wire_to_opened, &uris));
+    Opened { title: text(&list["title"]), by: crate::along::clean(list["by"].as_str().unwrap_or_default(), 64), tracks, unplayable, mix }
 }
 
 #[cfg(test)]
@@ -489,7 +608,7 @@ mod tests {
             track("spotify:local:Me:Album:Song:200", "Song", "Me"),
             track("discogs:9", "A record", "Someone"),
         ];
-        let list = list_share("\"Friday\"", &tracks);
+        let list = list_share("\"Friday\"", &tracks, None);
         assert_eq!((list.kept, list.skipped), (2, 3));
         let text = list.body.to_string();
         assert!(!text.contains("demo") && !text.contains("C:/") && !text.contains("local"), "{text}");
@@ -498,14 +617,14 @@ mod tests {
         // (One no noobify can find by its uri goes by its name alone.)
         assert!(list.body["tracks"][1].get("u").is_none() && list.body["tracks"][1]["t"] == "A record");
         // Nothing but the listener's own: nothing to send.
-        let only = list_share("Mine", &tracks[1..4]);
+        let only = list_share("Mine", &tracks[1..4], None);
         assert_eq!((only.kept, only.skipped), (0, 3));
     }
 
     #[test]
     fn the_same_list_has_the_same_key_and_any_change_another() {
         let a = [track("youtube:dQw4w9WgXcQ", "Never", "Rick"), track("deezer:487484152", "Song", "X")];
-        let key = |title: &str, t: &[Track]| list_share(title, t).key;
+        let key = |title: &str, t: &[Track]| list_share(title, t, None).key;
         assert_eq!(key("Friday", &a), key("Friday", &a));
         // (A file of the listener's own isn't in what is shared, so it doesn't change it.)
         let with_own = [a[0].clone(), track("local:abc", "Mine", "Me"), a[1].clone()];
@@ -574,10 +693,10 @@ mod tests {
         crate::net::offline_here();
         let title = format!("Offline {}", crate::now_secs());
         let songs = [track("youtube:dQw4w9WgXcQ", "Never", "Rick")];
-        let shared = share_list(&title, &songs, Expiry::Day);
+        let shared = share_list(&title, &songs, None, Expiry::Day);
         assert!(shared.as_ref().is_err_and(|e| e.contains("offline")), "{shared:?}");
         assert!(open_list("AbCdEfGh_-").is_err());
-        let key = list_share(&title, &songs).key;
+        let key = list_share(&title, &songs, None).key;
         remember(&key, &link("AbCdEfGh_-", crate::now_secs() + 3_600), crate::now_secs());
         assert!(delete_list(&key).is_err_and(|e| e.contains("offline")));
         // (Not deleted there, so still known here.)
@@ -617,7 +736,7 @@ mod tests {
     const HTML: &str = "text/html";
 
     fn sent(status: u16, kind: &'static str, body: &'static str) -> Result<Link, String> {
-        let list = list_share("Friday", &[track("youtube:dQw4w9WgXcQ", "Never", "Rick")]);
+        let list = list_share("Friday", &[track("youtube:dQw4w9WgXcQ", "Never", "Rick")], None);
         send_to(&answering(status, kind, body), &list.body, crate::now_secs(), Expiry::Day)
     }
 
@@ -756,6 +875,139 @@ mod tests {
         assert_eq!(o.unplayable, 1, "only the one with nothing to match it by");
         // (It plays as a record does: matched on YouTube by its name.)
         assert!(crate::youtube::source_for(&o.tracks[1], false).is_some());
+    }
+
+    fn seam(from: &str, to: &str, mode: TransitionMode, secs: u8) -> TransitionEdge {
+        TransitionEdge { from_uri: from.into(), to_uri: to.into(), mode, fade_secs: secs, ..Default::default() }
+    }
+
+    fn on(mode: Option<TransitionMode>, secs: Option<u8>, edges: Vec<TransitionEdge>) -> PlaylistMix {
+        PlaylistMix { enabled: true, default_mode: mode, default_fade_secs: secs, edges }
+    }
+
+    fn crossfade_here(secs: u8) {
+        crate::player::CROSSFADE_HERE.with(|c| c.set(Some(secs)));
+    }
+
+    const A: &str = "youtube:aaaaaaaaaaa";
+    const B: &str = "youtube:bbbbbbbbbbb";
+    const C: &str = "youtube:ccccccccccc";
+    const D: &str = "youtube:ddddddddddd";
+
+    fn four() -> Vec<Track> {
+        [A, B, C, D].iter().map(|u| track(u, &u[8..], "Someone")).collect()
+    }
+
+    /// A list played as a mix is shared with it, by place, never by uri: its own way,
+    /// its seams, or both; Mix off, or nothing to say, none at all.
+    #[test]
+    fn a_list_is_shared_with_its_mix() {
+        let t = four();
+        let both = on(Some(TransitionMode::BassSwap), Some(6), vec![TransitionEdge { out_trim_ms: 4000, in_offset_ms: 2000, ..seam(A, B, TransitionMode::Rise, 8) }, seam(C, D, TransitionMode::HardCut, 0), seam(B, C, TransitionMode::Fade, 0)]);
+        let sent = list_share("Friday", &t, Some(&both)).body;
+        assert_eq!(sent["mix"], serde_json::json!({ "mode": "bass_swap", "fade_secs": 6, "edges": [
+            { "at": 0, "mode": "rise", "fade_secs": 8, "out_trim_ms": 4000, "in_offset_ms": 2000 },
+            { "at": 2, "mode": "hard_cut", "fade_secs": 0 },
+        ] }), "a seam that does nothing isn't sent");
+        assert!(!sent["mix"].to_string().contains("youtube:"), "no uri in a mix");
+        // The list's own way alone (no length kept: its usual), and its seams alone.
+        assert_eq!(list_share("Friday", &t, Some(&on(Some(TransitionMode::Overlap), None, vec![]))).body["mix"], serde_json::json!({ "mode": "overlap", "fade_secs": DEFAULT_FADE_SECS }));
+        assert_eq!(list_share("Friday", &t, Some(&on(Some(TransitionMode::Rise), Some(99), vec![]))).body["mix"]["fade_secs"], MAX_FADE_SECS);
+        let cut = on(Some(TransitionMode::HardCut), None, vec![seam(B, C, TransitionMode::Overlap, 3)]);
+        assert_eq!(list_share("Friday", &t, Some(&cut)).body["mix"], serde_json::json!({ "edges": [{ "at": 1, "mode": "overlap", "fade_secs": 3 }] }));
+        // Nothing to say: no mix sent.
+        assert!(list_share("Friday", &t, Some(&on(Some(TransitionMode::HardCut), None, vec![]))).body.get("mix").is_none());
+        assert!(list_share("Friday", &t, Some(&PlaylistMix { enabled: false, ..both.clone() })).body.get("mix").is_none(), "Mix off");
+        assert!(list_share("Friday", &t, None).body.get("mix").is_none());
+    }
+
+    /// "Use global": shared as it plays here, Settings' crossfade's way and length now,
+    /// so a friend whose crossfade is off hears it as the sharer did; with crossfade off,
+    /// only its seams.
+    #[test]
+    fn a_list_played_by_settings_crossfade_is_shared_as_it_plays() {
+        let t = four();
+        let global = on(None, None, vec![]);
+        crossfade_here(8);
+        let sent = &list_share("Friday", &t, Some(&global)).body["mix"];
+        assert_eq!(sent["fade_secs"], 8);
+        assert!(crate::player::CROSSFADE_MODES.iter().any(|m| sent["mode"] == m.key()), "{sent}");
+        crossfade_here(0);
+        assert!(list_share("Friday", &t, Some(&global)).body.get("mix").is_none(), "crossfade off, no seams: no mix");
+        let seams = on(None, None, vec![seam(A, B, TransitionMode::Rise, 4)]);
+        assert_eq!(list_share("Friday", &t, Some(&seams)).body["mix"], serde_json::json!({ "edges": [{ "at": 0, "mode": "rise", "fade_secs": 4 }] }));
+        // (A length kept with no way: Settings' way, for that long.)
+        let long = &list_share("Friday", &t, Some(&on(None, Some(3), vec![]))).body["mix"];
+        assert_eq!(long["fade_secs"], 3);
+    }
+
+    /// A file of the listener's own left out: the seams either side of it go with it
+    /// (two songs no longer side by side are never joined), the rest move up.
+    #[test]
+    fn a_mix_is_shared_without_seams_by_ones_own_files() {
+        let t = [track(A, "a", "X"), track("local:C:/Users/me/Music/Demo.mp3", "My demo", "Me"), track(B, "b", "X"), track(C, "c", "X"), track(D, "", "X")];
+        let m = on(None, None, vec![
+            seam(A, "local:C:/Users/me/Music/Demo.mp3", TransitionMode::Rise, 4),
+            seam("local:C:/Users/me/Music/Demo.mp3", B, TransitionMode::Rise, 4),
+            seam(A, B, TransitionMode::Overlap, 4),
+            seam(B, C, TransitionMode::HardCut, 0),
+            seam(C, D, TransitionMode::Fade, 5),
+        ]);
+        crossfade_here(0);
+        let sent = list_share("Friday", &t, Some(&m)).body;
+        assert_eq!(sent["mix"], serde_json::json!({ "edges": [{ "at": 1, "mode": "hard_cut", "fade_secs": 0 }] }), "{sent}");
+        assert!(!sent.to_string().contains("local") && !sent.to_string().contains("Demo"));
+    }
+
+    /// Mix on or off, or a seam changed, is another list to share: not the link before.
+    #[test]
+    fn a_mix_changed_is_another_link() {
+        let t = four();
+        let key = |m: Option<&PlaylistMix>| list_share("Friday", &t, m).key;
+        let m = on(Some(TransitionMode::BassSwap), Some(6), vec![seam(A, B, TransitionMode::Rise, 8)]);
+        assert_eq!(key(None), key(Some(&PlaylistMix { enabled: false, ..m.clone() })), "Mix off: the link it always had");
+        assert_eq!(key(Some(&m)), key(Some(&m.clone())));
+        assert_ne!(key(None), key(Some(&m)));
+        assert_ne!(key(Some(&m)), key(Some(&on(Some(TransitionMode::BassSwap), Some(6), vec![seam(A, B, TransitionMode::Rise, 9)]))));
+        assert_ne!(key(Some(&m)), key(Some(&on(Some(TransitionMode::Fade), Some(6), m.edges.clone()))));
+    }
+
+    /// A shared list's mix opens as it was played, between the same songs, and only
+    /// between two that opened side by side.
+    #[test]
+    fn a_mix_opens_as_it_was_shared() {
+        let t = four();
+        let m = on(Some(TransitionMode::Rise), Some(9), vec![TransitionEdge { out_trim_ms: 4000, ..seam(A, B, TransitionMode::BassSwap, 8) }, seam(C, D, TransitionMode::HardCut, 0)]);
+        let o = opened(&list_share("Friday", &t, Some(&m)).body);
+        assert_eq!(o.mix.as_ref(), Some(&m));
+        // A song that doesn't open (no artist to find it by): the seams either side go.
+        let list = serde_json::json!({ "title": "x", "tracks": [{ "u": A, "t": "a" }, { "t": "gone" }, { "u": B, "t": "b" }, { "u": C, "t": "c" }],
+            "mix": { "edges": [{ "at": 0, "mode": "rise", "fade_secs": 4 }, { "at": 1, "mode": "rise", "fade_secs": 4 }, { "at": 2, "mode": "overlap", "fade_secs": 3 }] } });
+        let o = opened(&list);
+        let mix = o.mix.unwrap();
+        assert_eq!((mix.default_mode, mix.edges.len()), (None, 1));
+        assert_eq!((mix.edges[0].from_uri.as_str(), mix.edges[0].to_uri.as_str(), mix.edges[0].mode), (B, C, TransitionMode::Overlap));
+        // The same song twice: each seam by its place.
+        let twice = [track(A, "a", "X"), track(B, "b", "X"), track(A, "a", "X"), track(C, "c", "X")];
+        let o = opened(&list_share("x", &twice, Some(&on(None, None, vec![TransitionEdge { from_slot: Some(2), ..seam(A, C, TransitionMode::Rise, 5) }]))).body);
+        assert_eq!(o.mix.unwrap().edges[0].from_slot, Some(2));
+    }
+
+    /// What a mix says from outside is read as noobify reads anything: ways it knows,
+    /// lengths within limits, and nothing at all from a list without one (as every list
+    /// shared before) or one it can't read.
+    #[test]
+    fn a_mix_from_outside_is_read_safely() {
+        let tracks = serde_json::json!([{ "u": A, "t": "a" }, { "u": B, "t": "b" }]);
+        let mix_of = |mix: serde_json::Value| opened(&serde_json::json!({ "title": "x", "tracks": tracks, "mix": mix })).mix;
+        assert_eq!(opened(&serde_json::json!({ "title": "x", "tracks": tracks })).mix, None);
+        for junk in [serde_json::json!([1]), serde_json::json!("fade"), serde_json::json!(null), serde_json::json!({}), serde_json::json!({ "mode": "spin_back", "fade_secs": 6 }), serde_json::json!({ "mode": "hard_cut" }), serde_json::json!({ "edges": [{ "at": 5, "mode": "fade", "fade_secs": 3 }, { "at": 0, "mode": "nope", "fade_secs": 3 }, { "at": -1, "mode": "fade", "fade_secs": 3 }, { "at": 0, "mode": "fade", "fade_secs": 0 }, 7] })] {
+            assert_eq!(mix_of(junk.clone()), None, "{junk}");
+        }
+        let m = mix_of(serde_json::json!({ "mode": "fade", "fade_secs": 200, "edges": [{ "at": 0, "mode": "hard_cut", "fade_secs": 9, "out_trim_ms": 99_999_999u64 }, { "at": 0, "mode": "rise", "fade_secs": 2 }] })).unwrap();
+        assert!(m.enabled);
+        assert_eq!((m.default_mode, m.default_fade_secs), (Some(TransitionMode::Fade), Some(MAX_FADE_SECS)));
+        assert_eq!(m.edges, [TransitionEdge { out_trim_ms: crate::transitions::MAX_TRIM_MS, ..seam(A, B, TransitionMode::HardCut, 0) }], "within limits, and the same seam once");
     }
 
     #[test]

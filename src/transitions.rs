@@ -188,6 +188,30 @@ impl PlaylistMix {
     pub fn custom(&self) -> bool {
         self.default_mode.is_some() || self.default_fade_secs.is_some() || !self.edges.is_empty()
     }
+
+    /// What it is, in a few words, as a shared list's page says it: "Mix · Bass Swap 6s",
+    /// "Mix · 3 custom seams", or both.
+    pub fn summary(&self) -> String {
+        let seams = self.edges.len();
+        let seams = (seams > 0).then(|| format!("{seams} custom seam{}", if seams == 1 { "" } else { "s" }));
+        let way = self.default_mode.map(|m| match m {
+            TransitionMode::HardCut => m.name().to_owned(),
+            _ => format!("{} {}s", m.name(), self.default_fade_secs.filter(|&s| s > 0).unwrap_or(DEFAULT_FADE_SECS).min(MAX_FADE_SECS)),
+        });
+        match (way, seams) {
+            (Some(way), Some(seams)) => format!("Mix \u{b7} {way} + {seams}"),
+            (Some(one), None) | (None, Some(one)) => format!("Mix \u{b7} {one}"),
+            (None, None) => "Mix".to_owned(),
+        }
+    }
+
+    /// Within what can be done: the list's own length as `set_default` keeps it, and
+    /// only seams that do something, each kept to its limits.
+    fn sane(mut self) -> Self {
+        self.default_fade_secs = default_fade(self.default_mode, self.default_fade_secs);
+        self.edges = self.edges.into_iter().map(TransitionEdge::sane).filter(TransitionEdge::acts).collect();
+        self
+    }
 }
 
 /// Every list's mix, by the list's id (see `list_id`).
@@ -199,12 +223,18 @@ fn file() -> std::path::PathBuf {
 
 static MIXES: crate::store::Store<TransitionStore> = crate::store::Store::new(file, "your playlists' mixes");
 
+/// The mixes of lists opened but not kept (a shared list, by its `shared-list:<id>`),
+/// as their sharer played them: played by while open, never written anywhere.
+static EPHEMERAL: std::sync::LazyLock<std::sync::Mutex<TransitionStore>> = std::sync::LazyLock::new(Default::default);
+
 /// The id a list's mix is kept under, for the lists that keep one: a playlist (the
-/// listener's own, Spotify's, imported, a folder's) by its id, and the liked songs.
+/// listener's own, Spotify's, imported, a folder's) by its id, and the liked songs; and
+/// a shared list opened from its link (its mix only held, see `set_ephemeral`).
 pub fn list_id(kind: crate::Kind, card_id: &str) -> Option<String> {
     match kind {
         crate::Kind::Playlist if !card_id.is_empty() => Some(card_id.to_owned()),
         crate::Kind::Liked => Some("liked".to_owned()),
+        crate::Kind::YtList if card_id.starts_with(crate::SHARED_LIST) => Some(card_id.to_owned()),
         _ => None,
     }
 }
@@ -214,20 +244,72 @@ pub fn list_of(from: Option<&crate::jump::Source>) -> Option<String> {
     from.and_then(|f| list_id(f.kind, &f.card.id))
 }
 
+/// The list's mix: as kept, else as held for a list opened but not kept (see
+/// `set_ephemeral`); none if neither.
+fn find(list: &str) -> Option<PlaylistMix> {
+    MIXES.read(|all| all.get(list).cloned()).or_else(|| crate::lock(&*EPHEMERAL).get(list).cloned())
+}
+
 /// The list's mix as kept (off, nothing made, if none).
 pub fn mix(list: &str) -> PlaylistMix {
-    MIXES.read(|all| all.get(list).cloned().unwrap_or_default())
+    find(list).unwrap_or_default()
 }
 
 /// How the song `from` (at `slot`) hands over to `to` in the list (see `PlaylistMix::resolve`).
 pub fn resolve(list: &str, from: &str, to: &str, slot: Option<usize>) -> Option<TransitionEdge> {
-    MIXES.read(|all| all.get(list).and_then(|m| m.resolve(from, to, slot)))
+    find(list).and_then(|m| m.resolve(from, to, slot))
 }
 
 /// How `from` hands over to `to` in the list played shuffled (see
 /// `PlaylistMix::resolve_default`).
 pub fn resolve_default(list: &str, from: &str, to: &str) -> Option<TransitionEdge> {
-    MIXES.read(|all| all.get(list).and_then(|m| m.resolve_default(from, to)))
+    find(list).and_then(|m| m.resolve_default(from, to))
+}
+
+/// Holds `mix` for a list opened but not kept (a shared list), to play by while it is
+/// open; none forgets it. Never written: `transitions.json` and Home know nothing of it.
+pub fn set_ephemeral(list: &str, mix: Option<PlaylistMix>) {
+    let changed = {
+        let mut held = crate::lock(&*EPHEMERAL);
+        match mix {
+            Some(mix) => held.insert(list.to_owned(), mix.clone()).as_ref() != Some(&mix),
+            None => held.remove(list).is_some(),
+        }
+    };
+    if changed {
+        crate::player::mix_changed();
+    }
+}
+
+/// Keeps `mix` as the list's own (a shared list saved to the library): on, within what
+/// can be done, in place of anything kept for it before.
+pub fn import_mix(list: &str, mut mix: PlaylistMix) {
+    mix.enabled = true;
+    let mix = mix.sane();
+    change(list, |m| *m = mix);
+}
+
+/// The song `old` in the list is `new` now (one known by name, found): its seams go
+/// with it. One already made for the found song between the same two stays as it is.
+pub fn rekey_uri(list: &str, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    change(list, |m| {
+        let (moved, mut kept): (Vec<TransitionEdge>, Vec<TransitionEdge>) = m.edges.drain(..).partition(|e| e.from_uri == old || e.to_uri == old);
+        for mut e in moved {
+            if e.from_uri == old {
+                e.from_uri = new.to_owned();
+            }
+            if e.to_uri == old {
+                e.to_uri = new.to_owned();
+            }
+            if !kept.iter().any(|k| k.is(&e.from_uri, &e.to_uri, e.from_slot)) {
+                kept.push(e);
+            }
+        }
+        m.edges = kept;
+    });
 }
 
 /// Changes the list's mix, and tells the player (the song playing may be at a seam
@@ -467,5 +549,94 @@ mod tests {
         assert_eq!(list_id(crate::Kind::Liked, "whatever").as_deref(), Some("liked"));
         assert_eq!(list_id(crate::Kind::Album, "x"), None);
         assert_eq!(list_id(crate::Kind::Playlist, ""), None);
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    fn edge(from: &str, to: &str, mode: TransitionMode, secs: u8) -> TransitionEdge {
+        TransitionEdge { from_uri: from.into(), to_uri: to.into(), mode, fade_secs: secs, ..Default::default() }
+    }
+
+    /// A shared list's mix is played by while it's open (by its `shared-list:` id), and
+    /// written nowhere; a list's own kept mix comes first.
+    #[test]
+    fn a_shared_lists_mix_is_held_never_kept() {
+        crate::store::test_profile();
+        let list = format!("{}EphTest01", crate::SHARED_LIST);
+        assert_eq!(list_id(crate::Kind::YtList, &list).as_deref(), Some(list.as_str()));
+        let shared = PlaylistMix { enabled: true, default_mode: Some(TransitionMode::BassSwap), default_fade_secs: Some(6), edges: vec![edge("a", "b", TransitionMode::Rise, 8)] };
+        set_ephemeral(&list, Some(shared.clone()));
+        assert_eq!(mix(&list), shared);
+        assert_eq!(resolve(&list, "a", "b", None).unwrap().mode, TransitionMode::Rise);
+        assert_eq!(resolve(&list, "b", "c", None).unwrap().mode, TransitionMode::BassSwap);
+        assert_eq!(resolve_default(&list, "a", "b").unwrap().mode, TransitionMode::BassSwap);
+        assert!(!std::fs::read_to_string(file()).unwrap_or_default().contains(&list), "never written");
+        // (Kept, it plays by what is kept.)
+        set_enabled(&list, true);
+        set_edge(&list, edge("a", "b", TransitionMode::Overlap, 3));
+        assert_eq!(resolve(&list, "a", "b", None).unwrap().mode, TransitionMode::Overlap);
+        assert_eq!(resolve(&list, "b", "c", None), None, "the kept mix, not the held one");
+        clear(&list);
+        set_enabled(&list, false);
+        assert_eq!(resolve(&list, "a", "b", None).unwrap().mode, TransitionMode::Rise, "nothing kept: held again");
+        set_ephemeral(&list, None);
+        assert_eq!(mix(&list), PlaylistMix::default());
+    }
+
+    /// Saved, a shared list's mix is the new playlist's own: on, and within limits.
+    #[test]
+    fn a_mix_saved_is_kept_on_and_sane() {
+        crate::store::test_profile();
+        let list = "own:import-mix-test";
+        let raw = PlaylistMix {
+            enabled: false,
+            default_mode: Some(TransitionMode::HardCut),
+            default_fade_secs: Some(9),
+            edges: vec![edge("a", "b", TransitionMode::Fade, 40), edge("b", "c", TransitionMode::Fade, 0), edge("c", "d", TransitionMode::HardCut, 5)],
+        };
+        import_mix(list, raw);
+        let kept: TransitionStore = serde_json::from_str(&std::fs::read_to_string(file()).unwrap()).unwrap();
+        let kept = &kept[list];
+        assert!(kept.enabled);
+        assert_eq!((kept.default_mode, kept.default_fade_secs), (Some(TransitionMode::HardCut), None));
+        assert_eq!(kept.edges.iter().map(|e| (e.from_uri.as_str(), e.fade_secs)).collect::<Vec<_>>(), [("a", MAX_FADE_SECS), ("c", 0)], "only seams that do something, within limits");
+        clear(list);
+        set_enabled(list, false);
+    }
+
+    /// A song known by name, found, takes its seams with it; one already made for the
+    /// found song stays as it was.
+    #[test]
+    fn seams_follow_a_song_found_by_name() {
+        crate::store::test_profile();
+        let list = "own:rekey-test";
+        set_enabled(list, true);
+        set_edge(list, edge("named:x", "b", TransitionMode::Rise, 4));
+        set_edge(list, edge("a", "named:x", TransitionMode::Overlap, 5));
+        set_edge(list, edge("youtube:x", "b", TransitionMode::Fade, 9));
+        rekey_uri(list, "named:x", "youtube:x");
+        let m = mix(list);
+        assert!(m.edges.iter().all(|e| e.from_uri != "named:x" && e.to_uri != "named:x"));
+        assert_eq!(m.edge("a", "youtube:x", None).unwrap().mode, TransitionMode::Overlap);
+        assert_eq!(m.edge("youtube:x", "b", None).unwrap().mode, TransitionMode::Fade, "the found song's own seam kept");
+        assert_eq!(m.edges.len(), 2);
+        rekey_uri("own:no-such-list", "named:x", "youtube:x");
+        assert_eq!(mix("own:no-such-list"), PlaylistMix::default());
+        clear(list);
+        set_enabled(list, false);
+    }
+
+    #[test]
+    fn a_mix_says_what_it_is() {
+        let mut m = PlaylistMix { enabled: true, default_mode: Some(TransitionMode::BassSwap), default_fade_secs: Some(6), ..Default::default() };
+        assert_eq!(m.summary(), "Mix \u{b7} Bass Swap 6s");
+        m.edges = vec![edge("a", "b", TransitionMode::Rise, 4); 3];
+        assert_eq!(m.summary(), "Mix \u{b7} Bass Swap 6s + 3 custom seams");
+        m.default_mode = None;
+        m.edges.truncate(1);
+        assert_eq!(m.summary(), "Mix \u{b7} 1 custom seam");
     }
 }
