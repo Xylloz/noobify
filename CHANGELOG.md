@@ -6,6 +6,20 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.2
+
+Move your offline songs and cache to another drive, with clearer names for where songs are stored and where exported files go.
+
+### New
+- **Move offline & cache storage**: Settings → Library → Offline & cache storage → Move… puts your offline songs and cache on another drive. noobify checks there is enough free space first, copies and verifies every file before removing the original, and brings over any song that was in use a little later.
+
+### Improved
+- **Disconnected drives**: If the drive holding your offline songs is unplugged, downloads wait and noobify says why. It never quietly starts filling C: instead.
+- **Clearer storage names**: Settings → Library now lists Offline & cache storage and Exported song files (MP3/WAV) separately, and the Download free-space warning names the drive it is about.
+
+### Fixed
+- **Export folder**: Changing your export folder in Settings now applies to playlist exports too, clearing any older folder remembered for them, and saving a single song somewhere else no longer changes your Settings default.
+
 ## 0.5.1
 
 Send feedback from inside noobify, music video lyrics that stay lit through the whole song, and steadier video alignment.

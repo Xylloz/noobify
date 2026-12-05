@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.1-orange" alt="Version 0.5.1"></a>
+  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.2-orange" alt="Version 0.5.2"></a>
   <a href="https://noobify.xyz/download"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-B7410E?logo=rust" alt="Rust, 2024 edition">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
