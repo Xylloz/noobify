@@ -6,6 +6,14 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.3
+
+Crossfade: songs blend smoothly into the next, and Repeat One blends a song into itself.
+
+### New
+- **Crossfade**: Settings → Playback → Crossfade (Off to 12 s) fades each song out as the next fades in, at an even loudness all the way through, and the slider takes effect on the song playing. Songs of an album played in order stay gapless, and listening parties, music videos and songs that are short or not fully loaded yet play one after the other as before.
+- **Repeat One crossfade**: With Crossfade on and Repeat One, a song blends smoothly back into its own start, straight from the audio already on your computer with nothing fetched again.
+
 ## 0.5.2
 
 Move your offline songs and cache to another drive, with clearer names for where songs are stored and where exported files go.
