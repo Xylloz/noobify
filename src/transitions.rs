@@ -153,7 +153,8 @@ impl PlaylistMix {
             return None;
         }
         let mode = self.default_mode.unwrap_or_default();
-        let fade_secs = self.default_fade_secs.unwrap_or(DEFAULT_FADE_SECS);
+        // (No length kept, or none at all, a blend's own: a cut keeps none.)
+        let fade_secs = self.default_fade_secs.filter(|&s| s > 0).unwrap_or(DEFAULT_FADE_SECS);
         Some(TransitionEdge { from_uri: from.to_owned(), to_uri: to.to_owned(), from_slot: None, mode, fade_secs, out_trim_ms: 0, in_offset_ms: 0 }.sane())
     }
 
@@ -239,8 +240,18 @@ pub fn set_enabled(list: &str, on: bool) {
 
 /// The list's own way between songs (none: Settings' crossfade).
 pub fn set_default(list: &str, mode: Option<TransitionMode>, fade_secs: Option<u8>) {
-    let fade_secs = fade_secs.map(|s| if mode == Some(TransitionMode::HardCut) { 0 } else { s.min(MAX_FADE_SECS) });
+    let fade_secs = default_fade(mode, fade_secs);
     change(list, |m| (m.default_mode, m.default_fade_secs) = (mode, fade_secs));
+}
+
+/// How long the list's own way blends, as kept: none for a hard cut (it has no blend,
+/// and a 0 kept would leave the next way picked blending for no time at all), nor for
+/// no length; else within `MAX_FADE_SECS`.
+fn default_fade(mode: Option<TransitionMode>, fade_secs: Option<u8>) -> Option<u8> {
+    if mode == Some(TransitionMode::HardCut) {
+        return None;
+    }
+    fade_secs.filter(|&s| s > 0).map(|s| s.min(MAX_FADE_SECS))
 }
 
 /// Keeps a seam made by hand, in place of any kept for the same two songs at the same slot.
@@ -322,6 +333,36 @@ mod tests {
         m.enabled = false;
         assert_eq!(m.resolve("a", "b", Some(0)), None);
         assert_eq!(m.resolve("b", "c", None), None);
+    }
+
+    /// The list's own way switched from a blend to a hard cut and on to another blend
+    /// blends for its usual length: the cut keeps no length of its own, and a 0 kept
+    /// before (by an older build) reads as none.
+    #[test]
+    fn a_hard_cut_between_blends_leaves_no_blend_of_no_length() {
+        use crate::player::{seam_plan, CrossfadeBars};
+        let mut m = PlaylistMix { enabled: true, ..Default::default() };
+        let pick = |m: &mut PlaylistMix, mode: TransitionMode| {
+            let secs = default_fade(Some(mode), m.default_fade_secs);
+            (m.default_mode, m.default_fade_secs) = (Some(mode), secs);
+        };
+        pick(&mut m, TransitionMode::BassSwap);
+        m.default_fade_secs = default_fade(Some(TransitionMode::BassSwap), Some(8));
+        assert_eq!(m.default_fade_secs, Some(8));
+        pick(&mut m, TransitionMode::HardCut);
+        assert_eq!(m.default_fade_secs, None);
+        assert_eq!(m.resolve("a", "b", None).unwrap().fade_secs, 0);
+        pick(&mut m, TransitionMode::Rise);
+        let own = m.resolve("a", "b", None).unwrap();
+        assert_eq!((own.mode, own.fade_secs), (TransitionMode::Rise, DEFAULT_FADE_SECS));
+        let plan = seam_plan(0, 200_000, 180_000, CrossfadeBars::default(), Some(&own)).expect("a blend, not nothing");
+        assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Rise, DEFAULT_FADE_SECS as u32 * 1000));
+        // (A 0 kept by an older build, under a blend: its usual length.)
+        m.default_fade_secs = Some(0);
+        assert_eq!(m.resolve("a", "b", None).unwrap().fade_secs, DEFAULT_FADE_SECS);
+        assert_eq!(default_fade(Some(TransitionMode::Rise), Some(0)), None);
+        assert_eq!(default_fade(Some(TransitionMode::Rise), Some(200)), Some(MAX_FADE_SECS));
+        assert_eq!(default_fade(None, Some(4)), Some(4));
     }
 
     /// Seams stay with their songs as songs are put in and moved, and a slot is only

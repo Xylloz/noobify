@@ -1457,7 +1457,9 @@ pub fn spotify_let_go() {
 /// started meanwhile, says so again as it loads its first song: see `youtube_source`.)
 impl Drop for Engine {
     fn drop(&mut self) {
-        // (Every sound let go of: no decoder outlives the player.)
+        // (Every sound let go of: no decoder outlives the player, and no seam tried out
+        // is left showing as playing.)
+        self.preview_stop(None);
         self.crossfade_cancel();
         self.yt = None;
         if self.session.is_some() {
@@ -8960,5 +8962,20 @@ mod mix_tests {
         }
         assert!(engine.preview.is_none());
         assert!(preview_state().note.is_some());
+    }
+
+    /// A player let go of (signed out, or another account) mid-preview: the seam tried
+    /// out is no longer said to be playing.
+    #[test]
+    fn a_player_let_go_of_leaves_no_preview_playing() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let _one = ONE_PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut engine, _tx, _lanes, _state) = tests::test_engine();
+        previewing(&mut engine, "mix-tests-drop");
+        assert_eq!(preview_state().stage, PreviewStage::PlayingA);
+        drop(engine);
+        let after = preview_state();
+        assert_eq!((after.stage, after.key.as_str(), after.note), (PreviewStage::Idle, "mix-tests-drop", None));
     }
 }

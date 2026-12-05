@@ -2090,7 +2090,7 @@ impl App {
                                 act = Some(Act::Download);
                             }
                             if let Some((list, m)) = &mix_now {
-                                let words = if m.custom() { "Mix {2022}" } else { "Mix" };
+                                let words = if m.custom() { "Mix \u{2022}" } else { "Mix" };
                                 let hint = if m.enabled { "Playing as a mix: each song hands over to the next as its seam says. Click to play it as usual" } else { "Play this list as a mix: choose how each song hands over to the next" };
                                 if chip_response(ui, words, m.enabled).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
                                     crate::transitions::set_enabled(list, !m.enabled);
@@ -11495,6 +11495,50 @@ fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
     });
 }
 
+/// The rows (`first..last`, of `n`) to draw of a table starting at `top`, a row each
+/// `pitch`, with the seam editor (`editor_h` tall) open under row `open`'s seam strip,
+/// for what is in view (`clip`, top to bottom). The row an open editor belongs to is
+/// drawn as long as any of its editor is in view, even with the row itself above it.
+fn rows_in_view(top: f32, pitch: f32, open: Option<usize>, editor_h: f32, clip: std::ops::RangeInclusive<f32>, n: usize) -> (usize, usize) {
+    // Which row is at `y` (in rows, from the first).
+    let row_at = |y: f32| {
+        let mut rel = y - top;
+        if let Some(o) = open.filter(|o| rel >= (o + 1) as f32 * pitch) {
+            rel = (rel - editor_h).max((o + 1) as f32 * pitch);
+        }
+        rel / pitch
+    };
+    let (clip_top, clip_bottom) = (*clip.start(), *clip.end());
+    let mut first = row_at(clip_top).floor().max(0.0) as usize;
+    if let Some(o) = open.filter(|&o| {
+        let ed_top = top + (o + 1) as f32 * pitch;
+        clip_top < ed_top + editor_h && clip_bottom > ed_top
+    }) {
+        first = first.min(o);
+    }
+    let last = (row_at(clip_bottom).ceil().max(0.0) as usize).min(n);
+    (first, last)
+}
+
+#[cfg(test)]
+#[test]
+fn an_open_seam_editor_stays_drawn_with_its_row_scrolled_above() {
+    // Rows 50 apart from y 100; the seam after row 3 open, its editor 300 tall.
+    let (top, pitch, editor_h, n) = (100.0, 50.0, 300.0, 20);
+    let ed_top = top + 4.0 * pitch;
+    // Scrolled 10 below where row 3's editor starts: row 3 (and its editor) still drawn.
+    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + 10.0..=ed_top + 410.0, n);
+    assert!(first <= 3 && 3 < last, "{first}..{last}");
+    // Its last pixel still in view: still drawn.
+    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h - 1.0..=ed_top + editor_h + 200.0, n);
+    assert!(first <= 3 && 3 < last, "{first}..{last}");
+    // The editor scrolled past: the rows under it only.
+    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h + 60.0..=ed_top + editor_h + 260.0, n);
+    assert_eq!((first, last), (5, 10));
+    // Nothing open: as ever.
+    assert_eq!(rows_in_view(top, pitch, None, 0.0, 225.0..=425.0, n), (2, 7));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&str>, animate: bool, thumbs: bool, info: &RowInfo, act: &mut Option<Act>, mut mix: Option<&mut MixRows>) {
     const HEADER: f32 = 26.0;
@@ -11515,15 +11559,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let top = area.top() + HEADER;
     // Where row `row` starts, and which row is at `y` (in rows, from the first).
     let row_y = |row: usize| top + row as f32 * pitch + if open.is_some_and(|o| row > o) { editor_h } else { 0.0 };
-    let row_at = |y: f32| {
-        let mut rel = y - top;
-        if let Some(o) = open.filter(|o| rel >= (o + 1) as f32 * pitch) {
-            rel = (rel - editor_h).max((o + 1) as f32 * pitch);
-        }
-        rel / pitch
-    };
-    let first = row_at(clip.top()).floor().max(0.0) as usize;
-    let last = (row_at(clip.bottom()).ceil().max(0.0) as usize).min(shown.len());
+    let (first, last) = rows_in_view(top, pitch, open, editor_h, clip.top()..=clip.bottom(), shown.len());
 
     // Column edges: number, title (with artist beneath), album, date added, the heart,
     // duration, and the ⋯ of everything else.
