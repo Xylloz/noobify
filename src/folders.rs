@@ -265,9 +265,9 @@ fn ms(m: &std::fs::Metadata) -> u64 {
 }
 
 /// The music files under `dir`, however deep, with their size and last change; each
-/// handed to `f`. Hidden and system folders are passed over, as is `skip` (where
-/// downloads go: those songs are in the library already, as the songs they are).
-fn files_under(dir: &Path, skip: Option<&Path>, f: &mut dyn FnMut(PathBuf, u64, u64)) {
+/// handed to `f`. Hidden and system folders are passed over, as are those in `skip`
+/// (see `skipped`).
+fn files_under(dir: &Path, skip: &[PathBuf], f: &mut dyn FnMut(PathBuf, u64, u64)) {
     let mut dirs = vec![dir.to_owned()];
     while let Some(d) = dirs.pop() {
         let Ok(read) = std::fs::read_dir(&d) else { continue };
@@ -277,7 +277,7 @@ fn files_under(dir: &Path, skip: Option<&Path>, f: &mut dyn FnMut(PathBuf, u64, 
             // (A link to a folder isn't followed: it could lead round in a circle.)
             if kind.is_dir() {
                 let name = item.file_name().to_string_lossy().into_owned();
-                if !local::passed_over(&name) && skip.is_none_or(|s| !same_folder(&p.to_string_lossy(), &s.to_string_lossy())) {
+                if !local::passed_over(&name) && !skip.iter().any(|s| same_folder(&p.to_string_lossy(), &s.to_string_lossy())) {
                     dirs.push(p);
                 }
             } else if kind.is_file() && local::takes(&p) {
@@ -291,7 +291,7 @@ fn files_under(dir: &Path, skip: Option<&Path>, f: &mut dyn FnMut(PathBuf, u64, 
 /// How many music files there are under `dir`, however deep.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
-    files_under(dir, None, &mut |_, _, _| n += 1);
+    files_under(dir, &[], &mut |_, _, _| n += 1);
     n
 }
 
@@ -336,7 +336,7 @@ impl Target {
 /// are handed to `add` (with the list's place) a batch at a time as they are read,
 /// and noted as brought; `seen` is left as the folders are now. `pace` slows the
 /// reading (for watching it fill in, in a test run). `progress` hears (read, to read).
-pub(crate) fn go_through(roots: &[PathBuf], skip: Option<&Path>, seen: &mut Seen, lists: &mut [Target], pace: Option<Duration>, progress: &(dyn Fn(usize, usize) + Sync), add: &mut dyn FnMut(usize, Vec<Track>)) -> Outcome {
+pub(crate) fn go_through(roots: &[PathBuf], skip: &[PathBuf], seen: &mut Seen, lists: &mut [Target], pace: Option<Duration>, progress: &(dyn Fn(usize, usize) + Sync), add: &mut dyn FnMut(usize, Vec<Track>)) -> Outcome {
     let mut out = Outcome::default();
     // What is in the folders now. A folder that isn't there just now (its drive
     // unplugged) keeps what it held, as it was.
@@ -552,13 +552,13 @@ fn once(ctx: &eframe::egui::Context) {
         let listed = id.as_ref().map(|id| crate::youtube::extras(id).into_iter().map(|t| t.uri).collect()).unwrap_or_default();
         Target { under: under.clone(), listed, brought: std::mem::take(brought) }
     }).collect();
-    let skip = crate::youtube::exports();
+    let skip = skipped();
     let progress = |read, to_read| {
         set_status(|s| (s.read, s.to_read) = (read, to_read));
         ctx.request_repaint();
     };
     let started = std::time::Instant::now();
-    let out = go_through(&roots, Some(&skip), &mut seen, &mut targets, pace(), &progress, &mut |n, songs| {
+    let out = go_through(&roots, &skip, &mut seen, &mut targets, pace(), &progress, &mut |n, songs| {
         let (under, id, _) = &mut lists[n];
         let id = match (under, id) {
             (_, Some(id)) => id.clone(),
@@ -699,9 +699,33 @@ fn watch_one(root: &str, round: u64) {
 #[cfg(not(windows))]
 fn watch_one(_root: &str, _round: u64) {}
 
+/// The folders a music folder's scan passes over: where songs are saved as files
+/// (those are in the library already, as the songs they are), and the song bank, which
+/// may have been put inside a music folder (its songs aren't music files of yours).
+fn skipped() -> Vec<PathBuf> {
+    vec![crate::youtube::exports(), crate::youtube::bank_dir()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scan_passes_over_the_song_bank() {
+        assert!(skipped().contains(&crate::youtube::bank_dir()));
+        let root = crate::store::test_run().join("scan-bank");
+        let bank = root.join("songbank");
+        std::fs::create_dir_all(&bank).unwrap();
+        std::fs::write(root.join("mine.mp3"), b"x").unwrap();
+        std::fs::write(bank.join("sp-1.mp3"), b"x").unwrap();
+        let mut found = Vec::new();
+        files_under(&root, &[bank.clone()], &mut |p, _, _| found.push(p));
+        assert_eq!(found, vec![root.join("mine.mp3")]);
+        // (Written another way, with its separator at the end, it is the same folder.)
+        let mut found = Vec::new();
+        files_under(&root, &[PathBuf::from(format!("{}\\", bank.display()))], &mut |p, _, _| found.push(p));
+        assert_eq!(found.len(), 1);
+    }
 
     /// A WAV of a moment's silence, tagged with a title and artist (RIFF INFO), and a
     /// few bytes of its own so no two are one song.
@@ -764,7 +788,7 @@ mod tests {
                 targets.push(Target { under: Some(root.clone()), listed: uris(list), brought: std::mem::take(brought) });
             }
             let mut added: Vec<Vec<Track>> = vec![Vec::new(); targets.len()];
-            let out = go_through(roots, None, &mut self.seen, &mut targets, None, &|_, _| {}, &mut |n, songs| added[n].extend(songs));
+            let out = go_through(roots, &[], &mut self.seen, &mut targets, None, &|_, _| {}, &mut |n, songs| added[n].extend(songs));
             for ((target, added), gone) in targets.into_iter().zip(added).zip(&out.gone) {
                 let (list, brought) = match &target.under {
                     None => (&mut self.list, &mut self.brought),

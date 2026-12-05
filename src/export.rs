@@ -104,10 +104,15 @@ impl Preflight {
 /// Default destination parent folder for portable playlist exports: uses the dedicated
 /// `config.export_dir` if set, otherwise falls back to `youtube::exports()`.
 pub fn default_export_dir() -> PathBuf {
-    if let Some(dir) = crate::config::load().export_dir.filter(|s| !s.trim().is_empty()) {
+    export_dir_of(&crate::config::load())
+}
+
+/// `default_export_dir`, for the settings `cfg`.
+fn export_dir_of(cfg: &crate::config::Config) -> PathBuf {
+    if let Some(dir) = cfg.export_dir.as_ref().filter(|s| !s.trim().is_empty()) {
         return PathBuf::from(dir);
     }
-    crate::youtube::exports()
+    crate::youtube::exports_of(cfg)
 }
 
 /// Rough byte size of one non-local track in `format`.
@@ -1316,6 +1321,23 @@ pub fn open_folder(dir: &Path) {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn one_folder_picked_in_settings_is_where_every_export_goes() {
+        let mut cfg = crate::config::Config { export_dir: Some(r"C:\Exports".into()), download_dir: r"C:\Old".into(), ..Default::default() };
+        assert_eq!(export_dir_of(&cfg), PathBuf::from(r"C:\Exports"));
+        cfg.export_to(std::path::Path::new(r"D:\Music"));
+        assert_eq!(cfg.export_dir, None, "a playlist export's own folder from before no longer wins");
+        assert_eq!(export_dir_of(&cfg), PathBuf::from(r"D:\Music"));
+        assert_eq!(crate::youtube::exports_of(&cfg), PathBuf::from(r"D:\Music"));
+        // A song saved somewhere else by hand doesn't take Settings' place...
+        cfg.seed_exports(std::path::Path::new(r"C:\Elsewhere"));
+        assert_eq!(cfg.download_dir, r"D:\Music");
+        // ...but gives one when none was picked.
+        let mut fresh = crate::config::Config::default();
+        fresh.seed_exports(std::path::Path::new(r"E:\Songs"));
+        assert_eq!(fresh.download_dir, r"E:\Songs");
+    }
     use std::sync::atomic::AtomicUsize;
 
     fn temp_dir(tag: &str) -> PathBuf {

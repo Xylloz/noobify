@@ -55,6 +55,12 @@ pub struct Config {
     /// The bank's size was picked in Settings (not left at the default): a bigger
     /// default later does not change it.
     pub bank_set: bool,
+    /// Where the song bank is kept (see `bank_place`); empty for the default,
+    /// `songbank` beside the settings. Only the bank moves: the profile stays put.
+    pub bank_dir: String,
+    /// A bank moved away from, with songs still in it that were in use when it moved:
+    /// they follow on the next look (see `bank_place::drain`). Empty once all came.
+    pub bank_from: String,
     /// When the song bank is full: 0 the least wanted songs make room, 1 everything but
     /// saved and liked songs goes.
     pub bank_full: u8,
@@ -140,7 +146,8 @@ pub struct Config {
     /// `folders`), as picked.
     #[serde(default)]
     pub folders: Vec<String>,
-    /// Where downloaded songs are saved; empty for a Noobify folder in Music.
+    /// Where "Download this song as a file" and playlist exports save; empty for a
+    /// Noobify folder in Music.
     pub download_dir: String,
     /// Where portable playlist folder exports are saved; `None` falls back to `download_dir`.
     #[serde(default)]
@@ -241,7 +248,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
     }
 }
 
@@ -258,6 +265,22 @@ pub enum Level {
 }
 
 impl Config {
+    /// Settings' folder for exported song files picked: single songs and playlist
+    /// exports both save there from now on (a playlist export's own folder from
+    /// before no longer wins over it).
+    pub fn export_to(&mut self, folder: &std::path::Path) {
+        self.download_dir = folder.display().to_string();
+        self.export_dir = None;
+    }
+
+    /// A song saved as a file in `folder`, picked in the Save dialog: it becomes the
+    /// default only while none was picked, never taking the place of Settings' choice.
+    pub fn seed_exports(&mut self, folder: &std::path::Path) {
+        if self.download_dir.trim().is_empty() {
+            self.download_dir = folder.display().to_string();
+        }
+    }
+
     /// The normalization picked, from `level_volume` and `level_loud`.
     pub fn level(&self) -> Level {
         match (self.level_volume, self.level_loud) {

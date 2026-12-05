@@ -3578,10 +3578,13 @@ impl App {
         let missing: Vec<&Track> = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).collect();
         let bytes: u64 = missing.iter().map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
         let (free, reserve) = (crate::bank::free(), crate::bank::reserve());
+        // The drive the songs are kept on, by name ("D:"), and whether it is connected.
+        let drive = crate::bank_place::drive_name(&crate::youtube::bank_dir());
+        let unplugged = crate::bank_place::trouble();
         // What the drive has left afterwards: fine, low (under twice the reserve, said
         // in the accent colour), or too little (under the reserve: not offered).
         let after = free.map(|f| f.saturating_sub(bytes));
-        let fits = after.is_none_or(|a| a >= reserve && free.unwrap_or(0) >= bytes);
+        let fits = unplugged.is_none() && after.is_none_or(|a| a >= reserve && free.unwrap_or(0) >= bytes);
         let low = after.is_some_and(|a| a < 2 * reserve);
         let small = missing.len() < 50 && bytes < 300_000_000 && !low;
         let (mut go, mut cancel) = (fits && small, false);
@@ -3597,14 +3600,17 @@ impl App {
                 ui.add(Label::new(RichText::new(format!("{songs}, about {}.", gb(bytes))).size(14.0)).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new(RichText::new("They stay on this PC and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.").size(12.5).color(p.dim)).wrap());
-                if let (Some(f), Some(a)) = (free, after) {
+                if let Some(why) = &unplugged {
+                    ui.add_space(4.0);
+                    ui.add(Label::new(RichText::new(why).size(12.5).color(theme::danger())).wrap());
+                } else if let (Some(f), Some(a)) = (free, after) {
                     ui.add_space(4.0);
                     let line = if !fits {
-                        format!("Not enough space. This drive has {} free, and noobify always leaves {} for Windows and your other files. Free up {} to download it all.", gb(f), gb(reserve), gb((bytes + reserve).saturating_sub(f)))
+                        format!("Not enough space. {drive} has {} free, and noobify always leaves {} for Windows and your other files. Free up {} to download it all.", gb(f), gb(reserve), gb((bytes + reserve).saturating_sub(f)))
                     } else if low {
-                        format!("Your drive is getting full: {} free now, {} left after this.", gb(f), gb(a))
+                        format!("{drive} is getting full: {} free now, {} left after this.", gb(f), gb(a))
                     } else {
-                        format!("{} free on this drive now, {} after.", gb(f), gb(a))
+                        format!("{drive} has {} free now, {} after.", gb(f), gb(a))
                     };
                     ui.add(Label::new(RichText::new(line).size(12.5).color(if fits && !low { p.dim } else { p.accent })).wrap());
                 }
@@ -3616,7 +3622,8 @@ impl App {
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    go = pill_enabled(ui, "Download", true, fits, "Keep these songs on this PC", "Not enough free space on this drive").clicked() && fits;
+                    let why_not = if unplugged.is_some() { "The drive your songs are kept on isn't connected" } else { "Not enough free space on this drive" };
+                    go = pill_enabled(ui, "Download", true, fits, "Keep these songs on this PC", why_not).clicked() && fits;
                     cancel |= pill(ui, "Cancel", false, "Close\tEsc");
                 });
             });
@@ -3963,6 +3970,7 @@ impl App {
                     (_, Some(Hold::Offline)) => ("\u{f1eb}", crate::downloads::hold_said(Hold::Offline, ""), p.accent),
                     (_, Some(Hold::Full)) => ("\u{f0a0}", crate::downloads::hold_said(Hold::Full, &gb(crate::bank::reserve())), theme::danger()),
                     (_, Some(Hold::Pacing)) => ("\u{f017}", crate::downloads::hold_said(Hold::Pacing, ""), p.accent2),
+                    (_, Some(Hold::NoDrive)) => ("\u{f0a0}", crate::downloads::hold_said(Hold::NoDrive, ""), theme::danger()),
                     (_, None) => (
                         "\u{f019}",
                         match crate::downloads::coming_in() {

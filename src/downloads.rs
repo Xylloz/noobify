@@ -78,6 +78,11 @@ pub fn failure(key: &str) -> Option<Failure> {
     failed(|all| all.get(key).cloned())
 }
 
+/// The bank moved (see `bank_place`): the notes are read afresh from where it is now.
+pub(crate) fn forget_failed() {
+    *FAILED.lock().unwrap() = None;
+}
+
 /// This song couldn't be had, for this reason.
 fn note_failure(key: &str, why: &str) {
     let now = crate::now_secs();
@@ -114,6 +119,9 @@ pub enum Hold {
     Pacing,
     /// The listener paused downloads (until they resume them, or noobify starts again).
     Paused,
+    /// The drive the songs were put on isn't connected (see `bank_place::ready`), or
+    /// they are being moved: nothing is saved anywhere else meanwhile.
+    NoDrive,
 }
 
 /// Downloads paused by the listener. For this run only: a pause forgotten about never
@@ -253,6 +261,7 @@ pub fn hold_said(hold: Hold, reserve: &str) -> String {
         Hold::Limited(minutes) => format!("Paused while YouTube is limiting noobify. Resumes by itself in about {}. Nothing is lost.", crate::limits::wait(minutes)),
         Hold::Pacing => "Taking a short breather so YouTube never minds. The next song comes in a moment.".to_owned(),
         Hold::Paused => "Paused by you. The songs here stay; the rest come in when you resume (or when noobify starts again).".to_owned(),
+        Hold::NoDrive => crate::bank_place::trouble().unwrap_or_else(|| "Waiting while your songs are moved. Resumes by itself once they're in their new place.".to_owned()),
     }
 }
 
@@ -503,7 +512,11 @@ fn run() {
         // (Only looked up when there is something to say it for.)
         let wanted = line(|l| !l.songs.is_empty());
         // What holds every download back, and what holds back only YouTube's.
-        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, None, crate::net::may(crate::net::Turn::Downloads), 0) } else { None };
+        let hold = if paused() {
+            Some(Hold::Paused)
+        } else if !crate::bank_place::ready() || crate::bank_place::moving() {
+            Some(Hold::NoDrive)
+        } else if wanted { gate(full, None, crate::net::may(crate::net::Turn::Downloads), 0) } else { None };
         let held = if wanted { gate(false, limited, true, youtube::asks_of(&["page", "audio", "video"], Duration::from_secs(600))) } else { None };
         // (Said once as the drive fills, not at every look.)
         if hold == Some(Hold::Full) && line(|l| l.hold) != Some(Hold::Full) {

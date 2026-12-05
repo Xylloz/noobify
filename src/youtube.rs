@@ -1284,7 +1284,7 @@ pub fn chapters(id: &str) -> Vec<(u32, String)> {
     };
     // A single chapter is just the whole video.
     let list = if list.len() < 2 { Vec::new() } else { list };
-    let _ = std::fs::create_dir_all(bank());
+    make_bank();
     let _ = crate::config::save(file, serde_json::to_string(&list).unwrap_or_default());
     list
 }
@@ -3018,9 +3018,18 @@ fn bank() -> std::path::PathBuf {
     // (The tests' own, never the profile's: they bring songs in.)
     #[cfg(test)]
     let bank = crate::store::test_run().join("bank");
+    // (Kept resolved, not read from the settings with every song: see `bank_place`.)
     #[cfg(not(test))]
-    let bank = config::dir().join("songbank");
+    let bank = crate::bank_place::current();
     bank
+}
+
+/// Makes the bank's folder, unless it is on a drive that isn't connected (see
+/// `bank_place::ready`): never made afresh somewhere else meanwhile.
+fn make_bank() {
+    if crate::bank_place::ready() {
+        let _ = std::fs::create_dir_all(bank());
+    }
 }
 
 pub(crate) fn bank_dir() -> std::path::PathBuf {
@@ -3060,6 +3069,12 @@ pub(crate) fn fetching_for_test(key: &str, on: bool) {
 /// A song taken out of the bank (see `bank::tidy`).
 pub(crate) fn forget_banked(key: &str) {
     banked(|set| set.remove(key));
+}
+
+/// The bank moved (see `bank_place`): what it holds is read afresh from where it is now.
+pub(crate) fn forget_all_banked() {
+    *BANKED.lock().unwrap() = None;
+    *TEMPS.lock().unwrap() = None;
 }
 
 /// Downloads in progress, by file name, so nothing is fetched twice at once.
@@ -3333,7 +3348,12 @@ pub fn banked_file(track: &Track) -> Option<std::path::PathBuf> {
 /// Where a download is offered to be saved: the folder picked last time, or else a
 /// Noobify folder in the user's Music.
 pub fn exports() -> std::path::PathBuf {
-    let picked = config::load().download_dir;
+    exports_of(&config::load())
+}
+
+/// `exports`, for the settings `cfg`.
+pub fn exports_of(cfg: &config::Config) -> std::path::PathBuf {
+    let picked = &cfg.download_dir;
     if !picked.is_empty() {
         return picked.into();
     }
@@ -3621,7 +3641,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     // The choice is the last line; one chosen before moves there.
     tried.retain(|id| *id != next);
     tried.push(next);
-    let _ = std::fs::create_dir_all(bank());
+    make_bank();
     crate::config::save(base.with_extension("pick"), tried.join("\n")).map_err(|e| e.to_string())?;
     CHOSEN.lock().unwrap().retain(|(k, _)| *k != key);
     // One that couldn't be downloaded may well come from this one: tried now.
@@ -4370,7 +4390,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
                 recheck(&key, query, *secs, &now);
             } else {
                 // Nothing to check: noted, so it is not asked again.
-                let _ = std::fs::create_dir_all(bank());
+                make_bank();
                 let _ = crate::config::save(&asked, &now);
             }
         }
@@ -4392,6 +4412,11 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         if size > 0 {
             return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default(), ..Default::default() });
         }
+    }
+    // The drive the bank was put on isn't connected: nothing is fetched into it (nor
+    // anywhere else instead) until it is back, and the player says so.
+    if let Some(why) = crate::bank_place::trouble() {
+        return Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });
     }
     let _ = std::fs::create_dir_all(bank());
     let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });

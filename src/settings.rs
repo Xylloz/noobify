@@ -570,8 +570,8 @@ static ROWS: [Entry; 50] = [
     e(Row::Import, Tab::Library, "Import", "Apple Music (Library.xml / privacy ZIP), CSV, M3U or Spotify ZIP. Or drop it anywhere.", "export itunes m3u8 json playlists listening history data takeout drag"),
     e(Row::Hidden, Tab::Library, "Hidden playlists", "Hidden here only; nothing changes on Spotify.", "hide unhide show again"),
     e(Row::NotInterested, Tab::Library, "Not interested", "Artists, songs and crates you've passed on. They're never suggested.", "blocked dislike take back recommendations"),
-    e(Row::Downloads, Tab::Library, "Downloads folder", "Where the songs you download go.", "save mp3 location directory path"),
-    e(Row::SongCache, Tab::Library, "Song cache", "Songs start instantly from here. Saved, liked and most played always stay.", "bank disk storage space size gb limit"),
+    e(Row::Downloads, Tab::Library, "Exported song files (MP3/WAV)", "Where 'Download this song as a file' and playlist exports save.", "save mp3 wav export downloads folder location directory path"),
+    e(Row::SongCache, Tab::Library, "Offline & cache storage", "Where downloaded, saved and liked songs are kept, to play instantly and offline.", "bank song cache disk drive storage space size gb limit move folder location offline"),
     e(Row::CacheFull, Tab::Library, "When the cache is full", "Make room drops the songs unplayed longest. Keep only saved keeps saved and liked.", "bank policy evict storage disk"),
     e(Row::ClearCache, Tab::Library, "Clear cached data", "Cached songs, or saved covers, lyrics and pages. Saved and liked songs stay.", "cache delete free space disk storage bank reset"),
     e(Row::Name, Tab::Connections, "Your name", "Shown in the corner, and to friends in a listening party.", "profile display nickname username"),
@@ -1812,12 +1812,14 @@ impl App {
         }
         if f.shows(Row::Downloads) {
             let folder = youtube::exports();
-            row(ui, entry(Row::Downloads).title, &format!("Songs you download go to {}.", folder.display()), |ui| {
+            let e = entry(Row::Downloads);
+            row(ui, e.title, &format!("{} Now: {}.", e.about, folder.display()), |ui| {
                 if chip(ui, "Change", false) {
                     let (start, ctx) = (folder.clone(), ctx.clone());
                     crate::pool::spawn(move || {
                         if let Some(picked) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
-                            config::update(|c| c.download_dir = picked.display().to_string());
+                            // (Playlist exports too: one folder for every export.)
+                            config::update(|c| c.export_to(&picked));
                             ctx.request_repaint();
                         }
                     });
@@ -1829,10 +1831,65 @@ impl App {
         }
     }
 
+    /// Where the song bank is kept (see `bank_place`): its folder, moving it to another
+    /// folder or drive, and back to the default. A drive it was put on that isn't
+    /// connected is said here, in so many words.
+    fn bank_place_row(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let dir = crate::youtube::bank_dir();
+        let moving = crate::bank_place::moving();
+        let trouble = crate::bank_place::trouble();
+        let said = crate::bank_place::said();
+        let about = if moving {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            said
+        } else if let Some(why) = &trouble {
+            why.clone()
+        } else if said.is_empty() {
+            format!("Kept in {}.", dir.display())
+        } else {
+            format!("Kept in {}. {said}", dir.display())
+        };
+        let custom = crate::bank_place::custom();
+        row(ui, entry(Row::SongCache).title, &about, |ui| {
+            if moving {
+                ui.label(RichText::new("Moving…").size(12.0).color(theme::pal().dim));
+                return;
+            }
+            // (In reading order whichever way the row is laid out.)
+            let mut all = vec![("Move…", false)];
+            if trouble.is_none() {
+                all.push(("Open", false));
+            }
+            if custom {
+                all.push(("Reset to default", false));
+            }
+            match chips(ui, &all).map(|i| all[i].0) {
+                Some("Move…") => {
+                    let start = dir.ancestors().find(|d| d.is_dir()).map(|d| d.to_owned()).unwrap_or_default();
+                    crate::pool::spawn(move || {
+                        let Some(picked) = rfd::FileDialog::new().set_title("Pick where to keep your songs").set_directory(&start).pick_folder() else { return };
+                        let _ = crate::bank_place::move_to(&crate::bank_place::nest(&picked));
+                        ctx.request_repaint();
+                    });
+                }
+                Some("Open") => reveal(&dir),
+                Some(_) => {
+                    crate::pool::spawn(move || {
+                        let _ = crate::bank_place::move_to(&crate::bank_place::default_dir());
+                        ctx.request_repaint();
+                    });
+                }
+                None => {}
+            }
+        });
+    }
+
     /// The song cache: how big, what goes when it is full, and clearing it.
     fn storage_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
         let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
         if f.shows(Row::SongCache) {
+            self.bank_place_row(ui);
             let held = crate::bank::held();
             let about = format!(
                 "{} songs, {}. Saved, liked and most played always stay ({}, {}).{}",
@@ -1841,11 +1898,11 @@ impl App {
                 held.kept,
                 size(held.kept_bytes),
                 match crate::bank::limit_for(cfg.bank_gb, held.bytes) {
-                    (room, true) => format!(" Your drive is nearly full, so it keeps to {} for now.", size(room)),
+                    (room, true) => format!(" {} is nearly full, so it keeps to {} for now.", crate::bank_place::drive_name(&crate::youtube::bank_dir()), size(room)),
                     _ => String::new(),
                 }
             );
-            row_wide(ui, entry(Row::SongCache).title, &about, |ui| {
+            row_wide(ui, "How much to keep", &about, |ui| {
                 const LIMITS: [u32; 4] = [1, 3, 10, 25];
                 let now = LIMITS.iter().position(|gb| *gb == cfg.bank_gb).unwrap_or(usize::MAX);
                 if let Some(i) = choice(ui, &["1 GB", "3 GB", "10 GB", "25 GB"], now) {

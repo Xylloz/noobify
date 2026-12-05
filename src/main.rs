@@ -25,6 +25,7 @@ mod export;
 #[cfg(test)]
 mod stress;
 mod bank;
+mod bank_place;
 mod jobs;
 mod downloads;
 mod procs;
@@ -5289,7 +5290,7 @@ impl App {
             // The ending is the kind's own, whatever was typed after the name.
             let typed = picked.file_name().and_then(|n| n.to_str()).unwrap_or(&name);
             let named = ["mp3", "wav", "opus", "m4a"].iter().find_map(|e| typed.to_lowercase().ends_with(&format!(".{e}")).then(|| typed[..typed.len() - e.len() - 1].to_owned())).unwrap_or_else(|| typed.to_owned());
-            config::update(|c| c.download_dir = folder.display().to_string());
+            config::update(|c| c.seed_exports(&folder));
             say(format!("Saving {} as {what}…", track.name));
             say(match youtube::export(&track, kind, &folder, Some(&named)) {
                 Ok(file) => {

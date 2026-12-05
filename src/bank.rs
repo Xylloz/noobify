@@ -143,22 +143,34 @@ pub fn again() {
 /// room, when it gives way to keep a few GB free for everything else (it never goes
 /// below 1 GB). `holds`: what it holds now. True when the drive set the limit.
 pub fn limit_for(gb: u32, holds: u64) -> (u64, bool) {
+    limit_in(gb, holds, &crate::youtube::bank_dir())
+}
+
+/// `limit_for`, for a bank in `dir`.
+fn limit_in(gb: u32, holds: u64, dir: &std::path::Path) -> (u64, bool) {
     const GB: u64 = 1_000_000_000;
     let set = gb.max(1) as u64 * GB;
-    match free_space(&crate::youtube::bank_dir()) {
+    match free_space(dir) {
         Some(free) => {
-            let room = (holds + free).saturating_sub(reserve()).max(GB);
+            let room = (holds + free).saturating_sub(reserve_in(dir)).max(GB);
             if room < set { (room, true) } else { (set, false) }
         }
         None => (set, false),
     }
 }
 
+/// The nearest folder of `dir` that is there (itself, or one it would be made in), to
+/// ask Windows about its drive: nothing is made to ask, so a drive unplugged stays so.
+#[cfg(windows)]
+fn there(dir: &std::path::Path) -> Option<&std::path::Path> {
+    dir.ancestors().find(|d| d.is_dir())
+}
+
 /// The space left for this program on the drive `dir` is on.
 #[cfg(windows)]
 fn free_space(dir: &std::path::Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
-    let _ = std::fs::create_dir_all(dir);
+    let dir = there(dir)?;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
     let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
@@ -174,6 +186,7 @@ fn free_space(_: &std::path::Path) -> Option<u64> {
 #[cfg(windows)]
 fn drive_size(dir: &std::path::Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
+    let dir = there(dir)?;
     let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
     let mut total = 0u64;
     let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), &mut total, std::ptr::null_mut()) };
@@ -191,6 +204,11 @@ pub fn start() {
     crate::pool::spawn(|| {
         let mut last = Instant::now();
         crate::jobs::wait_turn(crate::jobs::Pri::Idle);
+        if let Some(why) = crate::bank_place::trouble() {
+            crate::trace(&format!("song bank: not written to while its drive is away ({why})"));
+        }
+        // (Songs a move left behind, in use as it went: see `bank_place::follow`.)
+        crate::bank_place::follow();
         tidy();
         loop {
             std::thread::sleep(Duration::from_secs(20));
@@ -365,15 +383,24 @@ pub fn song_bytes(duration_ms: u32) -> u64 {
 
 /// Space left on the bank's drive, if Windows says.
 pub fn free() -> Option<u64> {
-    free_space(&crate::youtube::bank_dir())
+    free_in(&crate::youtube::bank_dir())
+}
+
+/// Space left on `dir`'s drive, if Windows says (none for a drive not connected).
+pub fn free_in(dir: &std::path::Path) -> Option<u64> {
+    free_space(dir)
 }
 
 /// What downloads leave free on the bank's drive for everything else: 5% of the
 /// drive, at least 5 GB and at most 20 (Windows itself starts warning about a drive
 /// at around a tenth left, and updates need several GB). A 256 GB drive keeps 12.8.
 pub fn reserve() -> u64 {
+    reserve_in(&crate::youtube::bank_dir())
+}
+
+fn reserve_in(dir: &std::path::Path) -> u64 {
     const GB: u64 = 1_000_000_000;
-    drive_size(&crate::youtube::bank_dir()).map_or(5 * GB, |size| (size / 20).clamp(5 * GB, 20 * GB))
+    drive_size(dir).map_or(5 * GB, |size| (size / 20).clamp(5 * GB, 20 * GB))
 }
 
 /// Whether a download stopped because the drive reached `reserve`, until shown.
@@ -388,6 +415,12 @@ pub(crate) fn key_for(uri: &str) -> Option<String> {
 /// Looks the bank over and lets go of what `plan` says, a download cut short, and the
 /// leftovers of songs no longer there.
 pub fn tidy() {
+    // (Never while it moves, nor while the drive it was put on isn't connected: there
+    // is nothing there to look at, and nothing must go for want of being seen.)
+    if crate::bank_place::moving() || !crate::bank_place::ready() {
+        return;
+    }
+    crate::bank_place::follow();
     // (Stand-ins left from a time YouTube limited noobify, once it no longer does.)
     crate::youtube::tidy_stand_ins();
     let cfg = config::load();
@@ -477,6 +510,29 @@ pub fn clear_unsaved() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_room_is_measured_where_the_bank_is() {
+        const GB: u64 = 1_000_000_000;
+        let here = crate::store::test_run().join("room").join("songbank");
+        // (A folder not made yet is measured on the drive it would be made on, and
+        // asking makes nothing.)
+        #[cfg(windows)]
+        {
+            assert!(free_in(&here).is_some());
+            assert!(!here.exists());
+            assert!(free().is_some(), "the bank's own drive");
+            let gone = std::path::Path::new(r"Q:\noobify-test-unplugged\songbank");
+            if !std::path::Path::new(r"Q:\").exists() {
+                assert_eq!(free_in(gone), None, "an unplugged drive has no room to give");
+                assert_eq!(limit_in(10, 0, gone), (10 * GB, false));
+                assert!(!gone.exists());
+            }
+            let (limit, by_drive) = limit_in(10_000, 0, &here);
+            assert!(by_drive && limit < 10_000 * GB, "a 10 TB limit gives way to the drive's own room");
+        }
+        let _ = (&here, GB);
+    }
 
     /// Every page downloaded on purpose keeps its songs, whatever its key looks like:
     /// the bank must read each page from the file it was kept in.
