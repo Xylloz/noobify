@@ -67,6 +67,11 @@ pub struct State {
     /// which video that is, and how long it is (ms, 0 if not known): see
     /// `video::voice`. The song then runs by the video's clock and to its length.
     voice: Option<(String, String, u32)>,
+    /// The song (by uri) whose sound plays here (not Spotify's stream), and how long
+    /// that audio really is (ms), read from its whole file (see `youtube::Event::Length`):
+    /// a file can run a few seconds longer or shorter than the catalogue says, and the
+    /// song runs to the end of what is heard.
+    audio_len: Option<(String, u32)>,
     /// The song (by uri), streamed by Spotify, playing in its place the bank's copy its
     /// music video was lined up with, as the record's sound under that video (see
     /// `video::copy_under_picture`).
@@ -163,12 +168,26 @@ impl State {
     }
 
     /// How long the song playing is, in ms (0 if not known): its video's length while
-    /// it plays the video's own sound.
+    /// it plays the video's own sound, else its audio's own as read from the file (see
+    /// `audio_len`), else the catalogue's.
     pub fn length_ms(&self) -> u32 {
-        match &self.voice {
-            Some((uri, _, ms)) if *ms > 0 && self.current().is_some_and(|t| t.uri == *uri) => *ms,
+        let on = |uri: &str| self.current().is_some_and(|t| t.uri == uri);
+        match (&self.voice, &self.audio_len) {
+            (Some((uri, _, ms)), _) if *ms > 0 && on(uri) => *ms,
+            (_, Some((uri, ms))) if *ms > 0 && on(uri) => *ms,
             _ => self.current().map_or(0, |t| t.duration_ms),
         }
+    }
+
+    /// The real length of the song `uri`'s audio playing here (ms), read from its file:
+    /// what the song runs to (see `length_ms`). A song whose length the catalogue
+    /// doesn't know takes it as its own too.
+    fn heard_length(&mut self, uri: &str, ms: u32) {
+        if ms == 0 {
+            return;
+        }
+        self.audio_len = Some((uri.to_owned(), ms));
+        self.queue.iter_mut().filter(|t| t.uri == uri && t.duration_ms == 0).for_each(|t| t.duration_ms = ms);
     }
 
     fn accrue_heard_at(&mut self, now: Instant) {
@@ -233,6 +252,8 @@ impl State {
             self.mine.remove(&t.uri);
         }
         self.index = Some(i);
+        // (The length read was the last song's.)
+        self.audio_len = None;
         self.ended = false;
         self.pos_ms = 0;
         self.pos_at = Instant::now();
@@ -2109,6 +2130,7 @@ impl PlayerHandle {
             mine: Default::default(),
             voice: None,
             copy: None,
+            audio_len: None,
             revoices: 0,
             smart: Default::default(),
             hints: Default::default(),
@@ -2347,6 +2369,7 @@ impl PlayerHandle {
     pub fn remove(&self, index: usize) {
         let (on, alone) = (autoplay_on(), alone());
         let removed = self.state.locked().remove(index, on, alone, &crate::dig::unwanted);
+        self.next_changed();
         if alone {
             if let Some(track) = removed {
                 crate::pool::spawn(move || crate::taste::record_queue_remove(&track));
@@ -2362,6 +2385,7 @@ impl PlayerHandle {
             let mut s = self.state.locked();
             s.shown(index, uri).and_then(|i| s.remove(i, on, alone, &crate::dig::unwanted))
         };
+        self.next_changed();
         if alone {
             if let Some(track) = removed {
                 crate::pool::spawn(move || crate::taste::record_queue_remove(&track));
@@ -2374,6 +2398,14 @@ impl PlayerHandle {
     pub fn remove_passed(&self, index: usize) {
         let (on, alone) = (autoplay_on(), alone());
         self.state.locked().remove(index, on, alone, &crate::dig::unwanted);
+        self.next_changed();
+    }
+
+    /// The songs to come changed (shuffle, repeat, the queue itself): the song playing
+    /// hands over to whichever comes next now, planned again at once (a blend got
+    /// ready for another let go of; see `Engine::crossfade_changed`).
+    fn next_changed(&self) {
+        let _ = self.tx.send(Cmd::MixChanged);
     }
 
     /// For the demo (`--shuffle`): shuffle on, or smart shuffle with `like` waiting
@@ -2410,12 +2442,14 @@ impl PlayerHandle {
             let _ = self.tx.send(Cmd::Picks(ask));
         }
         self.remember();
+        self.next_changed();
     }
 
     /// Repeat set (the repeat button and its key), and kept for next time.
     pub fn set_repeat(&self, repeat: Repeat) {
         self.state.locked().repeat = repeat;
         self.remember();
+        self.next_changed();
     }
 
     /// Keeps shuffle and repeat as they are now in the settings, for the next start.
@@ -2430,7 +2464,9 @@ impl PlayerHandle {
     /// Drops everything after the current song (see `State::clear_upcoming`). Gives
     /// what was dropped, in the order it would have played (for Undo).
     pub fn clear_upcoming(&self) -> Cleared {
-        self.state.locked().clear_upcoming()
+        let gone = self.state.locked().clear_upcoming();
+        self.next_changed();
+        gone
     }
 
     /// Puts cleared songs back after the song playing (Undo). Songs the player picked
@@ -2442,6 +2478,9 @@ impl PlayerHandle {
         if s.put_back(gone, &crate::dig::unwanted) {
             drop(s);
             self.load_chosen();
+        } else {
+            drop(s);
+            self.next_changed();
         }
     }
 
@@ -2449,6 +2488,7 @@ impl PlayerHandle {
     /// counted from the next song), as dragged in the queue.
     pub fn move_upcoming(&self, from: usize, to: usize) {
         self.state.locked().move_upcoming(from, to);
+        self.next_changed();
     }
 
     /// Adds several songs to the end of the queue, as the listener's own (see
@@ -2492,9 +2532,11 @@ impl PlayerHandle {
             }
             start |= s.queue_mine(t);
         }
+        drop(s);
         if start {
-            drop(s);
             self.load_chosen();
+        } else {
+            self.next_changed();
         }
     }
 
@@ -2522,6 +2564,8 @@ impl PlayerHandle {
         drop(s);
         if start {
             self.load_chosen();
+        } else {
+            self.next_changed();
         }
     }
 
@@ -2705,6 +2749,7 @@ impl PlayerHandle {
             s.index = None;
             s.mine.clear();
             s.voice = None;
+            s.audio_len = None;
             s.copy = None;
             s.fresh_run();
             (s.playing, s.loading, s.ended, s.failed, s.slow, s.error) = (false, false, false, false, None, None);
@@ -3638,7 +3683,7 @@ impl Engine {
                 self.staged = None;
             }
             youtube::Event::Ended | youtube::Event::Cut => self.staged = None,
-            youtube::Event::Playing(_) => {}
+            youtube::Event::Playing(_) | youtube::Event::Length(_) => {}
         }
     }
 
@@ -3711,6 +3756,8 @@ impl Engine {
         st.playback.crossfade_in(None, !s.playing);
         s.copy = (st.voice.is_none() && st.copy).then(|| st.uri.clone());
         s.voice = st.voice.map(|(id, ms)| (st.uri.clone(), id, ms));
+        // (Another sound, of its own length: read from it, or once it is.)
+        s.audio_len = Some((st.uri.clone(), st.playback.length_ms())).filter(|(_, ms)| *ms > 0);
         s.set_pos(st.at);
         drop(s);
         self.yt = Some((st.number, st.playback));
@@ -3832,6 +3879,7 @@ impl Engine {
             let copy = voice.is_none() && self.plays_copy(&track);
             let mut s = self.state.locked();
             s.voice = voice.as_ref().map(|(id, ms)| (track.uri.clone(), id.clone(), *ms));
+            s.audio_len = None;
             s.copy = copy.then(|| track.uri.clone());
         }
         let mut source = match voice {
@@ -3952,6 +4000,9 @@ impl Engine {
             // both are held where they are until played on.)
             let paused = !self.state.locked().playing || self.fading_yt.as_ref().is_some_and(|(_, p)| p.paused());
             st.playback.crossfade_in(Some(spec), paused);
+            // (Its length, read as it was got ready: the clock runs to it from the
+            // handover on, never to the catalogue's for a moment.)
+            self.state.locked().heard_length(&track.uri, st.playback.length_ms());
             self.yt = Some((st.number, st.playback));
             self.ahead(track);
             return;
@@ -4014,8 +4065,16 @@ impl Engine {
     /// Whether the song playing was queued from a playlist whose mix is on (see
     /// `transitions`): it may hand over to the next by it, crossfade or not.
     fn mixing(&self) -> bool {
-        let list = self.state.locked().current().and_then(|t| crate::transitions::list_of(t.from.as_deref()));
-        list.is_some_and(|l| crate::transitions::mix(&l).enabled)
+        let on = |t: &Track| crate::transitions::list_of(t.from.as_deref()).is_some_and(|l| crate::transitions::mix(&l).enabled);
+        // (A smart shuffle suggestion hands over to the list's next song by its mix too:
+        // see `seam_between`.)
+        let (cur, next) = {
+            let s = self.state.locked();
+            let Some(cur) = s.current().cloned() else { return false };
+            let next = if s.smart() && s.suggested(&cur.uri) { s.coming(1).into_iter().next() } else { None };
+            (cur, next)
+        };
+        on(&cur) || next.as_ref().is_some_and(on)
     }
 
     /// The crossfade was changed in Settings: the song playing blends into the next by
@@ -4024,6 +4083,19 @@ impl Engine {
     fn crossfade_changed(&mut self) {
         if crossfade_ms() == 0 && !self.mixing() {
             self.crossfade_staged = None;
+        }
+        // The song coming next changed (shuffle, repeat, the queue): the one got ready
+        // for the blend into the one before is let go of. (Not while a blend is begun,
+        // nor one with the room's, where the next song is the one already got ready.)
+        if self.crossfade_go.is_none() && self.party_arm.is_none() {
+            let next = {
+                let s = self.state.locked();
+                if s.repeat == Repeat::Track { s.current().map(|t| t.uri.clone()) } else { s.coming(1).into_iter().next().map(|t| t.uri) }
+            };
+            if self.crossfade_staged.as_ref().is_some_and(|st| next.as_deref() != Some(st.uri.as_str())) {
+                crate::trace("audio: the next song changed; the one got ready to blend in is let go of");
+                self.crossfade_staged = None;
+            }
         }
         self.crossfade_plan();
     }
@@ -4072,7 +4144,7 @@ impl Engine {
             playing.probe();
             return self.crossfade_after(500);
         }
-        let (cur, next, pos, voiced, shuffle, repeat, slot) = {
+        let (cur, next, pos, voiced, shuffle, repeat, slot, suggested) = {
             let s = self.state.locked();
             // (Paused: looked at again as it plays on.)
             if !s.playing || s.loading {
@@ -4083,7 +4155,9 @@ impl Engine {
             // (Not `position_ms`, which stops at the catalogue's length.)
             let pos = s.pos_ms.saturating_add(s.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32);
             let slot = s.index.and_then(|i| list_slot(&s.queue, i));
-            (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat, slot)
+            let smart = |t: &Track| s.smart() && s.suggested(&t.uri);
+            let suggested = (smart(&cur), next.as_ref().is_some_and(smart));
+            (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat, slot, suggested)
         };
         // Listening along, the room's host blends, and this player with it (see
         // `party_mix`). Hosting a party, the blend is planned that much sooner, for the
@@ -4091,7 +4165,7 @@ impl Engine {
         let party = crate::along::following().is_some();
         let hosting = !party && crate::along::started();
         // The seam made in the playlist both come from, if any (see `transitions`).
-        let seam = next.as_ref().and_then(|next| seam_between(&cur, next, slot, shuffle, repeat, party));
+        let seam = next.as_ref().and_then(|next| seam_between(&cur, next, slot, shuffle, repeat, party, suggested));
         let lead = seam.as_ref().map_or(cfg, |e| e.out_trim_ms + e.fade_secs as u32 * 1000);
         let early = if hosting { PARTY_MIX_LEAD_MS } else { 0 };
         let earliest = len.saturating_sub(lead + CROSSFADE_PRIME_MS + early);
@@ -4142,6 +4216,10 @@ impl Engine {
             crate::trace(&format!("audio: {} got ready to come in at {} ms, {:?} over {} ms", next.uri, plan.in_ms, plan.mode, plan.fade_ms));
             self.crossfade_staged = Some(CrossfadeStaged { number, playback, uri: next.uri.clone(), key, at: plan.in_ms, ready: false });
         }
+        // (Its real length read meanwhile, for the clock to run to from the handover.)
+        if let Some(st) = &self.crossfade_staged {
+            st.playback.probe();
+        }
         if pos < due {
             return self.crossfade_after(due - pos);
         }
@@ -4172,7 +4250,9 @@ impl Engine {
         let (Some(a), Some(b)) = (self.source_now(&ask.from).filter(here), self.source_now(&ask.to).filter(here)) else {
             return refuse("Download both songs to preview this seam.");
         };
-        let Some(plan) = preview_plan(&ask.edge, ask.from.duration_ms, ask.to.duration_ms) else {
+        // (As long as the files really are, as the seam is played: see `State::audio_len`.)
+        let (a_ms, b_ms) = preview_lengths(&ask.from, &ask.to, youtube::length_of);
+        let Some(plan) = preview_plan(&ask.edge, a_ms, b_ms) else {
             return refuse("This song's length isn't known yet.");
         };
         // (Paused as the listener would: played on, it goes on from where it was.)
@@ -4667,6 +4747,16 @@ impl Engine {
                         drop(s);
                         notify();
                     });
+                }
+            }
+            // The song's real length, read from its whole file: the song runs to it,
+            // seconds longer or shorter than the catalogue's though it may be.
+            youtube::Event::Length(ms) => {
+                let Some(uri) = s.current().map(|t| t.uri.clone()) else { return };
+                if ms > 0 {
+                    s.heard_length(&uri, ms);
+                    drop(s);
+                    (self.notify)();
                 }
             }
             youtube::Event::Paused(ms) => {
@@ -5654,19 +5744,33 @@ pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMod
 }
 
 /// The seam between the song playing and the next made in the playlist both were queued
-/// from (see `transitions`): only played straight through (not shuffled, nor on Repeat
-/// one), and never listening along in a party (`party`), where the room's host's own
-/// seams are made, the room told of each (see `along::PartyMixCue`).
+/// from (see `transitions`): played straight through, the seam made by hand or else the
+/// list's own way; shuffled, the list's own way only (seams made by hand are for two
+/// songs one after the other), also between the list's songs and smart shuffle's
+/// suggestions mixed in among them (`smart`: whether the song playing, and the next,
+/// is one). Never on Repeat one, nor listening along in a party (`party`), where the
+/// room's host's own seams are made, the room told of each (see `along::PartyMixCue`).
 /// `slot`: where the song playing is in the list (see `list_slot`).
-pub(crate) fn seam_between(cur: &Track, next: &Track, slot: Option<usize>, shuffle: bool, repeat: Repeat, party: bool) -> Option<crate::transitions::TransitionEdge> {
-    if shuffle || repeat == Repeat::Track || party {
+pub(crate) fn seam_between(cur: &Track, next: &Track, slot: Option<usize>, shuffle: bool, repeat: Repeat, party: bool, smart: (bool, bool)) -> Option<crate::transitions::TransitionEdge> {
+    use crate::transitions::list_of;
+    if repeat == Repeat::Track || party {
         return None;
     }
-    let list = crate::transitions::list_of(cur.from.as_deref())?;
-    if crate::transitions::list_of(next.from.as_deref()).as_deref() != Some(list.as_str()) {
-        return None;
+    let (from, to) = (list_of(cur.from.as_deref()), list_of(next.from.as_deref()));
+    if !shuffle {
+        let list = from?;
+        if to.as_deref() != Some(list.as_str()) {
+            return None;
+        }
+        return crate::transitions::resolve(&list, &cur.uri, &next.uri, slot);
     }
-    crate::transitions::resolve(&list, &cur.uri, &next.uri, slot)
+    let list = match (from, to) {
+        (Some(a), Some(b)) if a == b => a,
+        (Some(list), None) if smart.1 && next.from.is_none() => list,
+        (None, Some(list)) if smart.0 && cur.from.is_none() => list,
+        _ => return None,
+    };
+    crate::transitions::resolve_default(&list, &cur.uri, &next.uri)
 }
 
 /// Where the song at `index` of the queue is in the list it was queued from: how many
@@ -5743,6 +5847,14 @@ pub(crate) struct PreviewPlan {
     pub lead_ms: u32,
     pub spec: crate::output::TransitionSpec,
     pub in_ms: u32,
+}
+
+/// How long the two songs of a seam tried out are (ms): their audio's own length, as
+/// `length` reads it from the bank (what the seam is played by, see `State::audio_len`),
+/// else the catalogue's.
+pub(crate) fn preview_lengths(from: &Track, to: &Track, length: impl Fn(&Track) -> Option<u32>) -> (u32, u32) {
+    let of = |t: &Track| length(t).filter(|ms| *ms > 0).unwrap_or(t.duration_ms);
+    (of(from), of(to))
 }
 
 /// The preview of `edge` between songs `a_ms` and `b_ms` long, as the seam would be
@@ -5931,7 +6043,7 @@ mod tests {
         assert_eq!(due(0, Some(0), 700, false, 0), Due::Restage);
     }
 
-    fn state(n: usize) -> State {
+    pub(super) fn state(n: usize) -> State {
         State {
             queue: (0..n).map(|i| Track { uri: format!("t{i}"), ..Default::default() }).collect(),
             index: Some(0),
@@ -5954,6 +6066,7 @@ mod tests {
             mine: Default::default(),
             voice: None,
             copy: None,
+            audio_len: None,
             revoices: 0,
             smart: Default::default(),
             hints: Default::default(),
@@ -7674,6 +7787,78 @@ mod tests {
         s.back();
         assert_eq!(s.index, Some(0));
     }
+
+    /// A song's audio a few seconds longer than the catalogue says (#656: 3:17 of sound,
+    /// 3:11 in the catalogue) runs on the clock to its real end, and one shorter ends
+    /// where it does; a music video's own length still comes first; and the length
+    /// read is that song's alone, gone as the next starts.
+    #[test]
+    fn a_song_runs_to_its_real_length_not_the_catalogues() {
+        let mut s = state(3);
+        s.queue.iter_mut().for_each(|t| t.duration_ms = 191_000);
+        assert_eq!(s.length_ms(), 191_000);
+        s.heard_length("t0", 197_000);
+        assert_eq!(s.length_ms(), 197_000);
+        assert_eq!(s.queue[0].duration_ms, 191_000, "the catalogue's length is kept as it is");
+        s.pos_ms = 194_000;
+        assert_eq!(s.position_ms(), 194_000, "on past the catalogue's end");
+        s.pos_ms = 199_000;
+        assert_eq!(s.position_ms(), 197_000);
+        // Shorter than the catalogue says: over at its own end.
+        s.heard_length("t0", 185_000);
+        s.pos_ms = 190_000;
+        assert_eq!((s.length_ms(), s.position_ms()), (185_000, 185_000));
+        // The music video's own sound: its length, when known.
+        s.voice = Some(("t0".into(), "vid".into(), 210_000));
+        assert_eq!(s.length_ms(), 210_000);
+        s.voice = Some(("t0".into(), "vid".into(), 0));
+        assert_eq!(s.length_ms(), 185_000);
+        s.voice = None;
+        // Another song's length read is not this one's; none read, the catalogue's.
+        s.audio_len = Some(("t1".into(), 300_000));
+        assert_eq!(s.length_ms(), 191_000);
+        s.audio_len = None;
+        assert_eq!(s.length_ms(), 191_000);
+        // (Nothing read is nothing.)
+        s.heard_length("t0", 0);
+        assert!(s.audio_len.is_none());
+        // Moved on: the next song's catalogue length, until its own is read.
+        s.heard_length("t0", 197_000);
+        assert!(s.advance(false));
+        assert_eq!(s.current().unwrap().uri, "t1");
+        assert!(s.audio_len.is_none());
+        assert_eq!(s.length_ms(), 191_000);
+        s.heard_length("t1", 186_000);
+        s.select(2);
+        assert!(s.audio_len.is_none() && s.length_ms() == 191_000);
+        // A song the catalogue gave no length takes the one read.
+        s.queue[2].duration_ms = 0;
+        s.heard_length("t2", 205_000);
+        assert_eq!((s.queue[2].duration_ms, s.length_ms()), (205_000, 205_000));
+    }
+
+    /// The length read from the song's own audio is what the clock runs to, though the
+    /// catalogue knows one already; a sound let go of, or fading out, says nothing of
+    /// the song now playing.
+    #[test]
+    fn the_real_length_said_by_the_sound_playing_is_the_songs() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        state.locked().queue.iter_mut().for_each(|t| t.duration_ms = 191_000);
+        engine.yt = Some((8, youtube::Playback::idle_for_tests()));
+        engine.youtube_event(7, youtube::Event::Length(250_000));
+        assert!(state.locked().audio_len.is_none(), "a sound already let go of");
+        engine.fading_yt = Some((5, youtube::Playback::idle_for_tests()));
+        engine.youtube_event(5, youtube::Event::Length(100_000));
+        assert!(state.locked().audio_len.is_none(), "the song fading out");
+        engine.youtube_event(8, youtube::Event::Length(197_000));
+        assert_eq!(state.locked().audio_len, Some(("t0".to_owned(), 197_000)));
+        assert_eq!(state.locked().length_ms(), 197_000);
+        assert_eq!(state.locked().queue[0].duration_ms, 191_000);
+        engine.youtube_event(8, youtube::Event::Length(0));
+        assert_eq!(state.locked().length_ms(), 197_000);
+    }
 }
 
 /// Autoplay's steady ten (see `autoplay`), driven song by song with a clock and
@@ -7739,6 +7924,7 @@ mod steady_ten {
                 mine: Default::default(),
                 voice: None,
                 copy: None,
+                audio_len: None,
                 revoices: 0,
                 smart: Default::default(),
                 hints: Default::default(),
@@ -9146,16 +9332,16 @@ mod mix_tests {
         tr::set_edge(list, TransitionEdge { from_uri: "g1".into(), to_uri: "g2".into(), from_slot: None, mode: TransitionMode::Overlap, fade_secs: 4, out_trim_ms: 0, in_offset_ms: 0 });
         tr::set_default(list, Some(TransitionMode::Rise), Some(8));
         let (a, b, c) = (from_list("g1", list), from_list("g2", list), from_list("g3", list));
-        let seam = seam_between(&a, &b, Some(0), false, Repeat::Off, false);
+        let seam = seam_between(&a, &b, Some(0), false, Repeat::Off, false, NOT_SMART);
         let plan = seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, seam.as_ref()).unwrap();
         assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Overlap, 4_000));
-        let own = seam_between(&b, &c, Some(1), false, Repeat::Off, false);
+        let own = seam_between(&b, &c, Some(1), false, Repeat::Off, false, NOT_SMART);
         let plan = seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, own.as_ref()).unwrap();
         assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::Rise, 8_000));
         // On Repeat one, or with Mix off, the style again.
-        assert!(seam_between(&a, &b, Some(0), false, Repeat::Track, false).is_none());
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Track, false, NOT_SMART).is_none());
         tr::set_enabled(list, false);
-        let seam = seam_between(&a, &b, Some(0), false, Repeat::Off, false);
+        let seam = seam_between(&a, &b, Some(0), false, Repeat::Off, false, NOT_SMART);
         assert!(seam.is_none());
         assert_eq!(seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, seam.as_ref()).unwrap().mode, TransitionMode::BassSwap);
         tr::clear(list);
@@ -9168,17 +9354,17 @@ mod mix_tests {
         tr::set_enabled(list, true);
         tr::set_edge(list, TransitionEdge { from_uri: "s1".into(), to_uri: "s2".into(), from_slot: None, mode: TransitionMode::Overlap, fade_secs: 4, out_trim_ms: 0, in_offset_ms: 0 });
         let (a, b) = (from_list("s1", list), from_list("s2", list));
-        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::Off, false).map(|e| e.mode), Some(TransitionMode::Overlap));
-        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::All, false).map(|e| e.mode), Some(TransitionMode::Overlap));
-        assert!(seam_between(&a, &b, Some(0), true, Repeat::Off, false).is_none(), "shuffled");
-        assert!(seam_between(&a, &b, Some(0), false, Repeat::Track, false).is_none(), "on Repeat one");
-        assert!(seam_between(&a, &b, Some(0), false, Repeat::Off, true).is_none(), "in a party");
+        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::Off, false, NOT_SMART).map(|e| e.mode), Some(TransitionMode::Overlap));
+        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::All, false, NOT_SMART).map(|e| e.mode), Some(TransitionMode::Overlap));
+        assert!(seam_between(&a, &b, Some(0), true, Repeat::Off, false, NOT_SMART).is_none(), "shuffled");
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Track, false, NOT_SMART).is_none(), "on Repeat one");
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Off, true, NOT_SMART).is_none(), "in a party");
         // Not from the same list, or not from a list at all.
-        assert!(seam_between(&a, &from_list("s2", "another"), Some(0), false, Repeat::Off, false).is_none());
-        assert!(seam_between(&a, &Track { uri: "s2".into(), ..Default::default() }, Some(0), false, Repeat::Off, false).is_none());
+        assert!(seam_between(&a, &from_list("s2", "another"), Some(0), false, Repeat::Off, false, NOT_SMART).is_none());
+        assert!(seam_between(&a, &Track { uri: "s2".into(), ..Default::default() }, Some(0), false, Repeat::Off, false, NOT_SMART).is_none());
         // Mix off: nothing, though the seam is kept.
         tr::set_enabled(list, false);
-        assert!(seam_between(&a, &b, Some(0), false, Repeat::Off, false).is_none());
+        assert!(seam_between(&a, &b, Some(0), false, Repeat::Off, false, NOT_SMART).is_none());
         assert!(tr::mix(list).edge("s1", "s2", None).is_some());
         tr::clear(list);
     }
@@ -9518,5 +9704,135 @@ mod mix_tests {
         assert!(engine.xf_gen > look, "the armed blend's look-ahead wasn't begun again");
         assert!(crate::along::mix_planned().is_none(), "the room is still told of the blend by the style before");
         assert!(!engine.mix_planned);
+    }
+
+    const NOT_SMART: (bool, bool) = (false, false);
+
+    fn liked(uri: &str) -> Track {
+        Track { uri: uri.into(), from: Some(Arc::new(crate::jump::Source { kind: crate::Kind::Liked, card: Default::default() })), ..Default::default() }
+    }
+
+    /// #656: Liked Songs shuffled, Mix on with Bass Swap 6 s between songs, blends every
+    /// song into the next by it. A seam made by hand is for its two songs played one
+    /// after the other: straight through it is played, shuffled the list's own way is.
+    /// Smart shuffle's suggestions mixed in hand over by the list's way too.
+    #[test]
+    fn a_list_shuffled_blends_by_its_own_way() {
+        crate::store::test_profile();
+        let list = "liked";
+        tr::set_enabled(list, true);
+        tr::set_default(list, Some(TransitionMode::BassSwap), Some(6));
+        let (a, b) = (liked("lk1"), liked("lk2"));
+        let seam = seam_between(&a, &b, Some(3), true, Repeat::Off, false, NOT_SMART);
+        assert_eq!(seam.as_ref().map(|e| (e.mode, e.fade_secs)), Some((TransitionMode::BassSwap, 6)));
+        let plan = seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, seam.as_ref()).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::BassSwap, 6_000));
+        assert!(seam_between(&a, &b, Some(3), true, Repeat::All, false, NOT_SMART).is_some());
+        // A seam made by hand for the two: theirs straight through, the list's shuffled.
+        tr::set_edge(list, TransitionEdge { from_uri: "lk1".into(), to_uri: "lk2".into(), from_slot: None, mode: TransitionMode::Overlap, fade_secs: 4, out_trim_ms: 0, in_offset_ms: 0 });
+        assert_eq!(seam_between(&a, &b, Some(0), false, Repeat::Off, false, NOT_SMART).map(|e| e.mode), Some(TransitionMode::Overlap));
+        assert_eq!(seam_between(&a, &b, Some(0), true, Repeat::Off, false, NOT_SMART).map(|e| e.mode), Some(TransitionMode::BassSwap));
+        // Smart shuffle's suggestion, either side of a song of the list.
+        let pick = Track { uri: "soundcloud:pick".into(), ..Default::default() };
+        let pick2 = Track { uri: "soundcloud:pick2".into(), ..Default::default() };
+        assert_eq!(seam_between(&a, &pick, Some(0), true, Repeat::Off, false, (false, true)).map(|e| e.mode), Some(TransitionMode::BassSwap));
+        assert_eq!(seam_between(&pick, &b, None, true, Repeat::Off, false, (true, false)).map(|e| e.mode), Some(TransitionMode::BassSwap));
+        // Not a suggestion (queued by hand), two suggestions, another list's song: none.
+        assert!(seam_between(&a, &pick, Some(0), true, Repeat::Off, false, NOT_SMART).is_none());
+        assert!(seam_between(&pick, &pick2, None, true, Repeat::Off, false, (true, true)).is_none());
+        assert!(seam_between(&a, &from_list("x1", "another"), Some(0), true, Repeat::Off, false, (false, true)).is_none());
+        // Never on Repeat one, nor listening along in a party.
+        assert!(seam_between(&a, &b, Some(0), true, Repeat::Track, false, NOT_SMART).is_none());
+        assert!(seam_between(&a, &b, Some(0), true, Repeat::Off, true, NOT_SMART).is_none());
+        assert!(seam_between(&a, &pick, Some(0), true, Repeat::Off, true, (false, true)).is_none());
+        // Mix off: Settings' crossfade.
+        tr::set_enabled(list, false);
+        assert!(seam_between(&a, &b, Some(0), true, Repeat::Off, false, NOT_SMART).is_none());
+        tr::set_enabled(list, true);
+        tr::clear(list);
+        tr::set_enabled(list, false);
+    }
+
+    /// Shuffled, a list with only seams made by hand ("Use global" between songs) plays
+    /// by Settings' crossfade and its style.
+    #[test]
+    fn a_list_shuffled_with_only_seams_plays_by_settings() {
+        crate::store::test_profile();
+        let list = "mix-tests-only-seams";
+        tr::set_enabled(list, true);
+        tr::set_edge(list, TransitionEdge { from_uri: "o1".into(), to_uri: "o2".into(), from_slot: None, mode: TransitionMode::Overlap, fade_secs: 4, out_trim_ms: 0, in_offset_ms: 0 });
+        let (a, b) = (from_list("o1", list), from_list("o2", list));
+        let seam = seam_between(&a, &b, Some(0), true, Repeat::Off, false, NOT_SMART);
+        assert!(seam.is_none());
+        let plan = seam_plan(6_000, TransitionMode::BassSwap, 200_000, 180_000, NO_BARS, seam.as_ref()).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms), (TransitionMode::BassSwap, 6_000));
+        tr::clear(list);
+        tr::set_enabled(list, false);
+    }
+
+    /// A seam tried out runs by the songs' real lengths, read from the bank, as it is
+    /// played (see `State::audio_len`): the catalogue's only where none can be read.
+    #[test]
+    fn a_seam_tried_out_plays_at_the_same_moment_as_live() {
+        let a = Track { uri: "pa".into(), duration_ms: 191_000, ..Default::default() };
+        let b = Track { uri: "pb".into(), duration_ms: 180_000, ..Default::default() };
+        let banked = |t: &Track| (t.uri == "pa").then_some(197_000);
+        assert_eq!(preview_lengths(&a, &b, banked), (197_000, 180_000));
+        assert_eq!(preview_lengths(&a, &b, |_| None), (191_000, 180_000));
+        assert_eq!(preview_lengths(&a, &b, |_| Some(0)), (191_000, 180_000));
+        let e = edge(TransitionMode::BassSwap, 6, 0, 0);
+        let (a_ms, b_ms) = preview_lengths(&a, &b, banked);
+        let tried = preview_plan(&e, a_ms, b_ms).unwrap();
+        let live = seam_plan(0, TransitionMode::Fade, 197_000, 180_000, NO_BARS, Some(&e)).unwrap();
+        assert_eq!(live.due_ms, 191_000);
+        assert_eq!(tried.a_from_ms + tried.lead_ms, live.due_ms);
+    }
+
+    /// Shuffle, repeat and the queue changed: the next blend is planned again at once.
+    #[test]
+    fn shuffle_repeat_and_the_queue_changed_plan_the_next_blend_again() {
+        crate::store::test_profile();
+        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
+        let (tx, mut rx) = lanes();
+        let state = Arc::new(Mutex::new(super::tests::state(4)));
+        let handle = PlayerHandle { state: state.clone(), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() };
+        let replanned = |rx: &mut Lanes| std::iter::from_fn(|| rx.try_recv().ok()).filter(|c| matches!(c, Cmd::MixChanged)).count();
+        handle.cycle_shuffle();
+        assert!(state.locked().shuffle());
+        assert_eq!(replanned(&mut rx), 1, "shuffle");
+        handle.set_repeat(Repeat::All);
+        assert_eq!(replanned(&mut rx), 1, "repeat");
+        handle.move_upcoming(0, 1);
+        assert_eq!(replanned(&mut rx), 1, "a song moved");
+        handle.remove_passed(1);
+        assert_eq!(replanned(&mut rx), 1, "a song taken out");
+        let gone = handle.clear_upcoming();
+        assert_eq!(replanned(&mut rx), 1, "cleared");
+        handle.put_back(gone);
+        assert!(state.locked().upcoming().len() >= 1, "put back");
+
+        // The engine plans again, and lets go of a song got ready that no longer comes next.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+        // (From a list with Mix on, so the blend stands whatever Settings' crossfade is.)
+        let list = "mix-tests-replan";
+        tr::set_enabled(list, true);
+        state.locked().queue = ["t0", "t1", "t2"].map(|u| from_list(u, list)).to_vec();
+        let look = engine.xf_gen;
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 3, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), at: 0, ready: true });
+        engine.crossfade_changed();
+        assert!(engine.xf_gen > look, "planned again");
+        assert!(engine.crossfade_staged.is_some(), "still the song next");
+        state.locked().repeat = Repeat::Track;
+        engine.crossfade_changed();
+        assert!(engine.crossfade_staged.is_none(), "the song got ready no longer comes next");
+        // (Nor is the song got ready for a blend begun let go of.)
+        state.locked().repeat = Repeat::Off;
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 4, playback: youtube::Playback::idle_for_tests(), uri: "t2".into(), key: "k".into(), at: 0, ready: true });
+        engine.crossfade_go = Some((1, crate::output::TransitionSpec::of(TransitionMode::Fade, 4_000)));
+        engine.crossfade_changed();
+        assert!(engine.crossfade_staged.is_some());
+        tr::set_enabled(list, false);
     }
 }

@@ -174,6 +174,16 @@ impl PlaylistMix {
         self.edge(from, to, slot).cloned().map(TransitionEdge::sane).or_else(|| self.default_edge(from, to))
     }
 
+    /// How `from` hands over to `to` played shuffled: the list's own way only (a seam
+    /// made by hand is for the two played one after the other, as the list has them).
+    /// None (Settings' crossfade) while Mix is off, or the list keeps no way of its own.
+    pub fn resolve_default(&self, from: &str, to: &str) -> Option<TransitionEdge> {
+        if !self.enabled {
+            return None;
+        }
+        self.default_edge(from, to)
+    }
+
     /// Whether anything is made by hand here (the list's own way, or a seam).
     pub fn custom(&self) -> bool {
         self.default_mode.is_some() || self.default_fade_secs.is_some() || !self.edges.is_empty()
@@ -212,6 +222,12 @@ pub fn mix(list: &str) -> PlaylistMix {
 /// How the song `from` (at `slot`) hands over to `to` in the list (see `PlaylistMix::resolve`).
 pub fn resolve(list: &str, from: &str, to: &str, slot: Option<usize>) -> Option<TransitionEdge> {
     MIXES.read(|all| all.get(list).and_then(|m| m.resolve(from, to, slot)))
+}
+
+/// How `from` hands over to `to` in the list played shuffled (see
+/// `PlaylistMix::resolve_default`).
+pub fn resolve_default(list: &str, from: &str, to: &str) -> Option<TransitionEdge> {
+    MIXES.read(|all| all.get(list).and_then(|m| m.resolve_default(from, to)))
 }
 
 /// Changes the list's mix, and tells the player (the song playing may be at a seam
@@ -334,6 +350,23 @@ mod tests {
         m.enabled = false;
         assert_eq!(m.resolve("a", "b", Some(0)), None);
         assert_eq!(m.resolve("b", "c", None), None);
+    }
+
+    /// Shuffled, a list plays by its own way between any two songs: a seam made by
+    /// hand (for two songs one after the other) isn't used, and with no way of its own
+    /// ("Use global"), or Mix off, it plays by Settings' crossfade.
+    #[test]
+    fn shuffled_a_list_plays_by_its_own_way() {
+        let mut m = PlaylistMix { enabled: true, default_mode: Some(TransitionMode::BassSwap), default_fade_secs: Some(6), ..Default::default() };
+        m.edges.push(edge("a", "b", None, TransitionMode::Overlap, 3));
+        assert_eq!(m.resolve("a", "b", None).unwrap().mode, TransitionMode::Overlap);
+        let own = m.resolve_default("a", "b").unwrap();
+        assert_eq!((own.mode, own.fade_secs, own.from_uri.as_str(), own.to_uri.as_str()), (TransitionMode::BassSwap, 6, "a", "b"));
+        m.enabled = false;
+        assert_eq!(m.resolve_default("a", "b"), None);
+        let global = PlaylistMix { enabled: true, default_mode: None, default_fade_secs: None, edges: vec![edge("a", "b", None, TransitionMode::Rise, 4)] };
+        assert_eq!(global.resolve_default("a", "b"), None, "Use global: Settings' crossfade");
+        assert_eq!(global.resolve_default("x", "y"), None);
     }
 
     /// The list's own way switched from a blend to a hard cut and on to another blend

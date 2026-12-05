@@ -2219,6 +2219,10 @@ pub enum Event {
     /// What came of the song before this PC went offline has played; the rest waits
     /// for the internet. The music moves on (no song's failure, nor its end).
     Cut,
+    /// How long the song's audio really is (ms), read from its whole file once all of
+    /// it is here (at its start for one banked or on this PC, else as its download
+    /// ends): said once. The catalogue's length can be seconds off.
+    Length(u32),
 }
 
 /// How long the music stays quiet after what came of a song cut off by going offline,
@@ -2271,6 +2275,34 @@ impl Ctl {
             None => self.unprobable.store(true, Ordering::Relaxed),
         }
     }
+}
+
+/// See `Playback::probe`.
+fn probe_whole(ctl: &Arc<Ctl>) {
+    let Some(cache) = ctl.cache.lock().unwrap().upgrade().filter(|c| c.done.load(Ordering::Relaxed) && c.whole.load(Ordering::Relaxed)) else { return };
+    if ctl.probing.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (ctl, path) = (ctl.clone(), cache.path.clone());
+    drop(cache);
+    crate::pool::spawn(move || ctl.found_length(file_length(&path)));
+}
+
+/// Whether the length of the song's whole file is to be said now (see `Event::Length`):
+/// once read, and not said already. Not read yet, it is asked for once all is here.
+fn length_to_say(ctl: &Arc<Ctl>, said: &mut bool) -> Option<u32> {
+    if *said {
+        return None;
+    }
+    let ms = ctl.length_ms.load(Ordering::Relaxed);
+    if ms == 0 {
+        if !ctl.unprobable.load(Ordering::Relaxed) {
+            probe_whole(ctl);
+        }
+        return None;
+    }
+    *said = true;
+    Some(ms)
 }
 
 /// One playing video. Dropping it stops the sound.
@@ -2330,13 +2362,7 @@ impl Playback {
     /// Reads the length of the song's file (see `file_length`), once all of it is here,
     /// beside the caller: `length_ms` says it once read. Once a playback.
     pub fn probe(&self) {
-        let Some(cache) = self.whole_cache() else { return };
-        if self.0.probing.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        let (ctl, path) = (self.0.clone(), cache.path.clone());
-        drop(cache);
-        crate::pool::spawn(move || ctl.found_length(file_length(&path)));
+        probe_whole(&self.0);
     }
 }
 
@@ -5873,7 +5899,7 @@ fn unreadable(from_ms: u32, frames: u64) -> bool {
     from_ms == 0 && frames == 0
 }
 
-fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
+fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
     let stopped = || ctl.stop.load(Ordering::SeqCst);
     let done = || cache.done.load(Ordering::Relaxed);
@@ -5982,6 +6008,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
     };
     crate::trace(&format!("speakers at {} Hz{}", out.rate, fade.map(|f| format!(", blending in over {:.1} s", f.fade_secs)).unwrap_or_default()));
     let (mut from_ms, mut dry_told) = (primed.as_ref().map_or(0, |p| p.0), out.dry_ms());
+    // (The real length, said once: see `Event::Length`.)
+    let mut length_said = false;
     loop {
         let rate = out.rate as u64;
         let mut bytes = [0u8; FRAMES * 8];
@@ -6050,6 +6078,9 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                     told = Some((pos, std::time::Instant::now()));
                     on(Event::Playing(pos));
                 }
+            }
+            if let Some(ms) = length_to_say(ctl, &mut length_said) {
+                on(Event::Length(ms));
             }
             // The sound broke up (what feeds it stalled): said, with where.
             let dry = out.dry_ms();
@@ -6279,6 +6310,25 @@ mod tests {
         let q = Playback(Arc::new(Ctl::default()));
         q.0.found_length(Some(201_000));
         assert!(!q.unprobable() && q.length_ms() == 201_000);
+    }
+
+    /// The real length is said once it is read (whatever the catalogue says), and only
+    /// once; a file whose length couldn't be read says nothing.
+    #[test]
+    fn a_files_real_length_is_said_once() {
+        let ctl = Arc::new(Ctl::default());
+        let mut said = false;
+        // (Not all here yet: nothing to read, nothing said.)
+        assert_eq!(length_to_say(&ctl, &mut said), None);
+        assert!(!said && !ctl.probing.load(Ordering::Relaxed));
+        ctl.found_length(Some(197_000));
+        assert_eq!(length_to_say(&ctl, &mut said), Some(197_000));
+        assert_eq!(length_to_say(&ctl, &mut said), None, "said once");
+        let gone = Arc::new(Ctl::default());
+        gone.found_length(None);
+        let mut said = false;
+        assert_eq!(length_to_say(&gone, &mut said), None);
+        assert!(!said);
     }
 
     /// A sound staged further on in a file still arriving waits for all of it; from
