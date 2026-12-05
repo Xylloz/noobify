@@ -3612,6 +3612,21 @@ pub fn length_of(track: &Track) -> Option<u32> {
     file_length(&path)
 }
 
+/// How long the audio `source` plays is (ms): a file on this computer read where it
+/// is, any other from its copy in the song bank (a SoundCloud one once all of it is
+/// here). None where it can't be told. Reads the file: never on the player's own loop.
+pub fn source_length(source: &Source) -> Option<u32> {
+    if let Source::File(path) = source {
+        return file_length(path);
+    }
+    let path = bank().join(format!("{}.audio", key_of(source)));
+    let pieces = std::fs::read_to_string(path.with_extension("id")).is_ok_and(|id| id.starts_with("soundcloud:"));
+    if pieces && !path.with_extension("ok").exists() {
+        return None;
+    }
+    file_length(&path)
+}
+
 /// How long the audio in a file is (ms), as ffmpeg reads it; None where it can't say.
 fn file_length(path: &std::path::Path) -> Option<u32> {
     // Asked for no output, ffmpeg describes the file and stops.
@@ -6310,6 +6325,35 @@ mod tests {
         let q = Playback(Arc::new(Ctl::default()));
         q.0.found_length(Some(201_000));
         assert!(!q.unprobable() && q.length_ms() == 201_000);
+    }
+
+    /// A song on this computer has its length read where it is; nothing there, none.
+    #[test]
+    fn a_local_files_length_is_read_where_it_is() {
+        let dir = crate::store::test_run().join("source-length");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A WAV of a second and a half's silence (8 kHz, 8 bit, mono).
+        let data = vec![128u8; 12_000];
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        let file = dir.join("Some Artist - Some Song.wav");
+        std::fs::write(&file, &wav).unwrap();
+        assert_eq!(source_length(&Source::File(dir.join("not there.wav"))), None);
+        // (Where ffmpeg can't be run, nothing can be read.)
+        if tool("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
+            assert_eq!(source_length(&Source::File(file)), Some(1_500));
+        }
     }
 
     /// The real length is said once it is read (whatever the catalogue says), and only
