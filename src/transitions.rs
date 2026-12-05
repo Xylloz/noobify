@@ -49,7 +49,7 @@ impl TransitionMode {
             TransitionMode::BassSwap => "Bass Swap",
             TransitionMode::Overlap => "Overlap",
             TransitionMode::Rise => "Rise",
-            TransitionMode::HardCut => "Hard Cut",
+            TransitionMode::HardCut => "No blend",
         }
     }
 

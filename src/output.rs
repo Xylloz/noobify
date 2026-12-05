@@ -226,6 +226,8 @@ pub enum FadeCurve {
     /// A quarter of a cosine out and a quarter of a sine in: the two gains' squares
     /// always add up to one, so the blend keeps the loudness of either song (no dip of
     /// 3 dB halfway, as straight lines give), and each starts and ends flat (no click).
+    /// Taken along an S-curve (half a straight line, half `ease`), so it leaves and
+    /// lands more gently still, and power stays whole all the way.
     #[default]
     EqualPower,
 }
@@ -236,7 +238,7 @@ impl FadeCurve {
         let t = t.clamp(0.0, 1.0);
         match self {
             FadeCurve::EqualPower => {
-                let a = t * std::f32::consts::FRAC_PI_2;
+                let a = (0.5 * t + 0.5 * ease(t)) * std::f32::consts::FRAC_PI_2;
                 (a.cos().max(0.0), a.sin().max(0.0))
             }
         }
@@ -273,25 +275,38 @@ impl TransitionSpec {
     }
 }
 
-/// One deck's sound over a hand-over, in parts each with its own gain: as it is
-/// (`dry`), its lows and highs either side of `SPLIT_HZ` (`lo`, `hi`, which add up to
-/// all of it), and its highs above `BRIGHT_HZ` alone (`bright`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// One deck's sound over a hand-over: its gain, and how each of the filters it goes
+/// through is set. A filter left at rest (`lows` 1, `sweep` 0, `mid` 1) passes the
+/// sound exactly as it is, so a deck shaped so is bit for bit the song.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeckMix {
-    pub dry: f32,
-    pub lo: f32,
-    pub hi: f32,
-    pub bright: f32,
+    /// Its gain, all told.
+    pub gain: f32,
+    /// Bass Swap: how much of its lows below `LOW_KILL_HZ` are left (1: all, 0: none).
+    pub lows: f32,
+    /// Rise: how far into its high-pass it is (0: none of it, 1: all of it)...
+    pub sweep: f32,
+    /// ...that high-pass's corner (Hz)...
+    pub hz: f32,
+    /// ...and its resonance (`BUTTERWORTH_Q`: none).
+    pub q: f32,
+    /// Overlap: its low-mids around `CARVE_HZ`, as a gain (1: untouched).
+    pub mid: f32,
 }
 
 impl DeckMix {
     fn dry(g: f32) -> Self {
-        Self { dry: g, ..Default::default() }
+        Self { gain: g, lows: 1.0, sweep: 0.0, hz: RISE_TO_HZ, q: BUTTERWORTH_Q, mid: 1.0 }
     }
 
-    /// How loud its lows and its highs are, all told.
+    /// Its filters all at rest: what comes out is the sound times its gain.
+    pub fn whole(&self) -> bool {
+        self.lows == 1.0 && self.sweep == 0.0 && self.mid == 1.0
+    }
+
+    /// About how loud its lows and its highs are, all told.
     pub fn bands(&self) -> (f32, f32) {
-        (self.dry + self.lo, self.dry + self.hi + self.bright)
+        (self.gain * self.lows * (1.0 - self.sweep), self.gain)
     }
 
     /// About how loud it is (for sound let go of at once).
@@ -301,11 +316,31 @@ impl DeckMix {
     }
 }
 
-/// Where Bass Swap parts the lows from the highs (Hz).
-pub const SPLIT_HZ: f32 = 220.0;
+/// No resonance: a Butterworth's Q.
+pub const BUTTERWORTH_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// What Rise's next song comes in as at first: its highs above this alone (Hz).
-pub const BRIGHT_HZ: f32 = 2_000.0;
+/// Where Bass Swap's low kill turns (Hz): two stages, so 24 dB an octave below it.
+pub const LOW_KILL_HZ: f32 = 180.0;
+
+/// Rise: the next song's high-pass sweeps down from here...
+pub const RISE_FROM_HZ: f32 = 2_800.0;
+/// ...to here, where it is let go of into the song as it is.
+pub const RISE_TO_HZ: f32 = 22.0;
+/// Rise: the song going's high-pass sweeps up to here as it washes out (from `RISE_TO_HZ`).
+pub const WASH_TO_HZ: f32 = 1_500.0;
+/// ...with a little resonance.
+pub const WASH_Q: f32 = 1.1;
+
+/// Overlap: the song going's low-mids are carved out around here (Hz)...
+pub const CARVE_HZ: f32 = 280.0;
+/// ...this wide...
+pub const CARVE_Q: f32 = 0.9;
+/// ...by this much (-2.5 dB) over the plateau, where both songs are whole.
+pub const CARVE: f32 = 0.749_894;
+
+/// Both decks turned down by this (-1.5 dB) where they pile up most (Overlap's plateau,
+/// Bass Swap's swap), so voices and hats don't stack up 6 dB louder.
+pub const TUCK: f32 = 0.841_395;
 
 /// How far `t` is from `a` to `b`, from 0 to 1.
 fn span(t: f32, a: f32, b: f32) -> f32 {
@@ -325,6 +360,11 @@ fn power_in(u: f32) -> f32 {
     (u.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin().max(0.0)
 }
 
+/// From `from` Hz at `u` 0 to `to` Hz at 1, evenly in pitch (octaves, not Hz).
+fn sweep(from: f32, to: f32, u: f32) -> f32 {
+    from * (to / from).powf(u.clamp(0.0, 1.0))
+}
+
 /// The (outgoing, incoming) decks' parts at `t` through a hand-over in the way `mode`.
 /// Each starts where the songs are (the one going all there, as it is; the one coming
 /// silent) and ends so (the one coming all there, as it is), and moves smoothly between,
@@ -332,89 +372,117 @@ fn power_in(u: f32) -> f32 {
 pub fn shape(mode: TransitionMode, t: f32) -> (DeckMix, DeckMix) {
     let t = t.clamp(0.0, 1.0);
     match mode {
-        // (Exactly as the crossfade always was. A hard cut has no blend to shape.)
+        // (A hard cut has no blend to shape.)
         TransitionMode::Fade | TransitionMode::HardCut => {
             let (out, rise) = FadeCurve::EqualPower.gains(t);
             (DeckMix::dry(out), DeckMix::dry(rise))
         }
         // The one going holds on at full until two thirds through, then fades; the one
-        // coming is all there a third of the way in.
-        TransitionMode::Overlap => (DeckMix::dry(power_out(span(t, 0.65, 1.0))), DeckMix::dry(power_in(span(t, 0.0, 0.35)))),
-        // Up to 0.45 the next song's highs come in, its lows held back; the lows swap
-        // over to 0.55 (equal power, so two kicks are never both there); then the highs
-        // of the one going fade. Each deck is parted into lows and highs only while it
-        // has to be: the one going from as it is just before the swap, the one coming
-        // back to as it is just after (where both its parts are whole, so the change
-        // can't be heard as a step).
+        // coming is all there a third of the way in. Over the plateau between, where both
+        // are whole, both are tucked down a little and the one going's low-mids are
+        // carved out, so the two don't turn to mud.
+        TransitionMode::Overlap => {
+            let plateau = ease(span(t, 0.0, 0.25)) * (1.0 - ease(span(t, 0.75, 1.0)));
+            let tuck = 1.0 - (1.0 - TUCK) * plateau;
+            let out = DeckMix { gain: power_out(ease(span(t, 0.65, 1.0))) * tuck, mid: 1.0 - (1.0 - CARVE) * plateau, ..DeckMix::dry(1.0) };
+            (out, DeckMix::dry(power_in(ease(span(t, 0.0, 0.35))) * tuck))
+        }
+        // Up to 0.45 the next song comes in with its lows killed; the lows swap over to
+        // 0.55 (equal power, so two kicks are never both there); then the one going,
+        // its lows killed, fades. The kill is a shelf that at rest is the sound exactly
+        // (no crossover to come back from, so nothing to cancel), and both decks are
+        // tucked down a little around the swap, where both are loudest.
         TransitionMode::BassSwap => {
-            let parted = ease(span(t, 0.30, 0.45));
-            let out = DeckMix { dry: 1.0 - parted, lo: parted * power_out(span(t, 0.45, 0.55)), hi: parted * power_out(span(t, 0.55, 1.0)), bright: 0.0 };
-            let whole = ease(span(t, 0.55, 0.70));
-            let rise = DeckMix { dry: whole, lo: (1.0 - whole) * power_in(span(t, 0.45, 0.55)), hi: (1.0 - whole) * power_in(span(t, 0.0, 0.45)), bright: 0.0 };
+            let tuck = 1.0 - (1.0 - TUCK) * ease(span(t, 0.42, 0.50)) * (1.0 - ease(span(t, 0.50, 0.62)));
+            let swap = ease(span(t, 0.45, 0.55));
+            let out = DeckMix { gain: power_out(span(t, 0.55, 1.0)) * tuck, lows: power_out(swap), ..DeckMix::dry(1.0) };
+            let rise = DeckMix { gain: power_in(span(t, 0.0, 0.45)) * tuck, lows: power_in(swap), ..DeckMix::dry(1.0) };
             (out, rise)
         }
-        // The next song swells in from its highs alone to its whole sound, as the one
-        // going dips away under it.
+        // A DJ's filter sweep: the next song comes in through a high-pass that sweeps
+        // down from the highs to below hearing (held high at first, then faster; most
+        // resonant halfway), let go of into the song as it is at the drop. Under it the
+        // one going is washed out by a high-pass sweeping up, its bass gone before the
+        // next song's lands.
         TransitionMode::Rise => {
-            let (g, whole) = (power_in(t), ease(t));
-            (DeckMix::dry(power_out(t)), DeckMix { dry: g * whole, bright: g * (1.0 - whole), ..Default::default() })
+            let out = DeckMix {
+                gain: power_out(t),
+                sweep: ease(span(t, 0.0, 0.12)),
+                hz: sweep(RISE_TO_HZ, WASH_TO_HZ, span(t, 0.12, 0.92)),
+                q: WASH_Q,
+                ..DeckMix::dry(1.0)
+            };
+            let rise = DeckMix {
+                gain: power_in(span(t, 0.0, 0.65)),
+                sweep: 1.0 - ease(span(t, 0.88, 1.0)),
+                hz: sweep(RISE_FROM_HZ, RISE_TO_HZ, t.powf(1.4)),
+                q: BUTTERWORTH_Q + 1.15 * (std::f32::consts::PI * t).sin().powi(2),
+                ..DeckMix::dry(1.0)
+            };
+            (out, rise)
         }
     }
 }
 
-/// A second-order filter (RBJ's), run in f64 so a low corner at a high rate stays true.
-#[derive(Clone, Copy, Debug, Default)]
-struct Biquad {
-    b: [f64; 3],
-    a: [f64; 2],
-    z: [f64; 2],
-}
-
-impl Biquad {
-    /// A Butterworth low-pass (`high`: high-pass) at `hz`, from rest.
-    fn butterworth(hz: f32, rate: u32, high: bool) -> Self {
-        let w = std::f64::consts::TAU * (hz as f64 / rate.max(1) as f64).min(0.49);
-        let (cos, alpha) = (w.cos(), w.sin() / (2.0 * std::f64::consts::FRAC_1_SQRT_2));
-        let a0 = 1.0 + alpha;
-        let b = if high { [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0] } else { [(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0] };
-        Self { b: b.map(|v| v / a0), a: [-2.0 * cos / a0, (1.0 - alpha) / a0], z: [0.0; 2] }
-    }
-
-    #[inline]
-    fn run(&mut self, x: f32) -> f32 {
-        let x = x as f64;
-        let y = self.b[0] * x + self.z[0];
-        self.z[0] = self.b[1] * x - self.a[0] * y + self.z[1];
-        self.z[1] = self.b[2] * x - self.a[1] * y;
-        y as f32
-    }
-}
-
-/// A stereo Linkwitz-Riley crossover (two Butterworths each way): its lows and highs
-/// add up to the whole of the sound, only shifted in phase.
+/// A state-variable filter's settings (Andrew Simper's, of Cytomic: zero-delay
+/// feedback, so it stays true and stable however fast it is swept).
 #[derive(Clone, Copy, Debug)]
-struct Split {
-    lo: [[Biquad; 2]; 2],
-    hi: [[Biquad; 2]; 2],
+struct SvfCoefs {
+    a1: f64,
+    a2: f64,
+    a3: f64,
+    k: f64,
 }
 
-impl Split {
-    fn new(hz: f32, rate: u32) -> Self {
-        let (lo, hi) = (Biquad::butterworth(hz, rate, false), Biquad::butterworth(hz, rate, true));
-        Self { lo: [[lo; 2]; 2], hi: [[hi; 2]; 2] }
+impl SvfCoefs {
+    /// Its corner at `hz` (kept under 0.45 of `rate`), resonance `q`.
+    fn new(hz: f32, q: f32, rate: u32) -> Self {
+        let rate = rate.max(1) as f64;
+        let hz = (hz as f64).clamp(1.0, 0.45 * rate);
+        Self::of((std::f64::consts::PI * hz / rate).tan(), 1.0 / (q as f64).max(0.1))
     }
 
-    /// The lows, then the highs, of a stereo frame.
-    #[inline]
-    fn run(&mut self, l: f32, r: f32) -> ((f32, f32), (f32, f32)) {
-        fn part(f: &mut [Biquad; 2], x: f32) -> f32 {
-            let y = f[0].run(x);
-            f[1].run(y)
-        }
-        let [lo_l, lo_r] = &mut self.lo;
-        let [hi_l, hi_r] = &mut self.hi;
-        ((part(lo_l, l), part(lo_r, r)), (part(hi_l, l), part(hi_r, r)))
+    fn of(g: f64, k: f64) -> Self {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        Self { a1, a2, a3: g * a2, k }
     }
+}
+
+/// One channel's state-variable filter memory.
+#[derive(Clone, Copy, Debug, Default)]
+struct Svf {
+    ic1eq: f64,
+    ic2eq: f64,
+}
+
+/// What one run of an `Svf` gives: its band-pass and its high-pass.
+struct Parts {
+    band: f64,
+    high: f64,
+}
+
+impl Svf {
+    #[inline]
+    fn run(&mut self, c: &SvfCoefs, x: f64) -> Parts {
+        let v3 = x - self.ic2eq;
+        let v1 = c.a1 * self.ic1eq + c.a2 * v3;
+        let v2 = self.ic2eq + c.a2 * self.ic1eq + c.a3 * v3;
+        self.ic1eq = 2.0 * v1 - self.ic1eq;
+        self.ic2eq = 2.0 * v2 - self.ic2eq;
+        Parts { band: v1, high: x - c.k * v1 - v2 }
+    }
+}
+
+/// The filters a hand-over's way needs, and no others. Index 0 is the deck going, 1
+/// the one coming; within, a channel (left, right).
+enum Filters {
+    /// Bass Swap: each deck's low kill, in two stages.
+    LowKill { coefs: SvfCoefs, f: [[[Svf; 2]; 2]; 2] },
+    /// Overlap: the deck going's low-mid carve.
+    Carve { g: f64, f: [Svf; 2] },
+    /// Rise: each deck's swept high-pass.
+    Sweep([[Svf; 2]; 2]),
 }
 
 /// What shapes both decks over a hand-over in any way but a plain fade (see `shape`):
@@ -422,49 +490,98 @@ impl Split {
 /// start in the middle of being heard.
 struct Shaper {
     mode: TransitionMode,
-    out_split: Split,
-    in_split: Split,
-    in_bright: [Biquad; 2],
+    rate: u32,
+    filters: Filters,
+    /// The shape last asked for, and where (both decks and the rounding-off ask at
+    /// the same `t` each frame).
+    last: Option<(f32, (DeckMix, DeckMix))>,
 }
 
 impl Shaper {
     fn new(mode: TransitionMode, rate: u32) -> Option<Box<Self>> {
-        matches!(mode, TransitionMode::BassSwap | TransitionMode::Overlap | TransitionMode::Rise).then(|| {
-            let bright = Biquad::butterworth(BRIGHT_HZ, rate, true);
-            Box::new(Self { mode, out_split: Split::new(SPLIT_HZ, rate), in_split: Split::new(SPLIT_HZ, rate), in_bright: [bright; 2] })
-        })
+        let filters = match mode {
+            TransitionMode::Fade | TransitionMode::HardCut => return None,
+            TransitionMode::BassSwap => Filters::LowKill { coefs: SvfCoefs::new(LOW_KILL_HZ, BUTTERWORTH_Q, rate), f: Default::default() },
+            TransitionMode::Overlap => {
+                let g = (std::f64::consts::PI * CARVE_HZ as f64 / rate.max(1) as f64).tan();
+                Filters::Carve { g, f: Default::default() }
+            }
+            TransitionMode::Rise => Filters::Sweep(Default::default()),
+        };
+        Some(Box::new(Self { mode, rate, filters, last: None }))
     }
 
-    /// One deck's frame, its parts each at its gain.
+    fn at(&mut self, t: f32) -> (DeckMix, DeckMix) {
+        match self.last {
+            Some((at, mix)) if at == t => mix,
+            _ => {
+                let mix = shape(self.mode, t);
+                self.last = Some((t, mix));
+                mix
+            }
+        }
+    }
+
+    /// Deck `deck`'s frame (0: going, 1: coming), through its filters as `mix` sets
+    /// them, at its gain.
     #[inline]
-    fn apply(mode: TransitionMode, mix: DeckMix, split: &mut Split, bright: Option<&mut [Biquad; 2]>, l: f32, r: f32) -> (f32, f32) {
-        let (mut yl, mut yr) = (l * mix.dry, r * mix.dry);
-        if mode == TransitionMode::BassSwap {
-            let ((ll, lr), (hl, hr)) = split.run(l, r);
-            yl += ll * mix.lo + hl * mix.hi;
-            yr += lr * mix.lo + hr * mix.hi;
+    fn run(&mut self, deck: usize, mix: DeckMix, l: f32, r: f32) -> (f32, f32) {
+        let mut y = [l as f64, r as f64];
+        match &mut self.filters {
+            // Each stage: the sound, and its high-pass where its lows are let go of. At
+            // rest that is the sound exactly; between, never a notch (a high-pass turns
+            // its phase at most a quarter round a stage at the corner, never against it).
+            Filters::LowKill { coefs, f } => {
+                let keep = (mix.lows.clamp(0.0, 1.0) as f64).sqrt();
+                for (c, x) in y.iter_mut().enumerate() {
+                    for stage in &mut f[deck] {
+                        let hp = stage[c].run(coefs, *x).high;
+                        *x = keep * *x + (1.0 - keep) * hp;
+                    }
+                }
+            }
+            // A bell (`mid` its gain at `CARVE_HZ`): its band-pass, scaled, taken away.
+            Filters::Carve { g, f } => {
+                if deck == 0 {
+                    let a2 = (mix.mid.clamp(0.01, 1.0)) as f64;
+                    let coefs = SvfCoefs::of(*g, 1.0 / (CARVE_Q as f64 * a2.sqrt()));
+                    for (c, x) in y.iter_mut().enumerate() {
+                        let band = f[c].run(&coefs, *x).band;
+                        *x += coefs.k * (a2 - 1.0) * band;
+                    }
+                }
+            }
+            Filters::Sweep(f) => {
+                let coefs = SvfCoefs::new(mix.hz, mix.q, self.rate);
+                let wet = mix.sweep.clamp(0.0, 1.0) as f64;
+                for (c, x) in y.iter_mut().enumerate() {
+                    let hp = f[deck][c].run(&coefs, *x).high;
+                    *x = (1.0 - wet) * *x + wet * hp;
+                }
+            }
         }
-        if let Some(f) = bright.filter(|_| mode == TransitionMode::Rise) {
-            yl += f[0].run(l) * mix.bright;
-            yr += f[1].run(r) * mix.bright;
-        }
-        (yl, yr)
+        ((y[0] * mix.gain as f64) as f32, (y[1] * mix.gain as f64) as f32)
     }
 
     fn outgoing(&mut self, l: f32, r: f32, t: f32) -> (f32, f32) {
-        Self::apply(self.mode, shape(self.mode, t).0, &mut self.out_split, None, l, r)
+        let mix = self.at(t).0;
+        self.run(0, mix, l, r)
     }
 
     fn incoming(&mut self, l: f32, r: f32, t: f32) -> (f32, f32) {
-        Self::apply(self.mode, shape(self.mode, t).1, &mut self.in_split, Some(&mut self.in_bright), l, r)
+        let mix = self.at(t).1;
+        self.run(1, mix, l, r)
     }
 
     /// How far the sum's peaks are rounded off at `t`: fully once either band of the
-    /// two decks adds up to a little over one (see `Decks::frame`).
-    fn overlap(&self, t: f32) -> f32 {
-        let (out, rise) = shape(self.mode, t);
+    /// two decks adds up to a little over one (see `Decks::frame`), and all through the
+    /// middle of the hand-over, where filters ring (a resonant sweep, a carve) and might
+    /// push a peak past full scale. At its very start and end, not at all.
+    fn overlap(&mut self, t: f32) -> f32 {
+        let (out, rise) = self.at(t);
         let ((ol, oh), (il, ih)) = (out.bands(), rise.bands());
-        (((ol + il).max(oh + ih) - 1.0) / 0.02).clamp(0.0, 1.0)
+        let summed = (((ol + il).max(oh + ih) - 1.0) / 0.02).clamp(0.0, 1.0);
+        summed.max(ease(span(t, 0.0, 0.05)) * (1.0 - ease(span(t, 0.95, 1.0))))
     }
 }
 
@@ -2373,13 +2490,14 @@ mod tests {
             assert_eq!(rise.bands(), (0.0, 0.0), "{mode:?} doesn't start silent");
             let (out, rise) = shape(mode, 1.0);
             assert!(out.bands().0.abs() < 1e-6 && out.bands().1.abs() < 1e-6, "{mode:?} doesn't end with the song gone");
-            assert_eq!(rise, DeckMix::dry(1.0), "{mode:?} doesn't end on the next song as it is");
+            assert!(rise.gain == 1.0 && rise.whole(), "{mode:?} doesn't end on the next song as it is: {rise:?}");
+            assert!(shape(mode, 0.0).0.whole() && shape(mode, 0.0).0.gain == 1.0, "{mode:?} doesn't start on the song going as it is");
             let steps = 10_000;
             let mut last = shape(mode, 0.0);
             for i in 1..=steps {
                 let now = shape(mode, i as f32 / steps as f32);
                 for (a, b) in [(last.0, now.0), (last.1, now.1)] {
-                    let d = (a.dry - b.dry).abs().max((a.lo - b.lo).abs()).max((a.hi - b.hi).abs()).max((a.bright - b.bright).abs());
+                    let d = [a.gain - b.gain, a.lows - b.lows, a.sweep - b.sweep, a.q - b.q, a.mid - b.mid, (a.hz / b.hz).ln()].iter().fold(0.0f32, |m, v| m.max(v.abs()));
                     assert!(d < 0.003, "{mode:?} jumps by {d} at {}", i as f32 / steps as f32);
                 }
                 last = now;
@@ -2420,10 +2538,139 @@ mod tests {
         assert!(bass(false, 0.70) < 0.05, "the bass going stayed: {}", bass(false, 0.70));
         assert!(highs(false, 0.70) > 0.8, "the highs going left early: {}", highs(false, 0.70));
         // Before the swap the song going's bass is whole; after it, the next song's.
-        assert!(bass(false, 0.44) > 0.95 && bass(true, 0.56) > 0.95);
-        // Halfway through the swap each has about half its power.
+        // (Just past the swap, the next song is still a touch tucked down.)
+        assert!(bass(false, 0.44) > 0.95 && bass(true, 0.56) > 0.9, "{} {}", bass(false, 0.44), bass(true, 0.56));
+        // Halfway through the swap each has about half its power (of both tucked down).
         let (o, i) = (bass(false, 0.50), bass(true, 0.50));
-        assert!((o * o + i * i - 1.0).abs() < 0.08, "the swap's power {}", o * o + i * i);
+        let power = (o * o + i * i) / (TUCK * TUCK);
+        assert!((power - 1.0).abs() < 0.15, "the swap's power {power}");
+        // Around the swap both are tucked down, but not before or after it.
+        assert!(highs(false, 0.50) < 0.86 && highs(false, 0.50) > 0.8, "no tuck: {}", highs(false, 0.50));
+        assert!(highs(true, 0.40) > 0.92 && highs(true, 0.70) > 0.85);
+    }
+
+    /// Bass Swap never notches a tone near its corner: where a deck's lows are whole
+    /// it is exactly its gain (no crossover mixed against the sound as it is, so nothing
+    /// cancels), and between the two decks the lows are always there.
+    #[test]
+    fn bass_swap_has_no_notch_at_its_corner() {
+        for hz in [180.0, 220.0] {
+            for i in 0..=40 {
+                let t = i as f32 / 40.0;
+                let (o, n) = (through(TransitionMode::BassSwap, false, t, hz), through(TransitionMode::BassSwap, true, t, hz));
+                let both = (o * o + n * n).sqrt();
+                assert!(both > 0.70, "a notch at {hz} Hz, t {t}: {o} going, {n} coming");
+                let (out, rise) = shape(TransitionMode::BassSwap, t);
+                for (deck, heard) in [(out, o), (rise, n)] {
+                    if deck.lows == 1.0 {
+                        assert!((heard - deck.gain).abs() < 0.01, "a whole deck at {hz} Hz, t {t}: {heard} not {}", deck.gain);
+                    }
+                }
+            }
+        }
+        // Halfway in a stage's kill, its lows are lower but never gone (the old
+        // crossover cancelled to nothing there).
+        let rate = 48_000;
+        for lows in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            let mut sh = Shaper::new(TransitionMode::BassSwap, rate).unwrap();
+            let mix = DeckMix { lows, ..DeckMix::dry(1.0) };
+            let wave = sine(1.0, 220.0, rate, 1.0);
+            let peak = wave.chunks(2).enumerate().map(|(i, x)| (i, sh.run(0, mix, x[0], x[1]).0)).filter(|(i, _)| *i > rate as usize / 2).fold(0.0f32, |p, (_, y)| p.max(y.abs()));
+            assert!(peak > 0.45, "a notch with lows at {lows}: {peak}");
+        }
+    }
+
+    /// Each shaped way is the sound exactly where the songs are alone: the one going at
+    /// the start, the one coming at the end, whatever its filters went through between.
+    #[test]
+    fn every_shaped_way_is_bit_for_bit_at_its_ends() {
+        let wave = sine(0.2, 330.0, 48_000, 0.9);
+        for mode in [TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise] {
+            let mut sh = Shaper::new(mode, 48_000).unwrap();
+            for x in wave.chunks(2) {
+                assert_eq!(sh.outgoing(x[0], x[1], 0.0), (x[0], x[1]), "{mode:?}");
+            }
+            for x in wave.chunks(2) {
+                sh.incoming(x[0], x[1], 0.5);
+            }
+            for x in wave.chunks(2) {
+                assert_eq!(sh.incoming(x[0], x[1], 1.0), (x[0], x[1]), "{mode:?}");
+            }
+            assert_eq!(sh.overlap(0.0), 0.0, "{mode:?} rounds off the song going alone");
+        }
+        // Only the filters a way needs.
+        assert!(Shaper::new(TransitionMode::Fade, 48_000).is_none() && Shaper::new(TransitionMode::HardCut, 48_000).is_none());
+        assert!(matches!(Shaper::new(TransitionMode::BassSwap, 48_000).unwrap().filters, Filters::LowKill { .. }));
+        assert!(matches!(Shaper::new(TransitionMode::Overlap, 48_000).unwrap().filters, Filters::Carve { .. }));
+        assert!(matches!(Shaper::new(TransitionMode::Rise, 48_000).unwrap().filters, Filters::Sweep(_)));
+    }
+
+    /// Rise sweeps the next song's high-pass down evenly in pitch (held high at first),
+    /// resonant halfway and plain at both ends; the song going's sweeps up, its bass
+    /// gone before the drop; and two songs at full scale through it never clip.
+    #[test]
+    fn rise_sweeps_down_in_pitch_and_washes_the_song_going_out() {
+        let at = |t: f32| shape(TransitionMode::Rise, t);
+        assert!((at(0.0).1.hz - RISE_FROM_HZ).abs() < 0.5 && (at(1.0).1.hz - RISE_TO_HZ).abs() < 0.01);
+        let mut last = at(0.0);
+        for i in 1..=100 {
+            let t = i as f32 / 100.0;
+            let now = at(t);
+            assert!(now.1.hz < last.1.hz, "the sweep down turned back at {t}");
+            assert!(now.0.hz >= last.0.hz, "the wash up turned back at {t}");
+            // Evenly in pitch along t^1.4.
+            let octaves = (RISE_FROM_HZ / now.1.hz).log2() / (RISE_FROM_HZ / RISE_TO_HZ).log2();
+            assert!((octaves - t.powf(1.4)).abs() < 1e-3, "off its curve at {t}");
+            last = now;
+        }
+        // Held high at first: under a fifth of the way down in pitch at 30%.
+        assert!(at(0.3).1.hz > 1_000.0, "{}", at(0.3).1.hz);
+        assert!((at(0.5).1.q - (BUTTERWORTH_Q + 1.15)).abs() < 1e-3 && at(0.0).1.q == BUTTERWORTH_Q);
+        assert!((at(0.92).0.hz - WASH_TO_HZ).abs() < 0.5 && at(0.12).0.hz == RISE_TO_HZ);
+        // Heard: resonant halfway, at its corner.
+        let (mid, hz) = (at(0.5).1, at(0.5).1.hz);
+        assert!(through(TransitionMode::Rise, true, 0.5, hz) > mid.gain * 1.5, "no resonance");
+        // The song going loses its bass long before it is gone.
+        let (lo, hi) = (through(TransitionMode::Rise, false, 0.8, 60.0), through(TransitionMode::Rise, false, 0.8, 4_000.0));
+        assert!(lo < hi * 0.05 && hi > at(0.8).0.gain * 0.9, "the bass going stayed: {lo} against {hi}");
+        assert!(through(TransitionMode::Rise, false, 0.05, 60.0) > 0.95, "the song going thinned at once");
+        for rate in [44_100, 48_000] {
+            for pair in [(440.0, 450.0), (110.0, 450.0), (60.0, 2_000.0)] {
+                let heard = hand_over(TransitionMode::Rise, rate, 2_000, pair, 1.0);
+                let peak = heard.iter().fold(0.0f32, |p, (l, r)| p.max(l.abs()).max(r.abs()));
+                assert!(peak <= 1.0, "Rise at {rate} with {pair:?} clipped at {peak}");
+            }
+        }
+    }
+
+    /// The fade, taken along its S-curve, leaves and lands more gently than a plain
+    /// quarter sine, its power whole all the way.
+    #[test]
+    fn a_fade_leaves_and_lands_gently() {
+        let curve = FadeCurve::EqualPower;
+        for t in [0.02, 0.05, 0.1] {
+            let plain = t * std::f32::consts::FRAC_PI_2;
+            assert!(curve.gains(t).0 > plain.cos(), "left as fast as a plain fade at {t}");
+            assert!(curve.gains(1.0 - t).1 > plain.cos(), "landed as fast as a plain fade at {t}");
+        }
+        assert!((curve.gains(0.5).0 - curve.gains(0.5).1).abs() < 1e-6, "not even halfway");
+    }
+
+    /// Overlap keeps both songs whole across its plateau, a touch tucked down (fuller
+    /// than a fade's halfway), the song going's low-mids carved out under the next.
+    #[test]
+    fn overlap_is_full_and_carves_out_the_mud() {
+        let (going, coming) = (through(TransitionMode::Overlap, false, 0.6, 4_000.0), through(TransitionMode::Overlap, true, 0.4, 440.0));
+        for g in [going, coming] {
+            assert!((0.80..=0.92).contains(&g), "the plateau at {g}");
+            assert!(g > std::f32::consts::FRAC_1_SQRT_2 + 0.05, "no fuller than a fade: {g}");
+        }
+        let carved = through(TransitionMode::Overlap, false, 0.6, CARVE_HZ) / going;
+        assert!((0.70..=0.82).contains(&carved), "the low-mids at {carved}");
+        // The next song's low-mids are left alone.
+        assert!((through(TransitionMode::Overlap, true, 0.4, CARVE_HZ) - coming).abs() < 0.01);
+        // No carve or tuck before the plateau begins to come in.
+        assert!((through(TransitionMode::Overlap, false, 0.0, CARVE_HZ) - 1.0).abs() < 1e-3);
     }
 
     /// Rise brings the next song in thin (its lows held off), filling out to the whole
@@ -2434,9 +2681,10 @@ mod tests {
         assert!(at(0.1, 80.0) < at(0.1, 4_000.0) * 0.2, "lows {} against highs {}", at(0.1, 80.0), at(0.1, 4_000.0));
         assert!(at(0.3, 80.0) < at(0.3, 4_000.0) * 0.5);
         assert!((at(1.0, 80.0) - 1.0).abs() < 0.01 && (at(1.0, 4_000.0) - 1.0).abs() < 0.01, "not whole at the end");
-        // Overlap keeps the song going whole most of the way.
-        assert!((through(TransitionMode::Overlap, false, 0.6, 440.0) - 1.0).abs() < 0.01);
-        assert!((through(TransitionMode::Overlap, true, 0.4, 440.0) - 1.0).abs() < 0.01);
+        // Overlap keeps the song going there most of the way (a touch tucked down over
+        // its plateau, see `overlap_is_full_and_carves_out_the_mud`).
+        let held = |incoming, t| through(TransitionMode::Overlap, incoming, t, 4_000.0);
+        assert!((0.80..=0.92).contains(&held(false, 0.6)) && (0.80..=0.92).contains(&held(true, 0.4)), "{} {}", held(false, 0.6), held(true, 0.4));
     }
 
     /// A hard cut is no blend, however long it was asked to be: the song going fades out

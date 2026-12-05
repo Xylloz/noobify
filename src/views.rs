@@ -11405,7 +11405,7 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
     });
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        for mode in TransitionMode::ALL {
+        for mode in SEAM_MODES {
             if chip_response(ui, mode.name(), e.mode == mode).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(mode.hint()).clicked() && e.mode != mode {
                 e.mode = mode;
                 if mode != TransitionMode::HardCut && e.fade_secs == 0 {
@@ -11422,7 +11422,7 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
         ui.label(RichText::new("Blend").size(12.0).color(if cut { p.dim.gamma_multiply(0.6) } else { p.text }));
         let mut secs = if cut { 0 } else { e.fade_secs };
         let blend = ui.add_enabled(!cut, egui::Slider::new(&mut secs, 0..=tr::MAX_FADE_SECS).suffix(" s"));
-        let blend = if cut { blend.on_disabled_hover_text("A hard cut doesn't blend") } else { blend.on_hover_text("How long the two songs sound together") };
+        let blend = if cut { blend.on_disabled_hover_text("No blend on this seam (Exit early and Start next at still apply)") } else { blend.on_hover_text("How long the two songs sound together") };
         if blend.changed() {
             e.fade_secs = secs;
             changed = true;
@@ -11481,6 +11481,13 @@ fn seam_editor(ui: &mut Ui, room: Rect, mix: &MixRows, row: usize, from: &Track,
 
 /// The bar under a list's header while it plays as a mix: its own way between songs
 /// (or Settings' crossfade), how many seams are made by hand, and a way to undo them all.
+/// The ways a seam's own editor offers: every one, "No blend" among them.
+const SEAM_MODES: [crate::transitions::TransitionMode; 5] = crate::transitions::TransitionMode::ALL;
+/// The ways the playlist-wide Mix bar offers: those that blend (no blend at all is
+/// Settings' crossfade off). A list kept from before that says "hard_cut" still shows
+/// as "No blend", and its blend length is still hidden.
+const MIX_BAR_MODES: [crate::transitions::TransitionMode; 4] = crate::player::CROSSFADE_MODES;
+
 fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
     use crate::transitions::{self as tr, TransitionMode};
     let p = pal();
@@ -11496,7 +11503,7 @@ fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
             if ui.selectable_label(m.default_mode.is_none(), "Use global").on_hover_text(said).clicked() {
                 tr::set_default(list, None, None);
             }
-            for mode in TransitionMode::ALL {
+            for mode in MIX_BAR_MODES {
                 if ui.selectable_label(m.default_mode == Some(mode), mode.name()).on_hover_text(mode.hint()).clicked() {
                     tr::set_default(list, Some(mode), m.default_fade_secs);
                 }
@@ -13143,5 +13150,22 @@ mod popups_part2_review_tests {
         }
         let keys = OverlayFlags { shortcuts: true, ..none };
         assert!(overlay_is_open(keys, &ctx, true) && !overlay_is_open(keys, &ctx, false));
+    }
+}
+
+#[cfg(test)]
+mod mix_mode_tests {
+    use super::{MIX_BAR_MODES, SEAM_MODES};
+    use crate::transitions::TransitionMode;
+
+    /// The Mix bar offers only the ways that blend; a seam's editor offers "No blend" too.
+    #[test]
+    fn the_mix_bar_hides_no_blend_and_a_seam_keeps_it() {
+        assert!(!MIX_BAR_MODES.contains(&TransitionMode::HardCut));
+        assert_eq!(MIX_BAR_MODES.map(TransitionMode::name), ["Fade", "Bass Swap", "Overlap", "Rise"]);
+        assert_eq!(SEAM_MODES.map(TransitionMode::name), ["Fade", "Bass Swap", "Overlap", "Rise", "No blend"]);
+        // (Still written and read as it always was.)
+        assert_eq!(TransitionMode::HardCut.key(), "hard_cut");
+        assert_eq!(TransitionMode::from_key("hard_cut"), TransitionMode::HardCut);
     }
 }
