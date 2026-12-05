@@ -208,7 +208,7 @@ static SHARED: Mutex<Option<Value>> = Mutex::new(None);
 /// Now, in ms since 1970, on this PC's clock. A host's times are on its own clock,
 /// which may be off from a friend's by seconds or more; the friend reckons by how
 /// much (see `Clock`).
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -430,6 +430,13 @@ fn share_at(at: i64, now: Option<(&Track, u32, bool)>, next: &[Track], cue: Opti
         if let Some(Some(at)) = cue {
             start = at;
         }
+        // A song blended into from the one before: begun where the hand-over the room
+        // was told of began it (see `handed_over`), but for a jump since.
+        if cue.is_none()
+            && let Some((_, began)) = BLENDED.lock().unwrap().as_ref().filter(|(uri, began)| *uri == track.uri && (start - began).abs() < 1500)
+        {
+            start = *began;
+        }
         // `ctl`: this host carries out what its listeners ask (older ones don't).
         // `next`: the host's queue, which its listeners see as the room's.
         // `party`: who is in it, and whether everyone steers it (see `Party`).
@@ -439,6 +446,14 @@ fn share_at(at: i64, now: Option<(&Track, u32, bool)>, next: &[Track], cue: Opti
         let mut now = json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared(), "list": {"by": list.0, "n": list.1}, "by": added_by(&track.uri)});
         if cue == Some(None) {
             now["cue"] = json!(true);
+        }
+        // `mix`: how the song playing hands over to the next, once planned (see
+        // `PartyMixCue`); never while paused or held.
+        if playing
+            && cue.is_none()
+            && let Some(mix) = mix_shared(&track.uri, at)
+        {
+            now["mix"] = mix;
         }
         now
     });
@@ -582,6 +597,12 @@ pub fn hold_start(uri: &str) -> bool {
         // (A file of this PC's too: everyone else plays their own copy of its song.)
         let hold = synced && !again && !DEMO.load(Ordering::Relaxed) && HOST_IN.load(Ordering::Relaxed) && (crate::link::playable(uri) || crate::local::is_local(uri));
         *CUE.lock().unwrap() = hold.then(|| Cue { uri: uri.to_owned(), shared, began: Instant::now(), start: None });
+        // (Started as songs are, not blended into: placed by where it is.)
+        let mut handed = BLENDED.lock().unwrap();
+        if handed.as_ref().is_some_and(|(was, _)| *was == shared_uri(uri)) {
+            *handed = None;
+        }
+        drop(handed);
         hold
     };
     *HOLDING.lock().unwrap() = if hold { uri.to_owned() } else { String::new() };
@@ -691,6 +712,204 @@ pub fn start() {
         });
     });
 }
+
+// ---- Handing over to the next song together ----
+//
+// A host's player blends one song into the next (Settings' crossfade, Repeat one's, or
+// a playlist's mix: see `player::seam_plan`) in a party too. Some seconds before it
+// does, the room is told how (`now`'s `mix`: from which song into which, when on the
+// host's clock, which way, how long, and where in the next it comes in), and each
+// listener whose copy of the next song is here already blends at that moment too (see
+// `Listening::mix_heard`, `PlayerHandle::party_mix`). Once the host's next song plays,
+// the room is told of it as ever, begun where the blend began it: a listener who blended
+// is there already, and goes on as it is; one who couldn't (the song not here yet, or
+// it joined too late) plays it from there, as any song. An older listener knows nothing
+// of `mix` and does just that; an older host never says it, and every song starts
+// together as before (see `Cue`).
+
+/// The longest blend, and start into the next song, a listener takes from the room (ms):
+/// as long as this noobify's own may be.
+const MIX_MOST_MS: u32 = crate::player::CROSSFADE_MAX_SECS as u32 * 1000;
+const MIX_IN_MOST_MS: u32 = crate::transitions::MAX_TRIM_MS;
+/// How late a listener may still begin a blend the room named (ms): any later, the
+/// next song is joined where the room is in it instead.
+pub const MIX_GRACE_MS: i64 = 500;
+/// How far ahead a blend named is taken up (ms): one further off is no blend's.
+const MIX_FURTHEST_MS: i64 = 60_000;
+
+/// A hand-over from one song into the next, as the room is told of it: the songs as the
+/// room names them (see `shareable`), when it begins (ms since 1970, on the host's
+/// clock), which way, how long the two blend (ms), and where the next comes in (ms).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartyMixCue {
+    pub from_uri: String,
+    pub to_uri: String,
+    pub at_ms: i64,
+    pub mode: crate::transitions::TransitionMode,
+    pub fade_ms: u32,
+    pub in_ms: u32,
+}
+
+impl PartyMixCue {
+    /// As the room is told of it (`now`'s `mix`).
+    fn wire(&self) -> Value {
+        json!({"from": self.from_uri, "to": self.to_uri, "at": self.at_ms, "mode": self.mode.key(), "ms": self.fade_ms, "in_ms": self.in_ms})
+    }
+
+    /// From the room's word, which anyone could have sent: both songs named, a sane
+    /// time, a way this noobify knows (another is a fade), and no longer than its own.
+    fn heard(v: &Value) -> Option<PartyMixCue> {
+        use crate::transitions::TransitionMode;
+        let uri = |key: &str| v[key].as_str().filter(|u| !u.is_empty() && u.len() <= 256).map(str::to_owned);
+        let (from_uri, to_uri) = (uri("from")?, uri("to")?);
+        // (Between 2001 and 2286, on any clock.)
+        let at_ms = v["at"].as_i64().filter(|at| (1_000_000_000_000..10_000_000_000_000).contains(at))?;
+        let mode = TransitionMode::from_key(v["mode"].as_str().unwrap_or_default());
+        let fade_ms = if mode == TransitionMode::HardCut { 0 } else { v["ms"].as_u64().unwrap_or(0).min(MIX_MOST_MS as u64) as u32 };
+        let in_ms = v["in_ms"].as_u64().unwrap_or(0).min(MIX_IN_MOST_MS as u64) as u32;
+        Some(PartyMixCue { from_uri, to_uri, at_ms, mode, fade_ms, in_ms })
+    }
+}
+
+/// The host's next hand-over, as its player has it planned (see `plan_mix`).
+static MIX: Mutex<Option<PartyMixCue>> = Mutex::new(None);
+
+/// The song the host's player last blended into (as the room names it), and where it
+/// began on this clock by the hand-over named (see `handed_over`).
+static BLENDED: Mutex<Option<(String, i64)>> = Mutex::new(None);
+
+/// Told by the player as it plans the song playing (`from`) blending into `to`, in
+/// `until_ms`, `mode`'s way over `fade_ms`, the next coming in at `in_ms`: said to the
+/// room with the song (see `share_at`). Planned again with the moment moved less than
+/// the room's start is (see `share_at`), it stays as it was.
+pub fn plan_mix(from: &Track, to: &Track, until_ms: u32, mode: crate::transitions::TransitionMode, fade_ms: u32, in_ms: u32) {
+    plan_mix_at(now_ms(), from, to, until_ms, mode, fade_ms, in_ms)
+}
+
+/// `plan_mix` with the moment given (see `share_at`).
+fn plan_mix_at(at: i64, from: &Track, to: &Track, until_ms: u32, mode: crate::transitions::TransitionMode, fade_ms: u32, in_ms: u32) {
+    if following().is_some() {
+        return; // the room is someone else's
+    }
+    let fade_ms = if mode == crate::transitions::TransitionMode::HardCut { 0 } else { fade_ms.min(MIX_MOST_MS) };
+    let cue = PartyMixCue { from_uri: shareable(from).uri, to_uri: shareable(to).uri, at_ms: at + until_ms as i64, mode, fade_ms, in_ms: in_ms.min(MIX_IN_MOST_MS) };
+    let mut mix = MIX.lock().unwrap();
+    let same = mix.as_ref().is_some_and(|was| PartyMixCue { at_ms: was.at_ms, ..cue.clone() } == *was && (was.at_ms - cue.at_ms).abs() < 1500);
+    if !same {
+        *mix = Some(cue);
+    }
+}
+
+/// The host's player let go of the hand-over it planned (a pause, a jump, a skip, a
+/// change of crossfade or mix, or nothing to blend into): the room hears no more of it.
+pub fn clear_mix() {
+    *MIX.lock().unwrap() = None;
+}
+
+/// The hand-over the room is told of with the song `uri` (as the room names it), at
+/// `at`: only while that song plays, and until a moment after the blend was due.
+fn mix_shared(uri: &str, at: i64) -> Option<Value> {
+    MIX.lock().unwrap().as_ref().filter(|m| m.from_uri == uri && m.at_ms + MIX_GRACE_MS >= at).map(PartyMixCue::wire)
+}
+
+/// Told by the player as a song (`uri`, as it has it) starts by blending in from the
+/// one before (see `PlayerHandle::party_mix`, `Engine::crossfade_begin`): not held at
+/// its start for the room (see `hold_start`), as it plays already. A host names its start
+/// as where the hand-over the room was told of began it (see `share_at`): everyone that
+/// blended is there with it.
+pub fn handed_over(uri: &str) {
+    handed_over_at(now_ms(), uri)
+}
+
+/// `handed_over` at the moment given (see `share_at`).
+fn handed_over_at(at: i64, uri: &str) {
+    *CUE.lock().unwrap() = None;
+    HOLDING.lock().unwrap().clear();
+    PRIMED.lock().unwrap().clear();
+    HOLD_NEXT.lock().unwrap().clear();
+    if following().is_some() {
+        return;
+    }
+    let shared = shared_uri(uri);
+    let mix = MIX.lock().unwrap().take();
+    // (Begun more than a moment off the time named, it is placed by where it is.)
+    let start = mix.filter(|m| m.to_uri == shared && (at - m.at_ms).abs() <= 1500).map(|m| m.at_ms - m.in_ms as i64);
+    *BLENDED.lock().unwrap() = start.map(|s| (shared, s));
+    WAKE.notify_one();
+}
+
+/// Listening along: the hand-over the room's host named, as taken up here (see
+/// `Listening::mix_heard`): the songs, and when it is due on this PC's clock.
+#[derive(Clone)]
+pub struct PartyMixGo {
+    pub cue: PartyMixCue,
+    pub from: Track,
+    pub to: Track,
+    pub local_at: i64,
+}
+
+/// Listening along: the hand-over this player made of the room's (see
+/// `PlayerHandle::party_mix`), till the room's next song is the one it blended into.
+static FIRED: Mutex<Option<PartyMixGo>> = Mutex::new(None);
+
+/// Told by the player as it blends into the room's next song before the room says it
+/// plays (see `FIRED`).
+pub fn mix_fired(go: &PartyMixGo) {
+    *FIRED.lock().unwrap() = Some(go.clone());
+}
+
+/// How long a listener that blended waits for the room's word of the next song before
+/// it goes back to the room's song (ms past the blend).
+const FIRED_WAIT_MS: i64 = 8_000;
+
+/// Listening along: whether this player blended into `uri` by the room's word, which is
+/// the room's song now (taken: it plays on as it is, where it is).
+fn took_fired(uri: &str) -> bool {
+    FIRED.lock().unwrap().take().is_some_and(|f| f.cue.to_uri == uri)
+}
+
+/// Listening along: whether what plays here (`current`) is the song blended into from
+/// the room's song `from` (by the room's word), still waiting at `now` for the room to
+/// say it plays it too. Waited for too long, it is let go of.
+pub(crate) fn fired_onto(from: &str, current: Option<&str>, now: i64) -> bool {
+    let mut fired = FIRED.lock().unwrap();
+    let waits = fired.as_ref().is_some_and(|f| f.cue.from_uri == from && current.is_some_and(|c| c == f.cue.to_uri || shared_uri(c) == f.cue.to_uri) && now < f.local_at + FIRED_WAIT_MS);
+    if !waits {
+        *fired = None;
+    }
+    waits
+}
+
+/// When a blend the room's host named (`cue`) is due here (ms since 1970 on this clock;
+/// `ahead`: how far the host's clock is ahead of this one's, see `Clock`): only from the
+/// room's song (`room_uri`) while it plays, and only while there is still time for it
+/// (at `now`, no later than `MIX_GRACE_MS` past it, nor absurdly far ahead). A listener
+/// in too late for it plays the next song from where the room is in it.
+fn mix_due(cue: &PartyMixCue, room_uri: &str, room_playing: bool, ahead: i64, now: i64) -> Option<i64> {
+    if !room_playing || cue.from_uri != room_uri {
+        return None;
+    }
+    let local_at = cue.at_ms - ahead;
+    (now <= local_at + MIX_GRACE_MS && local_at - now <= MIX_FURTHEST_MS).then_some(local_at)
+}
+
+/// The song a blend the room named goes into, as the room has it: the next in its
+/// queue, or the room's song again (Repeat one). Only songs anyone may play: one of
+/// someone's own files is played here as another (see `look_for`), and isn't blended.
+fn mix_target(cue: &PartyMixCue, room: &Track, queue: &[(Track, String)]) -> Option<Track> {
+    if !crate::link::playable(&cue.from_uri) || !crate::link::playable(&cue.to_uri) {
+        return None;
+    }
+    if cue.to_uri == room.uri {
+        return Some(room.clone());
+    }
+    queue.first().filter(|(t, _)| t.uri == cue.to_uri).map(|(t, _)| t.clone())
+}
+
+/// Held by the tests of a blend with the room (here and the player's), one at a time:
+/// what the room is told of it, and what was made of it here, are this process's.
+#[cfg(test)]
+pub(crate) static MIX_HELD: Mutex<()> = Mutex::new(());
 
 /// Whether a thread holds this noobify's room as its host (see `host`).
 static HOSTING: AtomicBool = AtomicBool::new(false);
@@ -3438,8 +3657,13 @@ pub fn leave() {
         FACES_FOR.fetch_add(1, Ordering::Relaxed);
         *FACES.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
-        // A song held for the room plays on, as the listener's own.
+        // A song held for the room plays on, as the listener's own; a blend with the
+        // room not made yet is off.
         let_go_any();
+        *FIRED.lock().unwrap() = None;
+        if let Some(player) = crate::remote::player() {
+            player.party_mix(None);
+        }
         note("left the room");
     }
 }
@@ -3646,6 +3870,8 @@ struct Listening {
     cued: Vec<String>,
     cued_at: Option<Instant>,
     before: Option<Along>,
+    /// The room's hand-over last passed to the player (see `mix_heard`).
+    mix_told: Option<PartyMixCue>,
 }
 
 /// What a listener keeps of one connection to the room.
@@ -3699,7 +3925,7 @@ fn hello_msg(by: &str, who: &str, name: &str, status: &str, pic: Option<Option<A
 
 impl Listening {
     fn new(f: Follow) -> Listening {
-        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), more_at: None, cued: Vec::new(), cued_at: None, before: None }
+        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), more_at: None, cued: Vec::new(), cued_at: None, before: None, mix_told: None }
     }
 
     async fn run(&mut self, mut ws: Ws, asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Listened {
@@ -3875,21 +4101,39 @@ impl Listening {
         f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
         f.playing.store(playing, Ordering::Relaxed);
         *f.song.lock().unwrap() = track.uri.clone();
-        match self.along.as_mut().filter(|_| same) {
-            Some(a) => {
-                // The host jumped: to be placed again.
-                if (a.start - start).abs() > 1500 {
-                    a.placed = false;
-                }
-                (a.start, a.playing) = (start, playing);
-            }
-            None => self.along = Some(Along::new(track, start, playing, now["cue"] == true)),
+        along_heard(&mut self.along, track, start, playing, now["cue"] == true);
+        // How the room's song hands over to the next, if the host said (see `PartyMixCue`).
+        let room = self.along.as_ref().map(|a| a.track.clone());
+        if let Some(room) = room {
+            self.mix_heard(now.get("mix").and_then(PartyMixCue::heard), &room, playing);
         }
         // Carried out at once: a new song is got ready here as soon as the room says.
         if !self.carry() {
             return Some(Listened::Done);
         }
         None
+    }
+
+    /// The room's host said how its song (`room`, `playing` or not) hands over to the
+    /// next (`cue`; `None`: it said nothing of it, or no longer does): the player is
+    /// told of a blend to make with the room, or that the one it was told of is off, as
+    /// that changes. Whether it can (the song here, the next one's audio too, in time)
+    /// is the player's to find (see `PlayerHandle::party_mix`): one that can't plays the
+    /// next song once the room says, as any.
+    fn mix_heard(&mut self, cue: Option<PartyMixCue>, room: &Track, playing: bool) {
+        let go = cue.as_ref().and_then(|c| {
+            let local_at = mix_due(c, &room.uri, playing, self.clock.ahead(), now_ms())?;
+            let to = mix_target(c, room, &room_queue().unwrap_or_default())?;
+            Some(PartyMixGo { cue: c.clone(), from: room.clone(), to, local_at })
+        });
+        let told = go.as_ref().map(|g| g.cue.clone());
+        if told == self.mix_told {
+            return;
+        }
+        self.mix_told = told;
+        if let Some(player) = crate::remote::player() {
+            player.party_mix(go);
+        }
     }
 
     /// Makes the player do what the room says (see `carry_out`). False once the
@@ -4148,6 +4392,33 @@ fn credits_taken_over(queue: &[(Track, String)], me: &str, was_host: &str) -> Ve
 /// who it is (see `credits_taken_over`): someone no longer its host, never the new one.
 const WAS_HOST: &str = "washost";
 
+/// The room's song as its host says it (`track`, begun at `start` on the host's clock,
+/// `playing` or not, `cue`d to start together or not), kept as `along`, the room's song
+/// as this listener had it: the same song, moved (a jump to be placed again); or
+/// another, to be played here (see `carry_out`) but for the one this player blended
+/// into already with the room (see `PartyMixCue`), which plays on as it is, where it is.
+fn along_heard(along: &mut Option<Along>, track: Track, start: i64, playing: bool, cue: bool) {
+    match along.as_mut().filter(|a| a.track.uri == track.uri) {
+        Some(a) => {
+            // The host jumped: to be placed again (but for the song started over by
+            // the blend this player made with the room: see `took_fired`).
+            if (a.start - start).abs() > 1500 && !took_fired(&a.track.uri) {
+                a.placed = false;
+            }
+            (a.start, a.playing) = (start, playing);
+        }
+        None => {
+            let mut a = Along::new(track, start, playing, cue);
+            // Blended into here already, with the room: it plays on as it is.
+            if took_fired(&a.track.uri) {
+                note(&format!("blended into {} with the room", a.track.name));
+                (a.asked, a.placed, a.made, a.cue) = (Some(Instant::now()), true, Some(true), false);
+            }
+            *along = Some(a);
+        }
+    }
+}
+
 /// The room's queue as its host shares it, each song with who added it.
 fn queue_heard(next: &Value) -> Vec<(Track, String)> {
     next.as_array().into_iter().flatten().filter_map(|v| Some((heard_track(v)?, v["by"].as_str().unwrap_or(HOST).chars().take(16).collect()))).collect()
@@ -4206,6 +4477,9 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
         Some(at) if !ours && at.elapsed() < Duration::from_secs(20) => return true,
         // Nothing plays (the song ran out before the host's next one came): wait.
         Some(_) if current.is_none() => return true,
+        // The next song, blended into here with the room (see `PartyMixCue`): the room
+        // says it plays it in a moment.
+        Some(_) if !ours && fired_onto(&a.track.uri, current.as_deref(), now_ms()) => return true,
         // Something else plays, which the room didn't say to (whatever the listener
         // picks is asked of the room, or of them, first: see `ask`): the room's song
         // again. Nobody is ever taken out of a party for it.
@@ -5260,5 +5534,245 @@ mod tests {
         // Going for an update asks to be let back in; that's all it changes.
         assert_eq!(hand_message(true, true), (serde_json::json!({"hand": true, "rejoin": true}), false));
         assert_eq!(hand_message(true, false).1, true);
+    }
+
+    fn mix_song(uri: &str) -> crate::api::Track {
+        crate::api::Track { uri: uri.into(), name: uri.into(), artists: "Mix".into(), duration_ms: 200_000, ..Default::default() }
+    }
+
+    fn mix_cue(from: &str, to: &str, at_ms: i64) -> super::PartyMixCue {
+        super::PartyMixCue { from_uri: from.into(), to_uri: to.into(), at_ms, mode: crate::transitions::TransitionMode::BassSwap, fade_ms: 6_000, in_ms: 12_000 }
+    }
+
+    /// A blend goes to the room in a few words, read back as sent; read back warily
+    /// too, as anyone could have sent it: a way unknown here is a fade, nothing longer
+    /// than this noobify's own, and nothing at all without both songs and a sane time.
+    #[test]
+    fn a_blend_is_told_to_the_room_in_few_words_and_read_back_warily() {
+        use super::PartyMixCue;
+        use crate::transitions::TransitionMode;
+        use serde_json::json;
+        let cue = mix_cue("youtube:aaaaaaaaaaa", "youtube:bbbbbbbbbbb", 1_796_512_345_000);
+        let wire = cue.wire();
+        assert_eq!(wire, json!({"from": "youtube:aaaaaaaaaaa", "to": "youtube:bbbbbbbbbbb", "at": 1_796_512_345_000i64, "mode": "bass_swap", "ms": 6000, "in_ms": 12_000}));
+        assert_eq!(PartyMixCue::heard(&wire), Some(cue.clone()));
+        let keys: Vec<String> = TransitionMode::ALL.iter().map(|m| PartyMixCue { mode: *m, ..cue.clone() }.wire()["mode"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(keys, ["fade", "bass_swap", "overlap", "rise", "hard_cut"]);
+        for mode in TransitionMode::ALL {
+            let c = PartyMixCue { mode, fade_ms: if mode == TransitionMode::HardCut { 0 } else { 6_000 }, ..cue.clone() };
+            assert_eq!(PartyMixCue::heard(&c.wire()), Some(c), "{mode:?} wasn't read back as sent");
+        }
+        let with = |key: &str, v: serde_json::Value| {
+            let mut w = wire.clone();
+            w[key] = v;
+            PartyMixCue::heard(&w)
+        };
+        // A way of a later noobify's: a fade.
+        assert_eq!(with("mode", json!("spin_back")).unwrap().mode, TransitionMode::Fade);
+        assert_eq!(with("mode", json!(7)).unwrap().mode, TransitionMode::Fade);
+        // Too long a blend, or too far into the next: as far as this noobify goes.
+        assert_eq!(with("ms", json!(600_000)).unwrap().fade_ms, 12_000);
+        assert_eq!(with("in_ms", json!(9_999_999)).unwrap().in_ms, 30_000);
+        assert_eq!(with("ms", json!(-5)).unwrap().fade_ms, 0);
+        // A cut blends for no time, whatever it says.
+        assert_eq!(with("mode", json!("hard_cut")).unwrap().fade_ms, 0);
+        // Without both songs, or a sane time: nothing.
+        for (key, v) in [("from", json!("")), ("to", json!(null)), ("to", json!("x".repeat(300))), ("at", json!(0)), ("at", json!("soon")), ("at", json!(-1_796_512_345_000i64)), ("at", json!(99_999_999_999_999i64))] {
+            assert_eq!(with(key, v.clone()), None, "{key}: {v} was taken");
+        }
+        for v in [json!(null), json!("mix"), json!({}), json!([1, 2])] {
+            assert_eq!(PartyMixCue::heard(&v), None);
+        }
+    }
+
+    /// The room hears of the host's next blend with the song playing toward it: once
+    /// planned, at the moment first planned (not moved each second by a moment's
+    /// difference), and never while paused, held for a start together, for another
+    /// song, once past, or once let go of. An older host says none: nothing changes.
+    #[test]
+    fn the_room_hears_of_a_blend_only_while_the_song_plays_toward_it() {
+        use super::*;
+        use crate::transitions::TransitionMode;
+        let _held = ROSTER_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (mix_song("youtube:mixAAAAAAAA"), mix_song("youtube:mixBBBBBBBB"));
+        let shared = || SHARED.lock().unwrap().clone().unwrap();
+        let t0 = 1_100_000_000_000i64;
+        clear_mix();
+        share_at(t0, Some((&a, 100_000, true)), std::slice::from_ref(&b), None);
+        assert!(shared().get("mix").is_none(), "a blend said with none planned");
+        plan_mix_at(t0, &a, &b, 12_000, TransitionMode::BassSwap, 6_000, 20_000);
+        share_at(t0, Some((&a, 100_000, true)), std::slice::from_ref(&b), None);
+        let mix = shared()["mix"].clone();
+        assert_eq!(mix, serde_json::json!({"from": a.uri, "to": b.uri, "at": t0 + 12_000, "mode": "bass_swap", "ms": 6000, "in_ms": 20_000}));
+        // Planned again a second on, a moment off: the same moment.
+        plan_mix_at(t0 + 1_000, &a, &b, 11_400, TransitionMode::BassSwap, 6_000, 20_000);
+        share_at(t0 + 1_000, Some((&a, 101_000, true)), std::slice::from_ref(&b), None);
+        assert_eq!(shared()["mix"]["at"], t0 + 12_000);
+        // Paused: not said.
+        share_at(t0 + 1_000, Some((&a, 101_000, false)), &[], None);
+        assert!(shared().get("mix").is_none(), "said while paused");
+        // Held at its start for the party, or named to start: not said.
+        share_at(t0 + 1_000, Some((&a, 0, false)), &[], Some(Some(t0 + 1_350)));
+        assert!(shared()["playing"] == true && shared().get("mix").is_none(), "said with a start together");
+        // Another song: not said with it.
+        share_at(t0 + 1_000, Some((&b, 1_000, true)), &[], None);
+        assert!(shared().get("mix").is_none(), "said with another song");
+        // A moment past the blend: still; past its grace: no longer.
+        share_at(t0 + 12_000 + MIX_GRACE_MS, Some((&a, 112_000, true)), &[], None);
+        assert!(shared().get("mix").is_some());
+        share_at(t0 + 12_001 + MIX_GRACE_MS, Some((&a, 112_001, true)), &[], None);
+        assert!(shared().get("mix").is_none(), "said past the blend");
+        // Let go of (a pause, a jump, a skip, the mix or crossfade changed): not said.
+        plan_mix_at(t0 + 2_000, &a, &b, 10_000, TransitionMode::Fade, 6_000, 0);
+        share_at(t0 + 2_000, Some((&a, 102_000, true)), &[], None);
+        assert_eq!(shared()["mix"]["mode"], "fade");
+        clear_mix();
+        share_at(t0 + 2_001, Some((&a, 102_001, true)), &[], None);
+        assert!(shared().get("mix").is_none(), "said once let go of");
+        share_at(t0 + 2_002, None, &[], None);
+    }
+
+    /// A song the host's player blends into isn't held at its start for the party (it
+    /// plays already), and is said to begin where the blend the room was told of began
+    /// it, so that `pos` there is where it came in, and on; but for a jump since, or a
+    /// blend begun far off the moment named, placed by where it is. Started as any song
+    /// (a skip, a pick), it is placed as ever.
+    #[test]
+    fn a_song_blended_into_is_said_to_begin_where_the_blend_began_it() {
+        use super::*;
+        use crate::transitions::TransitionMode;
+        let _held = ROSTER_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (mix_song("youtube:mixCCCCCCCC"), mix_song("youtube:mixDDDDDDDD"));
+        let shared = || SHARED.lock().unwrap().clone().unwrap();
+        let t0 = 1_200_000_000_000i64;
+        plan_mix_at(t0, &a, &b, 10_000, TransitionMode::Fade, 6_000, 20_000);
+        // Blended 120 ms late.
+        handed_over_at(t0 + 10_120, &b.uri);
+        assert!(MIX.lock().unwrap().is_none(), "the blend's word outlived it");
+        assert!(CUE.lock().unwrap().is_none() && HOLDING.lock().unwrap().is_empty(), "held at its start");
+        // Playing, a moment in: begun where the blend began it.
+        share_at(t0 + 10_900, Some((&b, 20_700, true)), &[], None);
+        let now = shared();
+        assert!(now["playing"] == true && now.get("cue").is_none() && now.get("mix").is_none());
+        assert_eq!(now["start"], t0 + 10_000 - 20_000);
+        share_at(t0 + 11_900, Some((&b, 21_650, true)), &[], None);
+        assert_eq!(shared()["start"], t0 + 10_000 - 20_000);
+        // A jump: from where it is.
+        share_at(t0 + 12_000, Some((&b, 60_000, true)), &[], None);
+        assert_eq!(shared()["start"], t0 + 12_000 - 60_000);
+        // Blended far off the moment named: placed by where it is.
+        plan_mix_at(t0, &b, &a, 5_000, TransitionMode::Fade, 6_000, 0);
+        handed_over_at(t0 + 9_000, &a.uri);
+        assert!(BLENDED.lock().unwrap().is_none());
+        // Started as songs are, after one blended into: placed as ever.
+        plan_mix_at(t0, &a, &b, 10_000, TransitionMode::Fade, 6_000, 20_000);
+        handed_over_at(t0 + 10_000, &b.uri);
+        assert!(BLENDED.lock().unwrap().is_some());
+        hold_start(&b.uri);
+        assert!(BLENDED.lock().unwrap().is_none(), "a song started by hand kept the blend's start");
+        *CUE.lock().unwrap() = None;
+        HOLDING.lock().unwrap().clear();
+        share_at(t0 + 12_001, None, &[], None);
+    }
+
+    /// A listener blends with the room only from the room's song as it plays, and only
+    /// while there is time: a moment late still, later not (a listener who joins as the
+    /// room blends plays the next song from where the room is in it). The moment is on
+    /// this PC's clock, the host's being ahead or behind.
+    #[test]
+    fn a_listener_blends_with_the_room_only_while_there_is_time() {
+        use super::*;
+        let from = "youtube:mixEEEEEEEE";
+        let at = 1_300_000_000_000i64;
+        let cue = mix_cue(from, "youtube:mixFFFFFFFF", at);
+        // The host's clock 3 s ahead: due 3 s sooner by this one's.
+        let here = at - 3_000;
+        assert_eq!(mix_due(&cue, from, true, 3_000, here - 12_000), Some(here));
+        assert_eq!(mix_due(&cue, from, true, -2_000, at - 12_000), Some(at + 2_000));
+        assert_eq!(mix_due(&cue, from, true, 3_000, here + MIX_GRACE_MS), Some(here));
+        // In too late.
+        assert_eq!(mix_due(&cue, from, true, 3_000, here + MIX_GRACE_MS + 1), None);
+        // Paused, another song, or absurdly far ahead: none.
+        assert_eq!(mix_due(&cue, from, false, 3_000, here - 5_000), None);
+        assert_eq!(mix_due(&cue, "youtube:mixOTHER000", true, 3_000, here - 5_000), None);
+        assert_eq!(mix_due(&cue, from, true, 3_000, here - 61_000), None);
+    }
+
+    /// A blend goes into the room's next song, or its song again (Repeat one): never
+    /// another, and never from or into a song of someone's own files.
+    #[test]
+    fn a_blend_goes_into_the_rooms_next_song_or_the_same_again() {
+        use super::*;
+        let (a, b, c) = (mix_song("youtube:mixGGGGGGGG"), mix_song("youtube:mixHHHHHHHH"), mix_song("youtube:mixIIIIIIII"));
+        let queue = vec![(b.clone(), HOST.to_owned()), (c.clone(), HOST.to_owned())];
+        assert_eq!(mix_target(&mix_cue(&a.uri, &b.uri, 1), &a, &queue).map(|t| t.uri), Some(b.uri.clone()));
+        assert_eq!(mix_target(&mix_cue(&a.uri, &a.uri, 1), &a, &queue).map(|t| t.uri), Some(a.uri.clone()));
+        assert!(mix_target(&mix_cue(&a.uri, &c.uri, 1), &a, &queue).is_none(), "into a song not next");
+        assert!(mix_target(&mix_cue(&a.uri, &b.uri, 1), &a, &[]).is_none());
+        let private = format!("{PRIVATE}0123456789abcdef");
+        assert!(mix_target(&mix_cue(&a.uri, &private, 1), &a, &[(mix_song(&private), HOST.to_owned())]).is_none());
+        assert!(mix_target(&mix_cue(&private, &b.uri, 1), &mix_song(&private), &queue).is_none());
+    }
+
+    /// A listener that blended into the room's next song waits a moment for the room to
+    /// say it plays it (not taken back to the song before meanwhile), then goes on as it
+    /// is: not played again, nor moved there unless it is well off. Without a blend
+    /// (too slow, too late, an older host), or the room going on to another song (a
+    /// skip mid-blend), the room's song is played from where the room is in it, as ever.
+    #[test]
+    fn a_listener_that_blended_goes_on_as_it_is_when_the_room_says_so() {
+        use super::*;
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b, c) = (mix_song("youtube:mixJJJJJJJJ"), mix_song("youtube:mixKKKKKKKK"), mix_song("youtube:mixLLLLLLLL"));
+        let t0 = 1_400_000_000_000i64;
+        let playing = |t: &crate::api::Track, start: i64| {
+            let mut a = Along::new(t.clone(), start, true, false);
+            (a.asked, a.placed, a.made) = (Some(Instant::now()), true, Some(true));
+            Some(a)
+        };
+        let fired = |from: &crate::api::Track, to: &crate::api::Track| PartyMixGo { cue: mix_cue(&from.uri, &to.uri, t0), from: from.clone(), to: to.clone(), local_at: t0 };
+        *FIRED.lock().unwrap() = None;
+        // No blend: the next song is played here, from where the room is.
+        let mut along = playing(&a, t0 - 190_000);
+        along_heard(&mut along, b.clone(), t0 - 12_000, true, false);
+        let n = along.as_ref().unwrap();
+        assert!(n.track.uri == b.uri && n.asked.is_none() && !n.placed);
+        // Blended: waits for the room's word, then goes on as it is.
+        let mut along = playing(&a, t0 - 190_000);
+        mix_fired(&fired(&a, &b));
+        assert!(fired_onto(&a.uri, Some(&b.uri), t0 + 900), "taken back to the song before");
+        along_heard(&mut along, b.clone(), t0 - 12_000, true, false);
+        let n = along.as_ref().unwrap();
+        assert!(n.track.uri == b.uri && n.asked.is_some() && n.placed && n.made == Some(true) && !n.cue);
+        assert!(FIRED.lock().unwrap().is_none(), "kept after the room said so");
+        // The room's word never came: let go of in the end.
+        mix_fired(&fired(&a, &b));
+        assert!(!fired_onto(&a.uri, Some(&b.uri), t0 + FIRED_WAIT_MS));
+        assert!(FIRED.lock().unwrap().is_none());
+        // Something else plays here: not a blend's.
+        mix_fired(&fired(&a, &b));
+        assert!(!fired_onto(&a.uri, Some(&c.uri), t0 + 100));
+        // The room went on to another song meanwhile (a skip): played as any.
+        let mut along = playing(&a, t0 - 190_000);
+        mix_fired(&fired(&a, &b));
+        along_heard(&mut along, c.clone(), t0 + 2_000, true, false);
+        let n = along.as_ref().unwrap();
+        assert!(n.track.uri == c.uri && n.asked.is_none());
+        assert!(FIRED.lock().unwrap().is_none());
+        // Repeat one: the song started over by the blend isn't placed again; by a jump,
+        // it is.
+        let mut along = playing(&a, t0 - 190_000);
+        mix_fired(&fired(&a, &a));
+        along_heard(&mut along, a.clone(), t0 - 12_000, true, false);
+        assert!(along.as_ref().unwrap().placed);
+        along_heard(&mut along, a.clone(), t0 - 60_000, true, false);
+        assert!(!along.as_ref().unwrap().placed);
+        // Paused by the room once blended: kept, paused (see `carry_out`).
+        let mut along = playing(&a, t0 - 190_000);
+        mix_fired(&fired(&a, &b));
+        along_heard(&mut along, b.clone(), t0 - 12_000, false, false);
+        assert!(along.as_ref().is_some_and(|n| n.placed && !n.playing));
     }
 }

@@ -1560,6 +1560,12 @@ enum Cmd {
     /// A playlist's mix was changed (see `transitions`): the song playing hands over to
     /// the next by it from now on, as for `CrossfadeChanged`.
     MixChanged,
+    /// Listening along: the blend into the room's next song its host named, to make
+    /// with it here; `None`: none now (see `Engine::party_mix`).
+    PartyMix(Option<Box<crate::along::PartyMixGo>>),
+    /// Time to look again at the blend with the room (see `Engine::party_step`), for
+    /// the one with this number.
+    PartyMixStep(u64),
     /// Try a seam of a playlist's mix out (see `PlayerHandle::preview_transition`).
     Preview(Box<PreviewAsk>),
     /// Stop the seam being tried out.
@@ -1595,7 +1601,7 @@ impl Cmd {
     /// Spotify connected (which songs wait on). The rest are reads through the session.
     fn foreground(&self) -> bool {
         match self {
-            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
+            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::PartyMix(_) | Cmd::PartyMixStep(_) | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
             #[cfg(feature = "e2e")]
             Cmd::E2eUnavailable(_) => true,
             Cmd::Connect | Cmd::Session(..) | Cmd::Radio(..) | Cmd::Artist(..) | Cmd::Similar(..) | Cmd::Albums(..) | Cmd::Releases(..) | Cmd::Album(..) | Cmd::Ahead | Cmd::Picks(_) | Cmd::AccountKind => false,
@@ -2161,6 +2167,9 @@ impl PlayerHandle {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            party_arm: None,
+            party_gen: 0,
+            mix_planned: false,
             preview: None,
             previews: 0,
             connecting: None,
@@ -2636,6 +2645,12 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::Ahead);
     }
 
+    /// Listening along: the blend into the room's next song its host named, to make with
+    /// it here, if this player can (see `Engine::party_mix`); `None`: none now.
+    pub fn party_mix(&self, go: Option<crate::along::PartyMixGo>) {
+        let _ = self.tx.send(Cmd::PartyMix(go.map(Box::new)));
+    }
+
     /// Carries on a listening party this noobify now hosts: the song playing (the
     /// party's `song`) plays on, and the party's queue comes after it, in its order, in
     /// place of anything else.
@@ -2881,6 +2896,13 @@ struct Engine {
     xf_gen: u64,
     /// The load that starts the song blending in, and how it blends (see `load_at`).
     crossfade_go: Option<(u64, crate::output::TransitionSpec)>,
+    /// Listening along: the blend with the room to be made here, not begun yet (see
+    /// `party_mix`), and the number of the look at it now on (an older one is let go).
+    party_arm: Option<crate::along::PartyMixGo>,
+    party_gen: u64,
+    /// Hosting a party: the room was told of this player's next blend (see
+    /// `along::plan_mix`), to be told it is off.
+    mix_planned: bool,
     /// A seam of a playlist's mix being tried out (see `preview_start`).
     preview: Option<PreviewRun>,
     /// How many seams were tried out: each has the next number.
@@ -3407,6 +3429,8 @@ impl Engine {
             Cmd::RevoiceGo(number) => self.revoice_due(number),
             Cmd::Crossfade(look) => self.crossfade_check(look),
             Cmd::CrossfadeChanged | Cmd::MixChanged => self.crossfade_changed(),
+            Cmd::PartyMix(go) => self.party_mix(go.map(|g| *g)),
+            Cmd::PartyMixStep(look) => self.party_step(look),
             Cmd::Preview(ask) => self.preview_start(*ask),
             Cmd::PreviewStop => self.preview_stop(None),
             Cmd::PreviewYt(number, second, ev) => self.preview_event(number, second, ev),
@@ -3825,7 +3849,14 @@ impl Engine {
         }
         // In a listening party a new song is got ready and held at its start, so that
         // everyone in it starts it together (see `along::hold_start`).
-        let held = crate::along::hold_start(&track.uri);
+        // (Not one blending in from the song before, which plays already: see
+        // `along::handed_over`.)
+        let held = if self.crossfade_go.is_some_and(|(of, _)| of == n) {
+            crate::along::handed_over(&track.uri);
+            false
+        } else {
+            crate::along::hold_start(&track.uri)
+        };
         if let Some(source) = source {
             self.play_elsewhere(&track, source, n, held);
             return;
@@ -3946,12 +3977,27 @@ impl Engine {
         self.crossfade_staged = None;
         self.crossfade_go = None;
         self.xf_gen += 1;
+        // (Nor is the room told of it: see `along::PartyMixCue`. A blend with the room
+        // not made yet is off too: the room's next word says how it goes on.)
+        self.unplan_mix();
+        self.party_arm = None;
+        self.party_gen += 1;
+    }
+
+    /// The room is no longer told of this player's next blend, if it was (see
+    /// `along::plan_mix`): it is planned again from here, if at all.
+    fn unplan_mix(&mut self) {
+        if std::mem::take(&mut self.mix_planned) {
+            crate::along::clear_mix();
+        }
     }
 
     /// The song playing started (or plays on after a pause or a jump): the look-ahead
     /// for its blend into the next begins again from where it is.
     fn crossfade_plan(&mut self) {
         self.xf_gen += 1;
+        // (What the room was told of it is planned again from here.)
+        self.unplan_mix();
         if crossfade_ms() > 0 || self.mixing() {
             self.crossfade_check(self.xf_gen);
         }
@@ -3990,8 +4036,8 @@ impl Engine {
     /// the next song got ready (`CROSSFADE_PRIME_MS` ahead), and the blend begun once
     /// due and ready. Only from a song played here whose whole file is in (its real
     /// length read from it, never the catalogue's), into one whose audio is here too
-    /// (or the same song again, on Repeat one), and never in a listening party, with a
-    /// music video, into Spotify's own stream, or between songs of an album played
+    /// (or the same song again, on Repeat one), and never listening along (the room's
+    /// host blends, and this player with it: see `party_mix`), with a music video, into Spotify's own stream, or between songs of an album played
     /// straight through. Not ready in time, the song plays out and the next starts as
     /// usual.
     fn crossfade_check(&mut self, look: u64) {
@@ -4002,6 +4048,7 @@ impl Engine {
         let Some((_, playing)) = self.yt.as_ref() else { return };
         if cfg == 0 && !self.mixing() {
             self.crossfade_staged = None;
+            self.unplan_mix();
             return;
         }
         // (Its real length, once all of it is here.)
@@ -4030,11 +4077,16 @@ impl Engine {
             let slot = s.index.and_then(|i| list_slot(&s.queue, i));
             (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat, slot)
         };
-        let party = crate::along::following().is_some() || crate::along::started();
+        // Listening along, the room's host blends, and this player with it (see
+        // `party_mix`). Hosting a party, the blend is planned that much sooner, for the
+        // room to be told of it in time (see `along::PartyMixCue`).
+        let party = crate::along::following().is_some();
+        let hosting = !party && crate::along::started();
         // The seam made in the playlist both come from, if any (see `transitions`).
         let seam = next.as_ref().and_then(|next| seam_between(&cur, next, slot, shuffle, repeat, party));
         let lead = seam.as_ref().map_or(cfg, |e| e.out_trim_ms + e.fade_secs as u32 * 1000);
-        let earliest = len.saturating_sub(lead + CROSSFADE_PRIME_MS);
+        let early = if hosting { PARTY_MIX_LEAD_MS } else { 0 };
+        let earliest = len.saturating_sub(lead + CROSSFADE_PRIME_MS + early);
         if pos < earliest {
             return self.crossfade_after(earliest - pos);
         }
@@ -4042,6 +4094,7 @@ impl Engine {
         // (What bars a blend may change before the song ends: looked at again.)
         let again = |me: &mut Self| {
             me.crossfade_staged = None;
+            me.unplan_mix();
             if left > CROSSFADE_LEAST_MS {
                 me.crossfade_after(1_000);
             }
@@ -4059,6 +4112,11 @@ impl Engine {
         let plan = seam_plan(cfg, len, if repeat_one { len } else { next.duration_ms }, bars, seam.as_ref());
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
         let due = plan.due_ms;
+        // Hosting a party, the room is told how, and when (see `along::share_at`).
+        if hosting {
+            crate::along::plan_mix(&cur, &next, due.saturating_sub(pos), plan.mode, plan.fade_ms, plan.in_ms);
+            self.mix_planned = true;
+        }
         let prime = due.saturating_sub(CROSSFADE_PRIME_MS);
         if pos < prime {
             return self.crossfade_after(prime - pos);
@@ -4217,6 +4275,124 @@ impl Engine {
         self.crossfade_go = Some((n, spec));
         crate::trace(&format!("audio: handing over to the next song, {:?} over {:.1} s", spec.mode, spec.fade_secs));
         let _ = self.tx.send(Cmd::LoadCurrent(n));
+    }
+
+    /// Listening along: the room's host named how its song blends into the next (`go`;
+    /// `None`: it no longer does, or never did). Made here too, at the same moment, when
+    /// it can be (see `party_step`); one not begun yet is let go of for a new word. One
+    /// begun already plays on: the room's next word says that song plays (see
+    /// `along::carry_out`), and a pause, jump or skip of the room's is carried out as
+    /// ever, the song fading out with it.
+    fn party_mix(&mut self, go: Option<crate::along::PartyMixGo>) {
+        self.party_gen += 1;
+        if self.party_arm.take().is_some() && self.crossfade_staged.is_some() {
+            crate::trace("audio: the blend with the room is off; the next song got ready for it is let go of");
+            self.crossfade_staged = None;
+        }
+        // (Never in a party but listening along: a host blends by its own plan.)
+        let Some(go) = go.filter(|_| crate::along::following().is_some()) else { return };
+        crate::trace(&format!("audio: the room blends into {} in {} ms, {:?} over {} ms", go.to.uri, go.local_at - crate::along::now_ms(), go.cue.mode, go.cue.fade_ms));
+        self.party_arm = Some(go);
+        self.party_step(self.party_gen);
+    }
+
+    /// Looks at the blend with the room again in `ms` (see `party_step`).
+    fn party_after(&self, ms: i64) {
+        let (tx, look) = (self.tx.clone(), self.party_gen);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms.clamp(0, 60_000) as u64)).await;
+            let _ = tx.send(Cmd::PartyMixStep(look));
+        });
+    }
+
+    /// The blend with the room, looked at as each step comes due: the next song got
+    /// ready (`CROSSFADE_PRIME_MS` ahead), then begun when the room's is (see
+    /// `party_begin`). Only from the room's song playing here, from audio here (never a
+    /// music video's, nor Spotify's own stream), into a song whose audio is all here
+    /// already (or the same song again): a listener whose next song isn't here in time
+    /// never waits for it, and nobody waits for them. They play it once the room says it
+    /// plays, from where it is (see `along::carry_out`). Not ready by a moment after the
+    /// blend is due, it isn't made.
+    fn party_step(&mut self, look: u64) {
+        use crate::transitions::TransitionMode;
+        if look != self.party_gen {
+            return;
+        }
+        let Some(go) = self.party_arm.clone() else { return };
+        let call_off = |me: &mut Self, why: &str| {
+            crate::trace(&format!("audio: no blend with the room here: {why}"));
+            me.party_arm = None;
+            me.crossfade_staged = None;
+        };
+        let now = crate::along::now_ms();
+        let here = {
+            let s = self.state.locked();
+            s.playing && !s.loading && s.voiced().is_none() && s.current().is_some_and(|t| t.uri == go.from.uri)
+        };
+        if !here || self.yt.is_none() {
+            return call_off(self, "the room's song isn't what plays here");
+        }
+        // (Whether there is still time for it at all, before anything is got ready.)
+        match party_mix_step(now, go.local_at, true) {
+            PartyMixStep::Late => return call_off(self, "too late for it"),
+            PartyMixStep::Wait(ms) => return self.party_after(ms),
+            PartyMixStep::Prime | PartyMixStep::Begin => {}
+        }
+        let same = go.to.uri == go.from.uri;
+        let source = self.source_now(&go.to).filter(|s| same || matches!(s, youtube::Source::File(_)) || youtube::is_here(s));
+        let video = crate::video::voice(&go.to).is_some() || (crate::video::watching() && (crate::video::known_picture(&go.from).is_some() || crate::video::known_picture(&go.to).is_some()));
+        let Some(source) = source.filter(|_| !video) else {
+            return call_off(self, if video { "a music video shows" } else { "the next song's audio isn't here yet" });
+        };
+        let key = youtube::key_of(&source);
+        let in_ms = go.cue.in_ms;
+        if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == go.to.uri && st.key == key && st.at == in_ms) {
+            self.yt_count += 1;
+            let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
+            let playing_now = self.yt.as_ref().map(|(_, p)| p).filter(|_| same);
+            let playback = youtube::play_crossfade(source, in_ms, playing_now, self.volume.clone(), move |ev| {
+                let _ = tx.send(Cmd::Yt(number, ev));
+                notify();
+            });
+            crate::trace(&format!("audio: {} got ready to come in at {in_ms} ms with the room", go.to.uri));
+            self.crossfade_staged = Some(CrossfadeStaged { number, playback, uri: go.to.uri.clone(), key, at: in_ms, ready: false });
+        }
+        let ready = self.crossfade_staged.as_ref().is_some_and(|st| st.ready);
+        match party_mix_step(now, go.local_at, ready) {
+            PartyMixStep::Late => call_off(self, "the next song wasn't ready in time"),
+            PartyMixStep::Wait(ms) => self.party_after(ms),
+            PartyMixStep::Prime => self.party_after((go.local_at - now).max(0)),
+            PartyMixStep::Begin => {
+                // (Begun a moment late, what is left of the blend.)
+                let late = (now - go.local_at).max(0) as u32;
+                let fade = go.cue.fade_ms.saturating_sub(late);
+                let spec = if go.cue.mode == TransitionMode::HardCut || fade < CROSSFADE_LEAST_MS { crate::output::TransitionSpec::of(TransitionMode::HardCut, 0) } else { crate::output::TransitionSpec::of(go.cue.mode, fade) };
+                self.party_arm = None;
+                self.party_begin(go, spec);
+            }
+        }
+    }
+
+    /// Begins the blend with the room into its next song (got ready:
+    /// `crossfade_staged`), as `spec` says: the song blended into is the one playing
+    /// here now (this player's queue is only ever the room's song), the one before
+    /// fading out under it, as the room's host's does (see `crossfade_begin`).
+    fn party_begin(&mut self, go: crate::along::PartyMixGo, spec: crate::output::TransitionSpec) {
+        {
+            let mut s = self.state.locked();
+            s.queue = vec![go.to.clone()];
+            s.fresh_run();
+            s.mine.clear();
+            s.select(0);
+        }
+        self.fading_yt = self.yt.take();
+        let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.crossfade_go = Some((n, spec));
+        crate::along::mix_fired(&go);
+        crate::trace(&format!("audio: blending into {} with the room, {:?} over {:.1} s", go.to.uri, spec.mode, spec.fade_secs));
+        let _ = self.tx.send(Cmd::LoadCurrent(n));
+        (self.notify)();
     }
 
     /// Fetches the next few songs into the bank as `track` plays, so they start without
@@ -5268,6 +5444,41 @@ const CROSSFADE_SHORTEST_MS: u32 = 15_000;
 /// first sound read: see `youtube::play_crossfade`), ms.
 const CROSSFADE_PRIME_MS: u32 = 1_500;
 
+/// Hosting a party, how much sooner than its own look-ahead a blend is planned, for the
+/// room to be told of it in time to get ready and blend with it (ms; see
+/// `along::PartyMixCue`).
+const PARTY_MIX_LEAD_MS: u32 = 12_000;
+
+/// What comes of a blend with the room due at `local_at` (ms since 1970 on this clock)
+/// at `now`, the next song `ready` or not (see `Engine::party_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartyMixStep {
+    /// Too soon to get the next song ready: looked at again in this long (ms).
+    Wait(i64),
+    /// Time to get the next song ready, to begin when due.
+    Prime,
+    /// Due, and ready: begun now.
+    Begin,
+    /// Past the moment, and the grace after it (see `along::MIX_GRACE_MS`): not made.
+    Late,
+}
+
+pub(crate) fn party_mix_step(now: i64, local_at: i64, ready: bool) -> PartyMixStep {
+    if now > local_at + crate::along::MIX_GRACE_MS {
+        return PartyMixStep::Late;
+    }
+    let prime_at = local_at - CROSSFADE_PRIME_MS as i64;
+    if now < prime_at {
+        PartyMixStep::Wait(prime_at - now)
+    } else if now < local_at {
+        PartyMixStep::Prime
+    } else if ready {
+        PartyMixStep::Begin
+    } else {
+        PartyMixStep::Wait(100)
+    }
+}
+
 /// A blend shorter than this, found late (the next song not ready in time), isn't
 /// begun: the song plays out and the next starts as usual (ms).
 const CROSSFADE_LEAST_MS: u32 = 1_000;
@@ -5296,8 +5507,8 @@ pub(crate) fn album_runs_on(shuffle: bool, repeat: Repeat, cur: &Track, next: &T
 /// What stops a song from blending into the next, as found when the blend is due.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CrossfadeBars {
-    /// In a listening party (hosting it, or following): everyone starts each song
-    /// together, which a blend would put out of step.
+    /// Listening along in a party: the room's host blends, and this player only with
+    /// it, by its word (see `Engine::party_mix`), never by its own plan.
     pub party: bool,
     /// A music video shows (or plays its own sound) for either song: its pictures
     /// keep to its sound, which switches with the song.
@@ -5394,7 +5605,8 @@ pub(crate) fn seam_plan(cfg_ms: u32, cur_ms: u32, next_ms: u32, bars: CrossfadeB
 
 /// The seam between the song playing and the next made in the playlist both were queued
 /// from (see `transitions`): only played straight through (not shuffled, nor on Repeat
-/// one), and never in a listening party, where everyone starts each song together.
+/// one), and never listening along in a party (`party`), where the room's host's own
+/// seams are made, the room told of each (see `along::PartyMixCue`).
 /// `slot`: where the song playing is in the list (see `list_slot`).
 pub(crate) fn seam_between(cur: &Track, next: &Track, slot: Option<usize>, shuffle: bool, repeat: Repeat, party: bool) -> Option<crate::transitions::TransitionEdge> {
     if shuffle || repeat == Repeat::Track || party {
@@ -6640,6 +6852,9 @@ mod tests {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            party_arm: None,
+            party_gen: 0,
+            mix_planned: false,
             preview: None,
             previews: 0,
             connecting: None,
@@ -6655,7 +6870,7 @@ mod tests {
     }
 
     /// Waits up to 2 s for the engine to have sent `want` (by kind) to itself, and gives it.
-    fn sent_to_self(lanes: &mut Lanes, want: fn(&Cmd) -> bool) -> Option<Cmd> {
+    pub(super) fn sent_to_self(lanes: &mut Lanes, want: fn(&Cmd) -> bool) -> Option<Cmd> {
         let began = Instant::now();
         while began.elapsed() < std::time::Duration::from_secs(2) {
             match lanes.try_recv() {
@@ -8977,5 +9192,120 @@ mod mix_tests {
         drop(engine);
         let after = preview_state();
         assert_eq!((after.stage, after.key.as_str(), after.note), (PreviewStage::Idle, "mix-tests-drop", None));
+    }
+
+    /// A blend with the room waits till it is near, gets the next song ready a moment
+    /// ahead, and begins when due (a moment late still, once ready); later, never.
+    #[test]
+    fn a_blend_with_the_room_waits_gets_ready_and_begins_on_time() {
+        use PartyMixStep::*;
+        let at = 1_000_000_000_000i64;
+        assert_eq!(party_mix_step(at - 10_000, at, false), Wait(10_000 - CROSSFADE_PRIME_MS as i64));
+        assert_eq!(party_mix_step(at - 1_000, at, false), Prime);
+        assert_eq!(party_mix_step(at - 1, at, true), Prime);
+        assert_eq!(party_mix_step(at, at, true), Begin);
+        assert_eq!(party_mix_step(at + 300, at, false), Wait(100));
+        assert_eq!(party_mix_step(at + crate::along::MIX_GRACE_MS, at, true), Begin);
+        assert_eq!(party_mix_step(at + crate::along::MIX_GRACE_MS + 1, at, true), Late);
+        assert_eq!(party_mix_step(at + 60_000, at, false), Late);
+    }
+
+    fn party_go(from: &str, to: &str, local_at: i64) -> crate::along::PartyMixGo {
+        let song = |uri: &str| Track { uri: uri.into(), name: uri.into(), duration_ms: 200_000, ..Default::default() };
+        let cue = crate::along::PartyMixCue { from_uri: from.into(), to_uri: to.into(), at_ms: local_at, mode: crate::transitions::TransitionMode::Overlap, fade_ms: 6_000, in_ms: 12_000 };
+        crate::along::PartyMixGo { cue, from: song(from), to: song(to), local_at }
+    }
+
+    /// A listener that can't make the room's blend lets it go, at once and quietly:
+    /// nothing playing here (Spotify's own stream, or the song ran out early, another
+    /// upload being shorter), another song than the room's, paused, or in too late. The
+    /// room's word that there is no blend now lets go of one not begun, and of the next
+    /// song got ready for it; never of one begun, which plays on.
+    #[test]
+    fn a_listener_that_cant_blend_with_the_room_lets_it_go() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (from, to) = ("youtube:partyAAAAAA", "youtube:partyBBBBBB");
+        let soon = || crate::along::now_ms() + 5_000;
+        let armed = |engine: &mut Engine, go: crate::along::PartyMixGo| {
+            engine.party_arm = Some(go);
+            engine.party_gen += 1;
+            engine.party_step(engine.party_gen);
+        };
+        let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+        {
+            let mut s = state.locked();
+            s.queue = vec![Track { uri: from.into(), ..Default::default() }];
+            s.index = Some(0);
+            (s.playing, s.loading) = (true, false);
+        }
+        // Nothing playing here from audio of its own.
+        armed(&mut engine, party_go(from, to, soon()));
+        assert!(engine.party_arm.is_none(), "kept with nothing to blend from");
+        // Another song than the room's.
+        engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+        armed(&mut engine, party_go("youtube:partyCCCCCC", to, soon()));
+        assert!(engine.party_arm.is_none(), "kept from another song");
+        // Paused here.
+        state.locked().playing = false;
+        armed(&mut engine, party_go(from, to, soon()));
+        assert!(engine.party_arm.is_none(), "kept while paused");
+        state.locked().playing = true;
+        // In too late.
+        armed(&mut engine, party_go(from, to, crate::along::now_ms() - 2_000));
+        assert!(engine.party_arm.is_none(), "kept past its moment");
+        // In time, a while ahead: kept, nothing got ready yet.
+        armed(&mut engine, party_go(from, to, crate::along::now_ms() + 30_000));
+        assert!(engine.party_arm.is_some() && engine.crossfade_staged.is_none());
+        // The room said none now: let go of, with the song got ready for it.
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 3, playback: youtube::Playback::idle_for_tests(), uri: to.into(), key: "k".into(), at: 12_000, ready: false });
+        rt.block_on(engine.command(Cmd::PartyMix(None)));
+        assert!(engine.party_arm.is_none() && engine.crossfade_staged.is_none());
+        // A look from before is let go.
+        engine.party_arm = Some(party_go(from, to, crate::along::now_ms() - 2_000));
+        let look = engine.party_gen;
+        engine.party_gen += 1;
+        engine.party_step(look);
+        assert!(engine.party_arm.is_some(), "an older look was carried out");
+        // A jump here lets go of it too.
+        let n = engine.loads.load(Ordering::SeqCst);
+        rt.block_on(engine.command(Cmd::Seek(n, 1_000)));
+        assert!(engine.party_arm.is_none());
+    }
+
+    /// The blend with the room, begun: the room's next song is the one playing here now
+    /// (got ready, coming in by the load the blend asked for), the one before fading out
+    /// under it; and the room told of it, which says that song plays a moment later. The
+    /// room's word that there is no blend now (as the next song is the room's) leaves it
+    /// playing on.
+    #[test]
+    fn a_blend_with_the_room_begun_plays_the_rooms_next_song() {
+        let _mix = crate::along::MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (from, to) = ("youtube:partyDDDDDD", "youtube:partyEEEEEE");
+        let (mut engine, _tx, mut lanes, state) = super::tests::test_engine();
+        {
+            let mut s = state.locked();
+            s.queue = vec![Track { uri: from.into(), ..Default::default() }];
+            s.index = Some(0);
+            (s.playing, s.loading) = (true, false);
+        }
+        engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: to.into(), key: "k".into(), at: 12_000, ready: true });
+        let go = party_go(from, to, crate::along::now_ms());
+        let spec = crate::output::TransitionSpec::of(go.cue.mode, go.cue.fade_ms);
+        engine.party_begin(go.clone(), spec);
+        let n = engine.loads.load(Ordering::SeqCst);
+        assert_eq!(state.locked().current().map(|t| t.uri.clone()).as_deref(), Some(to));
+        assert!(state.locked().loading);
+        assert_eq!(engine.fading_yt.as_ref().map(|(number, _)| *number), Some(1), "the song before isn't fading out");
+        assert_eq!(engine.crossfade_go, Some((n, spec)));
+        assert!(engine.crossfade_staged.is_some());
+        assert!(super::tests::sent_to_self(&mut lanes, |c| matches!(c, Cmd::LoadCurrent(_))).is_some(), "the blend's load wasn't asked for");
+        assert!(crate::along::fired_onto(from, Some(to), go.local_at + 1_000), "the room wasn't told of it");
+        rt.block_on(engine.command(Cmd::PartyMix(None)));
+        assert!(engine.fading_yt.is_some() && engine.crossfade_go.is_some() && engine.crossfade_staged.is_some(), "the blend begun was let go of");
+        assert!(!crate::along::fired_onto(from, Some("youtube:partyFFFFFF"), go.local_at));
     }
 }

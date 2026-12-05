@@ -64,8 +64,8 @@ impl TransitionMode {
         }
     }
 
-    /// As it is kept in the file.
-    fn key(self) -> &'static str {
+    /// As it is kept in the file (and named to a listening party: see `along::PartyMixCue`).
+    pub(crate) fn key(self) -> &'static str {
         match self {
             TransitionMode::Fade => "fade",
             TransitionMode::BassSwap => "bass_swap",
@@ -76,7 +76,7 @@ impl TransitionMode {
     }
 
     /// From the file: one a later noobify kept that this one doesn't know is a fade.
-    fn from_key(key: &str) -> Self {
+    pub(crate) fn from_key(key: &str) -> Self {
         Self::ALL.into_iter().find(|m| m.key() == key).unwrap_or_default()
     }
 }
