@@ -19,4 +19,7 @@ export default {
 // wrangler.toml, the same list written the same way. A path ending in "/*" takes
 // everything under it; any other is that path alone ("/releases/" is the page of every
 // version typed with a slash after it, and nothing under it).
+// Intentionally NOT forwarded on noobify.xyz: /api/stats and /api/stats/sync (owner-only
+// on the relay's workers.dev host), and /latest.json and /latest-experimental.json
+// (routed directly to the relay on downloads.noobify.xyz; see relay/wrangler.toml).
 const RELAY_PATHS = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/api/feedback", "/l/*"];

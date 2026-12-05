@@ -39,6 +39,16 @@ else
   say releases "$(echo "$out" | grep -c "^ok") checks ok"
   out="$(node relay/test-list.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say lists failed; exit 1; }
   say lists "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-discord.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say discord failed; exit 1; }
+  say discord "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-song.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say song failed; exit 1; }
+  say song "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-feedback.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say feedback failed; exit 1; }
+  say feedback "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-stats.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say stats failed; exit 1; }
+  say stats "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-live.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say live failed; exit 1; }
+  say live "$(echo "$out" | grep -c "^ok") checks ok"
   # What noobify.xyz hands to the relay (a shared playlist's paths among them).
   out="$(node site/test-routes.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say routes failed; exit 1; }
   say routes "$(echo "$out" | grep -c "^ok") checks ok"

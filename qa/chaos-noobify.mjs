@@ -437,7 +437,7 @@ const RM_SYNC_OPTS = { recursive: true, force: true, maxRetries: 10, retryDelay:
 function killProcessTree(pid) {
   if (!pid) return;
   if (process.platform === "win32") {
-    try { execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" }); } catch {}
+    try { execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }); } catch {}
   } else {
     try { process.kill(-pid, "SIGKILL"); } catch {}
     try { process.kill(pid, "SIGKILL"); } catch {}

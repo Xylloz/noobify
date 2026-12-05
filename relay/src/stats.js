@@ -45,6 +45,10 @@ export const MAX_SENT = 10_000;
 const SWEEP_MS = 60_000;
 // The live message is edited at most this often.
 export const LIVE_EDIT_MIN_MS = 60_000;
+// A midnight summary that failed transiently (429, 5xx, network) is retried with
+// exponential backoff (1 m, 2 m, 4 m, 8 m, 16 m), bounded so it never loops forever.
+export const SUMMARY_RETRY_MS = LIVE_EDIT_MIN_MS;
+export const SUMMARY_MAX_RETRIES = 5;
 // A Discord message id.
 const SNOWFLAKE = /^\d{15,25}$/;
 
@@ -153,6 +157,9 @@ export class StatsCounter {
     this.dirtyKept = false;
     this.livePromise = null;
     this.liveAgain = false;
+    // A midnight summary waiting to be retried after a transient Discord failure.
+    this.pendingSummary = null;
+    this.summaryPromise = null;
   }
 
   async load() {
@@ -164,6 +171,17 @@ export class StatsCounter {
         this.liveMessageId = typeof id === "string" && SNOWFLAKE.test(id) ? id : null;
         this.dirtyKept = Boolean(await this.state.storage.get("liveDirty"));
         this.dirtyLive = this.dirtyLive || this.dirtyKept;
+        const pending = await this.state.storage.get("pendingSummary");
+        this.pendingSummary =
+          pending &&
+          typeof pending === "object" &&
+          typeof pending.content === "string" &&
+          Number.isInteger(pending.retries) &&
+          pending.retries >= 0 &&
+          pending.retries < SUMMARY_MAX_RETRIES &&
+          Number.isFinite(pending.nextAt)
+            ? pending
+            : null;
       })();
     }
     await this.loading;
@@ -191,14 +209,14 @@ export class StatsCounter {
     this.salt = newSalt();
     await this.save();
     if (before) {
-      await this.post(summary(before));
+      await this.sendSummary(summary(before));
       if (this.webhook()) {
         this.dirtyLive = false;
         this.lastLiveEdit = now;
         await this.syncLive(now);
       }
     }
-    // (After the live edit: one that failed is tried again in a minute, not tomorrow.)
+    // (After the summary and live edit: any failure is tried again soon, not tomorrow.)
     await this.arm(Date.now());
     return true;
   }
@@ -208,11 +226,71 @@ export class StatsCounter {
   }
 
   async post(content) {
-    const url = this.env && this.env.STATS_WEBHOOK_URL;
-    if (!url) return;
+    const url = this.webhook();
+    if (!url) return { ok: true, retryable: false };
     try {
-      await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content, allowed_mentions: { parse: [] } }) });
-    } catch {}
+      const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ content, allowed_mentions: { parse: [] } }) });
+      try {
+        await r.body?.cancel?.();
+      } catch {}
+      if (r.ok) return { ok: true, retryable: false };
+      return { ok: false, retryable: r.status === 429 || r.status >= 500 };
+    } catch {
+      return { ok: false, retryable: true };
+    }
+  }
+
+  // Posts yesterday's daily archive; on a transient Discord failure (429, 5xx, network),
+  // keeps it in storage as `pendingSummary` so alarms retry it cleanly without dropping it.
+  async sendSummary(content) {
+    if (!this.webhook()) return true;
+    if (this.pendingSummary) {
+      const stale = this.pendingSummary.content;
+      this.pendingSummary = null;
+      await this.state.storage.delete("pendingSummary");
+      await this.post(stale);
+    }
+    const res = await this.post(content);
+    if (res.ok) return true;
+    if (res.retryable) {
+      this.pendingSummary = { content, retries: 0, nextAt: Date.now() + SUMMARY_RETRY_MS };
+      await this.state.storage.put("pendingSummary", this.pendingSummary);
+    }
+    return false;
+  }
+
+  // Retries a failed midnight summary when its backoff has elapsed; bounded by
+  // SUMMARY_MAX_RETRIES so a permanently failing webhook never loops infinitely.
+  flushPendingSummary(now = Date.now()) {
+    if (!this.pendingSummary || !this.webhook() || now < this.pendingSummary.nextAt) {
+      return Promise.resolve(false);
+    }
+    if (this.summaryPromise) return this.summaryPromise;
+    this.summaryPromise = (async () => {
+      try {
+        const pending = this.pendingSummary;
+        if (!pending || !this.webhook() || now < pending.nextAt) return false;
+        const res = await this.post(pending.content);
+        if (res.ok) {
+          this.pendingSummary = null;
+          await this.state.storage.delete("pendingSummary");
+          return true;
+        }
+        const retries = pending.retries + 1;
+        if (res.retryable && retries < SUMMARY_MAX_RETRIES) {
+          const delay = SUMMARY_RETRY_MS * 2 ** retries;
+          this.pendingSummary = { content: pending.content, retries, nextAt: Date.now() + delay };
+          await this.state.storage.put("pendingSummary", this.pendingSummary);
+        } else {
+          this.pendingSummary = null;
+          await this.state.storage.delete("pendingSummary");
+        }
+        return false;
+      } finally {
+        this.summaryPromise = null;
+      }
+    })();
+    return this.summaryPromise;
   }
 
   // The live message, made to show today as it is now: edited, or posted when there is
@@ -289,18 +367,23 @@ export class StatsCounter {
     return false;
   }
 
-  // The next alarm: the end of the live message's minute when today's numbers wait to be
-  // shown (and always in the future), else the next day's look. Storage is told whether
-  // they wait ("liveDirty", only while they do), for an object woken by that alarm.
+  // The next alarm: the earliest of a pending summary retry, the live message's minute
+  // when today's numbers wait to be shown (always in the future), or the next day's look.
+  // Storage is told whether the live message waits ("liveDirty", only while it does), for
+  // an object woken by that alarm.
   async arm(now) {
-    const next = nextLook(now);
+    let next = nextLook(now);
     const waiting = Boolean(this.dirtyLive && this.webhook());
     if (waiting !== this.dirtyKept) {
       if (waiting) await this.state.storage.put("liveDirty", true);
       else await this.state.storage.delete("liveDirty");
       this.dirtyKept = waiting;
     }
-    await this.state.storage.setAlarm(waiting ? Math.min(Math.max(now + 1000, this.lastLiveEdit + LIVE_EDIT_MIN_MS), next) : next);
+    if (waiting) next = Math.min(Math.max(now + 1000, this.lastLiveEdit + LIVE_EDIT_MIN_MS), next);
+    if (this.pendingSummary && this.webhook()) {
+      next = Math.min(Math.max(now + 1000, this.pendingSummary.nextAt), next);
+    }
+    await this.state.storage.setAlarm(next);
   }
 
   // Today's numbers changed: the live message edited now, or at the end of its minute.
@@ -318,6 +401,9 @@ export class StatsCounter {
   async alarm() {
     const now = Date.now();
     const rolled = await this.roll(now);
+    if (this.pendingSummary && this.webhook() && now >= this.pendingSummary.nextAt) {
+      await this.flushPendingSummary(now);
+    }
     if (!rolled && this.dirtyLive && this.webhook()) {
       this.lastLiveEdit = now;
       this.dirtyLive = false;
@@ -486,14 +572,31 @@ export async function manifestFile(request, env, ctx, key, base) {
   return answer;
 }
 
+const CONDITIONAL = ["if-match", "if-none-match", "if-modified-since", "if-unmodified-since"];
+
 async function fromBucket(request, env, key) {
   if (!env || !env.RELEASES) return null;
   if (request.method !== "GET" && request.method !== "HEAD") return null;
+  const conditional = CONDITIONAL.some((h) => request.headers.has(h));
+  if (request.method === "HEAD" && !conditional && typeof env.RELEASES.head === "function") {
+    const object = await env.RELEASES.head(key);
+    if (!object) return new Response("Not Found", { status: 404 });
+    const headers = new Headers();
+    object.writeHttpMetadata(headers);
+    headers.set("etag", object.httpEtag);
+    return new Response(null, { status: 200, headers });
+  }
   const object = await env.RELEASES.get(key, { onlyIf: request.headers });
   if (!object) return new Response("Not Found", { status: 404 });
   const headers = new Headers();
   object.writeHttpMetadata(headers);
   headers.set("etag", object.httpEtag);
   if (!("body" in object) || !object.body) return new Response(null, { status: 304, headers });
-  return new Response(request.method === "HEAD" ? null : object.body, { status: 200, headers });
+  if (request.method === "HEAD") {
+    try {
+      await object.body?.cancel?.();
+    } catch {}
+    return new Response(null, { status: 200, headers });
+  }
+  return new Response(object.body, { status: 200, headers });
 }

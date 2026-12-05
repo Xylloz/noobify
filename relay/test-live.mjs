@@ -3,7 +3,7 @@
 // stood in for, and the clock is ours.
 //   node relay/test-live.mjs
 import relay, { StatsCounter } from "./src/index.js";
-import { LIVE_EDIT_MIN_MS, liveSummary, liveUrls, nextLook, summary, bearerIs } from "./src/stats.js";
+import { LIVE_EDIT_MIN_MS, SUMMARY_MAX_RETRIES, SUMMARY_RETRY_MS, liveSummary, liveUrls, nextLook, summary, bearerIs } from "./src/stats.js";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -345,6 +345,66 @@ const auth = { authorization: `Bearer ${TOKEN}` };
   check(s3.status === 200 && j3.synced === false && j3.liveMessage === false, "sync with no webhook: synced false");
   const unbound = await ask("/api/stats", { headers: auth, env: { STATS_READ_TOKEN: TOKEN } });
   check(unbound.status === 503 && unbound.headers.get("cache-control") === "no-store", "no counter bound: 503, no-store");
+}
+
+// Midnight summary failure (429 / 5xx / network): preserved in storage as pendingSummary,
+// retried cleanly across alarms (even after a DO restart), bounded by SUMMARY_MAX_RETRIES,
+// and never retried on permanent 4xx.
+{
+  // 429 on midnight roll: preserved across restart, delivered on retry alarm.
+  reset();
+  const { object, storage } = counter();
+  await object.hit("203.0.113.1", "0.5.1");
+  await object.download();
+  const yesterday = object.t.day;
+  const want = `**Noobify Daily Stats — ${yesterday}**\nUsers today: 1 (0.5.1: 1)\nDownloads: +1 today (1 total)`;
+  answer = async (method, url) => (method === "POST" && !url.includes("wait=true") ? new Response("{}", { status: 429 }) : discord(method, url));
+  calls = [];
+  clock = nextLook(clock);
+  await object.alarm();
+  check(archives().length === 1 && storage.kept.get("pendingSummary")?.content === want && storage.kept.get("pendingSummary")?.retries === 0, "midnight 429: daily archive kept in storage as pendingSummary");
+  check(storage.alarms.at(-1) === clock + SUMMARY_RETRY_MS, "midnight 429: retry alarm armed a minute later (not tomorrow)");
+  // A fresh object after eviction retries once backoff elapses, and clears storage on success.
+  const woken = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: HOOK });
+  answer = discord;
+  calls = [];
+  clock += SUMMARY_RETRY_MS / 2;
+  await woken.alarm();
+  check(archives().length === 0 && storage.kept.has("pendingSummary"), "an early alarm before backoff elapses waits instead of hammering Discord");
+  clock += SUMMARY_RETRY_MS / 2;
+  await woken.alarm();
+  check(archives().length === 1 && archives()[0].content === want && !storage.kept.has("pendingSummary") && woken.pendingSummary === null, "after restart, the retry alarm delivers yesterday's exact summary and clears pendingSummary");
+  check(storage.alarms.at(-1) === nextLook(clock), "once delivered, alarm returns to next day's 00:05 UTC");
+
+  // Persistent 503: retries with exponential backoff up to SUMMARY_MAX_RETRIES, then drops cleanly.
+  reset();
+  const bounded = counter();
+  await bounded.object.hit("203.0.113.2", "0.5.1");
+  answer = async (method, url) => (method === "POST" && !url.includes("wait=true") ? new Response("{}", { status: 503 }) : discord(method, url));
+  calls = [];
+  clock = nextLook(clock);
+  await bounded.object.alarm();
+  check(archives().length === 1 && bounded.storage.kept.has("pendingSummary"), "midnight 503: pendingSummary queued after initial failure");
+  let expectedRetries = 0;
+  while (bounded.storage.kept.has("pendingSummary") && expectedRetries < SUMMARY_MAX_RETRIES + 3) {
+    const nextAt = bounded.storage.alarms.at(-1);
+    check(nextAt > clock, `retry ${expectedRetries + 1}: alarm scheduled in the future`);
+    clock = nextAt;
+    await bounded.object.alarm();
+    expectedRetries++;
+  }
+  check(expectedRetries === SUMMARY_MAX_RETRIES && archives().length === 1 + SUMMARY_MAX_RETRIES && !bounded.storage.kept.has("pendingSummary") && bounded.object.pendingSummary === null, `persistent 503: bounded to ${SUMMARY_MAX_RETRIES} retries (${1 + SUMMARY_MAX_RETRIES} total attempts), then dropped cleanly`);
+  check(bounded.storage.alarms.at(-1) === nextLook(clock), "after exhausting retries, alarm returns to next day's 00:05 UTC (no infinite loop)");
+
+  // Permanent 404 (webhook deleted): not queued for infinite retry.
+  reset();
+  const gone = counter();
+  await gone.object.hit("203.0.113.3", "0.5.1");
+  answer = async (method, url) => (method === "POST" && !url.includes("wait=true") ? new Response("{}", { status: 404 }) : discord(method, url));
+  calls = [];
+  clock = nextLook(clock);
+  await gone.object.alarm();
+  check(archives().length === 1 && !gone.storage.kept.has("pendingSummary") && gone.storage.alarms.at(-1) === nextLook(clock), "midnight 404: permanent webhook failure is not retried");
 }
 
 // The webhook's URL never leaks, whatever fails.

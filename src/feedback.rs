@@ -459,7 +459,7 @@ impl Draft {
         self.sending() || self.sent()
     }
 
-    /// The message or contact was changed: what a failed Send said is old news.
+    /// The report was changed: what a failed Send said is old news.
     pub fn edited(&mut self) {
         if matches!(self.outcome, Some(Err(_))) {
             self.outcome = None;
@@ -470,10 +470,44 @@ impl Draft {
         }
     }
 
+    /// Changes the report's category while editable, clearing any stale Send error.
+    pub fn set_category(&mut self, category: Category) {
+        if !self.locked() && self.category != category {
+            self.category = category;
+            self.edited();
+        }
+    }
+
+    /// Toggles technical details while editable, clearing any stale Send error.
+    pub fn toggle_include(&mut self) {
+        if !self.locked() {
+            self.include = !self.include;
+            self.edited();
+        }
+    }
+
+    /// Whether Cancel / closing the modal is allowed right now (never while sending).
+    pub fn can_cancel(&self) -> bool {
+        !self.sending()
+    }
+
+    /// Handles a close request (`force` for Cancel / Close button, false for Esc / backdrop / X).
+    /// Returns true when the modal should close. Ignored while a Send is in flight.
+    pub fn request_close(&mut self, force: bool) -> bool {
+        if self.sending() {
+            return false;
+        }
+        if force || self.sent() || self.message.trim().is_empty() {
+            return true;
+        }
+        self.warned = true;
+        false
+    }
+
     /// Whether "Not sent yet" is said: closing was asked for, and there is still an
     /// unsent message.
     pub fn warning(&self) -> bool {
-        self.warned && !self.sent() && !self.message.trim().is_empty()
+        self.warned && !self.locked() && !self.message.trim().is_empty()
     }
 
     /// Whether "Copy report" is offered: a message written and not sent.
@@ -628,6 +662,53 @@ mod tests {
         // A success isn't forgotten by an edit.
         d.edited();
         assert!(d.sent());
+    }
+
+    /// Category and technical-details changes clear stale errors; Cancel/close is ignored
+    /// while a submission is in flight.
+    #[test]
+    fn category_details_and_inflight_cancel_transitions() {
+        let mut d = Draft::with_facts(false, &Facts::default());
+        d.message = "Something failed".into();
+
+        // Changing category clears a stale error banner and copied state.
+        d.outcome = Some(Err(Failure::Unreachable));
+        d.copied = Some(std::time::Instant::now());
+        d.set_category(Category::Feedback); // unchanged: keeps error
+        assert_eq!(d.outcome, Some(Err(Failure::Unreachable)));
+        d.set_category(Category::Bug);
+        assert_eq!(d.category, Category::Bug);
+        assert!(d.outcome.is_none() && d.copied.is_none());
+
+        // Toggling technical details clears a stale error banner and copied state.
+        d.outcome = Some(Err(Failure::Limited));
+        d.copied = Some(std::time::Instant::now());
+        d.toggle_include();
+        assert!(d.include && d.outcome.is_none() && d.copied.is_none());
+        d.outcome = Some(Err(Failure::Refused("bad".into())));
+        d.toggle_include();
+        assert!(!d.include && d.outcome.is_none());
+
+        // While sending is in flight: Cancel and Esc/backdrop/X are all blocked,
+        // warning is not raised, and category/include edits are ignored.
+        d.pending = Some(Arc::new(Mutex::new(None)));
+        assert!(d.sending() && !d.can_cancel());
+        assert!(!d.request_close(true));
+        assert!(!d.request_close(false));
+        assert!(!d.warned && !d.warning());
+        d.set_category(Category::Feature);
+        d.toggle_include();
+        assert_eq!(d.category, Category::Bug);
+        assert!(!d.include);
+
+        // Once the in-flight send finishes with an error: Cancel works again, while
+        // passive close warns instead of dropping the unsent message.
+        *d.pending.as_ref().unwrap().lock().unwrap() = Some(Err(Failure::Unreachable));
+        d.poll();
+        assert!(!d.sending() && d.can_cancel() && d.outcome == Some(Err(Failure::Unreachable)));
+        assert!(!d.request_close(false));
+        assert!(d.warned && d.warning());
+        assert!(d.request_close(true));
     }
 
     #[test]

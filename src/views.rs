@@ -4625,7 +4625,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Send feedback").size(17.0).strong().family(theme::bold()).color(p.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                    let close_color = if d.sending() { p.dim.linear_multiply(0.45) } else { p.dim };
+                    let close_hint = if d.sending() { "Sending\u{2026}" } else { "Close\tEsc" };
+                    if ctl(ui, "\u{f00d}", 12.0, close_color, close_hint).clicked() && d.can_cancel() {
                         want_close = true;
                     }
                 });
@@ -4635,10 +4637,8 @@ impl App {
             ui.add_space(12.0);
             egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 200.0).max(220.0)).show(ui, |ui| {
                 let now = Category::ALL.iter().position(|c| *c == d.category).unwrap_or(0);
-                if let Some(at) = crate::settings::segmented(ui, &Category::ALL.map(Category::label), now)
-                    && !locked
-                {
-                    d.category = Category::ALL[at];
+                if let Some(at) = crate::settings::segmented(ui, &Category::ALL.map(Category::label), now) {
+                    d.set_category(Category::ALL[at]);
                 }
                 ui.add_space(12.0);
                 ui.scope(|ui| {
@@ -4676,8 +4676,8 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    if crate::settings::switch(ui, d.include) && !locked {
-                        d.include = !d.include;
+                    if crate::settings::switch(ui, d.include) {
+                        d.toggle_include();
                     }
                     ui.add(Label::new(RichText::new("Include technical details (version, Windows build, recent error)").size(12.5).color(p.text)).wrap());
                 });
@@ -4738,7 +4738,8 @@ impl App {
                     };
                     let label = if d.sending() { "Sending\u{2026}" } else { "Send" };
                     send = pill_enabled(ui, label, true, ready, "Send it to noobify's developer", &why_not).clicked() && ready;
-                    close |= pill(ui, "Cancel", false, "Close without sending");
+                    let can_cancel = d.can_cancel();
+                    close |= pill_enabled(ui, "Cancel", false, can_cancel, "Close without sending", "Sending\u{2026}").clicked() && can_cancel;
                 });
             });
         });
@@ -4755,16 +4756,16 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         // A click outside or Escape closes it when nothing would be lost; with a message
-        // written and not sent, it says so instead, and Cancel lets it go.
+        // written and not sent, it says so instead, and Cancel lets it go (never while sending).
         want_close |= shown.should_close();
-        if want_close && !close {
-            if sent || d.message.trim().is_empty() {
-                close = true;
-            } else {
-                d.warned = true;
-            }
-        }
-        if close {
+        let should_close = if close {
+            d.request_close(true)
+        } else if want_close {
+            d.request_close(false)
+        } else {
+            false
+        };
+        if should_close {
             self.feedback = None;
         }
     }

@@ -237,6 +237,48 @@ check(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59)) === "2026-12-01" && new Date(nex
   check(same.answer.status === 304 && same.body === "", "If-None-Match the same: 304");
   const head = await check1("/latest-experimental.json", { env: { RELEASES: b }, method: "HEAD" });
   check(head.answer.status === 200 && head.answer.headers.get("etag") === '"e1"', "HEAD: 200 with the headers");
+  // R2 HEAD hardening: uses RELEASES.head() when available (zero body stream opened),
+  // and cleanly cancels object.body when falling back to get() (e.g. conditional HEAD).
+  {
+    const headed = [];
+    const got = [];
+    let cancelled = 0;
+    const meta = { httpEtag: '"e2"', writeHttpMetadata: (h) => h.set("content-type", "application/json") };
+    const r2 = {
+      async head(key) {
+        headed.push(key);
+        return key === "latest.json" ? meta : null;
+      },
+      async get(key, opts) {
+        got.push(key);
+        if (key !== "latest.json") return null;
+        if (opts?.onlyIf?.get("if-none-match") === '"e2"') return meta;
+        return {
+          ...meta,
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode(MANIFEST));
+              c.close();
+            },
+            cancel() {
+              cancelled++;
+            },
+          }),
+        };
+      },
+    };
+    const h1 = await check1("/latest.json", { env: { RELEASES: r2 }, method: "HEAD" });
+    check(h1.answer.status === 200 && h1.answer.headers.get("etag") === '"e2"' && headed.join() === "latest.json" && got.length === 0, "unconditional HEAD /latest.json uses RELEASES.head() without opening a body stream");
+    const hMiss = await check1("/latest-experimental.json", { env: { RELEASES: r2 }, method: "HEAD" });
+    check(hMiss.answer.status === 404 && headed.length === 2 && got.length === 0, "HEAD on missing manifest uses RELEASES.head() and answers 404");
+    const h304 = await check1("/latest.json", { env: { RELEASES: r2 }, method: "HEAD", headers: { "if-none-match": '"e2"' } });
+    check(h304.answer.status === 304 && got.length === 1 && cancelled === 0, "conditional HEAD matching ETag returns 304");
+    const h200 = await check1("/latest.json", { env: { RELEASES: r2 }, method: "HEAD", headers: { "if-none-match": '"old"' } });
+    check(h200.answer.status === 200 && h200.answer.headers.get("etag") === '"e2"' && got.length === 2 && cancelled === 1, "conditional HEAD returning a body cancels object.body cleanly (no stream leak)");
+    const noHead = { get: r2.get };
+    const hFallback = await check1("/latest.json", { env: { RELEASES: noHead }, method: "HEAD" });
+    check(hFallback.answer.status === 200 && cancelled === 2, "HEAD without RELEASES.head() cancels object.body cleanly");
+  }
   // No bucket bound, or the bucket failing: the same file from the downloads' domain.
   asked = [];
   const off = await check1("/latest.json", { env: {} });

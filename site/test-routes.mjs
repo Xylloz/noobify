@@ -235,9 +235,55 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   check(files.length > 5 && strays.length === 0, `every address in the site's ${files.length} text files is on a known public host${strays.length ? ": " + strays.join(", ") : ""}`);
 }
 
-// The two lists say the same.
+// The two lists say the same, and every route in relay/src/index.js is accounted for:
+// either forwarded by the site or explicitly non-site (workers.dev-only or downloads-only).
 {
-  check(script.length > 0 && first.length === script.length && new Set(script).size === script.length && script.every((p) => first.includes(p)),"RELAY_PATHS and run_worker_first name the same paths");
+  check(script.length > 0 && first.length === script.length && new Set(script).size === script.length && script.every((p) => first.includes(p)), "RELAY_PATHS and run_worker_first name the same paths");
+
+  const relaySource = readFileSync(here("../relay/src/index.js"), "utf8");
+  const fetchStart = relaySource.indexOf("export default {");
+  const fetchEnd = relaySource.indexOf("\n};", fetchStart);
+  const fetchBody = fetchStart >= 0 && fetchEnd > fetchStart ? relaySource.slice(fetchStart, fetchEnd) : "";
+
+  // Extract every route matched in relay/src/index.js's fetch() handler.
+  const relayRoutes = new Set();
+  for (const m of fetchBody.matchAll(/url\.pathname\s*===\s*"([^"]+)"/g)) relayRoutes.add(m[1]);
+  for (const m of fetchBody.matchAll(/url\.pathname\.startsWith\("([^"]+)"\)/g)) {
+    relayRoutes.add(m[1].endsWith("/") ? `${m[1]}*` : `${m[1]}/*`);
+  }
+  for (const m of fetchBody.matchAll(/url\.pathname\.match\(\/\^((?:\\\/[A-Za-z0-9_.-]+)+)\\\//g)) {
+    relayRoutes.add(`${m[1].replace(/\\\//g, "/")}/*`);
+  }
+
+  const WORKERS_DEV_ONLY = ["/api/stats", "/api/stats/sync"];
+  const DOWNLOADS_ONLY = ["/latest.json", "/latest-experimental.json"];
+  const SITE_OWNED = ["/"];
+  const nonSite = new Set([...WORKERS_DEV_ONLY, ...DOWNLOADS_ONLY, ...SITE_OWNED]);
+
+  const matchesList = (route, list) =>
+    list.some((p) => {
+      if (route.endsWith("/*")) return p === route || (p.endsWith("/*") && route.startsWith(p.slice(0, -1)));
+      return p.endsWith("/*") ? route.startsWith(p.slice(0, -1)) : route === p;
+    });
+
+  const unaccounted = [...relayRoutes].filter((r) => !matchesList(r, script) && !nonSite.has(r));
+  check(relayRoutes.size > 0 && unaccounted.length === 0, `every route in relay/src/index.js (${relayRoutes.size}) is either forwarded by site or explicitly non-site${unaccounted.length ? ": " + unaccounted.join(", ") : ""}`);
+
+  const staleNonSite = [...nonSite].filter((r) => !relayRoutes.has(r));
+  check(staleNonSite.length === 0, `every explicitly non-site route exists in relay/src/index.js${staleNonSite.length ? ": " + staleNonSite.join(", ") : ""}`);
+
+  const staleForwarded = script.filter((p) => ![...relayRoutes].some((r) => matchesList(r, [p])));
+  check(staleForwarded.length === 0, `every entry in RELAY_PATHS matches a route in relay/src/index.js${staleForwarded.length ? ": " + staleForwarded.join(", ") : ""}`);
+
+  // Intentionally workers.dev-only: never forwarded on public noobify.xyz, even with Bearer auth.
+  for (const path of WORKERS_DEV_ONLY) {
+    const { by, answer } = await ask(path, { method: path.endsWith("/sync") ? "POST" : "GET", headers: { authorization: "Bearer test-token" } });
+    check(by === "site" && !runs(path) && !script.includes(path) && answer.status === 404, `${path} stays workers.dev-only (404 on public noobify.xyz)`);
+  }
+  for (const path of DOWNLOADS_ONLY) {
+    const { by } = await ask(path);
+    check(by === "site" && !runs(path) && !script.includes(path), `${path} stays downloads.noobify.xyz-only (not forwarded on noobify.xyz)`);
+  }
 }
 
 console.log(failed ? `${failed} failed` : "all ok");
