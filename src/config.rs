@@ -145,6 +145,11 @@ pub struct Config {
     /// from before it, or one that says something this noobify can't blend by.
     #[serde(default, deserialize_with = "crossfade_mode")]
     pub crossfade_mode: crate::transitions::TransitionMode,
+    /// Shuffle with Auto (DJ) blending leans its order on the songs' tempos, keys and
+    /// energy, as far as they're read already (see `player::flow_order`). On in a
+    /// config from before it.
+    #[serde(default = "yes")]
+    pub flow_shuffle: bool,
     /// Playlists, albums and artists the user does not want to see in noobify (id and
     /// name). Hidden here only: nothing about them changes on Spotify.
     pub hidden: Vec<(String, String)>,
@@ -264,7 +269,7 @@ fn crossfade_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::trans
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
     }
 }
 
@@ -528,6 +533,21 @@ mod tests {
         for odd in [r#""hard_cut""#, r#""spin_back""#, "7", "null", "[1]", r#"{"a":1}"#] {
             let read: super::Config = serde_json::from_str(&format!(r#"{{"crossfade_secs":4,"crossfade_mode":{odd}}}"#)).unwrap_or_else(|e| panic!("{odd}: {e}"));
             assert_eq!((read.crossfade_secs, read.crossfade_mode), (4, TransitionMode::Fade), "{odd}");
+        }
+    }
+
+    /// Flow shuffle is on in a config from before it, and kept off or on once set.
+    #[test]
+    fn a_config_from_before_flow_shuffle_has_it_on_and_keeps_it_once_set() {
+        let old: super::Config = serde_json::from_str(r#"{"volume":0.4,"crossfade_secs":6}"#).unwrap();
+        assert!(old.flow_shuffle);
+        assert!(super::Config::default().flow_shuffle);
+        for on in [false, true] {
+            let set = super::Config { flow_shuffle: on, ..Default::default() };
+            let text = serde_json::to_string(&set).unwrap();
+            assert!(text.contains(&format!("\"flow_shuffle\":{on}")), "{text}");
+            let back: super::Config = serde_json::from_str(&text).unwrap();
+            assert_eq!(back.flow_shuffle, on);
         }
     }
 

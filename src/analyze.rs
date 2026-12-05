@@ -900,6 +900,10 @@ struct Kept {
     bytes: u64,
     #[serde(rename = "a")]
     analysis: TrackAnalysis,
+    /// The songs (by uri) the player found this file for (see `ensure_soon`): what a
+    /// shuffle finds their readings by in a later run (see `by_uri`).
+    #[serde(rename = "u", skip_serializing_if = "Vec::is_empty")]
+    uris: Vec<String>,
 }
 
 type Readings = HashMap<String, Kept>;
@@ -944,16 +948,68 @@ pub fn ensure_soon(uri: &str, key: String, path: PathBuf, ready: impl FnOnce() +
 
 fn ensure_soon_with(uri: &str, key: String, path: PathBuf, read: impl FnOnce(&Path) -> Option<TrackAnalysis> + Send + 'static, ready: impl FnOnce() + Send + 'static) -> bool {
     KEYS.lock().unwrap().insert(uri.to_owned(), key.clone());
-    if get(&key).is_some() || !READING.lock().unwrap().insert(key.clone()) {
+    // (Kept only while its file is as it was read: a version chosen in its place under
+    // the same key is read again, as `ensure_with` would.)
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).ok();
+    if bytes.is_some_and(|b| fresh(&key, b)) {
+        remember_uri(&key, uri);
         return false;
     }
+    if !READING.lock().unwrap().insert(key.clone()) {
+        return false;
+    }
+    let uri = uri.to_owned();
     crate::pool::spawn(move || {
         if ensure_with(&key, &path, read).is_some() {
+            remember_uri(&key, &uri);
             READING.lock().unwrap().remove(&key);
             ready();
         }
     });
     true
+}
+
+/// Whether the song `key` has a reading of its file at `bytes` long, by this way of reading.
+fn fresh(key: &str, bytes: u64) -> bool {
+    READINGS.read(|r| r.get(key).is_some_and(|k| k.bytes == bytes && k.analysis.schema == SCHEMA_VERSION))
+}
+
+/// Keeps that the song `uri` sounds by the file `key` (see `by_uri`); written only when new.
+fn remember_uri(key: &str, uri: &str) {
+    READINGS.edit_if(|r| match r.get_mut(key) {
+        Some(k) if !k.uris.iter().any(|u| u == uri) => {
+            k.uris.push(uri.to_owned());
+            ((), true)
+        }
+        _ => ((), false),
+    });
+}
+
+/// Keeps `analysis` as the song `uri`'s reading, as if its file had been read (tests elsewhere).
+#[cfg(test)]
+pub fn keep_for_uri(uri: &str, analysis: TrackAnalysis) {
+    READINGS.edit(|r| r.insert(format!("test:uri:{uri}"), Kept { bytes: 1, analysis, uris: vec![uri.to_owned()] }));
+}
+
+/// Every reading kept, by the uris of the songs it was found for: this run's (see
+/// `of_uri`) and those kept from earlier ones. Only what is kept: nothing is read or
+/// fetched. One pass, for looking up a whole queue at once (see `player::flow_order`).
+pub fn by_uri() -> HashMap<String, TrackAnalysis> {
+    let keys = KEYS.lock().unwrap().clone();
+    READINGS.read(|r| {
+        let mut out = HashMap::new();
+        for k in r.values().filter(|k| k.analysis.schema == SCHEMA_VERSION) {
+            for u in &k.uris {
+                out.insert(u.clone(), k.analysis.clone());
+            }
+        }
+        for (uri, key) in keys {
+            if let Some(k) = r.get(&key).filter(|k| k.analysis.schema == SCHEMA_VERSION) {
+                out.insert(uri, k.analysis.clone());
+            }
+        }
+        out
+    })
 }
 
 fn ensure_with(key: &str, path: &Path, read: impl FnOnce(&Path) -> Option<TrackAnalysis>) -> Option<TrackAnalysis> {
@@ -963,7 +1019,10 @@ fn ensure_with(key: &str, path: &Path, read: impl FnOnce(&Path) -> Option<TrackA
         return kept;
     }
     let analysis = read(path)?;
-    READINGS.edit(|r| r.insert(key.to_owned(), Kept { bytes, analysis: analysis.clone() }));
+    READINGS.edit(|r| {
+        let uris = r.remove(key).map(|k| k.uris).unwrap_or_default();
+        r.insert(key.to_owned(), Kept { bytes, analysis: analysis.clone(), uris })
+    });
     Some(analysis)
 }
 
@@ -1243,6 +1302,75 @@ pub fn flow_score(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
     let key = key_distance(a, b).map_or(0.5, |d| [1.0, 0.85, 0.6, 0.3, 0.15, 0.05, 0.0][d.min(6) as usize]);
     let energy = 1.0 - (a.outro_energy - b.intro_energy).abs().min(1.0);
     (0.45 * tempo + 0.35 * key + 0.2 * energy).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------------
+// Flow shuffle
+
+/// Flow shuffle: how many of the songs still to place are weighed for each place (the
+/// first so many of them in the shuffle's own order), so a list of thousands is
+/// ordered at once.
+pub const FLOW_WINDOW: usize = 64;
+
+/// Flow shuffle: how many places from the start are ordered by flow; the read songs
+/// after them keep the shuffle's own order (a list that long is dealt again before it
+/// is heard through, as a rule).
+pub const FLOW_RUN: usize = 256;
+
+/// Flow shuffle picks among this many of the best followers...
+const FLOW_TOP: usize = 3;
+
+/// ...each no more than this below the best (`flow_score`), so a shuffle still varies.
+const FLOW_NEAR: f32 = 0.08;
+
+/// A shuffled order (`rest`, after `start`) leaned on how well each song follows the
+/// one before (`flow_score`), as far as their readings are kept (`lookup`: only what is
+/// kept, read nothing). Every song stays, once. The places of the songs not read are
+/// kept as the shuffle dealt them; the read songs fill the others, each the one that
+/// follows the song before it best among the next `FLOW_WINDOW` of them, picked by
+/// `seed` among the few nearly as good. With `start` not read, or fewer than two read
+/// songs to follow it, the order is as dealt.
+pub fn order_by_flow<T>(start: &T, rest: Vec<T>, seed: u64, lookup: impl Fn(&T) -> Option<TrackAnalysis>) -> Vec<T> {
+    let Some(first) = lookup(start) else { return rest };
+    let readings: Vec<Option<TrackAnalysis>> = rest.iter().map(&lookup).collect();
+    // (The places the read songs fill, and those songs, in the shuffle's order.)
+    let places: Vec<usize> = (0..rest.len()).filter(|&i| readings[i].is_some()).collect();
+    if places.len() < 2 {
+        return rest;
+    }
+    let mut rng = seed | 1;
+    let mut roll = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut pool: Vec<usize> = places.clone();
+    let mut chain: Vec<usize> = Vec::with_capacity(places.len());
+    let mut cur = &first;
+    while !pool.is_empty() && chain.len() < FLOW_RUN {
+        let window = pool.len().min(FLOW_WINDOW);
+        let mut scored: Vec<(usize, f32)> = (0..window).map(|w| (w, readings[pool[w]].as_ref().map_or(0.0, |r| flow_score(cur, r)))).collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let best = scored[0].1;
+        let near = scored.iter().take(FLOW_TOP).take_while(|(_, s)| best - s <= FLOW_NEAR).count().max(1);
+        let w = scored[(roll() % near as u64) as usize].0;
+        let i = pool.remove(w);
+        chain.push(i);
+        cur = readings[i].as_ref().unwrap_or(&first);
+    }
+    chain.extend(pool);
+    let mut slots: Vec<Option<T>> = rest.into_iter().map(Some).collect();
+    let mut out: Vec<Option<T>> = (0..slots.len()).map(|_| None).collect();
+    for (at, i) in places.iter().zip(&chain) {
+        out[*at] = slots[*i].take();
+    }
+    for (at, slot) in slots.into_iter().enumerate() {
+        if slot.is_some() {
+            out[at] = slot;
+        }
+    }
+    out.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -1691,6 +1819,116 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(!ensure_soon_with("spotify:track:soon", key, path, |_| panic!("read again"), || ()));
         assert!(of_uri("spotify:track:soon").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A reading for flow shuffle's tests: `bpm`, Camelot `key` (`8A` is 7, `2B` 13),
+    /// sure of both.
+    fn flow_song(bpm: f32, key: u8) -> TrackAnalysis {
+        TrackAnalysis { schema: SCHEMA_VERSION, bpm: Some(bpm), bpm_conf: 1.0, camelot: Some(key), key_conf: 1.0, outro_energy: 0.5, intro_energy: 0.5, ..Default::default() }
+    }
+
+    fn flow_of<'a>(songs: &'a HashMap<String, TrackAnalysis>) -> impl Fn(&String) -> Option<TrackAnalysis> + 'a {
+        |t: &String| songs.get(t).cloned()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    /// From 124 BPM in 8A, songs that mix (125 in 8A, 126 in 9A) come before one that
+    /// clashes (90 in 2B), whatever the deal and the seed.
+    #[test]
+    fn flow_shuffle_queues_what_mixes_before_what_clashes() {
+        let songs: HashMap<String, TrackAnalysis> = [("start", flow_song(124.0, 7)), ("near", flow_song(125.0, 7)), ("step", flow_song(126.0, 8)), ("clash", flow_song(90.0, 13))].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        for seed in 0..50u64 {
+            let dealt: Vec<String> = if seed % 2 == 0 { vec!["clash".into(), "near".into(), "step".into()] } else { vec!["step".into(), "clash".into(), "near".into()] };
+            let out = order_by_flow(&"start".to_owned(), dealt.clone(), seed, flow_of(&songs));
+            assert_eq!(out.last().map(String::as_str), Some("clash"), "seed {seed}: {out:?}");
+            assert_eq!(sorted(out), sorted(dealt));
+        }
+    }
+
+    /// Every song stays, once: read or not, a few or hundreds; the songs not read keep
+    /// the places the shuffle dealt them.
+    #[test]
+    fn flow_shuffle_keeps_every_song_once() {
+        let mut songs = HashMap::new();
+        songs.insert("start".to_owned(), flow_song(124.0, 7));
+        let dealt: Vec<String> = (0..600).map(|i| format!("s{i}")).collect();
+        for (i, t) in dealt.iter().enumerate() {
+            // (Two in three read, at tempos and keys all round.)
+            if i % 3 != 0 {
+                songs.insert(t.clone(), flow_song(80.0 + (i * 7 % 90) as f32, (i * 5 % 24) as u8));
+            }
+        }
+        for n in [0, 1, 2, 3, 10, 150, 600] {
+            let part = dealt[..n].to_vec();
+            let out = order_by_flow(&"start".to_owned(), part.clone(), 7, flow_of(&songs));
+            assert_eq!(out.len(), part.len());
+            assert_eq!(sorted(out.clone()), sorted(part.clone()), "{n}");
+            for (i, t) in part.iter().enumerate().filter(|(_, t)| !songs.contains_key(*t)) {
+                assert_eq!(&out[i], t, "{n}: a song not read moved");
+            }
+        }
+        // (Nothing read past the start, or the start not read: as dealt.)
+        let none: Vec<String> = (0..20).map(|i| format!("x{i}")).collect();
+        assert_eq!(order_by_flow(&"start".to_owned(), none.clone(), 1, flow_of(&songs)), none);
+        assert_eq!(order_by_flow(&"unread".to_owned(), dealt[..50].to_vec(), 1, flow_of(&songs)), dealt[..50].to_vec());
+        // (A list of thousands, at once.)
+        let big: Vec<String> = (0..5000).map(|i| format!("b{i}")).collect();
+        let many: HashMap<String, TrackAnalysis> = big.iter().enumerate().map(|(i, t)| (t.clone(), flow_song(70.0 + (i * 13 % 110) as f32, (i * 7 % 24) as u8))).chain([("start".to_owned(), flow_song(124.0, 7))]).collect();
+        let at = std::time::Instant::now();
+        let out = order_by_flow(&"start".to_owned(), big.clone(), 3, flow_of(&many));
+        assert!(at.elapsed() < std::time::Duration::from_secs(2), "{:?}", at.elapsed());
+        assert_eq!(sorted(out), sorted(big));
+    }
+
+    /// Among songs that mix about as well, each seed picks its own order; one that
+    /// clashes still comes last.
+    #[test]
+    fn flow_shuffle_varies_by_seed_among_close_matches() {
+        let mut songs: HashMap<String, TrackAnalysis> = (0..8).map(|i| (format!("m{i}"), flow_song(124.0 + (i % 3) as f32 * 0.5, 7))).collect();
+        songs.insert("start".into(), flow_song(124.0, 7));
+        songs.insert("clash".into(), flow_song(90.0, 13));
+        let dealt: Vec<String> = std::iter::once("clash".to_owned()).chain((0..8).map(|i| format!("m{i}"))).collect();
+        let orders: std::collections::HashSet<Vec<String>> = (0..20u64)
+            .map(|seed| {
+                let out = order_by_flow(&"start".to_owned(), dealt.clone(), seed * 7919 + 1, flow_of(&songs));
+                assert_eq!(out.last().map(String::as_str), Some("clash"), "{out:?}");
+                out
+            })
+            .collect();
+        assert!(orders.len() > 3, "only {} orders", orders.len());
+    }
+
+    /// A file changed under the same key (another version chosen in its place) is read
+    /// again beside the player, not taken as read; its song still finds the reading,
+    /// in a later run too (`by_uri`).
+    #[test]
+    fn a_song_read_soon_is_read_again_when_its_file_changes() {
+        let a = Song::new(124.0).read();
+        let b = TrackAnalysis { bpm: Some(90.0), ..a.clone() };
+        let dir = crate::config::dir().join("analyze-soon-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.opus");
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        let key = format!("test:soon-changed-{}", std::process::id());
+        let uri = "spotify:track:soon-changed";
+        READINGS.edit(|r| r.insert(key.clone(), Kept { bytes: 100, analysis: a.clone(), uris: Vec::new() }));
+        assert!(!ensure_soon_with(uri, key.clone(), path.clone(), |_| panic!("read again unchanged"), || ()));
+        assert_eq!(by_uri().get(uri), Some(&a));
+        std::fs::write(&path, [0u8; 101]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let again = b.clone();
+        assert!(ensure_soon_with(uri, key.clone(), path.clone(), move |_| Some(again), move || tx.send(()).unwrap()));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("read again");
+        assert_eq!(get(&key), Some(b.clone()));
+        assert!(fresh(&key, 101));
+        assert_eq!(by_uri().get(uri), Some(&b));
+        // (Remembered on file, not only this run.)
+        assert!(READINGS.read(|r| r[&key].uris.iter().any(|u| u == uri)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

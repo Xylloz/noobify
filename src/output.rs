@@ -1002,8 +1002,11 @@ impl Decks {
         self.take_over(p.id, fade, shaper);
         std::mem::swap(&mut self.primary, &mut p.queue);
         self.end = p.end;
-        // (Its first frames, over a glide, read through it from here.)
-        if let Some(g) = self.glide.as_mut() {
+        // (Its first frames, over a glide, read through it from here; with none here
+        // yet, primed as they come, in `frame`: never on frames of silence.)
+        if !self.primary.is_empty()
+            && let Some(g) = self.glide.as_mut()
+        {
             g.b = Some(Resampler::primed(&mut self.primary, &mut fault::Pace::own()));
         }
     }

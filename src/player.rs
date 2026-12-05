@@ -631,6 +631,30 @@ impl State {
         let now = crate::now_secs();
         self.order = crate::shuffle::deal(&hints, cur, now, &mut || self.roll());
         self.at = 0;
+        self.flow();
+    }
+
+    /// Flow shuffle (see `flow_active`): the order just dealt, after the song first in
+    /// it, leaned on how well each song follows the one before (`analyze::order_by_flow`),
+    /// by the readings kept only. The songs the listener queued themselves keep their
+    /// places; it is never done again to an order they changed (only as one is dealt).
+    fn flow(&mut self) {
+        let Some(start) = self.order.first().and_then(|&i| self.queue.get(i)) else { return };
+        let list = crate::transitions::list_of(start.from.as_deref());
+        let edge = list.and_then(|l| crate::transitions::resolve_default(&l, &start.uri, &start.uri));
+        if !flow_active(flow_shuffle(), crossfade_ms(), crossfade_mode(), edge.as_ref()) {
+            return;
+        }
+        let first = self.order[0];
+        let slots: Vec<usize> = (1..self.order.len()).filter(|&p| self.queue.get(self.order[p]).is_some_and(|t| !self.mine.contains(&t.uri))).collect();
+        let rest: Vec<usize> = slots.iter().map(|&p| self.order[p]).collect();
+        let seed = self.roll();
+        let readings = crate::analyze::by_uri();
+        let queue = &self.queue;
+        let flowed = crate::analyze::order_by_flow(&first, rest, seed, |&i| queue.get(i).and_then(|t| readings.get(&t.uri)).cloned());
+        for (p, i) in slots.into_iter().zip(flowed) {
+            self.order[p] = i;
+        }
     }
 
     /// The queue indices still to come, in the order they will play.
@@ -5707,6 +5731,31 @@ pub(crate) fn armed(plan: &SeamPlan, pos: u32) -> Option<crate::output::Transiti
     }
 }
 
+/// Flow shuffle, as Settings → Playback says (`Config::flow_shuffle`): on unless turned off.
+static FLOW_SHUFFLE: AtomicBool = AtomicBool::new(true);
+
+/// Flow shuffle on or off from now on (see `flow_active`): for the next order dealt.
+pub fn set_flow_shuffle(on: bool) {
+    FLOW_SHUFFLE.store(on, Ordering::Relaxed);
+}
+
+/// Whether Flow shuffle is on in Settings.
+pub fn flow_shuffle() -> bool {
+    FLOW_SHUFFLE.load(Ordering::Relaxed)
+}
+
+/// Whether a shuffled order is leaned on the songs' tempos, keys and energy (see
+/// `State::flow`): Flow shuffle on (`on`), and the songs blending by Auto (DJ), as
+/// `auto_between` would have it: by the list's own way (`list`: the list's Mix, as its
+/// seams shuffled resolve), or with none, Settings' crossfade while on (`cfg_ms`).
+pub(crate) fn flow_active(on: bool, cfg_ms: u32, cfg_mode: crate::transitions::TransitionMode, list: Option<&crate::transitions::TransitionEdge>) -> bool {
+    use crate::transitions::TransitionMode;
+    on && match list {
+        Some(e) => e.mode == TransitionMode::Auto,
+        None => cfg_ms > 0 && cfg_mode == TransitionMode::Auto,
+    }
+}
+
 /// Whether the song playing hands over to the next by Auto (DJ): the seam's way (the
 /// list's own, as a seam made by hand never is), or with none, Settings' crossfade's
 /// while it is on (`cfg_ms`).
@@ -10179,5 +10228,76 @@ mod mix_tests {
         assert!(paused(&mut lanes));
         engine.preview_stop(None);
         assert_eq!(preview_state().stage, PreviewStage::Idle);
+    }
+
+    /// Flow shuffle leans a shuffle only with Flow shuffle on and the songs blending by
+    /// Auto (DJ): Settings' crossfade on Auto (DJ), or the list's own Mix way.
+    #[test]
+    fn flow_shuffle_is_only_for_auto_dj() {
+        let mixed = |mode| Some(edge(mode, 6, 0, 0));
+        assert!(flow_active(true, 6_000, TransitionMode::Auto, None));
+        assert!(!flow_active(false, 6_000, TransitionMode::Auto, None), "turned off");
+        assert!(!flow_active(true, 0, TransitionMode::Auto, None), "crossfade off");
+        assert!(!flow_active(true, 6_000, TransitionMode::Fade, None), "another style");
+        assert!(flow_active(true, 0, TransitionMode::Fade, mixed(TransitionMode::Auto).as_ref()), "the list's Mix on Auto (DJ)");
+        assert!(!flow_active(true, 6_000, TransitionMode::Auto, mixed(TransitionMode::BassSwap).as_ref()), "the list's own way wins");
+        assert!(!flow_active(false, 0, TransitionMode::Fade, mixed(TransitionMode::Auto).as_ref()));
+    }
+
+    /// Shuffled from a list mixed by Auto (DJ), the songs read follow on by tempo and
+    /// key (the one that clashes last); a song the listener queued keeps its place,
+    /// and the list's own order is untouched. Without Auto (DJ), the same deal as ever.
+    #[test]
+    fn a_list_mixed_by_auto_dj_shuffles_by_flow() {
+        let id = std::process::id();
+        let (auto_list, fade_list) = (format!("flow-auto-{id}"), format!("flow-fade-{id}"));
+        tr::set_ephemeral(&tr::list_id(crate::Kind::Playlist, &auto_list).unwrap(), Some(tr::PlaylistMix { enabled: true, default_mode: Some(TransitionMode::Auto), ..Default::default() }));
+        tr::set_ephemeral(&tr::list_id(crate::Kind::Playlist, &fade_list).unwrap(), Some(tr::PlaylistMix { enabled: true, default_mode: Some(TransitionMode::Fade), ..Default::default() }));
+        let read = |bpm: f32, key: u8| crate::analyze::TrackAnalysis { schema: crate::analyze::SCHEMA_VERSION, bpm: Some(bpm), bpm_conf: 1.0, camelot: Some(key), key_conf: 1.0, ..Default::default() };
+        let uris: Vec<String> = ["start", "clash", "near", "step", "mine", "unread"].iter().map(|n| format!("flow:{id}:{n}")).collect();
+        for (uri, a) in uris.iter().zip([read(124.0, 7), read(90.0, 13), read(125.0, 7), read(126.0, 8), read(124.0, 7)]) {
+            crate::analyze::keep_for_uri(uri, a);
+        }
+        let shuffled = |list: &str, rng: u64| {
+            let mut s = super::tests::state(0);
+            s.queue = uris.iter().map(|u| from_list(u, list)).collect();
+            s.rng = rng;
+            s.mine.insert(uris[4].clone());
+            s.set_shuffle(true);
+            let coming: Vec<String> = s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect();
+            let listed: Vec<String> = s.queue.iter().map(|t| t.uri.clone()).collect();
+            (coming, listed, s.order.clone())
+        };
+        for rng in [0x9e3779b97f4a7c15u64, 12345, 999_999_937, 0xdead_beef] {
+            let (coming, listed, order) = shuffled(&auto_list, rng);
+            assert_eq!(listed, uris, "the list's order is untouched");
+            assert_eq!(order[0], 0, "the song playing first");
+            let mut all = coming.clone();
+            all.sort();
+            let mut want = uris[1..].to_vec();
+            want.sort();
+            assert_eq!(all, want, "every song once");
+            let read_only: Vec<&String> = coming.iter().filter(|u| *u != &uris[4] && *u != &uris[5]).collect();
+            assert_eq!(read_only.last(), Some(&&uris[1]), "the clash comes last of those read: {coming:?}");
+            // The song queued, and the one not read, stay where the deal put them.
+            let (_, _, plain) = shuffled(&fade_list, rng);
+            for pinned in [4usize, 5] {
+                assert_eq!(order.iter().position(|&i| i == pinned), plain.iter().position(|&i| i == pinned), "{pinned}");
+            }
+        }
+        // (Not by Auto (DJ): as dealt, the clash wherever it falls.)
+        let firsts: std::collections::HashSet<usize> = (1..40u64).map(|r| shuffled(&fade_list, r * 0x9e37_79b9).2[1]).collect();
+        assert!(firsts.contains(&1), "a plain shuffle can put the clash next");
+        // A song moved by hand stays moved: nothing deals again.
+        let mut s = super::tests::state(0);
+        s.queue = uris.iter().map(|u| from_list(u, &auto_list)).collect();
+        s.set_shuffle(true);
+        let last = s.upcoming().len() - 1;
+        s.move_upcoming(last, 0);
+        let moved = s.upcoming();
+        s.set_shuffle(true);
+        assert_eq!(s.upcoming(), moved);
+        tr::set_ephemeral(&tr::list_id(crate::Kind::Playlist, &auto_list).unwrap(), None);
+        tr::set_ephemeral(&tr::list_id(crate::Kind::Playlist, &fade_list).unwrap(), None);
     }
 }

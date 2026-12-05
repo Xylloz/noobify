@@ -477,6 +477,7 @@ pub(crate) enum Row {
     Normalize,
     Crossfade,
     CrossfadeStyle,
+    FlowShuffle,
     Autoplay,
     Equalizer,
     Lyrics,
@@ -550,10 +551,11 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 52] = [
+static ROWS: [Entry; 53] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
+    e(Row::FlowShuffle, Tab::Playback, "Flow shuffle", "Match BPM & key when shuffling with Auto (DJ) using cached songs", "flow shuffle bpm key camelot tempo energy auto dj mix harmonic smooth order"),
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
@@ -1423,7 +1425,7 @@ impl App {
     }
 
     fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if f.any(&[Row::Normalize, Row::Crossfade, Row::CrossfadeStyle, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
+        if f.any(&[Row::Normalize, Row::Crossfade, Row::CrossfadeStyle, Row::FlowShuffle, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
             card(ui, |ui| self.playback_card(ui, ctx, cfg, f));
         }
     }
@@ -1469,6 +1471,24 @@ impl App {
             if let Some(mode) = pick.and_then(|at| crate::player::CROSSFADE_MODES.get(at).copied()) {
                 crate::player::set_crossfade_mode(mode);
                 config::update(|c| c.crossfade_mode = mode);
+            }
+        }
+        // Shuffle leaning on tempo, key and energy: only heard with Auto (DJ) blending
+        // (Settings' own, or a playlist's Mix), so dimmed without; still set for then.
+        if f.shows(Row::FlowShuffle) {
+            let e = entry(Row::FlowShuffle);
+            let on = crate::player::flow_shuffle();
+            let heard = crate::player::crossfade_ms() > 0 && crate::player::crossfade_mode() == crate::transitions::TransitionMode::Auto;
+            let mut flip = false;
+            row(ui, e.title, e.about, |ui| {
+                if !heard {
+                    ui.multiply_opacity(0.55);
+                }
+                flip = switch(ui, on);
+            });
+            if flip {
+                crate::player::set_flow_shuffle(!on);
+                config::update(|c| c.flow_shuffle = !on);
             }
         }
         if f.shows(Row::Autoplay) {
@@ -2875,6 +2895,18 @@ mod tests {
         assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library", "Connections", "Shortcuts", "Updates"]);
         // One word each, so the rail never cuts one off.
         assert!(Tab::ALL.iter().all(|t| !t.name().contains(' ')));
+    }
+
+    /// Flow shuffle sits on Playback right under Crossfade style, found by the words
+    /// people use for it.
+    #[test]
+    fn flow_shuffle_is_under_crossfade_style_and_found_by_its_words() {
+        assert_eq!((entry(Row::FlowShuffle).tab, entry(Row::FlowShuffle).title), (Tab::Playback, "Flow shuffle"));
+        let at = |row: Row| ROWS.iter().position(|e| e.row == row).unwrap();
+        assert_eq!(at(Row::FlowShuffle), at(Row::CrossfadeStyle) + 1);
+        for query in ["flow", "shuffle", "bpm", "key", "auto", "dj", "mix", "Flow shuffle"] {
+            assert!(matching(query).contains(&Row::FlowShuffle), "{query:?} doesn't find Flow shuffle: {:?}", matching(query));
+        }
     }
 
     /// Crossfade style sits on Playback right under Crossfade, found by the words people
