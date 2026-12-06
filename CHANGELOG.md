@@ -6,6 +6,19 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.4-beta.3
+
+Auto (DJ) transitions with beat-locked tempo glide, sample-exact handover, and Flow shuffle.
+
+### New
+- **Auto (DJ)**: Pick **Auto (DJ)** in **Settings -> Playback -> Crossfade style** or in any playlist's **Mix** bar to automatically analyze cached intro/outro edges (BPM, beat grid, bass, key, and silence trim) and choose the best transition style and beat-aligned timing per pair — pre-banking only **Up Next #1** ahead of time, while custom seams always win.
+- **Beat-locked tempo glide**: When two songs are within 6% BPM (including half/double-time), a smooth zero-allocation cubic tempo glide keeps kicks locked together across the entire blend and lands cleanly at native speed. Larger BPM jumps use filter-wash **Rise**, **Fade**, or **No blend** without stretching vocals.
+- **Flow shuffle**: Shuffling with **Auto (DJ)** enabled now orders your upcoming queue for smooth BPM and Camelot key continuity using cached tracks, without touching your playlist's saved order (toggleable in **Settings -> Playback**).
+
+### Improved
+- **Sample-exact deck handover**: Armed transitions now start on the exact audio frame instead of a wall-clock timer, eliminating timer jitter on beat-matched blends.
+- **Shareable Auto Mix**: Shared playlist links now carry `"auto"` Mix settings cleanly (alongside `noobify-relay` validation) and Listening Parties broadcast the resolved transition so all guests hear Auto (DJ) blends in sync.
+
 ## 0.5.4-beta.2
 
 Better Mix transitions, global Crossfade style in Settings, shareable Mix playlists, and shuffle/duration fixes.
