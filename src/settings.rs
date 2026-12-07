@@ -525,6 +525,7 @@ pub(crate) enum Row {
     Experimental,
     Older,
     OwnSpotify,
+    LegacySpotifyStream,
     Discogs,
     AppData,
 }
@@ -551,7 +552,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 53] = [
+static ROWS: [Entry; 54] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
@@ -603,6 +604,7 @@ static ROWS: [Entry; 53] = [
     adv(Row::Experimental, "Experimental updates", "Early versions with new features; they can have bugs.", "beta preview prerelease channel stable"),
     adv(Row::Older, "Older versions", "Go back to an earlier noobify. Your library and settings are kept.", "rollback downgrade previous install"),
     adv(Row::OwnSpotify, "Own Spotify app", "Leave empty, or your own Spotify app's Client ID.", "developer api redirect uri"),
+    adv(Row::LegacySpotifyStream, "Legacy Spotify streaming (deprecated)", "Stream Spotify Premium directly via librespot. Off unlocks fast loading, Crossfade, Auto (DJ), Flow shuffle and offline cache; scheduled for removal.", "librespot spotify premium playback youtube deprecated old legacy stream direct"),
     adv(Row::Discogs, "Discogs token", "Free from discogs.com/settings/developers. Makes digging faster.", "api records dig"),
     adv(Row::AppData, "App data folder", "Your settings, history and song cache.", "files appdata config noobify's open"),
 ];
@@ -651,15 +653,15 @@ struct Has {
     older: bool,
 }
 
-/// Whether a row has anything to show: plays from other Spotify devices only with
-/// Spotify connected, the wallpaper's row only on a theme that shows it, and so on.
+/// Whether a row has anything to show: plays from other Spotify devices and streaming
+/// from Spotify itself only with Spotify connected, the wallpaper's row only on a theme that shows it, and so on.
 fn present(row: Row, has: &Has) -> bool {
     match row {
         Row::Wallpaper => has.wallpaper,
         Row::Hidden => has.hidden,
         Row::Showcase => has.sharing,
         Row::StatsFields => has.sharing || has.widget,
-        Row::SpotifyDevices => has.spotify,
+        Row::SpotifyDevices | Row::LegacySpotifyStream => has.spotify,
         Row::Discord => has.discord,
         Row::DiscordWidget => has.discord_widget,
         Row::UpdateAuto => has.update_auto,
@@ -2632,6 +2634,16 @@ impl App {
                 ui.label(RichText::new(why).size(11.5).color(p.accent));
             }
         }
+        if f.shows(Row::LegacySpotifyStream) {
+            let e = entry(Row::LegacySpotifyStream);
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, cfg.legacy_spotify_stream) {
+                    let next = !cfg.legacy_spotify_stream;
+                    crate::player::set_legacy_spotify_stream(next);
+                    config::update(|c| c.legacy_spotify_stream = next);
+                }
+            });
+        }
         if f.shows(Row::Discogs) {
             let e = entry(Row::Discogs);
             let mut discogs = None;
@@ -2949,8 +2961,24 @@ mod tests {
         assert_eq!(on(Row::Reactions), (Tab::Connections, false));
         assert_eq!(on(Row::LastFm), (Tab::Connections, false));
         assert_eq!(on(Row::MediaKeys), (Tab::Shortcuts, false));
-        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::Experimental, Row::Older, Row::OwnSpotify, Row::Discogs, Row::AppData] {
+        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::Experimental, Row::Older, Row::OwnSpotify, Row::LegacySpotifyStream, Row::Discogs, Row::AppData] {
             assert_eq!(on(deep), (Tab::Updates, true));
+        }
+    }
+
+    /// Streaming from Spotify itself is under Advanced, there only with Spotify connected,
+    /// and found by what it is called and what it is made of.
+    #[test]
+    fn legacy_spotify_streaming_is_in_advanced_only_with_spotify_and_found_by_its_words() {
+        let row = Row::LegacySpotifyStream;
+        assert_eq!((entry(row).tab, entry(row).advanced), (Tab::Updates, true));
+        assert!(present(row, &Has { spotify: true, ..Default::default() }));
+        let without = Has { spotify: false, ..all() };
+        assert!(!present(row, &without));
+        for query in ["librespot", "legacy", "deprecated", "spotify stream"] {
+            assert!(matching(query).contains(&row), "{query:?} doesn't find it: {:?}", matching(query));
+            assert!(Filter::new(query, &all()).shows(row), "{query:?}");
+            assert!(!Filter::new(query, &without).shows(row), "{query:?} shows it without Spotify");
         }
     }
 
@@ -3030,9 +3058,12 @@ mod tests {
     }
 
     /// A row's words are one short line: 15 words at most (the rule the long ones broke).
+    /// But for streaming from Spotify itself, whose words, approved as they are, say what
+    /// it costs and that it is going; held to those very words.
     #[test]
     fn every_rows_words_are_a_short_line() {
-        for e in &ROWS {
+        assert_eq!(entry(Row::LegacySpotifyStream).about, "Stream Spotify Premium directly via librespot. Off unlocks fast loading, Crossfade, Auto (DJ), Flow shuffle and offline cache; scheduled for removal.");
+        for e in ROWS.iter().filter(|e| e.row != Row::LegacySpotifyStream) {
             let words = e.about.split_whitespace().count();
             assert!(words <= 15, "{:?} says {words} words: {}", e.row, e.about);
         }

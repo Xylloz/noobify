@@ -1518,13 +1518,45 @@ pub(crate) fn spotify_streams_for_tests(on: bool) {
     SPOTIFY_STREAMS.store(on, Ordering::Relaxed);
 }
 
-/// Whether Spotify streams to this account (Premium, and not refused this app).
+/// Whether Spotify streams to this account (Premium, and not refused this app), and is
+/// to (`legacy_spotify_stream`).
 static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
+
+/// Whether Premium's songs are streamed from Spotify itself, through librespot
+/// (`Config::legacy_spotify_stream`; deprecated). Off, the session is only read through
+/// (the library, pages, stations): librespot's player and its speakers are never made,
+/// and Spotify's songs play as everything else does (the bank, YouTube, SoundCloud).
+static LEGACY_SPOTIFY_STREAM: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// The same, as a test on this thread has it (none: as set), so tests of it don't
+    /// change it under others running beside them.
+    static LEGACY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn legacy_spotify_stream() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LEGACY_HERE.with(|c| c.get()) {
+        return on;
+    }
+    LEGACY_SPOTIFY_STREAM.load(Ordering::Relaxed)
+}
+
+/// Streams Premium's songs from Spotify itself from now on, or no longer: the player
+/// follows at once (see `Engine::legacy_changed`), no restart needed.
+pub fn set_legacy_spotify_stream(on: bool) {
+    if LEGACY_SPOTIFY_STREAM.swap(on, Ordering::Relaxed) != on
+        && let Some(tx) = CROSSFADE_TELL.lock().unwrap().as_ref()
+    {
+        let _ = tx.send(Cmd::LegacySpotifyStream(on));
+    }
+}
 
 /// Whether this song's sound is Spotify's own stream, not YouTube's copy in the bank.
 pub fn spotify_streams(t: &Track) -> bool {
     #[cfg(feature = "e2e")]
-    if t.uri.starts_with("spotify:track:") && PRETEND_PREMIUM.load(Ordering::Relaxed) {
+    if t.uri.starts_with("spotify:track:") && pretending_premium() {
         return true;
     }
     t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)
@@ -1532,13 +1564,22 @@ pub fn spotify_streams(t: &Track) -> bool {
 
 /// The e2e cold-start stress test's Premium account, as far as YouTube's fetching ahead
 /// goes (`spotify_streams`, and the player's `youtube_source`, as with a Premium
-/// session): its run is sealed, with no Spotify account to say so.
+/// session streaming the old way, `legacy_spotify_stream`): its run is sealed, with no
+/// Spotify account to say so.
 #[cfg(feature = "e2e")]
 static PRETEND_PREMIUM: AtomicBool = AtomicBool::new(false);
 
+/// (Streaming the old way goes with it, and is as the settings have it once over. Said
+/// to no player: there is no session for it to open or to let go of.)
 #[cfg(feature = "e2e")]
 pub(crate) fn pretend_premium(on: bool) {
+    LEGACY_SPOTIFY_STREAM.store(on || crate::config::load().legacy_spotify_stream, Ordering::Relaxed);
     PRETEND_PREMIUM.store(on, Ordering::Relaxed);
+}
+
+#[cfg(feature = "e2e")]
+fn pretending_premium() -> bool {
+    legacy_spotify_stream() && PRETEND_PREMIUM.load(Ordering::Relaxed)
 }
 
 /// Whether Spotify streams to this account at all (any of its songs plays here).
@@ -1641,6 +1682,8 @@ enum Cmd {
     SpotifyRetry(u64),
     /// Spotify said what kind of account this is (see `Engine::adopt`).
     AccountKind,
+    /// Streaming from Spotify itself was turned on or off (see `legacy_spotify_stream`).
+    LegacySpotifyStream(bool),
 }
 
 impl Cmd {
@@ -1649,7 +1692,7 @@ impl Cmd {
     /// Spotify connected (which songs wait on). The rest are reads through the session.
     fn foreground(&self) -> bool {
         match self {
-            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::PartyMix(_) | Cmd::PartyMixStep(_) | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewReady(..) | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) => true,
+            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::PartyMix(_) | Cmd::PartyMixStep(_) | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewReady(..) | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) | Cmd::Refused(_) | Cmd::SpotifyRetry(_) | Cmd::LegacySpotifyStream(_) => true,
             #[cfg(feature = "e2e")]
             Cmd::E2eUnavailable(_) => true,
             Cmd::Connect | Cmd::Session(..) | Cmd::Radio(..) | Cmd::Artist(..) | Cmd::Similar(..) | Cmd::Albums(..) | Cmd::Releases(..) | Cmd::Album(..) | Cmd::Ahead | Cmd::Picks(_) | Cmd::AccountKind => false,
@@ -2076,6 +2119,8 @@ fn back_online(state: Arc<Mutex<State>>, tx: CmdTx, loads: Arc<AtomicU64>, no_sp
             if stopped {
                 load_current(&tx, &loads);
             }
+            // (Not streaming from Spotify itself, this only has it tried again at once by
+            // whatever reads through the session next: see `Cmd::Connect`.)
             if !no_spotify && crate::net::wait_turn(Turn::Spotify, std::time::Duration::from_secs(60)) {
                 let _ = tx.send(Cmd::Connect);
             }
@@ -2130,7 +2175,9 @@ pub struct PlayerHandle {
 }
 
 impl PlayerHandle {
-    /// Starts the engine thread and begins connecting to Spotify.
+    /// Starts the engine thread and, where Spotify itself streams the songs
+    /// (`legacy_spotify_stream`), begins connecting to it. Otherwise its session is opened
+    /// by the first that reads through it (the library's sync, see `with_session`).
     pub fn start(no_spotify: bool, api: Option<Api>, notify: Notify, volume: f32) -> Result<Self, String> {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2167,6 +2214,7 @@ impl PlayerHandle {
         // Shuffle and repeat as they were left.
         let cfg = crate::config::load();
         state.locked().restore_modes(cfg.shuffle, cfg.repeat);
+        LEGACY_SPOTIFY_STREAM.store(cfg.legacy_spotify_stream, Ordering::Relaxed);
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
         let (tx, rx) = lanes();
@@ -2235,7 +2283,9 @@ impl PlayerHandle {
         back_online(state.clone(), tx.clone(), loads.clone(), no_spotify);
         let handle = Self { state, tx, loads, chosen, mixer, volume: volume_bits };
         handle.set_volume(volume);
-        let _ = handle.tx.send(Cmd::Connect);
+        if legacy_spotify_stream() {
+            let _ = handle.tx.send(Cmd::Connect);
+        }
         crate::remote::serve(handle.clone());
         Ok(handle)
     }
@@ -3187,22 +3237,36 @@ impl Engine {
         s.failed = true;
     }
 
-    /// `connect`, for a song coming up (its audio, or the station autoplay asks for after
-    /// it): found unreachable, Spotify is left alone for `SPOTIFY_BACKOFF`, saying again
-    /// what it said, so the songs in a row don't each wait out its silence in turn.
-    /// (What the listener opens themselves, a page read through the session, still
-    /// tries it each time: see `connect`.)
-    async fn connect_for_song(&mut self) -> Result<Arc<Player>, String> {
+    /// `connect_session`, for a song coming up (its audio, or the station autoplay asks
+    /// for after it): found unreachable, Spotify is left alone for `SPOTIFY_BACKOFF`,
+    /// saying again what it said, so the songs in a row don't each wait out its silence
+    /// in turn.
+    async fn connect_session_for_song(&mut self) -> Result<Session, String> {
         if let Some(why) = self.spotify_down.holds(Instant::now()) {
             return Err(why.to_owned());
         }
-        self.connect().await
+        self.connect_session().await
     }
 
-    /// The live session and player, if there are both.
-    fn alive(&self) -> Option<Arc<Player>> {
-        let alive = self.session.as_ref().is_some_and(|s| !s.is_invalid());
-        self.player.clone().filter(|_| alive)
+    /// `connect_session_for_song`, with the player for its audio.
+    async fn connect_for_song(&mut self) -> Result<Arc<Player>, String> {
+        let session = self.connect_session_for_song().await?;
+        Ok(self.player_for(session))
+    }
+
+    /// The live session, if there is one: all that reading through it needs.
+    fn session_alive(&self) -> Option<Session> {
+        self.session.clone().filter(|s| !s.is_invalid())
+    }
+
+    /// librespot's player, if there is one on a live session.
+    fn player_alive(&self) -> Option<Arc<Player>> {
+        self.player.clone().filter(|_| self.session_alive().is_some())
+    }
+
+    /// The live player, or one made now for `session`.
+    fn player_for(&mut self, session: Session) -> Arc<Player> {
+        self.player_alive().unwrap_or_else(|| self.ensure_player(session))
     }
 
     /// Why Spotify isn't connected to at all now (no account, offline), if so.
@@ -3222,13 +3286,20 @@ impl Engine {
         None
     }
 
-    /// Makes sure there is a live session and player, reconnecting if the old one
-    /// dropped. Connecting runs beside the loop (see `begin_connect`), and is waited for
+    /// Makes sure there is a live session and player (see `connect_session`): only for
+    /// songs Spotify itself streams.
+    async fn connect(&mut self) -> Result<Arc<Player>, String> {
+        let session = self.connect_session().await?;
+        Ok(self.player_for(session))
+    }
+
+    /// Makes sure there is a live session, reconnecting if the old one dropped; no player
+    /// is made for it where Spotify itself streams nothing. Connecting runs beside the loop (see `begin_connect`), and is waited for
     /// here only until the listener asks for something else: then `CONNECT_LET_GO`, and
     /// the song waiting for it is loaded again once connected (see `connected`).
-    async fn connect(&mut self) -> Result<Arc<Player>, String> {
-        if let Some(p) = self.alive() {
-            return Ok(p);
+    async fn connect_session(&mut self) -> Result<Session, String> {
+        if let Some(session) = self.session_alive() {
+            return Ok(session);
         }
         if let Some(why) = self.not_tried() {
             return Err(why);
@@ -3256,7 +3327,7 @@ impl Engine {
         };
         match self.connected(number, got) {
             Some(connected) => connected,
-            None => self.alive().ok_or_else(|| "Not connected to Spotify".to_owned()),
+            None => self.session_alive().ok_or_else(|| "Not connected to Spotify".to_owned()),
         }
     }
 
@@ -3283,14 +3354,14 @@ impl Engine {
     /// The connecting of this number is over: its session taken up (or why not noted, so
     /// songs don't wait on Spotify again for a while), what waited on it answered, and a
     /// song left waiting for it loaded again. `None` if this was said already.
-    fn connected(&mut self, number: u64, got: Result<Session, String>) -> Option<Result<Arc<Player>, String>> {
+    fn connected(&mut self, number: u64, got: Result<Session, String>) -> Option<Result<Session, String>> {
         if self.connecting.as_ref().map(|(n, _)| *n) != Some(number) {
             return None;
         }
         self.connecting = None;
-        let connected = got.map(|session| self.take_up(session));
-        match &connected {
-            Ok(_) => {
+        match &got {
+            Ok(session) => {
+                self.take_up(session.clone());
                 self.spotify_down.clear();
                 self.audio_up();
             }
@@ -3299,12 +3370,8 @@ impl Engine {
                 crate::trace(&format!("player: Spotify couldn't be connected to ({why}); songs don't wait on it again for {} s", self.spotify_down.wait().as_secs()));
             }
         }
-        let session = match &connected {
-            Ok(_) => self.session.clone().ok_or_else(|| "Not connected to Spotify".to_owned()),
-            Err(why) => Err(why.clone()),
-        };
         for waiter in std::mem::take(&mut self.session_waiters) {
-            waiter(session.clone());
+            waiter(got.clone());
         }
         if let Some(n) = self.after_connect.take()
             && n == self.loads.load(Ordering::SeqCst)
@@ -3313,7 +3380,7 @@ impl Engine {
         {
             let _ = self.tx.send(Cmd::LoadCurrent(n));
         }
-        Some(connected)
+        Some(got)
     }
 
     /// Gives `then` the live session: at once if there is one, or once connected (one
@@ -3321,8 +3388,8 @@ impl Engine {
     /// While Spotify was found unreachable a moment ago (see `SpotifyDown`), it is told
     /// so at once rather than trying again for each read.
     fn with_session(&mut self, then: Box<dyn FnOnce(Result<Session, String>) + Send>) {
-        if let (Some(_), Some(session)) = (self.alive(), &self.session) {
-            return then(Ok(session.clone()));
+        if let Some(session) = self.session_alive() {
+            return then(Ok(session));
         }
         if let Some(why) = self.not_tried() {
             return then(Err(why));
@@ -3334,8 +3401,17 @@ impl Engine {
         self.begin_connect();
     }
 
-    /// Takes up a session just opened: the player is given it (or made for it).
-    fn take_up(&mut self, session: Session) -> Arc<Player> {
+    /// Takes up a session just opened: the player is given it (or made for it) where
+    /// Spotify itself streams the songs, and only then (see `legacy_spotify_stream`).
+    fn take_up(&mut self, session: Session) {
+        if legacy_spotify_stream() {
+            self.ensure_player(session.clone());
+        }
+        self.adopt(session);
+    }
+
+    /// librespot's player on `session`: the one there is given it, or one made.
+    fn ensure_player(&mut self, session: Session) -> Arc<Player> {
         let player = match &self.player {
             Some(p) if !p.is_invalid() => {
                 p.set_session(session.clone());
@@ -3360,8 +3436,50 @@ impl Engine {
             }
         };
         self.player = Some(player.clone());
-        self.adopt(session);
         player
+    }
+
+    /// Streaming from Spotify itself was turned on or off in Settings (see
+    /// `legacy_spotify_stream`). On, its songs stream from the next one. Off, librespot's
+    /// player goes with its speakers (the session stays, to be read through), and a song
+    /// it was playing or getting ready goes on from where it was, from elsewhere.
+    async fn legacy_changed(&mut self, on: bool) {
+        self.sync_spotify_streams();
+        if on {
+            if self.session_alive().is_none() && self.not_tried().is_none() {
+                self.begin_connect();
+            }
+            return self.crossfade_changed();
+        }
+        let waits = self.after_connect.take() == Some(self.loads.load(Ordering::SeqCst));
+        let was_its = (self.spotify_loaded.take().is_some() || waits) && self.yt.is_none();
+        if let Some(p) = self.player.take() {
+            p.stop();
+        }
+        self.events = None;
+        self.spotify_wait = None;
+        self.spotify_retry = None;
+        let (at, paused, stopped) = {
+            let s = self.state.locked();
+            (s.position_ms(), !s.playing && !s.loading, s.current().is_none() || s.failed || s.ended)
+        };
+        if was_its && !stopped {
+            // (A load of its own: what was still to be said of Spotify's says nothing of
+            // this one. Still the listener's own, if they started it: see `load_again`.)
+            let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.listener {
+                self.chosen.store(n, Ordering::SeqCst);
+            }
+            self.load_at(at).await;
+            if let Some((_, yt)) = &self.yt {
+                if paused {
+                    yt.pause(true);
+                }
+                yt.seek(at);
+                self.state.locked().set_pos(at);
+            }
+        }
+        self.crossfade_changed();
     }
 
     /// A session taken up: whether Spotify streams to this account is said at once
@@ -3387,7 +3505,7 @@ impl Engine {
     /// Says whether Spotify streams to this account (see `SPOTIFY_STREAMS`): a session,
     /// not refused this app, and not a free account.
     fn sync_spotify_streams(&self) {
-        SPOTIFY_STREAMS.store(self.session.is_some() && !self.refused && !self.free(), Ordering::Relaxed);
+        SPOTIFY_STREAMS.store(legacy_spotify_stream() && self.session.is_some() && !self.refused && !self.free(), Ordering::Relaxed);
     }
 
     async fn command(&mut self, cmd: Cmd) {
@@ -3402,9 +3520,11 @@ impl Engine {
                 // `back_online`: what Spotify failed at before says nothing of it now,
                 // so it is tried here at once, and its back-off begins anew.)
                 // (Beside the loop: what comes of it is `Cmd::Connected`.)
+                // (Streaming nothing from Spotify itself, no song waits on it: whatever
+                // reads through the session next opens it.)
                 self.spotify_down.clear();
                 self.audio_up();
-                if self.alive().is_none() && self.not_tried().is_none() {
+                if legacy_spotify_stream() && self.session_alive().is_none() && self.not_tried().is_none() {
                     self.begin_connect();
                 }
             }
@@ -3415,6 +3535,9 @@ impl Engine {
             }
             Cmd::Refused(refused) => self.refusal(refused),
             Cmd::AccountKind => self.sync_spotify_streams(),
+            // (Turned back again meanwhile: what was said last counts.)
+            Cmd::LegacySpotifyStream(on) if on != legacy_spotify_stream() => {}
+            Cmd::LegacySpotifyStream(on) => self.legacy_changed(on).await,
             // Tried on Spotify again only while the song refused still waits to start:
             // not once it was given up on (`Cmd::Overdue`) or replaced meanwhile.
             Cmd::SpotifyRetry(load) => {
@@ -3958,6 +4081,10 @@ impl Engine {
         }
         // (Spotify's own stream: nothing blends into it.)
         self.crossfade_cancel();
+        // (Not streamed, there is nothing to find it by: a song Spotify never described.)
+        if !legacy_spotify_stream() && !self.no_spotify {
+            return self.song_failed("Spotify didn't say what this song is, so it can't be found elsewhere".into());
+        }
         self.waited_on = Some((n, None));
         let asked = Instant::now();
         let connected = self.connect_for_song().await;
@@ -4667,13 +4794,13 @@ impl Engine {
         // (The e2e stress test's Premium account, with no session to say so: its songs
         // are Spotify's own, as a Premium session's are, see `pretend_premium`.)
         #[cfg(feature = "e2e")]
-        if !passed_over && track.uri.starts_with("spotify:track:") && PRETEND_PREMIUM.load(Ordering::Relaxed) {
+        if !passed_over && track.uri.starts_with("spotify:track:") && pretending_premium() {
             return None;
         }
         // (While Spotify's playback is left alone, `audio_down`, its songs go elsewhere
-        // as a refused account's do.)
+        // as a refused account's do; and so they all do unless streamed the old way.)
         let audio_down = self.audio_down.holds(Instant::now()).is_some();
-        youtube::source_for(track, passed_over || spotify_songs_elsewhere(self.no_spotify, self.refused || self.free() || audio_down, offline_copy))
+        youtube::source_for(track, passed_over || spotify_songs_elsewhere(self.no_spotify, !legacy_spotify_stream() || self.refused || self.free() || audio_down, offline_copy))
     }
 
     /// Spotify described `song` fine but its player refused it (`Probe::Described`), at
@@ -4979,8 +5106,9 @@ impl Engine {
         let offline = !crate::net::may(crate::net::Turn::Autoplay);
         // (Its station is read on the worker too, not in the loop: see `aside`.)
         let station = match cur.uri.starts_with("spotify:track:") && !offline {
-            // (Not waited on while Spotify can't be reached: see `connect_for_song`.)
-            true => self.connect_for_song().await.ok().and(self.session.clone()).map(|session| (session, tokio::runtime::Handle::current())),
+            // (Not waited on while Spotify can't be reached; the session alone, no player:
+            // see `connect_session_for_song`.)
+            true => self.connect_session_for_song().await.ok().map(|session| (session, tokio::runtime::Handle::current())),
             false => None,
         };
         // YouTube's answer takes a few seconds; the player must stay responsive.
@@ -6321,7 +6449,7 @@ mod tests {
         let track = Track { uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
         let signed_out = youtube::source_for(&track, spotify_songs_elsewhere(true, false, false));
         let refused = youtube::source_for(&track, spotify_songs_elsewhere(false, true, false));
-        assert!(matches!(&signed_out, Some(youtube::Source::Match(q, 200, _)) if q == "Artist - Song"), "signed out: matched on YouTube");
+        assert!(matches!(&signed_out, Some(youtube::Source::Match(q, 200, ..)) if q == "Artist - Song"), "signed out: matched on YouTube");
         assert_eq!(signed_out.as_ref().map(youtube::key_of), refused.as_ref().map(youtube::key_of), "as for an account Spotify won't stream to");
         assert_eq!(signed_out.as_ref().map(youtube::key_of), youtube::bank_key(&track.uri), "under the key its saved copy has");
         assert!(youtube::source_for(&track, spotify_songs_elsewhere(false, false, false)).is_none(), "Premium: Spotify streams it");
@@ -6599,7 +6727,7 @@ mod tests {
     fn with_spotify_unreachable_a_song_plays_from_its_copy_or_youtube() {
         let track = Track { uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
         let down = when_spotify_is_down(&track, true);
-        assert!(matches!(&down, Some(youtube::Source::Match(q, 200, _)) if q == "Artist - Song"), "matched as any Spotify song is");
+        assert!(matches!(&down, Some(youtube::Source::Match(q, 200, ..)) if q == "Artist - Song"), "matched as any Spotify song is");
         let refused = youtube::source_for(&track, spotify_songs_elsewhere(false, true, false));
         assert_eq!(down.as_ref().map(youtube::key_of), refused.as_ref().map(youtube::key_of), "the same source as for an account Spotify won't stream to");
         assert_eq!(down.as_ref().map(youtube::key_of), youtube::bank_key(&track.uri), "under the key its copy in the bank has");
@@ -6799,7 +6927,8 @@ mod tests {
 
         // A song playing on Spotify clears it, and the count begins again.
         engine.audio_down.failed(Instant::now(), "two songs".into());
-        let player = engine.take_up(Session::new(librespot_core::SessionConfig::default(), None));
+        LEGACY_HERE.with(|c| c.set(Some(true)));
+        engine.take_up(Session::new(librespot_core::SessionConfig::default(), None));
         engine.spotify_heard = (engine.spotify_loads, Some(1));
         engine.event(PlayerEvent::Playing { play_request_id: 1, track_id: SpotifyUri::from_uri(a).unwrap(), position_ms: 0 });
         assert!(engine.audio_down.holds(Instant::now()).is_none(), "still left alone while a song plays on Spotify");
@@ -6811,7 +6940,6 @@ mod tests {
         assert!(engine.audio_down.holds(Instant::now()).is_some());
         rt.block_on(engine.command(Cmd::Connect));
         assert!(engine.audio_down.holds(Instant::now()).is_none() && engine.refused_in_a_row == 0, "kept past Connect");
-        drop(player);
     }
 
     /// After two songs Spotify described fine and refused all the same (as asked again
@@ -6835,6 +6963,7 @@ mod tests {
         let _reset = Reset;
         let song = |id: &str| Track { uri: format!("spotify:track:{id}"), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
         let (mut engine, _tx, mut lanes, state) = test_engine();
+        LEGACY_HERE.with(|c| c.set(Some(true)));
         let third = song("3rdS0ng0n0Sp0tify0000a");
         assert!(engine.song_source(&third).is_none(), "Spotify doesn't stream it to begin with");
         for id in ["1stS0ng0n0Sp0tify0000a", "2ndS0ng0n0Sp0tify0000a"] {
@@ -7281,7 +7410,17 @@ mod tests {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let _in = rt.enter();
         let song = Track { uri: "spotify:track:0c0ld5tart0streams0said".into(), ..Default::default() };
+        // Not streamed from Spotify itself (as noobify comes): never said to, even for a
+        // Premium account.
+        LEGACY_HERE.with(|c| c.set(Some(false)));
+        let (mut engine, _tx, _lanes, _state) = test_engine();
+        let session = Session::new(librespot_core::SessionConfig::default(), None);
+        session.set_user_attribute("type", "premium");
+        engine.adopt(session);
+        assert!(!spotify_streams(&song), "said to stream with streaming from Spotify off");
+        drop(engine);
         // A session taken up whose account's kind Spotify hasn't said yet: streams.
+        LEGACY_HERE.with(|c| c.set(Some(true)));
         spotify_streams_for_tests(false);
         let (mut engine, _tx, mut lanes, _state) = test_engine();
         let session = Session::new(librespot_core::SessionConfig::default(), None);
@@ -7302,6 +7441,97 @@ mod tests {
         engine.refusal(Refused { load: 0, song: song.uri.clone(), premium: Some(false), probe: Probe::Refused("not here".into()) });
         assert!(engine.refused);
         assert!(!spotify_streams(&song), "still taken to stream once the account was refused");
+    }
+
+    /// Not streamed from Spotify itself (as noobify comes), a Premium account's session is
+    /// read through, and librespot's player and speakers are never made: its songs play
+    /// as everything else does, and blend. Turned on, they are Spotify's again, the player
+    /// made when one needs it; turned off, it goes and the session stays.
+    #[test]
+    fn without_legacy_streaming_premium_songs_play_elsewhere_and_no_player_is_made() {
+        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                spotify_streams_for_tests(false);
+            }
+        }
+        let _reset = Reset;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _in = rt.enter();
+        let turn = |on: bool| LEGACY_HERE.with(|c| c.set(Some(on)));
+        let song = Track { uri: "spotify:track:0legacy0off0premium0aa".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        // (As `crossfade_check` finds what bars a blend into the song.)
+        let bars = |engine: &Engine| CrossfadeBars { spotify: engine.youtube_source(&song).is_none(), ..Default::default() };
+        turn(false);
+        let (mut engine, _tx, _lanes, _state) = test_engine();
+        let session = Session::new(librespot_core::SessionConfig::default(), None);
+        session.set_user_attribute("type", "premium");
+        engine.take_up(session);
+        let off = |engine: &Engine| {
+            assert!(engine.session.is_some() && engine.session_alive().is_some(), "no session to read through");
+            assert!(engine.player.is_none() && engine.player_alive().is_none() && engine.events.is_none(), "librespot's player was made");
+            assert!(!spotify_streams(&song) && !spotify_streaming());
+            assert!(matches!(engine.song_source(&song), Some(youtube::Source::Match(q, 200, ..)) if q == "Artist - Song"));
+            assert!(!bars(engine).spotify && !bars(engine).any());
+        };
+        off(&engine);
+        // The library's reads and autoplay's stations have the session, and make no player.
+        let (reply, got) = std::sync::mpsc::channel();
+        engine.with_session(Box::new(move |s| reply.send(s.is_ok()).unwrap()));
+        assert_eq!(got.try_recv(), Ok(true), "a read through the session wasn't answered at once");
+        assert!(rt.block_on(engine.connect_session_for_song()).is_ok());
+        off(&engine);
+        // On: Spotify's again, its player made once a song needs it.
+        turn(true);
+        rt.block_on(engine.command(Cmd::LegacySpotifyStream(true)));
+        assert!(spotify_streams(&song) && spotify_streaming());
+        assert!(engine.song_source(&song).is_none() && bars(&engine).spotify);
+        assert!(engine.connecting.is_none(), "connected again with a session there");
+        assert!(rt.block_on(engine.connect_for_song()).is_ok());
+        assert!(engine.player_alive().is_some() && engine.events.is_some());
+        // (Turned back meanwhile: the word before counts for nothing.)
+        rt.block_on(engine.command(Cmd::LegacySpotifyStream(false)));
+        assert!(engine.player.is_some() && spotify_streams(&song));
+        // Off again: the player goes, the session stays.
+        turn(false);
+        rt.block_on(engine.command(Cmd::LegacySpotifyStream(false)));
+        off(&engine);
+        // Nor does being back online open a session for nothing, or make a player.
+        engine.session = None;
+        rt.block_on(engine.command(Cmd::Connect));
+        assert!(engine.connecting.is_none(), "connected ahead with nothing to stream");
+    }
+
+    /// Streaming from Spotify turned off under a song of its: started again from
+    /// elsewhere, never left standing as if it played. (Here it has nowhere else to come
+    /// from, so it says so.) One that had failed, or ended, is left as it was.
+    #[test]
+    fn legacy_streaming_turned_off_starts_spotifys_song_again_from_elsewhere() {
+        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _in = rt.enter();
+        LEGACY_HERE.with(|c| c.set(Some(false)));
+        for stopped in [false, true] {
+            let (mut engine, _tx, _lanes, state) = test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = vec![Track { uri: "spotify:track:0legacy0off0playing0aa".into(), ..Default::default() }];
+                (s.index, s.playing, s.ended) = (Some(0), !stopped, stopped);
+            }
+            engine.listener = true;
+            engine.spotify_loaded = Some(SpotifyUri::from_uri("spotify:track:7KXjTSCq5nL1LoYtL7XAwS").unwrap());
+            let load = engine.loads.load(Ordering::SeqCst);
+            rt.block_on(engine.command(Cmd::LegacySpotifyStream(false)));
+            assert!(engine.spotify_loaded.is_none() && engine.spotify_wait.is_none());
+            let s = state.locked();
+            if stopped {
+                assert!(engine.loads.load(Ordering::SeqCst) == load && s.ended && !s.failed, "a song that had ended was started again");
+            } else {
+                assert_eq!(engine.loads.load(Ordering::SeqCst), load + 1, "not started again");
+                assert!(s.failed && !s.playing && !s.loading && s.error.is_some(), "left as if it played");
+            }
+        }
     }
 
     /// A song getting ready on Spotify holds background work back (`spotify_wait`) only

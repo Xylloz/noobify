@@ -170,7 +170,8 @@ fn start(player: &PlayerHandle, rest: &str) -> Result<(), String> {
     let run = Arc::new(Run { began: Some(Instant::now()), total, least_left: AtomicU64::new(u64::MAX), ..Default::default() });
     *RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.clone());
     *LIBRARY.lock().unwrap_or_else(|e| e.into_inner()) = all;
-    // A Premium account, as far as YouTube's fetching ahead goes; Spotify slow to
+    // A Premium account streaming the old way (`legacy_spotify_stream`, which goes on
+    // with it), as far as YouTube's fetching ahead goes; Spotify slow to
     // connect; and what it says of refused songs (see `stressrefuse`).
     player::pretend_premium(true);
     *player::CONNECT_HANGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Duration::from_millis(CONNECT_MS));
