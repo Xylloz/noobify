@@ -1535,6 +1535,30 @@ thread_local! {
     static LEGACY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `LEGACY_HERE` set for as long as this is kept: the next test on the thread (they share
+/// one under `--test-threads=1`) finds it as it was.
+#[cfg(test)]
+struct LegacyHere;
+
+#[cfg(test)]
+impl LegacyHere {
+    fn new(on: bool) -> Self {
+        LEGACY_HERE.with(|c| c.set(Some(on)));
+        Self
+    }
+
+    fn turn(&self, on: bool) {
+        LEGACY_HERE.with(|c| c.set(Some(on)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for LegacyHere {
+    fn drop(&mut self) {
+        LEGACY_HERE.with(|c| c.set(None));
+    }
+}
+
 pub fn legacy_spotify_stream() -> bool {
     #[cfg(test)]
     if let Some(on) = LEGACY_HERE.with(|c| c.get()) {
@@ -3251,6 +3275,11 @@ impl Engine {
     /// `connect_session_for_song`, with the player for its audio.
     async fn connect_for_song(&mut self) -> Result<Arc<Player>, String> {
         let session = self.connect_session_for_song().await?;
+        // (Turned off while connecting: no player is made, and the song is loaded again
+        // from elsewhere as that is taken up, see `legacy_changed`.)
+        if !legacy_spotify_stream() {
+            return Err(CONNECT_LET_GO.to_owned());
+        }
         Ok(self.player_for(session))
     }
 
@@ -3290,13 +3319,18 @@ impl Engine {
     /// songs Spotify itself streams.
     async fn connect(&mut self) -> Result<Arc<Player>, String> {
         let session = self.connect_session().await?;
+        // (Turned off meanwhile: none is made, as in `connect_for_song`.)
+        if !legacy_spotify_stream() && self.player_alive().is_none() {
+            return Err(CONNECT_LET_GO.to_owned());
+        }
         Ok(self.player_for(session))
     }
 
     /// Makes sure there is a live session, reconnecting if the old one dropped; no player
-    /// is made for it where Spotify itself streams nothing. Connecting runs beside the loop (see `begin_connect`), and is waited for
-    /// here only until the listener asks for something else: then `CONNECT_LET_GO`, and
-    /// the song waiting for it is loaded again once connected (see `connected`).
+    /// is made for it where Spotify itself streams nothing. Connecting runs beside the
+    /// loop (see `begin_connect`), and is waited for here only until the listener asks for
+    /// something else: then `CONNECT_LET_GO`, and the song waiting for it is loaded again
+    /// once connected (see `connected`).
     async fn connect_session(&mut self) -> Result<Session, String> {
         if let Some(session) = self.session_alive() {
             return Ok(session);
@@ -3472,10 +3506,11 @@ impl Engine {
             }
             self.load_at(at).await;
             if let Some((_, yt)) = &self.yt {
+                // (Moved there first, so it is never said paused at its start.)
+                yt.seek(at);
                 if paused {
                     yt.pause(true);
                 }
-                yt.seek(at);
                 self.state.locked().set_pos(at);
             }
         }
@@ -5006,15 +5041,13 @@ impl Engine {
                 }
             }
             youtube::Event::Paused(ms) => {
-                let loading = s.loading;
-                s.set_playing(false, loading, ms);
-                // Paused before it started: held at its start for a listening party, and
-                // ready (still getting ready, as far as the screen goes, till it starts).
-                if s.loading
-                    && let Some(t) = s.current()
-                {
-                    crate::along::primed(&t.uri);
-                }
+                // (Held at its start for a listening party: ready, and getting ready still
+                // as far as the screen goes, till it starts. See `along::hold_start`.)
+                // Paused otherwise, it is ready and no longer waited for.
+                let held = s.loading && s.current().is_some_and(|t| crate::along::primed(&t.uri));
+                s.slow = None;
+                self.waiting = None;
+                s.set_playing(false, held, ms);
             }
             youtube::Event::Ended => {
                 if s.advance(true) {
@@ -6930,7 +6963,7 @@ mod tests {
 
         // A song playing on Spotify clears it, and the count begins again.
         engine.audio_down.failed(Instant::now(), "two songs".into());
-        LEGACY_HERE.with(|c| c.set(Some(true)));
+        let _legacy = LegacyHere::new(true);
         engine.take_up(Session::new(librespot_core::SessionConfig::default(), None));
         engine.spotify_heard = (engine.spotify_loads, Some(1));
         engine.event(PlayerEvent::Playing { play_request_id: 1, track_id: SpotifyUri::from_uri(a).unwrap(), position_ms: 0 });
@@ -6966,7 +6999,7 @@ mod tests {
         let _reset = Reset;
         let song = |id: &str| Track { uri: format!("spotify:track:{id}"), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
         let (mut engine, _tx, mut lanes, state) = test_engine();
-        LEGACY_HERE.with(|c| c.set(Some(true)));
+        let _legacy = LegacyHere::new(true);
         let third = song("3rdS0ng0n0Sp0tify0000a");
         assert!(engine.song_source(&third).is_none(), "Spotify doesn't stream it to begin with");
         for id in ["1stS0ng0n0Sp0tify0000a", "2ndS0ng0n0Sp0tify0000a"] {
@@ -7415,7 +7448,7 @@ mod tests {
         let song = Track { uri: "spotify:track:0c0ld5tart0streams0said".into(), ..Default::default() };
         // Not streamed from Spotify itself (as noobify comes): never said to, even for a
         // Premium account.
-        LEGACY_HERE.with(|c| c.set(Some(false)));
+        let legacy = LegacyHere::new(false);
         let (mut engine, _tx, _lanes, _state) = test_engine();
         let session = Session::new(librespot_core::SessionConfig::default(), None);
         session.set_user_attribute("type", "premium");
@@ -7423,7 +7456,7 @@ mod tests {
         assert!(!spotify_streams(&song), "said to stream with streaming from Spotify off");
         drop(engine);
         // A session taken up whose account's kind Spotify hasn't said yet: streams.
-        LEGACY_HERE.with(|c| c.set(Some(true)));
+        legacy.turn(true);
         spotify_streams_for_tests(false);
         let (mut engine, _tx, mut lanes, _state) = test_engine();
         let session = Session::new(librespot_core::SessionConfig::default(), None);
@@ -7462,7 +7495,8 @@ mod tests {
         let _reset = Reset;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let _in = rt.enter();
-        let turn = |on: bool| LEGACY_HERE.with(|c| c.set(Some(on)));
+        let legacy = LegacyHere::new(false);
+        let turn = |on: bool| legacy.turn(on);
         let song = Track { uri: "spotify:track:0legacy0off0premium0aa".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
         // (As `crossfade_check` finds what bars a blend into the song.)
         let bars = |engine: &Engine| CrossfadeBars { spotify: engine.youtube_source(&song).is_none(), ..Default::default() };
@@ -7484,6 +7518,10 @@ mod tests {
         engine.with_session(Box::new(move |s| reply.send(s.is_ok()).unwrap()));
         assert_eq!(got.try_recv(), Ok(true), "a read through the session wasn't answered at once");
         assert!(rt.block_on(engine.connect_session_for_song()).is_ok());
+        // (Turned off while a song was connecting: let go of, no player made.)
+        assert!(rt.block_on(engine.connect_for_song()).is_err_and(|e| e == CONNECT_LET_GO));
+        assert!(rt.block_on(engine.connect()).is_err_and(|e| e == CONNECT_LET_GO));
+        assert!(engine.player.is_none() && engine.events.is_none(), "a player made with streaming from Spotify off");
         off(&engine);
         // On: Spotify's again, its player made once a song needs it.
         turn(true);
@@ -7514,7 +7552,7 @@ mod tests {
         let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let _in = rt.enter();
-        LEGACY_HERE.with(|c| c.set(Some(false)));
+        let _legacy = LegacyHere::new(false);
         for stopped in [false, true] {
             let (mut engine, _tx, _lanes, state) = test_engine();
             {
@@ -7534,6 +7572,51 @@ mod tests {
                 assert_eq!(engine.loads.load(Ordering::SeqCst), load + 1, "not started again");
                 assert!(s.failed && !s.playing && !s.loading && s.error.is_some(), "left as if it played");
             }
+        }
+    }
+
+    /// Turned off under a song paused: got ready again from elsewhere and paused there, it
+    /// is no longer getting ready nor waited for, so it isn't given up on a minute later.
+    /// Held at its start for a listening party, it is getting ready still, as far as the
+    /// screen goes. (A file of this PC's that has gone stands in for the song: started
+    /// again, it is waited for, and nothing is played or asked of any site.)
+    #[test]
+    fn legacy_streaming_turned_off_under_a_paused_song_leaves_it_paused() {
+        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let _in = rt.enter();
+        let _legacy = LegacyHere::new(false);
+        let (keep, songs) = Locals::new("legacy-paused", 1);
+        std::fs::remove_file(keep.dir.join("song0.mp3")).unwrap();
+        for party in [false, true] {
+            let (mut engine, _tx, _lanes, state) = test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = songs.clone();
+                (s.index, s.playing, s.loading) = (Some(0), false, false);
+                s.set_pos(42_000);
+            }
+            engine.spotify_loaded = Some(SpotifyUri::from_uri("spotify:track:7KXjTSCq5nL1LoYtL7XAwS").unwrap());
+            rt.block_on(engine.command(Cmd::LegacySpotifyStream(false)));
+            let n = engine.loads.load(Ordering::SeqCst);
+            let wait = engine.waiting.expect("not waited for as it was started again");
+            assert!(state.locked().loading && !state.locked().playing);
+            // Its sound, ready and paused where it was.
+            let _held = party.then(|| crate::along::HeldHere::new(&songs[0].uri));
+            engine.yt = Some((7, youtube::Playback::idle_for_tests()));
+            state.locked().slow = Some("slow".into());
+            rt.block_on(engine.command(Cmd::Yt(7, youtube::Event::Paused(42_000))));
+            let as_paused = |engine: &Engine| {
+                let s = state.locked();
+                assert!(s.loading == party && !s.playing && s.slow.is_none(), "party {party}: loading {}", s.loading);
+                assert!(engine.waiting.is_none() && engine.yt.is_some());
+                assert!(!s.failed && s.error.is_none() && s.position_ms() == 42_000);
+            };
+            as_paused(&engine);
+            // The wait's end, come all the same: nothing is given up on.
+            rt.block_on(engine.command(Cmd::Overdue(wait, n, true)));
+            as_paused(&engine);
+            assert_eq!(engine.loads.load(Ordering::SeqCst), n, "loaded again");
         }
     }
 

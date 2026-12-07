@@ -604,7 +604,7 @@ static ROWS: [Entry; 54] = [
     adv(Row::Experimental, "Experimental updates", "Early versions with new features; they can have bugs.", "beta preview prerelease channel stable"),
     adv(Row::Older, "Older versions", "Go back to an earlier noobify. Your library and settings are kept.", "rollback downgrade previous install"),
     adv(Row::OwnSpotify, "Own Spotify app", "Leave empty, or your own Spotify app's Client ID.", "developer api redirect uri"),
-    adv(Row::LegacySpotifyStream, "Legacy Spotify streaming (deprecated)", "Stream Spotify Premium directly via librespot. Off unlocks fast loading, Crossfade, Auto (DJ), Flow shuffle and offline cache; scheduled for removal.", "librespot spotify premium playback youtube deprecated old legacy stream direct"),
+    adv(Row::LegacySpotifyStream, "Legacy Spotify streaming (deprecated)", "Stream Spotify Premium via librespot (removing soon). Off unlocks Crossfade, Auto (DJ), Flow and cache.", "librespot spotify premium playback youtube deprecated old legacy stream direct"),
     adv(Row::Discogs, "Discogs token", "Free from discogs.com/settings/developers. Makes digging faster.", "api records dig"),
     adv(Row::AppData, "App data folder", "Your settings, history and song cache.", "files appdata config noobify's open"),
 ];
@@ -3058,12 +3058,9 @@ mod tests {
     }
 
     /// A row's words are one short line: 15 words at most (the rule the long ones broke).
-    /// But for streaming from Spotify itself, whose words, approved as they are, say what
-    /// it costs and that it is going; held to those very words.
     #[test]
     fn every_rows_words_are_a_short_line() {
-        assert_eq!(entry(Row::LegacySpotifyStream).about, "Stream Spotify Premium directly via librespot. Off unlocks fast loading, Crossfade, Auto (DJ), Flow shuffle and offline cache; scheduled for removal.");
-        for e in ROWS.iter().filter(|e| e.row != Row::LegacySpotifyStream) {
+        for e in &ROWS {
             let words = e.about.split_whitespace().count();
             assert!(words <= 15, "{:?} says {words} words: {}", e.row, e.about);
         }
