@@ -6,6 +6,21 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.4-beta.4
+
+Spotify songs load faster and work with Crossfade, Mix and Auto (DJ), with better song matching and a newer yt-dlp.
+
+### Improved
+- **Better song matches**: When no search result really fits a song, the fallback guess is no longer kept as its match for 30 days, so the next play looks again.
+- **Clean stays clean**: A song Spotify marks as clean now plays its clean record, and an explicit one still plays the explicit record.
+
+### Changed
+- **Spotify songs play like everything else**: Streaming Spotify Premium directly through librespot is deprecated and now off for everyone, including after updating. Spotify songs load faster and work with Crossfade, playlist **Mix**, **Auto (DJ)**, **Flow shuffle**, EQ and loudness, the song bank and listening party Mixes.
+- **Legacy Spotify streaming (deprecated)**: The old way can still be turned on in **Settings -> Advanced** while Spotify is connected, until it is removed in a later version.
+
+### Fixed
+- **Newer yt-dlp**: noobify now comes with yt-dlp 2026.12.06, which fixes solving YouTube's JavaScript "n" challenge (yt-dlp #18123).
+
 ## 0.5.4-beta.3
 
 Auto (DJ) transitions with beat-locked tempo glide, sample-exact handover, and Flow shuffle.
