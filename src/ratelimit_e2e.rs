@@ -65,7 +65,7 @@ pub fn fill(source: &crate::youtube::Source, file: &mut std::fs::File, bytes: &s
             (&crate::limits::SOUNDCLOUD, dir.join(format!("sc-{id}.wav")))
         }
         Source::Video(id, _) => (&crate::limits::YOUTUBE, dir.join(format!("yt-{id}.wav"))),
-        Source::Match(_, _, key) => (&crate::limits::YOUTUBE, dir.join(format!("yt-{key}.wav"))),
+        Source::Match(_, _, key, _) => (&crate::limits::YOUTUBE, dir.join(format!("yt-{key}.wav"))),
     };
     if of.limited() {
         return None;

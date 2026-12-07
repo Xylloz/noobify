@@ -56,6 +56,11 @@ pub struct Track {
     /// `youtube::source_for`), and what a music video's audio is chosen by (see
     /// `video::plays_own_sound`).
     pub explicit: bool,
+    /// Said by Spotify not to be explicit: a clean record, wanted as one. False when
+    /// explicit, or not known (`explicit` alone can't tell those apart; a song kept from
+    /// before this was is not known).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
     /// When the song was put in the list it is shown in (a playlist, the liked songs),
     /// in unix seconds; 0 when that isn't known. Set as each list is read, from what
     /// Spotify or the times kept here say, and for a song put in a playlist here, when
@@ -170,6 +175,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         art_big,
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
         explicit: v["explicit"].as_bool().unwrap_or(false),
+        clean: v["explicit"].as_bool() == Some(false),
         uploader: String::new(),
         channel: String::new(),
         added_at: 0,
@@ -455,14 +461,17 @@ mod tests {
             }
             track(&v, None).unwrap()
         };
-        assert!(song(Some(true)).explicit);
-        assert!(!song(Some(false)).explicit);
-        assert!(!song(None).explicit);
+        assert!(song(Some(true)).explicit && !song(Some(true)).clean);
+        assert!(!song(Some(false)).explicit && song(Some(false)).clean);
+        assert!(!song(None).explicit && !song(None).clean, "not said, not known");
+        // Kept as it was said.
+        let kept = |t: Track| serde_json::from_str::<Track>(&serde_json::to_string(&t).unwrap()).unwrap().clean;
+        assert!(kept(song(Some(false))) && !kept(song(Some(true))) && !kept(song(None)));
         let album = album_card(&serde_json::json!({ "id": "4eLPsYPBmXABThSJ821sqY", "name": "DAMN.", "artists": [], "images": [], "release_date": "2017-04-14" })).unwrap();
         assert!(!album.explicit);
         // (Kept before the mark was: read back as not explicit.)
         let old: Track = serde_json::from_str(r#"{"uri":"spotify:track:x","name":"Song"}"#).unwrap();
-        assert!(!old.explicit);
+        assert!(!old.explicit && !old.clean);
     }
 
     #[test]

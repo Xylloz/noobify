@@ -7,6 +7,7 @@
 //! Kept apart so that retiring music.youtube.com is deleting this file, its `mod`
 //! line and its one call in `searched`; matching goes on from YouTube's uploads alone.
 
+use super::Mark;
 use serde_json::Value;
 
 /// A record as YouTube Music lists it: the label's own audio of a song.
@@ -42,16 +43,23 @@ pub(super) fn releases(rows: &[Value]) -> Vec<Release> {
 /// and of a record that is there both ways, the one as it was made is put first and
 /// the cleaned-up one behind every other good upload. Only a record by the same
 /// artists is its twin: a cover act's explicit record named as the song ("One Dance"
-/// by Vchenay) says nothing of the song's own. A song known to be explicit
-/// (`explicit`, from its catalogue) holds its explicit record higher still.
-pub(super) fn release_fits(artist: &str, title: &str, secs: u32, explicit: bool, found: &[Release]) -> Vec<(f32, String)> {
+/// by Vchenay) says nothing of the song's own. A song known to be explicit (`mark`, from
+/// its catalogue) holds its explicit record higher still; one known to be clean is the
+/// cleaned-up one, which then comes before its explicit twin (more played, usually).
+pub(super) fn release_fits(artist: &str, title: &str, secs: u32, mark: Mark, found: &[Release]) -> Vec<(f32, String)> {
     let norm = crate::lyrics::norm;
     found
         .iter()
         .filter_map(|r| {
             let fit = super::fit_of(artist, title, secs, &r.title, &format!("{} - Topic", r.artists), r.secs, r.plays)?;
-            let twin = found.iter().any(|o| o.explicit && norm(&o.title) == norm(&r.title) && norm(&o.artists) == norm(&r.artists) && (o.secs - r.secs).abs() <= 3.0);
-            let marked = if r.explicit { 0.15 + if explicit { 0.15 } else { 0.0 } } else if twin { -0.5 } else { 0.0 };
+            let twin = found.iter().any(|o| o.explicit != r.explicit && norm(&o.title) == norm(&r.title) && norm(&o.artists) == norm(&r.artists) && (o.secs - r.secs).abs() <= 3.0);
+            let marked = match (mark, r.explicit) {
+                (Mark::Explicit, true) => 0.30,
+                (Mark::Unknown, true) => 0.15,
+                (Mark::Clean, true) if twin => -0.15,
+                (Mark::Explicit | Mark::Unknown, false) if twin => -0.5,
+                _ => 0.0,
+            };
             Some((fit + marked, r.id.clone()))
         })
         .collect()
@@ -60,14 +68,15 @@ pub(super) fn release_fits(artist: &str, title: &str, secs: u32, explicit: bool,
 /// Puts YouTube Music's records (`rows`) among the uploads YouTube's search found
 /// (`scored`): a record that is also among the uploads keeps its mark as a record,
 /// since only there is it known which of two alike is the cleaned-up one.
-pub(super) fn rescore(artist: &str, title: &str, secs: u32, explicit: bool, rows: &[Value], scored: &mut Vec<(f32, String)>) {
-    let records = release_fits(artist, title, secs, explicit, &releases(rows));
+pub(super) fn rescore(artist: &str, title: &str, secs: u32, mark: Mark, rows: &[Value], scored: &mut Vec<(f32, String)>) {
+    let records = release_fits(artist, title, secs, mark, &releases(rows));
     scored.retain(|(_, id)| !records.iter().any(|r| r.1 == *id));
     scored.extend(records);
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::youtube::Mark;
     use crate::youtube::tests_web::{matched, video, ASKED};
     use serde_json::{Value, json};
 
@@ -105,24 +114,47 @@ mod tests {
     /// one by far; alone, a record without the mark is simply the record.
     #[test]
     fn the_explicit_record_beats_its_unbadged_twin() {
-        let fits = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, false, &[release("clean", "HUMBLE.", "Kendrick Lamar", 177.0, false), release("made", "HUMBLE.", "Kendrick Lamar", 178.0, true)]);
+        let fits = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, Mark::Unknown, &[release("clean", "HUMBLE.", "Kendrick Lamar", 177.0, false), release("made", "HUMBLE.", "Kendrick Lamar", 178.0, true)]);
         let of = |id: &str| fits.iter().find(|f| f.1 == id).unwrap().0;
         assert!(of("made") > of("clean") + 0.5, "{fits:?}");
-        let alone = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, false, &[release("only", "HUMBLE.", "Kendrick Lamar", 177.0, false)]);
+        let alone = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, Mark::Unknown, &[release("only", "HUMBLE.", "Kendrick Lamar", 177.0, false)]);
         assert!(alone[0].0 > 1.0, "{alone:?}");
         // More than 3 seconds apart, it is another cut, not a twin.
-        let apart = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, false, &[release("other", "HUMBLE.", "Kendrick Lamar", 171.0, false), release("made", "HUMBLE.", "Kendrick Lamar", 177.0, true)]);
+        let apart = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, Mark::Unknown, &[release("other", "HUMBLE.", "Kendrick Lamar", 171.0, false), release("made", "HUMBLE.", "Kendrick Lamar", 177.0, true)]);
         assert!(apart.iter().find(|f| f.1 == "other").unwrap().0 > 0.8, "{apart:?}");
         // A song its catalogue says is explicit holds the explicit record higher still.
-        let wanted = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, true, &[release("made", "HUMBLE.", "Kendrick Lamar", 178.0, true)]);
+        let wanted = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, Mark::Explicit, &[release("made", "HUMBLE.", "Kendrick Lamar", 178.0, true)]);
         assert!((wanted[0].0 - of("made") - 0.15).abs() < 0.001, "{wanted:?}");
+    }
+
+    /// A song Spotify says is clean plays its clean record, not the explicit twin, however
+    /// much more that is played; with no clean one there, the explicit one isn't marked
+    /// down. Not known, or explicit, the explicit one is put first as ever.
+    #[test]
+    fn a_song_known_to_be_clean_plays_its_clean_record() {
+        let both = || [super::Release { plays: 20_000.0, ..release("clean", "HUMBLE.", "Kendrick Lamar", 177.0, false) }, release("made", "HUMBLE.", "Kendrick Lamar", 177.0, true)];
+        let fit = |mark, id: &str| super::release_fits("Kendrick Lamar", "HUMBLE.", 177, mark, &both()).into_iter().find(|f| f.1 == id).unwrap().0;
+        assert!(fit(Mark::Clean, "clean") > fit(Mark::Clean, "made"));
+        assert!((fit(Mark::Clean, "clean") - fit(Mark::Unknown, "clean") - 0.5).abs() < 0.001, "the clean record is still marked down");
+        for mark in [Mark::Unknown, Mark::Explicit] {
+            assert!(fit(mark, "made") > fit(mark, "clean") + 0.5, "{mark:?}");
+        }
+        let alone = |mark| super::release_fits("Kendrick Lamar", "HUMBLE.", 177, mark, &[release("made", "HUMBLE.", "Kendrick Lamar", 177.0, true)])[0].0;
+        assert!((alone(Mark::Unknown) - alone(Mark::Clean) - 0.15).abs() < 0.001);
+        // As matched whole, the two songs searched for by the same words.
+        let songs = vec![record("H4RELGc9su8", "HUMBLE.", "Kendrick Lamar", "2:57", "1.6B", true), record("9fLtsX4K1TY", "HUMBLE.", "Kendrick Lamar", "2:57", "20K", false)];
+        let web = vec![video("tvTRZJ-4EyI", "Kendrick Lamar - HUMBLE.", "Kendrick Lamar", "3:04", "1,100,000,000 views")];
+        for (mark, first) in [(Mark::Clean, "9fLtsX4K1TY"), (Mark::Unknown, "H4RELGc9su8"), (Mark::Explicit, "H4RELGc9su8")] {
+            let ids = matched("Kendrick Lamar - HUMBLE.", 177, web.clone(), Some(songs.clone()), mark);
+            assert_eq!(ids.first().map(String::as_str), Some(first), "{mark:?}: {ids:?}");
+        }
     }
 
     /// A record is held as the label's own "- Topic" upload: 0.25 over the same audio
     /// on a channel that credits the artist but isn't theirs.
     #[test]
     fn a_record_has_the_labels_topic_bonus() {
-        let record = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, false, &[release("r", "HUMBLE. live at Glastonbury", "Kendrick Lamar", 177.0, false)])[0].0;
+        let record = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, Mark::Unknown, &[release("r", "HUMBLE. live at Glastonbury", "Kendrick Lamar", 177.0, false)])[0].0;
         let upload = super::super::fit_of("Kendrick Lamar", "HUMBLE.", 177, "HUMBLE. live at Glastonbury", "Kendrick Lamar Fans", 177.0, 1.6e9).unwrap();
         let topic = super::super::fit_of("Kendrick Lamar", "HUMBLE.", 177, "HUMBLE. live at Glastonbury", "Kendrick Lamar - Topic", 177.0, 1.6e9).unwrap();
         assert!((record - topic).abs() < 0.001, "{record} against {topic}");
@@ -139,9 +171,9 @@ mod tests {
             video("tvTRZJ-4EyI", "Kendrick Lamar - HUMBLE.", "Kendrick Lamar", "3:04", "1,100,000,000 views"),
         ];
         let songs = vec![record("H4RELGc9su8", "HUMBLE.", "Kendrick Lamar", "2:57", "1.6B", true), record("9fLtsX4K1TY", "HUMBLE. (Clean)", "Someone Else", "2:57", "20K", false)];
-        for explicit in [false, true] {
-            let ids = matched("Kendrick Lamar - HUMBLE.", 177, web.clone(), Some(songs.clone()), explicit);
-            assert_eq!(ids.first().map(String::as_str), Some("H4RELGc9su8"), "{explicit}: {ids:?}");
+        for mark in [Mark::Unknown, Mark::Explicit] {
+            let ids = matched("Kendrick Lamar - HUMBLE.", 177, web.clone(), Some(songs.clone()), mark);
+            assert_eq!(ids.first().map(String::as_str), Some("H4RELGc9su8"), "{mark:?}: {ids:?}");
             let asked = ASKED.lock().unwrap().clone();
             assert!(asked.iter().all(|url| !url.contains("/player")), "{asked:?}");
             assert_eq!(asked.iter().filter(|url| url.contains("music.youtube.com")).count(), 1, "{asked:?}");
@@ -167,7 +199,7 @@ mod tests {
             record("Tb5R8HcCK-M", "One Dance", "8-Bit Misfits", "2:54", "10K", false),
             record("dRiKSVdGaQ0", "One Dance", "Drake", "2:54", "2.1B", false),
         ];
-        let ids = matched("Drake, Wizkid, Kyla - One Dance", 174, web, Some(songs), false);
+        let ids = matched("Drake, Wizkid, Kyla - One Dance", 174, web, Some(songs), Mark::Unknown);
         let real = ["dRiKSVdGaQ0", "mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"];
         assert_eq!(ids.first().map(String::as_str), Some("dRiKSVdGaQ0"), "{ids:?}");
         let last_real = ids.iter().rposition(|id| real.contains(&id.as_str())).unwrap();

@@ -2374,6 +2374,28 @@ impl Drop for Playback {
     }
 }
 
+/// Whether a song is the record as it was made or the cleaned-up one, as its catalogue
+/// says: of a record there both ways, which of the two is its match (see `ytm_songs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mark {
+    Explicit,
+    /// Said not to be explicit, by Spotify (`Track::clean`).
+    Clean,
+    /// Not said: the record as it was made is wanted.
+    #[default]
+    Unknown,
+}
+
+impl Mark {
+    fn of(track: &Track) -> Mark {
+        match (track.explicit, track.clean) {
+            (true, _) => Mark::Explicit,
+            (false, true) => Mark::Clean,
+            (false, false) => Mark::Unknown,
+        }
+    }
+}
+
 /// What to play: a known video, or the best match for a song from elsewhere.
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -2381,8 +2403,8 @@ pub enum Source {
     /// when that is known, so another upload of it can stand in when this one won't play.
     Video(String, Option<(String, u32)>),
     /// Search words ("artist - title"), the song's length in seconds (0 if unknown),
-    /// and a name to file the audio under.
-    Match(String, u32, String),
+    /// a name to file the audio under, and whether it is the explicit record.
+    Match(String, u32, String, Mark),
     /// A file on this computer (a local song): played where it is, never fetched.
     File(std::path::PathBuf),
 }
@@ -2474,7 +2496,7 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
         Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
         // The video that fits the song best; if that one would not download, the
         // second time round takes the next best.
-        Source::Match(query, secs, key) => match ranked(query, *secs, key, !strict).into_iter().nth(if strict { 0 } else { 1 }) {
+        Source::Match(query, secs, key, mark) => match ranked(query, *secs, *mark, key, !strict).into_iter().nth(if strict { 0 } else { 1 }) {
             Some(id) => {
                 // SoundCloud's upload: asked of SoundCloud, through its own gate, once.
                 if is_sound(&id) {
@@ -3338,7 +3360,7 @@ fn clean(key: &str) -> String {
 pub(crate) fn key_of(source: &Source) -> String {
     match source {
         Source::Video(id, _) => clean(id),
-        Source::Match(_, _, key) => clean(key),
+        Source::Match(_, _, key, _) => clean(key),
         Source::File(path) => format!("file-{}", clean(&path.to_string_lossy())),
     }
 }
@@ -3372,10 +3394,7 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
     }
     let key = matched_key(&track.uri, match_spotify)?;
     let query = if artist.is_empty() && track.uri.starts_with("spotify:local:") { track.name.clone() } else { format!("{artist} - {}", track.name) };
-    if track.explicit {
-        note_explicit(&query);
-    }
-    Some(Source::Match(query, track.duration_ms / 1000, key))
+    Some(Source::Match(query, track.duration_ms / 1000, key, Mark::of(track)))
 }
 
 /// The name a song's audio is filed under in the bank, from its uri alone: what
@@ -3564,7 +3583,7 @@ pub fn gated_count() -> usize {
 /// `searched`), for the e2e rate-limit stress test.
 #[cfg(feature = "e2e")]
 pub fn matched_soundcloud(query: &str, secs: u32) -> bool {
-    kept_only::<Vec<String>>(&match_name(query, secs)).is_some_and(|ids| ids.iter().any(|id| is_sound(id)))
+    [Mark::Explicit, Mark::Clean, Mark::Unknown].into_iter().any(|mark| kept_only::<Vec<String>>(&match_name(query, secs, mark)).is_some_and(|ids| ids.iter().any(|id| is_sound(id))))
 }
 
 /// How many of these songs `ensure_for` was asked for (a download begun, or joined),
@@ -3590,10 +3609,10 @@ pub fn warm(tracks: &[Track]) {
         for (n, t) in tracks.iter().enumerate() {
             if n == 0 {
                 fetch_ahead(t);
-            } else if let Some(Source::Match(query, secs, key)) = source_for(t, true) {
+            } else if let Some(Source::Match(query, secs, key, mark)) = source_for(t, true) {
                 // Not for a song already in the bank or matched by hand.
                 if !banked(|set| set.contains(&clean(&key))) && !refused() {
-                    ranked(&query, secs, &key, false);
+                    ranked(&query, secs, mark, &key, false);
                 }
             }
         }
@@ -3654,7 +3673,7 @@ pub fn decode_mono(path: &std::path::Path, from: u32, secs: u32, rate: usize) ->
 /// same song can be picked when this one is the wrong one or won't play.
 fn pickable(track: &Track) -> Option<(String, u32, String, Option<String>)> {
     match source_for(track, true)? {
-        Source::Match(query, secs, key) => Some((query, secs, clean(&key), None)),
+        Source::Match(query, secs, key, _) => Some((query, secs, clean(&key), None)),
         Source::Video(id, Some((query, secs))) if !id.starts_with("soundcloud:") => Some((query, secs, clean(&id), Some(id))),
         _ => None,
     }
@@ -3751,7 +3770,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     let mut ids = Vec::new();
     if want.is_none() {
         let found = dump("search", &[], &format!("ytsearch8:{query}"))?;
-        ids = ranked(&query, secs, &key, true);
+        ids = ranked(&query, secs, Mark::of(track), &key, true);
         for id in entries(&found).filter_map(track_id) {
             if !ids.contains(&id) {
                 ids.push(id);
@@ -4319,11 +4338,11 @@ pub fn fits(query: &str, secs: u32) -> Vec<String> {
 /// The videos for a song, the best fit first. A song whose record names its own
 /// video (a Discogs release lists them; `key` says which song it is) has that one
 /// first, and nothing is searched for unless `further` asks for the ones after it.
-fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
-    let Some(named) = key.strip_prefix("dg-").and_then(crate::discogs::video) else { return searched(query, secs) };
+fn ranked(query: &str, secs: u32, mark: Mark, key: &str, further: bool) -> Vec<String> {
+    let Some(named) = key.strip_prefix("dg-").and_then(crate::discogs::video) else { return searched(query, secs, mark) };
     let mut ids = vec![named];
     if further {
-        let more: Vec<String> = searched(query, secs).into_iter().filter(|id| *id != ids[0]).collect();
+        let more: Vec<String> = searched(query, secs, mark).into_iter().filter(|id| *id != ids[0]).collect();
         ids.extend(more);
     }
     ids
@@ -4332,43 +4351,31 @@ fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
 /// Under what a search's match is kept (see `searched`). ("match3": only YouTube's
 /// own search was asked, and a "- Topic" channel counted as the label's only when named
 /// for the artist; "match4": YouTube Music's records are asked beside it again, the
-/// explicit one before its clean twin.)
-fn match_name(query: &str, secs: u32) -> String {
-    format!("match4 {query} {secs}")
-}
-
-/// Searches (as `source_for` words them) for songs their catalogue says are explicit:
-/// their explicit record is held higher still (see `ytm_songs`).
-static EXPLICIT: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
-
-/// Notes that the song searched for as `query` is explicit, as its catalogue says.
-fn note_explicit(query: &str) {
-    let mut known = EXPLICIT.lock().unwrap();
-    if !known.contains(query) {
-        // (Begun afresh past a few thousand: the songs about to play note theirs again.)
-        if known.len() >= 4096 {
-            known.clear();
-        }
-        known.insert(query.to_owned());
-    }
-}
-
-/// Whether the song searched for as `query` is known to be explicit.
-fn wants_explicit(query: &str) -> bool {
-    EXPLICIT.lock().unwrap().contains(query)
+/// explicit one before its clean twin; "match5": kept apart by the song's mark, since a
+/// record's explicit and clean songs are searched for by the same words, and a guess at
+/// a song nothing fits is never kept.)
+fn match_name(query: &str, secs: u32, mark: Mark) -> String {
+    let mark = match mark {
+        Mark::Explicit => "explicit",
+        Mark::Clean => "clean",
+        Mark::Unknown => "unknown",
+    };
+    format!("match5 {mark} {query} {secs}")
 }
 
 /// The videos a search finds for a song, the best fit first. Found once and kept for
-/// a month.
-fn searched(query: &str, secs: u32) -> Vec<String> {
-    let name = match_name(query, secs);
+/// a month; but for a guess, when nothing found fits, which is only played: a better
+/// answer may come the next time (what it was found in is kept for hours all the same).
+fn searched(query: &str, secs: u32, mark: Mark) -> Vec<String> {
+    let name = match_name(query, secs, mark);
     // While YouTube refuses this computer only what was found before is had: nothing
     // is asked, and nothing found meanwhile (SoundCloud's alone, YouTube unasked) is
     // kept for the month as the song's match.
     if refused() {
         return kept_only(&name).unwrap_or_default();
     }
-    kept(&name, 720, |ids: &Vec<String>| ids.is_empty() || refused(), || {
+    let guess = std::cell::Cell::new(false);
+    kept(&name, 720, |ids: &Vec<String>| ids.is_empty() || guess.get() || refused(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
         // The uploads on YouTube and the records on YouTube Music, asked at once.
         // (YouTube's uploads hold the label's own, "Artist - Topic", among them; only
@@ -4378,7 +4385,7 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
             (candidates(query), rows.join().unwrap_or_default())
         });
         let mut scored: Vec<(f32, String)> = found.iter().filter_map(|(id, name, by, length, plays)| Some((fit_of(artist, title, secs, name, by, *length, *plays)?, id.clone()))).collect();
-        ytm_songs::rescore(artist, title, secs, wants_explicit(query), &rows, &mut scored);
+        ytm_songs::rescore(artist, title, secs, mark, &rows, &mut scored);
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         // When YouTube has no upload that is clearly the song (or is not answering),
         // SoundCloud may: its free-to-play uploads are held to the same measure and ranked
@@ -4391,6 +4398,7 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
         crate::trace(&format!("match: {query} ({secs}s) -> {:?}", scored.iter().take(3).collect::<Vec<_>>()));
         // Nothing fits: whatever YouTube puts first is the best guess left.
         if scored.is_empty() {
+            guess.set(true);
             return found.into_iter().map(|c| c.0).take(1).collect();
         }
         scored.into_iter().map(|(_, id)| id).collect()
@@ -4506,7 +4514,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     // A match is kept with what was searched for. Audio that was matched to a search
     // since put differently may be another song altogether, so it is matched afresh;
     // a version chosen by hand stays.
-    if let Source::Match(query, secs, _) = &source {
+    if let Source::Match(query, secs, _, mark) = &source {
         let asked = path.with_extension("q");
         let was = std::fs::read_to_string(&asked).ok();
         let now = format!("{MATCHER} {query}");
@@ -4515,7 +4523,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         if was.as_deref() != Some(now.as_str()) && !refused() {
             if complete.exists() && !path.with_extension("pick").exists() {
                 // Audio is here: it plays at once, as it is, and is looked at after.
-                recheck(&key, query, *secs, &now);
+                recheck(&key, query, *secs, *mark, &now);
             } else {
                 // Nothing to check: noted, so it is not asked again.
                 make_bank();
@@ -4647,7 +4655,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
 /// `rematch`), not left for the next time the song is wanted: the old match would
 /// otherwise play on for several more plays. No answer (offline, say) leaves it alone,
 /// to be looked at another time.
-fn recheck(key: &str, query: &str, secs: u32, now: &str) {
+fn recheck(key: &str, query: &str, secs: u32, mark: Mark, now: &str) {
     static LOOKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     {
         let mut looking = LOOKING.lock().unwrap();
@@ -4660,7 +4668,7 @@ fn recheck(key: &str, query: &str, secs: u32, now: &str) {
     crate::jobs::later(crate::jobs::Pri::Idle, move || {
         // (Not asked while YouTube refuses, or near its limit: looked at another time.)
         if !refused() && pace() != Pace::Hot {
-            recheck_now(&key, &query, secs, &now);
+            recheck_now(&key, &query, secs, mark, &now);
         }
         LOOKING.lock().unwrap().retain(|k| *k != key);
     });
@@ -4669,14 +4677,14 @@ fn recheck(key: &str, query: &str, secs: u32, now: &str) {
 /// `recheck`'s look, made now (its turn behind everything else come, and YouTube
 /// neither refusing nor near its limit). A new match found is brought in beside the
 /// audio in this same turn (see `rematch_by`).
-fn recheck_now(key: &str, query: &str, secs: u32, now: &str) {
+fn recheck_now(key: &str, query: &str, secs: u32, mark: Mark, now: &str) {
     let base = bank().join(key);
     // (A version chosen by hand meanwhile stays: see `ensure_for`.)
     if base.with_extension("pick").exists() {
         let _ = crate::config::save(base.with_extension("q"), now);
         return;
     }
-    let Some(best) = ranked(query, secs, key, false).into_iter().next() else { return };
+    let Some(best) = ranked(query, secs, mark, key, false).into_iter().next() else { return };
     let had = std::fs::read_to_string(base.with_extension("id")).ok();
     let other = base.with_extension("ok").exists() && had.as_deref().map(str::trim) != Some(best.as_str());
     if other {
@@ -4685,7 +4693,7 @@ fn recheck_now(key: &str, query: &str, secs: u32, now: &str) {
     }
     let _ = crate::config::save(base.with_extension("q"), now);
     if other {
-        rematch_by(key, Source::Match(query.to_owned(), secs, key.to_owned()), |job| job());
+        rematch_by(key, Source::Match(query.to_owned(), secs, key.to_owned(), mark), |job| job());
     }
 }
 
@@ -4803,10 +4811,10 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     // What was tried already: the upload itself, or the two best fits of a song matched
     // by search (a Spotify song's, see `download`). One chosen by hand is the
     // listener's: nothing stands in for it unasked (Wrong version? picks another).
-    let (tried, query, secs): (Vec<String>, &String, u32) = match source {
-        Source::Video(id, Some((query, secs))) => (vec![id.clone()], query, *secs),
-        Source::Match(_, _, key) if bank().join(clean(key)).with_extension("pick").exists() => return false,
-        Source::Match(query, secs, key) => (if refused() { Vec::new() } else { ranked(query, *secs, key, true).into_iter().take(2).collect() }, query, *secs),
+    let (tried, query, secs, mark): (Vec<String>, &String, u32, Mark) = match source {
+        Source::Video(id, Some((query, secs))) => (vec![id.clone()], query, *secs, Mark::Unknown),
+        Source::Match(_, _, key, _) if bank().join(clean(key)).with_extension("pick").exists() => return false,
+        Source::Match(query, secs, key, mark) => (if refused() { Vec::new() } else { ranked(query, *secs, *mark, key, true).into_iter().take(2).collect() }, query, *secs, *mark),
         _ => return false,
     };
     if job.cancel.load(Ordering::Relaxed) || tried.first().is_some_and(|id| id.starts_with("soundcloud:")) && matches!(source, Source::Video(..)) {
@@ -4825,7 +4833,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     let first: Vec<String> = if limited {
         STAND_IN_FOR.lock().unwrap().iter().find(|(k, _)| *k == key_of(source)).map(|(_, uri)| uri.clone()).into_iter().collect()
     } else {
-        searched(query, secs).into_iter().filter(|other| !tried.contains(other)).take(2).collect()
+        searched(query, secs, mark).into_iter().filter(|other| !tried.contains(other)).take(2).collect()
     };
     let mut asked_sound = false;
     let mut others = first.into_iter();
@@ -5137,7 +5145,7 @@ pub(crate) fn can_stand_in(source: &Source) -> bool {
     let named = match source {
         Source::Video(id, Some(_)) => !id.starts_with("soundcloud:"),
         // (One whose version was picked by hand is the listener's: nothing stands in.)
-        Source::Match(_, _, key) => !bank().join(clean(key)).with_extension("pick").exists(),
+        Source::Match(_, _, key, _) => !bank().join(clean(key)).with_extension("pick").exists(),
         _ => false,
     };
     named && !crate::limits::SOUNDCLOUD.limited()
@@ -6724,8 +6732,8 @@ mod tests {
         crate::limits::tests::open(&YOUTUBE);
         crate::limits::tests::open(&SOUNDCLOUD);
         // (The fits a search would find, kept as `searched` keeps them.)
-        let fits = |query: &str, ids: &[&str]| drop(kept_anew(&match_name(query, 200), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
-        let song = |n: u32| Source::Match(format!("Fit{n} Artist - Fit{n} Song"), 200, format!("sp-fit14test{n}"));
+        let fits = |query: &str, ids: &[&str]| drop(kept_anew(&match_name(query, 200, Mark::Unknown), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
+        let song = |n: u32| Source::Match(format!("Fit{n} Artist - Fit{n} Song"), 200, format!("sp-fit14test{n}"), Mark::Unknown);
         let sent = |n: u32| -> Vec<&'static str> { SENT.lock().unwrap().iter().filter(|(k, _)| *k == format!("sp-fit14test{n}")).map(|(_, by)| *by).collect() };
         let counted = || ASKED_HERE.with(|here| std::mem::take(&mut *here.borrow_mut()));
         let checks = || CHECKS.with(|checks, _| checks.count());
@@ -6797,7 +6805,7 @@ mod tests {
         *GUARD_WAITS.lock().unwrap() = None;
         crate::limits::tests::open(&SOUNDCLOUD);
         for n in 1..=4 {
-            let _ = std::fs::remove_file(kept_file(&match_name(&format!("Fit{n} Artist - Fit{n} Song"), 200)));
+            let _ = std::fs::remove_file(kept_file(&match_name(&format!("Fit{n} Artist - Fit{n} Song"), 200, Mark::Unknown)));
         }
     }
 
@@ -6992,11 +7000,12 @@ mod tests {
         let _lock = crate::limits::tests::lock();
         crate::limits::tests::open(&crate::limits::YOUTUBE);
         assert_eq!(MATCHER, "m4");
-        assert!(match_name("Artist - Song", 200).starts_with("match4 "));
+        let names = [Mark::Explicit, Mark::Clean, Mark::Unknown].map(|mark| match_name("Artist - Song", 200, mark));
+        assert!(names.iter().all(|n| n.starts_with("match5 ")) && names[0] != names[1] && names[1] != names[2] && names[0] != names[2], "{names:?}");
         let _ = std::fs::create_dir_all(bank());
         let key = "sp-m4pickkept0001";
         let base = bank().join(key);
-        let source = Source::Match("Artist - Song".into(), 200, key.into());
+        let source = Source::Match("Artist - Song".into(), 200, key.into(), Mark::Unknown);
         std::fs::write(base.with_extension("audio"), "the version chosen").unwrap();
         std::fs::write(base.with_extension("ok"), "").unwrap();
         std::fs::write(base.with_extension("id"), "pickedvid01").unwrap();
@@ -7027,11 +7036,11 @@ mod tests {
         for ext in ["video", "info", "map"] {
             std::fs::write(base.with_extension(ext), format!("worked out from {id}")).unwrap();
         }
-        let page = kept_file(&match_name(query, secs));
+        let page = kept_file(&match_name(query, secs, Mark::Unknown));
         let _ = std::fs::create_dir_all(page.parent().unwrap());
         std::fs::write(page, serde_json::to_vec(&(crate::now_secs(), answer)).unwrap()).unwrap();
         banked(|set| set.insert(key.to_owned()));
-        Source::Match(query.into(), secs, key.into())
+        Source::Match(query.into(), secs, key.into(), Mark::Unknown)
     }
 
     fn unbank(key: &str) {
@@ -7055,7 +7064,7 @@ mod tests {
         let (key, query) = ("sp-recheckswap01", "Artist - Recheck Swap");
         let source = banked_match(key, query, 200, "oldmatch002", &format!("m3 {query}"), &["newmatch002"]);
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the new match".into());
-        recheck_now(key, query, 200, &format!("{MATCHER} {query}"));
+        recheck_now(key, query, 200, Mark::Unknown, &format!("{MATCHER} {query}"));
         *FAKE_DOWNLOAD.lock().unwrap() = None;
         assert_eq!(read(key, "audio").as_deref(), Some("the new match"));
         assert_eq!(read(key, "id").as_deref(), Some("newmatch002"));
@@ -7082,8 +7091,8 @@ mod tests {
         banked_match(picked, picked_query, 200, "pickedvid02", &format!("m3 {picked_query}"), &["othermatch2"]);
         std::fs::write(bank().join(picked).with_extension("pick"), "pickedvid02").unwrap();
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo not this".into());
-        recheck_now(key, query, 200, &format!("{MATCHER} {query}"));
-        recheck_now(picked, picked_query, 200, &format!("{MATCHER} {picked_query}"));
+        recheck_now(key, query, 200, Mark::Unknown, &format!("{MATCHER} {query}"));
+        recheck_now(picked, picked_query, 200, Mark::Unknown, &format!("{MATCHER} {picked_query}"));
         *FAKE_DOWNLOAD.lock().unwrap() = None;
         for (key, id, query) in [(key, "samematch01", query), (picked, "pickedvid02", picked_query)] {
             assert_eq!(read(key, "audio").as_deref(), Some("the old match"), "{key}");
@@ -7145,7 +7154,7 @@ mod tests {
         let _ = std::fs::create_dir_all(bank());
         let key = "sp-rematchsong01";
         let base = bank().join(key);
-        let source = Source::Match("Artist - Song".into(), 200, key.into());
+        let source = Source::Match("Artist - Song".into(), 200, key.into(), Mark::Unknown);
         std::fs::write(base.with_extension("audio"), "the old match").unwrap();
         std::fs::write(base.with_extension("ok"), "").unwrap();
         std::fs::write(base.with_extension("id"), "oldmatch001").unwrap();
@@ -7364,8 +7373,8 @@ mod tests {
             video("mym4sKoAnKs", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", "Dymnd", "2:57", "50,700,000 views"),
         ];
         let real = ["mym4sKoAnKs", "FOqKN-ouAUE", "ki0Ocze98U8"];
-        for explicit in [false, true] {
-            let ids = matched("Drake, Wizkid, Kyla - One Dance", 174, web.clone(), None, explicit);
+        for mark in [Mark::Unknown, Mark::Explicit, Mark::Clean] {
+            let ids = matched("Drake, Wizkid, Kyla - One Dance", 174, web.clone(), None, mark);
             assert!(real.contains(&ids[0].as_str()), "{ids:?}");
             let last_real = ids.iter().rposition(|id| real.contains(&id.as_str())).unwrap();
             for cover in ["Uva3ynLVKXg", "KrgalYMImJE", "Tb5R8HcCK-M"] {
@@ -7699,9 +7708,9 @@ pub(crate) mod gate_tests {
         // `ensure` itself, which keeps what comes in the song bank of the profile.)
         let Err(NotAsked::Why(why)) = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None, &mut Vec::new()) else { panic!("asked while YouTube limited noobify") };
         assert!(why.contains("YouTube is limiting noobify"), "{why}");
-        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true, None, &mut Vec::new()).is_err());
+        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into(), Mark::Unknown), true, true, None, &mut Vec::new()).is_err());
         assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, &mut Vec::new()).is_err());
-        assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into())), Brought::Waiting));
+        assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into(), Mark::Unknown)), Brought::Waiting));
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached_before, "something reached YouTube or SoundCloud past the gate");
         assert!(limits::tests::turned("YouTube") > turned_before + 10);
         limits::tests::open(&limits::YOUTUBE);
@@ -7719,7 +7728,7 @@ pub(crate) mod gate_tests {
         let reached = reached_of("YouTube");
         let attempts = limits::e2e_counts::attempts("YouTube");
         let sources = [
-            Source::Match("Holdtest Artist - Holdtest Song".into(), 200, "sp-holdtest01".into()),
+            Source::Match("Holdtest Artist - Holdtest Song".into(), 200, "sp-holdtest01".into(), Mark::Unknown),
             Source::Video("holdtest001".into(), Some(("Holdtest Artist - Holdtest Video".into(), 200))),
         ];
         for source in sources {
@@ -7744,6 +7753,32 @@ pub(crate) mod gate_tests {
         limits::tests::open(&limits::SOUNDCLOUD);
     }
 
+    /// With nothing found that fits the song, what YouTube puts first is played, but never
+    /// kept as its match for the month; a match that fits is.
+    #[test]
+    fn a_guess_at_a_song_nothing_fits_is_played_but_never_kept() {
+        use super::tests_web::{matched_kept, video};
+        let query = "Guesstest Artist - Guesstest Song";
+        let others = vec![video("guessvid001", "Something Else Entirely", "Nobody", "9:59", "12 views"), video("guessvid002", "Another Thing", "Nobody", "1:01", "3 views")];
+        for mark in [Mark::Unknown, Mark::Clean, Mark::Explicit] {
+            let (ids, kept) = matched_kept(query, 200, others.clone(), Some(Vec::new()), mark);
+            assert_eq!(ids, ["guessvid001"], "{mark:?}");
+            assert!(!kept, "{mark:?}: a guess was kept for the month");
+        }
+        let (ids, kept) = matched_kept(query, 200, vec![video("guessvid003", "Guesstest Song", "Guesstest Artist", "3:20", "5,000 views")], Some(Vec::new()), Mark::Unknown);
+        assert!(ids == ["guessvid003"] && kept, "{ids:?}");
+    }
+
+    /// A song's mark goes with it to its match: explicit, said by Spotify to be clean, or
+    /// not known; the same words are searched for either way.
+    #[test]
+    fn a_songs_mark_goes_with_it_to_its_match() {
+        for (explicit, clean, want) in [(true, false, Mark::Explicit), (false, true, Mark::Clean), (false, false, Mark::Unknown)] {
+            let track = Track { uri: "spotify:track:marktest0000000000000a".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, explicit, clean, ..Default::default() };
+            assert!(matches!(source_for(&track, true), Some(Source::Match(q, 200, _, mark)) if q == "Artist - Song" && mark == want), "{want:?}");
+        }
+    }
+
     /// While YouTube refuses this computer a song's match is only what was found before:
     /// nothing found meanwhile is kept as it for the month, and nothing is asked.
     #[test]
@@ -7752,14 +7787,14 @@ pub(crate) mod gate_tests {
         limits::tests::hold(&limits::YOUTUBE);
         limits::tests::hold(&limits::SOUNDCLOUD);
         let query = "Poisontest Artist - Poisontest Song";
-        let name = match_name(query, 200);
+        let name = match_name(query, 200, Mark::Unknown);
         let _ = std::fs::remove_file(kept_file(&name));
-        assert!(searched(query, 200).is_empty());
+        assert!(searched(query, 200, Mark::Unknown).is_empty());
         assert!(!kept_file(&name).exists(), "a match was kept while YouTube refused");
         // What was found before is had as it was, without asking.
         drop(kept_anew(&name, |_: &Vec<String>| false, || vec!["poisonyt001".to_owned()]));
         let reached = reached_of("YouTube") + reached_of("SoundCloud");
-        assert_eq!(searched(query, 200), ["poisonyt001"]);
+        assert_eq!(searched(query, 200, Mark::Unknown), ["poisonyt001"]);
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached);
         let _ = std::fs::remove_file(kept_file(&name));
         limits::tests::open(&limits::YOUTUBE);
@@ -8253,9 +8288,16 @@ pub(crate) mod tests_web {
 
     /// What `searched` matches "artist - title" of `secs` seconds to, with YouTube's
     /// search answering `web` and YouTube Music's "Songs" `songs` (`None`: no answer),
-    /// the song known to be explicit when `explicit` says so. SoundCloud is held, so
-    /// nothing else comes in; what this run keeps is its own, and thrown away.
-    pub(crate) fn matched(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, explicit: bool) -> Vec<String> {
+    /// the song marked as `mark` says; kept for the month. SoundCloud is held, so nothing
+    /// else comes in; what this run keeps is its own, and thrown away.
+    pub(crate) fn matched(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, mark: super::Mark) -> Vec<String> {
+        let (ids, kept) = matched_kept(query, secs, web, songs, mark);
+        assert!(kept, "{query} ({mark:?}): not kept");
+        ids
+    }
+
+    /// `matched`, and whether the match was kept for the month.
+    pub(crate) fn matched_kept(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, mark: super::Mark) -> (Vec<String>, bool) {
         let _lock = crate::limits::tests::lock();
         crate::limits::tests::open(&crate::limits::YOUTUBE);
         crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
@@ -8263,23 +8305,18 @@ pub(crate) mod tests_web {
         *SONGS.lock().unwrap() = songs;
         ASKED.lock().unwrap().clear();
         super::ANSWERED.lock().unwrap().clear();
-        if explicit {
-            super::note_explicit(query);
-        }
         *super::ANSWERS.lock().unwrap() = Some(answers);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         let tag = crate::limits::Tag { run: 0x0e00_0000_0000 | (nanos & 0xffff_ffff), ..Default::default() };
         let ids = crate::limits::with_tag(tag, || {
-            let ids = super::searched(query, secs);
-            for kept in [super::match_name(query, secs), format!("search EgIQAQ%3D%3D {}", query.to_lowercase())] {
-                let file = super::kept_file(&kept);
-                assert!(file.exists(), "{kept}");
-                let _ = std::fs::remove_file(file);
-            }
-            ids
+            let ids = super::searched(query, secs, mark);
+            let search = super::kept_file(&format!("search EgIQAQ%3D%3D {}", query.to_lowercase()));
+            assert!(search.exists(), "the search wasn't kept");
+            let _ = std::fs::remove_file(search);
+            let kept = std::fs::remove_file(super::kept_file(&super::match_name(query, secs, mark))).is_ok();
+            (ids, kept)
         });
         *super::ANSWERS.lock().unwrap() = None;
-        super::EXPLICIT.lock().unwrap().remove(query);
         crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
         ids
     }

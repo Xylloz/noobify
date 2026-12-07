@@ -547,7 +547,7 @@ mod listing_tests {
         assert!(local_song("spotify:track:4uLU6hMCjMI75M1A2tKUQC").is_none());
         // Played from YouTube by its name, under a key of its own.
         match crate::youtube::source_for(&t, false) {
-            Some(crate::youtube::Source::Match(query, secs, key)) => assert!(query == "Burial - Archangel (Live)" && secs == 238 && key.starts_with("lo-")),
+            Some(crate::youtube::Source::Match(query, secs, key, _)) => assert!(query == "Burial - Archangel (Live)" && secs == 238 && key.starts_with("lo-")),
             _ => panic!("a local file is matched on YouTube"),
         }
     }

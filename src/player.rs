@@ -5363,7 +5363,9 @@ impl Engine {
                     channel: String::new(),
                     added_at: 0,
                     from: None,
+                    // (A station doesn't say.)
                     explicit: false,
+                    clean: false,
                 })
             })
             .collect())
@@ -5662,6 +5664,7 @@ fn track_from(t: &librespot_metadata::Track) -> Track {
         duration_ms: t.duration.max(0) as u32,
         // (librespot's own mark, read here and nowhere else: see `Track::explicit`.)
         explicit: t.is_explicit,
+        clean: !t.is_explicit,
         uploader: String::new(),
         channel: String::new(),
         added_at: 0,
