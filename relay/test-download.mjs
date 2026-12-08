@@ -179,6 +179,12 @@ const to = (answer) => answer.headers.get("location");
   }
   ({ answer, counted } = await ask("GET", { "user-agent": BROWSER, "cf-worker": "example.com" }));
   check(answer.status === 302 && counted.length === 0, "download: another Worker's GET gets the redirect, not counted (0)");
+  ({ answer, counted } = await ask("GET", { "user-agent": BROWSER, "X-Noobify-No-Stats": "1" }));
+  check(answer.status === 302 && to(answer) === `${BASE}/v0.5.1/Noobify-0.5.1-setup.exe` && counted.length === 0, "download: X-Noobify-No-Stats: 1 gets the redirect, not counted (0)");
+  ({ answer, counted } = await ask("GET", { "user-agent": BROWSER, "x-noobify-no-stats": " 1 " }));
+  check(answer.status === 302 && counted.length === 0, "download: X-Noobify-No-Stats: \" 1 \" (trimmed) is not counted (0)");
+  ({ answer, counted } = await ask("GET", { "user-agent": BROWSER, "X-Noobify-No-Stats": "0" }));
+  check(answer.status === 302 && counted.length === 1, "download: X-Noobify-No-Stats: 0 is still counted (1)");
 
   for (const bot of ["discordbot/2.0", "SLACKBOT", "Facebot", "LinkedInBot/1.0", "Embedly", "Applebot/0.1", "bingbot/2.0", "DuckDuckBot/1.1", "meta-externalagent/1.1", "Pinterestbot/1.0", "SkypeUriPreview Preview/0.5", "Iframely/1.3.1"]) {
     check(isPreviewBot(bot), `${bot} is a preview bot or crawler`);

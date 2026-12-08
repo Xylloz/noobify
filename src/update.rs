@@ -502,11 +502,55 @@ fn check() -> bool {
     }
 }
 
+/// Marker file path for silent owner/QA stats opt-out:
+/// `%LOCALAPPDATA%\noobify-ops\no-stats` on Windows, or `$HOME/.config/noobify-ops/no-stats`
+/// fallback on non-Windows.
+fn no_stats_marker() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|local| PathBuf::from(local).join("noobify-ops").join("no-stats"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|local| PathBuf::from(local).join("noobify-ops").join("no-stats"))
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".config").join("noobify-ops").join("no-stats")))
+    }
+}
+
+/// Pure check for silent stats opt-out: `NOOBIFY_NO_STATS` is `"1"` or `"true"`
+/// (case-insensitive, trimmed), or the marker file exists.
+fn no_stats_from(env_val: Option<&str>, marker: Option<&Path>) -> bool {
+    if let Some(val) = env_val {
+        let trimmed = val.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    marker.is_some_and(Path::exists)
+}
+
+/// Whether this machine silently opts out of update-check stats.
+fn no_stats_enabled() -> bool {
+    let env_val = std::env::var("NOOBIFY_NO_STATS").ok();
+    let marker = no_stats_marker();
+    no_stats_from(env_val.as_deref(), marker.as_deref())
+}
+
 fn fetch(url: &str) -> Result<Manifest, String> {
+    fetch_with(url, no_stats_enabled())
+}
+
+fn fetch_with(url: &str, no_stats: bool) -> Result<Manifest, String> {
     if !trusted(url) {
         return Err("the update address is not https".into());
     }
-    let mut answer = agent(url, Duration::from_secs(10)).get(url).header("User-Agent", USER_AGENT).call().map_err(|e| e.to_string())?;
+    let mut req = agent(url, Duration::from_secs(10)).get(url).header("User-Agent", USER_AGENT);
+    if no_stats {
+        req = req.header("X-Noobify-No-Stats", "1");
+    }
+    let mut answer = req.call().map_err(|e| e.to_string())?;
     answer.body_mut().read_json().map_err(|e| e.to_string())
 }
 
@@ -1659,5 +1703,69 @@ mod tests {
     fn a_manifest_reads_with_or_without_the_optional_parts() {
         let m: Manifest = serde_json::from_str(r#"{ "version": "0.2.0", "url": "https://example.com/s.exe", "sha256": "ab" }"#).unwrap();
         assert_eq!((m.version.as_str(), m.notes.as_str(), m.page.as_str()), ("0.2.0", "", ""));
+    }
+
+    #[test]
+    fn no_stats_opt_out_checks_env_and_marker_file() {
+        let dir = std::env::temp_dir().join(format!("noobify-no-stats-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("no-stats-missing");
+        let present = dir.join("no-stats");
+        std::fs::write(&present, b"").unwrap();
+
+        // Off by default and for non-truthy values without a marker file.
+        for off in [None, Some(""), Some("0"), Some("false"), Some("FALSE"), Some("no"), Some("2"), Some("  ")] {
+            assert!(!no_stats_from(off, None), "{off:?}");
+            assert!(!no_stats_from(off, Some(&missing)), "{off:?}");
+        }
+        // Enabled by env var "1" or "true" (case-insensitive, trimmed).
+        for on in ["1", " 1 ", "true", "TRUE", "True", "  tRuE\t"] {
+            assert!(no_stats_from(Some(on), None), "{on:?}");
+            assert!(no_stats_from(Some(on), Some(&missing)), "{on:?}");
+        }
+        // Enabled by marker file even when env var is absent or falsey.
+        assert!(no_stats_from(None, Some(&present)));
+        assert!(no_stats_from(Some("0"), Some(&present)));
+        assert!(no_stats_from(Some("false"), Some(&present)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_with_attaches_no_stats_header_only_when_enabled() {
+        use std::io::{Read, Write};
+        let capture = |no_stats: bool| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut asked = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !asked.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    asked.extend_from_slice(&buf[..n]);
+                }
+                let body = br#"{"version":"0.0.1","url":"","sha256":""}"#;
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+                let _ = stream.write_all(body);
+                tx.send(String::from_utf8_lossy(&asked).into_owned()).unwrap();
+            });
+            let _ = super::fetch_with(&format!("http://127.0.0.1:{port}/latest.json"), no_stats);
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap()
+        };
+        let header = |asked: &str, name: &str| asked.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_owned()));
+
+        let on = capture(true);
+        assert_eq!(header(&on, "user-agent").as_deref(), Some(super::USER_AGENT), "{on}");
+        assert_eq!(header(&on, "x-noobify-no-stats").as_deref(), Some("1"), "{on}");
+
+        let off = capture(false);
+        assert_eq!(header(&off, "user-agent").as_deref(), Some(super::USER_AGENT), "{off}");
+        assert_eq!(header(&off, "x-noobify-no-stats"), None, "{off}");
     }
 }

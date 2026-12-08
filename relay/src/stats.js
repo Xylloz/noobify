@@ -3,18 +3,21 @@
 // a Worker secret), and nothing else kept.
 //
 // What is counted, and how little is kept:
-// - An update check (latest.json, latest-experimental.json, see `manifestFile`) counts
-//   its address once a day for the version it says it is (its User-Agent,
-//   "noobify/<version>", else "unknown"). The address is never kept: it is hashed with a
-//   salt made at random for the day, in memory only, with the version, and only the
-//   first 16 hex characters of the hash are kept, in memory, to tell a second check
-//   that day from a first. At midnight UTC the day's counts are posted and the hashes
-//   and the salt are dropped: nothing ties one day's checks to another's.
+// - An update check (latest.json, latest-experimental.json, see `manifestFile`) from a
+//   real noobify client (User-Agent "noobify/<version>", not a preview bot/crawler, not
+//   opted out via `X-Noobify-No-Stats: 1`) counts its address once per stats day
+//   (9:00 AM–9:00 AM America/New_York, DST-aware). The address is never kept: it is
+//   hashed with a random 32-byte salt made for the active stats day only
+//   (`SHA-256(seenSalt + "\0" + ip)`), and only the first 16 hex characters mapped to
+//   that address's current version are stored across 16 sharded buckets (`seen:0`..`seen:f`)
+//   so Durable Object idle evictions within the same day don't double-count. If the same
+//   address checks again that day on a newer/different version, its version bucket moves
+//   without increasing the daily total. At 9:00 AM ET the day's counts are posted and
+//   `seenSalt` plus every `seen:0`..`seen:f` bucket are hard-deleted from storage: nothing
+//   ties one day's checks to another's.
 // - A download is the Download link (/download) sending someone to the setup program.
-// - What is written to storage is numbers alone: today's users by version, today's
-//   downloads and all-time downloads, so a restart of the object doesn't lose them.
-//   (Its hashes and salt are gone with a restart: a check after one, from an address
-//   already counted that day, is counted again. The day's figure is approximate.)
+// - Daily counts (users by version, downloads today and all-time) and live-edit state
+//   (`liveMessageId`, `liveDirty`, `lastLiveEdit`, `pendingSummary`) survive restarts.
 //
 // Counting never holds up or changes an answer: it runs after the answer is made, in
 // `ctx.waitUntil`, and any failure of it is dropped (`tally`).
@@ -35,10 +38,27 @@ export const FEEDBACK_PER_HOUR = 3;
 const HOUR_MS = 3600 * 1000;
 // Versions told apart in a day; any more (a flood of made-up User-Agents) count as "other".
 const VERSIONS_KEPT = 20;
-// Hashes held in memory in a day, across every version: past this (a flood from ever
-// new addresses), no more are added or counted until the next UTC day, so memory and
-// work stay bounded whatever comes.
+// Hashes held in a stats day: past this (a flood from ever new addresses), no more are
+// added or counted until the next 9 AM ET rollover, so storage, memory, and work stay
+// bounded whatever comes.
 export const MAX_SEEN = 50_000;
+// Stats day boundary: 9:00 AM America/New_York (DST-aware).
+export const STATS_TZ = "America/New_York";
+export const ROLLOVER_HOUR = 9;
+const SEEN_SHARDS = [..."0123456789abcdef"].map((n) => `seen:${n}`);
+const HEX16 = /^[0-9a-f]{16}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+// Link-preview unfurlers and web crawlers, by their User-Agent: they fetch a link to
+// show or index it, not to download or check for updates.
+const PREVIEW_BOT = /discordbot|slackbot|twitterbot|facebookexternalhit|facebot|linkedinbot|whatsapp|telegrambot|redditbot|embedly|applebot|googlebot|bingbot|duckduckbot|meta-externalagent|pinterestbot|skypeuripreview|iframely/i;
+export function isPreviewBot(agent) {
+  return typeof agent === "string" && PREVIEW_BOT.test(agent);
+}
+// Silent opt-out header for owner / dev-QA builds (`X-Noobify-No-Stats: 1`).
+export function hasNoStats(request) {
+  const v = request?.headers?.get?.("x-noobify-no-stats");
+  return typeof v === "string" && v.trim() === "1";
+}
 // Addresses the feedback limit holds at once, and how often expired ones are swept out
 // (a sweep walks them all, so not on every ask).
 export const MAX_SENT = 10_000;
@@ -79,10 +99,60 @@ export function utcDay(ms) {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-// When the counter next looks at the day: 00:05 UTC after `ms`.
+const ET_PARTS = new Intl.DateTimeFormat("en-US", {
+  timeZone: STATS_TZ,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+function etParts(ms) {
+  const out = {};
+  for (const p of ET_PARTS.formatToParts(new Date(ms))) {
+    if (p.type !== "literal") out[p.type] = Number(p.value);
+  }
+  return {
+    year: out.year,
+    month: out.month,
+    day: out.day,
+    hour: out.hour % 24,
+    minute: out.minute,
+    second: out.second,
+  };
+}
+
+// Convert a wall-clock date/time in America/New_York to its exact UTC epoch ms (no
+// hardcoded UTC offsets; handles EST/EDT and spring-forward / fall-back transitions).
+function etWallToUtc(year, month, day, hour = 0, minute = 0, second = 0) {
+  const target = Date.UTC(year, month - 1, day, hour, minute, second);
+  let t = target;
+  for (let i = 0; i < 3; i++) {
+    const p = etParts(t);
+    const actual = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const diff = target - actual;
+    if (diff === 0) break;
+    t += diff;
+  }
+  return t;
+}
+
+// The stats day a moment belongs to (9:00 AM America/New_York rollover):
+// Dec 8 09:00 ET through Dec 9 08:59:59 ET all belong to "2026-12-08".
+export function statsDay(ms) {
+  const p = etParts(ms);
+  const d = p.hour >= ROLLOVER_HOUR ? p.day : p.day - 1;
+  return new Date(Date.UTC(p.year, p.month - 1, d)).toISOString().slice(0, 10);
+}
+
+// The exact UTC epoch ms of the next 09:00:00 America/New_York strictly after `ms`.
 export function nextLook(ms) {
-  const d = new Date(ms);
-  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 5);
+  const p = etParts(ms);
+  const targetDay = p.hour >= ROLLOVER_HOUR ? p.day + 1 : p.day;
+  return etWallToUtc(p.year, p.month, targetDay, ROLLOVER_HOUR, 0, 0);
 }
 
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -103,15 +173,15 @@ function lines(t) {
   return `Users today: ${total}${by}\nDownloads: +${t.downloadsToday} today (${t.downloadsTotal} total)`;
 }
 
-// The day's message, as posted.
+// The day's message, as posted at 9 AM ET.
 export function summary(t) {
-  return `**Noobify Daily Stats — ${t.day}**\n${lines(t)}`;
+  return `**Noobify Daily Stats — ${t.day} (9 AM–9 AM ET)**\n${lines(t)}`;
 }
 
 // The live message, as it is edited: today so far, and when (Discord shows "<t:…:R>"
 // as "2 minutes ago").
 export function liveSummary(t, now) {
-  return `**Noobify Live Stats — ${t.day} (UTC)**\n${lines(t)}\nUpdated <t:${Math.floor(now / 1000)}:R>`;
+  return `**Noobify Live Stats — ${t.day} (since 9 AM ET)**\n${lines(t)}\nUpdated <t:${Math.floor(now / 1000)}:R>`;
 }
 
 // Today's numbers alone, as /api/stats answers them.
@@ -136,11 +206,16 @@ export class StatsCounter {
     this.env = env;
     // Kept (numbers alone): the day, its users by version, downloads.
     this.t = null;
-    // In memory alone: the day's salt and the hashes seen, by version.
+    // Kept: the active day's random salt ("seenSalt") and 16 sharded seen buckets
+    // ("seen:0".."seen:f") mapping hash -> version; hard-deleted on 9 AM ET rollover.
     this.salt = null;
     this.seen = new Map();
+    this.seenBuckets = new Map();
     this.seenCount = 0;
     this.maxSeen = MAX_SEEN;
+    // Serializes roll/hit/download mutations so concurrent requests never double-count
+    // or interleave storage writes.
+    this.queue = Promise.resolve();
     // The feedback limit, in memory alone: hash of an address -> when it sent.
     this.feedbackSalt = null;
     this.sent = new Map();
@@ -162,16 +237,27 @@ export class StatsCounter {
     this.summaryPromise = null;
   }
 
+  enqueue(fn) {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.then(() => {}, () => {});
+    return run;
+  }
+
   async load() {
     if (!this.loading) {
       this.loading = (async () => {
-        const kept = await this.state.storage.get("tally");
+        const [kept, id, dirty, pending, lastEdit, salt] = await Promise.all([
+          this.state.storage.get("tally"),
+          this.state.storage.get("liveMessageId"),
+          this.state.storage.get("liveDirty"),
+          this.state.storage.get("pendingSummary"),
+          this.state.storage.get("lastLiveEdit"),
+          this.state.storage.get("seenSalt"),
+        ]);
         this.t = kept && typeof kept === "object" ? kept : null;
-        const id = await this.state.storage.get("liveMessageId");
         this.liveMessageId = typeof id === "string" && SNOWFLAKE.test(id) ? id : null;
-        this.dirtyKept = Boolean(await this.state.storage.get("liveDirty"));
+        this.dirtyKept = Boolean(dirty);
         this.dirtyLive = this.dirtyLive || this.dirtyKept;
-        const pending = await this.state.storage.get("pendingSummary");
         this.pendingSummary =
           pending &&
           typeof pending === "object" &&
@@ -182,6 +268,29 @@ export class StatsCounter {
           Number.isFinite(pending.nextAt)
             ? pending
             : null;
+        this.lastLiveEdit = typeof lastEdit === "number" && Number.isFinite(lastEdit) && lastEdit >= 0 ? lastEdit : 0;
+        this.salt = typeof salt === "string" && HEX64.test(salt) ? salt : null;
+        this.seen = new Map();
+        this.seenBuckets = new Map();
+        if (this.salt) {
+          const shards = await Promise.all(SEEN_SHARDS.map((k) => this.state.storage.get(k)));
+          for (let i = 0; i < SEEN_SHARDS.length; i++) {
+            const raw = shards[i];
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+            const nibble = SEEN_SHARDS[i].slice(5);
+            const cleanBucket = {};
+            let any = false;
+            for (const [h, v] of Object.entries(raw)) {
+              if (HEX16.test(h) && h[0] === nibble && typeof v === "string" && v) {
+                this.seen.set(h, v);
+                cleanBucket[h] = v;
+                any = true;
+              }
+            }
+            if (any) this.seenBuckets.set(nibble, cleanBucket);
+          }
+        }
+        this.seenCount = this.seen.size;
       })();
     }
     await this.loading;
@@ -191,34 +300,60 @@ export class StatsCounter {
     await this.state.storage.put("tally", this.t);
   }
 
-  // Starts the day when there is none, and moves to a new one when `now` is in it: the
-  // day before is posted, its hashes and salt dropped, and the live message shows the
-  // new day from 0. True when it moved to a new day.
-  async roll(now) {
+  async saveLastLiveEdit() {
+    await this.state.storage.put("lastLiveEdit", this.lastLiveEdit);
+  }
+
+  // Internal state+storage rollover (must run inside `enqueue`).
+  async rollLocked(now) {
     await this.load();
-    const today = utcDay(now);
+    const today = statsDay(now);
     if (this.t && this.t.day === today) {
-      if (!this.salt) this.salt = newSalt();
-      return false;
+      if (!this.salt) {
+        this.salt = newSalt();
+        await this.state.storage.put("seenSalt", this.salt);
+      }
+      return null;
     }
-    // (All of this before the first await: a second call meanwhile finds the new day.)
     const before = this.t;
     this.t = { day: today, users: {}, downloadsToday: 0, downloadsTotal: before ? before.downloadsTotal : 0 };
     this.seen = new Map();
+    this.seenBuckets = new Map();
     this.seenCount = 0;
     this.salt = newSalt();
-    await this.save();
-    if (before) {
-      await this.sendSummary(summary(before));
+    await Promise.all([
+      this.state.storage.delete("seenSalt"),
+      ...SEEN_SHARDS.map((k) => this.state.storage.delete(k)),
+    ]);
+    await Promise.all([
+      this.state.storage.put("seenSalt", this.salt),
+      this.save(),
+    ]);
+    return { before };
+  }
+
+  async finishRoll(rolled, now) {
+    if (!rolled) return false;
+    if (rolled.before) {
+      await this.sendSummary(summary(rolled.before));
       if (this.webhook()) {
         this.dirtyLive = false;
         this.lastLiveEdit = now;
+        await this.saveLastLiveEdit();
         await this.syncLive(now);
       }
     }
     // (After the summary and live edit: any failure is tried again soon, not tomorrow.)
     await this.arm(Date.now());
     return true;
+  }
+
+  // Starts the day when there is none, and moves to a new one when `now` is in it: the
+  // day before is posted, its hashes and salt hard-deleted, and the live message shows the
+  // new day from 0. True when it moved to a new day.
+  async roll(now) {
+    const rolled = await this.enqueue(() => this.rollLocked(now));
+    return await this.finishRoll(rolled, now);
   }
 
   webhook() {
@@ -336,13 +471,13 @@ export class StatsCounter {
       if (urls.edit) {
         const r = await fetch(urls.edit, how("PATCH"));
         if (r.ok) return true;
-        if (r.status !== 404) return this.failed(r.status);
+        if (r.status !== 404) return await this.failed(r.status);
         // Deleted in Discord: forgotten, and a new one posted.
         this.liveMessageId = null;
         await this.state.storage.delete("liveMessageId");
       }
       const r = await fetch(urls.create, how("POST"));
-      if (!r.ok) return this.failed(r.status);
+      if (!r.ok) return await this.failed(r.status);
       let id = "";
       try {
         const made = await r.json();
@@ -353,7 +488,7 @@ export class StatsCounter {
       await this.state.storage.put("liveMessageId", id);
       return true;
     } catch {
-      return this.failed(0);
+      return await this.failed(0);
     }
   }
 
@@ -361,8 +496,9 @@ export class StatsCounter {
   // minute's alarm. Anything else (the webhook gone) is not retried until the next count.
   // The minute counts from when the try ended, so a slow failure never arms an alarm
   // already past.
-  failed(status) {
+  async failed(status) {
     this.lastLiveEdit = Date.now();
+    await this.saveLastLiveEdit();
     if (status === 0 || status === 429 || status >= 500) this.dirtyLive = true;
     return false;
   }
@@ -393,6 +529,7 @@ export class StatsCounter {
     if (now - this.lastLiveEdit >= LIVE_EDIT_MIN_MS) {
       this.lastLiveEdit = now;
       this.dirtyLive = false;
+      await this.saveLastLiveEdit();
       await this.syncLive(now);
     }
     await this.arm(now);
@@ -407,6 +544,7 @@ export class StatsCounter {
     if (!rolled && this.dirtyLive && this.webhook()) {
       this.lastLiveEdit = now;
       this.dirtyLive = false;
+      await this.saveLastLiveEdit();
       await this.syncLive(now);
     }
     await this.arm(Date.now());
@@ -425,35 +563,65 @@ export class StatsCounter {
     await this.roll(now);
     this.lastLiveEdit = now;
     this.dirtyLive = false;
+    await this.saveLastLiveEdit();
     const synced = await this.syncLive(now);
     await this.arm(Date.now());
     return { ok: true, synced, ...figures(this.t), liveMessage: Boolean(this.liveMessageId) };
   }
 
+  bucketVersion(raw, removingPrev = null) {
+    const v = typeof raw === "string" && raw ? raw : "unknown";
+    if (v in this.t.users) return v;
+    const count = Object.keys(this.t.users).length - (removingPrev && this.t.users[removingPrev] === 1 ? 1 : 0);
+    return count >= VERSIONS_KEPT ? "other" : v;
+  }
+
   async hit(ip, version) {
-    await this.roll(Date.now());
-    if (!ip) return;
-    let v = typeof version === "string" && version ? version : "unknown";
-    if (!this.seen.has(v) && !(v in this.t.users) && Object.keys(this.t.users).length >= VERSIONS_KEPT) v = "other";
-    // (At the cap, nothing new is counted, so nothing is hashed either.)
-    if (this.seenCount >= this.maxSeen) return;
-    const h = await hashOf(this.salt, ip, v);
-    let set = this.seen.get(v);
-    if (!set) this.seen.set(v, (set = new Set()));
-    if (set.has(h)) return;
-    set.add(h);
-    this.seenCount++;
-    this.t.users[v] = (this.t.users[v] || 0) + 1;
-    await this.save();
-    await this.changed(Date.now());
+    const now = Date.now();
+    const { rolled, changed } = await this.enqueue(async () => {
+      const rolled = await this.rollLocked(now);
+      if (!ip) return { rolled, changed: false };
+      const raw = typeof version === "string" && version ? version : "unknown";
+      const h = await hashOf(this.salt, ip);
+      const had = this.seen.has(h);
+      const prev = had ? this.seen.get(h) : null;
+      if (had && prev === raw) return { rolled, changed: false };
+      if (!had && this.seenCount >= this.maxSeen) return { rolled, changed: false };
+      const v = this.bucketVersion(raw, prev);
+      if (had && prev === v) return { rolled, changed: false };
+      if (had) {
+        const nextPrev = (this.t.users[prev] || 0) - 1;
+        if (nextPrev <= 0) delete this.t.users[prev];
+        else this.t.users[prev] = nextPrev;
+      }
+      this.t.users[v] = (this.t.users[v] || 0) + 1;
+      this.seen.set(h, v);
+      this.seenCount = this.seen.size;
+      const shard = h[0];
+      let bucket = this.seenBuckets.get(shard);
+      if (!bucket) this.seenBuckets.set(shard, (bucket = {}));
+      bucket[h] = v;
+      await Promise.all([
+        this.save(),
+        this.state.storage.put(`seen:${shard}`, bucket),
+      ]);
+      return { rolled, changed: true };
+    });
+    await this.finishRoll(rolled, now);
+    if (changed && !(rolled && rolled.before)) await this.changed(Date.now());
   }
 
   async download() {
-    await this.roll(Date.now());
-    this.t.downloadsToday++;
-    this.t.downloadsTotal++;
-    await this.save();
-    await this.changed(Date.now());
+    const now = Date.now();
+    const rolled = await this.enqueue(async () => {
+      const rolled = await this.rollLocked(now);
+      this.t.downloadsToday++;
+      this.t.downloadsTotal++;
+      await this.save();
+      return rolled;
+    });
+    await this.finishRoll(rolled, now);
+    if (!(rolled && rolled.before)) await this.changed(Date.now());
   }
 
   // Whether one more feedback from `ip` is allowed this hour (and counts it if so).
@@ -566,8 +734,16 @@ export async function manifestFile(request, env, ctx, key, base) {
   }
   if (!answer) answer = await fetch(new Request(`${base}/${key}`, request));
   try {
-    const counted = request.method === "GET" && (answer.ok || answer.status === 304) && !request.headers.get("cf-worker");
-    if (counted) tally(env, ctx, "hit", { ip: request.headers.get("cf-connecting-ip") || "", version: versionFrom(request.headers.get("user-agent")) });
+    const agent = request.headers.get("user-agent");
+    const version = versionFrom(agent);
+    const counted =
+      request.method === "GET" &&
+      (answer.ok || answer.status === 304) &&
+      !request.headers.get("cf-worker") &&
+      version !== "unknown" &&
+      !isPreviewBot(agent) &&
+      !hasNoStats(request);
+    if (counted) tally(env, ctx, "hit", { ip: request.headers.get("cf-connecting-ip") || "", version });
   } catch {}
   return answer;
 }

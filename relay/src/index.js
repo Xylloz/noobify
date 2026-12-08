@@ -69,8 +69,8 @@ import { clean } from "./clean.js";
 import { discord } from "./discord.js";
 import { releasesPage } from "./releases.js";
 import { feedback } from "./feedback.js";
-import { manifestFile, tally, statsRoute } from "./stats.js";
-export { StatsCounter } from "./stats.js";
+import { manifestFile, tally, statsRoute, isPreviewBot, hasNoStats } from "./stats.js";
+export { StatsCounter, isPreviewBot } from "./stats.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -198,13 +198,6 @@ async function manifestAt(url) {
   }
 }
 
-// Link-preview unfurlers and web crawlers, by their User-Agent: they fetch a link to
-// show or index it, not to download anything.
-const PREVIEW_BOT = /discordbot|slackbot|twitterbot|facebookexternalhit|facebot|linkedinbot|whatsapp|telegrambot|redditbot|embedly|applebot|googlebot|bingbot|duckduckbot|meta-externalagent|pinterestbot|skypeuripreview|iframely/i;
-export function isPreviewBot(agent) {
-  return typeof agent === "string" && PREVIEW_BOT.test(agent);
-}
-
 const sorry = (status, text) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "60" } });
 
 // "/download": the newest setup program itself, so a link can start the download in
@@ -234,7 +227,7 @@ async function download(request, env, ctx) {
   }
   const newest = setups.reduce((a, b) => (newer(b.version, a.version) ? b : a));
   // (Counted after the answer, see stats.js.)
-  if (request.method === "GET" && !request.headers.get("cf-worker") && !isPreviewBot(request.headers.get("user-agent"))) {
+  if (request.method === "GET" && !request.headers.get("cf-worker") && !isPreviewBot(request.headers.get("user-agent")) && !hasNoStats(request)) {
     tally(env, ctx, "download", { version: newest.version });
   }
   return new Response(null, { status: 302, headers: { location: newest.url, "cache-control": "public, max-age=60" } });

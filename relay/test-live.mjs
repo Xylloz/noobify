@@ -14,9 +14,9 @@ const check = (ok, what) => {
 const HOOK = "https://hooks.example/api/webhooks/1/abc";
 const TOKEN = "s3cret-read-token-for-tests";
 
-// The clock: noon UTC on a fixed day, moved by hand.
+// The clock: noon EST on a fixed day (2026-12-03), moved by hand.
 const realNow = Date.now;
-let clock = Date.UTC(2026, 11, 3, 12, 0, 0);
+let clock = Date.UTC(2026, 11, 3, 17, 0, 0);
 Date.now = () => clock;
 
 // Discord's webhook: every call written down; `answer` says what Discord says.
@@ -72,9 +72,9 @@ function counter(env = { STATS_WEBHOOK_URL: HOOK }) {
 // liveSummary's shape.
 {
   const t = { day: "2026-12-03", users: { "0.5.1": 2, "0.5.0": 1 }, downloadsToday: 4, downloadsTotal: 40 };
-  const now = Date.UTC(2026, 11, 3, 12, 0, 0, 999);
-  check(liveSummary(t, now) === `**Noobify Live Stats — 2026-12-03 (UTC)**\nUsers today: 3 (0.5.1: 2 · 0.5.0: 1)\nDownloads: +4 today (40 total)\nUpdated <t:${Math.floor(now / 1000)}:R>`, "the live message's text");
-  check(summary(t) === "**Noobify Daily Stats — 2026-12-03**\nUsers today: 3 (0.5.1: 2 · 0.5.0: 1)\nDownloads: +4 today (40 total)", "the day's message unchanged");
+  const now = Date.UTC(2026, 11, 3, 17, 0, 0, 999);
+  check(liveSummary(t, now) === `**Noobify Live Stats — 2026-12-03 (since 9 AM ET)**\nUsers today: 3 (0.5.1: 2 · 0.5.0: 1)\nDownloads: +4 today (40 total)\nUpdated <t:${Math.floor(now / 1000)}:R>`, "the live message's text");
+  check(summary(t) === "**Noobify Daily Stats — 2026-12-03 (9 AM–9 AM ET)**\nUsers today: 3 (0.5.1: 2 · 0.5.0: 1)\nDownloads: +4 today (40 total)", "the day's message shape");
 }
 
 // The first hit posts the live message (?wait=true) and keeps its id; a hit a minute
@@ -85,7 +85,7 @@ function counter(env = { STATS_WEBHOOK_URL: HOOK }) {
   await object.hit("203.0.113.1", "0.5.1");
   check(creates().length === 1 && edits().length === 0 && calls.length === 1, "the first hit: one POST ?wait=true, nothing else");
   check(storage.kept.get("liveMessageId") === "200000000000000001" && object.liveMessageId === "200000000000000001", "the new message's id kept in storage");
-  check(calls[0].content.startsWith("**Noobify Live Stats — 2026-12-03 (UTC)**\nUsers today: 1 (0.5.1: 1)") && JSON.stringify(calls[0].allowed_mentions) === '{"parse":[]}', "it shows the count, and pings no one");
+  check(calls[0].content.startsWith("**Noobify Live Stats — 2026-12-03 (since 9 AM ET)**\nUsers today: 1 (0.5.1: 1)") && JSON.stringify(calls[0].allowed_mentions) === '{"parse":[]}', "it shows the count, and pings no one");
   check(storage.alarms.at(-1) === nextLook(clock), "nothing waiting: the alarm at the next day's look");
   clock += LIVE_EDIT_MIN_MS;
   await object.hit("203.0.113.2", "0.5.1");
@@ -204,8 +204,8 @@ function counter(env = { STATS_WEBHOOK_URL: HOOK }) {
   calls = [];
   clock = nextLook(clock);
   await object.alarm();
-  check(archives().length === 1 && archives()[0].url === HOOK && archives()[0].content === `**Noobify Daily Stats — ${yesterday}**\nUsers today: 1 (0.5.1: 1)\nDownloads: +1 today (1 total)`, "the alarm after midnight posts yesterday's day message (a plain POST)");
-  check(edits().length === 1 && edits()[0].url.endsWith(`/messages/${id}`) && edits()[0].content.startsWith(`**Noobify Live Stats — ${object.t.day} (UTC)**\nUsers today: 0\nDownloads: +0 today (1 total)`), "and edits the live message to the new day, from 0");
+  check(archives().length === 1 && archives()[0].url === HOOK && archives()[0].content === `**Noobify Daily Stats — ${yesterday} (9 AM–9 AM ET)**\nUsers today: 1 (0.5.1: 1)\nDownloads: +1 today (1 total)`, "the alarm at 9 AM ET posts yesterday's day message (a plain POST)");
+  check(edits().length === 1 && edits()[0].url.endsWith(`/messages/${id}`) && edits()[0].content.startsWith(`**Noobify Live Stats — ${object.t.day} (since 9 AM ET)**\nUsers today: 0\nDownloads: +0 today (1 total)`), "and edits the live message to the new day, from 0");
   check(creates().length === 0 && storage.alarms.at(-1) === nextLook(clock), "no second live message; the next alarm the next day");
 }
 
@@ -321,7 +321,7 @@ const auth = { authorization: `Bearer ${TOKEN}` };
   check(r.status === 200 && r.headers.get("cache-control") === "no-store" && r.headers.get("content-type") === "application/json", "GET /api/stats with the token: 200 JSON, no-store");
   check(JSON.stringify(got) === JSON.stringify({ day: object.t.day, users: { "0.5.1": 1, "0.5.0": 1 }, usersTotal: 2, downloadsToday: 1, downloadsTotal: 1, text: summary(object.t), liveMessage: true }), "today's numbers exactly:\n" + text);
   check(JSON.stringify([...storage.kept.entries()]) === before && object.seenCount === seenBefore && calls.length === 0, "looking changes nothing, and calls Discord not at all");
-  check(!text.includes(object.salt) && !text.includes(object.liveMessageId) && !/203\.0\.113/.test(text) && ![...object.seen.values()].some((s) => [...s].some((h) => text.includes(h))) && !/seen|salt/.test(text), "no address, hash, salt or message id in it");
+  check(!text.includes(object.salt) && !text.includes(object.liveMessageId) && !/203\.0\.113/.test(text) && ![...object.seen.keys()].some((h) => text.includes(h)) && !/seen|salt/.test(text), "no address, hash, salt or message id in it");
 
   // /api/stats/sync: within the minute, still edits now.
   calls = [];
@@ -357,7 +357,7 @@ const auth = { authorization: `Bearer ${TOKEN}` };
   await object.hit("203.0.113.1", "0.5.1");
   await object.download();
   const yesterday = object.t.day;
-  const want = `**Noobify Daily Stats — ${yesterday}**\nUsers today: 1 (0.5.1: 1)\nDownloads: +1 today (1 total)`;
+  const want = `**Noobify Daily Stats — ${yesterday} (9 AM–9 AM ET)**\nUsers today: 1 (0.5.1: 1)\nDownloads: +1 today (1 total)`;
   answer = async (method, url) => (method === "POST" && !url.includes("wait=true") ? new Response("{}", { status: 429 }) : discord(method, url));
   calls = [];
   clock = nextLook(clock);

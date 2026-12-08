@@ -58,7 +58,7 @@ Measured on Windows 11 in Task Manager (private working set), late 2026:
 ## Privacy
 
 - No noobify account, no ads, no tracking or third-party analytics. Nothing reports what you play.
-- Update checks are counted as approximate daily users per version, deduplicated in memory with a daily-rotating salt; no IPs, device IDs or cross-day history are stored. The in-app feedback form is opt-in: what you write is sent only when you click Send.
+- Update checks are counted as approximate daily users per version, deduplicated for the current 24-hour day with a daily-rotating salt discarded at rollover; no IPs, device IDs, or cross-day history are stored. The in-app feedback form is opt-in: what you write is sent only when you click Send.
 - Your library, playlists, likes, stats and settings are plain files in `%APPDATA%\noobify` on your PC.
 - noobify talks to YouTube, Spotify, SoundCloud and other music services directly from your PC; nothing passes through noobify's servers.
 - The one service noobify runs is a small relay for listening parties. It passes the song and who is in the party, and the room is wiped when it ends.

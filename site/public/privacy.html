@@ -63,7 +63,7 @@
       <li><b>Last.fm</b>, for what its listeners play alongside a song, which recommendations draw on. Your plays are scrobbled only if you connect your Last.fm account.</li>
       <li><b>Discogs</b>, when you dig through Discogs records.</li>
       <li><b>Discord</b>, to show your song in your Discord status. It's on from the start, and one switch in Settings turns it off. It goes through the Discord app on your PC, and it's paused while Work offline is on.</li>
-      <li><b>noobify's downloads</b> (downloads.noobify.xyz, on Cloudflare), to check for updates and download them. Every update is verified before it's installed. Update checks are deduplicated in memory with a daily-rotating salt to count approximate daily users per version; no IPs, device IDs, or cross-day history are ever stored.</li>
+      <li><b>noobify's downloads</b> (downloads.noobify.xyz, on Cloudflare), to check for updates and download them. Every update is verified before it's installed. Update checks are deduplicated for the current 24-hour day with a daily-rotating salt that is discarded when the day rolls over; no IPs, device IDs, or cross-day history are ever stored.</li>
       <li><b>Microsoft's connection test page</b>, the one Windows itself uses, when your connection drops or changes, to learn whether the internet is there. Nothing about you or your music goes with it, and it's never asked while Work offline is on.</li>
       <li><b>Our relay</b>, during a listening party or while Discord status is enabled (so friends can click Listen along). See below.</li>
       <li><b>Feedback</b>: the in-app feedback form is opt-in. What you write (and a contact or diagnostics, only if you add them) is sent to us only when you click Send, and passed to a private channel; our relay keeps none of it.</li>
@@ -89,7 +89,7 @@
 
     <h2>Questions</h2>
     <p>Ask on <a class="link" href="https://github.com/Xylloz/noobify/issues">noobify's GitHub</a>.</p>
-    <p class="small">Last updated 2 December 2026.</p>
+    <p class="small">Last updated 8 December 2026.</p>
   </div>
 </main>
 

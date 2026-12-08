@@ -3,7 +3,7 @@
 // network at all: the bucket, Discord's webhook and the downloads are stood in for here.
 //   node relay/test-stats.mjs
 import relay, { StatsCounter } from "./src/index.js";
-import { versionFrom, summary, nextLook, utcDay } from "./src/stats.js";
+import { LIVE_EDIT_MIN_MS, versionFrom, summary, liveSummary, nextLook, statsDay, utcDay, hasNoStats, isPreviewBot } from "./src/stats.js";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -60,7 +60,24 @@ const bucket = (fail = false) => ({
 function counter(hook = HOOK) {
   const kept = new Map();
   const alarms = [];
-  const storage = { kept, alarms, get: async (k) => structuredClone(kept.get(k)), put: async (k, v) => void kept.set(k, structuredClone(v)), delete: async (k) => kept.delete(k), setAlarm: async (t) => void alarms.push(t) };
+  const puts = [];
+  const deletes = [];
+  const storage = {
+    kept,
+    alarms,
+    puts,
+    deletes,
+    get: async (k) => structuredClone(kept.get(k)),
+    put: async (k, v) => {
+      puts.push(k);
+      kept.set(k, structuredClone(v));
+    },
+    delete: async (k) => {
+      deletes.push(k);
+      return kept.delete(k);
+    },
+    setAlarm: async (t) => void alarms.push(t),
+  };
   const object = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: hook });
   let names = [];
   const ns = { names, idFromName: (n) => (names.push(n), n), get: () => ({ fetch: (url, init) => object.fetch(new Request(url, init)) }) };
@@ -86,101 +103,224 @@ const check1 = async (path, { ip = "203.0.113.5", agent = "noobify/0.5.0", env, 
 check(versionFrom("noobify/0.5.0") === "0.5.0" && versionFrom("noobify/0.5.1-beta.3 (Windows)") === "0.5.1-beta.3" && versionFrom("Mozilla/5.0 noobify/1.2.3.4") === "1.2.3.4", "the version from \"noobify/<version>\"");
 check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" && versionFrom(null) === "unknown" && versionFrom("noobify/<script>") === "unknown" && versionFrom("notnoobify/0.5.0") === "unknown", "anything else (ureq's own, none, junk): \"unknown\"");
 
-// One person checking five times in a day is one user.
+// One person checking five times in a day is one user; upgrading moves version without
+// doubling total; non-app "unknown", bots, and X-Noobify-No-Stats: 1 are ignored.
 {
-  const { object, storage, ns } = counter();
-  const env = { STATS: ns, RELEASES: bucket() };
-  let all200 = true;
-  for (let i = 0; i < 5; i++) {
-    const { answer, body } = await check1("/latest.json", { env });
-    all200 &&= answer.status === 200 && body === MANIFEST;
-  }
-  check(all200, "latest.json, five times: the manifest every time, from the bucket");
-  check(asked.length === 0, "the bucket answered: nothing fetched from anywhere else");
-  check(JSON.stringify(object.t.users) === '{"0.5.0":1}', "the same address and version five times in a day: 1 user, not 5");
-  check(ns.names.every((n) => n === "stats"), "counted by the object named \"stats\"");
-  // Two versions, and an address on two versions.
-  await check1("/latest.json", { env, ip: "203.0.113.6", agent: "noobify/0.5.1" });
-  await check1("/latest-experimental.json", { env, ip: "203.0.113.7", agent: "noobify/0.5.1" });
-  await check1("/latest.json", { env, ip: "203.0.113.5", agent: "noobify/0.5.1" });
-  await check1("/latest.json", { env, ip: "203.0.113.8", agent: "ureq/3.5.2" });
-  await check1("/latest.json", { env, ip: "203.0.113.8", agent: null });
-  check(JSON.stringify(object.t.users) === '{"0.5.0":1,"0.5.1":3,"unknown":1}', "two versions counted apart (0.5.0: 1, 0.5.1: 3), and no noobify User-Agent as unknown");
-  // Not counted: HEAD, a Worker's own subrequest, and a request with no address.
-  await check1("/latest.json", { env, ip: "203.0.113.9", method: "HEAD" });
-  await check1("/latest.json", { env, ip: "203.0.113.10", headers: { "cf-worker": "noobify.xyz" } });
-  await check1("/latest.json", { env, ip: "" });
-  check(JSON.stringify(object.t.users) === '{"0.5.0":1,"0.5.1":3,"unknown":1}', "HEAD, a Worker's own subrequest, and no address: not counted");
-
-  // What is written down: numbers alone; no address, no hash, no salt.
-  const written = JSON.stringify([...storage.kept.entries()]);
-  check(!/203\.0\.113/.test(written) && !written.includes(object.salt) && ![...object.seen.values()].some((s) => [...s].some((h) => written.includes(h))), "storage holds no address, hash or salt");
-  // (Plus the live message's id, and "liveDirty" while an edit waits for its minute: here,
-  // after several checks inside one minute, it does.)
-  check([...storage.kept.keys()].sort().join() === "liveDirty,liveMessageId,tally" && storage.kept.get("liveDirty") === true && /^\d{15,25}$/.test(storage.kept.get("liveMessageId")) && Object.keys(storage.kept.get("tally")).sort().join() === "day,downloadsToday,downloadsTotal,users", "storage holds only the day, users by version and download counts (and the live message's id and waiting flag)");
-  check([...object.seen.values()].every((s) => [...s].every((h) => /^[0-9a-f]{16}$/.test(h))), "in memory, 16-hex-char salted hashes only");
-  check(storage.alarms.length >= 1 && storage.alarms[0] === nextLook(Date.now()) && new Date(storage.alarms[0]).toISOString().endsWith("T00:05:00.000Z"), "an alarm at 00:05 UTC the next day");
-
-  // The Download link, counted.
-  const manifests = { STATS: ns, DOWNLOAD: "experimental" };
-  const ctx = later();
-  const d = await relay.fetch(new Request("https://noobify.xyz/download"), manifests, ctx);
-  await ctx.done();
-  const ctx2 = later();
-  await relay.fetch(new Request("https://noobify.xyz/download"), manifests, ctx2);
-  await ctx2.done();
-  check(d.status === 302 && d.headers.get("location") === `${BASE}/v0.5.0/Noobify-0.5.0-setup.exe`, "the Download link still sends to the setup program");
-  check(object.t.downloadsToday === 2 && object.t.downloadsTotal === 2, "two downloads: +2 today, 2 in all");
-
-  // Midnight: the day posted, its hashes and salt gone.
-  const saltBefore = object.salt;
-  const dayBefore = object.t.day;
   const real = Date.now;
-  Date.now = () => real() + 24 * 3600 * 1000;
-  posts = [];
+  let now = Date.UTC(2026, 11, 8, 17, 0, 0); // 2026-12-08 12:00:00 EST -> statsDay "2026-12-08"
+  Date.now = () => now;
   try {
-    await check1("/latest.json", { env, ip: "203.0.113.5", agent: "noobify/0.5.0" });
-  } finally {
-    Date.now = real;
-  }
-  const want = `**Noobify Daily Stats — ${dayBefore}**\nUsers today: 5 (0.5.1: 3 · 0.5.0: 1 · unknown: 1)\nDownloads: +2 today (2 total)`;
-  check(posts.length === 1 && posts[0].content === want, "the first check after midnight posts yesterday's summary:\n" + (posts[0] ? posts[0].content : "(nothing)"));
-  check(posts.length === 1 && JSON.stringify(posts[0].allowed_mentions) === JSON.stringify({ parse: [] }), "the summary pings no one (allowed_mentions { parse: [] })");
-  check(object.salt !== saltBefore && /^[0-9a-f]{64}$/.test(object.salt), "a new random 32-byte salt for the new day");
-  check(object.t.day !== dayBefore && JSON.stringify(object.t.users) === '{"0.5.0":1}' && [...object.seen.values()].reduce((n, s) => n + s.size, 0) === 1, "yesterday's hashes wiped: the same address is a new user of the new day");
-  check(object.t.downloadsToday === 0 && object.t.downloadsTotal === 2, "downloads today back to 0, all-time kept");
+    const { object, storage, ns } = counter();
+    const env = { STATS: ns, RELEASES: bucket() };
+    let all200 = true;
+    for (let i = 0; i < 5; i++) {
+      const { answer, body } = await check1("/latest.json", { env });
+      all200 &&= answer.status === 200 && body === MANIFEST;
+    }
+    check(all200, "latest.json, five times: the manifest every time, from the bucket");
+    check(asked.length === 0, "the bucket answered: nothing fetched from anywhere else");
+    check(JSON.stringify(object.t.users) === '{"0.5.0":1}', "the same address and version five times in a day: 1 user, not 5");
+    check(ns.names.every((n) => n === "stats"), "counted by the object named \"stats\"");
 
-  // The alarm, a day later still with no check: posts that day, once.
-  posts = [];
-  const dayTwo = object.t.day;
-  Date.now = () => real() + 2 * 24 * 3600 * 1000 + 6 * 60 * 1000;
-  try {
+    // Repeat hit with same IP & same version: zero storage writes, zero Discord live edits.
+    const putsBeforeRepeat = storage.puts.length;
+    const liveBeforeRepeat = live.length;
+    await check1("/latest.json", { env, ip: "203.0.113.5", agent: "noobify/0.5.0" });
+    check(storage.puts.length === putsBeforeRepeat && live.length === liveBeforeRepeat, "repeat hit (same IP, same version): zero storage writes and zero live edits");
+
+    // Two more users on 0.5.1, plus IP .5 upgrading from 0.5.0 -> 0.5.1 (total stays 3, 0.5.0 deleted!).
+    await check1("/latest.json", { env, ip: "203.0.113.6", agent: "noobify/0.5.1" });
+    await check1("/latest-experimental.json", { env, ip: "203.0.113.7", agent: "noobify/0.5.1" });
+    const putsBeforeMove = storage.puts.length;
+    await check1("/latest.json", { env, ip: "203.0.113.5", agent: "noobify/0.5.1" });
+    const movePuts = storage.puts.slice(putsBeforeMove).filter((k) => k.startsWith("seen:"));
+    check(JSON.stringify(object.t.users) === '{"0.5.1":3}' && object.seenCount === 3 && object.seen.size === 3, "same IP upgrading 0.5.0 -> 0.5.1 moves version cleanly (total stays 3, old 0-count key removed)");
+    check(movePuts.length === 1, "version upgrade writes only the single touched seen:<nibble> bucket");
+
+    // Another user starts on 0.5.4-beta.3, then upgrades to 0.5.4-beta.4 while another stays on 0.5.4-beta.3.
+    await check1("/latest-experimental.json", { env, ip: "203.0.113.20", agent: "noobify/0.5.4-beta.3" });
+    await check1("/latest-experimental.json", { env, ip: "203.0.113.21", agent: "noobify/0.5.4-beta.3" });
+    await check1("/latest-experimental.json", { env, ip: "203.0.113.20", agent: "noobify/0.5.4-beta.4" });
+    check(JSON.stringify(object.t.users) === '{"0.5.1":3,"0.5.4-beta.3":1,"0.5.4-beta.4":1}' && object.seenCount === 5, "upgrade when others remain on old version decrements old version by 1 and increments new version by 1");
+
+    // Dropped: non-Noobify "unknown" UAs, preview bots/crawlers (even with noobify UA),
+    // X-Noobify-No-Stats: 1, HEAD, a Worker's own subrequest, and no address.
+    const usersBeforeIgnored = JSON.stringify(object.t.users);
+    const rUreq = await check1("/latest.json", { env, ip: "203.0.113.8", agent: "ureq/3.5.2" });
+    const rNone = await check1("/latest.json", { env, ip: "203.0.113.8", agent: null });
+    const rBrowser = await check1("/latest.json", { env, ip: "203.0.113.11", agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+    const rBot = await check1("/latest.json", { env, ip: "203.0.113.12", agent: "Discordbot/2.0 noobify/0.5.4-beta.4" });
+    const rGoogle = await check1("/latest-experimental.json", { env, ip: "203.0.113.13", agent: "Mozilla/5.0 (compatible; Googlebot/2.1; noobify/0.5.4-beta.4)" });
+    const rOptOut = await check1("/latest.json", { env, ip: "203.0.113.14", agent: "noobify/0.5.4-beta.4", headers: { "X-Noobify-No-Stats": "1" } });
+    const rOptOutTrim = await check1("/latest-experimental.json", { env, ip: "203.0.113.15", agent: "noobify/0.5.4-beta.4", headers: { "x-noobify-no-stats": " 1 " } });
+    await check1("/latest.json", { env, ip: "203.0.113.9", method: "HEAD" });
+    await check1("/latest.json", { env, ip: "203.0.113.10", headers: { "cf-worker": "noobify.xyz" } });
+    await check1("/latest.json", { env, ip: "" });
+    check(
+      [rUreq, rNone, rBrowser, rBot, rGoogle, rOptOut, rOptOutTrim].every((r) => r.answer.status === 200 && r.body === MANIFEST),
+      "ignored requests (unknown UA, bots, X-Noobify-No-Stats: 1) still receive 200 manifest",
+    );
+    check(JSON.stringify(object.t.users) === usersBeforeIgnored && object.seenCount === 5, "unknown UAs, preview bots, X-Noobify-No-Stats: 1, HEAD, cf-worker, and empty IP: none counted");
+    // X-Noobify-No-Stats: 0 is NOT an opt-out.
+    await check1("/latest.json", { env, ip: "203.0.113.16", agent: "noobify/0.5.4-beta.4", headers: { "X-Noobify-No-Stats": "0" } });
+    check(object.t.users["0.5.4-beta.4"] === 2 && object.seenCount === 6, "X-Noobify-No-Stats: 0 is still counted");
+
+    // Storage holds NO raw IP address; holds seenSalt (64 hex) + sharded seen:<nibble> buckets
+    // with 16-hex-char salted hashes + lastLiveEdit + tally + liveMessageId + liveDirty.
+    const written = JSON.stringify([...storage.kept.entries()]);
+    check(!/203\.0\.113/.test(written), "storage never holds any raw IP address");
+    check(/^[0-9a-f]{64}$/.test(storage.kept.get("seenSalt")) && storage.kept.get("seenSalt") === object.salt, "storage persists the active day's 32-byte seenSalt");
+    check(typeof storage.kept.get("lastLiveEdit") === "number" && storage.kept.get("lastLiveEdit") === now, "storage persists lastLiveEdit epoch ms");
+    const shardKeys = [...storage.kept.keys()].filter((k) => k.startsWith("seen:"));
+    check(shardKeys.length >= 1 && shardKeys.every((k) => /^seen:[0-9a-f]$/.test(k)), "storage persists touched seen:<nibble> shards");
+    check([...object.seen.keys()].every((h) => /^[0-9a-f]{16}$/.test(h)) && object.seen.size === object.seenCount, "seen map holds 16-hex-char salted hashes -> version with seenCount === seen.size");
+    const nonShardKeys = [...storage.kept.keys()].filter((k) => !k.startsWith("seen:")).sort().join();
+    check(nonShardKeys === "lastLiveEdit,liveDirty,liveMessageId,seenSalt,tally" && storage.kept.get("liveDirty") === true && /^\d{15,25}$/.test(storage.kept.get("liveMessageId")) && Object.keys(storage.kept.get("tally")).sort().join() === "day,downloadsToday,downloadsTotal,users", "storage holds only expected keys (tally, seenSalt, seen:<nibble>, lastLiveEdit, liveMessageId, liveDirty)");
+    check(storage.alarms.length >= 1 && storage.alarms[0] === nextLook(now) && new Date(storage.alarms[0]).toISOString() === "2026-12-09T14:00:00.000Z", "alarm scheduled for next 9:00 AM America/New_York (2026-12-09T14:00:00Z in EST)");
+
+    // The Download link: normal counted, X-Noobify-No-Stats: 1 ignored (still 302).
+    const manifests = { STATS: ns, DOWNLOAD: "experimental" };
+    const ctx = later();
+    const d = await relay.fetch(new Request("https://noobify.xyz/download"), manifests, ctx);
+    await ctx.done();
+    const ctx2 = later();
+    await relay.fetch(new Request("https://noobify.xyz/download"), manifests, ctx2);
+    await ctx2.done();
+    const ctxOpt = later();
+    const dOpt = await relay.fetch(new Request("https://noobify.xyz/download", { headers: { "X-Noobify-No-Stats": "1" } }), manifests, ctxOpt);
+    await ctxOpt.done();
+    check(d.status === 302 && d.headers.get("location") === `${BASE}/v0.5.0/Noobify-0.5.0-setup.exe`, "the Download link still sends to the setup program");
+    check(dOpt.status === 302 && dOpt.headers.get("location") === `${BASE}/v0.5.0/Noobify-0.5.0-setup.exe`, "download with X-Noobify-No-Stats: 1 still redirects 302");
+    check(object.t.downloadsToday === 2 && object.t.downloadsTotal === 2, "two normal downloads counted, opted-out download skipped (+2 today, 2 in all)");
+
+    // 9:00 AM ET rollover: yesterday posted, seenSalt + ALL seen:0..f hard-deleted, fresh salt made.
+    const saltBefore = object.salt;
+    const dayBefore = object.t.day;
+    now = nextLook(now); // 2026-12-09 09:00:00 EST -> statsDay "2026-12-09"
+    posts = [];
+    storage.deletes.length = 0;
+    await check1("/latest.json", { env, ip: "203.0.113.5", agent: "noobify/0.5.0" });
+    const want = `**Noobify Daily Stats — ${dayBefore} (9 AM–9 AM ET)**\nUsers today: 6 (0.5.1: 3 · 0.5.4-beta.4: 2 · 0.5.4-beta.3: 1)\nDownloads: +2 today (2 total)`;
+    check(posts.length === 1 && posts[0].content === want, "the first check at/after 9 AM ET posts yesterday's summary:\n" + (posts[0] ? posts[0].content : "(nothing)"));
+    check(posts.length === 1 && JSON.stringify(posts[0].allowed_mentions) === JSON.stringify({ parse: [] }), "the summary pings no one (allowed_mentions { parse: [] })");
+    const deletedSet = new Set(storage.deletes);
+    const allShardsDeleted = deletedSet.has("seenSalt") && [..."0123456789abcdef"].every((n) => deletedSet.has(`seen:${n}`));
+    check(allShardsDeleted, "9 AM ET rollover hard-deletes seenSalt and all 16 seen:0..seen:f keys");
+    check(object.salt !== saltBefore && /^[0-9a-f]{64}$/.test(object.salt) && storage.kept.get("seenSalt") === object.salt, "a new random 32-byte salt generated and saved for the new day");
+    const storedShardsAfter = [...storage.kept.keys()].filter((k) => k.startsWith("seen:"));
+    check(object.t.day === "2026-12-09" && JSON.stringify(object.t.users) === '{"0.5.0":1}' && object.seen.size === 1 && object.seenCount === 1 && storedShardsAfter.length === 1, "yesterday's hashes wiped: the same address is a new user of the new day");
+    check(object.t.downloadsToday === 0 && object.t.downloadsTotal === 2, "downloads today back to 0, all-time kept");
+
+    // The 9 AM ET alarm a day later with no check: posts that day once, leaves ZERO seen:* keys.
+    posts = [];
+    const dayTwo = object.t.day;
+    now = nextLook(now); // 2026-12-10 09:00:00 EST
     await object.alarm();
     await object.alarm();
+    check(posts.length === 1 && posts[0].content === `**Noobify Daily Stats — ${dayTwo} (9 AM–9 AM ET)**\nUsers today: 1 (0.5.0: 1)\nDownloads: +0 today (2 total)`, "the 9 AM ET alarm posts the day before once (a second alarm the same day posts nothing)");
+    check([...storage.kept.keys()].filter((k) => k.startsWith("seen:")).length === 0 && object.seen.size === 0, "after an empty-day rollover, zero seen:* keys remain in storage");
   } finally {
     Date.now = real;
   }
-  check(posts.length === 1 && posts[0].content === `**Noobify Daily Stats — ${dayTwo}**\nUsers today: 1 (0.5.0: 1)\nDownloads: +0 today (2 total)`, "the 00:05 UTC alarm posts the day before, once (a second alarm the same day posts nothing)");
 }
 
-// A restart of the object (its memory gone): the day's numbers are still there, a new
-// day still posts them.
+// Durable Object idle eviction / restart within the same stats day:
+// - seenSalt, seen:0..seen:f, tally, liveMessageId, and lastLiveEdit all survive
+// - repeat hit from same IP is NOT double-counted
+// - upgrade hit from same IP after restart moves version cleanly without doubling total
+// - cold wake within 60s respects persisted lastLiveEdit (no early Discord edit)
 {
-  const { object, storage, ns } = counter();
-  const env = { STATS: ns, RELEASES: bucket() };
-  await check1("/latest.json", { env, ip: "198.51.100.1" });
-  await check1("/latest.json", { env, ip: "198.51.100.2" });
-  const again = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: HOOK });
-  posts = [];
   const real = Date.now;
-  Date.now = () => real() + 24 * 3600 * 1000;
+  let now = Date.UTC(2026, 11, 8, 17, 0, 0); // 2026-12-08 12:00:00 EST
+  Date.now = () => now;
   try {
-    await again.alarm();
+    const { storage, ns } = counter();
+    const env = { STATS: ns, RELEASES: bucket() };
+    live = [];
+    await check1("/latest.json", { env, ip: "198.51.100.1", agent: "noobify/0.5.4-beta.3" });
+    await check1("/latest.json", { env, ip: "198.51.100.2", agent: "noobify/0.5.4-beta.3" });
+    check(live.length === 1, "initial hit created live message once");
+
+    // Simulate DO idle eviction 10 seconds later (within LIVE_EDIT_MIN_MS = 60s).
+    now += 10_000;
+    const again = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: HOOK });
+    const nsAgain = { idFromName: (n) => n, get: () => ({ fetch: (url, init) => again.fetch(new Request(url, init)) }) };
+    const envAgain = { STATS: nsAgain, RELEASES: bucket() };
+
+    // Same IP & same version after restart: deduplicated (NOT counted again!).
+    live = [];
+    await check1("/latest.json", { env: envAgain, ip: "198.51.100.1", agent: "noobify/0.5.4-beta.3" });
+    check(JSON.stringify(again.t.users) === '{"0.5.4-beta.3":2}' && again.seenCount === 2 && live.length === 0, "after DO eviction, same IP & same version is deduplicated (not double-counted)");
+
+    // Same IP upgrading after restart: moves version cleanly without doubling total, AND
+    // respects persisted lastLiveEdit (only 10s elapsed < 60s -> no early Discord edit!).
+    await check1("/latest-experimental.json", { env: envAgain, ip: "198.51.100.1", agent: "noobify/0.5.4-beta.4" });
+    check(JSON.stringify(again.t.users) === '{"0.5.4-beta.3":1,"0.5.4-beta.4":1}' && again.seenCount === 2, "after DO eviction, same IP upgrading moves version without doubling daily total");
+    check(live.length === 0 && again.dirtyLive === true && storage.alarms.at(-1) === Date.UTC(2026, 11, 8, 17, 0, 0) + LIVE_EDIT_MIN_MS, "after DO eviction within 60s, persisted lastLiveEdit prevents early Discord edit and arms alarm at lastLiveEdit + 60s");
+
+    // At 9 AM ET rollover on another cold DO instance: yesterday's exact counts are posted.
+    const third = new StatsCounter({ storage }, { STATS_WEBHOOK_URL: HOOK });
+    posts = [];
+    now = nextLook(now);
+    await third.alarm();
+    check(posts.length === 1 && posts[0].content.includes("Users today: 2 (0.5.4-beta.3: 1 · 0.5.4-beta.4: 1)"), "after restart, the day's accurate counts are posted at 9 AM ET rollover");
   } finally {
     Date.now = real;
   }
-  check(posts.length === 1 && posts[0].content.includes("Users today: 2 (0.5.0: 2)"), "after a restart, the day's kept counts are still posted at midnight");
-  void object;
+}
+
+// First-deploy upgrade path from legacy UTC-stored tally (no seenSalt / seen:* / lastLiveEdit):
+// preserves tally, downloadsTotal, and liveMessageId without resetting mid-day.
+{
+  const real = Date.now;
+  let now = Date.UTC(2026, 11, 8, 18, 0, 0); // 2026-12-08 13:00:00 EST -> statsDay "2026-12-08"
+  Date.now = () => now;
+  try {
+    const { object, storage } = counter();
+    storage.kept.set("tally", { day: "2026-12-08", users: { "0.5.4-beta.3": 12 }, downloadsToday: 3, downloadsTotal: 99 });
+    storage.kept.set("liveMessageId", "987654321098765432");
+    await object.hit("198.51.100.50", "0.5.4-beta.4");
+    check(
+      object.t.day === "2026-12-08" &&
+        object.t.users["0.5.4-beta.3"] === 12 &&
+        object.t.users["0.5.4-beta.4"] === 1 &&
+        object.t.downloadsToday === 3 &&
+        object.t.downloadsTotal === 99 &&
+        object.liveMessageId === "987654321098765432" &&
+        /^[0-9a-f]{64}$/.test(storage.kept.get("seenSalt")),
+      "upgrade from legacy tally without seenSalt preserves counts, downloadsTotal, and liveMessageId and saves fresh seenSalt",
+    );
+  } finally {
+    Date.now = real;
+  }
+}
+
+// Concurrent same-IP hit serialization (e.g. latest.json + latest-experimental.json arriving together):
+// never double-counts and never corrupts version counts on simultaneous upgrade.
+{
+  const real = Date.now;
+  Date.now = () => Date.UTC(2026, 11, 8, 17, 0, 0);
+  try {
+    const { object, ns } = counter();
+    const env = { STATS: ns, RELEASES: bucket() };
+    await Promise.all([
+      check1("/latest.json", { env, ip: "203.0.113.77", agent: "noobify/0.5.4-beta.4" }),
+      check1("/latest-experimental.json", { env, ip: "203.0.113.77", agent: "noobify/0.5.4-beta.4" }),
+      check1("/latest.json", { env, ip: "203.0.113.77", agent: "noobify/0.5.4-beta.4" }),
+      check1("/latest-experimental.json", { env, ip: "203.0.113.77", agent: "noobify/0.5.4-beta.4" }),
+    ]);
+    check(JSON.stringify(object.t.users) === '{"0.5.4-beta.4":1}' && object.seenCount === 1, "concurrent same-IP same-version hits serialize cleanly (1 user, never double-counted)");
+
+    // Simultaneous hits from same IP across two versions: total stays 1, counts stay consistent.
+    await Promise.all([
+      object.hit("203.0.113.88", "0.5.4-beta.3"),
+      object.hit("203.0.113.88", "0.5.4-beta.4"),
+    ]);
+    const total = Object.values(object.t.users).reduce((n, c) => n + c, 0);
+    check(total === 2 && object.seenCount === 2 && object.t.users["0.5.4-beta.4"] === 2 && !("0.5.4-beta.3" in object.t.users), "concurrent same-IP upgrade hits serialize cleanly without corrupting version counts");
+  } finally {
+    Date.now = real;
+  }
 }
 
 // Made-up versions can't make the message endless.
@@ -189,11 +329,74 @@ check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" &
   const env = { STATS: ns, RELEASES: bucket() };
   for (let i = 0; i < 30; i++) await check1("/latest.json", { env, ip: `192.0.2.${i}`, agent: `noobify/9.9.${i}` });
   check(Object.keys(object.t.users).length === 21 && object.t.users.other === 10, "past 20 versions in a day, the rest count as \"other\"");
+  // An existing user switching to another unkept version stays in "other" without doubling.
+  await check1("/latest.json", { env, ip: "192.0.2.25", agent: "noobify/9.9.99" });
+  check(Object.keys(object.t.users).length === 21 && object.t.users.other === 10 && object.seenCount === 30, "already-other user switching to another unkept version is a no-op");
 }
 
-// summary() on its own, and with nobody.
-check(summary({ day: "2026-12-01", users: {}, downloadsToday: 0, downloadsTotal: 7 }) === "**Noobify Daily Stats — 2026-12-01**\nUsers today: 0\nDownloads: +0 today (7 total)", "a day with nobody: \"Users today: 0\"");
-check(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59)) === "2026-12-01" && new Date(nextLook(Date.UTC(2026, 11, 31, 12))).toISOString() === "2027-01-01T00:05:00.000Z", "UTC days, and the next look at 00:05 UTC (across a year's end)");
+// summary(), liveSummary(), statsDay(), and nextLook() — EST, EDT, DST spring-forward
+// (2026-03-08, 23h day) and fall-back (2026-11-01, 25h day), plus year/leap boundaries.
+check(
+  summary({ day: "2026-12-01", users: {}, downloadsToday: 0, downloadsTotal: 7 }) === "**Noobify Daily Stats — 2026-12-01 (9 AM–9 AM ET)**\nUsers today: 0\nDownloads: +0 today (7 total)",
+  "a day with nobody: \"Users today: 0\" and 9 AM–9 AM ET label",
+);
+check(
+  liveSummary({ day: "2026-12-08", users: { "0.5.4-beta.4": 2 }, downloadsToday: 1, downloadsTotal: 10 }, Date.UTC(2026, 11, 8, 17, 0, 0)) ===
+    `**Noobify Live Stats — 2026-12-08 (since 9 AM ET)**\nUsers today: 2 (0.5.4-beta.4: 2)\nDownloads: +1 today (10 total)\nUpdated <t:${Math.floor(Date.UTC(2026, 11, 8, 17, 0, 0) / 1000)}:R>`,
+  "liveSummary uses \"(since 9 AM ET)\" wording",
+);
+check(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59)) === "2026-12-01", "utcDay still exported and accurate");
+{
+  // EST (UTC-5): 9:00 AM EST === 14:00 UTC.
+  const beforeEst = Date.UTC(2026, 11, 8, 13, 59, 59, 999); // Dec 8 08:59:59.999 EST
+  const atEst = Date.UTC(2026, 11, 8, 14, 0, 0, 0); // Dec 8 09:00:00.000 EST
+  check(statsDay(beforeEst) === "2026-12-07" && statsDay(atEst) === "2026-12-08", "EST 9 AM boundary: 08:59:59 ET -> prev day, 09:00:00 ET -> current day");
+  check(nextLook(beforeEst) === atEst && nextLook(atEst) === Date.UTC(2026, 11, 9, 14, 0, 0), "EST nextLook: 14:00:00Z");
+
+  // EDT (UTC-4): 9:00 AM EDT === 13:00 UTC.
+  const beforeEdt = Date.UTC(2026, 6, 8, 12, 59, 59, 999); // Jul 8 08:59:59.999 EDT
+  const atEdt = Date.UTC(2026, 6, 8, 13, 0, 0, 0); // Jul 8 09:00:00.000 EDT
+  check(statsDay(beforeEdt) === "2026-07-07" && statsDay(atEdt) === "2026-07-08", "EDT 9 AM boundary: 08:59:59 ET -> prev day, 09:00:00 ET -> current day");
+  check(nextLook(beforeEdt) === atEdt && nextLook(atEdt) === Date.UTC(2026, 6, 9, 13, 0, 0), "EDT nextLook: 13:00:00Z");
+
+  // Spring forward (2026-03-08): 2026-03-07 09:00 EST (14:00Z) -> 2026-03-08 09:00 EDT (13:00Z) = 23 hours!
+  const springStart = Date.UTC(2026, 2, 7, 14, 0, 0);
+  const springNext = nextLook(springStart);
+  check(
+    springNext === Date.UTC(2026, 2, 8, 13, 0, 0) &&
+      springNext - springStart === 23 * 3600 * 1000 &&
+      statsDay(springStart) === "2026-03-07" &&
+      statsDay(springNext - 1) === "2026-03-07" &&
+      statsDay(springNext) === "2026-03-08",
+    "DST spring-forward (2026-03-08): 23-hour stats day, nextLook lands at 2026-03-08T13:00:00Z (09:00 EDT)",
+  );
+
+  // Fall back (2026-11-01): 2026-10-31 09:00 EDT (13:00Z) -> 2026-11-01 09:00 EST (14:00Z) = 25 hours!
+  const fallStart = Date.UTC(2026, 9, 31, 13, 0, 0);
+  const fallNext = nextLook(fallStart);
+  const fallRepeat1 = Date.UTC(2026, 10, 1, 5, 30, 0); // 01:30 EDT (first 1 AM)
+  const fallRepeat2 = Date.UTC(2026, 10, 1, 6, 30, 0); // 01:30 EST (second 1 AM)
+  check(
+    fallNext === Date.UTC(2026, 10, 1, 14, 0, 0) &&
+      fallNext - fallStart === 25 * 3600 * 1000 &&
+      statsDay(fallStart) === "2026-10-31" &&
+      statsDay(fallRepeat1) === "2026-10-31" &&
+      statsDay(fallRepeat2) === "2026-10-31" &&
+      nextLook(fallRepeat1) === fallNext &&
+      nextLook(fallRepeat2) === fallNext &&
+      statsDay(fallNext - 1) === "2026-10-31" &&
+      statsDay(fallNext) === "2026-11-01",
+    "DST fall-back (2026-11-01): 25-hour stats day including repeated 1 AM hour, nextLook lands at 2026-11-01T14:00:00Z (09:00 EST)",
+  );
+
+  // Year boundary & leap-year boundary.
+  const jan1Early = Date.UTC(2027, 0, 1, 13, 0, 0); // 2027-01-01 08:00 EST -> "2026-12-31"
+  check(statsDay(jan1Early) === "2026-12-31" && nextLook(jan1Early) === Date.UTC(2027, 0, 1, 14, 0, 0) && statsDay(nextLook(jan1Early)) === "2027-01-01", "year rollover: Jan 1 08:00 ET belongs to Dec 31, rolls at Jan 1 09:00 ET");
+  const mar1LeapEarly = Date.UTC(2024, 2, 1, 13, 0, 0); // 2024-03-01 08:00 EST -> "2024-02-29"
+  check(statsDay(mar1LeapEarly) === "2024-02-29", "leap-year rollover: Mar 1 08:00 ET belongs to Feb 29");
+  check(hasNoStats(new Request(BASE, { headers: { "X-Noobify-No-Stats": " 1 " } })) && !hasNoStats(new Request(BASE, { headers: { "X-Noobify-No-Stats": "0" } })) && !hasNoStats(new Request(BASE)), "hasNoStats trims and matches \"1\" only");
+  check(isPreviewBot("Discordbot/2.0") && !isPreviewBot("noobify/0.5.4-beta.4"), "isPreviewBot exported from stats.js");
+}
 
 // Fail-open: whatever the counter does, the manifest is answered as before.
 {
@@ -294,25 +497,27 @@ check(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59)) === "2026-12-01" && new Date(nex
 }
 
 // The day's hashes are bounded: past the cap, nothing new is held or counted until
-// the next UTC day.
+// the next 9 AM ET rollover.
 {
-  const { object, ns } = counter();
-  const env = { STATS: ns, RELEASES: bucket() };
-  check(object.maxSeen === 50000, "at most 50,000 hashes held in a day");
-  object.maxSeen = 3;
-  for (let i = 1; i <= 5; i++) await check1("/latest.json", { env, ip: `198.51.100.${i}`, agent: i % 2 ? "noobify/0.5.0" : "noobify/0.5.1" });
-  await check1("/latest.json", { env, ip: "198.51.100.1", agent: "noobify/0.5.0" });
-  const held = [...object.seen.values()].reduce((n, s) => n + s.size, 0);
-  const counted = Object.values(object.t.users).reduce((n, c) => n + c, 0);
-  check(held === 3 && object.seenCount === 3 && counted === 3, "five addresses with a cap of 3: 3 held and counted, the rest not");
   const real = Date.now;
-  Date.now = () => real() + 24 * 3600 * 1000;
+  let now = Date.UTC(2026, 11, 8, 17, 0, 0);
+  Date.now = () => now;
   try {
+    const { object, ns } = counter();
+    const env = { STATS: ns, RELEASES: bucket() };
+    check(object.maxSeen === 50000, "at most 50,000 hashes held in a day");
+    object.maxSeen = 3;
+    for (let i = 1; i <= 5; i++) await check1("/latest.json", { env, ip: `198.51.100.${i}`, agent: i % 2 ? "noobify/0.5.0" : "noobify/0.5.1" });
+    await check1("/latest.json", { env, ip: "198.51.100.1", agent: "noobify/0.5.0" });
+    const held = object.seen.size;
+    const counted = Object.values(object.t.users).reduce((n, c) => n + c, 0);
+    check(held === 3 && object.seenCount === 3 && counted === 3, "five addresses with a cap of 3: 3 held and counted, the rest not");
+    now = nextLook(now);
     await check1("/latest.json", { env, ip: "198.51.100.9" });
+    check(object.seenCount === 1 && JSON.stringify(object.t.users) === '{"0.5.0":1}', "the next 9 AM ET day starts the count over");
   } finally {
     Date.now = real;
   }
-  check(object.seenCount === 1 && JSON.stringify(object.t.users) === '{"0.5.0":1}', "the next UTC day starts the count over");
 }
 
 // Only GET and HEAD reach the bucket or the downloads' domain.
