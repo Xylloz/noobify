@@ -21,20 +21,81 @@ const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".wrangler"
 
 // Explicit allowlist for Rust `Command::new(...)` sites that intentionally launch a
 // user-facing Windows GUI app via `procs::outside`, run only on non-Windows (`xdg-open`),
-// or are a `#[cfg(test)]` dummy sentinel. Every entry is pinned to exact `file:line` and
-// checked for staleness so new unguarded `Command::new` calls always fail.
-export const ALLOWED_RUST = Object.freeze({
-  "src/export.rs:1315": { kind: "GUI_OUTSIDE", reason: "procs::outside(explorer) opens exported folder in Windows Explorer" },
-  "src/export.rs:1317": { kind: "NON_WINDOWS", reason: "#[cfg(not(windows))] xdg-open folder" },
-  "src/main.rs:1190": { kind: "GUI_OUTSIDE", reason: "procs::outside(rundll32.exe) opens https URL in default browser" },
-  "src/main.rs:1192": { kind: "NON_WINDOWS", reason: "#[cfg(not(windows))] xdg-open URL" },
-  "src/main.rs:5323": { kind: "GUI_OUTSIDE", reason: "procs::outside(explorer /select) reveals saved track" },
-  "src/settings.rs:433": { kind: "GUI_OUTSIDE", reason: "procs::outside(explorer | xdg-open) opens folder from Settings" },
-  "src/update.rs:811": { kind: "GUI_OUTSIDE", reason: "procs::outside(setup.exe /VERYSILENT) runs Inno Setup GUI installer out of job" },
-  "src/update.rs:828": { kind: "GUI_OUTSIDE", reason: "procs::outside(current_exe) relaunches GUI noobify.exe after Smart App Control alert" },
-  "src/views.rs:4207": { kind: "GUI_OUTSIDE", reason: "procs::outside(explorer /select) reveals local track file" },
-  "src/youtube.rs:2606": { kind: "TODO(native)", reason: "cfg!(test) sentinel Command::new(\"noobify-tests-start-no-yt-dlp\") never spawns a real binary" },
-});
+// or are a `#[cfg(test)]` dummy sentinel. Entries are anchored by `(file, anchor, count)`
+// rather than hardcoded line numbers so unrelated edits never cause false positives, while
+// any extra or stale unguarded `Command::new` call fails deterministically.
+export const ALLOWED_RUST = Object.freeze([
+  {
+    file: "src/export.rs",
+    anchor: 'procs::outside(std::process::Command::new("explorer")',
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(explorer) opens exported folder in Windows Explorer",
+  },
+  {
+    file: "src/export.rs",
+    anchor: 'procs::outside(std::process::Command::new("xdg-open")',
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: "#[cfg(not(windows))] xdg-open folder",
+  },
+  {
+    file: "src/main.rs",
+    anchor: 'procs::outside(std::process::Command::new("rundll32.exe")',
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(rundll32.exe) opens https URL in default browser",
+  },
+  {
+    file: "src/main.rs",
+    anchor: 'std::process::Command::new("xdg-open")',
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: "#[cfg(not(windows))] xdg-open URL",
+  },
+  {
+    file: "src/main.rs",
+    anchor: 'procs::outside(std::process::Command::new("explorer")',
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(explorer /select) reveals saved track",
+  },
+  {
+    file: "src/settings.rs",
+    anchor: 'procs::outside(std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" })',
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(explorer | xdg-open) opens folder from Settings",
+  },
+  {
+    file: "src/update.rs",
+    anchor: "procs::outside(std::process::Command::new(&file)",
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(setup.exe /VERYSILENT) runs Inno Setup GUI installer out of job",
+  },
+  {
+    file: "src/update.rs",
+    anchor: "procs::outside(std::process::Command::new(std::env::current_exe().unwrap_or_default())",
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(current_exe) relaunches GUI noobify.exe after Smart App Control alert",
+  },
+  {
+    file: "src/views.rs",
+    anchor: 'procs::outside(std::process::Command::new("explorer")',
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::outside(explorer /select) reveals local track file",
+  },
+  {
+    file: "src/youtube.rs",
+    anchor: 'Command::new("noobify-tests-start-no-yt-dlp")',
+    count: 1,
+    kind: "TEST_SENTINEL",
+    reason: 'cfg!(test) sentinel Command::new("noobify-tests-start-no-yt-dlp") never spawns a real binary',
+  },
+]);
 
 const JS_PREFIX_KEYWORDS = new Set([
   "return", "case", "throw", "typeof", "void", "delete",
@@ -357,7 +418,32 @@ function fileDefinesHiddenPsHelper(src, helperName) {
   return /['"]-WindowStyle['"]\s*,\s*['"]Hidden['"]/i.test(m[1]);
 }
 
-function checkPowerShellStatements(filePath, baseLine, text, violations) {
+const PS_PROSE_STOPWORDS = new Set([
+  "only", "missing", "in", "is", "was", "must", "should", "can", "cannot",
+  "never", "without", "with", "from", "for", "to", "on", "of", "and", "or",
+  "fails", "passes", "calls", "call", "invocations", "invocation",
+]);
+
+function isStartProcessInvocation(stmt, isPs1) {
+  const re = /\bStart-Process[ \t]+([^\s;]+)/gi;
+  let m;
+  while ((m = re.exec(stmt)) !== null) {
+    const arg = m[1];
+    if (isPs1) return true;
+    // Flags (-FilePath), quotes ("..."), variables ($x), or subexpressions/parens ((Join-Path ...))
+    if (/^(?:-\w|['"$(])/.test(arg)) return true;
+    // Bare paths or filenames with extension / path separator (calc.exe, ./app, C:\foo.exe)
+    if (/[.\\/]/.test(arg)) return true;
+    // Bare command word at PowerShell command position (start of statement, after =, (, |, &)
+    const before = stmt.slice(0, m.index).trimEnd();
+    const atCmdPos = before === "" || /[=(|&]$/.test(before);
+    const word = arg.replace(/[^A-Za-z0-9_-].*$/, "").toLowerCase();
+    if (atCmdPos && word && !PS_PROSE_STOPWORDS.has(word)) return true;
+  }
+  return false;
+}
+
+function checkPowerShellStatements(filePath, baseLine, text, violations, isPs1 = false) {
   // Join PowerShell backtick line continuations without losing starting line accuracy.
   const lines = text.split(/\r?\n/);
   for (let idx = 0; idx < lines.length; idx++) {
@@ -369,7 +455,7 @@ function checkPowerShellStatements(filePath, baseLine, text, violations) {
     }
     const statements = logical.split(";");
     for (const stmt of statements) {
-      if (!/\bStart-Process\s+(?:-\w|['"$])/i.test(stmt)) continue;
+      if (!isStartProcessInvocation(stmt, isPs1)) continue;
       if (!/(?:^|\s)-WindowStyle\s+Hidden(?:\s|$|[;)"'`])/i.test(stmt)) {
         violations.push({
           file: filePath,
@@ -502,7 +588,7 @@ export function scanPs1Source(filePath, src) {
   }
 
   const violations = [];
-  checkPowerShellStatements(filePath, 1, out.join(""), violations);
+  checkPowerShellStatements(filePath, 1, out.join(""), violations, true);
   return violations;
 }
 
@@ -714,9 +800,30 @@ function findRustStatementBounds(code, pos) {
   return { start, end };
 }
 
-export function scanRustSource(filePath, src, allowedMap = ALLOWED_RUST, matchedAllowed = null) {
+function normalizeRustAnchor(s) {
+  return s
+    .replace(/\s+/g, " ")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .trim();
+}
+
+function extractRustCallContext(src, code, pos, stmtStart) {
+  const openParen = code.indexOf("(", pos);
+  const closeParen = openParen >= 0 ? findMatchingParen(code, openParen) : -1;
+  const callEnd = closeParen >= 0 ? closeParen + 1 : pos + 16;
+  // Bound prefix strictly to this Command::new call (never across an earlier Command::new in the same statement).
+  let prefixStart = Math.max(stmtStart, pos - 48);
+  const prevCmd = code.lastIndexOf("Command::new", pos - 1);
+  if (prevCmd >= prefixStart) prefixStart = prevCmd + "Command::new".length;
+  return normalizeRustAnchor(src.slice(prefixStart, callEnd));
+}
+
+export function scanRustSource(filePath, src, allowedEntries = ALLOWED_RUST, allowCounts = null) {
   const violations = [];
   const code = stripRust(src);
+  const entries = Array.isArray(allowedEntries) ? allowedEntries : [];
+  const counts = allowCounts ?? new Map();
   const cmdRe = /(?<![A-Za-z0-9_])Command::new\s*\(/g;
   let m;
   while ((m = cmdRe.exec(code)) !== null) {
@@ -740,17 +847,26 @@ export function scanRustSource(filePath, src, allowedMap = ALLOWED_RUST, matched
       if (varChainRe.test(restOfFn)) continue;
     }
 
-    const key = `${filePath}:${line}`;
-    if (allowedMap && Object.prototype.hasOwnProperty.call(allowedMap, key)) {
-      if (matchedAllowed) matchedAllowed.add(key);
-      continue;
+    const callCtx = extractRustCallContext(src, code, pos, start);
+    let allowed = false;
+    for (let idx = 0; idx < entries.length; idx++) {
+      const entry = entries[idx];
+      if (entry.file !== filePath) continue;
+      if (!callCtx.includes(normalizeRustAnchor(entry.anchor))) continue;
+      const seen = counts.get(idx) ?? 0;
+      if (seen < entry.count) {
+        counts.set(idx, seen + 1);
+        allowed = true;
+        break;
+      }
     }
+    if (allowed) continue;
 
     violations.push({
       file: filePath,
       line,
       rule: "rust-missing-create-no-window",
-      detail: "Rust Command::new(...) missing creation_flags(0x0800_0000) / CREATE_NO_WINDOW (and not in ALLOWED_RUST)",
+      detail: `Rust Command::new(...) missing creation_flags(0x0800_0000) / CREATE_NO_WINDOW (and not in ALLOWED_RUST): ${callCtx}`,
     });
   }
   return violations;
@@ -770,7 +886,7 @@ function walkFiles(dir, exts, out = []) {
   return out;
 }
 
-export function checkRepo(repoRoot = REPO, allowedMap = ALLOWED_RUST) {
+export function checkRepo(repoRoot = REPO, allowedEntries = ALLOWED_RUST) {
   const targets = [
     ...walkFiles(path.join(repoRoot, "scripts"), [".mjs", ".js", ".ps1"]),
     ...walkFiles(path.join(repoRoot, "relay"), [".js", ".mjs"]),
@@ -780,7 +896,7 @@ export function checkRepo(repoRoot = REPO, allowedMap = ALLOWED_RUST) {
   ].sort();
 
   const violations = [];
-  const matchedAllowed = new Set();
+  const allowCounts = new Map();
   const counts = { js: 0, ps1: 0, rs: 0 };
 
   for (const full of targets) {
@@ -795,22 +911,28 @@ export function checkRepo(repoRoot = REPO, allowedMap = ALLOWED_RUST) {
       violations.push(...scanPs1Source(rel, src));
     } else if (ext === ".rs") {
       counts.rs++;
-      violations.push(...scanRustSource(rel, src, allowedMap, matchedAllowed));
+      violations.push(...scanRustSource(rel, src, allowedEntries, allowCounts));
     }
   }
 
-  for (const key of Object.keys(allowedMap)) {
-    if (!matchedAllowed.has(key)) {
+  let matchedTotal = 0;
+  let expectedTotal = 0;
+  for (let idx = 0; idx < allowedEntries.length; idx++) {
+    const entry = allowedEntries[idx];
+    const got = allowCounts.get(idx) ?? 0;
+    matchedTotal += got;
+    expectedTotal += entry.count;
+    if (got !== entry.count) {
       violations.push({
-        file: key.split(":")[0],
-        line: Number(key.split(":")[1]) || 0,
+        file: entry.file,
+        line: 0,
         rule: "stale-rust-allowlist",
-        detail: `ALLOWED_RUST entry "${key}" did not match any unguarded Command::new — update or remove it`,
+        detail: `ALLOWED_RUST entry (${entry.file} :: ${entry.anchor}) matched ${got}/${entry.count} — update or remove it`,
       });
     }
   }
 
-  return { targets, counts, violations, matchedAllowed };
+  return { targets, counts, violations, matchedTotal, expectedTotal };
 }
 
 export function runProve(repoRoot = REPO) {
@@ -838,6 +960,8 @@ export function runProve(repoRoot = REPO) {
     ["template interpolation execFileSync missing windowsHide", 'const s = `a ${execFileSync("wslpath", ["-w", x])} b`;', "node-missing-windows-hide"],
     ["powershell.exe missing -WindowStyle Hidden", 'execFile("powershell.exe", ["-NoProfile", "-Command", "1"], { windowsHide: true });', "node-powershell-missing-hidden"],
     ["embedded PowerShell Start-Process missing -WindowStyle Hidden", `const ps = \`${SP} -FilePath calc.exe -PassThru\`;`, "ps-start-process-missing-hidden"],
+    ["embedded PowerShell bare-word Start-Process missing -WindowStyle Hidden", `const ps = \`${SP} calc.exe\`;`, "ps-start-process-missing-hidden"],
+    ["embedded PowerShell parenthesised Start-Process missing -WindowStyle Hidden", `const ps = \`${SP} (Join-Path $dir "app.exe")\`;`, "ps-start-process-missing-hidden"],
   ];
 
   for (const [name, snippet, expectedRule] of badNodeCases) {
@@ -845,10 +969,15 @@ export function runProve(repoRoot = REPO) {
     check(got.some((v) => v.rule === expectedRule), `bad JS fails: ${name}`, JSON.stringify(got));
   }
 
-  // Bad .ps1 snippet MUST fail
-  {
-    const got = scanPs1Source("<prove-ps1>", `${SP} -FilePath "noobify.exe" -PassThru\n`);
-    check(got.some((v) => v.rule === "ps-start-process-missing-hidden"), "bad PS1 fails: Start-Process missing -WindowStyle Hidden", JSON.stringify(got));
+  // Bad .ps1 snippets MUST fail
+  const badPs1Cases = [
+    ["flag Start-Process missing -WindowStyle Hidden", `${SP} -FilePath "noobify.exe" -PassThru\n`],
+    ["bare-word Start-Process missing -WindowStyle Hidden", `${SP} calc.exe\n`],
+    ["parenthesised Start-Process missing -WindowStyle Hidden", `${SP} (Join-Path $dir "app.exe")\n`],
+  ];
+  for (const [name, snippet] of badPs1Cases) {
+    const got = scanPs1Source("<prove-ps1>", snippet);
+    check(got.some((v) => v.rule === "ps-start-process-missing-hidden"), `bad PS1 fails: ${name}`, JSON.stringify(got));
   }
 
   // 2. Good Node snippets MUST pass with 0 violations (including comments, strings, regexes, .exec)
@@ -864,6 +993,8 @@ export function runProve(repoRoot = REPO) {
     const c = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "1"], { windowsHide: true });
     const d = execFileSync("wslpath", ["-w", "."], { windowsHide: true });
     const ps = \`${SP} -FilePath \${q(exe)} -WindowStyle Hidden -PassThru\`;
+    const psBare = \`${SP} calc.exe -WindowStyle Hidden\`;
+    const psParen = \`${SP} (Join-Path $dir "app.exe") -WindowStyle Hidden\`;
   `;
   {
     const got = scanJsSource("<prove-good-js>", goodNode);
@@ -872,7 +1003,12 @@ export function runProve(repoRoot = REPO) {
 
   // Good .ps1 snippet MUST pass
   {
-    const goodPs1 = `# ${SP} -FilePath ignored.exe\n${SP} -FilePath "noobify.exe" -WindowStyle Hidden -PassThru\n`;
+    const goodPs1 = [
+      `# ${SP} -FilePath ignored.exe`,
+      `${SP} -FilePath "noobify.exe" -WindowStyle Hidden -PassThru`,
+      `${SP} calc.exe -WindowStyle Hidden`,
+      `${SP} (Join-Path $dir "app.exe") -WindowStyle Hidden`,
+    ].join("\n") + "\n";
     const got = scanPs1Source("<prove-good-ps1>", goodPs1);
     check(got.length === 0, "good PS1 passes (ignores comments, accepts -WindowStyle Hidden)", JSON.stringify(got));
   }
@@ -885,7 +1021,7 @@ export function runProve(repoRoot = REPO) {
     ["second unbound Command::new not masked by first", 'fn f() { let mut c = Command::new("ok"); c.creation_flags(0x0800_0000); let _ = Command::new("bad").spawn(); }'],
   ];
   for (const [name, snippet] of badRustCases) {
-    const got = scanRustSource("<prove-rs>", snippet, {});
+    const got = scanRustSource("<prove-rs>", snippet, []);
     check(got.some((v) => v.rule === "rust-missing-create-no-window"), `bad Rust fails: ${name}`, JSON.stringify(got));
   }
 
@@ -907,11 +1043,28 @@ export function runProve(repoRoot = REPO) {
     }
   `;
   {
-    const got = scanRustSource("<prove-good-rs>", goodRust, {});
+    const got = scanRustSource("<prove-good-rs>", goodRust, []);
     check(got.length === 0, "good Rust passes (ignores comments/strings/raw-strings/lifetimes, accepts 0x0800_0000 & CREATE_NO_WINDOW)", JSON.stringify(got));
   }
 
-  // 5. Real-file in-memory mutation probes (proving live repo flags are genuinely enforced)
+  // 5. Real-file in-memory mutation & resilience probes
+  {
+    const mainRs = fs.readFileSync(path.join(repoRoot, "src", "main.rs"), "utf8");
+    const shifted = "\n\n" + mainRs;
+    const got = scanRustSource("src/main.rs", shifted, ALLOWED_RUST);
+    check(got.length === 0, "line-shift resilience: prepending blank lines to src/main.rs still passes", JSON.stringify(got));
+  }
+  {
+    const exportRs = fs.readFileSync(path.join(repoRoot, "src", "export.rs"), "utf8");
+    const target = 'let _ = crate::procs::outside(std::process::Command::new("explorer").arg(dir));';
+    const withExtraSameLine = exportRs.replace(target, `${target} let _ = std::process::Command::new("cmd").spawn();`);
+    const gotExtra = scanRustSource("src/export.rs", withExtraSameLine, ALLOWED_RUST);
+    check(gotExtra.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist strictness: extra Command::new on same line in src/export.rs fails", JSON.stringify(gotExtra));
+
+    const withDupAllowlisted = exportRs.replace(target, `${target} ${target}`);
+    const gotDup = scanRustSource("src/export.rs", withDupAllowlisted, ALLOWED_RUST);
+    check(gotDup.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist count cap: duplicate allowlisted Command::new in src/export.rs fails", JSON.stringify(gotDup));
+  }
   {
     const bench = fs.readFileSync(path.join(repoRoot, "scripts", "bench-ram.mjs"), "utf8");
     const mutated = bench.replace("windowsHide: true", "/* cut */");
@@ -946,7 +1099,20 @@ export function runProve(repoRoot = REPO) {
   return failed;
 }
 
-if (process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1])) {
+function sameRealPath(a, b) {
+  const norm = (p) => {
+    let resolved;
+    try {
+      resolved = fs.realpathSync(p);
+    } catch {
+      resolved = path.resolve(p);
+    }
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  return norm(a) === norm(b);
+}
+
+if (process.argv[1] && sameRealPath(fileURLToPath(import.meta.url), process.argv[1])) {
   const args = process.argv.slice(2);
   if (args.includes("--prove")) {
     const failed = runProve(REPO);
@@ -957,7 +1123,7 @@ if (process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.res
     process.exit(0);
   }
 
-  const { counts, violations, matchedAllowed } = checkRepo(REPO, ALLOWED_RUST);
+  const { counts, violations, matchedTotal, expectedTotal } = checkRepo(REPO, ALLOWED_RUST);
   if (violations.length > 0) {
     for (const v of violations) {
       console.error(`FAIL ${v.file}:${v.line} [${v.rule}] ${v.detail}`);
@@ -966,6 +1132,6 @@ if (process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.res
   }
 
   console.log(`ok   scanned ${counts.js} JS/MJS, ${counts.ps1} PS1, ${counts.rs} Rust files: 0 unguarded spawns`);
-  console.log(`ok   verified ${matchedAllowed.size}/${Object.keys(ALLOWED_RUST).length} ALLOWED_RUST entries exact (0 stale)`);
+  console.log(`ok   verified ${matchedTotal}/${expectedTotal} ALLOWED_RUST entries exact (0 stale)`);
   process.exit(0);
 }
