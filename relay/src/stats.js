@@ -65,7 +65,7 @@ export const MAX_SENT = 10_000;
 const SWEEP_MS = 60_000;
 // The live message is edited at most this often.
 export const LIVE_EDIT_MIN_MS = 60_000;
-// A midnight summary that failed transiently (429, 5xx, network) is retried with
+// A 9 AM ET rollover summary that failed transiently (429, 5xx, network) is retried with
 // exponential backoff (1 m, 2 m, 4 m, 8 m, 16 m), bounded so it never loops forever.
 export const SUMMARY_RETRY_MS = LIVE_EDIT_MIN_MS;
 export const SUMMARY_MAX_RETRIES = 5;
@@ -232,7 +232,7 @@ export class StatsCounter {
     this.dirtyKept = false;
     this.livePromise = null;
     this.liveAgain = false;
-    // A midnight summary waiting to be retried after a transient Discord failure.
+    // A rollover summary waiting to be retried after a transient Discord failure.
     this.pendingSummary = null;
     this.summaryPromise = null;
   }
@@ -315,6 +315,19 @@ export class StatsCounter {
       }
       return null;
     }
+    if (this.t && typeof this.t.day === "string" && this.t.day > today) {
+      // Never roll backward or post a bogus archive (e.g. first wake after deploying
+      // 9 AM ET rollover between 7 PM and 9 AM ET when legacy UTC `day` is ahead of
+      // `statsDay(now)`, or on a backward clock step): clamp to `today` and roll at 9 AM ET.
+      this.t.day = today;
+      const writes = [this.save()];
+      if (!this.salt) {
+        this.salt = newSalt();
+        writes.push(this.state.storage.put("seenSalt", this.salt));
+      }
+      await Promise.all(writes);
+      return null;
+    }
     const before = this.t;
     this.t = { day: today, users: {}, downloadsToday: 0, downloadsTotal: before ? before.downloadsTotal : 0 };
     this.seen = new Map();
@@ -394,7 +407,7 @@ export class StatsCounter {
     return false;
   }
 
-  // Retries a failed midnight summary when its backoff has elapsed; bounded by
+  // Retries a failed rollover summary when its backoff has elapsed; bounded by
   // SUMMARY_MAX_RETRIES so a permanently failing webhook never loops infinitely.
   flushPendingSummary(now = Date.now()) {
     if (!this.pendingSummary || !this.webhook() || now < this.pendingSummary.nextAt) {

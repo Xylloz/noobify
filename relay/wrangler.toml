@@ -77,7 +77,8 @@ simple = { limit = 10, period = 60 }
 
 # Daily stats and the feedback form's hourly limit (src/stats.js, src/feedback.js): one
 # StatsCounter object named "stats" counts, another named "feedback" keeps the limit.
-# Both hold addresses only as salted hashes in memory; storage gets numbers alone.
+# "stats" stores the day's salt and truncated salted hashes only until the 9 AM ET
+# rollover (then hard-deletes them); "feedback" holds salted hashes in memory only.
 # Their Discord webhooks are Worker secrets, never written here:
 #   npx wrangler@4 secret put FEEDBACK_WEBHOOK_URL
 #   npx wrangler@4 secret put STATS_WEBHOOK_URL

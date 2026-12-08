@@ -295,6 +295,88 @@ check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" &
   }
 }
 
+// Backward-rollover guard: when legacy UTC `tally.day` is ahead of `statsDay(now)`
+// (e.g. first wake after deploying 9 AM ET rollover between 7 PM and 9 AM ET, or a
+// backward clock step), clamp `tally.day = today` without posting a bogus archive,
+// preserve counts/downloads/liveMessageId, persist seenSalt, and roll cleanly at 9 AM ET.
+{
+  const real = Date.now;
+  let now = Date.UTC(2026, 11, 9, 3, 0, 0); // 2026-12-08 22:00:00 EST -> statsDay "2026-12-08", UTC day "2026-12-09"
+  Date.now = () => now;
+  try {
+    const { object, storage } = counter();
+    storage.kept.set("tally", { day: "2026-12-09", users: { "0.5.4-beta.4": 7 }, downloadsToday: 2, downloadsTotal: 50 });
+    storage.kept.set("liveMessageId", "111222333444555666");
+    posts = [];
+    await object.hit("198.51.100.60", "0.5.4-beta.4");
+    check(
+      posts.length === 0 &&
+        object.t.day === "2026-12-08" &&
+        storage.kept.get("tally").day === "2026-12-08" &&
+        object.t.users["0.5.4-beta.4"] === 8 &&
+        object.t.downloadsToday === 2 &&
+        object.t.downloadsTotal === 50 &&
+        object.liveMessageId === "111222333444555666" &&
+        /^[0-9a-f]{64}$/.test(storage.kept.get("seenSalt")),
+      "legacy UTC day > statsDay(now) clamps day to today without posting a bogus archive or wiping counts",
+    );
+    // At the real 9 AM ET boundary (2026-12-09 09:00:00 EST), rolls forward and posts once.
+    now = nextLook(now);
+    posts = [];
+    await object.alarm();
+    check(
+      posts.length === 1 &&
+        posts[0].content === "**Noobify Daily Stats — 2026-12-08 (9 AM–9 AM ET)**\nUsers today: 8 (0.5.4-beta.4: 8)\nDownloads: +2 today (50 total)" &&
+        object.t.day === "2026-12-09",
+      "after backward clamp, real 9 AM ET alarm rolls forward and posts the clamped day cleanly",
+    );
+  } finally {
+    Date.now = real;
+  }
+}
+
+// Concurrent hits during rollover: Day 1 archive is posted exactly once with Day 1's
+// counts, Day 2 hits are never double-counted or mixed into Day 1, and stored seen shards
+// match Day 2's in-memory seen map cleanly.
+{
+  const real = Date.now;
+  let now = Date.UTC(2026, 11, 8, 17, 0, 0); // 2026-12-08 12:00:00 EST
+  Date.now = () => now;
+  try {
+    const { object, storage } = counter();
+    await object.hit("203.0.113.1", "0.5.4-beta.3");
+    await object.hit("203.0.113.2", "0.5.4-beta.3");
+    now = nextLook(now); // 2026-12-09 09:00:00 EST
+    posts = [];
+    await Promise.all([
+      object.alarm(),
+      object.hit("203.0.113.50", "0.5.4-beta.4"),
+      object.hit("203.0.113.50", "0.5.4-beta.4"),
+      object.hit("203.0.113.51", "0.5.4-beta.4"),
+    ]);
+    const storedHashes = [];
+    for (const [k, v] of storage.kept.entries()) {
+      if (k.startsWith("seen:")) storedHashes.push(...Object.keys(v));
+    }
+    check(
+      posts.length === 1 &&
+        posts[0].content === "**Noobify Daily Stats — 2026-12-08 (9 AM–9 AM ET)**\nUsers today: 2 (0.5.4-beta.3: 2)\nDownloads: +0 today (0 total)",
+      "concurrent hits during rollover post Day 1 archive exactly once with untouched Day 1 counts",
+    );
+    check(
+      object.t.day === "2026-12-09" &&
+        JSON.stringify(object.t.users) === '{"0.5.4-beta.4":2}' &&
+        object.seenCount === 2 &&
+        object.seen.size === 2 &&
+        storedHashes.length === 2 &&
+        storedHashes.every((h) => object.seen.has(h)),
+      "concurrent hits during rollover count Day 2 users accurately with zero double-counting or stale Day 1 shards",
+    );
+  } finally {
+    Date.now = real;
+  }
+}
+
 // Concurrent same-IP hit serialization (e.g. latest.json + latest-experimental.json arriving together):
 // never double-counts and never corrupts version counts on simultaneous upgrade.
 {
@@ -323,7 +405,8 @@ check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" &
   }
 }
 
-// Made-up versions can't make the message endless.
+// Made-up versions can't make the message endless, and tracked <-> "other" version moves
+// keep totals and bucket counts accurate.
 {
   const { object, ns } = counter();
   const env = { STATS: ns, RELEASES: bucket() };
@@ -332,6 +415,20 @@ check(versionFrom("ureq/3.5.2") === "unknown" && versionFrom("") === "unknown" &
   // An existing user switching to another unkept version stays in "other" without doubling.
   await check1("/latest.json", { env, ip: "192.0.2.25", agent: "noobify/9.9.99" });
   check(Object.keys(object.t.users).length === 21 && object.t.users.other === 10 && object.seenCount === 30, "already-other user switching to another unkept version is a no-op");
+  // Tracked -> "other": add a second user on tracked 9.9.0, then move one of them to an unkept version.
+  await check1("/latest.json", { env, ip: "192.0.2.200", agent: "noobify/9.9.0" });
+  check(object.t.users["9.9.0"] === 2 && object.seenCount === 31, "second user on tracked 9.9.0 counted");
+  await check1("/latest.json", { env, ip: "192.0.2.200", agent: "noobify/9.9.88" });
+  check(object.t.users["9.9.0"] === 1 && object.t.users.other === 11 && object.seenCount === 31 && Object.values(object.t.users).reduce((a, b) => a + b, 0) === 31, "tracked -> \"other\" move decrements tracked version and increments \"other\" without changing total");
+  // "other" -> tracked: move that user from "other" to tracked 9.9.1.
+  await check1("/latest.json", { env, ip: "192.0.2.200", agent: "noobify/9.9.1" });
+  check(object.t.users["9.9.1"] === 2 && object.t.users.other === 10 && object.seenCount === 31 && Object.values(object.t.users).reduce((a, b) => a + b, 0) === 31, "\"other\" -> tracked move decrements \"other\" and increments tracked version without changing total");
+  // Draining "other" to 0 deletes the "other" key cleanly.
+  for (let i = 20; i < 30; i++) await check1("/latest.json", { env, ip: `192.0.2.${i}`, agent: "noobify/9.9.1" });
+  check(!("other" in object.t.users) && object.t.users["9.9.1"] === 12 && object.seenCount === 31 && Object.keys(object.t.users).length === 20, "moving all \"other\" users to tracked versions removes the \"other\" key cleanly");
+  // Sole user on tracked 9.9.0 upgrading to brand-new 9.9.50 frees its slot (no spill to "other").
+  await check1("/latest.json", { env, ip: "192.0.2.0", agent: "noobify/9.9.50" });
+  check(!("9.9.0" in object.t.users) && object.t.users["9.9.50"] === 1 && !("other" in object.t.users) && Object.keys(object.t.users).length === 20 && object.seenCount === 31, "sole user on a tracked version upgrading to a new version frees its slot cleanly");
 }
 
 // summary(), liveSummary(), statsDay(), and nextLook() — EST, EDT, DST spring-forward
@@ -512,6 +609,18 @@ check(utcDay(Date.UTC(2026, 11, 1, 23, 59, 59)) === "2026-12-01", "utcDay still 
     const held = object.seen.size;
     const counted = Object.values(object.t.users).reduce((n, c) => n + c, 0);
     check(held === 3 && object.seenCount === 3 && counted === 3, "five addresses with a cap of 3: 3 held and counted, the rest not");
+    // An existing address changing version while at MAX_SEEN still moves version cleanly without increasing seenCount or total.
+    await check1("/latest-experimental.json", { env, ip: "198.51.100.1", agent: "noobify/0.5.2" });
+    const countedAfterMove = Object.values(object.t.users).reduce((n, c) => n + c, 0);
+    check(
+      object.seen.size === 3 &&
+        object.seenCount === 3 &&
+        countedAfterMove === 3 &&
+        object.t.users["0.5.0"] === 1 &&
+        object.t.users["0.5.1"] === 1 &&
+        object.t.users["0.5.2"] === 1,
+      "existing address upgrading version while at MAX_SEEN moves version cleanly without increasing seenCount or total",
+    );
     now = nextLook(now);
     await check1("/latest.json", { env, ip: "198.51.100.9" });
     check(object.seenCount === 1 && JSON.stringify(object.t.users) === '{"0.5.0":1}', "the next 9 AM ET day starts the count over");
