@@ -134,7 +134,7 @@ export function sampleProcessMetrics(pid) {
   return new Promise((resolve) => {
     execFile(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psCmd],
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psCmd],
       { windowsHide: true, timeout: 4000 },
       (err, stdout) => {
         if (err || !stdout) return resolve(null);

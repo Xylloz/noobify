@@ -125,8 +125,8 @@ it offline** on the first screen sets noobify up for your own music folders alon
 Lyrics follow the song, word by word when the timing's there. The official music video
 plays beside them, lined up with the record. The **Music video audio** setting (**Auto**,
 **Always studio** or **Always video**) decides what you hear under a video: on Auto, a
-Spotify Premium song under a music video that lines up cleanly plays the record you have
-saved, so an explicit song stays explicit under a clean video.
+song under a music video that lines up cleanly plays the studio record, so an explicit
+song stays explicit under a clean video.
 
 ### Discord: listening parties and your status
 
@@ -213,7 +213,7 @@ git config core.hooksPath .githooks
 | `src/settings.rs` | The Settings page |
 | `src/player.rs`, `output.rs`, `eq.rs` | Playback, sound output, the equaliser |
 | `src/youtube.rs`, `procs.rs`, `bank.rs` | yt-dlp and ffmpeg, helper processes, the song bank |
-| `src/api.rs`, `auth.rs`, `session.rs`, `shelf.rs` | Spotify: Web API, sign-in, the playback session, the library |
+| `src/api.rs`, `auth.rs`, `session.rs`, `shelf.rs` | Spotify: Web API, sign-in, the Spotify session, the library |
 | `src/library.rs` | Your own playlists and likes |
 | `src/catalog.rs`, `details.rs` | Which record a song is, plus its tempo and key |
 | `src/dig.rs`, `discogs.rs` | Crates and Discogs digging |
@@ -288,9 +288,10 @@ Also by others, each under its own license:
 - The font built into noobify.exe, [JetBrainsMono Nerd Font](https://www.nerdfonts.com), is
   [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), © The JetBrains Mono Project
   Authors, under the [SIL Open Font License 1.1](assets/JetBrainsMono-OFL.txt).
-- Spotify playback uses [librespot](https://github.com/librespot-org/librespot)
-  (`librespot-core` and its sister crates, MIT); `vendor/librespot-core` is a copy with one
-  change, described in `vendor/librespot-core/NOOBIFY.md`.
+- The Spotify session (and deprecated, opt-in direct Spotify streaming, off by default) uses
+  [librespot](https://github.com/librespot-org/librespot) (`librespot-core` and its sister
+  crates, MIT); Spotify songs play via YouTube by default. `vendor/librespot-core` is a copy
+  with one change, described in `vendor/librespot-core/NOOBIFY.md`.
 - The website's pages fall back to Selawik, © Microsoft
   Corporation, under the SIL Open Font License 1.1, where Segoe UI isn't installed.
 

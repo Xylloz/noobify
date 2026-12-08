@@ -5,9 +5,11 @@ on crates.io, with one change in `src/session.rs` (`check_catalogue`): an accoun
 isn't Premium is logged instead of ending the process with `exit(1)`.
 
 Upstream exits because librespot can't play audio for free accounts. noobify doesn't
-need Spotify's audio for them: it reads the library through the session and plays the
-songs from YouTube. The exit closed noobify the moment a free account connected, with
-no crash report, on every start after that.
+use librespot for Spotify playback by default (for free or Premium accounts: since
+0.5.4-beta.4, Spotify songs resolve via release/YouTube like everything else, and
+direct librespot streaming is a deprecated opt-in setting off by default): it reads the
+library and metadata through the session. Without this patch, the exit closed noobify
+the moment a free account connected, with no crash report, on every start after that.
 
 When upgrading librespot, check whether upstream still exits there; if it does, copy the
 new version here and make the same change.

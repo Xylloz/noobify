@@ -52,6 +52,11 @@ else
   # What noobify.xyz hands to the relay (a shared playlist's paths among them).
   out="$(node site/test-routes.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say routes failed; exit 1; }
   say routes "$(echo "$out" | grep -c "^ok") checks ok"
+  # Layer 2 zero-popup static check (and its --prove mutation self-test).
+  out="$(node scripts/check-no-popup.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say nopopup failed; exit 1; }
+  say nopopup "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node scripts/check-no-popup.mjs --prove 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say nopopup-p failed; exit 1; }
+  say nopopup-p "$(echo "$out" | grep -c "^ok") checks ok"
 fi
 if [ "${NOOBIFY_SKIP_E2E:-}" = 1 ]; then
   say e2e skipped
