@@ -6340,6 +6340,16 @@ fn unreadable(from_ms: u32, frames: u64) -> bool {
     from_ms == 0 && frames == 0
 }
 
+/// The decoder's sound (`bytes`: 32-bit floats, as ffmpeg writes them) as samples. One
+/// that isn't a number (a damaged file's) is silence: let through, it stays in every
+/// filter it passes (a blend's, the equaliser's), and nothing after it is heard.
+pub(crate) fn pcm_samples(bytes: &[u8], samples: &mut [f32]) {
+    for (sample, b) in samples.iter_mut().zip(bytes.chunks_exact(4)) {
+        let x = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        *sample = if x.is_finite() { x } else { 0.0 };
+    }
+}
+
 fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
     let stopped = || ctl.stop.load(Ordering::SeqCst);
@@ -6657,9 +6667,7 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
                 told = Some((pos, std::time::Instant::now()));
                 on(Event::Playing(pos));
             }
-            for (sample, b) in samples.iter_mut().zip(bytes.chunks_exact(4)) {
-                *sample = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            }
+            pcm_samples(&bytes, &mut samples);
             // Waits for room in the queue; a stop, seek or pause ends the wait.
             let interrupted = || stopped() || ctl.seek.lock().unwrap().is_some() || ctl.paused.load(Ordering::Relaxed);
             if out.write(&samples, interrupted) {

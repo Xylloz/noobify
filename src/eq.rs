@@ -59,11 +59,17 @@ impl Eq {
             return;
         }
         self.seen = version;
+        let gains: [f32; 10] = std::array::from_fn(|i| GAINS[i].load(Ordering::Relaxed) as f32 / 100.0);
+        self.tune(ON.load(Ordering::Relaxed), &gains, rate);
+    }
+
+    /// Its bands made for these settings (`gains` in dB), at `rate`.
+    fn tune(&mut self, on: bool, gains: &[f32; 10], rate: f32) {
         self.bands.clear();
         let mut most = 0.0f32;
-        if ON.load(Ordering::Relaxed) {
-            for (hz, slot) in BANDS.iter().zip(&GAINS) {
-                let db = slot.load(Ordering::Relaxed) as f32 / 100.0;
+        if on {
+            for (hz, db) in BANDS.iter().zip(gains) {
+                let db = *db;
                 if db.abs() < 0.05 || *hz > rate * 0.45 {
                     continue;
                 }
@@ -97,6 +103,13 @@ impl Eq {
                 *x = y;
             }
         }
+        // Sound that isn't a number (a damaged file's) would stay in the filters'
+        // memory, and so in every sample after it, for as long as the speakers are
+        // open: let go of, with that sample, and the next comes out as it should.
+        if !(x[0].is_finite() && x[1].is_finite()) {
+            self.memory.fill([[0.0; 2]; 2]);
+            return (0.0, 0.0);
+        }
         (soft(x[0]), soft(x[1]))
     }
 }
@@ -110,7 +123,7 @@ pub(crate) fn soft(x: f32) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// How much louder (dB) a steady tone of `hz` comes out than it went in.
@@ -126,6 +139,20 @@ mod tests {
             }
         }
         20.0 * (peak_out / peak_in).log10()
+    }
+
+    /// An equaliser set to `gains` (dB) at `rate`, whatever Settings say (for the tests
+    /// of other modules: the settings are one for the whole run).
+    pub(crate) fn tuned(gains: &[f32; 10], rate: f32) -> Eq {
+        let mut eq = Eq::new();
+        eq.seen = VERSION.load(Ordering::Relaxed);
+        eq.tune(true, gains, rate);
+        eq
+    }
+
+    /// Whether nothing in its memory is anything but a number.
+    pub(crate) fn clean(eq: &Eq) -> bool {
+        eq.memory.iter().flatten().flatten().all(|z| z.is_finite())
     }
 
     #[test]

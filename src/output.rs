@@ -523,6 +523,12 @@ impl Svf {
         let v2 = self.ic2eq + c.a2 * self.ic1eq + c.a3 * v3;
         self.ic1eq = 2.0 * v1 - self.ic1eq;
         self.ic2eq = 2.0 * v2 - self.ic2eq;
+        // (Sound that isn't a number would stay in its memory, and in all it gives
+        // after: let go of, with that sample.)
+        if !(self.ic1eq.is_finite() && self.ic2eq.is_finite()) {
+            *self = Self::default();
+            return Parts { band: 0.0, high: 0.0 };
+        }
         Parts { band: v1, high: x - c.k * v1 - v2 }
     }
 }
@@ -2851,6 +2857,62 @@ mod tests {
         assert!(d.pending.is_none() && d.primary_id == 2 && d.primary.len() == 8_000);
         drop(d);
         let _ = rate;
+    }
+
+    /// A sample that isn't a number (a damaged file's, as the decoder gives it) never
+    /// reaches the decks: the decoder's sound is taken as silence there. And one that
+    /// did get into a blend's filters or the equaliser is gone with its frame: the
+    /// sound after it comes out as it would have, not as silence (or noise) until the
+    /// speakers are opened again.
+    #[test]
+    fn nan_decoded_sample_never_poisons_shaper_or_eq_permanently() {
+        // The decoder: not a number, nothing.
+        let bytes: Vec<u8> = [0.25f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 1e30].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut got = [9.0f32; 6];
+        crate::youtube::pcm_samples(&bytes, &mut got);
+        assert_eq!(got, [0.25, 0.0, 0.0, 0.0, -1.0, 1e30]);
+        let rate = 48_000u32;
+        let mut gains = [0.0; 10];
+        (gains[1], gains[5], gains[8]) = (6.0, -4.0, 3.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            for mode in [TransitionMode::BassSwap, TransitionMode::Overlap, TransitionMode::Rise] {
+                // The same blend twice, one with a bad frame in each song a quarter in.
+                let run = |poison: bool| {
+                    let mut decks = Decks::new();
+                    let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+                    let mut eq = crate::eq::tests::tuned(&gains, rate as f32);
+                    decks.claim(1, None);
+                    decks.ramp = RAMP;
+                    let mut a = sine(2.0, 440.0, rate, 0.4);
+                    let mut b = sine(2.0, 554.0, rate, 0.4);
+                    if poison {
+                        (a[2 * 12_000], b[2 * 12_000 + 1]) = (bad, bad);
+                    }
+                    decks.primary.extend(a);
+                    decks.claim(2, Some(Blend::of(TransitionSpec::of(mode, 1_000), rate)));
+                    decks.primary.extend(b);
+                    let heard: Vec<(f32, f32)> = (0..rate as usize + 4_800).map(|_| {
+                        let (l, r) = decks.frame(&mut pa, &mut pb);
+                        eq.run(l, r)
+                    }).collect();
+                    assert!(crate::eq::tests::clean(&eq), "{mode:?}, {bad}: the equaliser's memory kept it");
+                    heard
+                };
+                let (clean, hurt) = (run(false), run(true));
+                // Half a second on (the filters rung out), the sound is as it would be.
+                for (n, (c, h)) in clean.iter().zip(&hurt).enumerate().skip(36_000) {
+                    assert!(h.0.is_finite() && h.1.is_finite(), "{mode:?}, {bad}: frame {n} is {h:?}");
+                    assert!((c.0 - h.0).abs() < 1e-3 && (c.1 - h.1).abs() < 1e-3, "{mode:?}, {bad}: frame {n} is {h:?}, not {c:?}");
+                }
+                assert!(hurt[36_000..].iter().any(|h| h.0.abs() > 0.1), "{mode:?}, {bad}: silent after it");
+            }
+        }
+        // The equaliser alone (no blend): the same.
+        let mut eq = crate::eq::tests::tuned(&gains, rate as f32);
+        eq.run(f32::NAN, f32::INFINITY);
+        assert!(crate::eq::tests::clean(&eq));
+        let (l, r) = eq.run(0.25, -0.25);
+        assert!(l.is_finite() && r.is_finite() && l != 0.0 && r != 0.0);
     }
 
     /// The speakers go away while the next song is armed to take over (the queue moved on
