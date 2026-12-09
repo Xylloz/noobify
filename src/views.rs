@@ -101,6 +101,8 @@ enum Act {
     Local(Track, LocalDo),
     /// Show the page's list this way (sorted, kept to, tight: see `arrange`).
     Arrange(crate::arrange::View),
+    /// The song at this row of the playlist open, dragged to that row.
+    Move(usize, usize),
     /// Take queue entry `n`, the song with this uri, out of the queue.
     Unqueue(usize, String),
     /// Take a song out of Recent.
@@ -141,6 +143,36 @@ struct RowInfo<'a> {
     playlists: &'a [Card],
     /// The list is kept on this PC: each row says whether its song is here yet.
     kept: bool,
+    /// The list's songs can be dragged to a new place in it (see `reorders`): the row
+    /// being dragged, while one is.
+    drag: Option<&'a std::cell::Cell<Option<usize>>>,
+}
+
+/// Whether a list's songs can be dragged into a new order: a playlist made here,
+/// all of it in and shown in its own order (unsorted, unfiltered), where the rows
+/// are the songs' places. Sorted or filtered, a row's place says nothing of the
+/// song's place in the playlist.
+fn reorders(playlist: Option<&str>, view: &crate::arrange::View, filter: &str, shown: usize, songs: usize, loading: bool) -> bool {
+    playlist.is_some_and(crate::library::is_own) && view.sort == crate::arrange::Sort::Own && !view.only.any() && filter.trim().is_empty() && shown == songs && songs > 1 && !loading
+}
+
+/// Where a dragged song would land: the row the pointer (at `y`) is on, of the rows
+/// on screen (each with where it is drawn), or the nearest one past either end.
+fn drop_row(rows: &[(usize, Rect)], y: f32) -> Option<usize> {
+    rows.iter().find(|(_, rect)| y < rect.bottom()).or(rows.last()).map(|(row, _)| *row)
+}
+
+/// A list's songs' uris with the one at row `from` moved to row `to`: it is taken
+/// out, then put in at `to`, so the songs between shift one place towards where it
+/// was. `None` when nothing would move.
+fn moved_order(songs: &[Track], from: usize, to: usize) -> Option<Vec<String>> {
+    if from == to || from >= songs.len() || to >= songs.len() {
+        return None;
+    }
+    let mut order: Vec<String> = songs.iter().map(|t| t.uri.clone()).collect();
+    let song = order.remove(from);
+    order.insert(to, song);
+    Some(order)
 }
 
 fn time(ms: u32) -> String {
@@ -2663,15 +2695,19 @@ impl App {
                     ui.label(RichText::new(if channel { "Latest uploads" } else { "Popular" }).size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
                 }
+                // A playlist made here, in its own order: its songs can be dragged about.
+                let reorder = reorders(self.page.playlist_id.as_deref(), &view, &self.filter, rows.len(), self.page.tracks.len(), self.loading);
+                let drag = std::cell::Cell::new(self.list_drag.filter(|_| reorder));
                 let app = &*self;
                 let is_liked = |uri: &str| app.is_liked(uri);
                 let dated = matches!(self.nav, Some(Nav::Liked | Nav::Playlist(_)));
                 let picked = self.picks_page();
                 let kept = self.nav.as_ref().and_then(crate::page_key).is_some_and(|k| config::load().kept_pages.contains(&k));
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept };
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag) };
                 // A playlist played as a mix shows its seams (see `transitions`).
                 let mut mix = mix_on.as_ref().map(|(list, m)| MixRows::new(ui, list, m, &self.page.tracks, rows, self.player.as_ref()));
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, mix.as_mut());
+                self.list_drag = drag.get();
                 // A search goes on as far as it's scrolled: YouTube's next page comes in
                 // once the end of the list is near.
                 if let Some(Nav::Search(q)) = &self.nav {
@@ -3068,6 +3104,13 @@ impl App {
             // (Asked from the playlist's own page, which `hide_from_library` leaves
             // for Home itself: going there again here loaded Home twice.)
             Some(Act::Remove(c)) => self.hide_from_library(&ctx, &c),
+            Some(Act::Move(from, to)) => {
+                // (Its page as it is now: the rows were its songs' places.)
+                if let Some((id, order)) = self.page.playlist_id.clone().zip(moved_order(&self.page.tracks, from, to)) {
+                    let name = self.page.tracks[from].name.clone();
+                    self.edit(&ctx, Edit::Order(id, order, name));
+                }
+            }
             Some(Act::Follow(artist, on)) => self.follow(&ctx, artist, on),
             Some(Act::SaveAlbum(album, on)) => self.save_album(&ctx, album, on),
             Some(Act::Split(off, group, name)) => {
@@ -12233,6 +12276,8 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         crate::standin::want(crate::standin::Tier::Page, &shown[first..last].iter().map(|&i| tracks[i].clone()).collect::<Vec<_>>());
     }
     let stand_ins = refused || crate::standin::heard_from(&Track { uri: playing.unwrap_or_default().to_owned(), ..Default::default() }).is_some();
+    // The rows on screen and where, for a song dragged among them.
+    let mut on_screen: Vec<(usize, Rect)> = Vec::new();
     for row in first..last {
         let index = shown[row];
         let t = &tracks[index];
@@ -12250,10 +12295,26 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             gap_row(ui, rect, row, t, index, &cell, info, act);
             continue;
         }
-        let resp = ui.interact(rect, ui.scope_id().with(("track", index)), Sense::click());
+        // Where its songs can be dragged about, held and moved the row is picked up
+        // (a press alone is still a click: see the queue's rows).
+        let resp = ui.interact(rect, ui.scope_id().with(("track", index)), if info.drag.is_some() { Sense::click_and_drag() } else { Sense::click() });
         // The pointer is "on the row" even when it is over the row's own buttons.
         let hot = ui.rect_contains_pointer(rect);
-        if hot || resp.context_menu_opened() || crate::songs::more_open(ui, ("row", index)) {
+        let mut held = false;
+        if let Some(drag) = info.drag {
+            on_screen.push((row, rect));
+            if resp.drag_started() {
+                drag.set(Some(row));
+            }
+            held = drag.get() == Some(row);
+            // (Still one to click: a row that is also dragged isn't given the hand.)
+            if drag.get().is_none() && resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        if held {
+            ui.painter().rect_filled(rect, 4.0, p.hover.lerp_to_gamma(p.accent, 0.12));
+        } else if hot || resp.context_menu_opened() || crate::songs::more_open(ui, ("row", index)) {
             ui.painter().rect_filled(rect, 4.0, p.hover);
         }
         let current = playing == Some(t.uri.as_str());
@@ -12420,6 +12481,32 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             *act = Some(Act::Play(index));
         }
         resp.context_menu(|ui| song_menu(ui, t, liked, &place, info.playlists, act));
+    }
+    // A song being dragged: where it would land is marked by a line, and let go
+    // there it is moved. (Asked of the pointer, not the row: the row may have been
+    // scrolled out of sight, and is then not drawn to say it was let go.)
+    if let Some((drag, from)) = info.drag.and_then(|drag| Some((drag, drag.get()?))) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let pointer = ui.ctx().pointer_interact_pos();
+        let to = pointer.and_then(|at| drop_row(&on_screen, at.y));
+        if let Some((_, rect)) = to.filter(|to| *to != from).and_then(|to| on_screen.iter().find(|(row, _)| *row == to)) {
+            let y = if to > Some(from) { rect.bottom() } else { rect.top() };
+            ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, p.accent));
+        }
+        let (down, released) = ui.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+        if released || !down {
+            if let Some(to) = to.filter(|to| released && *to != from) {
+                *act = Some(Act::Move(from, to));
+            }
+            drag.set(None);
+        } else if let Some(at) = pointer {
+            // Near the top or bottom edge, the list scrolls to follow the dragged song.
+            let step = if at.y < clip.top() + 24.0 { 8.0 } else if at.y > clip.bottom() - 24.0 { -8.0 } else { 0.0 };
+            if step != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, step));
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 
@@ -13842,6 +13929,89 @@ mod playlist_header_tests {
         // On a row of their own on a narrow page, beside the buttons on a wide one.
         assert_eq!(beside_at.first().map(|b| b.1), Some(false), "{beside_at:?}");
         assert_eq!(beside_at.last().map(|b| b.1), Some(true), "{beside_at:?}");
+    }
+
+    /// A playlist made here has its songs dragged into a new order, only while its
+    /// rows are its songs' places: all of it in, unsorted and unfiltered. A song let
+    /// go on a row takes that row; the page lists it so at once, the order is kept,
+    /// and the message offers to undo it.
+    #[test]
+    fn songs_are_dragged_into_a_new_order_in_a_playlist_made_here() {
+        use crate::arrange::{Only, Sort, View};
+        let own = View::default();
+        assert!(reorders(Some("own:1700000000000"), &own, "", 4, 4, false));
+        assert!(reorders(Some("own:1700000000000"), &own, "  ", 4, 4, false));
+        // One of Spotify's, an album or a search; sorted, filtered, typed into the
+        // filter box; songs still coming in or left out; nothing to move.
+        assert!(!reorders(Some("37i9dQZF1DXcBWIGoYBM5M"), &own, "", 4, 4, false));
+        assert!(!reorders(None, &own, "", 4, 4, false));
+        assert!(!reorders(Some("own:1"), &View { sort: Sort::Title, ..own }, "", 4, 4, false));
+        assert!(!reorders(Some("own:1"), &View { only: Only { downloaded: true, ..Default::default() }, ..own }, "", 4, 4, false));
+        assert!(!reorders(Some("own:1"), &own, "vela", 4, 4, false));
+        assert!(!reorders(Some("own:1"), &own, "", 4, 4, true));
+        assert!(!reorders(Some("own:1"), &own, "", 3, 4, false));
+        assert!(!reorders(Some("own:1"), &own, "", 1, 1, false));
+        // Where it lands: the row under the pointer, the nearest past either end.
+        let rows: Vec<(usize, Rect)> = (5..9).map(|row| (row, Rect::from_min_size(pos2(0.0, 100.0 + (row - 5) as f32 * 60.0), vec2(400.0, 56.0)))).collect();
+        assert_eq!(drop_row(&rows, 20.0), Some(5));
+        assert_eq!(drop_row(&rows, 130.0), Some(5));
+        assert_eq!(drop_row(&rows, 158.0), Some(6));
+        assert_eq!(drop_row(&rows, 290.0), Some(8));
+        assert_eq!(drop_row(&rows, 2000.0), Some(8));
+        assert_eq!(drop_row(&[], 130.0), None);
+        // Taken out and put in there: down, up, to either end; nowhere, nothing.
+        let songs: Vec<Track> = ["a", "b", "c", "d"].iter().map(|u| Track { uri: (*u).into(), ..Default::default() }).collect();
+        let moved = |from, to| moved_order(&songs, from, to).map(|o| o.join(""));
+        assert_eq!(moved(0, 2).as_deref(), Some("bcad"));
+        assert_eq!(moved(3, 1).as_deref(), Some("adbc"));
+        assert_eq!(moved(0, 3).as_deref(), Some("bcda"));
+        assert_eq!(moved(3, 0).as_deref(), Some("dabc"));
+        assert_eq!((moved(2, 2), moved(4, 0), moved(0, 4)), (None, None, None));
+        // The page follows, and the order kept is undone from the message.
+        let mut page = songs.clone();
+        crate::library::put_in_order(&mut page, &moved_order(&songs, 0, 2).unwrap());
+        assert_eq!(page.iter().map(|t| t.uri.as_str()).collect::<String>(), "bcad");
+        // Drawn and dragged for real: pressed on the first song, moved onto the third
+        // and let go there. A press let go where it was is a click, and moves nothing;
+        // nor does a drag in a list that isn't to be reordered.
+        let tracks: Vec<Track> = ["a", "b", "c", "d"].iter().map(|u| Track { uri: format!("youtube:drag{u}{u}{u}{u}{u}{u}{u}"), name: (*u).into(), duration_ms: 60_000, ..Default::default() }).collect();
+        let shown: Vec<usize> = (0..tracks.len()).collect();
+        let dragged = |reorder: bool, to_row: usize| {
+            let ctx = egui::Context::default();
+            let held = std::cell::Cell::new(None);
+            let at = |row: usize| pos2(200.0, 26.0 + row as f32 * ROW_H + ROW_H / 2.0);
+            let (from, to) = (at(0), at(to_row));
+            let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let frames = [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(to)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)]];
+            let (mut moved, mut picked_up) = (None, false);
+            for events in frames {
+                let liked = |_: &str| false;
+                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held) };
+                let mut act = None;
+                let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), ..Default::default() }, |ui| {
+                    track_rows(ui, &tracks, &shown, None, false, false, &info, &mut act, None);
+                });
+                out.textures_delta.clear();
+                picked_up |= held.get() == Some(0);
+                if let Some(Act::Move(from, to)) = act {
+                    moved = Some((from, to));
+                }
+            }
+            (moved, picked_up, held.get())
+        };
+        assert_eq!(dragged(true, 2), (Some((0, 2)), true, None));
+        assert_eq!(dragged(true, 0), (None, false, None));
+        assert_eq!(dragged(false, 2), (None, false, None));
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("drag: reorder.then_some(&drag)") && code.contains("self.edit(&ctx, Edit::Order(id, order, name));"));
+        // (The table is drawn further down the file, past the first tests.)
+        let rows = &src[src.find("\nfn track_rows(").unwrap()..src.find("\n/// A number with thousands set apart").unwrap()];
+        assert!(rows.contains("if info.drag.is_some() { Sense::click_and_drag() } else { Sense::click() }") && rows.contains("*act = Some(Act::Move(from, to));"));
+        let main_src = include_str!("main.rs");
+        let edit = &main_src[main_src.find("            Edit::Order(id, order, name) => {").unwrap()..main_src.find("            Edit::Cover(id, pick) => {").unwrap()];
+        assert!(edit.contains("library::reorder(&id, &order)") && edit.contains("library::put_in_order(&mut page.tracks, &order);") && edit.contains("undo = Some(Undo::Order(id, before));"));
+        assert!(main_src.contains("Undo::Order(id, before) => drop(library::reorder(&id, &before)),"));
     }
 
     /// "Save to library" waits for all of a page's songs (clicked mid-load it saved

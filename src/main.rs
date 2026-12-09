@@ -479,6 +479,8 @@ enum Undo {
     Song(String, Track, bool),
     /// A playlist made here, with its songs.
     List(Card, Vec<Track>),
+    /// A playlist's songs back in the order they were in (their uris) before one moved.
+    Order(String, Vec<String>),
     /// One of Spotify's playlists, albums or artists, shown again.
     Hidden(String),
     /// A song liked again.
@@ -497,6 +499,8 @@ enum Edit {
     /// These songs go into this playlist.
     Add(Card, Vec<Track>),
     Remove(String, Track),
+    /// This playlist's songs in this order (their uris), after the song named was moved.
+    Order(String, Vec<String>, String),
     Rename(String, String),
     Delete(String),
     /// Pick a picture as this playlist's cover, or (`false`) go back to the one it had.
@@ -923,6 +927,8 @@ struct App {
     queue_under_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
+    /// The song of the playlist open being dragged to a new place in it: its row.
+    list_drag: Option<usize>,
     /// A song among those to come was just played from the queue: the list goes back to
     /// its top at its next showing, where what now comes next is. Once: scrolling it,
     /// taking a song out or moving one never asks for it (see `queue_ui`).
@@ -3408,6 +3414,7 @@ impl App {
             party_settings: false,
             queue_under_party: false,
             queue_drag: None,
+            list_drag: None,
             queue_to_top: false,
             lib_drag: None,
             title_edit: None,
@@ -6166,6 +6173,20 @@ impl App {
                 undo = Some(Undo::Song(id, t, added_here));
                 said
             }
+            Edit::Order(id, order, name) => {
+                let before: Vec<String> = youtube::extras(&id).iter().map(|t| t.uri.clone()).collect();
+                if !library::reorder(&id, &order) {
+                    return;
+                }
+                // Its page, open, lists them so at once (the copy loading behind it too).
+                for page in std::iter::once(&mut self.page).chain(self.fresh.as_mut()) {
+                    if page.playlist_id.as_deref() == Some(id.as_str()) {
+                        library::put_in_order(&mut page.tracks, &order);
+                    }
+                }
+                undo = Some(Undo::Order(id, before));
+                format!("Moved \"{name}\"")
+            }
             Edit::Cover(id, pick) => {
                 let (tx, wake) = (self.tx.clone(), ctx.clone());
                 crate::pool::spawn(move || {
@@ -6307,6 +6328,7 @@ impl App {
             Undo::Song(id, t, true) => drop(library::add(&id, vec![t])),
             Undo::Song(id, t, false) => library::undrop(&id, &t.uri),
             Undo::List(card, songs) => library::restore(&card, songs),
+            Undo::Order(id, before) => drop(library::reorder(&id, &before)),
             Undo::Hidden(id) => self.unhide(ctx, Some(&id)),
             Undo::Liked(t) => self.set_liked(t, true),
             Undo::Recent(songs) => {

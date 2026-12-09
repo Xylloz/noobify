@@ -421,6 +421,29 @@ pub fn add(id: &str, mut songs: Vec<Track>) -> Vec<Track> {
     gained
 }
 
+/// Puts songs in the order `order` names them in (by uri). Any it doesn't name keep
+/// their order among themselves, after the ones it does.
+pub fn put_in_order(songs: &mut [Track], order: &[String]) {
+    let place: HashMap<&str, usize> = order.iter().enumerate().map(|(i, uri)| (uri.as_str(), i)).rev().collect();
+    songs.sort_by_key(|t| place.get(t.uri.as_str()).copied().unwrap_or(usize::MAX));
+}
+
+/// Puts the songs of a playlist made here in a new order (see `put_in_order`), kept
+/// where its songs are (see `youtube::extras`): how it lists and plays from then on.
+/// Says whether anything moved. (One of Spotify's is listed in Spotify's order.)
+pub fn reorder(id: &str, order: &[String]) -> bool {
+    if !is_own(id) {
+        return false;
+    }
+    let mut moved = false;
+    youtube::edit_extras(id, |list| {
+        let before: Vec<String> = list.iter().map(|t| t.uri.clone()).collect();
+        put_in_order(list, order);
+        moved = list.iter().map(|t| &t.uri).ne(before.iter());
+    });
+    moved
+}
+
 /// Takes a song out of a playlist: one added here is forgotten, one Spotify lists
 /// is remembered as taken out.
 /// Says whether it was one added here.
@@ -776,6 +799,40 @@ mod tests {
         for id in [&same_name.id, &again.id] {
             super::delete(id);
         }
+    }
+
+    /// A playlist made here keeps the order its songs are dragged into: it is how the
+    /// songs are kept (playlist-extras.json), so how it lists and plays when next
+    /// opened, each song still with when it was put in. Put back as it was (the
+    /// undo), it is as before. One of Spotify's is never reordered here.
+    #[test]
+    fn a_playlists_new_order_is_kept() {
+        crate::store::test_profile();
+        let list = super::create("Reordered (test)").id;
+        let song = |uri: &str| crate::api::Track { uri: uri.into(), name: uri.into(), ..Default::default() };
+        super::add(&list, ["youtube:orderaaaaaa", "youtube:orderbbbbbb", "local:order-c", "youtube:orderdddddd"].map(song).to_vec());
+        crate::youtube::edit_extras(&list, |held| held[0].added_at = 1_000);
+        let held = || crate::youtube::extras(&list).into_iter().map(|t| t.uri).collect::<Vec<_>>();
+        let before = held();
+        // The first dragged to third.
+        let order: Vec<String> = ["youtube:orderbbbbbb", "local:order-c", "youtube:orderaaaaaa", "youtube:orderdddddd"].map(str::to_owned).to_vec();
+        assert!(super::reorder(&list, &order));
+        assert_eq!(held(), order);
+        assert_eq!(crate::youtube::extras(&list)[2].added_at, 1_000);
+        // (The same again moves nothing; nor is a song lost to an order that leaves
+        // it out, or one gained from an order naming a song not there.)
+        assert!(!super::reorder(&list, &order));
+        assert!(super::reorder(&list, &["youtube:orderdddddd".to_owned(), "youtube:not-in-it".to_owned()]));
+        assert_eq!(held(), ["youtube:orderdddddd", "youtube:orderbbbbbb", "local:order-c", "youtube:orderaaaaaa"]);
+        // Undone: as it was.
+        assert!(super::reorder(&list, &before));
+        assert_eq!(held(), before);
+        // Not for one of Spotify's, whose songs added here follow Spotify's own.
+        crate::youtube::edit_extras("37i9dQZF1DXorder", |held| *held = vec![song("youtube:ordereeeeee"), song("youtube:orderffffff")]);
+        assert!(!super::reorder("37i9dQZF1DXorder", &["youtube:orderffffff".to_owned(), "youtube:ordereeeeee".to_owned()]));
+        assert_eq!(crate::youtube::extras("37i9dQZF1DXorder")[0].uri, "youtube:ordereeeeee");
+        crate::youtube::edit_extras("37i9dQZF1DXorder", Vec::clear);
+        super::delete(&list);
     }
 
     #[test]
