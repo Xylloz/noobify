@@ -1496,6 +1496,61 @@ mod tests {
         assert_eq!(github_api(DOWNLOADS), None);
     }
 
+    /// The scripts run on a Mac too, whose sed (BSD's) takes less than GNU's: a `}`
+    /// closing a group there needs a `;` (or a new line) before it, where GNU's lets
+    /// `{n;p;q}` by. (`release.sh --check` stopped on that.)
+    #[test]
+    fn the_scripts_ask_nothing_of_sed_that_only_gnus_gives() {
+        // Each sed program in `script` (the first thing in single quotes after `sed`).
+        fn programs(script: &str) -> Vec<&str> {
+            script.lines().filter(|l| !l.trim_start().starts_with('#')).flat_map(|l| l.split("sed ").skip(1)).filter_map(|after| after.split('\'').nth(1)).collect()
+        }
+        fn gnu_only(program: &str) -> bool {
+            program.match_indices('}').any(|(at, _)| !program[..at].trim_end_matches(' ').ends_with([';', '\n']) && !program[..at].ends_with('\\'))
+        }
+        // (What stopped it, told from what a Mac takes.)
+        assert_eq!(programs(r#": "${N:=$(sed -n '/^<!-- summary -->$/{n;p;q}' "$notes")}""#), ["/^<!-- summary -->$/{n;p;q}"]);
+        assert!(gnu_only("/^<!-- summary -->$/{n;p;q}"));
+        assert!(!gnu_only("/^<!-- summary -->$/{n;p;q;}") && !gnu_only(r#"s/^version = "\(.*\)"/\1/p"#));
+        let scripts = [
+            ("release.sh", include_str!("../release.sh")),
+            ("package.sh", include_str!("../package.sh")),
+            ("check.sh", include_str!("../check.sh")),
+            ("scripts/package-macos.sh", include_str!("../scripts/package-macos.sh")),
+            ("scripts/package-linux.sh", include_str!("../scripts/package-linux.sh")),
+            ("scripts/unix-tools.sh", include_str!("../scripts/unix-tools.sh")),
+            ("scripts/test-package-tools.sh", include_str!("../scripts/test-package-tools.sh")),
+        ];
+        for (name, script) in scripts {
+            for program in programs(script) {
+                assert!(!gnu_only(program), "{name}: sed '{program}' is not taken by a Mac's sed");
+            }
+        }
+    }
+
+    /// The line of a release's notes an update offer shows, read as release.sh reads
+    /// it (its own command, run here on notes made up): the one under the summary's
+    /// mark, by whichever awk this computer has (a Mac's included).
+    #[cfg(unix)]
+    #[test]
+    fn release_sh_reads_the_summary_line_of_the_notes() {
+        let script = include_str!("../release.sh");
+        let line = script.lines().find(|l| l.starts_with(r#": "${NOOBIFY_NOTES:=$("#)).expect("release.sh sets NOOBIFY_NOTES");
+        let read = line.strip_prefix(r#": "${NOOBIFY_NOTES:=$("#).and_then(|l| l.strip_suffix(r#")}""#)).expect("as a command in $( )");
+        let dir = crate::store::test_run().join("release-summary");
+        std::fs::create_dir_all(&dir).unwrap();
+        let summary = |notes: &str| {
+            let file = dir.join("notes.md");
+            std::fs::write(&file, notes).unwrap();
+            let out = std::process::Command::new("sh").arg("-c").arg(read).env("notes", &file).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(summary("## What's new in 1.0\n<!-- summary -->\nFaster, and a fix.\n\n- More\n<!-- summary -->\nNot this.\n"), "Faster, and a fix.\n");
+        assert_eq!(summary("## What's new in 1.0\n<!-- summary -->\n"), "");
+        assert_eq!(summary("## What's new in 1.0\nNo mark.\n"), "");
+    }
+
     /// The build on GitHub (made on every tag pushed, and put on the GitHub mirror)
     /// builds the same address in as a release made by hand: its cargo step reads it
     /// straight from the workflow, not through release.sh. It still publishes only to

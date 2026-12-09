@@ -161,7 +161,7 @@ print(found.group(1).strip())
 EOF
 [ -s "$notes" ] || exit 1
 # The one line an update offer shows: the summary under this version's heading.
-: "${NOOBIFY_NOTES:=$(sed -n '/^<!-- summary -->$/{n;p;q}' "$notes")}"
+: "${NOOBIFY_NOTES:=$(awk 'found { print; exit } /^<!-- summary -->$/ { found = 1 }' "$notes")}"
 export NOOBIFY_NOTES
 if [ -n "$check" ]; then
     rm -f "$notes"
