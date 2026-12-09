@@ -7085,24 +7085,36 @@ fn uploaded_by(resp: egui::Response, uploader: &str) -> egui::Response {
     if uploader.is_empty() { resp } else { resp.on_hover_text(format!("Uploaded by {uploader}")) }
 }
 
-/// An album's artists as links, then the rest of its line (the year): the names
-/// are the album's own, and each one's page is found among its songs' credits.
-/// Nothing when none of them can be linked.
+/// The line under an album's name, with each of its artists a link to their page. The
+/// names are the album's own ("A, B · 2019"), and each one's page is found among its
+/// songs' credits: by id when a credit has one, else by name (see `crate::named_in`)
+/// when a song is credited to exactly that name. A name is whatever stretch of the line
+/// a credit spells, commas and all ("Tyler, The Creator" is one link, not two words),
+/// the longest first; what no credit spells is plain text. Nothing when none of them
+/// can be linked.
 fn album_by(page: &crate::Page) -> Option<Vec<(String, Option<Nav>)>> {
     if page.label != "album" {
         return None;
     }
     let (names, rest) = page.sub.split_once(" · ").map_or((page.sub.as_str(), ""), |(a, b)| (a, b));
-    let credits = || page.tracks.iter().flat_map(|t| t.credits.iter().chain(std::iter::once(&(t.artists.clone(), t.artist_id.clone())).filter(|_| t.credits.is_empty())).cloned().collect::<Vec<_>>());
+    let credits: Vec<(String, String)> = page.tracks.iter().flat_map(|t| t.credits.iter().chain(std::iter::once(&(t.artists.clone(), t.artist_id.clone())).filter(|_| t.credits.is_empty())).cloned().collect::<Vec<_>>()).collect();
     let page_of = |name: &str| {
-        credits().into_iter().find(|(n, id)| !id.is_empty() && crate::lyrics::norm(n) == crate::lyrics::norm(name)).map(|(n, id)| Nav::Artist(Card { id, name: n, sub: "Artist".into(), ..Default::default() }))
+        let want = crate::lyrics::norm(name);
+        let named: Vec<&(String, String)> = credits.iter().filter(|(n, _)| !want.is_empty() && crate::lyrics::norm(n) == want).collect();
+        let (n, id) = named.iter().find(|(_, id)| !id.is_empty()).or(named.first())?;
+        Some(Nav::Artist(Card { id: id.clone(), name: n.clone(), sub: "Artist".into(), ..Default::default() }))
     };
+    let words: Vec<&str> = names.split(", ").collect();
     let mut parts = Vec::new();
-    for (i, name) in names.split(", ").enumerate() {
-        if i > 0 {
+    let mut at = 0;
+    while at < words.len() {
+        if at > 0 {
             parts.push((", ".to_owned(), None));
         }
-        parts.push((name.to_owned(), page_of(name)));
+        // The longest run of words from here that a credit spells; else one word, plain.
+        let (end, nav) = (at + 1..=words.len()).rev().find_map(|end| page_of(&words[at..end].join(", ")).map(|nav| (end, Some(nav)))).unwrap_or((at + 1, None));
+        parts.push((words[at..end].join(", "), nav));
+        at = end;
     }
     if parts.iter().all(|p| p.1.is_none()) {
         return None;
@@ -7111,6 +7123,30 @@ fn album_by(page: &crate::Page) -> Option<Vec<(String, Option<Nav>)>> {
         parts.push((format!(" · {rest}"), None));
     }
     Some(parts)
+}
+
+#[cfg(test)]
+#[test]
+fn an_albums_artists_are_links_whatever_commas_their_names_have() {
+    let song = |artists: &str, credits: &[(&str, &str)]| Track { artists: artists.into(), credits: credits.iter().map(|(n, id)| (n.to_string(), id.to_string())).collect(), ..Default::default() };
+    let album = |sub: &str, tracks: Vec<Track>| crate::Page { label: "album", sub: sub.into(), tracks, ..Default::default() };
+    let links = |page: &crate::Page| -> Vec<(String, Option<String>)> {
+        album_by(page).unwrap_or_default().into_iter().map(|(text, nav)| (text, nav.map(|n| match n { Nav::Artist(c) => c.id, _ => panic!("an artist's page") }))).collect()
+    };
+    let part = |text: &str, id: Option<&str>| (text.to_owned(), id.map(str::to_owned));
+    // A comma in a name is not where one artist ends.
+    let igor = album("Tyler, The Creator · 2019", vec![song("Tyler, The Creator", &[("Tyler, The Creator", "t1")])]);
+    assert_eq!(links(&igor), [part("Tyler, The Creator", Some("t1")), part(" · 2019", None)]);
+    // Two artists, one with a comma of their own, and one nobody credits.
+    let both = album("Earth, Wind & Fire, The Emotions, Someone Else", vec![song("x", &[("Earth, Wind & Fire", "e1"), ("The Emotions", "m1")])]);
+    assert_eq!(links(&both), [part("Earth, Wind & Fire", Some("e1")), part(", ", None), part("The Emotions", Some("m1")), part(", ", None), part("Someone Else", None)]);
+    // A record whose songs know their artist by name only (Discogs', a file's): the
+    // link opens them by name, where it was dead.
+    let record = album("Rick Astley · UK · 1987", vec![song("Rick Astley", &[])]);
+    assert_eq!(links(&record), [part("Rick Astley", Some("")), part(" · UK · 1987", None)]);
+    // A line nobody on the record is credited as links nothing, nor does another page.
+    assert!(album_by(&album("Various · UK", vec![song("Rick Astley", &[])])).is_none());
+    assert!(album_by(&crate::Page { label: "playlist", ..igor }).is_none());
 }
 
 /// A line of text where some parts are links, underlined on hover. Gives the page

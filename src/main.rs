@@ -1555,8 +1555,32 @@ pub(crate) fn artist_page(t: &Track) -> Nav {
     if let Some(at) = youtube::channel_of(t) {
         return Nav::Channel(Card { id: at, name: t.artists.clone(), sub: "Channel".into(), ..Default::default() });
     }
-    let name = t.artists.split(", ").next().unwrap_or_default().to_owned();
+    // By id, the page is theirs whatever it is called meanwhile: the name their own
+    // credit gives, else the first on the line. By name alone, the whole credit goes
+    // on as it is: "Tyler, The Creator" is one artist and "Drake & 21 Savage" two, and
+    // which is told only by looking (see `named_in`), never by where a comma falls.
+    let name = if t.artist_id.is_empty() {
+        t.artists.clone()
+    } else {
+        t.credits.iter().find(|(_, id)| *id == t.artist_id).map(|(name, _)| name.clone()).unwrap_or_else(|| t.artists.split(", ").next().unwrap_or_default().to_owned())
+    };
     Nav::Artist(Card { id: t.artist_id.clone(), name, sub: "Artist".into(), ..Default::default() })
+}
+
+/// The artist a credit known only as words means, asking `find` for the artist of each
+/// name it may mean (see `catalog::credited`: the whole credit first, then cut short at
+/// each "," or "&" from the end back, less whoever it features), the first found. A
+/// credit that is a channel's name ("DrakeVEVO", "Drake - Topic") is then read as the
+/// artist's (`search::channel_name`): only after the name as written, which an artist
+/// may really have.
+fn named_in(credit: &str, find: impl Fn(&str) -> Option<Card>) -> Option<Card> {
+    let mut names = catalog::credited(credit);
+    for name in catalog::credited(search::channel_name(credit)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.iter().find_map(|name| find(name))
 }
 
 /// The page of an artist opened by name alone (`nav`, no id: a local file's, a Discogs
@@ -3976,7 +4000,7 @@ impl App {
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
                     Nav::Artist(c) if c.id.is_empty() => {
-                        let found = artist_named(&api, spotify, &c.name).ok_or(format!("No page was found for {}", c.name))?;
+                        let found = named_in(&c.name, |name| artist_named(&api, spotify, name)).ok_or(format!("No page was found for {}", c.name))?;
                         // The page on screen is theirs by id from here on (see `promoted`).
                         send(Msg::Named(id, found.clone()));
                         Nav::Artist(found)
@@ -7202,6 +7226,41 @@ mod artist_link_tests {
         assert!(matches!(artist_page(&song), Nav::Artist(a) if a.id == "abc" && a.name == "Odyssey"));
         let known = Track { artists: "Juice WRLD".into(), uploader: "Lyrical Lemonade".into(), ..upload };
         assert!(matches!(artist_page(&known), Nav::Artist(a) if a.id.is_empty() && a.name == "Juice WRLD"));
+    }
+
+    /// A credit known only as words is never cut at its first comma: the whole of it
+    /// goes to the page, which reads it whole first, then shorter, then as a channel's
+    /// name. "Tyler, The Creator" was "Tyler", and "Drake & 21 Savage" nobody.
+    #[test]
+    fn a_credit_by_name_is_read_whole_then_shorter_then_as_a_channel() {
+        let by = |artists: &str| match artist_page(&Track { uri: "file:x".into(), artists: artists.into(), ..Default::default() }) {
+            Nav::Artist(c) => c.name,
+            _ => panic!("a file's artist opens by name"),
+        };
+        assert_eq!(by("Tyler, The Creator"), "Tyler, The Creator");
+        assert_eq!(by("Earth, Wind & Fire"), "Earth, Wind & Fire");
+        // By id, the name is the credit's own, commas and all.
+        let song = Track { uri: "spotify:track:x".into(), artists: "Tyler, The Creator, Kali Uchis".into(), artist_id: "t1".into(), credits: vec![("Tyler, The Creator".into(), "t1".into()), ("Kali Uchis".into(), "k1".into())], ..Default::default() };
+        assert!(matches!(artist_page(&song), Nav::Artist(a) if a.id == "t1" && a.name == "Tyler, The Creator"));
+        // What is asked for, in order, when only `known` exist.
+        let found = |credit: &str, known: &[&str]| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let got = super::named_in(credit, |name| {
+                asked.borrow_mut().push(name.to_owned());
+                known.contains(&name).then(|| Card { id: format!("id of {name}"), name: name.to_owned(), ..Default::default() })
+            });
+            (got.map(|c| c.name), asked.into_inner())
+        };
+        assert_eq!(found("Tyler, The Creator", &["Tyler", "Tyler, The Creator"]).0.as_deref(), Some("Tyler, The Creator"));
+        assert_eq!(found("Earth, Wind & Fire", &["Earth", "Earth, Wind & Fire"]).0.as_deref(), Some("Earth, Wind & Fire"));
+        assert_eq!(found("Drake & 21 Savage", &["Drake", "21 Savage"]).0.as_deref(), Some("Drake"));
+        assert_eq!(found("Kendrick Lamar feat. SZA", &["Kendrick Lamar", "SZA"]).0.as_deref(), Some("Kendrick Lamar"));
+        assert_eq!(found("Kid Francescoli, Julia Minkin", &["Kid Francescoli", "Julia Minkin"]).0.as_deref(), Some("Kid Francescoli"));
+        // A channel's name is the artist's, but only after the name as written.
+        assert_eq!(found("DrakeVEVO", &["Drake"]), (Some("Drake".to_owned()), vec!["DrakeVEVO".to_owned(), "Drake".to_owned()]));
+        assert_eq!(found("Drake - Topic", &["Drake"]).0.as_deref(), Some("Drake"));
+        assert_eq!(found("DrakeVEVO", &["Drake", "DrakeVEVO"]).0.as_deref(), Some("DrakeVEVO"));
+        assert_eq!(found("Nobody Known", &["Drake"]).0, None);
     }
 
     /// A page opened by an artist's name alone is theirs by id once the loader has
