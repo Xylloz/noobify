@@ -202,6 +202,8 @@ pub fn shown_path(path: &str, others: &[&str], width: f32, measure: impl Fn(&str
         return path.to_owned();
     }
     let (root, parts) = path_parts(path);
+    // (A path from the root "/" is macOS' or Linux's, and is shown with their "/".)
+    let sep = if root == "/" { '/' } else { '\\' };
     let Some(last) = parts.len().checked_sub(1) else { return cut_middle(path, width, &measure) };
     // Where it parts from each other folder of its name (`None`: already at the drive).
     let name = &parts[last];
@@ -225,14 +227,14 @@ pub fn shown_path(path: &str, others: &[&str], width: f32, measure: impl Fn(&str
             match part {
                 Some(p) => {
                     if !first {
-                        out.push('\\');
+                        out.push(sep);
                     }
                     out.push_str(p);
                     (first, gap) = (false, false);
                 }
                 None if !gap => {
                     if !first {
-                        out.push('\\');
+                        out.push(sep);
                     }
                     out.push('…');
                     (first, gap) = (false, true);
@@ -247,8 +249,13 @@ pub fn shown_path(path: &str, others: &[&str], width: f32, measure: impl Fn(&str
     cut_middle(path, width, &measure)
 }
 
-/// A path's drive (or network share), with its separator, and its folders.
+/// A path's drive (or network share), with its separator, and its folders. A path
+/// from the root (macOS, Linux: "/home/someone/Music") has "/" for its drive, and its
+/// folders are parted by "/" alone: a "\" there is a letter of a name like any other.
 fn path_parts(path: &str) -> (String, Vec<String>) {
+    if path.starts_with('/') && !path.starts_with("//") {
+        return ("/".to_owned(), path.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect());
+    }
     let bytes = path.as_bytes();
     let unc = path.starts_with("\\\\") || path.starts_with("//");
     let parts: Vec<String> = path.split(['\\', '/']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
@@ -289,6 +296,17 @@ fn files_under(dir: &Path, skip: &[PathBuf], f: &mut dyn FnMut(PathBuf, u64, u64
         for item in read.flatten() {
             let Ok(kind) = item.file_type() else { continue };
             let p = item.path();
+            // A name that is not text (macOS, Linux: bytes that are no UTF-8) can't be
+            // kept as the text a song's path is: written down with the odd bytes
+            // replaced it would name no file at all, a song that never plays, and two
+            // such names could come out as one. Passed over, and said once.
+            if p.to_str().is_none() {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if (kind.is_dir() || local::takes(&p)) && !SAID.swap(true, Ordering::Relaxed) {
+                    crate::trace(&format!("music folders: passed over {}, whose name is not text (UTF-8); so is every other such file or folder", p.to_string_lossy()));
+                }
+                continue;
+            }
             // (A link to a folder isn't followed: it could lead round in a circle.)
             if kind.is_dir() {
                 let name = item.file_name().to_string_lossy().into_owned();
@@ -731,6 +749,42 @@ fn wait_for(root: &str, live: &dyn Fn() -> bool) -> bool {
     live()
 }
 
+/// Watches `dir` and every folder under it that the scan reads (Linux; again is no
+/// harm: a folder already watched keeps the watch it has). The folders the scan passes
+/// over (`local::passed_over`: `.git`, `node_modules`…) get none: their changes bring
+/// no song, and a checkout's `.git` alone could use up the watches the system allows.
+/// False once the system allows no more.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn watch_tree(fd: i32, dir: &Path, skip: &[PathBuf]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    const HEARD: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return true };
+    if unsafe { libc::inotify_add_watch(fd, name.as_ptr(), HEARD | libc::IN_ONLYDIR) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+        return false;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // (A link to a folder is not followed: it may lead back here.)
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && !local::passed_over(&entry.file_name().to_string_lossy()) && !skip.contains(&entry.path()) && !watch_tree(fd, &entry.path(), skip) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many quiet seconds pass before a tree only partly watched is tried again.
+#[cfg(all(unix, not(target_os = "macos")))]
+const WATCH_AGAIN: u32 = 60;
+
+/// Whether the tree is gone through for folders to watch now (Linux): when a folder
+/// among what changed may be new, and, while the system had no watches left for all of
+/// it (`whole` false), every `WATCH_AGAIN` quiet seconds too. Running out is not for
+/// good: watches come back as other programs let go of theirs, or as the limit is
+/// raised, and the folders left out then are watched from there on.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn watch_again(whole: bool, folder: bool, quiet: u32) -> bool {
+    folder || (!whole && quiet >= WATCH_AGAIN)
+}
+
 /// Linux: inotify, which watches one folder at a time, so every folder under `root`
 /// has a watch of its own, and one made later gets its own as it appears. Where the
 /// system allows no more watches (`fs.inotify.max_user_watches`), the folders watched
@@ -751,23 +805,6 @@ fn watch_one(root: &str, round: u64) {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn hear(root: &str, live: &dyn Fn() -> bool, woke: &dyn Fn()) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::ffi::OsStrExt;
-    const HEARD: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
-    // Watches `dir` and every folder under it (again is no harm: a folder already
-    // watched keeps the watch it has). False once the system allows no more.
-    fn watch_tree(fd: i32, dir: &Path, skip: &[PathBuf]) -> bool {
-        let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return true };
-        if unsafe { libc::inotify_add_watch(fd, name.as_ptr(), HEARD | libc::IN_ONLYDIR) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
-            return false;
-        }
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            // (A link to a folder is not followed: it may lead back here.)
-            if entry.file_type().is_ok_and(|t| t.is_dir()) && !skip.contains(&entry.path()) && !watch_tree(fd, &entry.path(), skip) {
-                return false;
-            }
-        }
-        true
-    }
     // The watches of a folder moved or gone.
     const LOST: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_UNMOUNT;
     let mut missing = false;
@@ -793,12 +830,22 @@ fn hear(root: &str, live: &dyn Fn() -> bool, woke: &dyn Fn()) {
             woke();
         }
         let mut buf = [0u8; 16 * 1024];
+        // (Seconds since the tree was last gone through for folders to watch.)
+        let mut quiet = 0u32;
         while live() {
             if !whole && !std::mem::replace(&mut said, true) {
                 crate::trace(&format!("music folders: only part of {root} is watched for changes (the system allows no more watches: fs.inotify.max_user_watches)"));
             }
             let mut ready = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut ready, 1, 1000) } <= 0 {
+                quiet = quiet.saturating_add(1);
+                if watch_again(whole, false, quiet) {
+                    (whole, quiet) = (watch_tree(fd.as_raw_fd(), Path::new(root), &skip), 0);
+                    // (What changed in the folders just reached while they went unwatched.)
+                    if whole {
+                        woke();
+                    }
+                }
                 continue;
             }
             // Everything heard so far is one change; a folder among it gets its watch.
@@ -828,8 +875,8 @@ fn hear(root: &str, live: &dyn Fn() -> bool, woke: &dyn Fn()) {
                 missing = true;
                 break;
             }
-            if folder && whole {
-                whole = watch_tree(fd.as_raw_fd(), Path::new(root), &skip);
+            if watch_again(whole, folder, quiet) {
+                (whole, quiet) = (watch_tree(fd.as_raw_fd(), Path::new(root), &skip), 0);
             }
         }
     }
@@ -1344,6 +1391,91 @@ mod tests {
         // Not even its drive and name fit: cut by letters, in the middle, within the room.
         let cut = shown_path(r"C:\A very long folder name indeed", &[], 14.0, measure);
         assert!(measure(&cut) <= 14.0 && cut.starts_with("C:") && cut.ends_with("ed") && cut.contains('…'), "{cut}");
+    }
+
+    /// A folder on macOS or Linux is shown as it is written there: from the root "/",
+    /// its folders parted by "/", never Windows' backslash and never without its start.
+    #[test]
+    fn a_path_from_the_root_keeps_its_slashes() {
+        let measure = |s: &str| s.chars().count() as f32;
+        assert_eq!(shown_path("/home/someone/Music", &[], 40.0, measure), "/home/someone/Music");
+        let long = "/home/someone/Documents/Collection/Sorted/Music";
+        assert_eq!(shown_path(long, &[], 26.0, measure), "/…/Collection/Sorted/Music");
+        assert_eq!(shown_path(long, &[], 15.0, measure), "/…/Sorted/Music");
+        assert_eq!(shown_path(long, &[], 9.0, measure), "/…/Music");
+        // Two of one name: where they part stays, as on Windows.
+        let (old, new) = ("/home/someone/Archive/Old/Collection/Sorted/Music", "/home/someone/Archive/New/Collection/Sorted/Music");
+        assert_eq!(shown_path(old, &[new], 24.0, measure), "/…/Old/…/Sorted/Music");
+        assert_eq!(shown_path(new, &[old], 24.0, measure), "/…/New/…/Sorted/Music");
+        // A "\" in a name there is a letter like any other, not where folders part.
+        assert_eq!(shown_path("/home/someone/Documents/Collection/AC\\DC", &[], 12.0, measure), "/…/AC\\DC");
+        assert_eq!(path_parts("/"), ("/".to_owned(), vec![]));
+    }
+
+    /// The folders the scan passes over get no watch (Linux): nothing is heard from
+    /// inside a `.git`, and the folders beside it are heard as before.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn folders_the_scan_passes_over_are_not_watched() {
+        let root = crate::store::test_run().join("watch-hidden");
+        let _ = std::fs::remove_dir_all(&root);
+        for dir in [".git/objects", "node_modules/x", "Album/Disc 1", "kept-out"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0);
+        assert!(watch_tree(fd, &root, &[root.join("kept-out")]));
+        // How many changes are heard after `file` is made.
+        let heard = |file: &str| {
+            std::fs::write(root.join(file), b"x").unwrap();
+            let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut ready, 1, 300) } <= 0 {
+                return 0;
+            }
+            let mut buf = [0u8; 4096];
+            unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+        };
+        assert_eq!(heard(".git/objects/pack"), 0, "a change inside .git was heard");
+        assert_eq!(heard(".git/HEAD"), 0, "a change in .git was heard");
+        assert_eq!(heard("node_modules/x/song.mp3"), 0, "a change inside node_modules was heard");
+        assert_eq!(heard("kept-out/song.mp3"), 0, "a change in a folder kept out was heard");
+        assert!(heard("Album/Disc 1/song.mp3") > 0, "a change in a music folder was not heard");
+        assert!(heard("song.mp3") > 0, "a change in the folder itself was not heard");
+        unsafe { libc::close(fd) };
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Out of watches is not for good (Linux): a tree only partly watched is tried
+    /// again when a folder changes and every `WATCH_AGAIN` quiet seconds, where before
+    /// it was never tried again; one watched whole only when a folder may be new.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_tree_partly_watched_is_tried_again() {
+        assert!(watch_again(false, true, 0), "a new folder is not watched once the watches ran out");
+        assert!(watch_again(false, false, WATCH_AGAIN) && !watch_again(false, false, WATCH_AGAIN - 1));
+        assert!(watch_again(true, true, 0));
+        assert!(!watch_again(true, false, 0) && !watch_again(true, false, WATCH_AGAIN * 10));
+    }
+
+    /// A file or folder whose name is not text (Linux lets a name be any bytes) is
+    /// passed over: kept as text it would name no file, a song that never plays.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_name_that_is_not_text_is_passed_over() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = crate::store::test_run().join("scan-not-text");
+        let _ = std::fs::remove_dir_all(&root);
+        let odd = |name: &[u8]| std::ffi::OsStr::from_bytes(name).to_owned();
+        std::fs::create_dir_all(root.join(odd(b"caf\xe9"))).unwrap();
+        std::fs::write(root.join("song.mp3"), b"x").unwrap();
+        std::fs::write(root.join(odd(b"chanson \xe9t\xe9.mp3")), b"x").unwrap();
+        std::fs::write(root.join(odd(b"caf\xe9")).join("inside.mp3"), b"x").unwrap();
+        let mut found = Vec::new();
+        files_under(&root, &[], &mut |p, _, _| found.push(p));
+        assert_eq!(found, vec![root.join("song.mp3")]);
+        // (Every path the scan hands on is the very one on disk, as text.)
+        assert!(found.iter().all(|p| p.to_str().is_some_and(|s| Path::new(s).is_file())));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
