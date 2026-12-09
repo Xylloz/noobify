@@ -1694,6 +1694,13 @@ impl Deck {
         self.out.shared.decks.locked().last_faded == self.id
     }
 
+    /// Whether the next song is armed to take over from this one, still the one playing
+    /// (see `Decks::claim`): the player has moved on to the next already.
+    pub fn superseded(&self) -> bool {
+        let decks = self.out.shared.decks.locked();
+        decks.primary_id == self.id && decks.pending.is_some()
+    }
+
     /// Drops what is queued, so a seek or skip is heard at once (the deck fading out
     /// under this one too). (The silence until the sound from there comes is not the
     /// sound breaking up.)
@@ -1763,6 +1770,13 @@ impl Deck {
     /// them over since (it plays no more).
     pub fn reopen(&mut self, volume: &Arc<AtomicU32>) -> Result<bool, String> {
         let mut mixer = self.lane.mixer().locked();
+        // The next song was armed to take over from this one (see `Decks::claim`): the
+        // queue has moved on to it, so the new speakers are its own, never this one's.
+        // (Asked while the speakers are held: whichever of the two asks first, it is
+        // the next that plays on, and this one is over, as one fading out is.)
+        if self.superseded() {
+            return Ok(false);
+        }
         let out = match mixer.upgrade().filter(|out| !out.broken()) {
             Some(out) if Arc::ptr_eq(&out, &self.out) => out,
             // Opened again by another deck since: this plays on through them, unless
@@ -2837,6 +2851,64 @@ mod tests {
         assert!(d.pending.is_none() && d.primary_id == 2 && d.primary.len() == 8_000);
         drop(d);
         let _ = rate;
+    }
+
+    /// The speakers go away while the next song is armed to take over (the queue moved on
+    /// to it already, see `player::Engine::crossfade_begin`): whichever of the two asks
+    /// for the new ones first, the next song gets them, and the one it was to take over
+    /// from never does (it played on alone, unheard of by the player, the next silent
+    /// for good). With no song armed (the next let go of), the one playing plays on.
+    #[test]
+    fn pending_deck_device_switch_does_not_let_superseded_deck_steal_reopen() {
+        let volume = Arc::new(AtomicU32::new(1f32.to_bits()));
+        let spec = || Some(TransitionSpec::of(TransitionMode::BassSwap, 4_000).starting_at(Some(60_000)));
+        let on = |out: &Arc<Output>, id: u64, fade: Option<TransitionSpec>| {
+            let mut d = deck(out, id, fade);
+            d.lane = Lane::Preview;
+            d
+        };
+        // (The new speakers, found open: no device is opened by a test.)
+        let fresh = || {
+            let new = speakers();
+            *PREVIEW_MIXER.locked() = Arc::downgrade(&new);
+            new
+        };
+        for a_first in [true, false] {
+            let old = speakers();
+            let mut a = on(&old, 1, None);
+            a.origin(1_000);
+            assert!(a.write(&level(4_000, 0.3), || true));
+            let mut b = on(&old, 2, spec());
+            assert!(b.write(&level(4_000, 0.4), || true));
+            assert!(old.shared.decks.locked().pending.is_some() && old.shared.decks.locked().primary_id == 1, "not armed");
+            old.shared.broken.store(true, Ordering::Relaxed);
+            let new = fresh();
+            assert!(a.broken() && b.broken() && !a.faded() && !b.faded() && a.superseded() && !b.superseded());
+            if a_first {
+                assert_eq!(a.reopen(&volume), Ok(false), "the song taken over from took the new speakers");
+                assert_eq!(new.shared.decks.locked().primary_id, 0);
+            }
+            assert_eq!(b.reopen(&volume), Ok(true), "the next song didn't get the new speakers");
+            assert_eq!(new.shared.decks.locked().primary_id, 2);
+            assert_eq!(a.reopen(&volume), Ok(false), "the song taken over from took the new speakers back");
+            assert_eq!(new.shared.decks.locked().primary_id, 2);
+            assert!(!b.gone() && b.write(&level(100, 0.4), || true), "the next song doesn't play on the new speakers");
+            drop((a, b));
+        }
+        // The next song let go of (skipped) before the speakers went: the one playing is
+        // taken over from by none, and plays on through the new ones.
+        let old = speakers();
+        let mut a = on(&old, 1, None);
+        a.origin(1_000);
+        assert!(a.write(&level(4_000, 0.3), || true));
+        drop(on(&old, 2, spec()));
+        old.shared.broken.store(true, Ordering::Relaxed);
+        let new = fresh();
+        assert!(!a.superseded());
+        assert_eq!(a.reopen(&volume), Ok(true));
+        assert_eq!(new.shared.decks.locked().primary_id, 1);
+        drop(a);
+        *PREVIEW_MIXER.locked() = std::sync::Weak::new();
     }
 
     /// A kick drum's thump, as a test hears it: a smooth bump `0.6` high, 33 frames wide.

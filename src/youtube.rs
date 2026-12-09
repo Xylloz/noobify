@@ -6557,8 +6557,12 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
                     break None;
                 }
                 // The speakers changed (unplugged, or another device chosen): open
-                // the new ones and carry on from the same spot at their rate.
+                // the new ones and carry on from the same spot at their rate. Another
+                // song having them (the next, armed to take over from this one, or one
+                // started since): this one is over, and says so, as one faded out does,
+                // so the player lets go of it (never left waiting on a song gone quiet).
                 if !out.reopen(volume)? {
+                    on(Event::Ended);
                     break None;
                 }
                 dry_told = out.dry_ms();
