@@ -715,6 +715,16 @@ impl Resampler {
         out
     }
 
+    /// Its speed for this frame so that, `left` frames on (this one among them), it is
+    /// on a frame of the queue, where it is handed back to be read frame for frame (see
+    /// `left`): eased there over its last frames, by under half a frame in all, rather
+    /// than set on the nearest frame at the hand-back (a step of up to half a frame in
+    /// where the song is: a tick, on anything bright).
+    fn landing(&self, left: u64) -> f64 {
+        let off = if self.frac < 0.5 { -self.frac } else { 1.0 - self.frac };
+        1.0 + off / left.max(1) as f64
+    }
+
     /// The frames it has read and not yet passed, from the nearest to where it is: read
     /// from as they are, before the queue, as it plays at its own speed again.
     fn left(&self) -> ([[f32; 2]; 3], u8) {
@@ -764,6 +774,10 @@ struct Pending {
 /// Frames of sound let go of at once (a skip, a seek) that still play, fading out,
 /// and frames of the sound after a cut that fade in: about 5 ms, so a cut never clicks.
 const RAMP: usize = 256;
+
+/// The last frames of a tempo glide, over which the song coming is eased onto a frame
+/// of its own (see `Resampler::landing`): about 5 ms.
+const GLIDE_LANDING: u64 = 256;
 
 /// The song giving way in a crossfade: what it still has queued, and how far through
 /// its fade it is.
@@ -1071,7 +1085,13 @@ impl Decks {
             (Some(g), _) => {
                 let rate = g.rate_b();
                 let queue = &mut self.primary;
-                g.b.get_or_insert_with(|| Resampler::primed(queue, primary)).next(rate, queue, primary)
+                let b = g.b.get_or_insert_with(|| Resampler::primed(queue, primary));
+                // (Its speed is its own by now, all but: eased onto a frame for the end.)
+                let rate = match self.primary_fade {
+                    Some((pos, total, _)) if total - pos <= GLIDE_LANDING => b.landing(total - pos),
+                    _ => rate,
+                };
+                b.next(rate, queue, primary)
             }
             (None, 0) => primary.frame(&mut self.primary),
             (None, n) => {
@@ -3200,6 +3220,40 @@ mod tests {
         for w in after.windows(2) {
             assert!((w[1] - w[0] - 1.0).abs() < 0.2 && (w[1] - w[1].round()).abs() < 0.2, "not frame for frame after the glide: {w:?}");
         }
+    }
+
+    /// As a tempo glide ends and the next song is read frame for frame again, where it
+    /// is in its sound never steps (by up to half a frame, set on the nearest: a tick):
+    /// through the hand-back a bright tone bends no more than it does anywhere.
+    #[test]
+    fn tempo_glide_handoff_has_no_half_sample_click() {
+        let rate = 48_000u32;
+        let mut worst = (0.0f64, 0.0, 0);
+        for r in [0.94f32, 0.953, 0.97, 1.02, 1.047, 1.06] {
+            for ms in [1_000u32, 1_337, 2_000] {
+                let blend = Blend::of(TransitionSpec::of(TransitionMode::Fade, ms).glide(Some(r)), rate);
+                let total = blend.frames as usize;
+                let mut decks = Decks::new();
+                let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+                decks.claim(1, None);
+                decks.ramp = RAMP;
+                // (The song going silent: only the one coming is heard.)
+                decks.primary.extend(level(total + rate as usize, 0.0));
+                decks.claim(2, Some(blend));
+                decks.primary.extend(sine(ms as f32 / 1000.0 + 1.0, 3_000.0, rate, 0.5));
+                let heard: Vec<f64> = (0..total + 4_800).map(|_| decks.frame(&mut pa, &mut pb).0 as f64).collect();
+                assert!(decks.glide.is_none() && decks.primary_fade.is_none() && decks.carry_n == 0);
+                let bend = |x: &[f64]| x.windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0, f64::max);
+                // (At its own speed, well after: as much as the tone itself bends.)
+                let smooth = bend(&heard[total + 2_400..]);
+                let across = bend(&heard[total - 64..total + 64]);
+                assert!(smooth > 0.01, "nothing heard");
+                if across / smooth > worst.0 {
+                    worst = (across / smooth, r, ms);
+                }
+            }
+        }
+        assert!(worst.0 <= 1.15, "gliding at {} over {} ms: {:.3} times a smooth tone's bend at the hand-back", worst.1, worst.2, worst.0);
     }
 
     /// The glide's length: none for no glide, and the next song's own sound stretched
