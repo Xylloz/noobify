@@ -2097,7 +2097,10 @@ impl App {
                     let has_songs = !self.page.tracks.is_empty();
                     if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading) {
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        // The buttons wrap onto a second row rather than run past the
+                        // page's edge (which widened the page, and pushed the list's
+                        // last columns off it); see `actions_row`.
+                        actions_row(ui, page_right, if has_songs { 38.0 } else { 28.0 }, |ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             if has_songs && play_button(ui, "Play") {
                                 act = Some(Act::Play(shown.first().copied().unwrap_or(0)));
@@ -2163,6 +2166,11 @@ impl App {
                                 // (Its id is the page visit's own: a popover left open on
                                 // another page is never this one's.)
                                 let visit = self.visit;
+                                // (Its id's scope takes the rest of the row, and can't
+                                // wrap by itself: it starts the next row if it must.)
+                                if ui.available_size_before_wrap().x < chip_w(ui, "Share") {
+                                    ui.end_row();
+                                }
                                 let share = ui.push_id(share_button_salt(visit), |ui| chip_response(ui, "Share", false)).inner.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if share.clicked() {
                                     let list = crate::share::list_share(self.page.title.trim_matches('"'), &self.page.tracks, self.share_mix().as_ref());
@@ -2342,11 +2350,15 @@ impl App {
                             // and how many there are with the check for changes beside
                             // the count it changes. (What can be done with the list is
                             // on the left, the most used first.)
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let counted = if view.only.any() { format!("{} of {n} songs", shown.len()) } else { format!("{n} song{}", if n == 1 { "" } else { "s" }) };
+                            let counted_w = if artist.is_none() { ui.painter().layout_no_wrap(counted.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 } else { 0.0 };
+                            // (Beside the buttons where all of it fits there, else on
+                            // a row of its own under them: see `list_tools`.)
+                            list_tools(ui, list_tools_w(n, spotify_list, counted_w), |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                // Only what fits beside the buttons: the filter narrows,
+                                // Only what fits in the room it has: the filter narrows,
                                 // then the sort and the filter's chips, the check and the
-                                // count go, never over them.
+                                // count go, never over the buttons.
                                 // (The sort's words, then the filter's icon. Short of room
                                 // for the words beside the filter box, the sort is an icon.)
                                 let room = ui.available_width();
@@ -2380,7 +2392,7 @@ impl App {
                                     }
                                     act = self.nav.clone().map(Act::Reload);
                                 }
-                                let words = if view.only.any() { format!("{} of {n} songs", shown.len()) } else { format!("{n} song{}", if n == 1 { "" } else { "s" }) };
+                                let words = counted;
                                 let fits = ui.painter().layout_no_wrap(words.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 <= ui.available_width();
                                 // (None counted while they are still on their way.)
                                 if artist.is_none() && fits && (has_songs || !self.loading) {
@@ -8394,6 +8406,45 @@ fn sort_control_w(ui: &Ui, view: &crate::arrange::View, words: bool) -> f32 {
     ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), pal().dim).size().x + 16.0
 }
 
+/// A page's row of buttons under its title, wrapping onto more rows inside the page
+/// (`right`: its right edge) where they don't all fit on one. `tall`: its first row's
+/// height. A plain row ran past the edge instead, and whatever is wider than the page
+/// widens it: the list under the row then lost its last columns off the window.
+fn actions_row(ui: &mut Ui, right: f32, tall: f32, add: impl FnOnce(&mut Ui)) -> Rect {
+    let width = (right - ui.cursor().left()).max(0.0);
+    ui.allocate_ui_with_layout(vec2(width, tall), Layout::left_to_right(Align::Center).with_main_wrap(true), add).response.rect
+}
+
+/// What a list's row says about the list itself (the filter box, the sort, the filter's
+/// chips, the check for changes and the count), at the right of an `actions_row`:
+/// beside its buttons when all of it fits in what the last row has left (`need`: its
+/// width at its narrowest, see `list_tools_w`), else on a row of its own under them,
+/// as wide as the page. Never squeezed out by the buttons, as it was on one row.
+fn list_tools(ui: &mut Ui, need: f32, add: impl FnOnce(&mut Ui)) -> Rect {
+    let (left, whole) = (ui.available_size_before_wrap().x, ui.max_rect().width());
+    let width = if list_tools_beside(left, need) { left.max(0.0) } else { whole };
+    ui.allocate_ui_with_layout(vec2(width, 28.0), Layout::right_to_left(Align::Center), add).response.rect
+}
+
+/// Whether `list_tools` goes beside the buttons: when the row has `need` left.
+fn list_tools_beside(left: f32, need: f32) -> bool {
+    left >= need
+}
+
+/// The room `list_tools` takes at its narrowest with everything in it, for a list of
+/// `songs`: the filter box at its least (a list of more than 15), the sort as an icon
+/// and the chips' icon (more than one song), the check for changes (`asks_spotify`)
+/// and the count (`counted_w` wide), 10 between each.
+fn list_tools_w(songs: usize, asks_spotify: bool, counted_w: f32) -> f32 {
+    let parts = [if songs > 15 { 150.0 } else { 0.0 }, if songs > 1 { 24.0 + 10.0 + 24.0 } else { 0.0 }, if asks_spotify { 30.0 } else { 0.0 }, counted_w];
+    parts.iter().filter(|w| **w > 0.0).map(|w| w + 10.0).sum::<f32>() - if parts.iter().any(|w| *w > 0.0) { 10.0 } else { 0.0 }
+}
+
+/// How wide a chip saying `label` is (see `chip_response`).
+fn chip_w(ui: &Ui, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.0), pal().text).size().x + 18.0
+}
+
 /// Whether a page has its row of buttons under its title: any list with songs in it,
 /// and, empty, a playlist of the library's (its menu renames it, changes its cover,
 /// pins and deletes it) or a list Spotify is asked about (the check for changes).
@@ -13481,6 +13532,62 @@ mod mix_mode_tests {
 mod playlist_header_tests {
     use super::*;
 
+    /// A playlist's row of buttons never runs past the page's edge, however many it
+    /// has (Continue export and Export folder among them) and however narrow the
+    /// page: it wraps. The filter, sort, chips, check and count are beside the buttons
+    /// while they fit there, else on a row of their own under them, whole: on one row
+    /// they were squeezed out at 1280 and 1440 wide, and the overflow widened the
+    /// page, pushing the list's last columns off the window.
+    #[test]
+    fn the_playlist_header_wraps_inside_the_page() {
+        let labels = ["Download", "Mix", "Save to library", "Share", "Continue export", "Export folder"];
+        // (A long Spotify playlist: the filter box, sort, chips, check and "1234 songs".)
+        let need = list_tools_w(1234, true, 80.0);
+        assert_eq!(need, 150.0 + 10.0 + 58.0 + 10.0 + 30.0 + 10.0 + 80.0);
+        assert_eq!(list_tools_w(1, false, 0.0), 0.0);
+        assert_eq!(list_tools_w(12, false, 60.0), 58.0 + 10.0 + 60.0);
+        assert!(list_tools_beside(need, need) && !list_tools_beside(need - 1.0, need));
+        let mut beside_at = Vec::new();
+        for width in [330.0_f32, 380.0, 460.0, 560.0, 700.0, 900.0, 1400.0] {
+            let ctx = egui::Context::default();
+            let (mut row, mut tools, mut right) = (Rect::NOTHING, Rect::NOTHING, 0.0);
+            let mut buttons: Vec<Rect> = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(2000.0, 600.0))), ..Default::default() }, |ui| {
+                right = ui.cursor().left() + width;
+                row = actions_row(ui, right, 38.0, |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    buttons.push(ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click()).0);
+                    for label in labels {
+                        buttons.push(chip_response(ui, label, false).rect);
+                    }
+                    buttons.push(round_more(ui, "page-more", "More").rect);
+                    tools = list_tools(ui, need, |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        // (As the row draws them: all of it, at its narrowest.)
+                        for w in [150.0, 24.0, 24.0, 30.0, 80.0] {
+                            ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            assert!(row.right() <= right + 0.5, "width={width}: the row runs {} past the page", row.right() - right);
+            for (i, b) in buttons.iter().enumerate() {
+                assert!(b.right() <= right + 0.5 && b.left() >= row.left() - 0.5, "width={width}: button {i} is off the page: {b:?}");
+                assert!(buttons[..i].iter().all(|a| !a.shrink(0.5).intersects(b.shrink(0.5))), "width={width}: button {i} is over another");
+            }
+            // All of the list's tools, inside the page and over no button.
+            assert!(tools.right() <= right + 0.5 && tools.left() >= row.left() - 0.5, "width={width}: tools off the page: {tools:?}");
+            assert!(tools.width() >= need - 0.5, "width={width}: tools squeezed to {}", tools.width());
+            assert!(buttons.iter().all(|b| !b.shrink(0.5).intersects(tools.shrink(0.5))), "width={width}: tools over a button");
+            let last = buttons.last().unwrap();
+            beside_at.push((width, tools.top() < last.bottom() && tools.bottom() > last.top()));
+        }
+        // On a row of their own on a narrow page, beside the buttons on a wide one.
+        assert_eq!(beside_at.first().map(|b| b.1), Some(false), "{beside_at:?}");
+        assert_eq!(beside_at.last().map(|b| b.1), Some(true), "{beside_at:?}");
+    }
+
     /// An emptied playlist keeps its row of buttons: its menu (rename, cover, pin,
     /// delete) and the check for changes were out of reach without it. Only what needs
     /// songs is left out of it.
@@ -13496,6 +13603,7 @@ mod playlist_header_tests {
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
         assert!(code.contains("if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading) {"));
         assert!(!code.contains("if !self.page.tracks.is_empty() {\n                        ui.add_space(6.0);\n                        ui.horizontal(|ui| {"), "the row is no longer only for a list with songs");
+        assert!(code.contains("actions_row(ui, page_right, if has_songs { 38.0 } else { 28.0 }, |ui| {") && code.contains("list_tools(ui, list_tools_w(n, spotify_list, counted_w), |ui| {"));
         // What plays, keeps or shares the songs is there only with some.
         for needs_songs in ["if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
             assert!(code.contains(needs_songs), "{needs_songs}");
