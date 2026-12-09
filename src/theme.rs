@@ -61,7 +61,39 @@ pub fn lit_tiles(k: f32) {
 /// not shown.
 pub fn tile_fill(p: &Palette) -> Color32 {
     let k = f32::from_bits(LIT.load(Ordering::Relaxed));
-    if k <= 0.0 { p.tile } else { p.tile.lerp_to_gamma(lit_tile_now(p), k) }
+    let own = floor_tile_now(p);
+    if k <= 0.0 { own } else { own.lerp_to_gamma(lit_tile_now(p), k) }
+}
+
+/// The theme's tile over what is behind it now, as solid as its words need there
+/// (see `Palette::floor_tile`): `tile` itself wherever they read on it already, which
+/// is every theme over a dark picture or none. Worked out once per palette and ground.
+fn floor_tile_now(p: &Palette) -> Color32 {
+    static KEPT: RwLock<Option<(Palette, [Color32; 3], Color32)>> = RwLock::new(None);
+    let grounds = floor_grounds(p);
+    if let Some((kp, kg, tile)) = *KEPT.read().unwrap()
+        && kp == *p
+        && kg == grounds
+    {
+        return tile;
+    }
+    let tile = p.floor_tile(&grounds);
+    *KEPT.write().unwrap() = Some((*p, grounds, tile));
+    tile
+}
+
+/// What the tiles of `p` lie over now, at its plainest, darkest and brightest: its
+/// background, or its picture and the darkest and brightest parts of that (words can
+/// lie over any part); for a theme seen through (Clear), its tint over a black and
+/// over a white window, since what is behind the window can be anything.
+fn floor_grounds(p: &Palette) -> [Color32; 3] {
+    if p.base.a() < 255 {
+        let (dark, bright) = (over(p.base, Color32::BLACK), over(p.base, Color32::WHITE));
+        return [dark, dark, bright];
+    }
+    let plain = behind_tiles(p);
+    let (dark, bright) = EXTREMES.read().unwrap().unwrap_or((plain, plain));
+    [plain, dark, bright]
 }
 
 /// How strongly the visualiser across the app is drawn behind the pages, as an
@@ -76,13 +108,15 @@ static ANY_GROUND: AtomicBool = AtomicBool::new(true);
 /// The lit tile for `p` now, over what is behind its tiles (any ground, where that
 /// can be anything): worked out once per palette and ground.
 fn lit_tile_now(p: &Palette) -> Color32 {
-    static KEPT: RwLock<Option<(Palette, bool, Color32, Color32)>> = RwLock::new(None);
+    static KEPT: RwLock<Option<(Palette, bool, Color32, [Color32; 3], Color32)>> = RwLock::new(None);
     let any = ANY_GROUND.load(Ordering::Relaxed);
     let ground = behind_tiles(p);
-    if let Some((kp, ka, kg, tile)) = *KEPT.read().unwrap()
+    let floor = floor_grounds(p);
+    if let Some((kp, ka, kg, kf, tile)) = *KEPT.read().unwrap()
         && kp == *p
         && ka == any
         && kg == ground
+        && kf == floor
     {
         return tile;
     }
@@ -90,8 +124,12 @@ fn lit_tile_now(p: &Palette) -> Color32 {
     if any {
         grounds.extend(any_grounds(p));
     }
-    let tile = p.wide_tile(&grounds, WIDE_STRENGTH);
-    *KEPT.write().unwrap() = Some((*p, any, ground, tile));
+    // Over the tile as it is drawn without the visualiser (see `floor_tile_now`): a
+    // theme whose lit tile is its tile is never less solid lit than not.
+    let own = floor_tile_now(p);
+    let floored = Palette { tile: own, lit_tile: if p.lit_tile == p.tile { own } else { p.lit_tile }, ..*p };
+    let tile = floored.wide_tile(&grounds, WIDE_STRENGTH);
+    *KEPT.write().unwrap() = Some((*p, any, ground, floor, tile));
     tile
 }
 
@@ -369,9 +407,12 @@ const EMBER: Palette = Palette { bg: c(15, 10, 8), base: c(15, 10, 8), tile: rgb
 
 /// How frosted Clear's glass is, over the blur Windows gives it: how much dark tint
 /// (out of 255) lies over the whole window, and then over each tile on top of that.
-/// More reads more easily over a bright window behind; less is clearer.
+/// More reads more easily over a bright window behind; less is clearer. The tile's
+/// is the least that keeps its words, quiet words and accent at 4.5:1 over a white
+/// window (see `Palette::floor_tile`; at 120 the quiet words were 3.17:1 there and
+/// the accent 2.67:1), since what is behind the window can't be known.
 const CLEAR_WINDOW_TINT: u8 = 64;
-const CLEAR_TILE_TINT: u8 = 120;
+const CLEAR_TILE_TINT: u8 = 169;
 /// Clear: Windows' frosted glass under a light dark tint, so what is behind noobify
 /// shows through. Its text is brighter than the other dark themes' to stay readable
 /// over whatever that is; its edges and pointed-at rows are light laid on the glass.
@@ -410,6 +451,40 @@ impl Palette {
         let reads = |tile: Color32| grounds.iter().all(|&ground| self.reads_over(tile, ground, strength));
         if reads(self.lit_tile) {
             return self.lit_tile;
+        }
+        let (mut low, mut high) = (a, 255u8);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if reads(fill(mid)) { high = mid } else { low = mid }
+        }
+        fill(high)
+    }
+
+    /// The theme's tile over any of `grounds` (what is behind the tiles), with no
+    /// visualiser behind it: `tile`, made more solid where it must be for the words,
+    /// the quiet words and the accent on it to keep 4.5:1, and by no more than that.
+    /// The same tile, its colour kept, only less see-through: over a dark ground
+    /// (where they read already) it is `tile` exactly. A colour that could not read
+    /// even on a solid tile asks nothing of it.
+    ///
+    /// (Half see-through over a bright wallpaper, a tile was mid grey: the quiet
+    /// words 2.11:1 and the accent 1.52:1 on it.)
+    pub fn floor_tile(&self, grounds: &[Color32]) -> Color32 {
+        let [r, g, b, a] = self.tile.to_srgba_unmultiplied();
+        if a == 255 {
+            return self.tile;
+        }
+        let fill = |alpha: u8| Color32::from_rgba_unmultiplied(r, g, b, alpha);
+        let solid = Color32::from_rgb(r, g, b);
+        let inks = [self.text, self.dim, self.accent].map(|c| (contrast(c, solid) >= TEXT_CONTRAST).then_some(c));
+        let reads = |tile: Color32| {
+            grounds.iter().all(|ground| {
+                let under = over(tile, Color32::from_rgb(ground.r(), ground.g(), ground.b()));
+                inks.iter().flatten().all(|c| contrast(*c, under) >= TEXT_CONTRAST)
+            })
+        };
+        if reads(self.tile) {
+            return self.tile;
         }
         let (mut low, mut high) = (a, 255u8);
         while high - low > 1 {
@@ -749,6 +824,8 @@ impl VizInk {
 /// The average colours of the theme's backdrop picture and of the playing song's
 /// cover backdrop, while there are those (see `note_backdrop`).
 static PICTURE: RwLock<Option<Color32>> = RwLock::new(None);
+/// The darkest and brightest parts of the theme's backdrop picture (see `extremes`).
+static EXTREMES: RwLock<Option<(Color32, Color32)>> = RwLock::new(None);
 static COVER: RwLock<Option<Color32>> = RwLock::new(None);
 
 /// A picture's average colour (averaged as light is, then back to sRGB).
@@ -780,9 +857,11 @@ pub fn extremes(img: &ColorImage) -> Option<(Color32, Color32)> {
     Some((solid(dark), solid(bright)))
 }
 
-/// Notes the theme's backdrop picture (None for a theme without one), for `viz_ground`.
+/// Notes the theme's backdrop picture (None for a theme without one), for `viz_ground`
+/// and for how solid the tiles over it must be (see `floor_tile_now`).
 pub fn note_backdrop(img: Option<&ColorImage>) {
     *PICTURE.write().unwrap() = img.and_then(average);
+    *EXTREMES.write().unwrap() = img.and_then(extremes);
 }
 
 /// Notes the playing song's cover backdrop (None once there is none).

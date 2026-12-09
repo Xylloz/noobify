@@ -5,11 +5,25 @@
 use super::*;
 
 /// One theme as it can be on screen: its name, its colours, and what its tiles lie
-/// over (the average of its backdrop, and the darkest and brightest parts of it).
+/// over: first what stands for it all (the background, or the average of its
+/// picture: `behind_tiles`), then the darkest and brightest parts of it.
 pub(super) struct Shown {
     pub name: String,
     pub p: Palette,
     pub grounds: Vec<Color32>,
+}
+
+impl Shown {
+    /// The theme as the pages draw on it now (see `pal_now`): its tile as solid as
+    /// it is over these grounds, and what stands for what is behind it.
+    pub fn now(&self) -> (Palette, [Color32; 1]) {
+        (Palette { tile: self.p.floor_tile(&self.grounds), ..self.p }, [self.grounds[0]])
+    }
+
+    /// Whether to print this one's figures (one Desktop stands for the spread).
+    pub fn told(&self) -> bool {
+        !self.name.starts_with("Desktop ") || self.name.starts_with("Desktop neutral")
+    }
 }
 
 /// A picture's backdrop as `backdrop_of` dims it, for one flat colour of picture.
@@ -18,9 +32,10 @@ fn dimmed(c: Color32, p: &Palette) -> Color32 {
     Color32::from_rgb(f(c.r(), p.bg.r()), f(c.g(), p.bg.g()), f(c.b(), p.bg.b()))
 }
 
-/// Every built-in theme: the written-out ones over their background (and glow),
-/// Skyline over its picture, Clear over a black and a white window, and Desktop as
-/// a spread of wallpapers picks its colours, over dark, mid and white wallpapers.
+/// Every built-in theme: the written-out ones over their background or glow,
+/// Skyline over its picture, Clear over its stand-in and a black and a white window,
+/// and Desktop as a spread of wallpapers picks its colours, each over a black, a mid
+/// and a white wallpaper.
 pub(super) fn shown() -> Vec<Shown> {
     let mut out = Vec::new();
     for t in &THEMES {
@@ -30,7 +45,7 @@ pub(super) fn shown() -> Vec<Shown> {
                 let p = t.palette.unwrap();
                 let glow = glow(p);
                 let (dark, bright) = extremes(&glow).unwrap();
-                out.push(Shown { name: t.name.into(), p, grounds: vec![p.bg, average(&glow).unwrap(), dark, bright] });
+                out.push(Shown { name: t.name.into(), p, grounds: vec![average(&glow).unwrap(), dark, bright] });
             }
             Ground::Image(bytes) => {
                 let rice = from_picture(image::load_from_memory(bytes).unwrap().to_rgb8());
@@ -51,8 +66,9 @@ pub(super) fn shown() -> Vec<Shown> {
                     }
                 }
                 for (name, p) in palettes {
-                    let grounds = [Color32::BLACK, Color32::from_gray(128), Color32::WHITE].map(|c| dimmed(c, &p)).to_vec();
-                    out.push(Shown { name: format!("{} {name}", t.name), p, grounds });
+                    for (paper, c) in [("black", Color32::BLACK), ("mid", Color32::from_gray(128)), ("white", Color32::WHITE)] {
+                        out.push(Shown { name: format!("{} {name} over a {paper} wallpaper", t.name), p, grounds: vec![dimmed(c, &p)] });
+                    }
                 }
             }
         }
@@ -84,7 +100,9 @@ fn what_is_drawn_on_the_accent_reads_in_every_theme() {
     for s in shown() {
         let ink = s.p.on_accent();
         let got = contrast(ink, s.p.accent);
-        eprintln!("{}: on accent {:?} -> {:?} {got:.2}:1 (white was {:.2}:1)", s.name, s.p.accent, ink, contrast(Color32::WHITE, s.p.accent));
+        if s.told() {
+            eprintln!("{}: on accent {:?} -> {:?} {got:.2}:1 (white was {:.2}:1)", s.name, s.p.accent, ink, contrast(Color32::WHITE, s.p.accent));
+        }
         assert!(got >= TEXT_CONTRAST, "{}: {ink:?} on the accent {:?} is {got:.2}:1", s.name, s.p.accent);
     }
     // The background colour wherever it reads, as a lit chip has it.
@@ -113,19 +131,14 @@ fn where_a_song_is_from_reads_on_tiles_rows_and_popups_in_every_theme() {
     }
     assert!(contrast(SPOTIFY, light.bg) < 1.7);
     for s in shown() {
-        for (name, own) in PLACES.into_iter().chain([("Catalogue", s.p.accent), ("Release", s.p.accent)]) {
-            // (A see-through tile over a bright picture is too light for any colour:
-            // that is the tile's to mend, not the colour's.)
-            let grounds: Vec<Color32> = s.grounds.iter().copied().filter(|g| contrast(s.p.dim, over(s.p.tile, *g)) >= TEXT_CONTRAST).collect();
-            let drawn = s.p.place_colour(name, &grounds);
+        let (p, plain) = s.now();
+        for (name, own) in PLACES.into_iter().chain([("Catalogue", p.accent), ("Release", p.accent)]) {
+            let drawn = p.place_colour(name, &plain);
             // On each surface it is drawn on: tiles, pointed-at rows, popups.
-            for ground in &grounds {
-                for on in s.p.surfaces(*ground) {
-                    assert!(contrast(drawn, on) >= TEXT_CONTRAST - 0.01, "{}: {name} {drawn:?} on {on:?} is {:.2}:1", s.name, contrast(drawn, on));
-                }
-            }
-            if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
-                eprintln!("{}: {name} {own:?} {:.2}:1 -> {drawn:?} {:.2}:1 (hardest surface)", s.name, contrast(own, s.p.hardest(&s.grounds[..1])), contrast(drawn, s.p.hardest(&s.grounds[..1])));
+            let got = least_on(&p, drawn, &plain);
+            assert!(got >= TEXT_CONTRAST - 0.01, "{}: {name} {drawn:?} is {got:.2}:1", s.name);
+            if s.told() {
+                eprintln!("{}: {name} {own:?} {:.2}:1 -> {drawn:?} {got:.2}:1 at worst", s.name, least_on(&p, own, &plain));
             }
             // Still the place's colour: its hue kept, and not washed to grey.
             if name != "Local" {
@@ -150,12 +163,13 @@ fn the_search_cards_edges_and_washes_show_in_every_theme() {
     let light = written("Light");
     assert!(contrast(over(Color32::from_white_alpha(20), light.hover), light.hover) < 1.05);
     for s in shown() {
-        let card = over(s.p.hover, over(s.p.tile, s.grounds[0]));
+        let (p, plain) = s.now();
+        let card = p.surfaces(plain[0])[1];
         // The card's edge, the ring round its picture and its pill are the theme's
         // own edge colour: told from the card in every theme.
-        let edge = over(s.p.card_edge(s.grounds[0]), card);
-        if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
-            eprintln!("{}: card edge {:.2}:1 (white at 20 was {:.2}:1, the edge colour {:.2}:1)", s.name, contrast(edge, card), contrast(over(Color32::from_white_alpha(20), card), card), contrast(over(s.p.border, card), card));
+        let edge = over(p.card_edge(plain[0]), card);
+        if s.told() {
+            eprintln!("{}: card edge {:.2}:1 (white at 20 was {:.2}:1, the edge colour {:.2}:1)", s.name, contrast(edge, card), contrast(over(Color32::from_white_alpha(20), card), card), contrast(over(p.border, card), card));
         }
         assert!(contrast(edge, card) >= 1.2, "{}: edge on the card {:.2}:1", s.name, contrast(edge, card));
         // The wash over a pointed-at cover is seen on a placeholder cover, too.
@@ -174,12 +188,6 @@ fn the_search_cards_edges_and_washes_show_in_every_theme() {
     assert!(source[..400].contains("theme::place_colour(name)"));
 }
 
-/// The grounds of a theme its own tiles read over (a see-through tile over a bright
-/// picture is the tile's to mend: see `floor_tile`).
-fn fair_grounds(s: &Shown) -> Vec<Color32> {
-    s.grounds.iter().copied().filter(|g| contrast(s.p.dim, over(s.p.tile, *g)) >= TEXT_CONTRAST).collect()
-}
-
 /// The least `c` keeps on any surface of the theme over `grounds`.
 fn least_on(p: &Palette, c: Color32, grounds: &[Color32]) -> f32 {
     grounds.iter().flat_map(|g| p.surfaces(*g)).map(|on| contrast(c, on)).fold(f32::MAX, f32::min)
@@ -193,18 +201,18 @@ fn the_quietest_words_are_still_readable_in_every_theme() {
     let was = over(m.dim.gamma_multiply(0.6), m.bg);
     assert!((contrast(was, m.bg) - 2.56).abs() < 0.05, "{:.2}", contrast(was, m.bg));
     for s in shown() {
-        let grounds = fair_grounds(&s);
+        let (p, plain) = s.now();
         for k in [0.6, 0.7, 0.8] {
-            let quiet = s.p.quiet(k, &grounds);
-            let got = least_on(&s.p, quiet, &grounds);
-            let tile = s.p.surfaces(grounds[0])[0];
-            if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
-                let was = over(s.p.dim.gamma_multiply(k), tile);
+            let quiet = p.quiet(k, &plain);
+            let got = least_on(&p, quiet, &plain);
+            let tile = p.surfaces(plain[0])[0];
+            if s.told() {
+                let was = over(p.dim.gamma_multiply(k), tile);
                 eprintln!("{}: dim at {k} {was:?} {:.2}:1 on its tile -> {quiet:?} {:.2}:1 on its tile, {got:.2}:1 at worst", s.name, contrast(was, tile), contrast(quiet, tile));
             }
             assert!(got >= TEXT_CONTRAST - 0.01, "{}: quiet {k} {quiet:?} is {got:.2}:1", s.name);
             // Quieter than the quiet words, or only as loud as reading takes.
-            assert!(got <= TEXT_CONTRAST + 0.1 || contrast(quiet, tile) <= contrast(s.p.dim, tile), "{}: quiet {k} is louder than it need be", s.name);
+            assert!(got <= TEXT_CONTRAST + 0.1 || contrast(quiet, tile) <= contrast(p.dim, tile), "{}: quiet {k} is louder than it need be", s.name);
         }
     }
 }
@@ -218,12 +226,24 @@ fn the_accent_reads_as_words_on_a_pointed_at_row_in_every_theme() {
     let neutral = Palette::neutral();
     assert!(contrast(rgb(hsl(265.0, 0.7, 0.66)), over(neutral.hover, over(neutral.tile, neutral.bg))) < 4.1);
     for s in shown() {
-        let grounds = fair_grounds(&s);
-        let got = least_on(&s.p, s.p.accent, &grounds[..1]);
-        if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
-            eprintln!("{}: accent {:?} {got:.2}:1 at worst on its tiles, rows and popups", s.name, s.p.accent);
+        let (p, plain) = s.now();
+        let got = least_on(&p, p.accent, &plain);
+        if s.told() {
+            eprintln!("{}: accent {:?} {got:.2}:1 at worst on its tiles, rows and popups", s.name, p.accent);
         }
-        assert!(got >= TEXT_CONTRAST - 0.01, "{}: the accent {:?} is {got:.2}:1", s.name, s.p.accent);
+        // On a tile and in a popup, always. On a pointed-at row too, in every theme
+        // over its own ground and over a dark wallpaper; over a mid or a bright
+        // wallpaper the row is lighter than the tile under it (which `floor_tile`
+        // keeps readable), and the accent on it is kept a mark that stands out:
+        // a row as readable as the tile there would take a tile with nothing
+        // showing through it at all.
+        let [tile, row, popup, popup_row] = p.surfaces(plain[0]);
+        for on in [tile, popup, popup_row] {
+            assert!(contrast(p.accent, on) >= TEXT_CONTRAST - 0.01, "{}: the accent on {on:?} is {:.2}:1", s.name, contrast(p.accent, on));
+        }
+        let bright = s.name.contains("mid wallpaper") || s.name.contains("white wallpaper");
+        let least = if bright { MARK_CONTRAST } else { TEXT_CONTRAST - 0.01 };
+        assert!(contrast(p.accent, row) >= least, "{}: the accent on a pointed-at row is {:.2}:1", s.name, contrast(p.accent, row));
         // And what is drawn on a disc of it (the listener's initial) reads.
         assert!(contrast(s.p.on_accent(), s.p.accent) >= TEXT_CONTRAST, "{}", s.name);
     }
@@ -249,12 +269,12 @@ fn colours_with_a_meaning_stand_out_in_every_theme() {
         assert!(contrast(c, paper) < was + 0.25, "{name} on Light was {:.2}:1", contrast(c, paper));
     }
     for s in shown() {
-        let grounds = fair_grounds(&s);
+        let (p, plain) = s.now();
         for (name, c, least) in [("high use", COST_HIGH, MARK_CONTRAST), ("medium use", COST_MEDIUM, MARK_CONTRAST), ("crown", GOLD, MARK_CONTRAST), ("Fixed", FIXED, TEXT_CONTRAST)] {
-            let drawn = s.p.reads(c, &grounds, least);
-            let got = least_on(&s.p, drawn, &grounds);
-            if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
-                eprintln!("{}: {name} {c:?} {:.2}:1 -> {drawn:?} {got:.2}:1 at worst", s.name, least_on(&s.p, c, &grounds));
+            let drawn = p.reads(c, &plain, least);
+            let got = least_on(&p, drawn, &plain);
+            if s.told() {
+                eprintln!("{}: {name} {c:?} {:.2}:1 -> {drawn:?} {got:.2}:1 at worst", s.name, least_on(&p, c, &plain));
             }
             assert!(got >= least - 0.01, "{}: {name} {drawn:?} is {got:.2}:1", s.name);
             assert!(hue_apart(drawn, c) < 8.0 && to_hsl(drawn).1 > 0.35, "{}: {name} became {drawn:?}", s.name);
@@ -282,4 +302,71 @@ fn the_pages_draw_those_through_the_theme() {
     assert!(views.contains("\"Fixed\" => theme::ink(theme::FIXED)"));
     let avatar = &views[views.find("fn avatar(").unwrap()..];
     assert!(avatar[..600].contains("p.on_accent()") && !avatar[..600].contains("from_gray"));
+}
+
+/// The words a tile carries: its text, its quiet text and its accent.
+fn tile_inks(p: &Palette) -> [(&'static str, Color32); 3] {
+    [("text", p.text), ("dim", p.dim), ("accent", p.accent)]
+}
+
+#[test]
+fn see_through_tiles_are_as_solid_as_their_words_need_over_a_bright_ground() {
+    // Were as see-through over anything: over a white wallpaper Desktop's quiet words
+    // were 2.11:1; over a white window Clear's (at 120 of 255) 3.17:1 and its accent
+    // 2.67:1; over Skyline's lamps its quiet words 3.92:1.
+    let neutral = Palette::neutral();
+    let white = dimmed(Color32::WHITE, &neutral);
+    assert!((contrast(neutral.dim, over(neutral.tile, white)) - 2.11).abs() < 0.08, "{:.2}", contrast(neutral.dim, over(neutral.tile, white)));
+    let clear = written("Clear");
+    let was = over(rgba([12, 14, 20], 120), over(clear.base, Color32::WHITE));
+    assert!((contrast(clear.dim, was) - 3.17).abs() < 0.08 && (contrast(clear.accent, was) - 2.67).abs() < 0.08, "{:.2} {:.2}", contrast(clear.dim, was), contrast(clear.accent, was));
+    for s in shown() {
+        let tile = s.p.floor_tile(&s.grounds);
+        let mut worst = (f32::MAX, f32::MAX);
+        for ground in &s.grounds {
+            for (name, c) in tile_inks(&s.p) {
+                let (was, got) = (contrast(c, over(s.p.tile, *ground)), contrast(c, over(tile, *ground)));
+                worst = (worst.0.min(was), worst.1.min(got));
+                assert!(got >= TEXT_CONTRAST - 0.01, "{}: {name} on a tile over {ground:?} is {got:.2}:1", s.name);
+            }
+        }
+        if s.told() {
+            eprintln!("{}: tile {} of 255 -> {} over its brightest ground; worst word {:.2}:1 -> {:.2}:1", s.name, s.p.tile.a(), tile.a(), worst.0, worst.1);
+        }
+        // The same tile, only less see-through, and by no more than it takes.
+        let ([r, g, b, _], [tr, tg, tb, _]) = (tile.to_srgba_unmultiplied(), s.p.tile.to_srgba_unmultiplied());
+        assert!([r.abs_diff(tr), g.abs_diff(tg), b.abs_diff(tb)].iter().all(|d| *d <= 2), "{}: {tile:?}", s.name);
+        assert!(tile.a() >= s.p.tile.a(), "{}", s.name);
+        if tile.a() > s.p.tile.a() {
+            let less = over(Color32::from_rgba_unmultiplied(r, g, b, tile.a() - 1), *s.grounds.last().unwrap());
+            assert!(tile_inks(&s.p).iter().any(|(_, c)| contrast(*c, less) < TEXT_CONTRAST), "{}: {} would do", s.name, tile.a() - 1);
+        }
+    }
+}
+
+#[test]
+fn over_a_dark_ground_every_tile_is_as_it_was() {
+    for s in shown() {
+        // The written-out themes over their own grounds; a wallpaper's over a dark
+        // wallpaper; Clear over a dark window.
+        let dark: Vec<Color32> = match s.name.split(' ').next().unwrap() {
+            "Desktop" => vec![dimmed(Color32::BLACK, &s.p), dimmed(Color32::from_gray(48), &s.p), dimmed(Color32::from_rgb(16, 32, 72), &s.p)],
+            "Skyline" => s.grounds[..2].to_vec(),
+            "Clear" => continue,
+            _ => s.grounds.clone(),
+        };
+        assert_eq!(s.p.floor_tile(&dark), s.p.tile, "{}", s.name);
+    }
+    // Clear's tile is its own floor over any window (its tint is set to it), so
+    // it is one tile whatever is behind: nothing to work out, nothing to change.
+    let clear = written("Clear");
+    let any = [over(clear.base, Color32::BLACK), over(clear.base, Color32::WHITE)];
+    assert_eq!(clear.floor_tile(&any), clear.tile);
+    let thinner = Palette { tile: rgba([12, 14, 20], CLEAR_TILE_TINT - 6), ..clear };
+    assert_ne!(thinner.floor_tile(&any), thinner.tile, "Clear's tile is no more solid than its words need");
+    // With nothing noted behind the tiles, the fill now is the theme's tile.
+    lit_tiles(0.0);
+    for name in ["Dark", "Midnight", "Light", "Ember", "Clear"] {
+        assert_eq!(tile_fill(&written(name)), written(name).tile, "{name}");
+    }
 }
