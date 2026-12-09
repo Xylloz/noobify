@@ -1745,9 +1745,9 @@ impl App {
             } else if crate::library::follows(&c.id) {
                 // Followed here (a channel among them): no longer followed, rather than
                 // hidden, which kept it in the library's file and back at the next start.
-                self.follow(c, false);
+                self.follow(&ctx, c, false);
             } else {
-                self.hide_from_library(&c);
+                self.hide_from_library(&ctx, &c);
             }
 
         }
@@ -3026,10 +3026,10 @@ impl App {
             Some(Act::Reload(nav)) => self.go(&ctx, nav),
             Some(Act::Report(error)) => self.open_feedback(Some(&error)),
             Some(Act::Remove(c)) => {
-                self.hide_from_library(&c);
+                self.hide_from_library(&ctx, &c);
                 self.go(&ctx, Nav::Home);
             }
-            Some(Act::Follow(artist, on)) => self.follow(artist, on),
+            Some(Act::Follow(artist, on)) => self.follow(&ctx, artist, on),
             Some(Act::Split(off, group, name)) => {
                 crate::kinship::split(&off, &group);
                 self.toast = Some((std::time::Instant::now(), format!("{name} is shown on its own page from now on")));

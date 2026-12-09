@@ -2291,6 +2291,12 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
     });
 }
 
+/// Whether the page open is the playlist `id`'s own: opened as it (`nav`), or showing
+/// it as one of the library's (`playlist_id`, the page's).
+fn shows_list(nav: Option<&Nav>, playlist_id: Option<&str>, id: &str) -> bool {
+    matches!(nav, Some(Nav::Playlist(c)) if c.id == id) || playlist_id == Some(id)
+}
+
 /// What was taken out of noobify's library and stays on Spotify (see
 /// `App::hide_from_library`), by id.
 fn hidden_ids() -> Vec<String> {
@@ -3570,7 +3576,9 @@ impl App {
 
     /// Takes a playlist, album or artist out of noobify's library. Only here: it stays
     /// exactly as it is on Spotify, and can be brought back from the account menu.
-    fn hide_from_library(&mut self, c: &Card) {
+    /// A playlist's own page, open, is left for Home, as a deleted one's is: it is no
+    /// longer the library's to rename, pin or take out again.
+    fn hide_from_library(&mut self, ctx: &egui::Context, c: &Card) {
         let entry = (c.id.clone(), c.name.clone());
         config::update(|cfg| {
             if !cfg.hidden.iter().any(|(id, _)| *id == entry.0) {
@@ -3581,6 +3589,12 @@ impl App {
             list.retain(|x| x.id != c.id);
         }
         self.lists_changed();
+        for way in [&mut self.back, &mut self.forward] {
+            way.retain(|nav| !shows_list(Some(nav), None, &c.id));
+        }
+        if shows_list(self.nav.as_ref(), self.page.playlist_id.as_deref(), &c.id) {
+            self.go(ctx, Nav::Home);
+        }
         self.say(format!("{} is removed from noobify, not from Spotify", c.name), Some(Undo::Hidden(c.id.clone())));
     }
 
@@ -3764,7 +3778,7 @@ impl App {
 
     /// Follows an artist, or stops. Like the rest of the library this is kept here:
     /// nothing changes on Spotify, and one followed there is only hidden.
-    fn follow(&mut self, artist: Card, on: bool) {
+    fn follow(&mut self, ctx: &egui::Context, artist: Card, on: bool) {
         // (Nobody is followed by an empty id: see `library::follow`.)
         if on && artist.id.is_empty() {
             return;
@@ -3776,16 +3790,16 @@ impl App {
             let followed = kinship::followed_of(&pages, &self.artists);
             if followed.len() > 1 || followed.first().is_some_and(|f| f.id != artist.id) {
                 for one in followed {
-                    self.follow_one(one, false);
+                    self.follow_one(ctx, one, false);
                 }
                 self.say(format!("No longer following {}", artist.name), None);
                 return;
             }
         }
-        self.follow_one(artist, on);
+        self.follow_one(ctx, artist, on);
     }
 
-    fn follow_one(&mut self, artist: Card, on: bool) {
+    fn follow_one(&mut self, ctx: &egui::Context, artist: Card, on: bool) {
         let here = library::artists(&[]).iter().any(|a| a.id == artist.id);
         library::follow(&artist, on);
         if on {
@@ -3797,7 +3811,7 @@ impl App {
             self.artists.retain(|a| a.id != artist.id);
             self.say(format!("No longer following {}", artist.name), None);
         } else {
-            self.hide_from_library(&artist);
+            self.hide_from_library(ctx, &artist);
         }
     }
 
@@ -6013,10 +6027,10 @@ impl App {
                     "Playlist deleted".to_owned()
                 } else {
                     // One of Spotify's: it leaves noobify and stays on Spotify.
+                    // (Its page, open, is left there.)
                     if let Some(card) = self.playlists.iter().find(|c| c.id == id).cloned() {
-                        self.hide_from_library(&card);
-                    }
-                    if leave {
+                        self.hide_from_library(ctx, &card);
+                    } else if leave {
                         self.go(ctx, Nav::Home);
                     }
                     return;
@@ -8343,6 +8357,28 @@ mod playlist_page_tests {
         let delete = &main_src[main_src.find("            Edit::Delete(id) => {").unwrap()..main_src.find("    fn lists_changed(&mut self) {").unwrap()];
         let (gone, told, left) = (delete.find("library::delete(&id);").unwrap(), delete.rfind("self.lists_changed();").unwrap(), delete.rfind("self.go(ctx, Nav::Home);").unwrap());
         assert!(gone < told && told < left, "Home is opened after the playlist is gone and its kept copy let go of");
+    }
+
+    /// One of Spotify's playlists taken out of the library from the sidebar while its
+    /// page is open: the page is left, as a deleted playlist's is. An album's or an
+    /// artist's page, or another playlist's, stays.
+    #[test]
+    fn a_playlist_taken_out_of_the_library_is_not_left_on_screen() {
+        let card = |id: &str| Card { id: id.into(), ..Default::default() };
+        let theirs = "37i9dQZF1DX0000000000a";
+        assert!(shows_list(Some(&Nav::Playlist(card(theirs))), Some(theirs), theirs));
+        // (Still loading: the page does not say whose it is yet.)
+        assert!(shows_list(Some(&Nav::Playlist(card(theirs))), None, theirs));
+        assert!(!shows_list(Some(&Nav::Playlist(card("37i9dQZF1DX0000000000b"))), Some("37i9dQZF1DX0000000000b"), theirs));
+        assert!(!shows_list(Some(&Nav::Album(theirs.into())), None, theirs));
+        assert!(!shows_list(Some(&Nav::Artist(card(theirs))), None, theirs));
+        assert!(!shows_list(Some(&Nav::Home), None, theirs) && !shows_list(None, None, theirs));
+        // `hide_from_library` is what every way of taking one out comes to (the
+        // sidebar's menu, the page's, `Edit::Delete`): it leaves the page itself.
+        let main_src = include_str!("main.rs");
+        let hide = &main_src[main_src.find("    fn hide_from_library(&mut self, ctx: &egui::Context, c: &Card) {").unwrap()..];
+        let hide = &hide[..hide.find("\n    }\n").unwrap()];
+        assert!(hide.contains("if shows_list(self.nav.as_ref(), self.page.playlist_id.as_deref(), &c.id) {\n            self.go(ctx, Nav::Home);"));
     }
 
     /// A song liked while Liked Songs is open shows there at once, first (the newest),
