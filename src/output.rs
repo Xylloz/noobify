@@ -1200,13 +1200,53 @@ struct Output {
 
 /// Some speakers, told apart by Windows' own id for them. (Not by name: two can share
 /// one, and cpal's reading of it can panic while a device is being plugged in or out.)
+/// On macOS and Linux, where cpal has no such id, by what was asked for (`Asked`).
 enum Speakers {
-    Device(#[cfg_attr(not(windows), allow(dead_code))] cpal::Device),
+    #[cfg(windows)]
+    Device(cpal::Device),
+    #[cfg(not(windows))]
+    Asked(Asked),
     #[cfg(test)]
     Named(&'static str),
 }
 
+/// What speakers were asked for, where the system has no id to tell them by (macOS,
+/// Linux): the device picked by name (empty: the system's default), and the name of
+/// the system's default, where it could be read.
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Debug, PartialEq)]
+struct Asked {
+    picked: String,
+    default: Option<String>,
+}
+
+#[cfg(any(not(windows), test))]
+impl Asked {
+    /// Whether the sound would still go where it goes: the same pick, and with none,
+    /// the same default. (A default whose name can't be read says nothing either way.)
+    fn same(&self, other: &Self) -> bool {
+        if self.picked != other.picked {
+            return false;
+        }
+        !self.picked.is_empty() || !matches!((&self.default, &other.default), (Some(a), Some(b)) if a != b)
+    }
+}
+
 impl Speakers {
+    /// The speakers `device` is, just opened (or about to be) as the ones to play
+    /// through now (`output_device`).
+    fn of(device: &cpal::Device) -> Self {
+        #[cfg(windows)]
+        return Self::Device(device.clone());
+        // (With a device picked the default's name is not looked at: see `Asked::same`.)
+        #[cfg(not(windows))]
+        return {
+            let picked = chosen_device();
+            let default = if picked.is_empty() { device_name(device) } else { None };
+            Self::Asked(Asked { picked, default })
+        };
+    }
+
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             #[cfg(windows)]
@@ -1217,7 +1257,7 @@ impl Speakers {
                 _ => true,
             },
             #[cfg(not(windows))]
-            (Self::Device(_), Self::Device(_)) => true,
+            (Self::Asked(a), Self::Asked(b)) => a.same(b),
             #[cfg(test)]
             (Self::Named(a), Self::Named(b)) => a == b,
             #[cfg(test)]
@@ -1305,7 +1345,16 @@ fn open_on<T>(open: impl Fn(cpal::Device) -> Result<T, String>) -> Result<T, Str
 /// The speakers to play through now: the device picked while it's there, else the
 /// ones Windows plays through.
 fn default_speakers() -> Option<Speakers> {
-    output_device().map(Speakers::Device)
+    #[cfg(windows)]
+    return output_device().map(|device| Speakers::of(&device));
+    // (Not `output_device`: listing the devices opens each of them under ALSA, which
+    // is too much to do every second. The pick is known by its name without it.)
+    #[cfg(not(windows))]
+    return {
+        let picked = chosen_device();
+        let default = if picked.is_empty() { cpal::default_host().default_output_device().as_ref().and_then(device_name) } else { None };
+        Some(Speakers::Asked(Asked { picked, default }))
+    };
 }
 
 /// Whether sound now goes to other speakers than the ones opened. (With either not
@@ -1411,7 +1460,7 @@ impl Output {
     fn open_device(volume: Arc<AtomicU32>, device: cpal::Device) -> Result<(cpal::Stream, (Arc<Shared>, u32, Watch)), String> {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
-        let watch = Watch::new(Some(Speakers::Device(device.clone())));
+        let watch = Watch::new(Some(Speakers::of(&device)));
         // (The device's own rate, but for a test's `device-switch`: see `fault`.)
         let hooks = watch.hooks;
         let rate = hooks.rate(config.sample_rate().0);
@@ -1900,7 +1949,7 @@ impl Line {
         stream.play().map_err(|e| e.to_string())?;
         crate::trace(&format!("spotify: speakers opened at {rate} Hz, {channels} channels"));
         fault::opened("spotify", rate);
-        let mut line = Self::new(rate, Some(Speakers::Device(device)), Some(stream), fed);
+        let mut line = Self::new(rate, Some(Speakers::of(&device)), Some(stream), fed);
         // (As these were opened: a change said since then is still seen.)
         line.watch.hooks = hooks;
         Ok(line)
@@ -2235,6 +2284,44 @@ mod tests {
         assert!(!moved(None, Some(&headphones)));
         assert!(!moved(Some(&speakers), None));
         assert!(!moved(None, None));
+    }
+
+    /// macOS and Linux, where the system has no id for a device: picking another
+    /// device, or going back to the system's, is other speakers; so is the system's
+    /// default becoming another while none is picked.
+    #[test]
+    fn another_pick_or_another_default_is_other_speakers_without_an_id() {
+        let asked = |picked: &str, default: Option<&str>| Asked { picked: picked.to_owned(), default: default.map(str::to_owned) };
+        // Nothing picked: the system's default is followed, by its name.
+        assert!(asked("", Some("MacBook Pro Speakers")).same(&asked("", Some("MacBook Pro Speakers"))));
+        assert!(!asked("", Some("MacBook Pro Speakers")).same(&asked("", Some("AirPods"))));
+        // (A name that can't be read just now is no change, as with speakers not known.)
+        assert!(asked("", Some("MacBook Pro Speakers")).same(&asked("", None)));
+        assert!(asked("", None).same(&asked("", Some("AirPods"))));
+        // Another device picked, one picked for the first time, the pick let go of.
+        assert!(!asked("USB DAC", None).same(&asked("AirPods", None)));
+        assert!(!asked("", Some("default")).same(&asked("USB DAC", None)));
+        assert!(!asked("USB DAC", None).same(&asked("", Some("default"))));
+        // The same pick: the same speakers, whatever the system's default does meanwhile.
+        assert!(asked("USB DAC", None).same(&asked("USB DAC", None)));
+        assert!(asked("USB DAC", Some("default")).same(&asked("USB DAC", Some("AirPods"))));
+    }
+
+    /// The streams open again once the pick is another (`Watch::moved`, which they ask
+    /// every second), on macOS and Linux as on Windows.
+    #[cfg(not(windows))]
+    #[test]
+    fn the_watch_sees_another_device_picked() {
+        let asked = |picked: &str, default: Option<&str>| Some(Speakers::Asked(Asked { picked: picked.to_owned(), default: default.map(str::to_owned) }));
+        let mut watch = Watch::new(asked("", Some("default")));
+        watch.every = Duration::ZERO;
+        assert!(!watch.moved(|| asked("", Some("default"))));
+        assert!(watch.moved(|| asked("USB DAC", None)));
+        assert!(watch.moved(|| asked("", Some("Headphones"))));
+        let mut picked = Watch::new(asked("USB DAC", None));
+        picked.every = Duration::ZERO;
+        assert!(!picked.moved(|| asked("USB DAC", None)));
+        assert!(picked.moved(|| asked("", Some("default"))));
     }
 
     #[test]
