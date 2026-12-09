@@ -11084,6 +11084,74 @@ fn caps_w(caps: &[(std::sync::Arc<egui::Galley>, f32)]) -> f32 {
     caps.iter().map(|(_, w)| w + 3.0).sum::<f32>() - 3.0
 }
 
+/// The song table's columns in a table `width` wide (`dated`: it has a date-added
+/// column to show): whether the album column is shown, how wide the date's is (0
+/// when it is not), and the columns' edges: number, title (with artist beneath),
+/// album, date added, the heart, duration, and the ⋯ of everything else. A narrow
+/// table gives the album column's room to the titles, and before that the date's (a
+/// playlist's) to both.
+fn track_columns(width: f32, dated: bool) -> (bool, f32, [f32; 8]) {
+    let with_album = width >= 540.0;
+    let date_w = if dated && width >= 760.0 { 128.0 } else { 0.0 };
+    let flex = (width - 44.0 - 126.0 - date_w).max(100.0);
+    let date_at = width - 154.0 - date_w;
+    (with_album, date_w, [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 154.0, width - 90.0, width - 30.0, width])
+}
+
+/// The least room an album's name keeps in its column beside the tag that says where
+/// the song is from, and the tag's width as its dot alone.
+const ALBUM_MIN: f32 = 96.0;
+const TAG_DOT: f32 = 24.0;
+
+/// How wide the tag saying where a song is from is drawn at the end of an album
+/// column `column` wide, when its name needs `full`: all of it while the album's
+/// name keeps a fair width beside it, else its dot alone.
+fn source_tag_w(column: f32, full: f32) -> f32 {
+    if column - full - 8.0 >= ALBUM_MIN { full } else { TAG_DOT.min(full) }
+}
+
+#[cfg(test)]
+mod album_column_tests {
+    use super::*;
+
+    /// The album cell in a table `width` wide, as `track_rows` cuts it from its column.
+    fn album_cell(width: f32, dated: bool) -> Option<f32> {
+        let (with_album, _, cols) = track_columns(width, dated);
+        with_album.then(|| (cols[3] - 8.0) - (cols[2] + 10.0))
+    }
+
+    #[test]
+    fn an_albums_name_keeps_a_fair_width_beside_where_the_song_is_from() {
+        // "SoundCloud" at 11.5 px is some 65 wide: 95 with the tag's dot and padding.
+        // In a window 900 to 1280 wide the table is some 600 to 900, and the tag took
+        // that from an album column of 126 to 195: at 600 the album's name was left
+        // 23 ("Nig…").
+        let full = 95.0;
+        assert!(album_cell(600.0, true).unwrap() - full - 8.0 < 30.0);
+        for dated in [false, true] {
+            for width in (540..=1600).step_by(4) {
+                let column = album_cell(width as f32, dated).unwrap();
+                for full in [58.0, 72.0, 95.0] {
+                    let tag = source_tag_w(column, full);
+                    let album = column - tag - 8.0;
+                    // A fair width beside the tag's name, or all the column but the
+                    // tag's dot: 70 in the narrowest table that shows albums at all.
+                    assert!(album >= ALBUM_MIN.min(column - TAG_DOT - 8.0) && album >= 70.0, "width {width} dated {dated}: the album's name has {album}");
+                    assert!(width < 608 || album >= ALBUM_MIN, "width {width} dated {dated}: the album's name has {album}");
+                    // The tag is whole or its dot, never part of its name.
+                    assert!(tag == full || tag == TAG_DOT, "width {width}: {tag}");
+                }
+            }
+        }
+        // Where there is room for both, the tag says its name as before.
+        assert_eq!(source_tag_w(album_cell(1000.0, true).unwrap(), 95.0), 95.0);
+        assert_eq!(source_tag_w(album_cell(1000.0, false).unwrap(), 95.0), 95.0);
+        // The columns themselves are where they were.
+        assert_eq!(track_columns(1000.0, true), (true, 128.0, [0.0, 44.0, 44.0 + 702.0 * 0.6, 718.0, 846.0, 910.0, 970.0, 1000.0]));
+        assert_eq!(track_columns(500.0, true), (false, 0.0, [0.0, 44.0, 346.0, 346.0, 346.0, 410.0, 470.0, 500.0]));
+    }
+}
+
 /// Paints the song table, drawing only the rows currently scrolled into view.
 /// The listener's mark: the first letter of their name on a disc of the accent colour.
 fn avatar(ui: &Ui, rect: Rect, name: &str) {
@@ -12056,13 +12124,9 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     // duration, and the ⋯ of everything else.
     // A narrow table gives the album column's room to the titles, and before that
     // the date's (a playlist's) to both.
-    let with_album = width >= 540.0;
-    let date_w = if info.dated && width >= 760.0 { 128.0 } else { 0.0 };
-    let flex = (width - 44.0 - 126.0 - date_w).max(100.0);
+    let (with_album, date_w, cols) = track_columns(width, info.dated);
     // Songs from more than one place each say where they are from.
     let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_name(t) != source_name(first)));
-    let date_at = width - 154.0 - date_w;
-    let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 154.0, width - 90.0, width - 30.0, width];
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
 
     // The headers sort the list by their column: one way, the other, then back to the
@@ -12213,14 +12277,21 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
                 // its name, the tag as wide as the name needs.
                 let (name, colour) = source_of(t);
                 let words = ui.painter().layout_no_wrap(name.to_owned(), FontId::proportional(11.5), p.text);
-                let w = 9.0 + 6.0 + 6.0 + words.size().x + 9.0;
+                // (In a narrow column the tag is its dot alone, the name on hover: the
+                // name beside it cut the album's to "Nig…".)
+                let w = source_tag_w(at.width(), 9.0 + 6.0 + 6.0 + words.size().x + 9.0);
                 let tag = snap(ui, Rect::from_min_max(pos2(at.right() - w, rect.center().y - 10.0), pos2(at.right(), rect.center().y + 10.0)));
                 ui.painter().rect_filled(tag, 10.0, colour.gamma_multiply(if p.light() { 0.14 } else { 0.16 }));
                 ui.painter().rect_stroke(tag, 10.0, Stroke::new(1.0, colour.gamma_multiply(0.32)), egui::StrokeKind::Inside);
-                ui.painter().circle_filled(pos2(tag.left() + 12.0, tag.center().y), 3.0, colour);
-                let ink = words.mesh_bounds;
-                let y = if ink.is_finite() { tag.center().y - ink.center().y } else { tag.center().y - words.size().y / 2.0 };
-                ui.painter().galley(pos2(tag.left() + 21.0, (y * ui.pixels_per_point()).round() / ui.pixels_per_point()), words, p.text);
+                if w <= TAG_DOT {
+                    ui.painter().circle_filled(tag.center(), 3.0, colour);
+                    ui.interact(tag, ui.scope_id().with(("from", index)), Sense::hover()).on_hover_text(name);
+                } else {
+                    ui.painter().circle_filled(pos2(tag.left() + 12.0, tag.center().y), 3.0, colour);
+                    let ink = words.mesh_bounds;
+                    let y = if ink.is_finite() { tag.center().y - ink.center().y } else { tag.center().y - words.size().y / 2.0 };
+                    ui.painter().galley(pos2(tag.left() + 21.0, (y * ui.pixels_per_point()).round() / ui.pixels_per_point()), words, p.text);
+                }
                 at.set_right(tag.left() - 8.0);
             }
             let link = (!t.album_id.is_empty()).then(|| ui.interact(at.shrink2(vec2(0.0, 12.0)), ui.scope_id().with(("album", index)), Sense::click()));
