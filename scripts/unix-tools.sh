@@ -1,5 +1,5 @@
-# The helper programs noobify comes with on macOS and Linux (yt-dlp, Deno, ffmpeg and
-# ffmpeg-LICENSE.txt, as on Windows), for scripts/package-macos.sh and
+# The helper programs noobify comes with on macOS and Linux (yt-dlp, Deno, ffmpeg with
+# its ffprobe, and ffmpeg-LICENSE.txt), for scripts/package-macos.sh and
 # scripts/package-linux.sh, which read this in (`source`). Like package.sh's, they are
 # fetched once into a folder kept outside the checkout, noted there with their SHA-256,
 # and taken from it afterwards for as long as they are what was put there.
@@ -12,7 +12,7 @@
 #   NOOBIFY_REFRESH_TOOLS=1     fetch them afresh
 #   NOOBIFY_TOOLS_CACHE=<dir>   where they are kept (default: ~/.cache/noobify-release-tools)
 
-unix_tool_files="yt-dlp deno ffmpeg ffmpeg-LICENSE.txt"
+unix_tool_files="yt-dlp deno ffmpeg ffprobe ffmpeg-LICENSE.txt"
 
 tools_die() { echo "tools: $*" >&2; exit 1; }
 
@@ -36,10 +36,23 @@ fetch() {
     [ -s "$1" ] || tools_die "$2 came empty"
 }
 
+# tools_checked <file> <the SHA-256 its makers published> <what it is>: the file fetched
+# is the one published, or nothing goes on (a hash that couldn't be found is no match).
+tools_checked() {
+    local have
+    have="$(sha256 "$1" | awk '{ print $1 }')"
+    [ -n "$2" ] && [ "$2" = "$have" ] || tools_die "the $3 fetched is not the one its makers published ($have, not ${2:-anything listed}; if they were just putting out a new one, try again)"
+}
+
+# hash_in <file>: the first SHA-256 written in it, in small letters, or nothing.
+hash_in() {
+    tr -d '\r' < "$1" | grep -Eio '[0-9a-f]{64}' | head -1 | tr 'A-F' 'a-f' || true
+}
+
 # Fills the kept folder $2 for the platform $1, in a folder beside it that takes its
 # place only once everything is in it.
 unix_tools_fill() {
-    local platform="$1" kept="$2" new="$2.new" got ytdlp deno_zip sums want have
+    local platform="$1" kept="$2" new="$2.new" got ytdlp deno_zip sums want have name at site
     rm -rf "$new"
     mkdir -p "$new"
     got="$(mktemp -d)"
@@ -67,12 +80,24 @@ unix_tools_fill() {
 
     case "$platform" in
         macos-arm64)
-            # A static arm64 build (GPL), as Windows' is from gyan.dev.
-            fetch "$got/ffmpeg.zip" https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip
-            unzip -q -o "$got/ffmpeg.zip" -d "$got/ffmpeg"
-            sums="$(find "$got/ffmpeg" -type f -name ffmpeg | head -1)"
-            [ -n "$sums" ] || tools_die "no ffmpeg in what was downloaded"
-            cp "$sums" "$new/ffmpeg"
+            # A static arm64 build (GPL), as Windows' is from gyan.dev, and the ffprobe
+            # made with it. "latest" leads on to the build that is the latest just now,
+            # which has its SHA-256 in a file beside it: each is checked by its own.
+            site=https://ffmpeg.martin-riedl.de
+            for name in ffmpeg ffprobe; do
+                at="$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' "$site/redirect/latest/macos/arm64/release/$name.zip")" || tools_die "couldn't ask $site where its latest $name is"
+                case "$at" in
+                    "$site"/download/macos/arm64/*/"$name.zip") ;;
+                    *) tools_die "$site says its latest $name is at ${at:-nowhere}, which is not one of its builds" ;;
+                esac
+                fetch "$got/$name.zip" "$at"
+                fetch "$got/$name.zip.sha256" "$at.sha256"
+                tools_checked "$got/$name.zip" "$(hash_in "$got/$name.zip.sha256")" "$name"
+                unzip -q -o "$got/$name.zip" -d "$got/$name"
+                sums="$(find "$got/$name" -type f -name "$name" | head -1)"
+                [ -n "$sums" ] || tools_die "no $name in what was downloaded"
+                cp "$sums" "$new/$name"
+            done
             cat > "$new/ffmpeg-LICENSE.txt" << 'NOTE'
 FFmpeg (https://ffmpeg.org) is licensed under the GNU General Public License, version 3
 or later (https://www.gnu.org/licenses/gpl-3.0.html): this build includes GPL parts.
@@ -82,12 +107,21 @@ NOTE
             ;;
         linux-x86_64)
             # The static GPL build yt-dlp's own project makes for it.
-            fetch "$got/ffmpeg.tar.xz" https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+            # It says what each of its files hashes to, as yt-dlp does: checked by it,
+            # before anything is unpacked.
+            site=https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest
+            name=ffmpeg-master-latest-linux64-gpl.tar.xz
+            fetch "$got/ffmpeg.tar.xz" "$site/$name"
+            fetch "$got/checksums.sha256" "$site/checksums.sha256"
+            want="$(tr -d '\r' < "$got/checksums.sha256" | awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' | head -1 | tr 'A-F' 'a-f')"
+            tools_checked "$got/ffmpeg.tar.xz" "$want" ffmpeg
             mkdir -p "$got/ffmpeg"
             tar -xJf "$got/ffmpeg.tar.xz" -C "$got/ffmpeg"
-            sums="$(find "$got/ffmpeg" -type f -path '*/bin/ffmpeg' | head -1)"
-            [ -n "$sums" ] || tools_die "no ffmpeg in what was downloaded"
-            cp "$sums" "$new/ffmpeg"
+            for name in ffmpeg ffprobe; do
+                sums="$(find "$got/ffmpeg" -type f -path "*/bin/$name" | head -1)"
+                [ -n "$sums" ] || tools_die "no $name in what was downloaded"
+                cp "$sums" "$new/$name"
+            done
             {
                 echo "FFmpeg (https://ffmpeg.org), a static build with GPL parts, from"
                 echo "https://github.com/yt-dlp/FFmpeg-Builds, where its source and build scripts are."
@@ -98,7 +132,7 @@ NOTE
     esac
     rm -rf "$got"
 
-    chmod 755 "$new/yt-dlp" "$new/deno" "$new/ffmpeg"
+    chmod 755 "$new/yt-dlp" "$new/deno" "$new/ffmpeg" "$new/ffprobe"
     (cd "$new" && sha256 $unix_tool_files > SHA256SUMS)
     rm -rf "$kept"
     mv "$new" "$kept"

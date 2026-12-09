@@ -173,7 +173,13 @@ codesign --verify --deep --strict "$app" || die "the app's signature doesn't ver
 
 zip="dist/Noobify-$version-macos-arm64.zip"
 rm -f "$zip"
-ditto -c -k --keepParent "$app" "$zip"
+# (Without what only a Mac's own disk keeps beside a file: zipped along, it comes out
+# as "._" files on anything else, and the signature covers none of it.)
+ditto -c -k --keepParent --norsrc --noextattr "$app" "$zip"
+names="$(unzip -Z1 "$zip")"
+if grep -Eq '(^|/)\._|^__MACOSX/' <<< "$names"; then
+    die "$zip holds \"._\" files"
+fi
 
 echo "package-macos: $app ($(codesign -dv "$app" 2>&1 | sed -n 's/^Signature=//p'), $(lipo -archs "$app/Contents/MacOS/noobify"))"
 du -sh "$app" "$zip"

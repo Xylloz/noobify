@@ -33,6 +33,8 @@ else
   say relay "$(echo "$out" | grep -c "^ok") checks ok"
   out="$(bash scripts/test-package-tools.sh 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say tools failed; exit 1; }
   say tools "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(bash scripts/test-unix-tools.sh 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say unix-tools failed; exit 1; }
+  say unix-tools "$(echo "$out" | grep -c "^ok") checks ok"
   out="$(node relay/test-download.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say download failed; exit 1; }
   say download "$(echo "$out" | grep -c "^ok") checks ok"
   out="$(node relay/test-releases.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say releases failed; exit 1; }

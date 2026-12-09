@@ -115,9 +115,11 @@ The first time it runs it adds itself to your desktop's menu, and takes noobify:
 links (the ones a listening party's invitation is). Nothing else is installed. Its
 settings are kept in ~/.config/noobify.
 
-It needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 and anything newer)
-and ALSA's library (libasound2), which a desktop already has. Sound goes through
-PipeWire, PulseAudio or ALSA, whichever the computer uses.
+It needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 and anything newer),
+ALSA's library (libasound2) and OpenSSL 3 (libssl.so.3 and libcrypto.so.3: the package
+libssl3 or libssl3t64 on Debian and Ubuntu, openssl-libs on Fedora), which a
+desktop already has. Sound goes through PipeWire, PulseAudio or ALSA, whichever the
+computer uses.
 
 Your sign-ins are kept in the desktop's keyring (GNOME Keyring, KWallet's Secret
 Service) when one is running, and otherwise in a file only your account can read.
@@ -133,7 +135,7 @@ To install it for everyone instead (as root):
     install -Dm644 noobify.desktop /usr/share/applications/noobify.desktop
 
 tools/ holds the programs noobify uses for YouTube: yt-dlp (Unlicense), Deno (MIT)
-and ffmpeg (GPL, see tools/ffmpeg-LICENSE.txt). noobify keeps yt-dlp current by
+and ffmpeg with its ffprobe (GPL, see tools/ffmpeg-LICENSE.txt). noobify keeps yt-dlp current by
 itself. noobify is GPL-3.0-only (LICENSE): https://noobify.xyz
 README
 
