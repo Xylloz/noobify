@@ -639,23 +639,51 @@ mod tests {
         assert_eq!(helpers, [(100, Some(9)), (200, Some(6)), (300, None)]);
     }
 
+    /// The name the watcher's pipe goes by in a watcher started for a test (see below).
+    #[cfg(unix)]
+    const WATCHER: &str = "NOOBIFY_TEST_WATCHER";
+
+    /// The watcher, in a process of its own for the test below, which starts this very
+    /// test alone and says which pipe to watch. Run with the others it does nothing.
+    #[cfg(unix)]
+    #[test]
+    fn the_watcher_runs_in_a_process_of_its_own() {
+        if let Some(pipe) = std::env::var(WATCHER).ok().and_then(|pipe| pipe.parse().ok()) {
+            watch::keep(pipe);
+        }
+    }
+
     /// noobify gone without a word (its end of the pipe closes, as when it crashes or
     /// is killed): the watcher ends the helper it was told of, and what that started.
+    ///
+    /// The watcher is a process started afresh (this test program, running the test
+    /// above alone). noobify itself makes it as a copy of itself (`fork`) before it has
+    /// a second thread; the tests run on many, and a copy made of them here went on to
+    /// do what a copy of a program with many threads may not (it took memory, which
+    /// another thread may have been holding the lock of as the copy was made, and
+    /// would then wait for ever).
     #[cfg(unix)]
     #[test]
     fn helpers_end_once_noobify_is_gone() {
         use std::io::Read;
+        use std::os::unix::process::CommandExt;
         let mut ends = [0 as libc::c_int; 2];
         assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
         for end in ends {
             unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
         }
-        // The watcher, as `watch::begin` starts it.
-        let watcher = unsafe { libc::fork() };
-        assert!(watcher >= 0);
-        if watcher == 0 {
-            watch::keep(ends[0]);
+        // The watcher, doing what `watch::begin` has its copy do: it keeps the end of
+        // the pipe to read from, and noobify's end closes as it starts.
+        let hears = ends[0];
+        let mut watcher = Command::new(std::env::current_exe().unwrap());
+        watcher.args(["--exact", "procs::tests::the_watcher_runs_in_a_process_of_its_own", "--test-threads=1", "--nocapture"]).env(WATCHER, hears.to_string());
+        watcher.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // SAFETY: what runs between the fork and the program's start only changes a
+        // flag of a pipe, which may be done there.
+        unsafe {
+            watcher.pre_exec(move || if libc::fcntl(hears, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) });
         }
+        let mut watcher = watcher.spawn().unwrap();
         unsafe { libc::close(ends[0]) };
         let mut helper = holding();
         watch::tell(&mut helper, ends[1]);
@@ -663,14 +691,14 @@ mod tests {
         let mut pipe = child.stdout.take().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(child.try_wait().unwrap().is_none(), "the helper ended while noobify was still there");
+        assert!(watcher.try_wait().unwrap().is_none(), "the watcher ended while noobify was still there");
         // noobify ends.
         unsafe { libc::close(ends[1]) };
         let begun = Instant::now();
         let _ = pipe.read_to_end(&mut Vec::new());
         assert!(begun.elapsed() < Duration::from_secs(5), "the helper outlived noobify by {:?}", begun.elapsed());
         let _ = child.wait();
-        let mut status = 0;
-        unsafe { libc::waitpid(watcher, &mut status, 0) };
+        assert!(watcher.wait().unwrap().success(), "the watcher did not end as it does");
     }
 
     /// A file whose name starts with "-" is handed to the opener as a file, never as
