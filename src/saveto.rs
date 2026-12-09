@@ -35,6 +35,22 @@ pub struct SaveTo {
     added: HashMap<String, usize>,
     /// The frame it opened on: that frame's click is the one that opened it.
     opened: u64,
+    /// Where it was drawn last, for what else floats over the page (a toast) to keep
+    /// clear of it; nothing before it was first drawn.
+    at: Rect,
+}
+
+impl SaveTo {
+    /// Where the panel is on the window, once drawn.
+    pub(crate) fn rect(&self) -> Option<Rect> {
+        Some(self.at).filter(|at| at.is_positive())
+    }
+
+    /// Counts each playlist's songs again: one was just put in or taken out, and the
+    /// line under its name said how many it held when the panel opened.
+    fn recount(&mut self) {
+        self.added = crate::youtube::added_counts();
+    }
 }
 
 impl App {
@@ -59,7 +75,7 @@ impl App {
         // (A Spotify playlist with no current copy kept here shows as not holding it:
         // nothing is asked of Spotify from here. Ticking it can't list a song twice.)
         let held = held.into_iter().map(|(id, h)| (id, h.unwrap_or(false))).collect();
-        self.save_to = Some(SaveTo { track, from, find: String::new(), order, saved_in, held, added: crate::youtube::added_counts(), opened: ctx.cumulative_pass_nr() });
+        self.save_to = Some(SaveTo { track, from, find: String::new(), order, saved_in, held, added: crate::youtube::added_counts(), opened: ctx.cumulative_pass_nr(), at: Rect::NOTHING });
     }
 
     /// Draws "Save to" while it is open, and carries out what is clicked in it.
@@ -162,6 +178,7 @@ impl App {
                         });
                     });
             });
+        s.at = shown.response.rect;
         // Escape, or a click anywhere else, closes it.
         let clicked_away = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !shown.response.rect.contains(at)));
         close |= ctx.input(|i| i.key_pressed(Key::Escape)) || (clicked_away && ctx.cumulative_pass_nr() > s.opened);
@@ -170,6 +187,9 @@ impl App {
         if let Some((id, on)) = toggle {
             s.held.insert(id.clone(), on);
             self.put(ctx, &track, &id, on);
+            if let Some(s) = &mut self.save_to {
+                s.recount();
+            }
         }
         if new {
             self.dialog = Some(NameDialog { heading: "New playlist", text: track.name.clone(), rename: None, with: vec![track], mix: None, just_opened: true });
@@ -284,4 +304,38 @@ fn place_row(ui: &mut Ui, card: Option<(&Card, bool)>, name: &str, sub: &str, ma
 fn contrast(fill: Color32) -> Color32 {
     let lum = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
     if lum > 150.0 { Color32::from_gray(20) } else { Color32::WHITE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The line under a playlist's name counts its songs as they are after each tick,
+    /// not as they were when the panel opened.
+    #[test]
+    fn the_count_under_a_playlist_follows_each_tick() {
+        crate::store::test_profile();
+        let song = |uri: &str| Track { uri: uri.into(), name: uri.into(), ..Default::default() };
+        let list = library::create("Counted");
+        library::add(&list.id, vec![song("youtube:counted0001")]);
+        let mut s = SaveTo { track: song("youtube:counted0002"), from: Rect::NOTHING, find: String::new(), order: vec![list.id.clone()], saved_in: 0, held: HashMap::new(), added: crate::youtube::added_counts(), opened: 0, at: Rect::NOTHING };
+        assert_eq!(describe(&list.id, Some(&list), &s.added).1, "1 song");
+        // Ticked: in it, and counted.
+        library::add(&list.id, vec![s.track.clone()]);
+        s.recount();
+        assert_eq!(describe(&list.id, Some(&list), &s.added).1, "2 songs");
+        // Unticked again.
+        library::remove(&list.id, &s.track.uri);
+        s.recount();
+        assert_eq!(describe(&list.id, Some(&list), &s.added).1, "1 song");
+        library::delete(&list.id);
+        // Not drawn yet, it is nowhere for a toast to keep clear of.
+        assert!(s.rect().is_none());
+        s.at = Rect::from_min_size(pos2(10.0, 10.0), vec2(WIDTH, 200.0));
+        assert_eq!(s.rect(), Some(s.at));
+        // Every tick counts again.
+        let src = include_str!("saveto.rs");
+        let ui = &src[src.find("    pub(crate) fn save_to_ui(").unwrap()..src.find("    fn put(").unwrap()];
+        assert!(ui.contains("self.put(ctx, &track, &id, on);\n            if let Some(s) = &mut self.save_to {\n                s.recount();"));
+    }
 }

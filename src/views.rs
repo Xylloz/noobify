@@ -3966,10 +3966,12 @@ impl App {
         let export_open = self.export_notice.as_ref().filter(|n| n.at == at && !n.ffmpeg_missing && n.target_dir.is_dir()).map(|n| n.target_dir.clone());
         let export_fallback = self.export_notice.as_ref().filter(|n| n.at == at && n.ffmpeg_missing).map(|n| (n.playlist_key.clone(), n.title.clone(), n.tracks.clone()));
         let page_right = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map_or(bar.right(), |left| left - 12.0);
-        let cx = (bar.left() + page_right) / 2.0;
+        // ("Save to", open where the toast would be, is kept clear of: each tick in
+        // it says what it did in a toast, which covered the panel's last rows.)
+        let (cx, bottom, span) = toast_place(bar.left(), page_right, bar.top() - 14.0, self.save_to.as_ref().and_then(|s| s.rect()));
         let alpha = toast_alpha(elapsed, ttl);
-        let max_w = toast_width(page_right - bar.left());
-        let anchor = pos2(cx, bar.top() - 14.0);
+        let max_w = toast_width(span);
+        let anchor = pos2(cx, bottom);
         let report = self.toast_report.as_ref().filter(|(of, _)| *of == at).map(|(_, e)| e.clone());
         let (action, height) = render_floating_toast(ctx, anchor, max_w, alpha, &text, has_undo, export_open.is_some(), export_fallback.is_some(), report.is_some());
         record_toast_height(ctx, height);
@@ -10866,6 +10868,24 @@ fn record_toast_height(ctx: &egui::Context, height: f32) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("toast-h"), (frame, height)));
 }
 
+/// Where the toast goes over a page from `left` to `right`: its centre, its bottom and
+/// the room it has across. Centred just above the player bar (`bottom`), unless a panel
+/// stands there (`over`, "Save to" opened from the bar): then beside the panel, on
+/// the side with more room, or above it where neither side has room for a toast.
+fn toast_place(left: f32, right: f32, bottom: f32, over: Option<Rect>) -> (f32, f32, f32) {
+    let usual = ((left + right) / 2.0, bottom, right - left);
+    // (A toast of several lines with its buttons is no taller than this.)
+    const TALLEST: f32 = 160.0;
+    let Some(over) = over.filter(|o| o.bottom() > bottom - TALLEST && o.top() < bottom && o.right() > left && o.left() < right) else { return usual };
+    let (before, after) = (over.left() - 12.0 - left, right - over.right() - 12.0);
+    let (from, to) = if after >= before { (over.right() + 12.0, right) } else { (left, over.left() - 12.0) };
+    // (As narrow as a toast gets, with its margins: see `toast_width`.)
+    if to - from >= 220.0 + 48.0 {
+        return ((from + to) / 2.0, bottom, to - from);
+    }
+    (usual.0, over.top() - 8.0, usual.2)
+}
+
 /// Clamped maximum inner width for the floating toast pill.
 pub(crate) fn toast_width(span: f32) -> f32 {
     (span - 48.0).clamp(220.0, 520.0)
@@ -13531,6 +13551,32 @@ mod mix_mode_tests {
 #[cfg(test)]
 mod playlist_header_tests {
     use super::*;
+
+    /// A toast keeps clear of "Save to" when the panel stands where it would be (opened
+    /// from the player bar's heart): beside it, or above it on a narrow window.
+    #[test]
+    fn a_toast_keeps_clear_of_the_save_to_panel() {
+        let (left, right, bottom) = (8.0, 980.0, 686.0);
+        let usual = toast_place(left, right, bottom, None);
+        assert_eq!(usual, (494.0, 686.0, 972.0));
+        // The panel over the bar's heart: the toast goes to its right, where the room is.
+        let panel = Rect::from_min_max(pos2(170.0, 300.0), pos2(536.0, 650.0));
+        let (cx, y, span) = toast_place(left, right, bottom, Some(panel));
+        assert_eq!((y, span), (bottom, right - 548.0));
+        let pill = toast_width(span) + 30.0;
+        assert!(cx - pill / 2.0 >= panel.right() && cx + pill / 2.0 <= right, "the toast is beside the panel, inside the page");
+        // More room on its left: there.
+        let panel = Rect::from_min_max(pos2(600.0, 300.0), pos2(966.0, 650.0));
+        let (cx, _, span) = toast_place(left, right, bottom, Some(panel));
+        assert!(cx + (toast_width(span) + 30.0) / 2.0 <= panel.left());
+        // No room on either side (a narrow window): above the panel.
+        let panel = Rect::from_min_max(pos2(150.0, 300.0), pos2(516.0, 650.0));
+        assert_eq!(toast_place(left, 600.0, bottom, Some(panel)), (304.0, 292.0, 592.0));
+        // A panel well above the bar (opened under a row's heart), or off the page's
+        // span, is in no toast's way.
+        assert_eq!(toast_place(left, right, bottom, Some(Rect::from_min_max(pos2(170.0, 100.0), pos2(536.0, 400.0)))), usual);
+        assert_eq!(toast_place(left, right, bottom, Some(Rect::from_min_max(pos2(1000.0, 300.0), pos2(1366.0, 650.0)))), usual);
+    }
 
     /// A playlist's row of buttons never runs past the page's edge, however many it
     /// has (Continue export and Export folder among them) and however narrow the
