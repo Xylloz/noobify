@@ -66,11 +66,13 @@ enum Opening {
 /// of a sane length, all ASCII (anything else comes percent-encoded), and no spaces,
 /// control characters, quotes, backslashes or angle brackets in it. Nothing else is: not
 /// http, a file, a script, another app's link ("spotify:", "noobify://") or nothing at
-/// all, since Windows would open whatever handles it.
+/// all, since Windows would open whatever handles it. Nor one whose host comes after a
+/// name or a password ("https://accounts.spotify.com@evil.example/"): what stands
+/// before the "@" reads as the site, and is not where the browser goes.
 fn web_address(url: &str) -> bool {
     let Some(rest) = url.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !host.is_empty() && url.len() <= 2048 && !url.chars().any(|c| !c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>'))
+    !host.is_empty() && !host.contains('@') && url.len() <= 2048 && !url.chars().any(|c| !c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>'))
 }
 
 /// What `open_url` does with `url`; `sealed`: a test run.
@@ -292,11 +294,47 @@ pub(crate) fn player() -> Option<PlayerHandle> {
     PLAYER.locked().clone()
 }
 
+/// The longest line the feed takes, in bytes: many times what any command is (the
+/// longest is "show" with a link to open).
+const LINE_MOST: usize = 64 * 1024;
+
+/// The next line of what is sent to the feed, without its end; `None` when there is no
+/// more. An error when it is not text or is longer than `LINE_MOST`: whatever sends a
+/// line without end is not one of ours, and is not kept in memory for as long as it
+/// sends.
+fn line(from: &mut impl BufRead) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    let got = std::io::Read::take(&mut *from, LINE_MOST as u64 + 1).read_until(b'\n', &mut bytes)?;
+    if got == 0 {
+        return Ok(None);
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+        if bytes.last() == Some(&b'\r') {
+            bytes.pop();
+        }
+    } else if bytes.len() > LINE_MOST {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a line too long for the feed"));
+    }
+    String::from_utf8(bytes).map(Some).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn read(stream: TcpStream) {
     let mut reply = stream.try_clone().ok();
     let mut first = true;
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { return };
+    let mut from = BufReader::new(stream);
+    loop {
+        let line = match line(&mut from) {
+            Ok(Some(line)) => line,
+            Ok(None) => return,
+            // Not one of ours (or gone mid-line): closed, the feed to it too.
+            Err(_) => {
+                if let Some(out) = reply.as_ref() {
+                    let _ = out.shutdown(std::net::Shutdown::Both);
+                }
+                return;
+            }
+        };
         // A web page can reach this port too, but only by speaking HTTP: a connection
         // that opens with an HTTP request is a browser's, never one of ours, and is
         // closed before anything it says is done.
@@ -543,17 +581,59 @@ impl Spectrum {
 }
 
 #[cfg(test)]
+mod line_tests {
+    use super::{LINE_MOST, line};
+    use std::io::{BufReader, Read};
+
+    /// Lines come as they did, each without its end, the last with or without one.
+    #[test]
+    fn the_feed_reads_a_line_at_a_time() {
+        let mut from = BufReader::new(&b"{\"cmd\":\"toggle\"}\r\n\n{\"cmd\":\"next\"}"[..]);
+        assert_eq!(line(&mut from).unwrap().as_deref(), Some(r#"{"cmd":"toggle"}"#));
+        assert_eq!(line(&mut from).unwrap().as_deref(), Some(""));
+        assert_eq!(line(&mut from).unwrap().as_deref(), Some(r#"{"cmd":"next"}"#));
+        assert_eq!(line(&mut from).unwrap(), None);
+        // As long as a line may be, and no longer.
+        let most = [vec![b'a'; LINE_MOST], b"\nb\n".to_vec()].concat();
+        let mut from = BufReader::new(&most[..]);
+        assert_eq!(line(&mut from).unwrap().map(|l| l.len()), Some(LINE_MOST));
+        assert_eq!(line(&mut from).unwrap().as_deref(), Some("b"));
+        assert!(line(&mut BufReader::new(&vec![b'a'; LINE_MOST + 1][..])).is_err());
+        assert!(line(&mut BufReader::new(&b"\xff\xfe\n"[..])).is_err(), "not text");
+    }
+
+    /// A line without end is given up on once it is too long, however much more is
+    /// sent: no more of it is read, where before all of it was kept until it ended.
+    #[test]
+    fn a_line_without_end_is_not_kept() {
+        /// Sends "a" for ever, counting what was taken.
+        struct Endless(usize);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'a');
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+        }
+        let mut from = BufReader::new(Endless(0));
+        assert!(line(&mut from).is_err());
+        assert!(from.get_ref().0 <= LINE_MOST + 1 + from.capacity(), "read {} bytes of a line without end", from.get_ref().0);
+    }
+}
+
+#[cfg(test)]
 mod link_tests {
     use super::{Opening, open_url, opening, wanted, web_address};
 
     #[test]
     fn only_https_addresses_are_opened() {
-        for ok in ["https://www.spotify.com/account/privacy/", "https://noobify.xyz/", "HTTPS://github.com/Xylloz/noobify-releases#if-windows-warns-you", "https://example.com/discord/connect?state=abc&x=1"] {
+        // (An "@" past the host, in the path or what is asked, is only a letter there.)
+        for ok in ["https://www.spotify.com/account/privacy/", "https://noobify.xyz/", "HTTPS://github.com/Xylloz/noobify-releases#if-windows-warns-you", "https://example.com/discord/connect?state=abc&x=1", "https://example.com/@someone", "https://example.com/?to=a@b.example", "https://example.com:8443/#@x"] {
             assert!(web_address(ok), "{ok}");
             assert_eq!(opening(ok, false), Opening::Browser, "{ok}");
         }
         let long = format!("https://example.com/{}", "a".repeat(2100));
-        for no in ["", "https://", "https:///path", "http://example.com/", "file:///C:/Windows/System32/calc.exe", "C:\\Windows\\System32\\calc.exe", "javascript:alert(1)", "spotify:track:6habFhsOp2NvshLv26DqMb", "noobify://along?d=x", "ms-settings:privacy", "ftp://example.com/", "www.example.com", " https://example.com/", "https://example.com/a b", "https://example.com/\n", "https\u{3a}//", "h\u{e9}ttps://example.com/", "https://ex\u{e4}mple.com/", "https://example.com/caf\u{e9}", "https://example.com/\"onload", "https://example.com/a\\b", "https://example.com/<script>", "https://example.com/a>b", long.as_str()] {
+        for no in ["", "https://", "https:///path", "http://example.com/", "file:///C:/Windows/System32/calc.exe", "C:\\Windows\\System32\\calc.exe", "javascript:alert(1)", "spotify:track:6habFhsOp2NvshLv26DqMb", "noobify://along?d=x", "ms-settings:privacy", "ftp://example.com/", "www.example.com", " https://example.com/", "https://example.com/a b", "https://example.com/\n", "https\u{3a}//", "h\u{e9}ttps://example.com/", "https://ex\u{e4}mple.com/", "https://example.com/caf\u{e9}", "https://example.com/\"onload", "https://example.com/a\\b", "https://example.com/<script>", "https://example.com/a>b", "https://@evil.example/", "https://user:pass@evil.example/", "https://accounts.spotify.com@evil.example/login", "https://noobify.xyz:443@evil.example", "https://evil.example@", long.as_str()] {
             assert!(!web_address(no), "{no:?}");
             assert_eq!(opening(no, false), Opening::Refused, "{no:?}");
             assert_eq!(opening(no, true), Opening::Refused, "{no:?}");
