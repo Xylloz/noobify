@@ -96,6 +96,21 @@ macro_rules! ctrl {
 }
 pub(crate) use ctrl;
 
+/// A `Held::Alt` shortcut's keys as shown: `alt!("←")` is "Alt+←", and "Option+←" on
+/// a Mac, whose Alt key is called that.
+#[cfg(not(target_os = "macos"))]
+macro_rules! alt {
+    ($key:literal) => {
+        concat!("Alt+", $key)
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! alt {
+    ($key:literal) => {
+        concat!("Option+", $key)
+    };
+}
+
 /// Every shortcut, in the order the sheet lists them.
 pub const ALL: [Shortcut; 27] = [
     s(Act::PlayPause, Key::Space, Held::Nothing, "Space", "Play or pause", PLAYBACK, false),
@@ -115,8 +130,8 @@ pub const ALL: [Shortcut; 27] = [
     s(Act::Search, Key::Slash, Held::Nothing, "/", "Search", GOING, false),
     s(Act::Search, Key::K, Held::Ctrl, ctrl!("K"), "Search", GOING, true),
     s(Act::Queue, Key::Q, Held::Nothing, "Q", "Show or hide the queue", GOING, false),
-    s(Act::PageBack, Key::ArrowLeft, Held::Alt, "Alt+←", "Back (or the mouse's back button)", GOING, false),
-    s(Act::PageForward, Key::ArrowRight, Held::Alt, "Alt+→", "Forward", GOING, false),
+    s(Act::PageBack, Key::ArrowLeft, Held::Alt, alt!("←"), "Back (or the mouse's back button)", GOING, false),
+    s(Act::PageForward, Key::ArrowRight, Held::Alt, alt!("→"), "Forward", GOING, false),
     s(Act::Settings, Key::Comma, Held::Ctrl, ctrl!(","), "Settings", GOING, true),
     s(Act::Theme, Key::T, Held::Ctrl, ctrl!("T"), "Next theme", GOING, false),
     s(Act::Shortcuts, Key::Slash, Held::Ctrl, ctrl!("/"), "These shortcuts", GOING, true),
@@ -163,10 +178,15 @@ impl Combo {
         self.alt as u32 | (self.ctrl as u32) << 1 | (self.shift as u32) << 2
     }
 
-    /// As shown: "Ctrl+Alt+Space", "Ctrl+Shift+F8".
+    /// As shown: "Ctrl+Alt+Space", "Ctrl+Shift+F8". On a Mac its Alt key is called
+    /// Option ("Ctrl+Option+Space"); Ctrl here is the Control key there too.
     pub fn name(self) -> String {
+        self.name_as(cfg!(target_os = "macos"))
+    }
+
+    fn name_as(self, mac: bool) -> String {
         let mut out = String::new();
-        for (held, word) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
+        for (held, word) in [(self.ctrl, "Ctrl+"), (self.alt, if mac { "Option+" } else { "Alt+" }), (self.shift, "Shift+")] {
             if held {
                 out.push_str(word);
             }
@@ -250,13 +270,28 @@ pub struct Global {
 /// nothing, even with AltGr; Ctrl+Alt with Space or the arrows (the first defaults)
 /// are Windows Magnifier's and VS Code's, and Ctrl+Alt+F8 is held by older
 /// Intel graphics drivers (it restores their display defaults), so it is skipped.
-pub const GLOBAL: [Global; 5] = [
-    Global { act: Anywhere::PlayPause, default: Combo::ctrl_alt(0x75), repeat: false, what: "Play or pause" },
-    Global { act: Anywhere::Next, default: Combo::ctrl_alt(0x78), repeat: false, what: "Next song" },
-    Global { act: Anywhere::Prev, default: Combo::ctrl_alt(0x76), repeat: false, what: "Previous song" },
-    Global { act: Anywhere::Louder, default: Combo::ctrl_alt(0x7A), repeat: true, what: "noobify louder" },
-    Global { act: Anywhere::Quieter, default: Combo::ctrl_alt(0x79), repeat: true, what: "noobify quieter" },
-];
+///
+/// On a Mac (`mac`) the F-keys are the media keys unless Fn is held (F10 mutes and
+/// F11 turns the Mac's own volume down on a MacBook), so there it is Ctrl+Option with
+/// Enter and the arrows: left and right for the song before and after, up and down
+/// for the volume. Neither macOS nor the Cmd+Option shortcuts of apps use those.
+const fn globals(mac: bool) -> [Global; 5] {
+    const fn on(mac: bool, pc: u16, mac_key: u16) -> Combo {
+        Combo::ctrl_alt(if mac { mac_key } else { pc })
+    }
+    [
+        Global { act: Anywhere::PlayPause, default: on(mac, 0x75, 0x0D), repeat: false, what: "Play or pause" },
+        Global { act: Anywhere::Next, default: on(mac, 0x78, 0x27), repeat: false, what: "Next song" },
+        Global { act: Anywhere::Prev, default: on(mac, 0x76, 0x25), repeat: false, what: "Previous song" },
+        Global { act: Anywhere::Louder, default: on(mac, 0x7A, 0x26), repeat: true, what: "noobify louder" },
+        Global { act: Anywhere::Quieter, default: on(mac, 0x79, 0x28), repeat: true, what: "noobify quieter" },
+    ]
+}
+
+pub const GLOBAL: [Global; 5] = globals(cfg!(target_os = "macos"));
+
+/// The Alt key as it is called here: Option on a Mac.
+pub const ALT: &str = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
 
 pub fn global(act: Anywhere) -> &'static Global {
     GLOBAL.iter().find(|g| g.act == act).expect("every Anywhere is in GLOBAL")
@@ -309,9 +344,9 @@ pub fn refuse(chosen: &Chosen, act: Anywhere, combo: Combo) -> Option<String> {
     let held = ctrl as u8 + alt as u8 + shift as u8;
     let typed = matches!(vk, 0x30..=0x39 | 0x41..=0x5A);
     let why = if held == 0 {
-        "hold Ctrl, Alt or Shift with the key, or the key would stop working everywhere else".to_owned()
+        format!("hold Ctrl, {ALT} or Shift with the key, or the key would stop working everywhere else")
     } else if held == 1 {
-        "Ctrl, Alt or Shift alone with a key is every app's own shortcuts (Ctrl+C, Alt+F4…), so hold two of them".to_owned()
+        format!("Ctrl, {ALT} or Shift alone with a key is every app's own shortcuts (Ctrl+C, Alt+F4…), so hold two of them")
     } else if ctrl && alt && typed {
         "on many keyboards Ctrl+Alt is AltGr, and with a letter or number it types a character (like @ or €)".to_owned()
     } else if vk == 0x1B || vk == 0x09 || (ctrl && alt && vk == 0x2E) {
@@ -481,6 +516,8 @@ mod tests {
         for s in &ALL {
             assert_eq!(s.held == Held::Ctrl, s.keys.starts_with(&format!("{CTRL}+")), "{}", s.keys);
             assert!(!s.keys.contains(other), "{}", s.keys);
+            assert_eq!(s.held == Held::Alt, s.keys.starts_with(&format!("{ALT}+")), "{}", s.keys);
+            assert!(!s.keys.contains(if cfg!(target_os = "macos") { "Alt+" } else { "Option+" }), "{}", s.keys);
             // (As pressed: the modifier shown is the one that does it.)
             if s.held == Held::Ctrl {
                 assert!(press(s.key, egui::Modifiers::COMMAND).contains(&s.act), "{}", s.keys);
@@ -488,6 +525,7 @@ mod tests {
         }
         assert_eq!(keys(Act::Search), "/");
         assert_eq!(keys(Act::Settings), format!("{CTRL}+,"));
+        assert_eq!((alt!("←"), keys(Act::PageBack)), (format!("{ALT}+←").as_str(), format!("{ALT}+←").as_str()));
     }
 
     #[test]
@@ -509,7 +547,46 @@ mod tests {
             assert_eq!(refuse(&chosen, g.act, g.default), None, "{}", g.default.name());
             assert_eq!(chosen.combo(g.act), g.default);
         }
-        assert_eq!(GLOBAL.map(|g| g.default.name()), ["Ctrl+Alt+F6", "Ctrl+Alt+F9", "Ctrl+Alt+F7", "Ctrl+Alt+F11", "Ctrl+Alt+F10"]);
+        // Windows' and Linux's, as they were.
+        assert_eq!(globals(false).map(|g| g.default.name_as(false)), ["Ctrl+Alt+F6", "Ctrl+Alt+F9", "Ctrl+Alt+F7", "Ctrl+Alt+F11", "Ctrl+Alt+F10"]);
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(GLOBAL.map(|g| (g.act, g.default, g.repeat, g.what)), globals(mac).map(|g| (g.act, g.default, g.repeat, g.what)));
+        assert_eq!(GLOBAL.map(|g| g.default.name()), globals(mac).map(|g| g.default.name_as(mac)));
+    }
+
+    /// A Mac's defaults: no F-key among them (a MacBook's F-keys are its media keys:
+    /// F10 mutes, F11 and F12 are the volume), Ctrl+Option with a key that types
+    /// nothing, each its own, and shown by the names a Mac's keyboard has.
+    #[test]
+    fn a_macs_defaults_are_off_the_f_keys_and_shown_as_a_mac_names_them() {
+        let macs = globals(true);
+        for (n, g) in macs.iter().enumerate() {
+            let Combo { ctrl, alt, shift, vk } = g.default;
+            assert!(!(0x70..=0x87).contains(&vk), "{} is an F-key", g.default.name_as(true));
+            assert!(ctrl && alt && !shift);
+            // (Nothing `refuse` turns away: a key that types nothing, none the system keeps.)
+            assert!(matches!(vk, 0x0D | 0x25..=0x28), "{vk:#x}");
+            assert!(macs[n + 1..].iter().all(|o| o.default != g.default), "{} twice", g.default.name_as(true));
+            assert!(g.default.name_as(true).starts_with("Ctrl+Option+") && !g.default.name_as(true).contains("Alt"));
+            // What each does, and whether it goes on while held, is as everywhere.
+            let pc = &globals(false)[n];
+            assert!(g.act == pc.act && g.repeat == pc.repeat && g.what == pc.what);
+        }
+        assert_eq!(macs.map(|g| g.default.name_as(true)), ["Ctrl+Option+Enter", "Ctrl+Option+→", "Ctrl+Option+←", "Ctrl+Option+↑", "Ctrl+Option+↓"]);
+        assert_eq!(c("cas", 0x77).name_as(true), "Ctrl+Option+Shift+F8");
+        assert_eq!(c("cs", 0x77).name_as(true), "Ctrl+Shift+F8");
+        assert_eq!(ALT, if cfg!(target_os = "macos") { "Option" } else { "Alt" });
+        // Keys someone picked are theirs still: only one never picked follows the default.
+        let mut chosen = Chosen::default();
+        chosen.set(Anywhere::Louder, c("ca", 0x7A));
+        if cfg!(target_os = "macos") {
+            assert_eq!(chosen.combo(Anywhere::Louder), c("ca", 0x7A));
+            assert_eq!(chosen.combo(Anywhere::Quieter), c("ca", 0x28));
+        } else {
+            assert_eq!(chosen.combo(Anywhere::Quieter), c("ca", 0x79));
+        }
+        let kept: Chosen = serde_json::from_str(r#"{"louder":{"ctrl":true,"alt":true,"shift":false,"vk":122}}"#).unwrap();
+        assert_eq!(kept.combo(Anywhere::Louder), c("ca", 0x7A));
     }
 
     #[test]
@@ -579,7 +656,8 @@ mod tests {
         assert_eq!(c("a", 0).mods(), 1);
         assert_eq!(c("c", 0).mods(), 2);
         assert_eq!(c("s", 0).mods(), 4);
-        assert_eq!(c("cas", 0x77).name(), "Ctrl+Alt+Shift+F8");
+        assert_eq!(c("cas", 0x77).name_as(false), "Ctrl+Alt+Shift+F8");
+        assert_eq!(c("cas", 0x77).name(), format!("Ctrl+{ALT}+Shift+F8"));
         assert_eq!(c("cs", 0x22).name(), "Ctrl+Shift+PgDn");
     }
 

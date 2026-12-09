@@ -1136,7 +1136,7 @@ impl App {
                 let waiting = listening == Some(g.act);
                 let about = match &note {
                     Some((act, why)) if *act == g.act && waiting => why.clone(),
-                    _ if waiting => "Press the new keys, holding two of Ctrl, Alt and Shift. Esc keeps these.".to_owned(),
+                    _ if waiting => format!("Press the new keys, holding two of Ctrl, {} and Shift. Esc keeps these.", keys::ALT),
                     _ if taken.as_ref().is_some_and(|t| t.contains(&g.act)) => "Taken by another app, so it does nothing here. Click to pick other keys.".to_owned(),
                     _ => String::new(),
                 };
