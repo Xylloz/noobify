@@ -2393,6 +2393,16 @@ fn lists_as_now(page: &mut Page, playlists: &[Card], hidden: &[String]) {
     }
 }
 
+/// What is said of songs put into the playlist `name`, by how many it gained: none
+/// when it held them all already (as dropping files it holds says, see `App::dropped`).
+fn added_said(gained: usize, name: &str) -> String {
+    match gained {
+        0 => format!("Already in \"{name}\""),
+        1 => format!("Added to \"{name}\""),
+        n => format!("Added {n} songs to \"{name}\""),
+    }
+}
+
 /// Songs put into the playlist `list` join its page, when that is `page`: at its end,
 /// where they are when it is next opened, each once.
 fn show_added(page: &mut Page, list: &str, songs: &[Track]) {
@@ -5994,7 +6004,6 @@ impl App {
                 format!("Created \"{name}\"")
             }
             Edit::Add(list, songs) => {
-                let n = songs.len();
                 fetch(&songs);
                 let gained = library::add(&list.id, songs);
                 // Its page, open, shows them at once (the copy loading behind it too).
@@ -6002,7 +6011,8 @@ impl App {
                 if let Some(fresh) = self.fresh.as_mut() {
                     show_added(fresh, &list.id, &gained);
                 }
-                if n == 1 { format!("Added to \"{}\"", list.name) } else { format!("Added {n} songs to \"{}\"", list.name) }
+                // (As many as it gained: ones it held already aren't said to be added.)
+                added_said(gained.len(), &list.name)
             }
             Edit::Remove(id, t) => {
                 self.page.tracks.retain(|x| x.uri != t.uri);
@@ -8496,6 +8506,24 @@ mod playlist_page_tests {
         let code = &main_src[..main_src.find("mod turned_down_sign_in").unwrap()];
         assert_eq!(code.matches("as_changed_here(&mut self.page, self.nav.as_ref(), &self.playlists, &self.unliked);").count(), 1, "when the fresh page is done");
         assert_eq!(code.matches("as_changed_here(&mut page, self.nav.as_ref(), &self.playlists, &self.unliked);").count(), 1, "when the kept copy is shown");
+    }
+
+    /// Songs a playlist holds already aren't said to be added to it: the toast counts
+    /// what it gained, not what was asked.
+    #[test]
+    fn adding_says_how_many_the_playlist_gained() {
+        crate::store::test_profile();
+        let list = library::create("Says the truth").id;
+        let said = |songs: Vec<Track>| added_said(library::add(&list, songs).len(), "Says the truth");
+        assert_eq!(said(vec![song("youtube:said0000001")]), "Added to \"Says the truth\"");
+        assert_eq!(said(vec![song("youtube:said0000001")]), "Already in \"Says the truth\"");
+        // Three asked, one of them held and one twice: one gained.
+        assert_eq!(said(vec![song("youtube:said0000001"), song("youtube:said0000002"), song("youtube:said0000002")]), "Added to \"Says the truth\"");
+        assert_eq!(said(vec![song("youtube:said0000003"), song("youtube:said0000004"), song("youtube:said0000001")]), "Added 2 songs to \"Says the truth\"");
+        library::delete(&list);
+        let main_src = include_str!("main.rs");
+        let edit = &main_src[main_src.find("            Edit::Add(list, songs) => {").unwrap()..main_src.find("            Edit::Remove(id, t) => {").unwrap()];
+        assert!(edit.contains("added_said(gained.len(), &list.name)") && !edit.contains("songs.len()"));
     }
 
     /// A song liked while Liked Songs is open shows there at once, first (the newest),
