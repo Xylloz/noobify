@@ -301,7 +301,7 @@ pub fn channel_at(text: &str) -> Option<String> {
             return None;
         }
         const TABS: [&str; 9] = ["videos", "featured", "shorts", "streams", "releases", "playlists", "community", "about", "podcasts"];
-        let tab = |rest: &[&str]| rest.is_empty() || (rest.len() == 1 && TABS.contains(&rest[0]));
+        let tab = |rest: &[&str]| rest.is_empty() || (rest.len() == 1 && TABS.contains(&rest[0].to_ascii_lowercase().as_str()));
         return match parts.as_slice() {
             [at, rest @ ..] if at.len() > 1 && at.starts_with('@') && tab(rest) => Some(format!("https://www.youtube.com/{at}")),
             ["channel", id, rest @ ..] if id.starts_with("UC") && tab(rest) => Some(format!("https://www.youtube.com/channel/{id}")),

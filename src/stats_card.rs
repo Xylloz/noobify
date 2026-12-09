@@ -293,15 +293,16 @@ fn rank(ui: &Ui, at: egui::Pos2, i: usize) {
 }
 
 /// Where an artist on a card leads: their own page, found by name (the card has no id
-/// for them; see `crate::promoted`), not a search for the name.
-fn artist_nav(name: &str) -> Nav {
-    Nav::Artist(crate::api::Card { name: name.to_owned(), sub: "Artist".into(), ..Default::default() })
+/// for them; see `crate::promoted`), or a search for the name when nobody is found:
+/// a card names channels, SoundCloud profiles and files' artists too (`crate::OR_SEARCH`).
+pub(crate) fn artist_nav(name: &str) -> Nav {
+    Nav::Artist(crate::api::Card { name: name.to_owned(), sub: crate::OR_SEARCH.into(), ..Default::default() })
 }
 
 #[cfg(test)]
 #[test]
 fn an_artist_on_a_stats_card_opens_their_page_by_name() {
-    assert!(matches!(artist_nav("Tyler, The Creator"), Nav::Artist(c) if c.id.is_empty() && c.name == "Tyler, The Creator" && c.sub == "Artist"));
+    assert!(matches!(artist_nav("Tyler, The Creator"), Nav::Artist(c) if c.id.is_empty() && c.name == "Tyler, The Creator" && c.sub == crate::OR_SEARCH));
 }
 
 /// One row: its place (`rank`), a cover `side` high, the name and who it is by. True

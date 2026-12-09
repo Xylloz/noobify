@@ -370,6 +370,9 @@ enum Msg {
     Page(u64, Page),
     /// The artist a page opened by name alone turned out to be (see `promoted`).
     Named(u64, Card),
+    /// The page to show instead of the one loading under this id (see `or_search`):
+    /// opened only if that one is still the page on screen.
+    Instead(u64, Nav),
     /// The next stretch of a page that grows (see `grows`), for the page it was asked from.
     Grew(u64, Vec<Track>, Option<String>),
     Tiles(u64, Vec<(Kind, Card)>),
@@ -1624,6 +1627,26 @@ fn source_of(nav: &Nav, page: &Page) -> Option<(Kind, Card)> {
         Nav::YouTube(url) if page.label == "shared list" && url.starts_with(SHARED_LIST) => (Kind::YtList, own(url)),
         _ => return None,
     })
+}
+
+/// On the card of an artist opened by name alone (`Card::sub`): when nobody of that
+/// name is found, a search for the name is opened instead of a page saying so. For a
+/// name that may be nobody's entry anywhere (a friend's stats card names YouTube
+/// channels, SoundCloud profiles and local files' artists too).
+pub(crate) const OR_SEARCH: &str = "Artist, or a search";
+
+/// Where an artist's page opened by name leads when nobody of that name was found: a
+/// search for the name, if its card asks for that (`OR_SEARCH`); else nowhere (the page
+/// says nobody was found).
+/// Whether a page sent in place of the load `id` is still wanted: that load is the
+/// page on screen, both as this round of messages began (`began`) and now (`now`: a
+/// page opened since, by a message read before this one, is not replaced).
+fn instead_wanted(id: u64, began: u64, now: u64) -> bool {
+    id == began && id == now
+}
+
+fn or_search(c: &Card) -> Option<Nav> {
+    (c.id.is_empty() && c.sub == OR_SEARCH && !c.name.trim().is_empty()).then(|| Nav::Search(c.name.clone()))
 }
 
 /// The page of an artist opened by name alone (`nav`, no id: a local file's, a Discogs
@@ -4078,7 +4101,13 @@ impl App {
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
                     Nav::Artist(c) if c.id.is_empty() => {
-                        let found = named_in(&c.name, |name| artist_named(&api, spotify, name)).ok_or(format!("No page was found for {}", c.name))?;
+                        let Some(found) = named_in(&c.name, |name| artist_named(&api, spotify, name)) else {
+                            // Nobody of that name: a search for it, where the card
+                            // asks for one (taken only by the page that asked).
+                            let Some(search) = or_search(&c) else { return Err(format!("No page was found for {}", c.name)) };
+                            send(Msg::Instead(id, search));
+                            return Ok(());
+                        };
                         // The page on screen is theirs by id from here on (see `promoted`).
                         send(Msg::Named(id, found.clone()));
                         Nav::Artist(found)
@@ -6392,6 +6421,12 @@ impl App {
                 Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
                 Msg::Hero(id, hero) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).hero = Some(hero),
                 Msg::Kept(id, page) if id == current && self.loading => self.show_kept(ctx, page),
+                Msg::Instead(id, nav) if instead_wanted(id, current, self.page_id()) => {
+                    // In its place (Back leads to where the click was made), and the
+                    // rest of what the old load sent is read against the new page.
+                    self.go(ctx, nav);
+                    break;
+                }
                 Msg::Named(id, found) if id == current => {
                     if let Some(nav) = self.nav.as_ref().and_then(|nav| promoted(nav, &found)) {
                         self.nav = Some(nav);
@@ -7394,6 +7429,25 @@ mod artist_link_tests {
         }
     }
 
+    /// An artist opened by name from a stats card (who may be a channel, a SoundCloud
+    /// profile or a file's artist, with no entry anywhere) opens a search when nobody is
+    /// found, only for the page that asked; any other by-name page still says so.
+    #[test]
+    fn a_stats_cards_artist_nobody_is_found_for_opens_a_search() {
+        use super::{instead_wanted, or_search};
+        let Nav::Artist(asked) = crate::stats_card::artist_nav("zerofourtwozero") else { panic!("an artist's page, by name") };
+        assert!(asked.id.is_empty() && matches!(or_search(&asked), Some(Nav::Search(q)) if q == "zerofourtwozero"));
+        // A file's or an upload's artist link: no search in its place.
+        let Nav::Artist(plain) = artist_page(&Track { uri: "file:x".into(), artists: "Nobody Known".into(), ..Default::default() }) else { panic!() };
+        assert!(or_search(&plain).is_none());
+        assert!(or_search(&Card { id: "abc".into(), ..asked.clone() }).is_none() && or_search(&Card { name: " ".into(), ..asked.clone() }).is_none());
+        // Found, the page is an artist's as any other (the mark is gone).
+        let found = Card { id: "abc".into(), name: "Zero".into(), ..Default::default() };
+        assert!(matches!(super::promoted(&Nav::Artist(asked), &found), Some(Nav::Artist(c)) if c.sub == "Artist"));
+        // Only the load still on screen is replaced.
+        assert!(instead_wanted(7, 7, 7) && !instead_wanted(7, 8, 8) && !instead_wanted(7, 7, 8) && !instead_wanted(7, 8, 7));
+    }
+
     /// A pasted channel or profile link opens their page (Follow, radio, their artist),
     /// by one address whatever tab or spelling was pasted; a playlist, a set, a video
     /// and a short link open as they always did.
@@ -7407,6 +7461,8 @@ mod artist_link_tests {
             ("https://www.youtube.com/@Drake", "https://www.youtube.com/@Drake"),
             ("youtube.com/@Drake/videos", "https://www.youtube.com/@Drake"),
             ("https://m.youtube.com/@Drake/featured?si=abc", "https://www.youtube.com/@Drake"),
+            ("https://www.youtube.com/@Drake/Videos", "https://www.youtube.com/@Drake"),
+            ("https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ/STREAMS", "https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ"),
             ("https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ", "https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ"),
             ("https://www.youtube.com/c/DrakeOfficial/", "https://www.youtube.com/c/DrakeOfficial"),
             ("https://www.youtube.com/user/DrakeVEVO", "https://www.youtube.com/user/DrakeVEVO"),
