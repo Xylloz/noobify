@@ -1820,9 +1820,14 @@ impl App {
         let mut want_covers: Vec<String> = Vec::new();
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
-        if !needle.is_empty() && (self.lowered.0 != self.page.tracks.len() || self.lowered.1 != self.visit) {
-            let text = self.page.tracks.iter().map(|t| format!("{}\u{1}{}\u{1}{}", t.name, t.artists, t.album).to_lowercase()).collect();
-            self.lowered = (self.page.tracks.len(), self.visit, text);
+        // (Made again when the list changes, by its `stamp`: by its length alone, a
+        // song taken out and another put in left the words of the one that went.)
+        if !needle.is_empty() {
+            let stamp = crate::arrange::stamp(&self.page.tracks) as usize;
+            if lowered_is_stale(&self.lowered, stamp, self.page.tracks.len(), self.visit) {
+                let text = self.page.tracks.iter().map(|t| format!("{}\u{1}{}\u{1}{}", t.name, t.artists, t.album).to_lowercase()).collect();
+                self.lowered = (stamp, self.visit, text);
+            }
         }
         // Songs Spotify hasn't described (yet: they're asked for again) aren't shown.
         let shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| !self.page.tracks[i].unloaded() && (needle.is_empty() || self.lowered.2[i].contains(&needle))).collect();
@@ -8408,6 +8413,13 @@ fn sort_control_w(ui: &Ui, view: &crate::arrange::View, words: bool) -> f32 {
     ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), pal().dim).size().x + 16.0
 }
 
+/// Whether the filter's lower-cased copy of a list's words (`lowered`: the list's
+/// `arrange::stamp` and the visit it was made on, then the words) is no longer that of
+/// the list as it is: changed (`stamp`, `len`), or another page (`visit`).
+fn lowered_is_stale(lowered: &(usize, u64, Vec<String>), stamp: usize, len: usize, visit: u64) -> bool {
+    lowered.0 != stamp || lowered.1 != visit || lowered.2.len() != len
+}
+
 /// A page's row of buttons under its title, wrapping onto more rows inside the page
 /// (`right`: its right edge) where they don't all fit on one. `tall`: its first row's
 /// height. A plain row ran past the edge instead, and whatever is wider than the page
@@ -13551,6 +13563,31 @@ mod mix_mode_tests {
 #[cfg(test)]
 mod playlist_header_tests {
     use super::*;
+
+    /// The filter looks through the list as it is: a song taken out and another put in
+    /// (as many as before) has the words made again, as does a name filled in.
+    #[test]
+    fn the_filter_follows_a_list_changed_without_changing_length() {
+        let song = |uri: &str, name: &str| Track { uri: uri.into(), name: name.into(), ..Default::default() };
+        let mut tracks = vec![song("youtube:aaaaaaaaaaa", "Low Tide"), song("youtube:bbbbbbbbbbb", "Static Bloom")];
+        let stamp = |tracks: &[Track]| crate::arrange::stamp(tracks) as usize;
+        let lowered = (stamp(&tracks), 3u64, vec!["low tide".to_owned(), "static bloom".to_owned()]);
+        assert!(!lowered_is_stale(&lowered, stamp(&tracks), 2, 3));
+        // One out, one in: as long as it was, and not the same.
+        tracks.remove(0);
+        tracks.push(song("youtube:ccccccccccc", "Ember Line"));
+        assert!(lowered_is_stale(&lowered, stamp(&tracks), 2, 3));
+        // A name filled in where it is.
+        let mut named = vec![song("youtube:aaaaaaaaaaa", "Low Tide"), song("youtube:bbbbbbbbbbb", "Static Gloom")];
+        assert!(lowered_is_stale(&lowered, stamp(&named), 2, 3));
+        named[1].name = "Static Bloom".into();
+        assert!(!lowered_is_stale(&lowered, stamp(&named), 2, 3));
+        // Another page, or (as `Msg::Filled` says it) told to be made again.
+        assert!(lowered_is_stale(&lowered, lowered.0, 2, 4));
+        assert!(lowered_is_stale(&(usize::MAX, 3, lowered.2.clone()), lowered.0, 2, 3));
+        // (Never trusted for a list of another length: it is read by each song's place.)
+        assert!(lowered_is_stale(&lowered, lowered.0, 3, 3));
+    }
 
     /// A toast keeps clear of "Save to" when the panel stands where it would be (opened
     /// from the player bar's heart): beside it, or above it on a narrow window.

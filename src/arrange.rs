@@ -239,14 +239,48 @@ pub fn queue(tracks: &[Track], shown: &[usize], from: usize) -> (Vec<Track>, usi
     (shown.iter().map(|&i| tracks[i].clone()).collect(), shown.iter().position(|&i| i == from).unwrap_or(0))
 }
 
+/// A number that changes when a list of songs does: one put in, taken out, moved or
+/// replaced, or its name, artists, album, date or length filled in or edited. What is
+/// worked out from a list (its order, its lower-cased words for the filter) is kept by
+/// it, and made again only when it changes. It reads every song once, eight letters
+/// at a time: cheap beside the sorting and searching it saves, and unlike a count kept
+/// where the list is changed (in dozens of places), never left behind by one of them.
+pub fn stamp(tracks: &[Track]) -> u64 {
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
+    }
+    fn words(mut h: u64, s: &str) -> u64 {
+        let mut parts = s.as_bytes().chunks_exact(8);
+        for part in &mut parts {
+            h = mix(h, u64::from_le_bytes(part.try_into().unwrap_or_default()));
+        }
+        let mut last = [0u8; 8];
+        last[..parts.remainder().len()].copy_from_slice(parts.remainder());
+        mix(mix(h, u64::from_le_bytes(last)), s.len() as u64)
+    }
+    tracks.iter().fold(tracks.len() as u64, |h, t| {
+        let h = [&t.uri, &t.name, &t.artists, &t.album].into_iter().fold(h, |h, s| words(h, s));
+        mix(mix(h, t.added_at), t.duration_ms as u64)
+    })
+}
+
+/// When the song bank and the video notes were last asked about a list kept to what
+/// is downloaded or has a video: they change by themselves (a download ends, a video
+/// is found) with nothing to say so, so such a list is arranged again each second.
+/// Any other never asks them: 0.
+fn facts_tick(only: &Only, now: u64) -> u64 {
+    if only.downloaded || only.video { now } else { 0 }
+}
+
 /// A list as last arranged (see `arrange`): sorting thousands of songs and asking the
 /// song bank and the video notes about each is done again only when the list, what it
 /// is kept to or how it is sorted changed, not every frame.
 #[derive(Default)]
 pub struct Arranged {
-    /// What it was made from: the songs shown before arranging, which list (its place
-    /// in memory and length), how, and the latest play then.
-    from: (Vec<usize>, (usize, usize), Sort, bool, Only, Option<u64>),
+    /// What it was made from: the songs shown before arranging, which list (its
+    /// `stamp` and length), how, the latest play then, and when the song bank and the
+    /// video notes were asked (see `facts_tick`).
+    from: (Vec<usize>, (u64, usize), Sort, bool, Only, Option<u64>, u64),
     order: Vec<usize>,
 }
 
@@ -257,7 +291,9 @@ impl Arranged {
         if view.sort == Sort::Own && !view.only.any() {
             return shown;
         }
-        let from = (shown, (tracks.as_ptr() as usize, tracks.len()), view.sort, view.desc, view.only, latest);
+        // (By what the list holds, not where it is in memory and how long: a song
+        // taken out and another put in left both as they were, and the order stale.)
+        let from = (shown, (stamp(tracks), tracks.len()), view.sort, view.desc, view.only, latest, facts_tick(&view.only, crate::now_secs()));
         if from != self.from {
             let mut order = from.0.clone();
             arrange(tracks, &mut order, view, &Known::default());
@@ -602,6 +638,45 @@ mod tests {
         assert_eq!(order(by(Sort::Artist, false), &f), [2, 0, 3, 1]);
         assert_eq!(order(by(Sort::Platform, false), &f), [2, 0, 3, 1]);
         assert_eq!(order(by(Sort::Platform, true), &f), [1, 0, 3, 2]);
+    }
+
+    /// A sorted list is put in order again when its songs change, even as many as
+    /// before in the same place in memory: by where it was and how long, a song taken
+    /// out and another put in left the old order, pointing at the wrong songs.
+    #[test]
+    fn a_sorted_list_is_arranged_again_when_its_songs_change_in_place() {
+        let view = View { sort: Sort::Title, ..Default::default() };
+        let mut tracks = vec![song("Bravo", "youtube:bbbbbbbbbbb", 1, 100), song("Alpha", "youtube:aaaaaaaaaaa", 2, 100)];
+        let mut kept = Arranged::default();
+        assert_eq!(kept.of(&tracks, vec![0, 1], &view, None), [1, 0]);
+        // In place: the same list in memory, as long as it was.
+        let was = tracks.as_ptr();
+        tracks[1] = song("Charlie", "youtube:ccccccccccc", 3, 100);
+        assert_eq!((tracks.as_ptr(), tracks.len()), (was, 2));
+        assert_eq!(kept.of(&tracks, vec![0, 1], &view, None), [0, 1]);
+        // A name filled in where it is.
+        tracks[0].name = "Delta".into();
+        assert_eq!(kept.of(&tracks, vec![0, 1], &view, None), [1, 0]);
+        // The stamp tells what a sort or the filter reads apart, and the order too.
+        let s = stamp(&tracks);
+        assert_eq!(s, stamp(&tracks.clone()));
+        let mut other = tracks.clone();
+        other.swap(0, 1);
+        assert_ne!(s, stamp(&other));
+        for change in [|t: &mut Track| t.artists = "Someone".into(), |t: &mut Track| t.album = "Somewhere".into(), |t: &mut Track| t.added_at += 1, |t: &mut Track| t.duration_ms += 1, |t: &mut Track| t.uri = "youtube:ddddddddddd".into()] {
+            let mut other = tracks.clone();
+            change(&mut other[1]);
+            assert_ne!(s, stamp(&other));
+        }
+        // (Words moved from one field to the next are not the same song.)
+        let split = |name: &str, artists: &str| stamp(&[Track { name: name.into(), artists: artists.into(), ..Default::default() }]);
+        assert_ne!(split("ab", "c"), split("a", "bc"));
+        assert_ne!(stamp(&[]), stamp(&[Track::default()]));
+        // Kept to what is downloaded or has a video, the bank and the video notes are
+        // asked again each second: they change with nothing to say so. Else never.
+        let only = |downloaded, video| Only { downloaded, video, ..Default::default() };
+        assert_eq!((facts_tick(&only(true, false), 7), facts_tick(&only(false, true), 8)), (7, 8));
+        assert_eq!(facts_tick(&Only { unplayed: true, places: 1, ..Default::default() }, 9), 0);
     }
 
     #[test]
