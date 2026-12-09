@@ -1806,13 +1806,19 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
         // the chart beside the caption (which then ends short of it).
         let words = ui.painter().layout_no_wrap(format!("Average {}", length(mean)), FontId::proportional(10.5), p.accent2);
         let at = average_label(area, chart, y, words.size(), &drawn);
-        if at.top() < chart.top() - words.size().y {
-            caption.set_right(at.left() - 12.0);
-        }
+        caption.set_right(caption_end(at, chart, caption.right()));
         ui.painter().galley(at.min, words, p.accent2);
     }
     let said = said.unwrap_or_else(|| format!("Listening time per {}{}", s.unit, if s.unit == "day" { "  ·  click a day to see what you played" } else { "" }));
     ui.painter().with_clip_rect(caption).text(area.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
+}
+
+/// Where the chart's caption ends, the "Average …" label written at `at`: short of
+/// the label wherever any of it is in the caption's band above the chart (above the
+/// chart beside the caption, or on a line so near the chart's top that the label
+/// over it reaches up into the band), else at `right`.
+fn caption_end(at: Rect, chart: Rect, right: f32) -> f32 {
+    if at.top() < chart.top() { right.min(at.left() - 12.0) } else { right }
 }
 
 /// Where the chart's "Average …" label (`size`) is written: on the average's line
@@ -2613,6 +2619,18 @@ mod tests {
         let quiet = [0.9, 0.8, 0.95, 0.7, 0.1, 0.1, 0.1];
         let y = line(&quiet);
         assert_eq!(average_label(area, chart, y, size, &bars(&quiet)).right_bottom(), pos2(chart.right(), y - 3.0));
+        // The caption ends short of the label whenever any of the label is in the band
+        // above the chart: beside the caption, or on a line near the chart's top (the
+        // label over it reaching 6 into the band was not counted, and the caption ran
+        // under it).
+        let beside = average_label(area, chart, line(&week), size, &bars(&week));
+        assert_eq!(caption_end(beside, chart, area.right()), beside.left() - 12.0);
+        let near_top = Rect::from_min_max(pos2(chart.right() - size.x, chart.top() - 6.0), pos2(chart.right(), chart.top() + 7.0));
+        assert!(near_top.top() >= chart.top() - size.y, "the old test passed this one over");
+        assert_eq!(caption_end(near_top, chart, area.right()), near_top.left() - 12.0);
+        let on_line = average_label(area, chart, line(&quiet), size, &bars(&quiet));
+        assert!(on_line.top() >= chart.top());
+        assert_eq!(caption_end(on_line, chart, area.right()), area.right());
         // Whatever the days, it never lies on a bar.
         let mut seed = 0x2545F491u32;
         for _ in 0..500 {
