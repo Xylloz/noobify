@@ -87,6 +87,8 @@ enum Act {
     Ask(NameDialog),
     /// Follow this artist, or stop.
     Follow(Card, bool),
+    /// Save this album to the library, or take it out.
+    SaveAlbum(Card, bool),
     /// "Not the same artist": this account (kin id) taken out of the page's artist
     /// (the page's accounts, kin ids), and what it is called.
     Split(String, Vec<String>, String),
@@ -1745,6 +1747,9 @@ impl App {
                 // Followed here (a channel among them): no longer followed, rather than
                 // hidden, which kept it in the library's file and back at the next start.
                 self.follow(&ctx, c, false);
+            } else if crate::library::saves_album(&c.id) {
+                // An album saved here, likewise: no longer saved.
+                self.save_album(&ctx, c, false);
             } else {
                 self.hide_from_library(&ctx, &c);
             }
@@ -1778,6 +1783,9 @@ impl App {
         match self.nav.as_ref()? {
             Nav::Playlist(c) if has(&self.playlists, &c.id) => Some(Pin::new(Shelf::Playlist, &c.id)),
             Nav::YouTube(id) if has(&self.sc_cards, id) => Some(Pin::new(Shelf::Playlist, id)),
+            // (An album by the id the library keeps it under, whichever link or song
+            // its page was opened from.)
+            Nav::Album(_) | Nav::YouTube(_) if self.page.album.as_ref().is_some_and(|a| has(&self.albums, &a.id)) => self.page.album.as_ref().map(|a| Pin::new(Shelf::Album, &a.id)),
             Nav::Album(id) if has(&self.albums, id) => Some(Pin::new(Shelf::Album, id)),
             Nav::Artist(c) if has(&self.artists, &c.id) => Some(Pin::new(Shelf::Artist, &c.id)),
             Nav::Channel(_) if has(&self.artists, &self.page.link) => Some(Pin::new(Shelf::Artist, &self.page.link)),
@@ -2147,6 +2155,15 @@ impl App {
                                 }
                                 if chip(ui, "Artist radio", false) {
                                     act = Some(Act::Open(Nav::Radio(crate::artist_radio(id, &me.name, me.art))));
+                                }
+                            }
+                            // An album is saved to the library in one click, and taken out
+                            // by the next: kept here, with or without Spotify.
+                            if let Some(album) = &self.page.album {
+                                let saved = album_saved(&self.albums, &album.id);
+                                let hint = if saved { "In your library: click to take it out" } else { "Keeps this album in your library, under Albums" };
+                                if chip_response(ui, if saved { "Saved" } else { "Save" }, saved).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                                    act = Some(Act::SaveAlbum(album.clone(), !saved));
                                 }
                             }
                             // A playlist opened from a link (Spotify's, YouTube's, SoundCloud's)
@@ -3046,6 +3063,7 @@ impl App {
             // for Home itself: going there again here loaded Home twice.)
             Some(Act::Remove(c)) => self.hide_from_library(&ctx, &c),
             Some(Act::Follow(artist, on)) => self.follow(&ctx, artist, on),
+            Some(Act::SaveAlbum(album, on)) => self.save_album(&ctx, album, on),
             Some(Act::Split(off, group, name)) => {
                 crate::kinship::split(&off, &group);
                 self.toast = Some((std::time::Instant::now(), format!("{name} is shown on its own page from now on")));
@@ -8474,6 +8492,12 @@ fn list_tools_w(songs: usize, asks_spotify: bool, counted_w: f32) -> f32 {
     parts.iter().filter(|w| **w > 0.0).map(|w| w + 10.0).sum::<f32>() - if parts.iter().any(|w| *w > 0.0) { 10.0 } else { 0.0 }
 }
 
+/// Whether an album's page says "Saved": it is among the library's albums, saved here
+/// or on Spotify.
+fn album_saved(albums: &[Card], id: &str) -> bool {
+    albums.iter().any(|a| a.id == id)
+}
+
 /// How wide a chip saying `label` is (see `chip_response`).
 fn chip_w(ui: &Ui, label: &str) -> f32 {
     ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.0), pal().text).size().x + 18.0
@@ -13796,6 +13820,29 @@ mod playlist_header_tests {
         // On a row of their own on a narrow page, beside the buttons on a wide one.
         assert_eq!(beside_at.first().map(|b| b.1), Some(false), "{beside_at:?}");
         assert_eq!(beside_at.last().map(|b| b.1), Some(true), "{beside_at:?}");
+    }
+
+    /// An album's page has Save, and Saved once it is in the library (saved here or
+    /// on Spotify): one click each way, on the album the page carries, and taking one
+    /// out from the library's own list unsaves one saved here rather than hiding it.
+    #[test]
+    fn an_albums_page_saves_it_and_takes_it_out() {
+        let album = |id: &str| Card { id: id.into(), ..Default::default() };
+        let library = [album("deezer:1"), album("4aawyAB9vmqN3uQ7FjRGTy")];
+        assert!(album_saved(&library, "deezer:1") && album_saved(&library, "4aawyAB9vmqN3uQ7FjRGTy"));
+        assert!(!album_saved(&library, "deezer:2") && !album_saved(&[], "deezer:1"));
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("let saved = album_saved(&self.albums, &album.id);"));
+        assert!(code.contains("act = Some(Act::SaveAlbum(album.clone(), !saved));"));
+        assert!(code.contains("Some(Act::SaveAlbum(album, on)) => self.save_album(&ctx, album, on),"));
+        let hide = &code[code.find("        if let Some(c) = hide {").unwrap()..];
+        let (unsave, hidden) = (hide.find("self.save_album(&ctx, c, false);").unwrap(), hide.find("self.hide_from_library(&ctx, &c);").unwrap());
+        assert!(unsave < hidden);
+        // Nothing is asked of Spotify: one saved there is only hidden here.
+        let main_src = include_str!("main.rs");
+        let save = &main_src[main_src.find("    fn save_album(&mut self, ctx: &egui::Context, album: Card, on: bool) {").unwrap()..main_src.find("    fn go_back(&mut self, ctx: &egui::Context) {").unwrap()];
+        assert!(save.contains("library::save_album(&album, on);") && save.contains("self.hide_from_library(ctx, &album);") && !save.contains("api"));
     }
 
     /// An emptied playlist keeps its row of buttons: its menu (rename, cover, pin,

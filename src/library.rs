@@ -33,6 +33,10 @@ struct Own {
     /// playlist file), by id: Home's "Local & imported" row. Absent from older files.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     imported: Vec<String>,
+    /// The albums saved here, newest first. Absent from older files (and left out of
+    /// this one while there are none, so it reads as it always did).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    albums: Vec<Card>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -282,6 +286,31 @@ pub fn settle_in(list: &mut Vec<Card>, found: &Card) -> bool {
         true
     });
     true
+}
+
+/// The library's albums: those saved here, then the ones saved on Spotify (each once:
+/// one saved in both places is the one saved here).
+pub fn albums(from_spotify: &[Card]) -> Vec<Card> {
+    let mut all = OWN.read(|own| own.albums.clone());
+    all.extend(from_spotify.iter().filter(|c| !all.iter().any(|a| a.id == c.id)).cloned().collect::<Vec<_>>());
+    all
+}
+
+/// Whether the album with this id is saved here.
+pub fn saves_album(id: &str) -> bool {
+    OWN.read(|own| own.albums.iter().any(|a| a.id == id))
+}
+
+/// Saves an album here, or takes out one that was: one of Spotify's, the catalogue's
+/// or Discogs's, by the id its page opens by. Kept in library.json only; nothing is
+/// sent anywhere, and no Spotify account is changed.
+pub fn save_album(album: &Card, on: bool) {
+    change(|own| {
+        own.albums.retain(|a| a.id != album.id);
+        if on {
+            own.albums.insert(0, Card { added: crate::now_secs(), ..album.clone() });
+        }
+    });
 }
 
 /// Makes a playlist, empty for now. Its id is the time in ms, or the first one after
@@ -631,6 +660,66 @@ mod tests {
         // Deleted, there's none until songs are dropped with nowhere to go again.
         super::delete(&made.id);
         assert!(super::catch_all().is_none_or(|c| c.id != made.id));
+    }
+
+    /// library.json with albums saved here and without: without, the file is as it
+    /// always was (no `albums` at all); with, they come back as saved; and a build from
+    /// before albums could be saved here still reads either (it has no such field).
+    #[test]
+    fn the_librarys_file_reads_with_and_without_saved_albums() {
+        use super::*;
+        /// The library as builds before this one knew it.
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default)]
+        struct Before {
+            lists: Vec<(String, String)>,
+            artists: Vec<Card>,
+        }
+        let mut own = Own { lists: vec![("own:1".into(), "Mine".into())], ..Default::default() };
+        let without = serde_json::to_string(&own).unwrap();
+        assert!(!without.contains("albums"), "{without}");
+        assert!(serde_json::from_str::<Own>(&without).unwrap().albums.is_empty());
+        own.albums = vec![Card { id: "deezer:album:7".into(), name: "Night Drive".into(), sub: "Vela".into(), art: Some("https://e.example/c.jpg".into()), added: 5, ..Default::default() }];
+        let with = serde_json::to_string(&own).unwrap();
+        let back: Own = serde_json::from_str(&with).unwrap();
+        assert_eq!(back.albums.iter().map(|a| (a.id.as_str(), a.name.as_str(), a.sub.as_str(), a.added)).collect::<Vec<_>>(), [("deezer:album:7", "Night Drive", "Vela", 5)]);
+        assert_eq!(back.albums[0].art.as_deref(), Some("https://e.example/c.jpg"));
+        assert_eq!(back.lists, own.lists);
+        // A file from before reads here, and this one's reads there.
+        let old = r#"{"lists":[["own:1","Mine"]],"names":{},"dropped":{},"unliked":[],"artists":[],"covers":{}}"#;
+        let read: Own = serde_json::from_str(old).unwrap();
+        assert!(read.albums.is_empty() && read.lists == own.lists);
+        for file in [&without, &with] {
+            let before: Before = serde_json::from_str(file).unwrap();
+            assert!(before.lists == own.lists && before.artists.is_empty());
+        }
+    }
+
+    /// Save and Saved: an album saved here is in the library, newest first and once,
+    /// ahead of Spotify's (one saved in both places is listed once, as saved here);
+    /// taken out, it is gone from the file, and Spotify's are as they were.
+    #[test]
+    fn an_album_is_saved_here_and_taken_out_again() {
+        crate::store::test_profile();
+        let album = |id: &str, name: &str| crate::api::Card { id: id.into(), name: name.into(), sub: "Vela".into(), ..Default::default() };
+        let (a, b) = (album("toggle-test:a", "First"), album("toggle-test:b", "Second"));
+        let mine = || super::albums(&[]).into_iter().filter(|c| c.id.starts_with("toggle-test:")).map(|c| c.id).collect::<Vec<_>>();
+        assert!(!super::saves_album(&a.id));
+        super::save_album(&a, true);
+        super::save_album(&b, true);
+        // (Saved twice, still one.)
+        super::save_album(&a, true);
+        assert!(super::saves_album(&a.id) && super::saves_album(&b.id));
+        assert_eq!(mine(), ["toggle-test:a", "toggle-test:b"]);
+        assert!(super::albums(&[]).iter().filter(|c| c.id == a.id).all(|c| c.added > 0));
+        // Spotify lists one of them too, and one of its own: each once, its own last.
+        let spotify = [album("toggle-test:b", "Second (as Spotify has it)"), album("toggle-test:s", "Spotify's")];
+        let all: Vec<(String, String)> = super::albums(&spotify).into_iter().filter(|c| c.id.starts_with("toggle-test:")).map(|c| (c.id, c.name)).collect();
+        assert_eq!(all, [("toggle-test:a".to_owned(), "First".to_owned()), ("toggle-test:b".to_owned(), "Second".to_owned()), ("toggle-test:s".to_owned(), "Spotify's".to_owned())]);
+        super::save_album(&a, false);
+        super::save_album(&b, false);
+        assert!(!super::saves_album(&a.id) && mine().is_empty());
+        assert_eq!(super::albums(&spotify).into_iter().filter(|c| c.id.starts_with("toggle-test:")).count(), 2);
     }
 
     #[test]

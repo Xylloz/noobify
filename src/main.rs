@@ -292,6 +292,10 @@ struct Page {
     /// by while it is open, kept with it when saved, and shared again with it.
     #[serde(default)]
     shared_mix: Option<crate::transitions::PlaylistMix>,
+    /// On an album's page, the album as the library keeps it: its id is what opens it
+    /// again (see `nav_for`), whichever link or song the page was opened from.
+    #[serde(default)]
+    album: Option<Card>,
 }
 
 /// A search's top result as the page shows it: what it is (an artist, an album, a
@@ -620,7 +624,10 @@ struct App {
     spotify_lists: Vec<Card>,
     /// The songs liked on Spotify and unliked here (see `library`).
     unliked: std::collections::HashSet<String>,
+    /// The library's albums: those saved here, then Spotify's (see `library::albums`).
     albums: Vec<Card>,
+    /// The albums Spotify lists, less the hidden ones: what `albums` is laid over.
+    spotify_albums: Vec<Card>,
     artists: Vec<Card>,
     /// Sidebar chip: show only this kind of library item.
     lib_filter: Option<Kind>,
@@ -3303,7 +3310,8 @@ impl App {
             },
             spotify_lists: Vec::new(),
             unliked: library::unliked(),
-            albums: Vec::new(),
+            albums: library::albums(&[]),
+            spotify_albums: Vec::new(),
             artists: library::artists(&[]),
             lib_filter: None,
             lib_rail: config::load().lib_rail,
@@ -3553,7 +3561,10 @@ impl App {
         if let Some((spotify_lists, albums, artists)) = saved {
             let spotify_lists: Vec<Card> = spotify_lists;
             self.playlists = library::playlists(&spotify_lists.iter().filter(|c| !library::is_own(&c.id)).cloned().collect::<Vec<_>>());
-            (self.spotify_lists, self.albums, self.artists) = (spotify_lists, albums, artists);
+            let albums: Vec<Card> = albums;
+            // (Spotify's albums as it lists them; the ones saved here lead them.)
+            self.albums = library::albums(&albums);
+            (self.spotify_lists, self.spotify_albums, self.artists) = (spotify_lists, albums, artists);
             self.spotify_lists.retain(|c| !library::is_own(&c.id));
         }
 
@@ -3680,7 +3691,7 @@ impl App {
                 cfg.hidden.push(entry);
             }
         });
-        for list in [&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.artists] {
+        for list in [&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.spotify_albums, &mut self.artists] {
             list.retain(|x| x.id != c.id);
         }
         self.lists_changed();
@@ -3808,7 +3819,9 @@ impl App {
         self.player = None; // dropping the last handle stops the engine
         self.spotify_lists.clear();
         self.playlists = library::playlists(&[]);
-        self.albums.clear();
+        // (The albums saved here are the listener's with or without Spotify.)
+        self.spotify_albums.clear();
+        self.albums = library::albums(&[]);
         self.artists.clear();
         self.recent.clear();
         self.back.clear();
@@ -3907,6 +3920,24 @@ impl App {
             self.say(format!("No longer following {}", artist.name), None);
         } else {
             self.hide_from_library(ctx, &artist);
+        }
+    }
+
+    /// Saves an album to the library, or takes it out. Like the rest of the library
+    /// this is kept here: nothing changes on Spotify, and one saved there is only
+    /// hidden (it can be brought back from the account menu, or by saving it again).
+    fn save_album(&mut self, ctx: &egui::Context, album: Card, on: bool) {
+        library::save_album(&album, on);
+        if on {
+            // (One hidden before stays hidden as Spotify's: it is here as saved here,
+            // and taking it out again leaves nothing to come back.)
+            self.albums = library::albums(&self.spotify_albums);
+            self.say(format!("Saved {} to your library", album.name), None);
+        } else if self.spotify_albums.iter().any(|a| a.id == album.id) {
+            self.hide_from_library(ctx, &album);
+        } else {
+            self.albums.retain(|a| a.id != album.id);
+            self.say(format!("Removed {} from your library", album.name), None);
         }
     }
 
@@ -4484,7 +4515,8 @@ impl App {
                     Nav::YouTube(url) if discogs::is_found(&url) => {
                         // A song from Discogs opens as the release it is on.
                         let (title, sub, art, tracks) = discogs::opened(&url).ok_or("That release could not be found")?;
-                        send(Msg::Page(id, Page { label: "album", title, sub, art, tracks, ..Default::default() }));
+                        let album = discogs::release_of(&url).map(|id| Card { id, name: title.clone(), sub: sub.clone(), art: art.clone(), ..Default::default() });
+                        send(Msg::Page(id, Page { label: "album", title, sub, art, tracks, album, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if catalog::is_found(&url) => {
@@ -4492,9 +4524,10 @@ impl App {
                         let song = catalog::song(&url).ok_or("That song could not be found")?;
                         let (card, tracks) = catalog::album(&song.album_id).ok_or("That album could not be found")?;
                         let year = card.date.get(..4).unwrap_or_default();
-                        let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
+                        let sub = if year.is_empty() { card.sub.clone() } else { format!("{} · {year}", card.sub) };
                         youtube::warm(&tracks);
-                        send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
+                        let album = Some(card.clone());
+                        send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, album, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if short_spotify(&url) => {
@@ -4885,7 +4918,8 @@ impl App {
                     Nav::Album(album) if discogs::is_found(&album) => {
                         // A Discogs release, by any of its songs (their album link).
                         let (title, sub, art, tracks) = discogs::opened(&album).ok_or("That release could not be found")?;
-                        send(Msg::Page(id, Page { label: "album", title, sub, art, tracks, ..Default::default() }));
+                        let album = discogs::release_of(&album).map(|id| Card { id, name: title.clone(), sub: sub.clone(), art: art.clone(), ..Default::default() });
+                        send(Msg::Page(id, Page { label: "album", title, sub, art, tracks, album, ..Default::default() }));
                         Ok(())
                     }
                     Nav::Album(album) if catalog::is_found(album.strip_prefix("track:").unwrap_or(&album)) => {
@@ -4900,9 +4934,10 @@ impl App {
                             (card, tracks) = (c, t);
                         }
                         let year = card.date.get(..4).unwrap_or_default();
-                        let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
+                        let sub = if year.is_empty() { card.sub.clone() } else { format!("{} · {year}", card.sub) };
                         youtube::warm(&tracks);
-                        send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
+                        let album = Some(card.clone());
+                        send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, album, ..Default::default() }));
                         Ok(())
                     }
                     Nav::Album(album) => {
@@ -4926,9 +4961,11 @@ impl App {
                             a = b;
                         }
                         let year = a.card.date.get(..4).unwrap_or_default();
-                        let sub = if year.is_empty() { a.card.sub } else { format!("{} · {year}", a.card.sub) };
+                        let sub = if year.is_empty() { a.card.sub.clone() } else { format!("{} · {year}", a.card.sub) };
                         youtube::warm(&a.tracks);
-                        let page = Page { label: "album", title: a.card.name, sub, art: a.card.art, tracks: a.tracks, ..Default::default() };
+                        // (No id, no saving: it couldn't be opened again from the library.)
+                        let album = Some(a.card.clone()).filter(|c| !c.id.is_empty());
+                        let page = Page { label: "album", title: a.card.name, sub, art: a.card.art, tracks: a.tracks, album, ..Default::default() };
                         send(Msg::Page(id, page));
                         Ok(())
                     }
@@ -6414,12 +6451,15 @@ impl App {
                             self.playlists = library::playlists(&cards);
                             self.spotify_lists = cards;
                         }
-                        Kind::Album => self.albums = cards,
+                        Kind::Album => {
+                            self.albums = library::albums(&cards);
+                            self.spotify_albums = cards;
+                        }
                         Kind::Artist => self.artists = library::artists(&cards),
                         _ => {}
                     }
                     // Kept for the next start, so the sidebar is there straight away.
-                    if let Ok(json) = serde_json::to_string(&(&self.spotify_lists, &self.albums, &self.artists)) {
+                    if let Ok(json) = serde_json::to_string(&(&self.spotify_lists, &self.spotify_albums, &self.artists)) {
                         let _ = std::fs::create_dir_all(config::dir().join("pages"));
                         let _ = crate::config::save(config::dir().join("pages").join("library.json"), json);
                     }
@@ -8375,6 +8415,24 @@ mod playlist_page_tests {
 
     fn uris(page: &Page) -> Vec<&str> {
         page.tracks.iter().map(|t| t.uri.as_str()).collect()
+    }
+
+    /// An album saved to the library opens again from it, wherever it is from: one
+    /// of Spotify's, the catalogue's or a Discogs release (by its first song's link),
+    /// each as an album. A page kept from before albums could be
+    /// saved reads as one with no album to save.
+    #[test]
+    fn a_saved_album_opens_again_from_the_library() {
+        let album = |id: &str| Card { id: id.into(), ..Default::default() };
+        assert!(matches!(nav_for(Kind::Album, &album("4aawyAB9vmqN3uQ7FjRGTy")), Nav::Album(id) if id == "4aawyAB9vmqN3uQ7FjRGTy"));
+        assert!(matches!(nav_for(Kind::Album, &album("deezer:302127")), Nav::Album(id) if id == "deezer:302127"));
+        let release = discogs::release_of("discogs:249504-3").unwrap();
+        assert!(matches!(nav_for(Kind::Album, &album(&release)), Nav::Album(link) if link == "discogs:249504-0" && discogs::is_found(&link)));
+        let kept: Page = serde_json::from_str(r#"{"title":"Night Drive","sub":"Vela","art":null,"playlist_id":null,"tiles":[],"tracks":[],"sections":[]}"#).unwrap();
+        assert!(kept.album.is_none());
+        let page = Page { album: Some(album("deezer:302127")), ..Default::default() };
+        let back: Page = serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+        assert_eq!(back.album.map(|a| a.id).as_deref(), Some("deezer:302127"));
     }
 
     /// A song put into the playlist open (from the queue, a search, a song's menu,

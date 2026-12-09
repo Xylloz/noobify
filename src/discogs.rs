@@ -573,6 +573,12 @@ fn named(uri: &str) -> Option<(u64, usize)> {
     Some((id.parse().ok()?, n.parse().ok()?))
 }
 
+/// The release a song is on, as the link that opens it whichever of its songs it was
+/// opened from: its first song's.
+pub fn release_of(uri: &str) -> Option<String> {
+    named(uri).map(|(id, _)| format!("discogs:{id}-0"))
+}
+
 /// The YouTube video a song's own release names for it, when it names one that fits.
 /// `place` is the song's uri without "discogs:" ("<release>-<n>"), which is also how
 /// its audio is filed.
@@ -602,6 +608,16 @@ pub fn opened(uri: &str) -> Option<(String, String, Option<String>, Vec<Track>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A release is saved to the library under one link, whichever of its songs its
+    /// page was opened from: its first song's, which opens the release.
+    #[test]
+    fn a_release_is_known_by_one_link_from_any_of_its_songs() {
+        assert_eq!(release_of("discogs:249504-3").as_deref(), Some("discogs:249504-0"));
+        assert_eq!(release_of("discogs:249504-0").as_deref(), Some("discogs:249504-0"));
+        assert!(release_of("deezer:12").is_none() && release_of("discogs:x-1").is_none());
+        assert!(is_found(&release_of("discogs:249504-3").unwrap()));
+    }
 
     /// A search answer in the shape Discogs documents (and gave on 2026-11-20).
     const SEARCH: &str = r#"{"pagination":{"page":1,"pages":413,"per_page":50,"items":2063,"urls":{}},"results":[
