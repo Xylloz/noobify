@@ -2289,6 +2289,7 @@ impl PlayerHandle {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            entered: None,
             party_arm: None,
             party_gen: 0,
             mix_planned: false,
@@ -3087,6 +3088,10 @@ struct Engine {
     xf_gen: u64,
     /// The load that starts the song blending in, and how it blends (see `load_at`).
     crossfade_go: Option<(u64, crate::output::TransitionSpec)>,
+    /// The song playing came in by a blend, and where in it it was once that was over
+    /// (ms): its own hand-over never begins before it has played a while alone from
+    /// there (see `after_entry`). None for a song started, or jumped in, as usual.
+    entered: Option<(String, u32)>,
     /// Listening along: the blend with the room to be made here, not begun yet (see
     /// `party_mix`), and the number of the look at it now on (an older one is let go).
     party_arm: Option<crate::along::PartyMixGo>,
@@ -4239,6 +4244,7 @@ impl Engine {
             // both are held where they are until played on.)
             let paused = !self.state.locked().playing || self.fading_yt.as_ref().is_some_and(|(_, p)| p.paused());
             st.playback.crossfade_in(Some(spec), paused);
+            self.entered = Some((track.uri.clone(), st.at.saturating_add((spec.fade_secs * 1000.0).round() as u32)));
             // (Its length, read as it was got ready: the clock runs to it from the
             // handover on, never to the catalogue's for a moment.)
             self.state.locked().heard_length(&track.uri, st.playback.length_ms());
@@ -4247,6 +4253,7 @@ impl Engine {
             return;
         }
         self.fading_yt = None;
+        self.entered = None;
         // The song before is let go of before this one starts: its sound, not yet in
         // the speakers, never takes them over from this one (see `output::Deck::claim`).
         drop(self.yt.take());
@@ -4274,6 +4281,7 @@ impl Engine {
         self.fading_yt = None;
         self.crossfade_staged = None;
         self.crossfade_go = None;
+        self.entered = None;
         self.xf_gen += 1;
         // (Nor is the room told of it: see `along::PartyMixCue`. A blend with the room
         // not made yet is off too: the room's next word says how it goes on.)
@@ -4471,6 +4479,9 @@ impl Engine {
             Some(d) => crate::analyze::to_seam_plan(&d, len, next_ms),
             None => seam_plan(cfg, crossfade_mode(), len, next_ms, bars, seam.as_ref()),
         };
+        // (Come in by a blend itself, it plays a while alone first: see `after_entry`.)
+        let entry = self.entered.as_ref().filter(|(uri, _)| *uri == cur.uri).map(|(_, ms)| *ms);
+        let plan = plan.and_then(|plan| after_entry(plan, entry, len));
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
         let due = plan.due_ms;
         // Hosting a party, the room is told how, and when (see `along::share_at`).
@@ -6158,6 +6169,29 @@ pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMod
     Some(SeamPlan { mode: mode.heard(), fade_ms: fade, due_ms: end - fade, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0, tempo_glide: None })
 }
 
+/// How long a song that came in by a blend plays alone, at the least, before its own
+/// hand-over to the next begins (ms).
+pub(crate) const CROSSFADE_SOLO_MS: u32 = 5_000;
+
+/// `plan`, the hand-over out of the song playing (`cur_ms` long), kept clear of how that
+/// song came in: by a blend itself, started in and alone from `entry_ms` (none: started
+/// as usual). Each seam's trims are kept to its own two songs, so over three in a row
+/// the second may be left (the next seam's trim) before where it was started (the
+/// seam before's): its hand-over was due before it began, and made at once, a cut
+/// in the middle of the blend into it. It is put off until the song has played
+/// `CROSSFADE_SOLO_MS` alone, leaving it that much later (its beats no longer where a
+/// glide was timed by: each at its own speed); with no room left for it before the
+/// song ends, there is none (the song plays out, and the next starts as usual).
+pub(crate) fn after_entry(plan: SeamPlan, entry_ms: Option<u32>, cur_ms: u32) -> Option<SeamPlan> {
+    let Some(entry) = entry_ms else { return Some(plan) };
+    let least = entry.saturating_add(CROSSFADE_SOLO_MS);
+    if plan.due_ms >= least {
+        return Some(plan);
+    }
+    let end = least.saturating_add(plan.fade_ms);
+    (end <= cur_ms).then_some(SeamPlan { due_ms: least, end_ms: end, trims: end < cur_ms || plan.in_ms > 0, tempo_glide: None, ..plan })
+}
+
 /// The seam between the song playing and the next made in the playlist both were queued
 /// from (see `transitions`): played straight through, the seam made by hand or else the
 /// list's own way; shuffled, the list's own way only (seams made by hand are for two
@@ -7366,6 +7400,72 @@ mod tests {
         }
     }
 
+    /// Three songs in a row, the second short: the seam into it starts it far in, and
+    /// the seam out of it leaves it early, each kept to half of it, so where it is left
+    /// lies before where it was started. Its hand-over to the third was due before it
+    /// began, and made at once: a cut in the middle of the blend into it. It is put off
+    /// until the song has played a while alone, or not made where no room is left.
+    #[test]
+    fn three_track_chain_trims_never_trigger_before_entry_offset() {
+        use crate::transitions::{TransitionEdge, TransitionMode};
+        let edge = |out_trim_ms, in_offset_ms| TransitionEdge { from_uri: "a".into(), to_uri: "b".into(), from_slot: None, mode: TransitionMode::Fade, fade_secs: 6, out_trim_ms, in_offset_ms };
+        let none = CrossfadeBars::default();
+        // A (200 s) into B (40 s), started 20 s in; B into C, left 20 s early.
+        let ab = seam_plan(0, TransitionMode::Fade, 200_000, 40_000, none, Some(&edge(0, 30_000))).unwrap();
+        assert_eq!((ab.in_ms, ab.fade_ms), (20_000, 6_000));
+        let entry = ab.in_ms + ab.fade_ms;
+        let bc = seam_plan(0, TransitionMode::Fade, 40_000, 200_000, none, Some(&edge(30_000, 0))).unwrap();
+        assert_eq!((bc.due_ms, bc.end_ms, bc.fade_ms), (14_000, 20_000, 6_000));
+        // (As it was: due before B began, so a cut the moment B came in.)
+        let at_once = armed(&bc, ab.in_ms).unwrap();
+        assert_eq!((at_once.mode, at_once.at_ms), (TransitionMode::HardCut, None));
+        let kept = after_entry(bc, Some(entry), 40_000).unwrap();
+        assert_eq!((kept.mode, kept.fade_ms, kept.due_ms, kept.end_ms, kept.in_ms, kept.trims), (TransitionMode::Fade, 6_000, 31_000, 37_000, 0, true));
+        let spec = armed(&kept, ab.in_ms).unwrap();
+        assert_eq!((spec.mode, spec.at_ms, spec.fade_secs), (TransitionMode::Fade, Some(31_000), 6.0), "not armed for after B's time alone");
+        // B too short for a blend after its time alone: it plays out.
+        assert_eq!(after_entry(bc, Some(entry), 36_999), None);
+        // Whatever the songs and seams, a hand-over never begins before the song has
+        // played alone, nor ends past its end; one clear of how it came in is as planned.
+        for b_ms in [15_000, 20_000, 31_000, 40_000, 60_000, 200_000] {
+            for (out_trim, in_offset) in [(0, 0), (0, 30_000), (30_000, 0), (30_000, 30_000), (8_000, 12_000)] {
+                let Some(into) = seam_plan(0, TransitionMode::Fade, 200_000, b_ms, none, Some(&edge(0, in_offset))) else { continue };
+                let Some(out) = seam_plan(0, TransitionMode::Fade, b_ms, 200_000, none, Some(&edge(out_trim, 0))) else { continue };
+                let entry = into.in_ms + into.fade_ms;
+                assert_eq!(after_entry(out, None, b_ms), Some(out));
+                match after_entry(out, Some(entry), b_ms) {
+                    Some(p) => {
+                        assert!(p.due_ms >= entry + CROSSFADE_SOLO_MS && p.end_ms <= b_ms && p.due_ms + p.fade_ms == p.end_ms && p.fade_ms == out.fade_ms, "{b_ms}, {out_trim}, {in_offset}: {p:?}");
+                        assert_eq!(p == out, out.due_ms >= entry + CROSSFADE_SOLO_MS, "{b_ms}, {out_trim}, {in_offset}: {p:?}");
+                        assert!(armed(&p, into.in_ms).is_some_and(|s| s.at_ms == Some(p.due_ms)), "{b_ms}, {out_trim}, {in_offset}: begun as B came in");
+                    }
+                    None => assert!(entry + CROSSFADE_SOLO_MS + out.fade_ms > b_ms, "{b_ms}, {out_trim}, {in_offset}: let go of with room for it"),
+                }
+            }
+        }
+        // A glide put off is no longer on the beats it was timed by: each at its own
+        // speed. A cut put off is still a cut.
+        let glide = SeamPlan { mode: TransitionMode::BassSwap, fade_ms: 7_680, due_ms: 12_130, end_ms: 20_000, in_ms: 1_000, trims: true, tempo_glide: Some(0.953) };
+        let put_off = after_entry(glide, Some(26_000), 40_000).unwrap();
+        assert_eq!((put_off.mode, put_off.tempo_glide, put_off.due_ms, put_off.end_ms, put_off.in_ms), (TransitionMode::BassSwap, None, 31_000, 38_680, 1_000));
+        assert_eq!(after_entry(glide, Some(5_000), 40_000), Some(glide));
+        let cut = SeamPlan { mode: TransitionMode::HardCut, fade_ms: 0, due_ms: 20_000, end_ms: 20_000, in_ms: 0, trims: true, tempo_glide: None };
+        assert_eq!(after_entry(cut, Some(26_000), 40_000).map(|p| (p.mode, p.due_ms, p.end_ms)), Some((TransitionMode::HardCut, 31_000, 31_000)));
+        // The player: a song that came in by a blend is known to have (where it was once
+        // alone), until it is jumped in or another is started as usual.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, _state) = test_engine();
+        let n = engine.loads.load(Ordering::SeqCst);
+        blending(&mut engine, n);
+        engine.crossfade_staged.as_mut().unwrap().at = 20_000;
+        let track = Track { uri: "t1".into(), ..Default::default() };
+        engine.play_elsewhere(&track, youtube::Source::File("C:/blend/t1.flac".into()), n, false);
+        assert_eq!(engine.entered, Some(("t1".into(), 26_000)));
+        engine.crossfade_cancel();
+        assert_eq!(engine.entered, None);
+    }
+
     fn blending(engine: &mut Engine, go: u64) {
         engine.fading_yt = Some((1, youtube::Playback::idle_for_tests()));
         engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: youtube::key_of(&youtube::Source::File("C:/blend/t1.flac".into())), at: 0, ready: true });
@@ -7487,6 +7587,7 @@ mod tests {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            entered: None,
             party_arm: None,
             party_gen: 0,
             mix_planned: false,
