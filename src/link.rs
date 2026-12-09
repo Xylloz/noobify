@@ -9,8 +9,22 @@
 
 use crate::api::Track;
 
+/// `link` with its start as noobify writes it: what a link is for ("noobify://play",
+/// before any "/", "?" or "#") reads the same in capitals or small letters, as it does
+/// in any address, and whatever hands a link over may have written it either way
+/// ("NOOBIFY://PLAY?u=…"). What follows is left as it is: a song's id minds its case.
+fn own(link: &str) -> std::borrow::Cow<'_, str> {
+    const START: &str = "noobify://";
+    if !link.get(..START.len()).is_some_and(|s| s.eq_ignore_ascii_case(START)) {
+        return link.into();
+    }
+    let end = link[START.len()..].find(['/', '?', '#']).map_or(link.len(), |at| START.len() + at);
+    if link[..end].bytes().any(|b| b.is_ascii_uppercase()) { format!("{}{}", link[..end].to_ascii_lowercase(), &link[end..]).into() } else { link.into() }
+}
+
 /// The song in a `noobify://play` link, if it is one.
 pub fn song(link: &str) -> Option<Track> {
+    let link = &*own(link);
     let query = link.strip_prefix("noobify://play")?.trim_start_matches('/').strip_prefix('?')?;
     let mut t = Track::default();
     for pair in query.split('&') {
@@ -30,14 +44,16 @@ pub fn song(link: &str) -> Option<Track> {
 /// YouTube upload, a SoundCloud track, or a record on Spotify or Deezer, looked up on
 /// YouTube without a Spotify account), named in letters, digits, `:`, `-` and `_` alone.
 pub fn linkable(uri: &str) -> bool {
-    playable(uri) && uri.len() <= 64 && uri.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c))
+    // (And names one: "youtube:" or "spotify:track:" alone is no song.)
+    let named = FOUND.iter().any(|kind| uri.strip_prefix(kind).is_some_and(|id| id.chars().next_back().is_some_and(|c| c != ':')));
+    playable(uri) && named && uri.len() <= 64 && uri.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c))
 }
 
 /// The shared list a link is to, by its id: `noobify://list?id=<id>`, from the list's
 /// page, or the page's own link as pasted into Search, `<relay>/l/<id>` (with or
 /// without its `https://`, the relay this noobify talks to or noobify's own site).
 pub fn list_id(link: &str) -> Option<String> {
-    let link = link.trim();
+    let link = &*own(link.trim());
     let id = if let Some(query) = link.strip_prefix("noobify://list").map(|r| r.trim_start_matches('/')).and_then(|r| r.strip_prefix('?')) {
         query.split('&').find_map(|p| p.strip_prefix("id="))?
     } else {
@@ -94,8 +110,11 @@ fn decode(s: &str) -> String {
 /// Whether any noobify can find this song: a YouTube upload, a SoundCloud track, or a
 /// record on Spotify or Deezer.
 pub fn playable(uri: &str) -> bool {
-    ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| uri.starts_with(p)) && uri.len() < 80 && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
+    FOUND.iter().any(|p| uri.starts_with(p)) && uri.len() < 80 && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
 }
+
+/// How the name of a song any noobify can find starts (see `playable`).
+const FOUND: [&str; 4] = ["youtube:", "soundcloud:", "spotify:track:", "deezer:"];
 
 /// Carries out a `noobify://` link: `along?d=<door>&t=<title>&a=<artists>` asks a
 /// friend to let this noobify listen along with them, the song they play saying which
@@ -106,6 +125,7 @@ pub fn playable(uri: &str) -> bool {
 /// it (see `discord_link`); `list?id=<id>` opens a shared list's page (see `share`); a
 /// song plays.
 pub fn open(link: &str) {
+    let link = &*own(link);
     if link.starts_with("noobify://list") {
         if let Some(id) = list_id(link) {
             *OPENED_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
@@ -301,6 +321,7 @@ pub fn take_early() -> Vec<String> {
 /// window brought forward as when a second noobify asks (`remote`).
 #[cfg(target_os = "macos")]
 fn handed(link: String) {
+    let link = own(&link).into_owned();
     if !link.starts_with("noobify://") && !link.starts_with("discord-") {
         return;
     }
@@ -384,6 +405,41 @@ mod tests {
         assert!(!wanted(&file), "it starts a noobify that is there");
         std::fs::remove_file(&here).unwrap();
         assert!(wanted(&file), "the noobify it starts is gone");
+    }
+
+    /// A link carries a song only when it names one: what kind of song it is with
+    /// nothing after it ("youtube:", "spotify:track:") was taken for a song before.
+    #[test]
+    fn a_link_with_no_song_named_carries_none() {
+        for song in ["youtube:dQw4w9WgXcQ", "youtube:-_a", "soundcloud:123456", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "deezer:3135556"] {
+            assert!(super::linkable(song), "{song}");
+            assert!(super::song(&format!("noobify://play?u={song}&t=Song")).is_some_and(|t| t.uri == song), "{song}");
+        }
+        for none in ["youtube:", "soundcloud:", "spotify:track:", "deezer:", "youtube::", "deezer:track:", "spotify:track::", "spotify:", "spotify:album:4uLU6hMCjMI75M1A2tKUQC", ""] {
+            assert!(!super::linkable(none), "{none:?}");
+            assert_eq!(super::song(&format!("noobify://play?u={none}&t=Song")).map(|t| t.uri), None, "{none:?}");
+        }
+    }
+
+    /// A link's start reads the same in capitals ("NOOBIFY://PLAY?…", as some programs
+    /// hand it over), where before such a link was dropped; what follows keeps its case.
+    #[test]
+    fn a_link_written_in_capitals_is_still_noobifys() {
+        assert_eq!(super::own("NOOBIFY://PLAY?u=youtube:dQw4w9WgXcQ&t=A"), "noobify://play?u=youtube:dQw4w9WgXcQ&t=A");
+        assert_eq!(super::own("Noobify://List/?id=AbCdEfGh_-"), "noobify://list/?id=AbCdEfGh_-");
+        assert_eq!(super::own("NOOBIFY://DISCORD"), "noobify://discord");
+        for same in ["noobify://play?u=youtube:dQw4w9WgXcQ&T=A", "NOOBIFY:/play", "https://NOOBIFY.xyz/l/AbCdEfGh_-", "discord-123://JOIN", "NOOBIFYX://PLAY", "", "n\u{f6}obify://play"] {
+            assert_eq!(super::own(same), same);
+        }
+        let song = super::song("NOOBIFY://PLAY?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna&a=Rick").unwrap();
+        assert_eq!((song.uri.as_str(), song.name.as_str(), song.artists.as_str()), ("youtube:dQw4w9WgXcQ", "Never Gonna", "Rick"));
+        assert_eq!(super::list_id("NOOBIFY://list?id=AbCdEfGh_-").as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(super::list_id("Noobify://LIST?id=AbCdEfGh_-").as_deref(), Some("AbCdEfGh_-"));
+        // (The id's own case is not touched: another list's would be another id.)
+        assert_eq!(super::list_id("NOOBIFY://LIST?ID=AbCdEfGh_-"), None);
+        // Carried out as written small: a list link asked in capitals opens its list.
+        super::open("NOOBIFY://LIST?id=CapsCaps_-");
+        assert_eq!(super::take_opened_list().as_deref(), Some("CapsCaps_-"));
     }
 
     #[test]
