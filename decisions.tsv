@@ -32,3 +32,7 @@ n	area	decision	why	alternatives_rejected	evidence
 31	packaging	package-macos.sh caps Cargo at -j ${NOOBIFY_JOBS:-4}	Miku: fanless M5 Air throttles at full cores	-	scripts/package-macos.sh
 32	mem	Settings' memory figure stays 0 off Windows (existing 'can't say' path)	Needs task_info / /proc/self/statm: Phase 2	-	mem.rs
 33	folders/net	Folder change watching and network-change listening stay no-ops off Windows (existing stubs)	Need FSEvents/inotify and SCNetworkReachability/netlink: Phase 2; scans at start and the connectivity probe still run	-	folders.rs watch_one, net.rs listen
+34	verification	macOS rerun on the paired MacBook (Apple M5) after the fixes, in a temp clone, -j 4, with the heavy slot granted: cargo check, cargo check --tests, cargo test	Task asks for empirical macOS proof	-	1298 passed, 0 failed, 15 ignored; 0 crate warnings. Cargo prints one future-incompat note for the dependency block v0.1.6 (pulled in by macOS window/dialog crates), not our code
+35	packaging	scripts/package-macos.sh run once on the MacBook	Task item 7	-	exit 0; Noobify.app 26M, zip 13M; codesign --verify --deep --strict ok, Signature=adhoc, Identifier=xyz.noobify.app, lipo arm64, plutil -lint OK. App not launched (no GUI runs)
+36	cleanup	MacBook temp clone /tmp/noobify-xplat.* and /tmp/nx* removed, both my terminals there closed	Told to leave nothing behind	-	ls shows no matches
+37	process	Committed locally with decisions.tsv in the commit	The audit needs the record beside the diff; nothing is pushed	Keeping it untracked	git log
