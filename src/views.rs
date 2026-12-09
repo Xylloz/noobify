@@ -2257,9 +2257,10 @@ impl App {
                                     act = Some(Act::ExportFolder);
                                 }
                             }
-                            if self.page.playlist_id.is_none() {
+                            if has_songs && self.page.playlist_id.is_none() {
                                 // Any list of songs (an album, a mix, a YouTube playlist, search
                                 // results) can be kept whole as a playlist of your own.
+                                // (One with none, empty Liked Songs say, has none to keep.)
                                 let all = &self.page.tracks;
                                 let name = self.page.title.trim_matches('"').to_owned();
                                 // Add to playlist, as a song's menu has it, for all of them.
@@ -13688,7 +13689,7 @@ mod playlist_header_tests {
         assert!(!code.contains("if !self.page.tracks.is_empty() {\n                        ui.add_space(6.0);\n                        ui.horizontal(|ui| {"), "the row is no longer only for a list with songs");
         assert!(code.contains("actions_row(ui, page_right, if has_songs { 38.0 } else { 28.0 }, |ui| {") && code.contains("list_tools(ui, list_tools_w(n, spotify_list, counted_w), |ui| {"));
         // What plays, keeps or shares the songs is there only with some.
-        for needs_songs in ["if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
+        for needs_songs in ["if has_songs && self.page.playlist_id.is_none() {", "if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
             assert!(code.contains(needs_songs), "{needs_songs}");
         }
     }
