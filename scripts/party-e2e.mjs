@@ -728,7 +728,14 @@ try {
     check(second && second !== door, "a party started again is a new room");
     host.say("quit");
     for (let i = 0; i < 40 && !host.gone(); i++) await sleep(250);
-    check(host.gone() && (await knockAt(second)) === 410, "a host alone closing noobify closes its room as it goes");
+    // The room closes as the host goes, which the relay may hear a moment after the
+    // process is gone (a busy computer): asked until it has, for a few seconds at most.
+    // (Well short of how long a room is kept for a host that dropped, `EMPTY_MS`: one
+    // that went without closing its room is still caught.)
+    let closed = 0;
+    const until = Date.now() + Math.min(3000, EMPTY_MS / 2);
+    while (host.gone() && (closed = await knockAt(second)) !== 410 && Date.now() < until) await sleep(250);
+    check(host.gone() && closed === 410, "a host alone closing noobify closes its room as it goes");
     running.splice(running.indexOf(host.pid), 1);
   });
 
