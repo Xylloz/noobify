@@ -5456,9 +5456,9 @@ impl App {
             // (Offline nothing could be asked: no answer, not "none", see `lyrics`.)
             words_ui.label(RichText::new("Lyrics come once you're back online").size(12.0).color(theme::quiet(0.7)));
         } else if !has_words && self.show_lyrics {
-            words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(p.dim.gamma_multiply(0.7)));
+            words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(theme::quiet(0.7)));
         } else if unplaced_reason == Some(crate::video::UnplacedKind::Cut) && self.show_lyrics {
-            words_ui.label(RichText::new("Lyrics can't follow this part of the video. Try Sync › Song audio.").size(12.0).color(p.dim.gamma_multiply(0.7)));
+            words_ui.label(RichText::new("Lyrics can't follow this part of the video. Try Sync › Song audio.").size(12.0).color(theme::quiet(0.7)));
         }
         if let Some(page) = crate::youtube::sound_link(&t.uri).filter(|_| !theater) {
             if words_ui.link(RichText::new("Open on SoundCloud").size(12.0)).clicked() {

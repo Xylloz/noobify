@@ -295,7 +295,12 @@ fn the_pages_draw_those_through_the_theme() {
     // The places that drew them as fixed colours take them from the theme now.
     let (views, stats, recap, settings) = (include_str!("views.rs"), include_str!("stats.rs"), include_str!("recap.rs"), include_str!("settings.rs"));
     assert!(stats.contains("{ p.accent } else { theme::quiet(0.6) }"));
-    assert_eq!(views.matches("theme::quiet(0.7)").count(), 3);
+    assert_eq!(views.matches("theme::quiet(0.7)").count(), 5);
+    // (Every line under Now Playing's title that says how the lyrics stand: none of
+    // them is `dim` faded by hand any more.)
+    let lyrics = &views[views.find("Looking for lyrics").unwrap()..views.find("Open on SoundCloud").unwrap()];
+    assert_eq!(lyrics.matches("theme::quiet(0.7)").count(), 4);
+    assert!(!lyrics.contains("dim.gamma_multiply"));
     assert!(views.contains("theme::quiet(0.6), \"Download this song as a file\""));
     assert!(recap.contains("theme::quiet(0.8)") && recap.contains("theme::mark(theme::GOLD)"));
     assert!(settings.contains("theme::mark(theme::COST_HIGH)") && settings.contains("theme::mark(theme::COST_MEDIUM)"));
