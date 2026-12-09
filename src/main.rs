@@ -2271,11 +2271,52 @@ fn snapshot_name(key: &str) -> String {
     name
 }
 
+/// Whether a page as loaded is kept for next time (see `keep_page`): not a blank one,
+/// which is a page that could not be read. But a playlist made here holds only what
+/// is on this computer: with nothing in it, it was emptied, and its copy says so,
+/// rather than the songs it held before being shown each time it is opened.
+fn worth_keeping(page: &Page) -> bool {
+    !page.tracks.is_empty() || !page.sections.is_empty() || page.playlist_id.as_deref().is_some_and(library::is_own)
+}
+
+/// What was changed here, laid over a page as fetched or as kept from last time: both
+/// are the page as it was, and neither knows what was done since. On Liked Songs, the
+/// songs unliked here stay out. On a playlist, the songs taken out here stay out; one
+/// of the library's has the name and the cover given here, and every song put into it
+/// here once (one made here, only those: all it holds is kept here).
+fn as_changed_here(page: &mut Page, nav: Option<&Nav>, playlists: &[Card], unliked: &std::collections::HashSet<String>) {
+    match nav {
+        Some(Nav::Liked) => page.tracks.retain(|t| !unliked.contains(&t.uri)),
+        Some(Nav::Playlist(c)) => {
+            let dropped = library::dropped(&c.id);
+            page.tracks.retain(|t| !dropped.contains(&t.uri));
+            if page.playlist_id.as_deref() != Some(c.id.as_str()) {
+                return;
+            }
+            if let Some(card) = playlists.iter().find(|p| p.id == c.id) {
+                page.title = card.name.clone();
+                if library::has_cover(&c.id) {
+                    page.art = card.art.clone();
+                }
+            }
+            // (One added while the list loaded is on the page already, and may have
+            // arrived with the rest as well: once.)
+            let added = youtube::extras(&c.id);
+            let here: std::collections::HashSet<&str> = added.iter().map(|t| t.uri.as_str()).collect();
+            let own = library::is_own(&c.id);
+            let mut seen = std::collections::HashSet::new();
+            page.tracks.retain(|t| if here.contains(t.uri.as_str()) { seen.insert(t.uri.clone()) } else { !own });
+            show_added(page, &c.id, &added);
+        }
+        _ => {}
+    }
+}
+
 /// Writes a page's copy for next time, on a worker: a long playlist's is megabytes.
 /// One that came back blank (Home while Spotify could not be reached) is not kept
 /// over the last good one.
 fn keep_page(file: std::path::PathBuf, page: Page) {
-    if page.tracks.is_empty() && page.sections.is_empty() {
+    if !worth_keeping(&page) {
         return;
     }
     // A page downloaded on purpose: songs added to it since come in too.
@@ -3966,6 +4007,8 @@ impl App {
         if matches!(self.nav, Some(Nav::Home)) {
             lists_as_now(&mut page, &self.playlists, &hidden_ids());
         }
+        // (And a list, songs taken out of it or unliked since, or its old name.)
+        as_changed_here(&mut page, self.nav.as_ref(), &self.playlists, &self.unliked);
         if page.tracks.len() <= self.page.tracks.len() && page.sections.len() <= self.page.sections.len() {
             return;
         }
@@ -5963,6 +6006,9 @@ impl App {
             }
             Edit::Remove(id, t) => {
                 self.page.tracks.retain(|x| x.uri != t.uri);
+                if let Some(fresh) = self.fresh.as_mut() {
+                    fresh.tracks.retain(|x| x.uri != t.uri);
+                }
                 let added_here = library::remove(&id, &t.uri);
                 let said = format!("Removed \"{}\"", t.name);
                 undo = Some(Undo::Song(id, t, added_here));
@@ -6007,6 +6053,10 @@ impl App {
                     if let Some(Nav::Playlist(c)) = &mut self.nav {
                         c.name = name.clone();
                     }
+                }
+                // (The copy loading behind the page was asked for under the old name.)
+                if let Some(fresh) = self.fresh.as_mut().filter(|f| f.playlist_id.as_deref() == Some(id.as_str())) {
+                    fresh.title = name.clone();
                 }
                 library::rename(&id, &name);
                 format!("Renamed to \"{name}\"")
@@ -6354,8 +6404,10 @@ impl App {
                 Msg::Covered(id, said) => {
                     self.playlists = library::playlists(&self.spotify_lists);
                     self.lists_changed();
-                    if self.page.playlist_id.as_deref() == Some(id.as_str()) {
-                        self.page.art = self.playlists.iter().find(|c| c.id == id).and_then(|c| c.art.clone());
+                    for page in std::iter::once(&mut self.page).chain(self.fresh.as_mut()) {
+                        if page.playlist_id.as_deref() == Some(id.as_str()) {
+                            page.art = self.playlists.iter().find(|c| c.id == id).and_then(|c| c.art.clone());
+                        }
                     }
                     self.toast = Some((Instant::now(), said.unwrap_or_else(|e| e)));
                 }
@@ -6677,17 +6729,14 @@ impl App {
                             continue;
                         }
                         (Some(fresh), Ok(_)) if thin(&fresh, &self.page) => continue,
-                        (Some(mut fresh), Ok(_)) => {
-                            if let Some(Nav::Playlist(c)) = &self.nav {
-                                let dropped = library::dropped(&c.id);
-                                fresh.tracks.retain(|t| !dropped.contains(&t.uri));
-                            }
-                            self.page = fresh;
-                        }
+                        (Some(fresh), Ok(_)) => self.page = fresh,
                         _ => {}
                     }
                     self.page_error = result.err();
                     if self.page_error.is_none() {
+                        // As fetched, it is as it was when asked for: what was changed
+                        // here meanwhile (see `as_changed_here`) is still so.
+                        as_changed_here(&mut self.page, self.nav.as_ref(), &self.playlists, &self.unliked);
                         if let Some(file) = self.nav.as_ref().and_then(snapshot_file) {
                             keep_page(file, self.page.clone());
                         }
@@ -8379,6 +8428,74 @@ mod playlist_page_tests {
         let hide = &main_src[main_src.find("    fn hide_from_library(&mut self, ctx: &egui::Context, c: &Card) {").unwrap()..];
         let hide = &hide[..hide.find("\n    }\n").unwrap()];
         assert!(hide.contains("if shows_list(self.nav.as_ref(), self.page.playlist_id.as_deref(), &c.id) {\n            self.go(ctx, Nav::Home);"));
+    }
+
+    /// A page as fetched, or as kept from last time, is the page as it was: what was
+    /// changed here since (a song unliked or taken out, the playlist renamed, a song
+    /// put into it) is laid over it, not undone by it.
+    #[test]
+    fn a_fresh_or_kept_page_does_not_undo_what_was_changed_here() {
+        crate::store::test_profile();
+        let none = std::collections::HashSet::new();
+        // Liked Songs: one unliked here stays out.
+        let unliked = std::collections::HashSet::from(["spotify:track:unliked0000000000000".to_owned()]);
+        let mut liked = Page { tracks: vec![song("spotify:track:kept000000000000000000"), song("spotify:track:unliked0000000000000")], ..Default::default() };
+        as_changed_here(&mut liked, Some(&Nav::Liked), &[], &unliked);
+        assert_eq!(uris(&liked), ["spotify:track:kept000000000000000000"]);
+
+        // One of Spotify's playlists, in the library: renamed here, a song taken out
+        // and one put in while it loaded (so on the page, and arrived with the rest).
+        let theirs = "37i9dQZF1DXcBWIGoYBM6b".to_owned();
+        let (a, b, x) = (song("spotify:track:aaaaaaaaaaaaaaaaaaaa6b"), song("spotify:track:bbbbbbbbbbbbbbbbbbbb6b"), song("youtube:xxxxxxxxx6b"));
+        crate::lists::keep(&theirs, b"revision", vec![(a.uri.clone(), 0), (b.uri.clone(), 0)]);
+        library::remove(&theirs, &a.uri);
+        library::rename(&theirs, "Named here");
+        library::add(&theirs, vec![x.clone()]);
+        let from_spotify = [Card { id: theirs.clone(), name: "Spotify's name".into(), ..Default::default() }];
+        let playlists = library::playlists(&from_spotify);
+        let nav = Nav::Playlist(from_spotify[0].clone());
+        let fetched = |tracks: Vec<Track>, mine: bool| Page { title: "Spotify's name".into(), playlist_id: mine.then(|| theirs.clone()), tracks, ..Default::default() };
+        let mut page = fetched(vec![x.clone(), a.clone(), b.clone(), x.clone()], true);
+        as_changed_here(&mut page, Some(&nav), &playlists, &none);
+        assert_eq!((page.title.as_str(), uris(&page)), ("Named here", vec![x.uri.as_str(), b.uri.as_str()]));
+        // As kept before the song was put in: it is there, last.
+        let mut kept = fetched(vec![a.clone(), b.clone()], true);
+        as_changed_here(&mut kept, Some(&nav), &playlists, &none);
+        assert_eq!(uris(&kept), [b.uri.as_str(), x.uri.as_str()]);
+        // Twice over changes nothing more.
+        as_changed_here(&mut kept, Some(&nav), &playlists, &none);
+        assert_eq!(uris(&kept), [b.uri.as_str(), x.uri.as_str()]);
+        // Not the library's (opened from a link): only what was taken out stays out.
+        let mut linked = fetched(vec![a.clone(), b.clone()], false);
+        as_changed_here(&mut linked, Some(&nav), &playlists, &none);
+        assert_eq!((linked.title.as_str(), uris(&linked)), ("Spotify's name", vec![b.uri.as_str()]));
+
+        // A playlist made here holds what is kept here, no more: a copy from before
+        // a song was taken out doesn't bring it back, and emptied it shows empty.
+        let made = library::create("Made here").id;
+        let (p, q, r) = (song("youtube:ppppppppp6b"), song("youtube:qqqqqqqqq6b"), song("youtube:rrrrrrrrr6b"));
+        library::add(&made, vec![p.clone(), r.clone(), q.clone()]);
+        library::remove(&made, &r.uri);
+        let own = Nav::Playlist(Card { id: made.clone(), name: "Made here".into(), ..Default::default() });
+        let mut page = Page { playlist_id: Some(made.clone()), tracks: vec![p.clone(), r.clone(), q.clone()], ..Default::default() };
+        as_changed_here(&mut page, Some(&own), &library::playlists(&[]), &none);
+        assert_eq!(uris(&page), [p.uri.as_str(), q.uri.as_str()]);
+        library::remove(&made, &p.uri);
+        library::remove(&made, &q.uri);
+        as_changed_here(&mut page, Some(&own), &library::playlists(&[]), &none);
+        assert!(page.tracks.is_empty());
+        // And that is kept: the copy on disk was otherwise its old songs for good.
+        assert!(worth_keeping(&page));
+        assert!(worth_keeping(&Page { tracks: vec![p.clone()], ..Default::default() }));
+        // (Any other page come back blank is one that couldn't be read: not kept.)
+        assert!(!worth_keeping(&Page::default()) && !worth_keeping(&fetched(Vec::new(), true)));
+        library::delete(&made);
+
+        // Both ways a page as it was reaches the screen go through it.
+        let main_src = include_str!("main.rs");
+        let code = &main_src[..main_src.find("mod turned_down_sign_in").unwrap()];
+        assert_eq!(code.matches("as_changed_here(&mut self.page, self.nav.as_ref(), &self.playlists, &self.unliked);").count(), 1, "when the fresh page is done");
+        assert_eq!(code.matches("as_changed_here(&mut page, self.nav.as_ref(), &self.playlists, &self.unliked);").count(), 1, "when the kept copy is shown");
     }
 
     /// A song liked while Liked Songs is open shows there at once, first (the newest),

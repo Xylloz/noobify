@@ -193,8 +193,10 @@ impl App {
             self.edit(ctx, Edit::Add(list, vec![track.clone()]));
         } else {
             library::remove(id, &track.uri);
-            if self.page.playlist_id.as_deref() == Some(id) {
-                self.page.tracks.retain(|t| t.uri != track.uri);
+            for page in std::iter::once(&mut self.page).chain(self.fresh.as_mut()) {
+                if page.playlist_id.as_deref() == Some(id) {
+                    page.tracks.retain(|t| t.uri != track.uri);
+                }
             }
             self.playlists = library::playlists(&self.spotify_lists);
             self.toast = Some((std::time::Instant::now(), format!("Removed from \"{}\"", list.name)));
