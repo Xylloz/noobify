@@ -976,10 +976,46 @@ pub(crate) fn alert(text: &str) {
 
 /// Whether noobify.exe was opened straight out of the zip: Windows then unpacks the
 /// program alone into the temporary folder, without its tools and settings beside it.
+///
+/// Windows only. Elsewhere running from the temporary folder is ordinary and nothing
+/// is missing: macOS runs an app it hasn't cleared yet from a copy it makes there
+/// (App Translocation, the tools in the app's own Resources), and on Linux a program
+/// may simply be kept there.
+#[cfg(windows)]
 fn started_inside_zip() -> bool {
     let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
     let Ok(temp) = std::fs::canonicalize(std::env::temp_dir()) else { return false };
-    exe.starts_with(temp) && !exe.with_file_name("tools").is_dir()
+    inside_zip(&exe, &temp)
+}
+
+/// Whether a program at `exe` was opened straight out of a zip, `temp` being the
+/// temporary folder: in it, with no tools beside it. Never so off Windows.
+#[cfg(any(windows, test))]
+fn inside_zip(exe: &std::path::Path, temp: &std::path::Path) -> bool {
+    cfg!(windows) && exe.starts_with(temp) && !exe.with_file_name("tools").is_dir()
+}
+
+#[cfg(test)]
+mod inside_zip_tests {
+    /// A program run from the temporary folder with no tools beside it is one opened
+    /// out of a zip on Windows only. On macOS (an app translocated by Gatekeeper) and
+    /// Linux it is a start like any other, and noobify must not quit over it.
+    #[test]
+    fn only_windows_takes_the_temporary_folder_for_a_zip() {
+        let temp = std::env::temp_dir().join(format!("noobify-inside-zip-{}", std::process::id()));
+        // (As macOS lays a translocated app out: the tools not beside the program.)
+        let folder = temp.join("AppTranslocation").join("0000").join("d").join("Noobify.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("noobify");
+        assert!(exe.starts_with(&temp) && !exe.with_file_name("tools").is_dir());
+        assert_eq!(super::inside_zip(&exe, &temp), cfg!(windows));
+        // With its tools beside it, it is whole: never a zip, on Windows either.
+        std::fs::create_dir_all(folder.join("tools")).unwrap();
+        assert!(!super::inside_zip(&exe, &temp));
+        // Nor anywhere outside the temporary folder.
+        assert!(!super::inside_zip(std::path::Path::new("somewhere").join("noobify").as_path(), &temp));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
 }
 
 /// A yes-or-no question in a message box, for before there is a window.
@@ -1110,6 +1146,8 @@ fn main() -> eframe::Result {
     // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
     // not on the taskbar. It can still be captured.
     let offscreen = crate::args::all().any(|a| a == "--offscreen");
+    // (Windows only: see `started_inside_zip`.)
+    #[cfg(windows)]
     if started_inside_zip() {
         alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
         return Ok(());
