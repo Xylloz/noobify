@@ -1447,12 +1447,13 @@ fn font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// The fallback fonts there are in `dirs`: for each group of `FALLBACKS` its first
-/// file that is on disk, with the name it is installed under. None for a group
-/// with no file here.
-fn fallbacks(dirs: &[PathBuf]) -> Vec<(String, &'static str)> {
-    let on_disk = |file: &&&str| dirs.iter().any(|d| d.join(file).is_file());
-    FALLBACKS.iter().filter_map(|files| files.iter().find(on_disk)).map(|file| (format!("fallback-{file}"), *file)).collect()
+/// The fallback fonts this PC has: for each group of `FALLBACKS` its first file that
+/// `load` reads, with the name it is installed under and what was read. A file that
+/// is missing, unreadable or damaged is passed over for the next of its group (the
+/// first on disk alone, a damaged one left its whole group out); a group with none
+/// that reads is left out.
+fn fallbacks<T>(load: impl Fn(&str) -> Option<T>) -> Vec<(String, &'static str, T)> {
+    FALLBACKS.iter().filter_map(|files| files.iter().find_map(|file| Some((format!("fallback-{file}"), *file, load(file)?)))).collect()
 }
 
 /// A font file, mapped from disk rather than read: the pages are the system's own,
@@ -1535,7 +1536,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("ui-bold".into(), font.into());
         heavy.insert(0, "ui-bold".into());
     }
-    for (name, font) in fallbacks(&dirs).into_iter().filter_map(|(name, file)| Some((name, find(file)?))) {
+    for (name, _, font) in fallbacks(find) {
         fonts.font_data.insert(name.clone(), font.into());
         text.push(name.clone());
         heavy.push(name.clone());
@@ -1618,28 +1619,39 @@ mod tests {
         };
         // Nothing on disk, nothing asked for (only Windows' names were known, so a
         // Linux PC always got none: a heart or a Japanese title was an empty box).
-        assert!(fallbacks(&[root.join("linux")]).is_empty());
+        // (Which files there are, as `fallbacks` asks: here by being on disk alone.)
+        let there = |dirs: Vec<PathBuf>| -> Vec<(String, &'static str)> { fallbacks(|file| dirs.iter().any(|d| d.join(file).is_file()).then_some(())).into_iter().map(|f| (f.0, f.1)).collect() };
+        assert!(there(vec![root.join("linux")]).is_empty());
         // Ubuntu as it comes, with its CJK and symbol fonts added.
         for file in ["truetype/dejavu/DejaVuSans.ttf", "truetype/noto/NotoSansSymbols2-Regular.ttf", "truetype/noto/NotoSansSymbols-Regular.ttf", "opentype/noto/NotoSansCJK-Regular.ttc"] {
             put("linux", file);
         }
-        let found: Vec<&str> = fallbacks(&[root.join("empty"), root.join("linux")]).into_iter().map(|f| f.1).collect();
+        let found: Vec<&str> = there(vec![root.join("empty"), root.join("linux")]).into_iter().map(|f| f.1).collect();
         assert_eq!(found, ["truetype/dejavu/DejaVuSans.ttf", "truetype/noto/NotoSansSymbols2-Regular.ttf", "truetype/noto/NotoSansSymbols-Regular.ttf", "opentype/noto/NotoSansCJK-Regular.ttc"]);
         // macOS.
         for file in ["Helvetica.ttc", "Apple Symbols.ttf", "Hiragino Sans GB.ttc", "PingFang.ttc", "AppleSDGothicNeo.ttc", "Thonburi.ttc", "Kohinoor.ttc"] {
             put("mac", file);
         }
-        assert_eq!(fallbacks(&[root.join("mac")]).len(), 7);
+        assert_eq!(there(vec![root.join("mac")]).len(), 7);
         // Windows, as before: its own names, the first of each group.
         for file in ["segoeui.ttf", "seguisym.ttf", "YuGothR.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"] {
             put("windows", file);
         }
-        let found: Vec<(String, &str)> = fallbacks(&[root.join("windows"), root.join("linux")]);
+        let found: Vec<(String, &str)> = there(vec![root.join("windows"), root.join("linux")]);
         assert_eq!(found.iter().map(|f| f.1).collect::<Vec<_>>(), ["segoeui.ttf", "seguisym.ttf", "truetype/noto/NotoSansSymbols-Regular.ttf", "YuGothR.ttc", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"]);
         assert_eq!(found[0].0, "fallback-segoeui.ttf");
         // A file that is there but is no font is passed over, not handed to egui.
         assert!(mapped(&[root.join("linux")], "truetype/dejavu/DejaVuSans.ttf").is_none());
         assert!(mapped(&[root.join("linux")], "truetype/nothing.ttf").is_none());
+        // And the next of its group is tried: a damaged DejaVu (the first on disk)
+        // does not leave the group without a font when a good Noto Sans is beside it.
+        let good = root.join("linux/truetype/noto/NotoSans-Regular.ttf");
+        std::fs::write(&good, include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf")).unwrap();
+        let dirs = [root.join("linux")];
+        let read = fallbacks(|file| mapped(&dirs, file));
+        assert_eq!(read.iter().map(|f| f.1).collect::<Vec<_>>(), ["truetype/noto/NotoSans-Regular.ttf"], "the damaged files are passed over, the good one taken");
+        assert_eq!(read[0].0, "fallback-truetype/noto/NotoSans-Regular.ttf");
+        drop(read);
         let _ = std::fs::remove_dir_all(&root);
         // Every group but the second symbol set has a Windows, a Linux and a macOS
         // name, so none of the three is left without it.
