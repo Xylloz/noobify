@@ -27,8 +27,11 @@
 //! Another account can't read it; unlike a sealed one, a copy of it taken by this
 //! account, or by an administrator, can be read anywhere. Once a safe can be reached
 //! again, they move into it. A safe that holds them but can't be asked just now (locked
-//! and left so) loses nothing: they are asked for again later, as when secrets.bin
-//! can't be read. (A macOS app not signed by a known developer is asked about by the
+//! and left so, refused, no keyring running this time) loses nothing: it is asked again
+//! later (see `keyring`), and until it answers, what is signed in to meanwhile is kept
+//! in secrets.bin beside what the safe holds (`NEWER`), never in config.json: that was
+//! where it went, in plain text, in a file others could read. config.json is this
+//! account's alone to read all the same (0600). (A macOS app not signed by a known developer is asked about by the
 //! keychain once for each new build of it: until noobify is signed so, an update is
 //! followed by that question.)
 //!
@@ -122,10 +125,26 @@ pub fn forget(file: &Path) {
 /// whatever config.json still held in plain text is sealed. Whether config.json is to
 /// be written again, now without them.
 pub fn settle(cfg: &mut Config, file: &Path) -> bool {
+    settle_in(cfg, file, false)
+}
+
+/// As `settle`, before a change to the settings: a safe that couldn't be asked for
+/// what it holds when they were first read (see `NEWER`) is asked again, once its wait
+/// is over, and what it holds is filled in beside what was signed in to since.
+pub fn settle_again(cfg: &mut Config, file: &Path) -> bool {
+    settle_in(cfg, file, true)
+}
+
+fn settle_in(cfg: &mut Config, file: &Path, again: bool) -> bool {
     let mut kept = crate::lock(&KEPT);
-    if kept.iter().any(|(at, _)| at == file) {
+    let read_before = kept.iter().any(|(at, _)| at == file);
+    if read_before && !(again && asked_again(file)) {
         return false;
     }
+    // (config.json from before it was written so, or copied from elsewhere: it may
+    // still hold them in plain text, and is this account's alone to read as well.)
+    #[cfg(unix)]
+    owner_only(&file.with_file_name("config.json"));
     // (The settings are read many times a second: one that failed waits a little.)
     static FAILED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     if crate::lock(&FAILED).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
@@ -136,6 +155,10 @@ pub fn settle(cfg: &mut Config, file: &Path) -> bool {
         Err(why) => {
             // Tried again in a while; meanwhile what config.json has stays there.
             *crate::lock(&FAILED) = Some(std::time::Instant::now());
+            if read_before {
+                // (Read once already: what was read then still stands.)
+                return false;
+            }
             PLAIN.store(true, Ordering::Relaxed);
             known(&Secrets::of(cfg));
             drop(kept);
@@ -167,6 +190,7 @@ pub fn settle(cfg: &mut Config, file: &Path) -> bool {
         moved |= !now.spotify_session.is_empty();
     }
     now.clone().put(cfg);
+    kept.retain(|(at, _)| at != file);
     kept.push((file.to_owned(), saved));
     let sealed = keep_in(&mut kept, cfg, file);
     // Marked only once secrets.bin holds what config.json now goes by: marked before,
@@ -207,10 +231,12 @@ fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
         PLAIN.store(true, Ordering::Relaxed);
         return false;
     };
-    if *saved == now && !PLAIN.load(Ordering::Relaxed) && !moving() {
+    if *saved == now && !PLAIN.load(Ordering::Relaxed) && !moving(file) {
         return true;
     }
-    let written = if now.any() {
+    // (While the safe holds some that couldn't be asked for, secrets.bin stays even
+    // with nothing in it: it is what says the safe has them.)
+    let written = if now.any() || beside(file) {
         serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|json| seal_for(file, &json)).and_then(|sealed| {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -293,7 +319,17 @@ fn unseal_for(_file: &Path, sealed: &[u8]) -> std::io::Result<Vec<u8>> {
 fn gone(_file: &Path) {}
 
 #[cfg(windows)]
-fn moving() -> bool {
+fn moving(_file: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn beside(_file: &Path) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn asked_again(_file: &Path) -> bool {
     false
 }
 
@@ -301,14 +337,51 @@ fn moving() -> bool {
 #[cfg(not(windows))]
 const IN_KEYRING: &[u8] = b"noobify secrets, in the keyring 1\n";
 
-/// Set when secrets.bin was found holding the secrets itself while the system's safe
+/// How secrets.bin starts while the system's safe holds secrets that couldn't be asked
+/// for (it was out of reach when they were wanted): what follows are the ones signed in
+/// to since, newer than the safe's and kept here, this account's alone to read, until
+/// it answers. Then they are put over what it holds, and all of them go into it.
+#[cfg(not(windows))]
+const NEWER: &[u8] = b"noobify secrets, newer than the keyring's 1\n";
+
+/// The secrets.bin files found holding the secrets themselves while the system's safe
 /// can be asked: they are moved into it with the next look at them.
 #[cfg(not(windows))]
-static MOVE: AtomicBool = AtomicBool::new(false);
+static MOVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The secrets.bin files whose secrets the safe holds and couldn't be asked for (see
+/// `NEWER`): nothing is put into the safe for these until it has been read, since
+/// that would take the place of what it holds.
+#[cfg(not(windows))]
+static BESIDE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 #[cfg(not(windows))]
-fn moving() -> bool {
-    MOVE.swap(false, Ordering::Relaxed)
+fn noted(list: &Mutex<Vec<PathBuf>>, file: &Path, on: bool) {
+    let mut list = crate::lock(list);
+    list.retain(|f| f != file);
+    if on {
+        list.push(file.to_owned());
+    }
+}
+
+#[cfg(not(windows))]
+fn moving(file: &Path) -> bool {
+    let mut list = crate::lock(&MOVE);
+    let before = list.len();
+    list.retain(|f| f != file);
+    list.len() != before
+}
+
+#[cfg(not(windows))]
+fn beside(file: &Path) -> bool {
+    crate::lock(&BESIDE).iter().any(|f| f == file)
+}
+
+/// Whether the safe is to be asked again for what it holds for the secrets.bin at
+/// `file`: it couldn't be, and its wait is over.
+#[cfg(not(windows))]
+fn asked_again(file: &Path) -> bool {
+    beside(file) && crate::keyring::usable()
 }
 
 /// The safe's entry for the secrets.bin at `file`: named by where it is, so each
@@ -320,9 +393,12 @@ fn entry(file: &Path) -> String {
 
 /// secrets.bin's contents for `plain` (macOS, Linux): `plain` goes into the system's
 /// safe and the file only says so, or, where no safe can be reached, into the file
-/// itself (see `seal`).
+/// itself (see `seal`, and `NEWER` for when the safe holds some that weren't read).
 #[cfg(not(windows))]
 fn seal_for(file: &Path, plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    if beside(file) {
+        return Ok([NEWER, plain].concat());
+    }
     match crate::keyring::set(&entry(file), plain) {
         Ok(()) => Ok(IN_KEYRING.to_vec()),
         Err(why) => {
@@ -340,22 +416,61 @@ fn seal_for(file: &Path, plain: &[u8]) -> std::io::Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn unseal_for(file: &Path, sealed: &[u8]) -> std::io::Result<Vec<u8>> {
-    if sealed != IN_KEYRING {
+    let newer = if sealed == IN_KEYRING {
+        None
+    } else if let Some(newer) = sealed.strip_prefix(NEWER) {
+        Some(newer)
+    } else {
         let plain = unseal(sealed)?;
-        MOVE.store(crate::keyring::usable(), Ordering::Relaxed);
+        noted(&BESIDE, file, false);
+        noted(&MOVE, file, crate::keyring::usable());
         return Ok(plain);
+    };
+    let held = crate::keyring::get(&entry(file));
+    noted(&BESIDE, file, matches!(held, Err(crate::keyring::Fail::Unavailable(_))));
+    match (held, newer) {
+        (Ok(held), None) => Ok(held),
+        (Err(crate::keyring::Fail::Missing), None) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the system's keyring no longer has them")),
+        // The safe answers again: the newer ones over what it held, and into it.
+        (Ok(held), Some(newer)) => {
+            noted(&MOVE, file, true);
+            over(&held, newer)
+        }
+        (Err(crate::keyring::Fail::Missing), Some(newer)) => {
+            noted(&MOVE, file, true);
+            Ok(newer.to_vec())
+        }
+        // Out of reach: what it holds is still there, and is asked for again later
+        // (`settle_again`). Meanwhile there are only the newer ones, if any.
+        (Err(crate::keyring::Fail::Unavailable(why)), newer) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if crate::keyring::usable_at_all() && !SAID.swap(true, Ordering::Relaxed) {
+                crate::trace(&format!("secrets: the system's keyring can't be asked for them just now ({why}); it is asked again later, and secrets.bin keeps what is signed in to meanwhile, readable by this account alone"));
+            }
+            Ok(newer.unwrap_or(b"{}").to_vec())
+        }
     }
-    match crate::keyring::get(&entry(file)) {
-        Ok(plain) => Ok(plain),
-        Err(crate::keyring::Fail::Missing) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the system's keyring no longer has them")),
-        Err(crate::keyring::Fail::Unavailable(why)) => Err(std::io::Error::new(NOT_NOW, why)),
+}
+
+/// `newer` put over `held` (both as secrets.bin holds them): each of `newer` that is
+/// there, and `held`'s where it has none. (`held` that makes no sense counts for none.)
+#[cfg(not(windows))]
+fn over(held: &[u8], newer: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut all: Secrets = serde_json::from_slice(newer).map_err(std::io::Error::other)?;
+    let held: Secrets = serde_json::from_slice(held).unwrap_or_default();
+    for (mine, theirs) in all.all_mut().into_iter().zip(held.all()) {
+        if mine.is_empty() {
+            mine.clone_from(theirs);
+        }
     }
+    serde_json::to_vec(&all).map_err(std::io::Error::other)
 }
 
 /// Signed out of everything: the safe's entry goes with secrets.bin.
 #[cfg(not(windows))]
 fn gone(file: &Path) {
     crate::keyring::delete(&entry(file));
+    noted(&MOVE, file, false);
 }
 
 /// Told apart from other programs' sealed data: what they unseal is not this.

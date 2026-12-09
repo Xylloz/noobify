@@ -20,32 +20,82 @@ pub enum Fail {
     Missing,
 }
 
-/// Set once the safe could not be reached, for the rest of this run: asked again with
-/// each change to the settings, a keychain the person refused would ask them each time.
-static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// When the safe is next asked, after it could not be reached. Not for the rest of the
+/// run, as it was: a keyring that had not started yet, was locked for a moment, or was
+/// refused once then never held the sign-ins again until noobify was started again.
+/// Nor with each change to the settings: a keychain the person refused would ask them
+/// each time, and a keyring's own question is waited on. So after a wait, which
+/// doubles each time it is still out of reach.
+struct Wait {
+    until: Option<std::time::Instant>,
+    next: std::time::Duration,
+}
 
-/// Whether the safe is asked at all.
+const FIRST_WAIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+impl Wait {
+    const fn new() -> Self {
+        Self { until: None, next: FIRST_WAIT }
+    }
+
+    fn waiting(&self, now: std::time::Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// Out of reach at `now`.
+    fn failed(&mut self, now: std::time::Instant) {
+        self.until = Some(now + self.next);
+        self.next = (self.next * 2).min(LONGEST_WAIT);
+    }
+}
+
+#[cfg(not(test))]
+static OFF: std::sync::Mutex<Wait> = std::sync::Mutex::new(Wait::new());
+
+fn wait<R>(f: impl FnOnce(&mut Wait) -> R) -> R {
+    #[cfg(test)]
+    return fake::KEYRING.with(|k| f(&mut k.borrow_mut().wait));
+    #[cfg(not(test))]
+    f(&mut crate::lock(&OFF))
+}
+
+/// Whether the safe is asked just now.
 pub fn usable() -> bool {
-    !cfg!(test) && !crate::offscreen() && !OFF.load(std::sync::atomic::Ordering::Relaxed)
+    usable_at_all() && !wait(|w| w.waiting(std::time::Instant::now()))
 }
 
 /// Whether this is a run that asks the safe at all (not a test's): one where it being
 /// out of reach is worth a line in the trace.
 pub fn usable_at_all() -> bool {
-    !cfg!(test) && !crate::offscreen()
+    #[cfg(test)]
+    return fake::KEYRING.with(|k| k.borrow().on);
+    #[cfg(not(test))]
+    !crate::offscreen()
 }
 
 fn unavailable(why: String) -> Fail {
-    OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+    wait(|w| w.failed(std::time::Instant::now()));
     Fail::Unavailable(why)
 }
+
+/// It answered: the next time it does not, the wait starts short again.
+fn answered() {
+    wait(|w| *w = Wait::new());
+}
+
+#[cfg(not(test))]
+use os as safe;
+// (A test never asks the keyring of whoever runs it: one of its own, when it has one.)
+#[cfg(test)]
+use fake as safe;
 
 /// Keeps `secret` as the entry `account`, in place of what that entry held.
 pub fn set(account: &str, secret: &[u8]) -> Result<(), Fail> {
     if !usable() {
         return Err(Fail::Unavailable("not asked".into()));
     }
-    os::set(account, secret).map_err(unavailable)
+    safe::set(account, secret).map(|()| answered()).map_err(unavailable)
 }
 
 /// What the entry `account` holds.
@@ -53,16 +103,71 @@ pub fn get(account: &str) -> Result<Vec<u8>, Fail> {
     if !usable() {
         return Err(Fail::Unavailable("not asked".into()));
     }
-    os::get(account).map_err(|e| match e {
-        Fail::Unavailable(why) => unavailable(why),
-        Fail::Missing => Fail::Missing,
-    })
+    match safe::get(account) {
+        Ok(secret) => {
+            answered();
+            Ok(secret)
+        }
+        Err(Fail::Unavailable(why)) => Err(unavailable(why)),
+        Err(Fail::Missing) => {
+            answered();
+            Err(Fail::Missing)
+        }
+    }
 }
 
 /// Removes the entry `account`, if there is one.
 pub fn delete(account: &str) {
     if usable() {
-        os::delete(account);
+        safe::delete(account);
+    }
+}
+
+/// A keyring of a test's own, on its own thread: off unless the test turns it on, and
+/// out of reach when the test says so.
+#[cfg(test)]
+pub mod fake {
+    use super::Fail;
+
+    pub struct Keyring {
+        pub on: bool,
+        pub down: bool,
+        pub entries: std::collections::HashMap<String, Vec<u8>>,
+        /// How often it was asked for anything.
+        pub asked: u32,
+        pub(super) wait: super::Wait,
+    }
+
+    thread_local!(pub static KEYRING: std::cell::RefCell<Keyring> = std::cell::RefCell::new(Keyring { on: false, down: false, entries: Default::default(), asked: 0, wait: super::Wait::new() }));
+
+    /// This test thread has a keyring from here on, reachable or not (`down`).
+    pub fn turn_on(down: bool) {
+        KEYRING.with(|k| (k.borrow_mut().on, k.borrow_mut().down) = (true, down));
+    }
+
+    /// As if the wait after it was out of reach were over.
+    pub fn wait_over() {
+        KEYRING.with(|k| k.borrow_mut().wait.until = None);
+    }
+
+    fn asked<R>(f: impl FnOnce(&mut Keyring) -> R) -> Result<R, String> {
+        KEYRING.with(|k| {
+            let mut k = k.borrow_mut();
+            k.asked += 1;
+            if k.down { Err("the test's keyring is out of reach".to_owned()) } else { Ok(f(&mut k)) }
+        })
+    }
+
+    pub fn set(account: &str, secret: &[u8]) -> Result<(), String> {
+        asked(|k| drop(k.entries.insert(account.to_owned(), secret.to_vec())))
+    }
+
+    pub fn get(account: &str) -> Result<Vec<u8>, Fail> {
+        asked(|k| k.entries.get(account).cloned()).map_err(Fail::Unavailable)?.ok_or(Fail::Missing)
+    }
+
+    pub fn delete(account: &str) {
+        let _ = asked(|k| k.entries.remove(account));
     }
 }
 
@@ -211,6 +316,47 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    /// A keyring out of reach is not asked again at once (a refused keychain would ask
+    /// the person with each change to the settings), and is asked again after a wait:
+    /// it was never asked again for the rest of the run. Each time it is still out of
+    /// reach the wait doubles, up to an hour; once it answers, it starts short again.
+    #[test]
+    fn a_keyring_out_of_reach_is_asked_again_after_a_wait() {
+        use super::fake::{self, KEYRING};
+        let asked = || KEYRING.with(|k| k.borrow().asked);
+        let down = |down: bool| KEYRING.with(|k| k.borrow_mut().down = down);
+        assert!(!super::usable(), "a test has no keyring unless it turns one on");
+        fake::turn_on(true);
+        assert!(matches!(super::get("/fake/secrets.bin"), Err(super::Fail::Unavailable(_))));
+        assert_eq!(asked(), 1);
+        // Meanwhile it is left alone, whatever is wanted of it.
+        assert!(!super::usable() && super::usable_at_all());
+        assert!(matches!(super::set("/fake/secrets.bin", b"fake"), Err(super::Fail::Unavailable(_))));
+        assert!(matches!(super::get("/fake/secrets.bin"), Err(super::Fail::Unavailable(_))));
+        super::delete("/fake/secrets.bin");
+        assert_eq!(asked(), 1);
+        // The wait over, it is asked again; back by then, it is used as if never away.
+        fake::wait_over();
+        down(false);
+        assert!(super::usable());
+        assert!(super::set("/fake/secrets.bin", b"fake").is_ok());
+        assert_eq!(super::get("/fake/secrets.bin").unwrap(), b"fake");
+        assert!(matches!(super::get("/fake/other.bin"), Err(super::Fail::Missing)));
+        assert!(super::usable(), "an entry it does not have is an answer, not a keyring out of reach");
+
+        let start = std::time::Instant::now();
+        let mut wait = super::Wait::new();
+        assert!(!wait.waiting(start));
+        wait.failed(start);
+        assert!(wait.waiting(start + super::FIRST_WAIT - std::time::Duration::from_secs(1)) && !wait.waiting(start + super::FIRST_WAIT));
+        wait.failed(start);
+        assert!(wait.waiting(start + super::FIRST_WAIT * 2 - std::time::Duration::from_secs(1)) && !wait.waiting(start + super::FIRST_WAIT * 2));
+        for _ in 0..20 {
+            wait.failed(start);
+        }
+        assert!(wait.waiting(start + super::LONGEST_WAIT - std::time::Duration::from_secs(1)) && !wait.waiting(start + super::LONGEST_WAIT));
+    }
+
     /// The system's own keyring keeps an entry, gives it back, takes another in its
     /// place, and forgets it. Not run with the others (they never touch the keyring of
     /// whoever runs them): asked for by name, where a keyring is there to ask.

@@ -18,7 +18,10 @@ pub struct Store<T> {
     file: fn() -> PathBuf,
     /// What the file holds, in a few words, for when something goes wrong with it.
     what: &'static str,
-    /// Written laid out to be read by a person (the settings are, now and then).
+    /// Written laid out to be read by a person (the settings are, now and then), and,
+    /// on macOS and Linux, as this account's alone to read (0600): the settings hold the
+    /// tokens in plain text whenever they can't be kept apart (see `secrets`), and were
+    /// written readable by every account on the computer.
     pretty: bool,
     /// The file's contents, and where they were read from.
     kept: Mutex<Option<(PathBuf, T)>>,
@@ -61,7 +64,7 @@ impl<T: Default + serde::Serialize + serde::de::DeserializeOwned> Store<T> {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                crate::config::save(&path, json)
+                if self.pretty { crate::secrets::write(&path, &json) } else { crate::config::save(&path, json) }
             });
             match written {
                 Ok(()) => cleared(self.what),

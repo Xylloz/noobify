@@ -409,7 +409,7 @@ pub fn update(f: impl FnOnce(&mut Config)) {
 
 fn changed(settings: &crate::store::Store<Config>, secrets: &std::path::Path, f: impl FnOnce(&mut Config)) {
     settings.edit(|cfg| {
-        crate::secrets::settle(cfg, secrets);
+        crate::secrets::settle_again(cfg, secrets);
         migrated(cfg);
         f(cfg);
         // (Before config.json is written without them.)
@@ -718,6 +718,112 @@ mod tests {
         assert_eq!((cfg.refresh_token.as_str(), cfg.discogs_token.as_str()), ("fake-refresh-token", "fake-discogs-token"));
         assert!(folder().join("config.damaged.json").exists());
         assert!(std::fs::read_to_string(file()).unwrap().contains("\"secrets_sealed\": true"));
+        let _ = std::fs::remove_dir_all(folder());
+    }
+
+    /// macOS, Linux: while the system's keyring can't be asked (none running this time,
+    /// locked, refused), no token is written to config.json, which they went back into
+    /// in plain text, readable by every account: what is signed in to meanwhile is kept
+    /// in secrets.bin (0600) beside what the keyring holds, the keyring is asked again
+    /// with a later change, and then holds them all. Tokens an earlier noobify left in
+    /// config.json leave it when it is read, and config.json is its owner's alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_keyring_out_of_reach_never_puts_tokens_in_the_settings() {
+        use crate::keyring::fake::{self, KEYRING};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        fn folder() -> PathBuf {
+            std::env::temp_dir().join(format!("noobify-test-config-keyring-{}", std::process::id()))
+        }
+        fn file() -> PathBuf {
+            folder().join("config.json")
+        }
+        // Each a new start: the settings read afresh from the same folder.
+        static FIRST: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the first keyring test settings");
+        static SECOND: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the second keyring test settings");
+        let _ = std::fs::remove_dir_all(folder());
+        std::fs::create_dir_all(folder()).unwrap();
+        let secrets = folder().join("secrets.bin");
+        let mode = |file: &std::path::Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        let settings = || std::fs::read_to_string(file()).unwrap();
+        let in_keyring = || KEYRING.with(|k| String::from_utf8_lossy(k.borrow().entries.get(secrets.to_string_lossy().as_ref()).map_or(&[][..], Vec::as_slice)).into_owned());
+        let asked = || KEYRING.with(|k| k.borrow().asked);
+
+        // Left by a noobify that could not reach the keyring: tokens in plain text, in a
+        // file anyone could read. With a keyring there, they move into it.
+        std::fs::write(file(), r#"{"volume": 0.0, "refresh_token": "fake-refresh-token", "discogs_token": "fake-discogs-token"}"#).unwrap();
+        std::fs::set_permissions(file(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        fake::turn_on(false);
+        assert_eq!(super::loaded(&FIRST, &secrets).refresh_token, "fake-refresh-token");
+        assert!(!settings().contains("fake-") && !settings().contains("refresh_token"), "{}", settings());
+        assert_eq!((mode(&file()), mode(&secrets)), (0o600, 0o600));
+        assert!(in_keyring().contains("fake-refresh-token") && in_keyring().contains("fake-discogs-token"));
+        assert!(!String::from_utf8_lossy(&std::fs::read(&secrets).unwrap()).contains("fake-"));
+
+        // The next start, the keyring is out of reach: nothing it holds can be read, and
+        // nothing of it is lost. What is signed in to now goes to secrets.bin, not
+        // config.json, and not into the keyring over what it holds.
+        crate::secrets::forget(&secrets);
+        KEYRING.with(|k| k.borrow_mut().down = true);
+        assert_eq!(super::loaded(&SECOND, &secrets).refresh_token, "");
+        super::changed(&SECOND, &secrets, |c| c.soundcloud_token = "fake-soundcloud-token".into());
+        assert!(!settings().contains("fake-") && !settings().contains("soundcloud_token"), "{}", settings());
+        assert_eq!((mode(&file()), mode(&secrets)), (0o600, 0o600));
+        let beside = String::from_utf8_lossy(&std::fs::read(&secrets).unwrap()).into_owned();
+        assert!(beside.starts_with("noobify secrets, newer than the keyring's") && beside.contains("fake-soundcloud-token") && !beside.contains("fake-refresh-token"), "{beside}");
+        assert!(in_keyring().contains("fake-refresh-token") && !in_keyring().contains("fake-soundcloud-token"));
+        // Signed out of it again: secrets.bin stays, as what says the keyring has some.
+        super::changed(&SECOND, &secrets, |c| c.soundcloud_token.clear());
+        assert!(secrets.exists() && in_keyring().contains("fake-refresh-token"));
+        super::changed(&SECOND, &secrets, |c| c.soundcloud_token = "fake-soundcloud-token".into());
+        // (And it is not asked with each change meanwhile.)
+        let before = asked();
+        super::changed(&SECOND, &secrets, |c| c.volume = 0.25);
+        assert_eq!(super::loaded(&SECOND, &secrets).soundcloud_token, "fake-soundcloud-token");
+        assert_eq!(asked(), before);
+
+        // Back in reach, and its wait over: the next change asks it again. What it held
+        // comes back, what was signed in to since stays, and it holds them all.
+        KEYRING.with(|k| k.borrow_mut().down = false);
+        fake::wait_over();
+        super::changed(&SECOND, &secrets, |c| c.volume = 0.5);
+        let cfg = super::loaded(&SECOND, &secrets);
+        assert_eq!((cfg.refresh_token.as_str(), cfg.discogs_token.as_str(), cfg.soundcloud_token.as_str()), ("fake-refresh-token", "fake-discogs-token", "fake-soundcloud-token"));
+        assert!(["fake-refresh-token", "fake-discogs-token", "fake-soundcloud-token"].iter().all(|t| in_keyring().contains(t)), "the keyring holds them all");
+        assert!(!String::from_utf8_lossy(&std::fs::read(&secrets).unwrap()).contains("fake-"));
+        assert!(!settings().contains("fake-"), "{}", settings());
+        assert_eq!((mode(&file()), mode(&secrets)), (0o600, 0o600));
+        crate::secrets::forget(&secrets);
+        let _ = std::fs::remove_dir_all(folder());
+    }
+
+    /// macOS, Linux: settings that hold no token are this account's alone to read too,
+    /// from the moment they are read (written before, they were anyone's to read).
+    #[cfg(unix)]
+    #[test]
+    fn the_settings_are_their_owners_alone_to_read() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        fn folder() -> PathBuf {
+            std::env::temp_dir().join(format!("noobify-test-config-private-{}", std::process::id()))
+        }
+        fn file() -> PathBuf {
+            folder().join("config.json")
+        }
+        static SETTINGS: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the private test settings");
+        let _ = std::fs::remove_dir_all(folder());
+        std::fs::create_dir_all(folder()).unwrap();
+        let secrets = folder().join("secrets.bin");
+        let mode = || std::fs::metadata(file()).unwrap().permissions().mode() & 0o777;
+        std::fs::write(file(), r#"{"volume": 0.0}"#).unwrap();
+        std::fs::set_permissions(file(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::loaded(&SETTINGS, &secrets);
+        assert_eq!(mode(), 0o600, "as it was found");
+        super::changed(&SETTINGS, &secrets, |c| c.volume = 0.5);
+        assert_eq!(mode(), 0o600, "as it is written");
+        assert_eq!(std::fs::read_dir(folder()).unwrap().count(), 1, "nothing of the writing is left beside it");
+        crate::secrets::forget(&secrets);
         let _ = std::fs::remove_dir_all(folder());
     }
 
