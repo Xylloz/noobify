@@ -2178,6 +2178,8 @@ fn seed_page(nav: &Nav, album: Option<Card>) -> Page {
             let sub = jump::strip_kind_prefix(Kind::Radio, &c.sub);
             Page { sub: if sub.is_empty() { String::new() } else { format!("Songs like {sub}") }, ..named("radio", c) }
         }
+        // (Titled as its answers will be: see `search_page`.)
+        Nav::Search(q) => Page { label: "search", title: format!("\"{q}\""), ..Default::default() },
         Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), ..Default::default() },
         Nav::YouTube(url) => match url.strip_prefix("crate:").and_then(dig::by_name) {
             Some(cr) => Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), ..Default::default() },
@@ -2214,7 +2216,7 @@ pub(crate) fn loading_line(nav: Option<&Nav>, page: &Page, loading: bool, failed
     if !loading || failed || !page_bare(page) || matches!(nav, Some(Nav::Home)) || matches!(page.label, "playlist" | "radio" | "dig") {
         return None;
     }
-    Some("Loading\u{2026}")
+    Some(if matches!(nav, Some(Nav::Search(_))) { "Searching\u{2026}" } else { "Loading\u{2026}" })
 }
 
 /// Whether the page of this label grows at its end: the Dig as it is listened to, a
@@ -7528,5 +7530,28 @@ mod loading_page_tests {
         for label in ["playlist", "radio", "dig"] {
             assert!(loading_line(Some(&Nav::Liked), &Page { label, ..Default::default() }, true, false).is_none());
         }
+    }
+}
+#[cfg(test)]
+mod search_loading_tests {
+    use super::*;
+
+    /// A search is titled by its words from the click, and says it is searching until
+    /// its first answers come: neither waits for a service to answer.
+    #[test]
+    fn a_search_is_titled_and_says_it_is_searching_at_once() {
+        let nav = Nav::Search("daft punk".into());
+        let page = seed_page(&nav, None);
+        assert_eq!((page.label, page.title.as_str()), ("search", "\"daft punk\""));
+        // (The same title its answers come under, so it never changes on arrival.)
+        let answered = search_page("daft punk", &search::Songs::default(), &[], &[], &|_| None, None).0;
+        assert_eq!((answered.label, answered.title), (page.label, page.title.clone()));
+        assert_eq!(loading_line(Some(&nav), &page, true, false), Some("Searching\u{2026}"));
+        // Its first answers in, or the search over with none: no longer said.
+        let found = Page { tracks: vec![Track::default()], ..page.clone() };
+        assert_eq!(loading_line(Some(&nav), &found, true, false), None);
+        assert_eq!(loading_line(Some(&nav), &page, false, false), None);
+        // Any other page says only that it is loading.
+        assert_eq!(loading_line(Some(&Nav::Album("al-1".into())), &seed_page(&Nav::Album("al-1".into()), None), true, false), Some("Loading\u{2026}"));
     }
 }
