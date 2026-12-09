@@ -239,7 +239,7 @@ fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
     let written = if now.any() || beside(file) {
         serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|json| seal_for(file, &json)).and_then(|sealed| {
             if let Some(dir) = file.parent() {
-                std::fs::create_dir_all(dir)?;
+                make_dir(dir)?;
             }
             write(file, &sealed)
         })
@@ -271,7 +271,12 @@ fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
 fn read(file: &Path) -> Result<Secrets, String> {
     let mut tries = 0;
     #[cfg(unix)]
-    owner_only(file);
+    {
+        if let Some(dir) = file.parent() {
+            private_dir(dir);
+        }
+        owner_only(file);
+    }
     let bytes = loop {
         match std::fs::read(file) {
             Ok(bytes) => break bytes,
@@ -558,14 +563,50 @@ pub fn write(file: &Path, sealed: &[u8]) -> std::io::Result<()> {
 }
 
 /// Makes secrets.bin its owner's alone again, when something (a copy, a restore, an
-/// older build) left it readable by others.
+/// older build) left it readable by others. Only the file itself, opened without
+/// following a link and changed through what was opened: were secrets.bin a link put
+/// there to some other file, changing it by its name would change that file instead.
 #[cfg(unix)]
 fn owner_only(file: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = std::fs::metadata(file)
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // (Not waited on, were it something that is no file at all.)
+    let Ok(open) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(file) else { return };
+    if let Ok(meta) = open.metadata()
+        && meta.is_file()
         && meta.permissions().mode() & 0o077 != 0
     {
-        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+        let _ = open.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+/// The folder secrets.bin is kept in, made if it isn't there: its owner's alone (0700)
+/// on macOS and Linux, whatever the account's mask for new folders says, so that no
+/// other account can so much as list it (config.json is in it too, and keeps the
+/// secrets itself for as long as secrets.bin can't).
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        private_dir(dir);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)
+}
+
+/// Makes the folder secrets.bin is kept in its owner's alone again (0700), when it was
+/// made open to others (0755, as every build before this made it). Changed through the
+/// folder as opened, and only when it is this account's own.
+#[cfg(unix)]
+fn private_dir(dir: &Path) {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let Ok(open) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir) else { return };
+    if let Ok(meta) = open.metadata()
+        && meta.uid() == unsafe { libc::geteuid() }
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let _ = open.set_permissions(std::fs::Permissions::from_mode(0o700));
     }
 }
 
@@ -695,6 +736,66 @@ mod tests {
         Secrets::default().put(&mut cfg);
         keep(&cfg, &secrets);
         assert!(!secrets.exists());
+        forget(&secrets);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// secrets.bin put there as a link to another file: that file is left as it is,
+    /// where before it was made its owner's alone by the name of the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_secrets_bins_place_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("link");
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        let (other, secrets) = (dir.join("someone-elses.txt"), dir.join("secrets.bin"));
+        std::fs::write(&other, b"not a secret").unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&other, &secrets).unwrap();
+        owner_only(&secrets);
+        assert_eq!(mode(&other), 0o644, "the file the link leads to was changed");
+        // (Read, it is nothing noobify wrote: set aside, the other file still as it was.)
+        let _ = read(&secrets);
+        assert_eq!(mode(&other), 0o644, "the file the link leads to was changed");
+        assert_eq!(std::fs::read(&other).unwrap(), b"not a secret");
+        // A link that leads nowhere, and a folder of that name, are no harm either.
+        let _ = std::fs::remove_file(&secrets);
+        std::os::unix::fs::symlink(dir.join("nothing"), &secrets).unwrap();
+        owner_only(&secrets);
+        let _ = std::fs::remove_file(&secrets);
+        std::fs::create_dir(&secrets).unwrap();
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o755)).unwrap();
+        owner_only(&secrets);
+        assert_eq!(mode(&secrets), 0o755);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folder secrets.bin is kept in is its owner's alone (0700): made so, and made
+    /// so again when it was there already and open to others (0755, as it used to be
+    /// made), both when the secrets are written and when they are read.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_secrets_are_kept_in_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("private-dir");
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        // Not there yet: made with what leads to it, each its owner's alone.
+        let made = dir.join("config").join("noobify");
+        let secrets = made.join("secrets.bin");
+        let mut cfg: Config = serde_json::from_str(r#"{"refresh_token": "fake-refresh-token"}"#).unwrap();
+        cfg.from_file = true;
+        assert!(settle(&mut cfg, &secrets));
+        assert_eq!((mode(&made), mode(&dir.join("config")), mode(&secrets)), (0o700, 0o700, 0o600));
+        // There already, open to others: closed when the secrets are next read…
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(read(&secrets).unwrap().refresh_token, "fake-refresh-token");
+        assert_eq!(mode(&made), 0o700);
+        // …and when they are next written.
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o775)).unwrap();
+        cfg.refresh_token = "fake-refresh-2".into();
+        keep(&cfg, &secrets);
+        assert_eq!(mode(&made), 0o700);
+        assert_eq!(read(&secrets).unwrap().refresh_token, "fake-refresh-2");
         forget(&secrets);
         let _ = std::fs::remove_dir_all(&dir);
     }
