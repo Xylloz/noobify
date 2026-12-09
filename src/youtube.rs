@@ -42,13 +42,66 @@ fn own_tools() -> Option<std::path::PathBuf> {
 
 /// The `tools` folder that goes with the program at `exe`: beside it, or, in a macOS
 /// app (`Noobify.app/Contents/MacOS/noobify`), in the app's `Contents/Resources`.
+///
+/// Looked for where the program was started from, and then (macOS, Linux) where it
+/// really is: started through a link to it (`/usr/local/bin/noobify`, leading into the
+/// app or the folder it was unpacked in), macOS says where the link is, and the tools
+/// are not beside that.
 fn own_tools_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let real = if cfg!(unix) { std::fs::canonicalize(exe).ok().filter(|real| real != exe) } else { None };
+    std::iter::once(exe).chain(real.as_deref()).find_map(tools_beside)
+}
+
+/// The `tools` folder beside the program at `exe` just as that path is written.
+fn tools_beside(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     let beside = exe.parent()?;
     let mut places = vec![beside.join("tools")];
     if cfg!(target_os = "macos") && beside.ends_with("Contents/MacOS") {
         places.extend(beside.parent().map(|contents| contents.join("Resources").join("tools")));
     }
     places.into_iter().find(|d| d.is_dir())
+}
+
+#[cfg(all(test, unix))]
+mod own_tools_tests {
+    use super::own_tools_of;
+
+    /// noobify started through a link to it finds the tools it came with: they are
+    /// beside the program itself, not beside the link (macOS says where the link is).
+    #[test]
+    fn the_tools_are_found_through_a_link_to_the_program() {
+        let root = crate::store::test_run().join("tools-through-a-link");
+        let _ = std::fs::remove_dir_all(&root);
+        let (folder, bin) = (root.join("opt").join("noobify"), root.join("bin"));
+        std::fs::create_dir_all(folder.join("tools")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(folder.join("noobify"), b"x").unwrap();
+        std::os::unix::fs::symlink(folder.join("noobify"), bin.join("noobify")).unwrap();
+        let real = std::fs::canonicalize(&folder).unwrap();
+        // Started where it is: beside it, as before.
+        assert_eq!(own_tools_of(&folder.join("noobify")), Some(folder.join("tools")));
+        // Started through the link: where the program really is.
+        assert_eq!(own_tools_of(&bin.join("noobify")), Some(real.join("tools")));
+        // Tools beside the link itself still come first, as they did.
+        std::fs::create_dir_all(bin.join("tools")).unwrap();
+        assert_eq!(own_tools_of(&bin.join("noobify")), Some(bin.join("tools")));
+        // None anywhere, and a program that isn't there: none.
+        std::fs::remove_dir_all(bin.join("tools")).unwrap();
+        std::fs::remove_dir_all(folder.join("tools")).unwrap();
+        assert_eq!(own_tools_of(&bin.join("noobify")), None);
+        assert_eq!(own_tools_of(&root.join("nowhere").join("noobify")), None);
+        // A macOS app, started through a link into it: the tools in its Resources.
+        #[cfg(target_os = "macos")]
+        {
+            let contents = root.join("Noobify.app").join("Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            std::fs::create_dir_all(contents.join("Resources").join("tools")).unwrap();
+            std::fs::write(contents.join("MacOS").join("noobify"), b"x").unwrap();
+            std::os::unix::fs::symlink(contents.join("MacOS").join("noobify"), bin.join("noobify-app")).unwrap();
+            assert_eq!(own_tools_of(&bin.join("noobify-app")), Some(std::fs::canonicalize(&contents).unwrap().join("Resources").join("tools")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Whether a tools folder is inside a macOS app, which is signed as a whole.
