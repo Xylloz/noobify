@@ -1252,18 +1252,31 @@ pub fn auto_plan(a: &TrackAnalysis, b: &TrackAnalysis) -> AutoDecision {
 
 /// The plan the player hands over by (see `player::seam_plan`), to the millisecond: for
 /// the song playing (`cur_ms` long, as the player reads it) into the next (`next_ms`;
-/// 0: not known).
-pub(crate) fn to_seam_plan(d: &AutoDecision, cur_ms: u32, next_ms: u32) -> crate::player::SeamPlan {
+/// 0: not known). Its blend is kept to a third of what the next song has (as
+/// `player::seam_plan`'s is: a short interlude is never mostly a blend), and one left
+/// too short to be made (`player::CROSSFADE_LEAST_MS`) isn't: a cut where the seam
+/// trims either song, else none (the song plays out, and the next starts as usual).
+pub(crate) fn to_seam_plan(d: &AutoDecision, cur_ms: u32, next_ms: u32) -> Option<crate::player::SeamPlan> {
     let end = cur_ms.saturating_sub(d.out_trim_ms.min(cur_ms / 2));
     let in_ms = if next_ms > 0 { d.in_offset_ms.min(next_ms / 2) } else { d.in_offset_ms };
-    let fade = if d.mode == TransitionMode::HardCut { 0 } else { d.fade_ms.min(end / 3) };
+    let trims = end < cur_ms || in_ms > 0;
+    let mut fade = if d.mode == TransitionMode::HardCut { 0 } else { d.fade_ms.min(end / 3) };
+    if next_ms > 0 {
+        fade = fade.min((next_ms - in_ms) / 3);
+    }
+    if d.mode != TransitionMode::HardCut && fade < crate::player::CROSSFADE_LEAST_MS {
+        if !trims {
+            return None;
+        }
+        fade = 0;
+    }
     let mode = if fade == 0 { TransitionMode::HardCut } else { d.mode };
     // Over a glide, the first song's beats the blend spans (its frames read faster or
     // slower than it sounds): begun that much before its end. (Cut short, the beats it
     // was timed by no longer fit: each plays at its own speed.)
     let glide = d.tempo_glide.filter(|_| fade == d.fade_ms && mode != TransitionMode::HardCut);
     let span = glide.map_or(fade, |r| (fade as f64 / (r as f64 * crate::output::glide_stretch(r as f64))).round() as u32).min(end);
-    crate::player::SeamPlan { mode, fade_ms: fade, due_ms: end - span, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0, tempo_glide: glide }
+    Some(crate::player::SeamPlan { mode, fade_ms: fade, due_ms: end - span, end_ms: end, in_ms, trims, tempo_glide: glide })
 }
 
 /// As a seam kept in a playlist's mix. Its blend is kept in whole seconds, so this is
@@ -1743,7 +1756,7 @@ mod tests {
             assert!(gap <= 15.0 && ka == 0 && kb == 0, "t = {t}: {gap} ms apart, beats {ka} and {kb}");
         }
         // (Played: begun the first's span before its end, sounding `fade_ms`.)
-        let plan = to_seam_plan(&d, ra.length_ms, rb.length_ms);
+        let plan = to_seam_plan(&d, ra.length_ms, rb.length_ms).unwrap();
         assert_eq!(plan.tempo_glide, Some(r));
         assert!(near((plan.end_ms - plan.due_ms) as f64, span_a, 1.0) && plan.fade_ms == d.fade_ms, "{plan:?}");
         // Overlap glides too.
@@ -1921,12 +1934,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Into a short next song (an interlude, a skit), Auto's blend is kept to a third of
+    /// what the next has, as a seam made by hand is; too short to be made at all, it
+    /// isn't planned (the song plays out and the next starts as usual), or is a cut
+    /// where the seam trims either song. Cut short, it no longer glides.
+    #[test]
+    fn to_seam_plan_clamps_fade_to_one_third_of_short_next_track() {
+        let fade = |fade_ms, out_trim_ms, in_offset_ms| AutoDecision { mode: TransitionMode::Fade, fade_ms, out_trim_ms, in_offset_ms, bpm_delta_pct: None, harmonic_ok: true, tempo_glide: None };
+        // (What `auto_plan` falls back to where the next is under 15 s: 3 s, no trims.)
+        let d = fade(3_000, 0, 0);
+        let plan = to_seam_plan(&d, 200_000, 6_000).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms, plan.due_ms, plan.end_ms, plan.in_ms, plan.trims), (TransitionMode::Fade, 2_000, 198_000, 200_000, 0, false));
+        assert_eq!(to_seam_plan(&d, 200_000, 4_500).unwrap().fade_ms, 1_500);
+        assert_eq!(to_seam_plan(&d, 200_000, 3_000).unwrap().fade_ms, 1_000);
+        for next_ms in [500, 1_000, 2_400, 2_999] {
+            assert_eq!(to_seam_plan(&d, 200_000, next_ms), None, "a blend of {} ms into a song of {next_ms}", next_ms / 3);
+        }
+        // The next long enough, or its length not known: as decided.
+        assert_eq!(to_seam_plan(&d, 200_000, 9_000).unwrap().fade_ms, 3_000);
+        assert_eq!(to_seam_plan(&d, 200_000, 0).unwrap().fade_ms, 3_000);
+        // A third of what the next has left from where it starts.
+        let plan = to_seam_plan(&fade(6_000, 5_000, 2_000), 200_000, 14_000).unwrap();
+        assert_eq!((plan.fade_ms, plan.due_ms, plan.end_ms, plan.in_ms, plan.trims), (4_000, 191_000, 195_000, 2_000, true));
+        // Too short to be made, the seam trimming: a cut, where it leaves the first.
+        let plan = to_seam_plan(&fade(4_500, 5_000, 2_000), 200_000, 4_000).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms, plan.due_ms, plan.end_ms, plan.in_ms, plan.trims), (TransitionMode::HardCut, 0, 195_000, 195_000, 2_000, true));
+        // (The song playing's own third, too short: the same.)
+        assert_eq!(to_seam_plan(&fade(3_000, 0, 0), 2_700, 200_000), None);
+        // A glide's beats no longer fit a blend cut short: each at its own speed.
+        let glided = AutoDecision { mode: TransitionMode::BassSwap, tempo_glide: Some(0.96), ..fade(7_500, 4_000, 300) };
+        assert_eq!(to_seam_plan(&glided, 200_000, 200_000).unwrap().tempo_glide, Some(0.96));
+        let plan = to_seam_plan(&glided, 200_000, 12_300).unwrap();
+        assert_eq!((plan.mode, plan.fade_ms, plan.tempo_glide), (TransitionMode::BassSwap, 4_000, None));
+        assert_eq!(plan.due_ms + plan.fade_ms, plan.end_ms);
+        // A cut decided stays a cut.
+        let cut = AutoDecision { mode: TransitionMode::HardCut, ..fade(0, 0, 0) };
+        assert_eq!(to_seam_plan(&cut, 200_000, 2_000).map(|p| (p.mode, p.fade_ms, p.due_ms)), Some((TransitionMode::HardCut, 0, 200_000)));
+    }
+
     #[test]
     fn plans_stay_within_the_players_limits() {
         let a = Song::new(124.0).read();
         let d = auto_plan(&a, &a);
         assert!(sane(&d, &a, &a));
-        let plan = to_seam_plan(&d, a.length_ms, a.length_ms);
+        let plan = to_seam_plan(&d, a.length_ms, a.length_ms).unwrap();
         assert_eq!((plan.fade_ms, plan.end_ms, plan.in_ms), (d.fade_ms, a.length_ms - d.out_trim_ms, d.in_offset_ms));
         assert_eq!(plan.due_ms + plan.fade_ms, plan.end_ms);
         let edge = to_edge(&d, "a", "b");

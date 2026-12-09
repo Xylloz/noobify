@@ -4468,7 +4468,7 @@ impl Engine {
         }
         let picked = auto.then(|| auto_pick(&cur.uri, &next.uri)).flatten().filter(|_| !bars.any() && len >= CROSSFADE_SHORTEST_MS);
         let plan = match picked {
-            Some(d) => Some(crate::analyze::to_seam_plan(&d, len, next_ms)),
+            Some(d) => crate::analyze::to_seam_plan(&d, len, next_ms),
             None => seam_plan(cfg, crossfade_mode(), len, next_ms, bars, seam.as_ref()),
         };
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
@@ -6020,7 +6020,7 @@ pub(crate) fn party_mix_step(now: i64, local_at: i64, ready: bool) -> PartyMixSt
 
 /// A blend shorter than this, found late (the next song not ready in time), isn't
 /// begun: the song plays out and the next starts as usual (ms).
-const CROSSFADE_LEAST_MS: u32 = 1_000;
+pub(crate) const CROSSFADE_LEAST_MS: u32 = 1_000;
 
 /// How long the song playing (`cur_ms` long) blends into the next (`next_ms` long; 0:
 /// not known) for the crossfade asked for (`cfg_ms`): never more than a third of
@@ -9998,7 +9998,7 @@ mod mix_tests {
             key_conf: 0.0,
         };
         let d = crate::analyze::auto_plan(&read(122.0), &read(128.0));
-        let plan = crate::analyze::to_seam_plan(&d, 200_000, 200_000);
+        let plan = crate::analyze::to_seam_plan(&d, 200_000, 200_000).unwrap();
         assert_eq!(plan.mode, TransitionMode::BassSwap);
         assert!(plan.tempo_glide.is_some() && plan.end_ms == 196_000 && plan.in_ms == 500, "{plan:?}");
         assert_eq!(armed(&plan, plan.due_ms - 100).unwrap().tempo_glide, plan.tempo_glide);
