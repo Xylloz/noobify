@@ -1953,6 +1953,62 @@ pub(crate) fn came_round(heard_ms: u32, dur_ms: u32, crossfade_ms: u32) -> bool 
     heard_ms >= (dur_ms * 9 / 10).min(if crossfade_ms > 0 { blended } else { u32::MAX })
 }
 
+/// The span and the day a summary is of.
+type Of = (u16, i64);
+
+/// What the stats page shows, and the reading of the log asked of a worker to show
+/// next: the log is read, dressed and added up off the window's thread (years of
+/// listening take a third of a second), and what was last added up stays on screen
+/// until the new summary is in.
+#[derive(Default)]
+pub(crate) struct Board {
+    /// The summary on screen: what it is of, and the listening it was made from.
+    shown: Option<(Of, Rc<Summary>, Rc<Vec<Play>>)>,
+    /// The reading not yet answered: its number, and what it is of. One at a time.
+    asked: Option<(u64, Of)>,
+    asks: u64,
+}
+
+impl Board {
+    /// Whether to read the log now for a summary of `of`: `due` (the log changed, or
+    /// was never read) or `of` is not what is shown, and no reading is still out. The
+    /// reading's number, to answer it by.
+    fn ask(&mut self, due: bool, of: Of) -> Option<u64> {
+        if self.asked.is_some() || !(due || self.shown.as_ref().is_none_or(|(shown, ..)| *shown != of)) {
+            return None;
+        }
+        self.asks += 1;
+        self.asked = Some((self.asks, of));
+        Some(self.asks)
+    }
+
+    /// A reading's answer: shown from now on, unless it is not the one waited for.
+    pub(crate) fn answer(&mut self, n: u64, of: Of, plays: Vec<Play>, sum: Summary) -> bool {
+        if self.asked != Some((n, of)) {
+            return false;
+        }
+        self.asked = None;
+        self.shown = Some((of, Rc::new(sum), Rc::new(plays)));
+        true
+    }
+
+    /// The listening the summary on screen was made from (none before the first).
+    pub(crate) fn plays(&self) -> Rc<Vec<Play>> {
+        self.shown.as_ref().map(|(_, _, plays)| plays.clone()).unwrap_or_default()
+    }
+}
+
+/// The log as the page shows it for one span and day: each listen dressed with what
+/// the catalogue knows (see `Looks::dress`), and added up (see `summarise`). The slow
+/// part of the page, run on a worker (see `Board`).
+fn read_for(mut plays: Vec<Play>, looks: &Looks, dress: bool, span: u16, today: i64) -> (Vec<Play>, Summary) {
+    if dress {
+        plays.iter_mut().for_each(|p| looks.dress(p));
+    }
+    let sum = summarise(&plays, looks, span, today);
+    (plays, sum)
+}
+
 impl App {
     /// Opens the page of an artist or album clicked in the rankings, looked up by name
     /// in the background as a song's artist link is (see `crate::artist_named`); a
@@ -2036,35 +2092,49 @@ impl App {
         let p = theme::pal();
         let today = day_of(crate::now_secs());
         let span = if self.stats_span >= 1000 { self.stats_span } else { self.stats_span.min(SPANS.len() as u16 - 1) };
-        // The log is read when the page opens and after each listen; adding it up is
-        // done once for a span and a day, not on every frame.
-        if self.stats.is_none() {
-            let mut plays = if self.demo { demo() } else { load() };
-            // The showcase set's artists come with their portraits.
-            if let Some(set) = crate::show_set().filter(|_| self.demo && self.stats_looks.faces.is_empty()) {
-                self.stats_looks.faces = set.artists.iter().map(|a| (a.name.to_lowercase(), (a.name.clone(), crate::show_pic(&a.cover)))).collect();
-            }
-            // Portraits, covers and albums are looked up in the background; the page
-            // is drawn without them first and again once they are in.
-            if !self.demo && !self.stats_looking {
-                self.stats_looking = true;
-                let (tx, wake, plays) = (self.tx.clone(), ui.ctx().clone(), plays.clone());
+        // The log is read when the page opens and after each listen, and added up once
+        // for a span and a day: on a worker, the summary last made staying up until the
+        // new one is in (see `Board` and `Msg::Stats`).
+        if let Some(n) = self.stats_sum.ask(self.stats.is_none(), (span, today)) {
+            // (Read as of now: a listen ending from here on asks again.)
+            self.stats = Some(self.stats_sum.plays());
+            if self.demo {
+                // The showcase set's artists come with their portraits.
+                if let Some(set) = crate::show_set().filter(|_| self.stats_looks.faces.is_empty()) {
+                    self.stats_looks.faces = set.artists.iter().map(|a| (a.name.to_lowercase(), (a.name.clone(), crate::show_pic(&a.cover)))).collect();
+                }
+                // (A made-up log, small and in memory: added up here, as it always was.)
+                let (plays, sum) = read_for(demo(), &self.stats_looks, false, span, today);
+                self.stats_sum.answer(n, (span, today), plays, sum);
+                self.stats = Some(self.stats_sum.plays());
+            } else {
+                // Portraits, covers and albums are looked up after it; the page is
+                // drawn without them first and again once they are in.
+                let look = !std::mem::replace(&mut self.stats_looking, true);
+                let (tx, wake, looks) = (self.tx.clone(), ui.ctx().clone(), self.stats_looks.clone());
                 crate::pool::spawn(move || {
-                    let _ = tx.send(crate::Msg::StatsLooks(look_up(&plays)));
+                    let plays = load();
+                    let bare = look.then(|| plays.clone());
+                    let (plays, sum) = read_for(plays, &looks, true, span, today);
+                    let _ = tx.send(crate::Msg::Stats(n, (span, today), plays, Box::new(sum)));
                     wake.request_repaint();
+                    if let Some(bare) = bare {
+                        let _ = tx.send(crate::Msg::StatsLooks(look_up(&bare)));
+                        wake.request_repaint();
+                    }
                 });
             }
-            if !self.demo {
-                plays.iter_mut().for_each(|p| self.stats_looks.dress(p));
-            }
-            self.stats = Some(Rc::new(plays));
-            self.stats_sum = None;
         }
-        let all = self.stats.clone().unwrap_or_default();
-        if self.stats_sum.as_ref().is_none_or(|(key, _)| *key != (span, today)) {
-            self.stats_sum = Some(((span, today), Rc::new(summarise(&all, &self.stats_looks, span, today))));
-        }
-        let Some(s) = self.stats_sum.as_ref().map(|(_, s)| s.clone()) else { return };
+        let Some((s, all)) = self.stats_sum.shown.as_ref().map(|(_, s, all)| (s.clone(), all.clone())) else {
+            // The first reading is still out: said, lightly, where the page will be.
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.spinner();
+                ui.label(RichText::new("Adding up your listening\u{2026}").color(p.dim));
+            });
+            return;
+        };
         let (open_day, more, opened, jump) = (self.stats_day, self.stats_more, self.stats_open, self.stats_jump);
         let (mut todo, mut pick, mut flip, mut import) = (None, None, None, None);
         // Every calendar year there is listening from, the newest first.
@@ -2438,6 +2508,62 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stats page's log is read and added up off the window's thread: what was
+    /// last added up stays on screen meanwhile, one reading is out at a time, and an
+    /// answer nobody waits for is dropped.
+    #[test]
+    fn the_summary_shown_stays_up_while_the_log_is_read_again() {
+        let looks = Looks::default();
+        let today = day_of(1_700_000_000);
+        let log = |n: u64| (0..n).map(|i| heard_at(&format!("spotify:track:{i}"), "Song", "Artist", 1_700_000_000 - i * 3600)).collect::<Vec<Play>>();
+        let read = |n: u64, span: u16| read_for(log(n), &looks, true, span, today);
+        let mut board = Board::default();
+        // The first visit: asked for once, nothing to show until it answers.
+        let first = board.ask(true, (0, today)).expect("the first reading");
+        assert!(board.shown.is_none() && board.plays().is_empty());
+        assert_eq!(board.ask(true, (0, today)), None, "one reading at a time");
+        let (plays, sum) = read(3, 0);
+        assert!(board.answer(first, (0, today), plays, sum));
+        assert_eq!(board.plays().len(), 3);
+        // Up to date: nothing is read again, frame after frame.
+        assert_eq!(board.ask(false, (0, today)), None);
+        // A listen ended (the log is due): read again, the last summary still shown.
+        let second = board.ask(true, (0, today)).expect("read again once due");
+        assert_eq!(board.plays().len(), 3, "what was added up last stays up meanwhile");
+        assert!(board.shown.as_ref().is_some_and(|(of, ..)| *of == (0, today)));
+        let (plays, sum) = read(4, 0);
+        // (An answer to an earlier reading, or of another span, is not this one's.)
+        assert!(!board.answer(first, (0, today), log(9), read(9, 0).1));
+        assert!(!board.answer(second, (1, today), log(9), read(9, 1).1));
+        assert_eq!(board.plays().len(), 3);
+        assert!(board.answer(second, (0, today), plays, sum));
+        assert_eq!(board.plays().len(), 4);
+        // Another span picked, or the day turned: asked for though the log did not change.
+        assert!(board.ask(false, (1, today)).is_some());
+        assert_eq!(board.ask(false, (1, today + 1)), None, "still one at a time");
+    }
+
+    /// Reading for the page on a worker adds up what the page added up itself before:
+    /// each listen dressed, then the same summary of them.
+    #[test]
+    fn the_worker_adds_up_what_the_page_did() {
+        let mut looks = Looks::default();
+        looks.faces.insert("artist".into(), ("ARTIST".into(), None));
+        looks.songs.insert(heard_at("spotify:track:0", "Song", "artist", 0).song(), (Some("cover".into()), "Album".into()));
+        let today = day_of(1_700_000_000);
+        let log: Vec<Play> = (0..40).map(|i| heard_at(&format!("spotify:track:{}", i % 4), "Song", "artist", 1_700_000_000 - i * 5000)).collect();
+        // As `stats_ui` did it on the window's thread.
+        let mut before = log.clone();
+        before.iter_mut().for_each(|p| looks.dress(p));
+        let was = summarise(&before, &looks, 0, today);
+        let (plays, sum) = read_for(log.clone(), &looks, true, 0, today);
+        assert!(plays.iter().all(|p| p.artist == "ARTIST"));
+        assert_eq!(plays.iter().map(|p| (&p.uri, &p.artist, &p.album, &p.art, p.at, p.ms)).collect::<Vec<_>>(), before.iter().map(|p| (&p.uri, &p.artist, &p.album, &p.art, p.at, p.ms)).collect::<Vec<_>>());
+        assert_eq!((sum.from, sum.to, sum.today, sum.time), (was.from, was.to, was.today, was.time));
+        // (The demo's made-up log is shown as it is.)
+        assert!(read_for(log, &looks, false, 0, today).0.iter().all(|p| p.artist == "artist"));
+    }
 
     /// On Repeat one, a song that blended into itself a crossfade before its end still
     /// came round (a listen of its own, scrobbled); one jumped back to early didn't.

@@ -392,6 +392,9 @@ enum Msg {
     Liked(Vec<(String, bool)>),
     /// The lyrics found for a song, and whether to keep them (`Found::timed_to_upload`).
     Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>, bool),
+    /// The listening log read and added up for the stats page (see `stats::Board`):
+    /// the reading's number, the span and day it is of, the listens and their summary.
+    Stats(u64, (u16, i64), Vec<stats::Play>, Box<stats::Summary>),
     /// Portraits, covers and albums for the stats page.
     StatsLooks(stats::Looks),
     /// The page a click on the stats page was looked up for, with the visit and the
@@ -747,9 +750,10 @@ struct App {
     /// Every word heard in the video playing and when, for lighting lyrics word by word.
     lyric_heard: Vec<(u32, String)>,
     hearing: Option<Hearing>,
-    /// The listening log as last read, and which span of it the stats page shows.
+    /// The listening log as last read (None: to be read again), what the stats page
+    /// shows of it (see `stats::Board`), and which span of it.
     stats: Option<std::rc::Rc<Vec<stats::Play>>>,
-    stats_sum: Option<((u16, i64), std::rc::Rc<stats::Summary>)>,
+    stats_sum: stats::Board,
     /// A place among the page's spans, or a year (2024) for that year alone.
     stats_span: u16,
     stats_looks: stats::Looks,
@@ -2889,7 +2893,7 @@ impl App {
             lyric_heard: Vec::new(),
             hearing: None,
             stats: None,
-            stats_sum: None,
+            stats_sum: stats::Board::default(),
             stats_span: 1,
             stats_looks: stats::Looks::default(),
             stats_looking: false,
@@ -6030,6 +6034,12 @@ impl App {
                 Msg::StatsGo(visit, find, nav) => {
                     if stats::still_wanted(self.nav.as_ref(), self.visit, self.stats_find, visit, find) {
                         self.open(ctx, nav);
+                    }
+                }
+                Msg::Stats(n, of, plays, sum) => {
+                    // (A listen that ended while it was read leaves the log due again.)
+                    if self.stats_sum.answer(n, of, plays, *sum) && self.stats.is_some() {
+                        self.stats = Some(self.stats_sum.plays());
                     }
                 }
                 Msg::StatsLooks(looks) => {
