@@ -177,7 +177,7 @@ impl Palette {
     /// Each is a (hue, saturation) pair.
     fn build(base: (f32, f32), pop: (f32, f32), second: (f32, f32)) -> Self {
         let (hue, tint) = (base.0, base.1.min(0.45));
-        Self {
+        let p = Self {
             bg: rgb(hsl(hue, tint * 0.6, 0.06)),
             base: rgb(hsl(hue, tint * 0.6, 0.06)),
             tile: rgba(hsl(hue, tint * 0.6, 0.07), 128),
@@ -188,7 +188,11 @@ impl Palette {
             dim: rgb(hsl(hue, tint * 0.45, 0.66)),
             accent: rgb(hsl(pop.0, pop.1.clamp(0.6, 0.92), 0.66)),
             accent2: rgb(hsl(second.0, second.1.clamp(0.4, 0.75), 0.74)),
-        }
+        };
+        // The accent is words too (the playing song's name, the chapter being read):
+        // a blue or a violet at that lightness is too deep to read on a pointed-at
+        // row, so it is made as light as that takes (its hue kept).
+        Self { accent: p.reads(p.accent, &[p.bg], TEXT_CONTRAST), ..p }
     }
 
     /// The colours of a picture with no colour in it to pick up (or none read at all).
@@ -357,8 +361,9 @@ const MIDNIGHT_LIT_TILE: u8 = 206;
 const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), base: c(0, 0, 0), tile: c(0, 0, 0), lit_tile: rgba([0, 0, 0], MIDNIGHT_LIT_TILE), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) };
 /// The light theme: warm off-white paper, tiles a shade brighter and nearly solid so
 /// the cover behind only tints them, near-black ink, and accents deep enough to read
-/// as text on the paper and to carry pale text as a fill.
-const LIGHT: Palette = Palette { bg: c(240, 236, 228), base: c(240, 236, 228), tile: rgba([252, 250, 246], 218), lit_tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) };
+/// as text on the paper (on a pointed-at row of it, too: 4.5:1) and to carry pale
+/// text as a fill.
+const LIGHT: Palette = Palette { bg: c(240, 236, 228), base: c(240, 236, 228), tile: rgba([252, 250, 246], 218), lit_tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(179, 56, 24), accent2: c(22, 104, 138) };
 /// Ember: charcoal warmed by firelight, orange and amber.
 const EMBER: Palette = Palette { bg: c(15, 10, 8), base: c(15, 10, 8), tile: rgba([36, 25, 20], 150), lit_tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
 
@@ -489,6 +494,15 @@ impl Palette {
         apart(colour, self.hardest(grounds), least, 0.0, 1.0)
     }
 
+    /// Quieter than the quiet words: `dim` faded to `k` of itself into the tile over
+    /// `grounds`, but never so far that it stops being readable (see `reads`).
+    /// (`dim.gamma_multiply(0.6)` was 2.56:1 on Midnight.)
+    pub fn quiet(&self, k: f32, grounds: &[Color32]) -> Color32 {
+        let on = self.surfaces(grounds.first().copied().unwrap_or(self.bg))[0];
+        let dim = Color32::from_rgb(self.dim.r(), self.dim.g(), self.dim.b());
+        self.reads(on.lerp_to_gamma(dim, k.clamp(0.0, 1.0)), grounds, TEXT_CONTRAST)
+    }
+
     /// The colour a place songs come from goes by, as its name is written in this
     /// theme: the place's own (Spotify green, YouTube red, SoundCloud orange; grey
     /// for a file on this PC, being no service's; the accent for noobify's own
@@ -510,6 +524,14 @@ pub const SPOTIFY: Color32 = Color32::from_rgb(30, 215, 96);
 pub const YOUTUBE: Color32 = Color32::from_rgb(240, 84, 84);
 pub const SOUNDCLOUD: Color32 = Color32::from_rgb(255, 119, 51);
 
+/// Colours with a meaning of their own, before a theme makes them read (see `mark`
+/// and `ink`): a setting that costs a lot or something to run, the host's crown, and
+/// the heading of what a version fixed.
+pub const COST_HIGH: Color32 = Color32::from_rgb(222, 128, 110);
+pub const COST_MEDIUM: Color32 = Color32::from_rgb(232, 160, 48);
+pub const GOLD: Color32 = Color32::from_rgb(246, 190, 60);
+pub const FIXED: Color32 = Color32::from_rgb(110, 200, 140);
+
 /// What the tiles lie over now, for what is drawn on them to be checked against:
 /// the theme's background or its picture (see `behind_tiles`).
 fn grounds_now(p: &Palette) -> Vec<Color32> {
@@ -522,6 +544,27 @@ fn pal_now() -> (Palette, Vec<Color32>) {
     let grounds = grounds_now(&p);
     p.tile = tile_fill(&p);
     (p, grounds)
+}
+
+/// `colour` as words in it are drawn now: made to read on this theme's tiles,
+/// pointed-at rows and popups (see `Palette::reads`).
+pub fn ink(colour: Color32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.reads(colour, &grounds, TEXT_CONTRAST)
+}
+
+/// `colour` as a mark in it (a dot, a small shape) is drawn now: made to stand out
+/// on this theme's tiles, pointed-at rows and popups.
+pub fn mark(colour: Color32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.reads(colour, &grounds, MARK_CONTRAST)
+}
+
+/// Words quieter than the quiet ones, now: `dim` faded to `k` of itself, as far as
+/// stays readable (see `Palette::quiet`).
+pub fn quiet(k: f32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.quiet(k, &grounds)
 }
 
 /// The edge of what is drawn on a card, now (see `Palette::card_edge`).

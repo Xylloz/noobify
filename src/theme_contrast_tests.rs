@@ -173,3 +173,113 @@ fn the_search_cards_edges_and_washes_show_in_every_theme() {
     let source = &views[views.find("fn source_of(").unwrap()..];
     assert!(source[..400].contains("theme::place_colour(name)"));
 }
+
+/// The grounds of a theme its own tiles read over (a see-through tile over a bright
+/// picture is the tile's to mend: see `floor_tile`).
+fn fair_grounds(s: &Shown) -> Vec<Color32> {
+    s.grounds.iter().copied().filter(|g| contrast(s.p.dim, over(s.p.tile, *g)) >= TEXT_CONTRAST).collect()
+}
+
+/// The least `c` keeps on any surface of the theme over `grounds`.
+fn least_on(p: &Palette, c: Color32, grounds: &[Color32]) -> f32 {
+    grounds.iter().flat_map(|g| p.surfaces(*g)).map(|on| contrast(c, on)).fold(f32::MAX, f32::min)
+}
+
+#[test]
+fn the_quietest_words_are_still_readable_in_every_theme() {
+    // Were `dim` at 0.6 to 0.8 of itself ("See all", "Looking for lyrics…", a song
+    // that is passed over, the recap's foot): 2.56:1 on Midnight at 0.6.
+    let m = written("Midnight");
+    let was = over(m.dim.gamma_multiply(0.6), m.bg);
+    assert!((contrast(was, m.bg) - 2.56).abs() < 0.05, "{:.2}", contrast(was, m.bg));
+    for s in shown() {
+        let grounds = fair_grounds(&s);
+        for k in [0.6, 0.7, 0.8] {
+            let quiet = s.p.quiet(k, &grounds);
+            let got = least_on(&s.p, quiet, &grounds);
+            let tile = s.p.surfaces(grounds[0])[0];
+            if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
+                let was = over(s.p.dim.gamma_multiply(k), tile);
+                eprintln!("{}: dim at {k} {was:?} {:.2}:1 on its tile -> {quiet:?} {:.2}:1 on its tile, {got:.2}:1 at worst", s.name, contrast(was, tile), contrast(quiet, tile));
+            }
+            assert!(got >= TEXT_CONTRAST - 0.01, "{}: quiet {k} {quiet:?} is {got:.2}:1", s.name);
+            // Quieter than the quiet words, or only as loud as reading takes.
+            assert!(got <= TEXT_CONTRAST + 0.1 || contrast(quiet, tile) <= contrast(s.p.dim, tile), "{}: quiet {k} is louder than it need be", s.name);
+        }
+    }
+}
+
+#[test]
+fn the_accent_reads_as_words_on_a_pointed_at_row_in_every_theme() {
+    // Was 4.00:1 on Light (its accent #C23C1A on a pointed-at row) and 3.96:1 on
+    // Desktop with no colour to pick up (#9E6CE5).
+    let light = written("Light");
+    assert!(contrast(Color32::from_rgb(194, 60, 26), light.hover) < 4.05);
+    let neutral = Palette::neutral();
+    assert!(contrast(rgb(hsl(265.0, 0.7, 0.66)), over(neutral.hover, over(neutral.tile, neutral.bg))) < 4.1);
+    for s in shown() {
+        let grounds = fair_grounds(&s);
+        let got = least_on(&s.p, s.p.accent, &grounds[..1]);
+        if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
+            eprintln!("{}: accent {:?} {got:.2}:1 at worst on its tiles, rows and popups", s.name, s.p.accent);
+        }
+        assert!(got >= TEXT_CONTRAST - 0.01, "{}: the accent {:?} is {got:.2}:1", s.name, s.p.accent);
+        // And what is drawn on a disc of it (the listener's initial) reads.
+        assert!(contrast(s.p.on_accent(), s.p.accent) >= TEXT_CONTRAST, "{}", s.name);
+    }
+    // (The initial was grey 24 on the accent: 3.34:1 on Light.)
+    assert!(contrast(Color32::from_gray(24), Color32::from_rgb(194, 60, 26)) < 3.4);
+    // A wallpaper's accent keeps its hue, only lighter where it was too deep.
+    for h in (0..360).step_by(15) {
+        let p = Palette::build((h as f32, 0.3), (h as f32, 0.9), (h as f32 + 35.0, 0.6));
+        assert!(hue_apart(p.accent, rgb(hsl(h as f32, 0.9, 0.66))) < 3.0, "hue {h} became {:?}", p.accent);
+        assert!(luminance(p.accent) >= luminance(rgb(hsl(h as f32, 0.9, 0.66))) - 0.001);
+    }
+    // One that read already is as it was.
+    assert_eq!(Palette::build((30.0, 0.3), (40.0, 0.8), (200.0, 0.6)).accent, rgb(hsl(40.0, 0.8, 0.66)));
+}
+
+#[test]
+fn colours_with_a_meaning_stand_out_in_every_theme() {
+    // Were the same in every theme: on Light the cost dots 2.08:1 and 2.67:1 (marks),
+    // the crown 1.44:1 (a mark), and "FIXED" 1.73:1 (words).
+    let light = written("Light");
+    let paper = over(light.tile, light.bg);
+    for (name, c, was) in [("high", COST_HIGH, 2.67), ("medium", COST_MEDIUM, 2.08), ("crown", GOLD, 1.6), ("fixed", FIXED, 1.9)] {
+        assert!(contrast(c, paper) < was + 0.25, "{name} on Light was {:.2}:1", contrast(c, paper));
+    }
+    for s in shown() {
+        let grounds = fair_grounds(&s);
+        for (name, c, least) in [("high use", COST_HIGH, MARK_CONTRAST), ("medium use", COST_MEDIUM, MARK_CONTRAST), ("crown", GOLD, MARK_CONTRAST), ("Fixed", FIXED, TEXT_CONTRAST)] {
+            let drawn = s.p.reads(c, &grounds, least);
+            let got = least_on(&s.p, drawn, &grounds);
+            if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
+                eprintln!("{}: {name} {c:?} {:.2}:1 -> {drawn:?} {got:.2}:1 at worst", s.name, least_on(&s.p, c, &grounds));
+            }
+            assert!(got >= least - 0.01, "{}: {name} {drawn:?} is {got:.2}:1", s.name);
+            assert!(hue_apart(drawn, c) < 8.0 && to_hsl(drawn).1 > 0.35, "{}: {name} became {drawn:?}", s.name);
+        }
+    }
+    // On the dark themes they read already and are as they were.
+    for name in ["Dark", "Midnight", "Ember"] {
+        let p = written(name);
+        for c in [COST_HIGH, COST_MEDIUM, GOLD] {
+            assert_eq!(p.reads(c, &[p.bg], MARK_CONTRAST), c, "{name}");
+        }
+        assert_eq!(p.reads(FIXED, &[p.bg], TEXT_CONTRAST), FIXED, "{name}");
+    }
+}
+
+#[test]
+fn the_pages_draw_those_through_the_theme() {
+    // The places that drew them as fixed colours take them from the theme now.
+    let (views, stats, recap, settings) = (include_str!("views.rs"), include_str!("stats.rs"), include_str!("recap.rs"), include_str!("settings.rs"));
+    assert!(stats.contains("{ p.accent } else { theme::quiet(0.6) }"));
+    assert_eq!(views.matches("theme::quiet(0.7)").count(), 3);
+    assert!(views.contains("theme::quiet(0.6), \"Download this song as a file\""));
+    assert!(recap.contains("theme::quiet(0.8)") && recap.contains("theme::mark(theme::GOLD)"));
+    assert!(settings.contains("theme::mark(theme::COST_HIGH)") && settings.contains("theme::mark(theme::COST_MEDIUM)"));
+    assert!(views.contains("\"Fixed\" => theme::ink(theme::FIXED)"));
+    let avatar = &views[views.find("fn avatar(").unwrap()..];
+    assert!(avatar[..600].contains("p.on_accent()") && !avatar[..600].contains("from_gray"));
+}

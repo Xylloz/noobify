@@ -662,7 +662,8 @@ fn crown(ui: &Ui, foot: egui::Pos2, w: f32) {
     let h = w * 0.62;
     let (l, r, b, t) = (foot.x - w / 2.0, foot.x + w / 2.0, foot.y, foot.y - h);
     let points = vec![pos2(l, b), pos2(l, t + h * 0.15), pos2(l + w * 0.27, t + h * 0.55), pos2(foot.x, t), pos2(r - w * 0.27, t + h * 0.55), pos2(r, t + h * 0.15), pos2(r, b)];
-    let gold = Color32::from_rgb(246, 190, 60);
+    // (Gold, deep enough on Light to be seen on its paper.)
+    let gold = theme::mark(theme::GOLD);
     ui.painter().add(egui::Shape::convex_polygon(points, gold, Stroke::new(1.5, pal().bg.to_opaque())));
 }
 
@@ -702,7 +703,7 @@ impl Card<'_> {
             // Whose it is, for a picture passed around.
             let (foot, _) = ui.allocate_exact_size(vec2(inner, 16.0), Sense::hover());
             let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), -1);
-            ui.painter().text(foot.left_center(), Align2::LEFT_CENTER, format!("Listening party \u{b7} {day}"), FontId::proportional(11.0), p.dim.gamma_multiply(0.8));
+            ui.painter().text(foot.left_center(), Align2::LEFT_CENTER, format!("Listening party \u{b7} {day}"), FontId::proportional(11.0), theme::quiet(0.8));
             ui.painter().text(foot.right_center(), Align2::RIGHT_CENTER, "noobify", FontId::new(12.0, theme::bold()), p.accent.gamma_multiply(0.9));
         });
         ui.add_space(18.0);

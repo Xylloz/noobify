@@ -124,8 +124,8 @@ fn row_cost(ui: &mut Ui, name: &str, cost: Cost, about: &str, control: impl FnOn
 fn cost_tag(ui: &mut Ui, cost: Cost) {
     let p = theme::pal();
     let (words, colour) = match cost {
-        Cost::High => ("High use", egui::Color32::from_rgb(222, 128, 110)),
-        Cost::Medium => ("Medium use", egui::Color32::from_rgb(232, 160, 48)),
+        Cost::High => ("High use", theme::mark(theme::COST_HIGH)),
+        Cost::Medium => ("Medium use", theme::mark(theme::COST_MEDIUM)),
         Cost::Small => ("Small saving", p.dim),
         Cost::Low => ("Low use", p.dim),
     };

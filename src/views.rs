@@ -3577,7 +3577,7 @@ impl App {
                         let mark = match *group {
                             "New" => p.accent,
                             "Improved" => p.accent2,
-                            "Fixed" => Color32::from_rgb(110, 200, 140),
+                            "Fixed" => theme::ink(theme::FIXED),
                             _ => p.dim,
                         };
                         ui.horizontal(|ui| {
@@ -5451,10 +5451,10 @@ impl App {
         if theater {
             // (Theater: nothing more under the title.)
         } else if searching {
-            words_ui.label(RichText::new("Looking for lyrics…").size(12.0).color(p.dim.gamma_multiply(0.7)));
+            words_ui.label(RichText::new("Looking for lyrics…").size(12.0).color(theme::quiet(0.7)));
         } else if !has_words && self.show_lyrics && !crate::net::up() {
             // (Offline nothing could be asked: no answer, not "none", see `lyrics`.)
-            words_ui.label(RichText::new("Lyrics come once you're back online").size(12.0).color(p.dim.gamma_multiply(0.7)));
+            words_ui.label(RichText::new("Lyrics come once you're back online").size(12.0).color(theme::quiet(0.7)));
         } else if !has_words && self.show_lyrics {
             words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(p.dim.gamma_multiply(0.7)));
         } else if unplaced_reason == Some(crate::video::UnplacedKind::Cut) && self.show_lyrics {
@@ -6080,7 +6080,7 @@ impl App {
                         return;
                     }
                     // And out of noobify altogether, as a file.
-                    let save = ctl(ui, "\u{f019}", 14.0, p.dim.gamma_multiply(0.6), "Download this song as a file");
+                    let save = ctl(ui, "\u{f019}", 14.0, theme::quiet(0.6), "Download this song as a file");
                     let mut kind = None;
                     // Above the bar, from the button's left edge.
                     egui::Popup::menu(&save)
@@ -11090,7 +11090,7 @@ fn avatar(ui: &Ui, rect: Rect, name: &str) {
     let p = pal();
     let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
     ui.painter().circle_filled(rect.center(), rect.width() / 2.0, p.accent);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), Color32::from_gray(24));
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), p.on_accent());
 }
 
 /// Copies the link that invites a friend to the party (starting one, as its host, if
@@ -12187,7 +12187,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             ui.painter().galley(at, words, p.accent2);
             title.set_right(at.x - 8.0);
         }
-        let ink = if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text };
+        let ink = if current { p.accent } else if waits { theme::quiet(0.7) } else { p.text };
         let credits = if compact {
             // The title, then its artists after a dot, the title given at most two
             // thirds of the room so the artists always show.

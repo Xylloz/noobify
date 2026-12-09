@@ -2245,7 +2245,7 @@ impl App {
                             ui.painter().text(inner.left_bottom(), Align2::LEFT_BOTTOM, what, FontId::proportional(12.0), p.dim);
                             // Says there is a list behind the figure: level with the figure, where
                             // it has room beside even the longest word under it ("day streak").
-                            ui.painter().text(pos2(inner.right(), inner.top() + 13.0), Align2::RIGHT_CENTER, if lit { "Close" } else { "See all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { p.dim.gamma_multiply(0.6) });
+                            ui.painter().text(pos2(inner.right(), inner.top() + 13.0), Align2::RIGHT_CENTER, if lit { "Close" } else { "See all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { theme::quiet(0.6) });
                             if resp.clicked() {
                                 todo = Some(Todo::Open(i as u8 + 1));
                             }
