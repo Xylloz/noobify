@@ -272,12 +272,14 @@ pub struct Global {
 /// Intel graphics drivers (it restores their display defaults), so it is skipped.
 ///
 /// On a Mac (`mac`) the F-keys are the media keys unless Fn is held (F10 mutes and
-/// F11 turns the Mac's own volume down on a MacBook), so there it is Ctrl+Option with
-/// Enter and the arrows: left and right for the song before and after, up and down
-/// for the volume. Neither macOS nor the Cmd+Option shortcuts of apps use those.
+/// F11 turns the Mac's own volume down on a MacBook), so there it is
+/// Ctrl+Option+Shift with Enter and the arrows: left and right for the song before
+/// and after, up and down for the volume. Neither macOS nor the Cmd+Option shortcuts
+/// of apps use those; Shift is held too because Ctrl+Option alone with these keys is
+/// what window managers (Rectangle, Magnet) move windows with.
 const fn globals(mac: bool) -> [Global; 5] {
     const fn on(mac: bool, pc: u16, mac_key: u16) -> Combo {
-        Combo::ctrl_alt(if mac { mac_key } else { pc })
+        if mac { Combo { ctrl: true, alt: true, shift: true, vk: mac_key } } else { Combo::ctrl_alt(pc) }
     }
     [
         Global { act: Anywhere::PlayPause, default: on(mac, 0x75, 0x0D), repeat: false, what: "Play or pause" },
@@ -555,24 +557,25 @@ mod tests {
     }
 
     /// A Mac's defaults: no F-key among them (a MacBook's F-keys are its media keys:
-    /// F10 mutes, F11 and F12 are the volume), Ctrl+Option with a key that types
-    /// nothing, each its own, and shown by the names a Mac's keyboard has.
+    /// F10 mutes, F11 and F12 are the volume), Ctrl+Option+Shift (Shift too: without
+    /// it they are a window manager's) with a key that types nothing, each its own,
+    /// and shown by the names a Mac's keyboard has.
     #[test]
     fn a_macs_defaults_are_off_the_f_keys_and_shown_as_a_mac_names_them() {
         let macs = globals(true);
         for (n, g) in macs.iter().enumerate() {
             let Combo { ctrl, alt, shift, vk } = g.default;
             assert!(!(0x70..=0x87).contains(&vk), "{} is an F-key", g.default.name_as(true));
-            assert!(ctrl && alt && !shift);
+            assert!(ctrl && alt && shift, "{} is without Shift", g.default.name_as(true));
             // (Nothing `refuse` turns away: a key that types nothing, none the system keeps.)
             assert!(matches!(vk, 0x0D | 0x25..=0x28), "{vk:#x}");
             assert!(macs[n + 1..].iter().all(|o| o.default != g.default), "{} twice", g.default.name_as(true));
-            assert!(g.default.name_as(true).starts_with("Ctrl+Option+") && !g.default.name_as(true).contains("Alt"));
+            assert!(g.default.name_as(true).starts_with("Ctrl+Option+Shift+") && !g.default.name_as(true).contains("Alt"));
             // What each does, and whether it goes on while held, is as everywhere.
             let pc = &globals(false)[n];
             assert!(g.act == pc.act && g.repeat == pc.repeat && g.what == pc.what);
         }
-        assert_eq!(macs.map(|g| g.default.name_as(true)), ["Ctrl+Option+Enter", "Ctrl+Option+→", "Ctrl+Option+←", "Ctrl+Option+↑", "Ctrl+Option+↓"]);
+        assert_eq!(macs.map(|g| g.default.name_as(true)), ["Ctrl+Option+Shift+Enter", "Ctrl+Option+Shift+→", "Ctrl+Option+Shift+←", "Ctrl+Option+Shift+↑", "Ctrl+Option+Shift+↓"]);
         assert_eq!(c("cas", 0x77).name_as(true), "Ctrl+Option+Shift+F8");
         assert_eq!(c("cs", 0x77).name_as(true), "Ctrl+Shift+F8");
         assert_eq!(ALT, if cfg!(target_os = "macos") { "Option" } else { "Alt" });
@@ -581,10 +584,12 @@ mod tests {
         chosen.set(Anywhere::Louder, c("ca", 0x7A));
         if cfg!(target_os = "macos") {
             assert_eq!(chosen.combo(Anywhere::Louder), c("ca", 0x7A));
-            assert_eq!(chosen.combo(Anywhere::Quieter), c("ca", 0x28));
+            assert_eq!(chosen.combo(Anywhere::Quieter), c("cas", 0x28));
         } else {
             assert_eq!(chosen.combo(Anywhere::Quieter), c("ca", 0x79));
         }
+        // Windows' and Linux's are without Shift, as they were.
+        assert!(globals(false).iter().all(|g| g.default.ctrl && g.default.alt && !g.default.shift));
         let kept: Chosen = serde_json::from_str(r#"{"louder":{"ctrl":true,"alt":true,"shift":false,"vk":122}}"#).unwrap();
         assert_eq!(kept.combo(Anywhere::Louder), c("ca", 0x7A));
     }
