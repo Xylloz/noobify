@@ -424,6 +424,7 @@ enum Msg {
     /// A portable playlist folder export began on a background thread.
     ExportStarted {
         title: String,
+        pending: export::PendingExport,
         cancel: Arc<std::sync::atomic::AtomicBool>,
         progress: Arc<std::sync::Mutex<export::Progress>>,
     },
@@ -699,6 +700,11 @@ struct App {
     export_job: Option<ExportJob>,
     /// Metadata for the latest export completion toast ("Open folder" / Original fallback).
     export_notice: Option<ExportNotice>,
+    /// Persisted unfinished playlist folder export (for 1-click "Continue export").
+    pending_export: Option<export::PendingExport>,
+    /// Cached `(visit, track_count, dir_exists, existing_count)` for `pending_export` on the
+    /// current page so we never scan disk every frame.
+    pending_export_seen: Option<(u64, usize, bool, usize)>,
     /// The page's songs that couldn't be downloaded are listed, with why (its
     /// Download button opens it).
     download_fails: bool,
@@ -1798,6 +1804,7 @@ pub(crate) struct ShareSeen {
 
 /// Pre-flight modal state for exporting a playlist to a portable folder.
 pub(crate) struct ExportAsk {
+    pub playlist_key: String,
     pub title: String,
     pub tracks: Vec<Track>,
     pub format: export::Format,
@@ -1816,6 +1823,7 @@ pub(crate) struct ExportNotice {
     pub at: Instant,
     pub target_dir: std::path::PathBuf,
     pub ffmpeg_missing: bool,
+    pub playlist_key: String,
     pub title: String,
     pub tracks: Vec<Track>,
 }
@@ -2104,6 +2112,18 @@ fn page_key(nav: &Nav) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// Stable key identifying an exportable list page for persisted export resume.
+pub(crate) fn export_page_key(nav: Option<&Nav>, title: &str) -> String {
+    if let Some(k) = nav.and_then(page_key) {
+        return k;
+    }
+    match nav {
+        Some(Nav::Radio(c)) => format!("radio-{}", c.id),
+        Some(Nav::YouTube(url)) => format!("yt-{url}"),
+        _ => format!("title-{}", export::sanitize_folder_name(title)),
+    }
 }
 
 /// Where the ids of pages loading ahead start: well apart from the page on screen's
@@ -2724,6 +2744,8 @@ impl App {
             export_picking: false,
             export_job: None,
             export_notice: None,
+            pending_export: export::load_pending(),
+            pending_export_seen: None,
             download_fails: false,
             searching_more: None,
             save_to: None,
@@ -3743,7 +3765,9 @@ impl App {
                     Nav::Shelf(_) | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
                     Nav::Radio(c) => {
                         let seed = radio::seed_of(&c);
-                        let page = Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), art: c.art.clone(), ..Default::default() };
+                        let radio_sub = jump::strip_kind_prefix(Kind::Radio, &c.sub);
+                        let sub = if radio_sub.is_empty() { String::new() } else { format!("Songs like {radio_sub}") };
+                        let page = Page { label: "radio", title: c.name.clone(), sub, art: c.art.clone(), ..Default::default() };
                         send(Msg::Page(id, page));
                         // Spotify's own station is one more source, for its own songs and
                         // artists while signed in; what it says when it fails is kept for
@@ -4229,7 +4253,8 @@ impl App {
                             let (name, about, art) = player.through(|session| async move { shelf::about_playlist(&session, &pid).await })??;
                             (c.name, c.sub, c.art) = (name, about, art);
                         }
-                        let page = Page { label: "playlist", title: c.name, sub: c.sub, art: c.art, playlist_id: mine.then(|| c.id.clone()), keepable: !mine, ..Default::default() };
+                        let sub = jump::strip_kind_prefix(Kind::Playlist, &c.sub).to_owned();
+                        let page = Page { label: "playlist", title: c.name, sub, art: c.art, playlist_id: mine.then(|| c.id.clone()), keepable: !mine, ..Default::default() };
                         send(Msg::Page(id, page));
                         // One made here is only the songs put into it here.
                         if library::is_own(&c.id) {
@@ -5240,7 +5265,7 @@ impl App {
             Nav::YouTube(url) if page.label == "shared list" && url.starts_with(SHARED_LIST) => (Kind::YtList, own(url)),
             _ => return None,
         };
-        Some(jump::Source { kind, card })
+        Some(jump::Source::clean(kind, card))
     }
 
     /// The play button on a cover. A video plays alone (songs like it follow, as a
@@ -5271,7 +5296,7 @@ impl App {
         let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), self.api.clone());
         // Started whole, it is the list it is (see `jump`); a crate's songs are each
         // their own, as they are played from its page.
-        let from = (!c.id.starts_with("crate:")).then(|| jump::Source { kind, card: c.clone() });
+        let from = (!c.id.starts_with("crate:")).then(|| jump::Source::clean(kind, c.clone()));
         crate::pool::spawn(move || {
             let found = card_songs(kind, &c, session_player.as_ref(), api.as_ref());
             let _ = tx.send(play_card_msg(&c, found, from));
@@ -5330,9 +5355,10 @@ impl App {
     }
 
     /// Picks a destination parent folder off the UI thread and exports the playlist into
-    /// `<ChosenDir>/<Sanitized Playlist Name>/` with live progress, cancellation, and
+    /// `<ChosenDir>/<Sanitized Playlist Name>/` (or `<ChosenDir>` directly if the user
+    /// re-picked the playlist folder itself) with live progress, cancellation, and
     /// completion notice.
-    fn start_export_folder(&mut self, ctx: &egui::Context, title: String, tracks: Vec<Track>, format: export::Format) {
+    fn start_export_folder(&mut self, ctx: &egui::Context, playlist_key: String, title: String, tracks: Vec<Track>, format: export::Format) {
         if self.export_picking || self.export_job.is_some() {
             self.toast = Some((Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
             return;
@@ -5353,7 +5379,16 @@ impl App {
                 ctx.request_repaint();
                 return;
             };
-            config::update(|c| c.export_dir = Some(chosen.display().to_string()));
+            let target_dir = export::resolve_target_dir(&chosen, &title);
+            let remembered = export::remember_parent_dir(&chosen, &target_dir);
+            config::update(|c| c.export_dir = Some(remembered.display().to_string()));
+            let pending = export::PendingExport {
+                playlist_key,
+                playlist_name: title.clone(),
+                target_dir,
+                format,
+            };
+            export::save_pending(&pending);
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let progress = Arc::new(std::sync::Mutex::new(export::Progress {
                 current: 0,
@@ -5366,6 +5401,7 @@ impl App {
             }));
             let _ = tx.send(Msg::ExportStarted {
                 title: title.clone(),
+                pending,
                 cancel: cancel.clone(),
                 progress: progress.clone(),
             });
@@ -5373,6 +5409,53 @@ impl App {
             let progress_cb = progress.clone();
             let wake = ctx.clone();
             let summary = export::export_playlist(&title, &tracks, &chosen, format, cancel, move |p| {
+                if let Ok(mut guard) = progress_cb.lock() {
+                    *guard = p;
+                }
+                wake.request_repaint();
+            });
+            let _ = tx.send(Msg::ExportDone(summary, tracks));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Resumes an unfinished playlist folder export directly into `target_dir` without
+    /// opening the OS folder picker (using `resolve_target_dir` so it never nests).
+    fn start_export_folder_direct(&mut self, ctx: &egui::Context, playlist_key: String, title: String, tracks: Vec<Track>, target_dir: std::path::PathBuf, format: export::Format) {
+        if self.export_picking || self.export_job.is_some() {
+            self.toast = Some((Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
+            return;
+        }
+        let resolved = export::resolve_target_dir(&target_dir, &title);
+        let pending = export::PendingExport {
+            playlist_key,
+            playlist_name: title.clone(),
+            target_dir: resolved.clone(),
+            format,
+        };
+        export::save_pending(&pending);
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress = Arc::new(std::sync::Mutex::new(export::Progress {
+            current: 0,
+            total: tracks.len(),
+            track_label: String::new(),
+            status: "Resuming export\u{2026}".to_owned(),
+            exported: 0,
+            skipped: 0,
+            failed: 0,
+        }));
+        self.pending_export = Some(pending);
+        self.pending_export_seen = None;
+        self.export_job = Some(ExportJob {
+            title: title.clone(),
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+        });
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let progress_cb = progress.clone();
+            let wake = ctx.clone();
+            let summary = export::export_playlist(&title, &tracks, &resolved, format, cancel, move |p| {
                 if let Ok(mut guard) = progress_cb.lock() {
                     *guard = p;
                 }
@@ -5920,8 +6003,10 @@ impl App {
                     }
                     self.toast = Some((Instant::now(), said));
                 }
-                Msg::ExportStarted { title, cancel, progress } => {
+                Msg::ExportStarted { title, pending, cancel, progress } => {
                     self.export_picking = false;
+                    self.pending_export = Some(pending);
+                    self.pending_export_seen = None;
                     self.export_job = Some(ExportJob { title, cancel, progress });
                 }
                 Msg::ExportPickCancelled(said) => {
@@ -5931,6 +6016,12 @@ impl App {
                 Msg::ExportDone(summary, tracks) => {
                     self.export_picking = false;
                     self.export_job = None;
+                    self.pending_export_seen = None;
+                    let playlist_key = self.pending_export.as_ref().map(|p| p.playlist_key.clone()).unwrap_or_default();
+                    if !summary.cancelled && summary.failed.is_empty() {
+                        export::clear_pending();
+                        self.pending_export = None;
+                    }
                     let now = Instant::now();
                     let said = summary.toast_message();
                     self.toast = Some((now, said));
@@ -5938,6 +6029,7 @@ impl App {
                         at: now,
                         target_dir: summary.target_dir,
                         ffmpeg_missing: summary.ffmpeg_missing,
+                        playlist_key,
                         title: summary.playlist_name,
                         tracks,
                     });
@@ -6262,10 +6354,12 @@ impl App {
                 // (For the site's clips: a run of its own, from the song it is a radio of.)
                 #[cfg(feature = "dev")]
                 let tracks = demo_radio(tracks, &c.id);
+                let radio_sub = jump::strip_kind_prefix(Kind::Radio, &c.sub);
+                let sub = if radio_sub.is_empty() { String::new() } else { format!("Songs like {radio_sub}") };
                 Page {
                     label: "radio",
                     title: c.name.clone(),
-                    sub: format!("Songs like {}", c.sub),
+                    sub,
                     // (Its cover, as a radio's page has its song's.)
                     #[cfg(feature = "dev")]
                     art: c.art.clone(),

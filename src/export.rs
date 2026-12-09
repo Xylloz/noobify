@@ -27,6 +27,7 @@ use std::time::Duration;
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "noobify-playlist.json";
 pub const M3U8_FILE: &str = "playlist.m3u8";
+pub const PENDING_EXPORT_FILE: &str = "pending_export.json";
 
 /// Maximum characters for a sanitized playlist folder name.
 const MAX_FOLDER_CHARS: usize = 80;
@@ -113,6 +114,142 @@ fn export_dir_of(cfg: &crate::config::Config) -> PathBuf {
         return PathBuf::from(dir);
     }
     crate::youtube::exports_of(cfg)
+}
+
+/// Resolves the actual export target directory for `playlist_name` given `chosen_dir`.
+///
+/// Prevents folder-in-folder nesting (`.../rip/rip/`) when the user re-picks an existing
+/// playlist export folder instead of its parent: if `chosen_dir`'s leaf name matches the
+/// sanitized playlist folder name (ASCII case-insensitive), OR `chosen_dir` already
+/// contains a `noobify-playlist.json` manifest for this playlist, `chosen_dir` itself is
+/// returned; otherwise `chosen_dir.join(sanitize_folder_name(playlist_name))`.
+pub fn resolve_target_dir(chosen_dir: &Path, playlist_name: &str) -> PathBuf {
+    let folder_name = sanitize_folder_name(playlist_name);
+    if chosen_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(&folder_name)) {
+        return chosen_dir.to_path_buf();
+    }
+    let manifest_path = chosen_dir.join(MANIFEST_FILE);
+    if let Ok(text) = std::fs::read_to_string(&manifest_path)
+        && let Ok(manifest) = parse_manifest(&text)
+        && (manifest.name.eq_ignore_ascii_case(playlist_name) || sanitize_folder_name(&manifest.name).eq_ignore_ascii_case(&folder_name))
+    {
+        return chosen_dir.to_path_buf();
+    }
+    chosen_dir.join(&folder_name)
+}
+
+/// Directory to save into `config.export_dir` after a folder pick: when `resolve_target_dir`
+/// reused `chosen_dir` directly (the user picked the playlist folder itself), remember its
+/// parent so the next folder dialog opens at the parent rather than trapping the user inside
+/// the playlist folder.
+pub fn remember_parent_dir(chosen_dir: &Path, target_dir: &Path) -> PathBuf {
+    if target_dir == chosen_dir {
+        chosen_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(chosen_dir).to_path_buf()
+    } else {
+        chosen_dir.to_path_buf()
+    }
+}
+
+/// Persisted metadata for an in-progress or interrupted playlist folder export, enabling
+/// a 1-click "Continue export" action across app restarts or cancellations.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingExport {
+    pub playlist_key: String,
+    pub playlist_name: String,
+    pub target_dir: PathBuf,
+    pub format: Format,
+}
+
+impl PendingExport {
+    /// Whether this pending export belongs to the open page (`playlist_key` / `playlist_name`).
+    pub fn matches(&self, playlist_key: &str, playlist_name: &str) -> bool {
+        if !self.playlist_key.is_empty() && !playlist_key.is_empty() {
+            self.playlist_key == playlist_key
+        } else {
+            self.playlist_name.eq_ignore_ascii_case(playlist_name)
+        }
+    }
+}
+
+/// Path to the persisted pending export record alongside `config.json`.
+pub fn pending_export_path() -> PathBuf {
+    crate::config::dir().join(PENDING_EXPORT_FILE)
+}
+
+/// Atomically writes `pending` to `path`.
+pub fn save_pending_to(path: &Path, pending: &PendingExport) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(pending).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_atomic(path, &bytes)
+}
+
+/// Loads a persisted pending export record from `path`, if present and valid.
+pub fn load_pending_from(path: &Path) -> Option<PendingExport> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Removes the persisted pending export record at `path` if present.
+pub fn clear_pending_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// Persists the active unfinished export alongside `config.json`.
+pub fn save_pending(pending: &PendingExport) {
+    let _ = save_pending_to(&pending_export_path(), pending);
+}
+
+/// Loads any unfinished export persisted alongside `config.json`.
+pub fn load_pending() -> Option<PendingExport> {
+    load_pending_from(&pending_export_path())
+}
+
+/// Clears the persisted unfinished export record alongside `config.json`.
+pub fn clear_pending() {
+    clear_pending_at(&pending_export_path());
+}
+
+/// Counts how many tracks from `tracks` already have a non-empty exported audio file in
+/// `target_dir` for `format` (ignoring 0-byte files and `.part` leftovers).
+pub fn count_existing_tracks(target_dir: &Path, tracks: &[Track], format: Format) -> usize {
+    count_existing_tracks_with(target_dir, tracks, format, |uri| crate::local::path(uri))
+}
+
+fn count_existing_tracks_with(target_dir: &Path, tracks: &[Track], format: Format, resolve_local: impl Fn(&str) -> Option<PathBuf>) -> usize {
+    if !target_dir.is_dir() {
+        return 0;
+    }
+    let total = tracks.len();
+    let mut existing = 0usize;
+    for (idx, track) in tracks.iter().enumerate() {
+        let index_1based = idx + 1;
+        if crate::local::is_local(&track.uri) {
+            let found = if let Some(src_path) = resolve_local(&track.uri) {
+                let ext = src_path.extension().and_then(|x| x.to_str()).unwrap_or("audio");
+                is_non_empty_file(&target_dir.join(track_filename(index_1based, total, track, ext)))
+            } else {
+                find_existing_original(target_dir, &track_stem(index_1based, total, track)).is_some()
+            };
+            if found {
+                existing += 1;
+            }
+            continue;
+        }
+        if track.unloaded() {
+            continue;
+        }
+        let found = match format {
+            Format::Mp3 => is_non_empty_file(&target_dir.join(track_filename(index_1based, total, track, "mp3"))),
+            Format::Wav => is_non_empty_file(&target_dir.join(track_filename(index_1based, total, track, "wav"))),
+            Format::Original => find_existing_original(target_dir, &track_stem(index_1based, total, track)).is_some(),
+        };
+        if found {
+            existing += 1;
+        }
+    }
+    existing
 }
 
 /// Rough byte size of one non-local track in `format`.
@@ -1088,8 +1225,7 @@ fn export_playlist_with(
     mut fetch_remote: impl FnMut(&Track, &AtomicBool, &mut dyn FnMut(String)) -> Result<PathBuf, Result<String, ()>>,
     mut transcode: impl FnMut(&Path, &Path, Format, &Track, usize, usize, &AtomicBool) -> Result<(), TranscodeErr>,
 ) -> ExportSummary {
-    let folder_name = sanitize_folder_name(playlist_name);
-    let target_dir = chosen_dir.join(&folder_name);
+    let target_dir = resolve_target_dir(chosen_dir, playlist_name);
     let mut summary = ExportSummary {
         playlist_name: playlist_name.to_owned(),
         target_dir: target_dir.clone(),
@@ -1156,6 +1292,9 @@ fn export_playlist_with(
             let dest = target_dir.join(&filename);
             if is_non_empty_file(&dest) {
                 summary.skipped += 1;
+                if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
+                    emit(&mut on_progress, "Already exported".to_owned(), &summary);
+                }
                 push_manifest(filename);
                 continue;
             }
@@ -1181,6 +1320,9 @@ fn export_playlist_with(
                 let filename = track_filename(index_1based, total, track, "mp3");
                 if is_non_empty_file(&target_dir.join(&filename)) {
                     summary.skipped += 1;
+                    if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
+                        emit(&mut on_progress, "Already exported".to_owned(), &summary);
+                    }
                     push_manifest(filename);
                     continue;
                 }
@@ -1189,6 +1331,9 @@ fn export_playlist_with(
                 let filename = track_filename(index_1based, total, track, "wav");
                 if is_non_empty_file(&target_dir.join(&filename)) {
                     summary.skipped += 1;
+                    if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
+                        emit(&mut on_progress, "Already exported".to_owned(), &summary);
+                    }
                     push_manifest(filename);
                     continue;
                 }
@@ -1196,6 +1341,9 @@ fn export_playlist_with(
             Format::Original => {
                 if let Some(existing) = find_existing_original(&target_dir, &stem) {
                     summary.skipped += 1;
+                    if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
+                        emit(&mut on_progress, "Already exported".to_owned(), &summary);
+                    }
                     push_manifest(existing);
                     continue;
                 }
@@ -1936,6 +2084,170 @@ mod tests {
         assert_eq!(rows, [("Daft Punk", "One More Time", 320_000), ("Oasis", "Wonderwall", 258_000)]);
         assert_eq!(imported.tracks[0].uri, crate::resolve::named_uri("Daft Punk", "One More Time"));
         assert_eq!(imported.missing, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_target_dir_prevents_nesting_and_remembers_parent() {
+        let dir = temp_dir("anti-nest");
+        let parent = dir.join("Exports");
+        let exact_leaf = parent.join("rip");
+        let upper_leaf = parent.join("RIP");
+        let custom_dir = parent.join("My Custom Backup");
+        std::fs::create_dir_all(&exact_leaf).unwrap();
+        std::fs::create_dir_all(&upper_leaf).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        // Parent dir appends sanitized playlist name.
+        let from_parent = resolve_target_dir(&parent, "rip");
+        assert_eq!(from_parent, exact_leaf);
+        assert_eq!(remember_parent_dir(&parent, &from_parent), parent);
+
+        // Picking exact leaf dir stays in that dir and remembers parent.
+        let from_exact = resolve_target_dir(&exact_leaf, "rip");
+        assert_eq!(from_exact, exact_leaf);
+        assert_eq!(remember_parent_dir(&exact_leaf, &from_exact), parent);
+
+        // Different-case leaf dir stays in that dir and remembers parent.
+        let from_upper = resolve_target_dir(&upper_leaf, "rip");
+        assert_eq!(from_upper, upper_leaf);
+        assert_eq!(remember_parent_dir(&upper_leaf, &from_upper), parent);
+
+        // Custom-named dir containing matching noobify-playlist.json stays in that dir.
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            name: "rip".into(),
+            exported_at: 1,
+            format: Format::Mp3,
+            tracks: Vec::new(),
+        };
+        std::fs::write(custom_dir.join(MANIFEST_FILE), render_manifest(&manifest).unwrap()).unwrap();
+        let from_custom = resolve_target_dir(&custom_dir, "rip");
+        assert_eq!(from_custom, custom_dir);
+        assert_eq!(remember_parent_dir(&custom_dir, &from_custom), parent);
+
+        // Unrelated manifest in a custom dir still nests under the playlist name.
+        let other_dir = parent.join("Other Backup");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_manifest = Manifest { name: "Something Else".into(), ..manifest };
+        std::fs::write(other_dir.join(MANIFEST_FILE), render_manifest(&other_manifest).unwrap()).unwrap();
+        assert_eq!(resolve_target_dir(&other_dir, "rip"), other_dir.join("rip"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_picking_playlist_folder_resumes_without_nesting_and_emits_skip_progress() {
+        let dir = temp_dir("resume-no-nest");
+        let src = dir.join("src");
+        let out = dir.join("Exports");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut map = HashMap::new();
+        let mut tracks = Vec::new();
+        for i in 1..=3u32 {
+            let p = src.join(format!("t{i}.wav"));
+            std::fs::write(&p, tiny_wav(40 + i)).unwrap();
+            let uri = format!("local:00000000000000e{i}");
+            map.insert(uri.clone(), p);
+            tracks.push(Track { uri, name: format!("Song {i}"), artists: "Dev".into(), duration_ms: 120_000, ..Default::default() });
+        }
+
+        let name = "rip";
+        let first = export_playlist_with(
+            name,
+            &tracks,
+            &out,
+            Format::Mp3,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |uri| map.get(uri).cloned(),
+            |_, _, _| unreachable!(),
+            |_, _, _, _, _, _, _| unreachable!(),
+        );
+        assert_eq!(first.target_dir, out.join(name));
+        assert_eq!(first.exported, 3);
+        assert_eq!(first.skipped, 0);
+
+        // User mistakenly picks Exports/rip directly on the second run.
+        let mut events = Vec::new();
+        let second = export_playlist_with(
+            name,
+            &tracks,
+            &out.join(name),
+            Format::Mp3,
+            Arc::new(AtomicBool::new(false)),
+            |p| events.push(p),
+            |uri| map.get(uri).cloned(),
+            |_, _, _| unreachable!(),
+            |_, _, _, _, _, _, _| unreachable!(),
+        );
+        assert_eq!(second.target_dir, out.join(name));
+        assert_eq!(second.skipped, 3);
+        assert_eq!(second.exported, 0);
+        assert!(second.failed.is_empty());
+        assert!(!out.join(name).join(name).exists(), "must never create nested rip/rip folder");
+        assert!(events.iter().any(|p| p.skipped > 0), "skipping existing tracks must emit progress updates");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_export_persistence_and_count_existing_tracks() {
+        let dir = temp_dir("pending-count");
+        let pending_file = dir.join(PENDING_EXPORT_FILE);
+        let target = dir.join("rip");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let pending = PendingExport {
+            playlist_key: "playlist-abc123".into(),
+            playlist_name: "rip".into(),
+            target_dir: target.clone(),
+            format: Format::Mp3,
+        };
+        assert_eq!(load_pending_from(&pending_file), None);
+        save_pending_to(&pending_file, &pending).unwrap();
+        assert_eq!(load_pending_from(&pending_file).as_ref(), Some(&pending));
+        assert!(pending.matches("playlist-abc123", "other"));
+        assert!(!pending.matches("playlist-other", "rip"));
+
+        // Clear removes persisted file (clean completion path); skipping clear keeps it (cancel path).
+        clear_pending_at(&pending_file);
+        assert_eq!(load_pending_from(&pending_file), None);
+        save_pending_to(&pending_file, &pending).unwrap();
+        assert!(load_pending_from(&pending_file).is_some());
+
+        // count_existing_tracks counts MP3, WAV, Original, and local files while ignoring 0-byte and .part files.
+        let local_src = dir.join("local.flac");
+        std::fs::write(&local_src, b"flacdata").unwrap();
+        let mut local_map = HashMap::new();
+        local_map.insert("local:00000000000000f1".to_owned(), local_src);
+
+        let tracks = vec![
+            Track { uri: "local:00000000000000f1".into(), name: "Local One".into(), artists: "A".into(), duration_ms: 100_000, ..Default::default() },
+            Track { uri: "youtube:aaaaaaaaaaa".into(), name: "Stream Two".into(), artists: "B".into(), duration_ms: 100_000, ..Default::default() },
+            Track { uri: "youtube:bbbbbbbbbbb".into(), name: "Stream Three".into(), artists: "C".into(), duration_ms: 100_000, ..Default::default() },
+            Track { uri: "youtube:ccccccccccc".into(), name: "Stream Four".into(), artists: "D".into(), duration_ms: 100_000, ..Default::default() },
+        ];
+        let total = tracks.len();
+        // Track 1 (local): non-empty flac
+        std::fs::write(target.join(track_filename(1, total, &tracks[0], "flac")), b"ok").unwrap();
+        // Track 2 (stream): non-empty mp3, wav, and opus
+        std::fs::write(target.join(track_filename(2, total, &tracks[1], "mp3")), b"ok").unwrap();
+        std::fs::write(target.join(track_filename(2, total, &tracks[1], "wav")), b"ok").unwrap();
+        std::fs::write(target.join(track_filename(2, total, &tracks[1], "opus")), b"ok").unwrap();
+        // Track 3 (stream): 0-byte mp3/wav/opus -> MUST be ignored
+        std::fs::write(target.join(track_filename(3, total, &tracks[2], "mp3")), b"").unwrap();
+        std::fs::write(target.join(track_filename(3, total, &tracks[2], "wav")), b"").unwrap();
+        std::fs::write(target.join(track_filename(3, total, &tracks[2], "opus")), b"").unwrap();
+        // Track 4 (stream): non-empty .part leftover -> MUST be ignored
+        std::fs::write(part_path(&target.join(track_filename(4, total, &tracks[3], "mp3"))), b"partial").unwrap();
+
+        assert_eq!(count_existing_tracks_with(&target, &tracks, Format::Mp3, |u| local_map.get(u).cloned()), 2);
+        assert_eq!(count_existing_tracks_with(&target, &tracks, Format::Wav, |u| local_map.get(u).cloned()), 2);
+        assert_eq!(count_existing_tracks_with(&target, &tracks, Format::Original, |u| local_map.get(u).cloned()), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

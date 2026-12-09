@@ -50,19 +50,53 @@ pub fn tag(tracks: &mut [Track], from: Option<Source>) {
     }
 }
 
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Album => "Album",
+        Kind::Artist => "Artist",
+        Kind::Radio => "Radio",
+        Kind::Playlist | Kind::Liked | Kind::YtList | Kind::YtVideo => "Playlist",
+    }
+}
+
+/// Strips any repeated leading `"{kind} · "` (or bare `"{kind}"`) prefix from a card
+/// subtitle, so cards opened from "Jump back in" and already-stacked entries in
+/// `history.json` self-heal to the plain subtitle.
+pub fn strip_kind_prefix(kind: Kind, sub: &str) -> &str {
+    let label = kind_label(kind);
+    let mut s = sub.trim();
+    loop {
+        if s == label {
+            return "";
+        }
+        let Some(rest) = s.strip_prefix(label) else {
+            break;
+        };
+        let rest_trimmed = rest.trim_start();
+        if let Some(after_dot) = rest_trimmed.strip_prefix('\u{b7}') {
+            s = after_dot.trim_start();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
 impl Source {
+    /// Builds a `Source` with any leading `"{kind} · "` prefix stripped from `card.sub`
+    /// so persisted `history.json` entries never stack prefixes across open-and-play cycles.
+    pub fn clean(kind: Kind, mut card: Card) -> Self {
+        card.sub = strip_kind_prefix(kind, &card.sub).to_owned();
+        Self { kind, card }
+    }
+
     /// Its card in the row, saying what kind of list it is under its name ("Album ·
     /// Freddie Gibbs"), as songs and lists sit side by side there.
     pub fn shown(&self) -> Card {
-        let kind = match self.kind {
-            Kind::Album => "Album",
-            Kind::Artist => "Artist",
-            Kind::Radio => "Radio",
-            Kind::Playlist | Kind::Liked | Kind::YtList | Kind::YtVideo => "Playlist",
-        };
-        let sub = self.card.sub.trim();
+        let kind = kind_label(self.kind);
+        let sub = strip_kind_prefix(self.kind, &self.card.sub);
         // (An artist's name says who already; the liked songs' line is the kind.)
-        let sub = if sub.is_empty() || sub == kind || self.kind == Kind::Artist { kind.to_owned() } else { format!("{kind} · {sub}") };
+        let sub = if sub.is_empty() || self.kind == Kind::Artist { kind.to_owned() } else { format!("{kind} · {sub}") };
         Card { sub, by: Vec::new(), ..self.card.clone() }
     }
 }
@@ -191,5 +225,42 @@ mod tests {
         assert!(songs.iter().all(|t| t.from.as_ref().is_some_and(|f| f.card.id == "p")));
         tag(&mut songs, None);
         assert!(songs.iter().all(|t| t.from.is_none()));
+    }
+
+    #[test]
+    fn stacked_kind_prefixes_self_heal_and_stay_idempotent() {
+        let card = |sub: &str| Card { id: "p1".into(), name: "rip".into(), sub: sub.into(), ..Default::default() };
+
+        // Already-corrupted history.json entry self-heals to a single prefix.
+        let stacked = Source { kind: Kind::Playlist, card: card("Playlist · Playlist · Playlist · Dev Patel") };
+        assert_eq!(stacked.shown().sub, "Playlist · Dev Patel");
+        assert_eq!(strip_kind_prefix(Kind::Playlist, "Playlist·Dev Patel"), "Dev Patel");
+        assert_eq!(strip_kind_prefix(Kind::Playlist, "Playlist · Playlist"), "");
+        assert_eq!(strip_kind_prefix(Kind::Playlist, "Playlist Curator"), "Playlist Curator");
+
+        // Repeated open-from-Jump-Back-In-and-play cycles stay strictly idempotent.
+        for (kind, raw, expected_shown) in [
+            (Kind::Playlist, "Dev Patel", "Playlist · Dev Patel"),
+            (Kind::Album, "Freddie Gibbs", "Album · Freddie Gibbs"),
+            (Kind::Radio, "MF DOOM", "Radio · MF DOOM"),
+        ] {
+            let mut src = Source::clean(kind, card(raw));
+            assert_eq!(src.card.sub, raw);
+            for _ in 0..8 {
+                let shown = src.shown();
+                assert_eq!(shown.sub, expected_shown);
+                // Even if a caller passes the shown card directly without clean(), shown() stays idempotent.
+                let uncleaned = Source { kind, card: shown.clone() };
+                assert_eq!(uncleaned.shown().sub, expected_shown);
+                src = Source::clean(kind, shown);
+                assert_eq!(src.card.sub, raw);
+            }
+        }
+
+        // Plain kind label, empty sub, and Artist behavior remain unchanged.
+        assert_eq!(Source { kind: Kind::Playlist, card: card("Playlist") }.shown().sub, "Playlist");
+        assert_eq!(Source { kind: Kind::Playlist, card: card("") }.shown().sub, "Playlist");
+        assert_eq!(Source { kind: Kind::Artist, card: card("Artist · Someone") }.shown().sub, "Artist");
+        assert_eq!(Source { kind: Kind::Artist, card: card("") }.shown().sub, "Artist");
     }
 }

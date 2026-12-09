@@ -81,6 +81,8 @@ enum Act {
     DeleteShare,
     /// Open the portable playlist folder export dialog for the current playlist.
     ExportFolder,
+    /// Resume an unfinished portable playlist folder export directly without re-picking a folder.
+    ContinueExport,
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -2167,6 +2169,40 @@ impl App {
                                         }
                                     });
                                 }
+                                let page_title = self.page.title.trim_matches('"').trim();
+                                let page_key = crate::export_page_key(self.nav.as_ref(), page_title);
+                                if !self.export_picking
+                                    && self.export_job.is_none()
+                                    && let Some(pending) = self.pending_export.as_ref().filter(|p| p.matches(&page_key, page_title))
+                                {
+                                    let track_len = self.page.tracks.len();
+                                    let (dir_exists, existing) = match self.pending_export_seen {
+                                        Some((v, n, ok, ex)) if v == visit && n == track_len => (ok, ex),
+                                        _ => {
+                                            let ok = pending.target_dir.is_dir();
+                                            let ex = if ok { crate::export::count_existing_tracks(&pending.target_dir, &self.page.tracks, pending.format) } else { 0 };
+                                            self.pending_export_seen = Some((visit, track_len, ok, ex));
+                                            (ok, ex)
+                                        }
+                                    };
+                                    if dir_exists {
+                                        let tip = if existing > 0 {
+                                            format!(
+                                                "Resume exporting to {} ({}) \u{2014} {} of {} already exported and will be skipped",
+                                                pending.target_dir.display(),
+                                                pending.format.label(),
+                                                existing,
+                                                track_len
+                                            )
+                                        } else {
+                                            format!("Resume exporting to {} ({}) \u{2014} existing files will be skipped", pending.target_dir.display(), pending.format.label())
+                                        };
+                                        let resume_btn = chip_response(ui, "Continue export", true).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+                                        if resume_btn.clicked() {
+                                            act = Some(Act::ContinueExport);
+                                        }
+                                    }
+                                }
                                 let export_btn = chip_response(ui, "Export folder", false)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text("Export this playlist to a portable folder with audio files, playlist.m3u8, and noobify-playlist.json");
@@ -2965,10 +3001,19 @@ impl App {
                     self.toast = Some((std::time::Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
                 } else {
                     let title = self.page.title.trim_matches('"').trim().to_owned();
+                    let playlist_key = crate::export_page_key(self.nav.as_ref(), &title);
                     let tracks = self.page.tracks.clone();
                     let format = crate::export::Format::default();
                     let preflight = crate::export::preflight(&title, &tracks);
-                    self.export_ask = Some(crate::ExportAsk { title, tracks, format, preflight });
+                    self.export_ask = Some(crate::ExportAsk { playlist_key, title, tracks, format, preflight });
+                }
+            }
+            Some(Act::ContinueExport) => {
+                if let Some(pending) = self.pending_export.clone() {
+                    let title = self.page.title.trim_matches('"').trim().to_owned();
+                    let playlist_key = crate::export_page_key(self.nav.as_ref(), &title);
+                    let tracks = self.page.tracks.clone();
+                    self.start_export_folder_direct(&ctx, playlist_key, title, tracks, pending.target_dir, pending.format);
                 }
             }
             Some(song) => self.song_act(&ctx, song),
@@ -3763,7 +3808,7 @@ impl App {
         go &= !cancel;
         if go {
             let ask = self.export_ask.take().unwrap();
-            self.start_export_folder(ctx, ask.title, ask.tracks, ask.format);
+            self.start_export_folder(ctx, ask.playlist_key, ask.title, ask.tracks, ask.format);
         } else if cancel {
             self.export_ask = None;
         }
@@ -3782,11 +3827,12 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
+                    let skipped_note = if prog.skipped > 0 { format!(" ({} already exported, skipping)", prog.skipped) } else { String::new() };
                     let head = if prog.total > 0 && prog.current > 0 {
                         if prog.track_label.is_empty() {
-                            format!("Exporting {} / {}", prog.current, prog.total)
+                            format!("Exporting {} / {}{}", prog.current, prog.total, skipped_note)
                         } else {
-                            format!("Exporting {} / {} \u{2014} {}", prog.current, prog.total, prog.track_label)
+                            format!("Exporting {} / {}{} \u{2014} {}", prog.current, prog.total, skipped_note, prog.track_label)
                         }
                     } else {
                         format!("Exporting \u{201c}{}\u{201d}\u{2026}", job.title)
@@ -3861,7 +3907,7 @@ impl App {
         }
         let has_undo = self.undo.as_ref().is_some_and(|(of, _)| *of == at);
         let export_open = self.export_notice.as_ref().filter(|n| n.at == at && !n.ffmpeg_missing && n.target_dir.is_dir()).map(|n| n.target_dir.clone());
-        let export_fallback = self.export_notice.as_ref().filter(|n| n.at == at && n.ffmpeg_missing).map(|n| (n.title.clone(), n.tracks.clone()));
+        let export_fallback = self.export_notice.as_ref().filter(|n| n.at == at && n.ffmpeg_missing).map(|n| (n.playlist_key.clone(), n.title.clone(), n.tracks.clone()));
         let page_right = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map_or(bar.right(), |left| left - 12.0);
         let cx = (bar.left() + page_right) / 2.0;
         let alpha = toast_alpha(elapsed, ttl);
@@ -3882,8 +3928,8 @@ impl App {
                 }
             }
             Some(ToastAct::ExportOriginal) => {
-                if let Some((title, tracks)) = export_fallback {
-                    self.start_export_folder(ctx, title, tracks, crate::export::Format::Original);
+                if let Some((playlist_key, title, tracks)) = export_fallback {
+                    self.start_export_folder(ctx, playlist_key, title, tracks, crate::export::Format::Original);
                 }
             }
             Some(ToastAct::Report) => {
