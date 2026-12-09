@@ -2411,7 +2411,11 @@ impl App {
                             // the count it changes. (What can be done with the list is
                             // on the left, the most used first.)
                             let counted = if view.only.any() { format!("{} of {n} songs", shown.len()) } else { format!("{n} song{}", if n == 1 { "" } else { "s" }) };
-                            let counted_w = if artist.is_none() { ui.painter().layout_no_wrap(counted.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 } else { 0.0 };
+                            // With how long the whole list plays for, after the count
+                            // ("60 songs, 3 hr 12 min"), where there is room for both.
+                            let timed = length_said(&self.page.tracks).filter(|_| !view.only.any()).map(|length| format!("{counted}, {length}"));
+                            let said_w = |ui: &Ui, words: &str| ui.painter().layout_no_wrap(words.to_owned(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0;
+                            let counted_w = if artist.is_none() { said_w(ui, timed.as_deref().unwrap_or(&counted)) } else { 0.0 };
                             // (Beside the buttons where all of it fits there, else on
                             // a row of its own under them: see `list_tools`.)
                             list_tools(ui, list_tools_w(n, spotify_list, counted_w), |ui| {
@@ -2452,10 +2456,12 @@ impl App {
                                     }
                                     act = self.nav.clone().map(Act::Reload);
                                 }
-                                let words = counted;
-                                let fits = ui.painter().layout_no_wrap(words.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 <= ui.available_width();
+                                // (With the length only where both fit in what is left of
+                                // the row, else the count alone, else neither: never wider.)
+                                let room = ui.available_width();
+                                let words = counted_words(&counted, timed.as_deref(), room, |words| said_w(ui, words));
                                 // (None counted while they are still on their way.)
-                                if artist.is_none() && fits && (has_songs || !self.loading) {
+                                if let Some(words) = words.filter(|_| artist.is_none() && (has_songs || !self.loading)) {
                                     ui.label(RichText::new(words).color(p.dim));
                                 }
                             });
@@ -8546,6 +8552,28 @@ fn list_tools_w(songs: usize, asks_spotify: bool, counted_w: f32) -> f32 {
     parts.iter().filter(|w| **w > 0.0).map(|w| w + 10.0).sum::<f32>() - if parts.iter().any(|w| *w > 0.0) { 10.0 } else { 0.0 }
 }
 
+/// How long a list plays for, in words: "3 hr 12 min", "47 min", "1 hr", or "40 sec"
+/// for one under a minute. Only songs whose length is known are counted (a local file
+/// not read yet, or a song known by name alone, has none); `None` when none is.
+fn length_said(songs: &[Track]) -> Option<String> {
+    let secs = songs.iter().map(|t| u64::from(t.duration_ms)).sum::<u64>() / 1000;
+    let (hours, mins) = (secs / 3600, secs % 3600 / 60);
+    match (hours, mins) {
+        _ if !songs.iter().any(|t| t.duration_ms > 0) => None,
+        (0, 0) => Some(format!("{secs} sec")),
+        (0, _) => Some(format!("{mins} min")),
+        (_, 0) => Some(format!("{hours} hr")),
+        _ => Some(format!("{hours} hr {mins} min")),
+    }
+}
+
+/// What the header says of how many songs a list has, in the `room` left on its row:
+/// the count with the list's length (`timed`) where that fits, else the count alone,
+/// else nothing. It never asks for more room than there is, so never widens the row.
+fn counted_words<'a>(counted: &'a str, timed: Option<&'a str>, room: f32, width: impl Fn(&str) -> f32) -> Option<&'a str> {
+    timed.into_iter().chain([counted]).find(|words| width(words) <= room)
+}
+
 /// "Save to library" on a page opened from a link: what it says, whether it can be
 /// clicked, and why. Saved already (`kept`), it says so and does nothing more; while
 /// the page's songs are still coming in (`loading`) it waits for all of them.
@@ -13929,6 +13957,45 @@ mod playlist_header_tests {
         // On a row of their own on a narrow page, beside the buttons on a wide one.
         assert_eq!(beside_at.first().map(|b| b.1), Some(false), "{beside_at:?}");
         assert_eq!(beside_at.last().map(|b| b.1), Some(true), "{beside_at:?}");
+    }
+
+    /// The header says how long the whole list plays for, after its count: hours and
+    /// minutes, of the songs whose length is known. It is said only where it fits in
+    /// the room left on its row (else the count alone, else nothing), so it never
+    /// makes the row wider than the page.
+    #[test]
+    fn the_header_says_how_long_the_list_plays_for() {
+        let song = |secs: u32| Track { duration_ms: secs * 1000, ..Default::default() };
+        let said = |secs: &[u32]| length_said(&secs.iter().map(|s| song(*s)).collect::<Vec<_>>());
+        assert_eq!(said(&[3 * 3600 + 12 * 60 + 59]).as_deref(), Some("3 hr 12 min"));
+        assert_eq!(said(&[1800, 1800, 1799, 7200 - 1799]).as_deref(), Some("3 hr"));
+        assert_eq!(said(&[200, 215, 185]).as_deref(), Some("10 min"));
+        assert_eq!(said(&[59, 60]).as_deref(), Some("1 min"));
+        assert_eq!(said(&[40]).as_deref(), Some("40 sec"));
+        assert_eq!(said(&[3600 * 30]).as_deref(), Some("30 hr"));
+        // Songs of no known length count for nothing; a list of only those says none.
+        assert_eq!(said(&[0, 600, 0, 660]).as_deref(), Some("21 min"));
+        assert_eq!((said(&[0, 0]), said(&[])), (None, None));
+        // Milliseconds add up before they are rounded down, and a long list's don't overflow.
+        assert_eq!(length_said(&[Track { duration_ms: 59_500, ..Default::default() }, Track { duration_ms: 500, ..Default::default() }]).as_deref(), Some("1 min"));
+        assert_eq!(length_said(&vec![Track { duration_ms: u32::MAX, ..Default::default() }; 3]).as_deref(), Some("3579 hr 8 min"));
+        // In the room there is: both, the count alone, or neither. (7 a letter, here.)
+        let width = |words: &str| words.len() as f32 * 7.0;
+        let (counted, timed) = ("60 songs", "60 songs, 3 hr 12 min");
+        assert_eq!(counted_words(counted, Some(timed), 147.0, width), Some(timed));
+        assert_eq!(counted_words(counted, Some(timed), 146.0, width), Some(counted));
+        assert_eq!(counted_words(counted, Some(timed), 56.0, width), Some(counted));
+        assert_eq!(counted_words(counted, Some(timed), 55.0, width), None);
+        assert_eq!(counted_words(counted, None, 147.0, width), Some(counted));
+        for room in [0.0_f32, 40.0, 56.0, 100.0, 147.0, 400.0] {
+            assert!(counted_words(counted, Some(timed), room, width).is_none_or(|words| width(words) <= room));
+        }
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        // The row is measured for the count with its length, and what is said is what fits.
+        assert!(code.contains("let timed = length_said(&self.page.tracks).filter(|_| !view.only.any()).map(|length| format!(\"{counted}, {length}\"));"));
+        assert!(code.contains("let counted_w = if artist.is_none() { said_w(ui, timed.as_deref().unwrap_or(&counted)) } else { 0.0 };"));
+        assert!(code.contains("let words = counted_words(&counted, timed.as_deref(), room, |words| said_w(ui, words));"));
     }
 
     /// A playlist made here has its songs dragged into a new order, only while its
