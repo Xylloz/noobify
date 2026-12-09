@@ -315,8 +315,10 @@ class Noobify {
     throw new Error(`${this.name} never said its status`);
   }
 
-  // Whether the process has ended.
+  // Whether the process has ended (one that never started is not running: asked of
+  // tasklist by no id, it answered with an error, taken for "still running").
   gone() {
+    if (!this.pid) return true;
     try {
       return !execFileSync("tasklist.exe", ["/FI", `PID eq ${this.pid}`, "/NH"], { windowsHide: true }).toString().includes(String(this.pid));
     } catch {
