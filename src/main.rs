@@ -2161,6 +2161,62 @@ fn fetch_missing(tracks: &[Track], pri: jobs::Pri) -> usize {
     n
 }
 
+/// What a page is known to be the moment it is asked for, before its loader has sent
+/// anything: its kind, and the name and picture the card clicked came with. It is put
+/// up at once (see `App::go`), so the page is never an empty window while it loads;
+/// the loader's own page replaces it. `album`: what is known of an album opened by its
+/// id alone (see `album_known`).
+fn seed_page(nav: &Nav, album: Option<Card>) -> Page {
+    let named = |label: &'static str, c: &Card| Page { label, title: c.name.clone(), art: c.art.clone(), ..Default::default() };
+    match nav {
+        Nav::Liked => Page { label: "playlist", title: "Liked Songs".into(), ..Default::default() },
+        Nav::Playlist(c) => Page { sub: jump::strip_kind_prefix(Kind::Playlist, &c.sub).to_owned(), ..named("playlist", c) },
+        Nav::Album(_) => named("album", &album.unwrap_or_default()),
+        Nav::Artist(c) => named("artist", c),
+        Nav::Channel(c) => Page { art: None, ..named("channel", c) },
+        Nav::Radio(c) => {
+            let sub = jump::strip_kind_prefix(Kind::Radio, &c.sub);
+            Page { sub: if sub.is_empty() { String::new() } else { format!("Songs like {sub}") }, ..named("radio", c) }
+        }
+        Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), ..Default::default() },
+        Nav::YouTube(url) => match url.strip_prefix("crate:").and_then(dig::by_name) {
+            Some(cr) => Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), ..Default::default() },
+            None => Page::default(),
+        },
+        _ => Page::default(),
+    }
+}
+
+/// What is already here about the album `id`, for its page's header while it loads
+/// (see `seed_page`): its card on the page being left or in the library, else a song
+/// from it there, or the one playing.
+fn album_known(id: &str, page: &Page, library: &[Card], playing: Option<&Track>) -> Option<Card> {
+    let tiles = page.tiles.iter().filter(|(kind, _)| *kind == Kind::Album).map(|(_, c)| c);
+    let hero = page.hero.iter().filter(|h| h.kind == Kind::Album).map(|h| &h.card);
+    let rows = page.sections.iter().flat_map(|s| s.cards.iter().enumerate().filter(|(i, _)| s.kind_of(*i) == Kind::Album).map(|(_, c)| c));
+    if let Some(c) = tiles.chain(hero).chain(rows).chain(library).find(|c| c.id == id) {
+        return Some(c.clone());
+    }
+    let songs = page.tracks.iter().chain(page.sections.iter().flat_map(|s| &s.tracks)).chain(playing);
+    songs.filter(|t| !id.is_empty() && t.album_id == id).map(|t| Card { id: id.to_owned(), name: t.album.clone(), art: t.art_big.clone().or(t.art.clone()), ..Default::default() }).next()
+}
+
+/// Whether a page has anything of its own to show yet under its header.
+fn page_bare(page: &Page) -> bool {
+    page.tracks.is_empty() && page.sections.is_empty() && page.tiles.is_empty() && page.hero.is_none()
+}
+
+/// What a page says where its songs and rows will be while it loads with none to show
+/// yet, so it is never an empty window meanwhile. None once anything is there, when it
+/// failed (that is said instead), and for the pages that say it in words of their own
+/// (Home, a playlist, a radio, the Dig).
+pub(crate) fn loading_line(nav: Option<&Nav>, page: &Page, loading: bool, failed: bool) -> Option<&'static str> {
+    if !loading || failed || !page_bare(page) || matches!(nav, Some(Nav::Home)) || matches!(page.label, "playlist" | "radio" | "dig") {
+        return None;
+    }
+    Some("Loading\u{2026}")
+}
+
 /// Whether the page of this label grows at its end: the Dig as it is listened to, a
 /// radio as it is scrolled too (see `Msg::Grew`).
 fn grows(label: &str) -> bool {
@@ -3500,6 +3556,17 @@ impl App {
         self.following = None;
         self.visit += 1;
         self.nav = Some(nav.clone());
+        // What is known of the page already (see `seed_page`), from the one being left.
+        let seed = {
+            let album = match &nav {
+                Nav::Album(id) => {
+                    let playing = self.player.as_ref().and_then(|p| p.state.locked().current().cloned());
+                    album_known(id, &self.page, &self.albums, playing.as_ref())
+                }
+                _ => None,
+            };
+            seed_page(&nav, album)
+        };
         self.page = Page::default();
         // The Share popover was about the page left: it never shows (or deletes) that
         // page's link on this one. (A share on its way still finishes, and says so.)
@@ -3571,7 +3638,8 @@ impl App {
             trace(&format!("following {key}"));
             let tracks = page.tracks.clone();
             self.check_liked(ctx, &tracks);
-            self.page = page;
+            // (One that has sent nothing yet shows what is known of it meanwhile.)
+            self.page = if page.label.is_empty() && page_bare(&page) { seed } else { page };
             self.loading = true;
             self.following = Some(ahead);
             return;
@@ -3585,6 +3653,8 @@ impl App {
         }
         let Some(api) = self.api.clone().or_else(|| real.then(|| Api::new(Auth::none()))) else { return };
         self.loading = true;
+        // Its header at once, from what is known of it: never an empty window.
+        self.page = seed;
         // Show what this page held last time at once; the fresh copy replaces it. A
         // small copy is read here; a big one (a long playlist is megabytes) on a
         // worker, so the click never freezes the window (see `Msg::Kept`).
@@ -7348,5 +7418,115 @@ mod shared_list_play_tests {
         assert!(played_from(&own, true).is_none(), "a party's song counts as itself");
         // (Any other list from a link keeps no mix.)
         assert_eq!(crate::transitions::list_id(Kind::YtList, "PLxyz"), None);
+    }
+}
+#[cfg(test)]
+mod loading_page_tests {
+    use super::*;
+
+    fn card(id: &str, name: &str) -> Card {
+        Card { id: id.into(), name: name.into(), art: Some(format!("cover of {name}")), ..Default::default() }
+    }
+
+    /// Every page that loads shows something from its first frame: its header, from
+    /// what the click knew, or the line said where its rows will be. Never neither.
+    #[test]
+    fn no_page_is_an_empty_window_while_it_loads() {
+        let crate_name = dig::CRATES[0].name;
+        let navs = [
+            Nav::Liked,
+            Nav::Playlist(card("pl", "Road songs")),
+            // (From a pasted link: only its id is known.)
+            Nav::Playlist(Card { id: "37i9dQZF1DXcBWIGoYBM5M".into(), ..Default::default() }),
+            Nav::Album("al-1".into()),
+            Nav::Album("track:4uLU6hMCjMI75M1A2tKUQC".into()),
+            Nav::Artist(card("ar-1", "Ye")),
+            // (A song's artist known by name alone.)
+            Nav::Artist(Card { name: "Ye".into(), sub: "Artist".into(), ..Default::default() }),
+            Nav::Channel(card("https://www.youtube.com/@someone", "Someone")),
+            Nav::Radio(card("spotify:track:fake", "Song Radio")),
+            Nav::Search("daft punk".into()),
+            Nav::YouTube("crates:dig".into()),
+            Nav::YouTube("crates:sound".into()),
+            Nav::YouTube(format!("crate:{crate_name}")),
+            Nav::YouTube(format!("{SHARED_LIST}AbCdEfGh_-")),
+            Nav::YouTube(format!("{APPLE_LIST}https://music.apple.com/us/playlist/x/pl.u-fake")),
+            Nav::YouTube("https://www.youtube.com/playlist?list=PL123".into()),
+            Nav::YouTube("https://spotify.link/ZcYhXRbPbBb".into()),
+        ];
+        for nav in navs {
+            let page = seed_page(&nav, None);
+            let own_words = matches!(page.label, "playlist" | "radio" | "dig");
+            assert!(own_words || loading_line(Some(&nav), &page, true, false).is_some(), "{:?} would load as an empty window", page_key(&nav));
+            assert!(page_bare(&page), "what is known of a page is its header, never songs or rows");
+        }
+    }
+
+    #[test]
+    fn a_page_opens_with_what_the_click_knew_of_it() {
+        let page = seed_page(&Nav::Playlist(Card { sub: "Playlist \u{b7} by someone".into(), ..card("pl", "Road songs") }), None);
+        assert_eq!((page.label, page.title.as_str(), page.art.as_deref()), ("playlist", "Road songs", Some("cover of Road songs")));
+        // A pasted link's playlist is one too, before its name is known.
+        let page = seed_page(&Nav::Playlist(Card { id: "37i9dQZF1DXcBWIGoYBM5M".into(), ..Default::default() }), None);
+        assert_eq!((page.label, page.title.as_str()), ("playlist", ""));
+        // An artist found by name is headed by that name while their page is looked for.
+        let page = seed_page(&Nav::Artist(Card { name: "Ye".into(), ..Default::default() }), None);
+        assert_eq!((page.label, page.title.as_str()), ("artist", "Ye"));
+        let page = seed_page(&Nav::Radio(Card { sub: "Radio \u{b7} Stronger".into(), ..card("spotify:track:fake", "Stronger Radio") }), None);
+        assert_eq!((page.label, page.title.as_str()), ("radio", "Stronger Radio"));
+        // A crate, by its name and place, before any of its songs is dug up.
+        let cr = &dig::CRATES[0];
+        let page = seed_page(&Nav::YouTube(format!("crate:{}", cr.name)), None);
+        assert_eq!((page.label, page.title.as_str(), page.sub.as_str()), ("crate", cr.name, cr.place));
+        // An album, by its card where it was clicked.
+        let page = seed_page(&Nav::Album("al-1".into()), Some(card("al-1", "Graduation")));
+        assert_eq!((page.label, page.title.as_str(), page.art.as_deref()), ("album", "Graduation", Some("cover of Graduation")));
+        assert_eq!(seed_page(&Nav::Album("al-1".into()), None).label, "album");
+        // Pages that need no loading, and links nothing is known of, are left alone.
+        for nav in [Nav::Home, Nav::Stats, Nav::Settings, Nav::NowPlaying, Nav::YouTube("https://youtu.be/dQw4w9WgXcQ".into())] {
+            let page = seed_page(&nav, None);
+            assert!(page.label.is_empty() && page.title.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_album_is_known_by_its_card_or_a_song_from_it() {
+        let row = Section { cards: vec![card("ar-9", "Not an album"), card("al-2", "Late Registration")], kinds: vec![Kind::Artist, Kind::Album], ..shelf("Mixed", Kind::Album, Vec::new()) };
+        let song = Track { uri: "spotify:track:fake".into(), album: "Yeezus".into(), album_id: "al-3".into(), art: Some("small".into()), ..Default::default() };
+        let page = Page { tiles: vec![(Kind::Album, card("al-1", "Graduation")), (Kind::Artist, card("al-4", "Same id, an artist"))], sections: vec![row], tracks: vec![song.clone()], ..Default::default() };
+        let library = [card("al-5", "Donda")];
+        let name = |id: &str, playing: Option<&Track>| album_known(id, &page, &library, playing).map(|c| c.name);
+        assert_eq!(name("al-1", None).as_deref(), Some("Graduation"));
+        assert_eq!(name("al-2", None).as_deref(), Some("Late Registration"));
+        assert_eq!(name("al-5", None).as_deref(), Some("Donda"));
+        // A song's "Go to album": the album as the song names it, with its cover.
+        let known = album_known("al-3", &page, &library, None).unwrap();
+        assert_eq!((known.name.as_str(), known.art.as_deref()), ("Yeezus", Some("small")));
+        let playing = Track { album: "808s".into(), album_id: "al-6".into(), ..Default::default() };
+        assert_eq!(name("al-6", Some(&playing)).as_deref(), Some("808s"));
+        // Cards of another kind, and songs with no album, are never taken for it.
+        assert_eq!(name("al-4", None), None);
+        assert_eq!(name("ar-9", None), None);
+        assert_eq!(album_known("", &Page { tracks: vec![Track::default()], ..Default::default() }, &[], None).map(|c| c.name), None);
+    }
+
+    /// The line is for a page with nothing under its header yet, and only then.
+    #[test]
+    fn the_loading_line_is_said_only_while_nothing_has_come() {
+        let nav = Nav::Artist(card("ar-1", "Ye"));
+        // An artist's header is there, their songs and releases not yet.
+        let header = Page { label: "artist", title: "Ye".into(), ..Default::default() };
+        assert!(loading_line(Some(&nav), &header, true, false).is_some());
+        // Done, failed (that is said instead), or with anything to show: not said.
+        assert!(loading_line(Some(&nav), &header, false, false).is_none());
+        assert!(loading_line(Some(&nav), &header, true, true).is_none());
+        let with_songs = Page { tracks: vec![Track::default()], ..header.clone() };
+        let with_rows = Page { sections: vec![shelf("Albums", Kind::Album, vec![card("al-1", "Graduation")])], ..header.clone() };
+        assert!(loading_line(Some(&nav), &with_songs, true, false).is_none() && loading_line(Some(&nav), &with_rows, true, false).is_none());
+        // Home, a playlist, a radio and the Dig say it in their own words.
+        assert!(loading_line(Some(&Nav::Home), &Page::default(), true, false).is_none());
+        for label in ["playlist", "radio", "dig"] {
+            assert!(loading_line(Some(&Nav::Liked), &Page { label, ..Default::default() }, true, false).is_none());
+        }
     }
 }

@@ -2495,6 +2495,15 @@ impl App {
                 });
                 ui.label(RichText::new("The songs appear here in a few seconds, with Play at the top. It keeps adding more as you listen.").color(p.dim));
             }
+            // Any other page still loading with nothing to show yet says so, where its
+            // songs and rows will be: no page is an empty window while it loads.
+            if let Some(line) = crate::loading_line(self.nav.as_ref(), &self.page, self.loading, self.page_error.is_some()) {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(line).color(p.dim));
+                });
+            }
             // A playlist (Liked Songs most of all) arrives a batch at a time: say that more
             // is on the way, and how many are in so far, so a short list is not taken
             // for the whole of it. (Not while the last copy is shown and a new one is read
