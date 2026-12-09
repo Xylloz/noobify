@@ -1281,21 +1281,6 @@ fn start_size() -> [f32; 2] {
     parsed.unwrap_or([1280.0, 800.0])
 }
 
-/// Opens a web address in the user's browser. (egui's own way of doing this is not
-/// part of this build, so links went nowhere.)
-fn open_link(url: &str) {
-    if !url.starts_with("https://") {
-        return;
-    }
-    #[cfg(windows)]
-    let done = procs::outside(std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]));
-    #[cfg(not(windows))]
-    let done = procs::open(url);
-    if done.is_err() {
-        trace("link: could not be opened");
-    }
-}
-
 /// Where a song's lyrics are kept.
 fn lyrics_file(uri: &str) -> std::path::PathBuf {
     let mut hash = 0xcbf29ce484222325u64;

@@ -2385,7 +2385,7 @@ impl App {
                     let said = match crate::lastfm::start_connect() {
                         Err(e) => e,
                         Ok((page, token)) => {
-                            crate::open_link(&page);
+                            crate::remote::open_url(&page);
                             let mut done = Err("Last.fm was not approved in time. Try Connect again.".to_owned());
                             for _ in 0..40 {
                                 std::thread::sleep(std::time::Duration::from_secs(3));

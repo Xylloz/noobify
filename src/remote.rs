@@ -573,17 +573,45 @@ mod link_tests {
     }
 
     /// Every link goes through `open_url`: the window toolkit's own way of opening one
-    /// does nothing in this build, and checks nothing.
+    /// does nothing in this build, and checks nothing. Nor is there another opener
+    /// beside it (there was: `open_link` in main.rs, which took anything starting with
+    /// "https://" and opened it in a test run too): the system's own ways of opening
+    /// something are reached from here alone, and from the two places that show a
+    /// folder noobify made itself.
     #[test]
     fn no_link_is_opened_past_open_url() {
         let toolkits = concat!("Open", "Url");
+        let (another, handler, shell, system) = (concat!("fn open", "_link"), concat!("FileProtocol", "Handler"), concat!("Shell", "Execute"), concat!("procs::", "open("));
+        let folders = [concat!("let _ = crate::procs::", "open(dir);"), concat!("let _ = crate::procs::", "open(folder);")];
+        let programs = [concat!("Command::new(\"", "open\")"), concat!("Command::new(\"", "xdg-open\")"), concat!("\"", "xdg-open\""), concat!("\"", "gio\""), concat!("\"run", "dll32")];
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut read = 0;
+        let (mut read, mut here, mut shown) = (0, 0, 0);
         for file in std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")) {
             let text = std::fs::read_to_string(&file).unwrap();
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
             read += 1;
             assert!(!text.contains(toolkits) && !text.contains(concat!(".open", "_url(")), "{} opens a link itself: use remote::open_url", file.display());
+            assert!(!text.contains(another) && !text.contains(handler), "{name} has an opener of its own: use remote::open_url");
+            for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+                let at = format!("{name}:{}", n + 1);
+                assert!(!line.contains(shell) || name == "remote.rs", "{at} hands something to Windows to open: use remote::open_url");
+                assert!(!programs.iter().any(|p| line.contains(p)) || name == "procs.rs", "{at} starts the system's opener itself: use remote::open_url");
+                if line.contains(system) {
+                    let folder = folders.contains(&line.trim()) && (name == "settings.rs" || name == "export.rs");
+                    assert!(folder || name == "remote.rs", "{at} opens something past remote::open_url: {line}");
+                    here += usize::from(name == "remote.rs");
+                    shown += usize::from(folder);
+                }
+            }
         }
         assert!(read > 20, "read {read} files of {}", dir.display());
+        // (What the test looks for is still how it is written: `in_browser` alone here.)
+        assert_eq!((here, shown), (1, 2));
+        // What the opener that went took: none of it is a web address.
+        let long = format!("https://noobify.xyz/{}", "a".repeat(10_000));
+        for bad in ["https://", "https:///etc/passwd", "https://noobify.xyz/\"quoted\"", "https://noobify.xyz/a\nb", "https://noobify.xyz/a\0b", "https://noobify.xyz/a b", long.as_str()] {
+            assert_eq!(opening(bad, false), Opening::Refused, "{bad:.40?}");
+        }
+        assert_eq!(opening("https://soundcloud.com/someone/a-song", false), Opening::Browser);
     }
 }

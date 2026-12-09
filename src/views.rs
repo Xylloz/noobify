@@ -3085,7 +3085,7 @@ impl App {
             }
             Act::Forget(t) => self.forget_played(&[t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name)),
             Act::Party(ask) => drop(crate::along::ask(ask)),
-            Act::Link(url) => crate::open_link(&url),
+            Act::Link(url) => crate::remote::open_url(&url),
             Act::FindAlbum(t) => self.find_album(ctx, t),
             Act::ShareList(expiry) => {
                 let (tx, wake, title, tracks, mix) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned(), self.page.tracks.clone(), self.share_mix());
@@ -5439,11 +5439,11 @@ impl App {
         }
         if let Some(page) = crate::youtube::sound_link(&t.uri).filter(|_| !theater) {
             if words_ui.link(RichText::new("Open on SoundCloud").size(12.0)).clicked() {
-                crate::open_link(&page);
+                crate::remote::open_url(&page);
             }
         }
         if !theater && crate::youtube::is_video(&t.uri) && words_ui.link(RichText::new("Open on YouTube").size(12.0)).clicked() {
-            crate::open_link(&crate::youtube::link(&t));
+            crate::remote::open_url(&crate::youtube::link(&t));
         }
 
         // Lyrics, following the song when they are synced.
