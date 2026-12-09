@@ -6552,7 +6552,7 @@ impl App {
             });
             // A member's stats card, if one is open, beside their row.
             if let Some(nav) = crate::member_stats::show(ui.ctx(), &party) {
-                self.go(ui.ctx(), nav);
+                self.open(ui.ctx(), nav);
             }
         }
         if let Some(text) = said {

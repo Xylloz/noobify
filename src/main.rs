@@ -423,8 +423,10 @@ enum Msg {
     Toast(String),
     /// Songs fetched for a cover's play button: play them, from the first.
     PlayAll(Vec<Track>),
-    /// Go to this page: something looked up in the background has been found.
-    Go(Nav),
+    /// Open this page: something the listener asked for, looked up in the background,
+    /// has been found. With the visit it was asked in: opened (the page it was asked
+    /// on kept for the back button) only if the listener has gone nowhere since.
+    Open(u64, Nav),
     /// The page loading under this id leads to another (a phone's short share link, to
     /// the page it stands for): gone to only while that load is still the one on
     /// screen (see `still_wanted`), never once the listener has gone elsewhere.
@@ -2227,9 +2229,36 @@ pub(crate) fn loading_line(nav: Option<&Nav>, page: &Page, loading: bool, failed
     Some(if matches!(nav, Some(Nav::Search(_))) { "Searching\u{2026}" } else { "Loading\u{2026}" })
 }
 
+/// Whether two places are the same page: an artist, playlist or channel by its id
+/// (by its name, for one known only by name), a row opened in full by its title and
+/// what it holds.
+fn same_page(a: &Nav, b: &Nav) -> bool {
+    let same_card = |a: &Card, b: &Card| a.id == b.id && (!a.id.is_empty() || a.name == b.name);
+    match (a, b) {
+        (Nav::Home, Nav::Home) | (Nav::Liked, Nav::Liked) | (Nav::NowPlaying, Nav::NowPlaying) | (Nav::Settings, Nav::Settings) | (Nav::Stats, Nav::Stats) => true,
+        (Nav::Playlist(a), Nav::Playlist(b)) | (Nav::Artist(a), Nav::Artist(b)) | (Nav::Channel(a), Nav::Channel(b)) | (Nav::Radio(a), Nav::Radio(b)) => same_card(a, b),
+        (Nav::Album(a), Nav::Album(b)) | (Nav::Search(a), Nav::Search(b)) | (Nav::YouTube(a), Nav::YouTube(b)) => a == b,
+        (Nav::Shelf(a), Nav::Shelf(b)) => a.title == b.title && a.cards.len() == b.cards.len() && a.cards.iter().zip(&b.cards).all(|(a, b)| a.id == b.id),
+        _ => false,
+    }
+}
+
+/// Leaving `cur` for `to` by a click (see `App::open`): the page left is kept for the
+/// back button, and what was ahead is let go of. Not when `to` is the page already
+/// open (an artist's own name on their page, the Dig's filters changed): that is the
+/// same place shown again, and going back from it leads where it led before.
+fn leave_for(back: &mut Vec<Nav>, forward: &mut Vec<Nav>, cur: Option<&Nav>, to: &Nav) {
+    if cur.is_some_and(|cur| same_page(cur, to)) {
+        return;
+    }
+    back.extend(cur.cloned());
+    forward.clear();
+}
+
 /// Whether what a worker found for the page loading under `id` is still wanted: that
 /// load is still the one on screen (`current`, see `App::page_id`). What a page left
 /// behind sends late is dropped, never applied to (or gone to from) the next one.
+/// So for a page asked for by a click in a visit (`Msg::Open`): by the visit now.
 fn still_wanted(id: u64, current: u64) -> bool {
     id == current
 }
@@ -3481,10 +3510,7 @@ impl App {
 
     /// Navigates to `nav`, remembering the current page for the back button.
     fn open(&mut self, ctx: &egui::Context, nav: Nav) {
-        if let Some(cur) = self.nav.take() {
-            self.back.push(cur);
-        }
-        self.forward.clear();
+        leave_for(&mut self.back, &mut self.forward, self.nav.as_ref(), &nav);
         self.go(ctx, nav);
     }
 
@@ -5640,7 +5666,7 @@ impl App {
     /// Opens the album a YouTube or SoundCloud upload belongs to, looked up in the
     /// catalogue by its artist and title.
     fn find_album(&mut self, ctx: &egui::Context, track: Track) {
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx, visit) = (self.tx.clone(), ctx.clone(), self.visit);
         crate::pool::spawn(move || {
             let (artist, title, _) = lyrics::wanted(&track);
             let mut found = catalog::find(&artist, &title).or_else(|| catalog::find(&title, &artist)).filter(|t| !t.album_id.is_empty());
@@ -5653,7 +5679,7 @@ impl App {
                     found = Some(on);
                 }
             }
-            let _ = tx.send(find_album_msg(&track, found));
+            let _ = tx.send(find_album_msg(&track, found, visit));
             ctx.request_repaint();
         });
     }
@@ -6232,7 +6258,7 @@ impl App {
                         d.answered(turn, found);
                     }
                 }
-                Msg::Go(nav) => self.go(ctx, nav),
+                Msg::Open(visit, nav) if still_wanted(visit, self.visit) => self.open(ctx, nav),
                 Msg::Leads(id, nav) if still_wanted(id, current) => self.go(ctx, nav),
                 Msg::Local(t) => self.local_changed(ctx, t),
                 Msg::Dropped(into, songs) => self.dropped(ctx, into, songs),
@@ -6855,11 +6881,12 @@ fn play_card_msg(c: &Card, found: Result<Vec<Track>, String>, from: Option<jump:
     }
 }
 
-/// Outcome message for `App::find_album`: opens the found album page on success,
-/// or reports a not-found toast on failure.
-fn find_album_msg(track: &Track, found: Option<Track>) -> Msg {
+/// Outcome message for `App::find_album`: opens the found album page on success (from
+/// the page it was asked on, in `visit`: see `Msg::Open`), or reports a not-found
+/// toast on failure.
+fn find_album_msg(track: &Track, found: Option<Track>, visit: u64) -> Msg {
     match found {
-        Some(t) => Msg::Go(Nav::Album(t.album_id)),
+        Some(t) => Msg::Open(visit, Nav::Album(t.album_id)),
         None => Msg::Toast(format!("No album was found for {}", track.name)),
     }
 }
@@ -7421,9 +7448,9 @@ mod soundcloud_late_tests {
         assert!(matches!(super::play_card_msg(&card, Ok(vec![]), None), Msg::Toast(s) if s == "Nothing to play in Ye Leaks"));
         assert!(matches!(super::play_card_msg(&card, Err("offline".into()), None), Msg::Toast(s) if s == "offline"));
 
-        // find_album_msg: success sends Go(Nav::Album) (no toast); miss sends genuine not-found toast.
-        assert!(matches!(super::find_album_msg(&song, Some(song.clone())), Msg::Go(super::Nav::Album(id)) if id == "alb-42"));
-        assert!(matches!(super::find_album_msg(&song, None), Msg::Toast(s) if s == "No album was found for Can U Be"));
+        // find_album_msg: success sends Open(visit, Nav::Album) (no toast); miss sends genuine not-found toast.
+        assert!(matches!(super::find_album_msg(&song, Some(song.clone()), 5), Msg::Open(5, super::Nav::Album(id)) if id == "alb-42"));
+        assert!(matches!(super::find_album_msg(&song, None, 5), Msg::Toast(s) if s == "No album was found for Can U Be"));
 
         // Guard against re-introducing the 3 removed noisy start toasts while keeping approved toasts.
         let main_src = include_str!("main.rs");
@@ -7642,5 +7669,97 @@ mod navigation_race_tests {
         let src = include_str!("main.rs");
         let code = &src[..src.find("mod turned_down_sign_in").unwrap()];
         assert!(code.contains("(self.growing, self.dry) = (false, false);"));
+    }
+}
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn keys(navs: &[Nav]) -> Vec<String> {
+        navs.iter()
+            .map(|n| match n {
+                Nav::Search(q) => format!("search {q}"),
+                Nav::YouTube(u) => u.clone(),
+                other => page_key(other).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn artist(id: &str, name: &str) -> Nav {
+        Nav::Artist(Card { id: id.into(), name: name.into(), ..Default::default() })
+    }
+
+    /// "Go to album" on an upload looks the album up in the background: once found it
+    /// is opened from the page it was asked on, which Back then returns to (it was
+    /// dropped, and Back from a search skipped to Home).
+    #[test]
+    fn an_album_found_for_a_song_is_opened_from_the_page_it_was_asked_on() {
+        let song = Track { uri: "youtube:dQw4w9WgXcQ".into(), name: "Song".into(), album_id: "al-1".into(), ..Default::default() };
+        let Msg::Open(asked_in, to) = find_album_msg(&song, Some(song.clone()), 4) else { panic!("an album found is opened") };
+        assert!(still_wanted(asked_in, 4));
+        let (mut back, mut forward) = (vec![Nav::Home], vec![Nav::Liked]);
+        let cur = Nav::Search("song".into());
+        leave_for(&mut back, &mut forward, Some(&cur), &to);
+        assert_eq!(keys(&back), ["home", "search song"]);
+        assert!(forward.is_empty(), "a click lets go of what was ahead");
+        // Found after the listener went elsewhere (each page gone to is a new visit):
+        // dropped, as a click on the stats page is (see `stats::still_wanted`).
+        assert!(!still_wanted(asked_in, 5));
+        // It is opened, not gone to in place, by the window; so is a party member's card.
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("mod turned_down_sign_in").unwrap()];
+        assert!(code.contains("Msg::Open(visit, nav) if still_wanted(visit, self.visit) => self.open(ctx, nav),"));
+        assert!(!code.contains("Msg::Go("));
+    }
+
+    /// A click on a party member's stats card opens the page it names from where the
+    /// listener was, kept for the back button.
+    #[test]
+    fn a_party_members_stats_card_opens_its_page_with_a_way_back() {
+        let views = include_str!("views.rs");
+        let code = &views[..views.find("#[cfg(test)]").unwrap()];
+        let at = code.find("crate::member_stats::show(ui.ctx(), &party)").expect("the member's card");
+        let then = &code[at..at + 200];
+        assert!(then.contains("self.open(ui.ctx(), nav);") && !then.contains("self.go("), "{then}");
+    }
+
+    /// Opening the page already open (an artist's own credit on their page, the Dig's
+    /// filter chips) is not a step in the history: Back leads where it led before.
+    #[test]
+    fn opening_the_page_already_open_is_no_step_in_the_history() {
+        let (mut back, mut forward) = (vec![Nav::Home], vec![Nav::Liked]);
+        let ye = artist("ar-1", "Ye");
+        // Their own name on their own page, as a song's credit gives it.
+        leave_for(&mut back, &mut forward, Some(&ye), &Nav::Artist(Card { id: "ar-1".into(), name: "Ye".into(), sub: "Artist".into(), ..Default::default() }));
+        assert_eq!((keys(&back), keys(&forward)), (vec!["home".to_owned()], vec!["liked".to_owned()]));
+        // The Dig drawn again for other filters, however often.
+        let dig = Nav::YouTube("crates:dig".into());
+        for _ in 0..3 {
+            leave_for(&mut back, &mut forward, Some(&dig), &dig.clone());
+        }
+        assert_eq!(back.len(), 1);
+        // Anywhere else is a step: the page left is kept, what was ahead let go of.
+        leave_for(&mut back, &mut forward, Some(&ye), &artist("ar-2", "Jay-Z"));
+        assert_eq!(keys(&back), ["home", "artist-ar-1"]);
+        assert!(forward.is_empty());
+        // (The first page of a run leaves none behind.)
+        let (mut back, mut forward) = (Vec::new(), Vec::new());
+        leave_for(&mut back, &mut forward, None, &Nav::Home);
+        assert!(back.is_empty());
+    }
+
+    #[test]
+    fn pages_are_the_same_by_what_they_are_of() {
+        let by_name = |name: &str| Nav::Artist(Card { name: name.into(), ..Default::default() });
+        assert!(same_page(&by_name("Ye"), &by_name("Ye")) && !same_page(&by_name("Ye"), &by_name("Jay-Z")));
+        assert!(!same_page(&artist("ar-1", "Ye"), &by_name("Ye")), "one known only by name may be another");
+        assert!(same_page(&Nav::Album("al-1".into()), &Nav::Album("al-1".into())) && !same_page(&Nav::Album("al-1".into()), &Nav::Album("al-2".into())));
+        assert!(same_page(&Nav::Search("a".into()), &Nav::Search("a".into())) && !same_page(&Nav::Search("a".into()), &Nav::Search("b".into())));
+        assert!(!same_page(&Nav::Search("al-1".into()), &Nav::Album("al-1".into())));
+        assert!(!same_page(&Nav::Playlist(Card { id: "x".into(), ..Default::default() }), &Nav::Artist(Card { id: "x".into(), ..Default::default() })));
+        let row = |title: &str, ids: &[&str]| Nav::Shelf(shelf(title, Kind::Album, ids.iter().map(|id| Card { id: (*id).into(), ..Default::default() }).collect()));
+        assert!(same_page(&row("Albums", &["a", "b"]), &row("Albums", &["a", "b"])));
+        assert!(!same_page(&row("Albums", &["a", "b"]), &row("Albums", &["a", "c"])) && !same_page(&row("Albums", &["a"]), &row("Singles", &["a"])));
+        assert!(same_page(&Nav::Home, &Nav::Home) && !same_page(&Nav::Home, &Nav::Stats));
     }
 }
