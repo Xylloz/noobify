@@ -365,6 +365,8 @@ enum Msg {
     Library(Kind, Vec<Card>),
     Recent(Vec<Track>),
     Page(u64, Page),
+    /// The artist a page opened by name alone turned out to be (see `promoted`).
+    Named(u64, Card),
     /// The next stretch of a page that grows (see `grows`), for the page it was asked from.
     Grew(u64, Vec<Track>, Option<String>),
     Tiles(u64, Vec<(Kind, Card)>),
@@ -1555,6 +1557,17 @@ pub(crate) fn artist_page(t: &Track) -> Nav {
     }
     let name = t.artists.split(", ").next().unwrap_or_default().to_owned();
     Nav::Artist(Card { id: t.artist_id.clone(), name, sub: "Artist".into(), ..Default::default() })
+}
+
+/// The page of an artist opened by name alone (`nav`, no id: a local file's, a Discogs
+/// record's, an upload's that names its artist), once its loader has `found` who that
+/// is: the same page, by their id. Until then it has nothing to follow, pin, keep or
+/// start a station from. None for any other page, which stays as it is.
+fn promoted(nav: &Nav, found: &Card) -> Option<Nav> {
+    match nav {
+        Nav::Artist(c) if c.id.is_empty() && !found.id.is_empty() => Some(Nav::Artist(Card { sub: "Artist".into(), ..found.clone() })),
+        _ => None,
+    }
 }
 
 /// The artist called `name` (only exactly that, letter case and accents aside): on
@@ -3556,6 +3569,10 @@ impl App {
     /// Follows an artist, or stops. Like the rest of the library this is kept here:
     /// nothing changes on Spotify, and one followed there is only hidden.
     fn follow(&mut self, artist: Card, on: bool) {
+        // (Nobody is followed by an empty id: see `library::follow`.)
+        if on && artist.id.is_empty() {
+            return;
+        }
         // An artist of several accounts: stopping stops following each one followed
         // (see `kinship`), whichever it was; following follows the one on screen.
         if !on {
@@ -3958,7 +3975,12 @@ impl App {
                 // A song from an upload knows its artist only by name: their page is
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
-                    Nav::Artist(c) if c.id.is_empty() => Nav::Artist(artist_named(&api, spotify, &c.name).ok_or(format!("No page was found for {}", c.name))?),
+                    Nav::Artist(c) if c.id.is_empty() => {
+                        let found = artist_named(&api, spotify, &c.name).ok_or(format!("No page was found for {}", c.name))?;
+                        // The page on screen is theirs by id from here on (see `promoted`).
+                        send(Msg::Named(id, found.clone()));
+                        Nav::Artist(found)
+                    }
                     nav => nav,
                 };
                 match nav {
@@ -5457,7 +5479,8 @@ impl App {
             Nav::Album(id) => (Kind::Album, own(id)),
             Nav::Playlist(c) => (Kind::Playlist, with_art(c)),
             Nav::Liked => (Kind::Liked, liked_card()),
-            Nav::Artist(c) => (Kind::Artist, with_art(c)),
+            // (Not one still known by name alone: there is no id to open it again by.)
+            Nav::Artist(c) if !c.id.is_empty() => (Kind::Artist, with_art(c)),
             Nav::Radio(c) => (Kind::Radio, with_art(c)),
             // (A release opened from a link is opened again by that link.)
             Nav::YouTube(url) if (page.label == "youtube" && page.keepable) || page.label == "album" => (Kind::YtList, own(url)),
@@ -6270,6 +6293,15 @@ impl App {
                 Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
                 Msg::Hero(id, hero) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).hero = Some(hero),
                 Msg::Kept(id, page) if id == current && self.loading => self.show_kept(ctx, page),
+                Msg::Named(id, found) if id == current => {
+                    if let Some(nav) = self.nav.as_ref().and_then(|nav| promoted(nav, &found)) {
+                        self.nav = Some(nav);
+                    }
+                    // One followed by name alone before this is followed by id now.
+                    if library::settle(&found) {
+                        library::settle_in(&mut self.artists, &found);
+                    }
+                }
                 Msg::Expect(id, total, note) if id == current => {
                     let page = self.fresh.as_mut().unwrap_or(&mut self.page);
                     (page.total, page.note) = (total, note);
@@ -7170,6 +7202,23 @@ mod artist_link_tests {
         assert!(matches!(artist_page(&song), Nav::Artist(a) if a.id == "abc" && a.name == "Odyssey"));
         let known = Track { artists: "Juice WRLD".into(), uploader: "Lyrical Lemonade".into(), ..upload };
         assert!(matches!(artist_page(&known), Nav::Artist(a) if a.id.is_empty() && a.name == "Juice WRLD"));
+    }
+
+    /// A page opened by an artist's name alone is theirs by id once the loader has
+    /// found them: kept, pinned, followed and highlighted as any artist's. Before
+    /// that it has no key; no other page is ever renamed by the answer.
+    #[test]
+    fn an_artist_opened_by_name_becomes_theirs_by_id_once_found() {
+        let named = Nav::Artist(Card { name: "juice wrld".into(), ..Default::default() });
+        assert!(page_key(&named).is_none() && !keeps(&named));
+        let found = Card { id: "4MCBfE4596Uoi2O4DtmEMz".into(), name: "Juice WRLD".into(), ..Default::default() };
+        let Some(Nav::Artist(c)) = super::promoted(&named, &found) else { panic!("the page takes the id found") };
+        assert_eq!((c.id.as_str(), c.name.as_str(), c.sub.as_str()), ("4MCBfE4596Uoi2O4DtmEMz", "Juice WRLD", "Artist"));
+        assert!(keeps(&Nav::Artist(c.clone())) && page_key(&Nav::Artist(c.clone())).as_deref() == Some("artist-4MCBfE4596Uoi2O4DtmEMz"));
+        // One with its id, another kind of page, or an answer with no id: left alone.
+        assert!(super::promoted(&Nav::Artist(c), &found).is_none());
+        assert!(super::promoted(&Nav::Channel(Card::default()), &found).is_none() && super::promoted(&Nav::Home, &found).is_none());
+        assert!(super::promoted(&named, &Card { name: "Juice WRLD".into(), ..Default::default() }).is_none());
     }
 
     /// A channel or SoundCloud profile followed is listed as an artist and opens its

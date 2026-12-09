@@ -2113,11 +2113,7 @@ impl App {
                             // A YouTube channel or SoundCloud profile is followed as an artist
                             // is, by its own link (once its page has said it), whoever put
                             // its uploads up.
-                            let followable = match &self.nav {
-                                Some(Nav::Artist(c)) => Some((c.id.clone(), "Artist")),
-                                Some(Nav::Channel(_)) if self.page.link.starts_with("https://") => Some((self.page.link.clone(), if self.page.link.contains("//soundcloud.com/") { "SoundCloud" } else { "YouTube channel" })),
-                                _ => None,
-                            };
+                            let followable = followable(self.nav.as_ref(), &self.page);
                             if let Some((id, sub)) = &followable {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
@@ -11154,6 +11150,35 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
         }
     }
     picked
+}
+
+/// Who the page's Follow, Artist radio and "Not the same artist" are about: (their id,
+/// what kind the library says they are). An artist by their id; a YouTube channel or
+/// SoundCloud profile by its own link, once its page has said it. None until there is
+/// an id to go by: an artist's page opened by name alone has none while it is being
+/// found (see `crate::promoted`), and acting on the empty one followed, split and
+/// tuned in to nobody.
+fn followable(nav: Option<&Nav>, page: &crate::Page) -> Option<(String, &'static str)> {
+    match nav? {
+        Nav::Artist(c) if !c.id.is_empty() => Some((c.id.clone(), "Artist")),
+        Nav::Channel(_) if page.link.starts_with("https://") => Some((page.link.clone(), if page.link.contains("//soundcloud.com/") { "SoundCloud" } else { "YouTube channel" })),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_artist_with_no_id_yet_has_no_follow_radio_or_split() {
+    let page = crate::Page::default();
+    let named = Nav::Artist(Card { name: "Juice WRLD".into(), ..Default::default() });
+    assert!(followable(Some(&named), &page).is_none());
+    let found = Card { id: "abc".into(), name: "Juice WRLD".into(), ..Default::default() };
+    assert_eq!(followable(Some(&Nav::Artist(found)), &page), Some(("abc".into(), "Artist")));
+    // A channel: by its link, once its page has said it.
+    let channel = Nav::Channel(Card { id: "youtube:abcdefghijk".into(), ..Default::default() });
+    assert!(followable(Some(&channel), &page).is_none());
+    let page = crate::Page { link: "https://soundcloud.com/flume".into(), ..Default::default() };
+    assert_eq!(followable(Some(&channel), &page), Some(("https://soundcloud.com/flume".into(), "SoundCloud")));
 }
 
 /// Whether a page's songs are shared as a list (its Share): a playlist (the listener's,

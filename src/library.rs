@@ -232,12 +232,56 @@ pub fn follows(id: &str) -> bool {
 /// the catalogue's, or a YouTube channel or SoundCloud profile (by its link). Kept in
 /// library.json only; nothing is sent anywhere.
 pub fn follow(artist: &Card, on: bool) {
+    // An artist known only by name has no id yet (their page finds it, see
+    // `Msg::Named`): following one would keep an entry that stands for nobody, and
+    // the next such follow would take its place. (Stopping is still let through:
+    // that is how an entry an older version kept this way is taken out by hand.)
+    if on && artist.id.is_empty() {
+        return;
+    }
     change(|own| {
         own.artists.retain(|a| a.id != artist.id);
         if on {
             own.artists.insert(0, Card { added: crate::now_secs(), ..artist.clone() });
         }
     });
+}
+
+/// An artist followed while their page had no id (an older version kept them with an
+/// empty one, by name only) is given the id their page has now found, see
+/// `settle_in`. Nothing is taken out of the library unless the same artist is in it
+/// by that id already. Whether anything changed.
+pub fn settle(found: &Card) -> bool {
+    OWN.edit_if(|own| {
+        let changed = settle_in(&mut own.artists, found);
+        (changed, changed)
+    })
+    .unwrap_or(false)
+}
+
+/// In `list`, the entry with no id and `found`'s name (letter case and punctuation aside)
+/// becomes `found`'s: its id, and its picture if it had none; when it was added
+/// stays. If `found` is in the list by its id already, the entry with no id is the
+/// same artist twice, and only then goes. Entries of other names are left as they are.
+pub fn settle_in(list: &mut Vec<Card>, found: &Card) -> bool {
+    let name = crate::lyrics::norm(&found.name);
+    let nameless = |a: &Card| a.id.is_empty() && crate::lyrics::norm(&a.name) == name;
+    if found.id.is_empty() || name.is_empty() || !list.iter().any(nameless) {
+        return false;
+    }
+    let mut there = list.iter().any(|a| a.id == found.id);
+    list.retain_mut(|a| {
+        if !nameless(a) {
+            return true;
+        }
+        if std::mem::replace(&mut there, true) {
+            return false;
+        }
+        a.id = found.id.clone();
+        a.art = a.art.take().or_else(|| found.art.clone());
+        true
+    });
+    true
 }
 
 /// Makes a playlist, empty for now. Its id is the time in ms, or the first one after
@@ -410,6 +454,48 @@ pub fn set_unliked(uri: &str, on: bool) {
 
 #[cfg(test)]
 mod tests {
+    /// Following an artist whose page has no id yet keeps nothing, and so never takes
+    /// another's place: two followed by name only used to share the empty id, the
+    /// second silently deleting the first.
+    #[test]
+    fn following_an_artist_with_no_id_keeps_nothing_and_deletes_nobody() {
+        use crate::api::Card;
+        crate::store::test_profile();
+        let known = Card { id: "followtest0000000000001".into(), name: "Known".into(), ..Default::default() };
+        super::follow(&known, true);
+        let before = super::artists(&[]).len();
+        super::follow(&Card { name: "First By Name".into(), ..Default::default() }, true);
+        super::follow(&Card { name: "Second By Name".into(), ..Default::default() }, true);
+        let after = super::artists(&[]);
+        assert!(super::follows(&known.id) && !super::follows(""));
+        assert_eq!(after.iter().filter(|a| a.id.is_empty()).count(), 0);
+        assert_eq!(after.len(), before);
+        super::follow(&known, false);
+    }
+
+    /// An entry an older version kept with an empty id is never dropped on its own: it
+    /// takes the id its page finds, and goes only when that artist is followed already.
+    #[test]
+    fn an_artist_kept_with_no_id_takes_the_id_their_page_finds() {
+        use crate::api::Card;
+        let card = |id: &str, name: &str| Card { id: id.into(), name: name.into(), added: 7, ..Default::default() };
+        let found = Card { id: "abc".into(), name: "Sigur Ros".into(), art: Some("art".into()), ..Default::default() };
+        // Repaired in place: same row, same time added, now with an id and a picture.
+        let mut list = vec![card("x", "Other"), card("", "SIGUR  R.O.S"), card("y", "Last")];
+        assert!(super::settle_in(&mut list, &found));
+        assert_eq!(list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["x", "abc", "y"]);
+        assert_eq!((list[1].name.as_str(), list[1].added, list[1].art.as_deref()), ("SIGUR  R.O.S", 7, Some("art")));
+        // Followed by its id already: the nameless twin goes, nobody else.
+        let mut list = vec![card("", "sigur ros"), card("abc", "Sigur Ros"), card("y", "Last")];
+        assert!(super::settle_in(&mut list, &found));
+        assert_eq!(list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["abc", "y"]);
+        // Another name, or nothing found: untouched.
+        let mut list = vec![card("", "Somebody Else"), card("y", "Last")];
+        assert!(!super::settle_in(&mut list, &found) && !super::settle_in(&mut list, &card("", "Somebody Else")));
+        assert_eq!(list.len(), 2);
+        assert!(list[0].id.is_empty());
+    }
+
     /// While the library can't be read (an antivirus scan holding it), no cover is
     /// deleted: its playlists' own pictures stay. Once it reads, unused ones go.
     #[test]
