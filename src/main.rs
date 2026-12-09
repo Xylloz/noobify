@@ -1244,7 +1244,6 @@ fn main() -> eframe::Result {
     player::set_crossfade_mode(settings.crossfade_mode);
     player::set_flow_shuffle(settings.flow_shuffle);
     output::choose_device(&settings.output_device);
-    youtube::keep_current();
     crate::pool::spawn(|| {
         youtube::prune_kept();
         // Lyrics of songs not played in six months (each read marks its file used).
@@ -3022,6 +3021,8 @@ impl App {
                 limits::pretend_from_args();
                 limits::start();
                 net::start(config::load().work_offline);
+                // (Only now: it asks GitHub, which a start working offline must not.)
+                youtube::keep_current();
                 lastfm::start();
                 // Songs imported by name alone are looked up, gently (see `resolve`).
                 resolve::start();

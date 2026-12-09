@@ -82,45 +82,123 @@ fn kept_tools() -> std::path::PathBuf {
     config::dir().join("tools")
 }
 
-/// The yt-dlp in `kept`, put there from `came` (the one noobify came with) when there
-/// is none yet, or when `came` is the newer (a newer noobify brought a newer one than
-/// the one kept, which had not managed to update itself). Written as its bytes alone,
-/// as its owner's to run: none of what the system noted about the app it came in comes
-/// along. `None` when it can't be put there.
-fn kept_ytdlp(came: &std::path::Path, kept: &std::path::Path) -> Option<std::path::PathBuf> {
+/// The file beside the yt-dlp kept in `kept_tools` that says it is the newer: which
+/// yt-dlp noobify came with when that was found out, and which one is kept (`mark`).
+const KEPT_NEWER: &str = "yt-dlp.newer";
+
+/// Which file this is, to tell whether it has been changed since: its size and when it
+/// was written. (Compared for being the same, never for which is later: a yt-dlp that
+/// came with a newer noobify may well have been written earlier than the one kept.)
+fn mark(file: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(file).ok()?;
+    let at = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{} {}", meta.len(), at.as_nanos()))
+}
+
+/// What `KEPT_NEWER` says while the kept yt-dlp `to` is known to be newer than `came`.
+fn newer_note(came: &std::path::Path, to: &std::path::Path) -> Option<String> {
+    Some(format!("{}\n{}\n", mark(came)?, mark(to)?))
+}
+
+/// Whether the yt-dlp kept in `kept` is the one to use, rather than `came` (the one
+/// noobify came with): it can be started, and it was found to be a newer yt-dlp than
+/// this very `came` (by what each says its version is, see `settle_kept` and
+/// `refreshed`). One kept from before a newer noobify brought another `came` is not,
+/// until it is looked at again: it used to be, for good, whenever its file was the
+/// later written, which a copy made today always is. With no `came` left at all, the
+/// kept one is all there is.
+fn kept_is_newer(came: &std::path::Path, kept: &std::path::Path) -> bool {
     let to = kept.join(exe_name("yt-dlp"));
-    let changed = |file: &std::path::Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
-    let Some(came_at) = changed(came) else { return to.is_file().then_some(to) };
-    if changed(&to).is_some_and(|kept_at| kept_at >= came_at) {
-        return Some(to);
+    if !runnable(&to) {
+        return false;
     }
-    let put = || -> std::io::Result<()> {
-        let bytes = std::fs::read(came)?;
-        std::fs::create_dir_all(kept)?;
-        let temp = kept.join(format!("{}.{}.tmp", exe_name("yt-dlp"), std::process::id()));
-        std::fs::write(&temp, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
-        }
-        std::fs::rename(&temp, &to).inspect_err(|_| drop(std::fs::remove_file(&temp)))
-    };
-    match put() {
-        Ok(()) => Some(to),
-        Err(e) => {
-            crate::trace(&format!("tools: yt-dlp could not be put in {} ({e})", kept.display()));
-            to.is_file().then_some(to)
+    if !came.exists() {
+        return true;
+    }
+    newer_note(came, &to).is_some_and(|note| std::fs::read_to_string(kept.join(KEPT_NEWER)).is_ok_and(|said| said == note))
+}
+
+/// What a yt-dlp says its version is ("2026.03.17", a nightly's "2026.03.17.232108"),
+/// as numbers to compare.
+fn version(said: &str) -> Option<Vec<u32>> {
+    let parts: Option<Vec<u32>> = said.trim().split('.').map(|part| part.parse().ok()).collect();
+    parts.filter(|parts| parts.len() >= 3)
+}
+
+/// Asks the yt-dlp at `exe` its version: it is started, and asks no one.
+fn version_of(exe: &std::path::Path) -> Option<Vec<u32>> {
+    let out = crate::procs::output_within(dressed(Command::new(exe)).arg("--version"), Duration::from_secs(60)).ok()?;
+    out.status.success().then(|| version(&String::from_utf8_lossy(&out.stdout))).flatten()
+}
+
+/// Looks at a kept yt-dlp nothing is known of (`kept_is_newer` does not hold: a newer
+/// noobify brought another `came`, or it was kept by a noobify from before this):
+/// newer than `came` by what both say (`version_of`), it is the one used from here on;
+/// otherwise it goes, and `came` is used. Asks no one, so it is done offline too.
+fn settle_kept(came: &std::path::Path, kept: &std::path::Path, version_of: &dyn Fn(&std::path::Path) -> Option<Vec<u32>>) {
+    let to = kept.join(exe_name("yt-dlp"));
+    if !to.exists() || !came.exists() || kept_is_newer(came, kept) {
+        return;
+    }
+    let newer = runnable(&to) && version_of(&to).zip(version_of(came)).is_some_and(|(kept, came)| kept > came);
+    crate::trace(&format!("tools: the yt-dlp kept in {} is {} the one noobify came with", kept.display(), if newer { "newer than" } else { "no newer than" }));
+    match newer_note(came, &to).filter(|_| newer) {
+        Some(note) => drop(crate::config::save(kept.join(KEPT_NEWER), note)),
+        None => {
+            let _ = std::fs::remove_file(kept.join(KEPT_NEWER));
+            let _ = std::fs::remove_file(&to);
         }
     }
 }
 
+/// `from`'s bytes as the file `to`, its owner's to run: none of what the system noted
+/// about the app it came in comes along.
+fn put(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(from)?;
+    std::fs::write(to, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Brings the yt-dlp noobify keeps for itself up to date, where the one it came with
+/// (`came`) can't be changed: a copy of the one in use is made aside (`kept`/new),
+/// `update` has that copy update itself, and only once it has, and says it is newer
+/// than `came`, does it take the kept one's place. (It was copied into place first,
+/// before anything was known to have worked.) Whether `update` managed.
+fn refreshed(came: &std::path::Path, kept: &std::path::Path, version_of: &dyn Fn(&std::path::Path) -> Option<Vec<u32>>, update: &dyn Fn(&std::path::Path) -> bool) -> std::io::Result<bool> {
+    let to = kept.join(exe_name("yt-dlp"));
+    let aside = kept.join("new");
+    let _ = std::fs::remove_dir_all(&aside);
+    let done = (|| {
+        std::fs::create_dir_all(&aside)?;
+        let staged = aside.join(exe_name("yt-dlp"));
+        put(if kept_is_newer(came, kept) { &to } else { came }, &staged)?;
+        if !update(&staged) {
+            return Ok(false);
+        }
+        if runnable(&staged) && version_of(&staged).zip(version_of(came)).is_some_and(|(new, came)| new > came) {
+            // (The note first gone: between the two steps nothing says a file it does
+            // not describe is the newer.)
+            let _ = std::fs::remove_file(kept.join(KEPT_NEWER));
+            std::fs::rename(&staged, &to)?;
+            crate::config::save(kept.join(KEPT_NEWER), newer_note(came, &to).unwrap_or_default())?;
+        }
+        Ok(true)
+    })();
+    let _ = std::fs::remove_dir_all(&aside);
+    done
+}
+
 /// The folders noobify's own tools are in, the first looked in first: the yt-dlp it
-/// keeps current itself (when the one it came with is `fixed`, and one is kept), then
-/// the folder it came with.
+/// keeps current itself (when the one it came with is `fixed`, and the kept one is the
+/// newer: `kept_is_newer`), then the folder it came with.
 fn own_dirs() -> Vec<std::path::PathBuf> {
     let Some(own) = own_tools() else { return Vec::new() };
-    let kept = Some(kept_tools()).filter(|kept| fixed(&own) && runnable(&kept.join(exe_name("yt-dlp"))));
+    let kept = Some(kept_tools()).filter(|kept| fixed(&own) && kept_is_newer(&own.join(exe_name("yt-dlp")), kept));
     kept.into_iter().chain([own]).collect()
 }
 
@@ -177,42 +255,64 @@ fn exe_name(name: &str) -> String {
 /// Keeps the yt-dlp that came with noobify current: YouTube changes often, and a copy
 /// a few weeks old stops working. Asked at most every three days, in the background.
 /// A copy the user installed themselves (winget, PATH) is theirs to update.
+/// Called once `net` knows whether noobify works offline (see `net::start`): before,
+/// it asked GitHub on a start that was to stay off the internet.
 pub fn keep_current() {
-    // (Not in a test run, nor offline: it would ask GitHub, and a test asks no one.)
-    if crate::net::sealed() || !crate::net::up() || crate::offscreen() {
+    // (Not in a test run: it would start yt-dlp, and ask GitHub; a test asks no one.)
+    if crate::net::sealed() || crate::offscreen() {
         return;
     }
-    let Some(own) = own_tools().map(|d| (fixed(&d), d.join(exe_name("yt-dlp")))).filter(|(_, exe)| if cfg!(unix) { runnable(exe) } else { exe.exists() }) else { return };
-    // (Not where it came when that can't be changed: inside a macOS app, writing breaks
-    // the seal the app was signed with. There a copy in the settings folder is the one
-    // kept current, and the one used.)
-    let own = match own {
-        (true, came) => match kept_ytdlp(&came, &kept_tools()) {
-            Some(kept) => kept,
-            None => return,
-        },
-        (false, came) => came,
-    };
+    let Some((fixed, came)) = own_tools().map(|d| (fixed(&d), d.join(exe_name("yt-dlp")))).filter(|(_, exe)| if cfg!(unix) { runnable(exe) } else { exe.exists() }) else { return };
     let stamp = config::dir().join("tools-checked");
     let recent = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3 * 86_400));
-    if recent {
+    // (Where it came can be changed, there is nothing to do but ask; offline, nothing.)
+    if !fixed && (recent || !crate::net::up()) {
         return;
     }
     crate::pool::spawn(move || {
-        let mut cmd = tool("yt-dlp");
+        // (Not where it came when that can't be changed: inside a macOS app, writing
+        // breaks the seal the app was signed with. There a copy in the settings folder
+        // is the one kept current, and the one used while it is the newer: which is
+        // looked at first, offline too, since a newer noobify may have brought a newer
+        // one than the one kept.)
+        if fixed {
+            settle_kept(&came, &kept_tools(), &version_of);
+        }
+        if recent || !crate::net::up() {
+            return;
+        }
         // Within a limit, generous for a slow connection: an update that hangs (a
         // download that stopped sending) is ended rather than left holding yt-dlp for
         // the session. yt-dlp swaps itself for the new copy only once that is whole.
-        let done = crate::procs::output_within(cmd.args(["-U", "--no-warnings"]), Duration::from_secs(300));
-        match done {
+        let update = |mut cmd: Command, exe: &std::path::Path| match crate::procs::output_within(cmd.args(["-U", "--no-warnings"]), Duration::from_secs(300)) {
             Ok(out) if out.status.success() => {
-                let _ = crate::config::save(&stamp, b"");
                 crate::trace(&format!("tools: {}", String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default()));
+                true
             }
             // Left for the next start: no connection, or the file was in use.
-            Ok(out) => crate::trace(&format!("tools: yt-dlp could not update itself: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default())),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => crate::trace(&format!("tools: yt-dlp's update was stopped: it {e}")),
-            Err(e) => crate::trace(&format!("tools: {} did not start: {e}", own.display())),
+            Ok(out) => {
+                crate::trace(&format!("tools: yt-dlp could not update itself: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()));
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                crate::trace(&format!("tools: yt-dlp's update was stopped: it {e}"));
+                false
+            }
+            Err(e) => {
+                crate::trace(&format!("tools: {} did not start: {e}", exe.display()));
+                false
+            }
+        };
+        let done = if fixed {
+            refreshed(&came, &kept_tools(), &version_of, &|staged| update(dressed(Command::new(staged)), staged)).unwrap_or_else(|e| {
+                crate::trace(&format!("tools: yt-dlp could not be kept in {} ({e})", kept_tools().display()));
+                false
+            })
+        } else {
+            update(tool("yt-dlp"), &came)
+        };
+        if done {
+            let _ = crate::config::save(&stamp, b"");
         }
     });
 }
@@ -239,6 +339,11 @@ pub fn tool(name: &str) -> Command {
             c.env("PATH", joined);
         }
     }
+    dressed(c)
+}
+
+/// A helper as noobify starts them all: nothing to read, no window of its own.
+fn dressed(mut c: Command) -> Command {
     c.stdin(Stdio::null());
     #[cfg(windows)]
     {
@@ -6513,8 +6618,10 @@ mod tests {
     }
 
     /// Where the yt-dlp noobify came with can't be changed, one of its own is kept: put
-    /// there when there is none, left alone once it is the newer (it updated itself),
-    /// and replaced when a newer noobify brings a newer one.
+    /// there only once it has updated itself (never before, as a copy of the one it
+    /// came with), used while it is the newer of the two by what each says its version
+    /// is, and never again once a newer noobify brings a newer one, whichever of the
+    /// two files was written later.
     #[test]
     fn a_yt_dlp_of_its_own_is_kept_where_the_one_it_came_with_is_fixed() {
         let dir = crate::store::test_run().join("kept-yt-dlp");
@@ -6522,32 +6629,120 @@ mod tests {
         let (came_dir, kept) = (dir.join("came"), dir.join("settings").join("tools"));
         std::fs::create_dir_all(&came_dir).unwrap();
         let came = came_dir.join(super::exe_name("yt-dlp"));
+        let to = kept.join(super::exe_name("yt-dlp"));
         let at = |file: &std::path::Path, secs: u64| std::fs::File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
-        std::fs::write(&came, b"came with noobify").unwrap();
+        // (A test starts no yt-dlp: each stand-in holds the version it would say.)
+        let version_of = |exe: &std::path::Path| super::version(&std::fs::read_to_string(exe).ok()?);
+        let updates_to = |version: &'static str| move |staged: &std::path::Path| std::fs::write(staged, version).is_ok();
+        let fails = |staged: &std::path::Path| {
+            assert_eq!(std::fs::read_to_string(staged).unwrap(), "2026.01.01", "a copy of the one in use is what updates itself");
+            false
+        };
+        std::fs::write(&came, "2026.01.01").unwrap();
         at(&came, 1_000_000);
-        let to = super::kept_ytdlp(&came, &kept).expect("put there");
-        assert_eq!((to.parent(), std::fs::read(&to).unwrap().as_slice()), (Some(kept.as_path()), b"came with noobify".as_slice()));
+
+        // The update did not go through (offline, GitHub away): nothing is kept, and
+        // the one it came with is still the one used. (A copy was put in place first,
+        // written today, and took the place of every yt-dlp a later noobify brought.)
+        assert!(!super::refreshed(&came, &kept, &version_of, &fails).unwrap());
+        assert!(!to.exists() && !super::kept_is_newer(&came, &kept));
+        assert!(std::fs::read_dir(&kept).unwrap().next().is_none(), "nothing is left of the attempt");
+        // Nothing newer to be had: the same.
+        assert!(super::refreshed(&came, &kept, &version_of, &updates_to("2026.01.01")).unwrap());
+        assert!(!to.exists() && !super::kept_is_newer(&came, &kept));
+
+        // It updated itself: now it is kept, as its owner's to run, and is the one used.
+        assert!(super::refreshed(&came, &kept, &version_of, &updates_to("2026.02.02")).unwrap());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "2026.02.02");
+        assert!(super::kept_is_newer(&came, &kept));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o755);
         }
-        // It updated itself since: the one that came is the older, and changes nothing.
-        std::fs::write(&to, b"updated itself").unwrap();
-        at(&to, 2_000_000);
-        assert_eq!(super::kept_ytdlp(&came, &kept), Some(to.clone()));
-        assert_eq!(std::fs::read(&to).unwrap(), b"updated itself");
-        // A newer noobify brought a newer one.
-        std::fs::write(&came, b"came with a newer noobify").unwrap();
+        // The next update starts from the kept one, and one that fails leaves it be.
+        let fails_from_kept = |staged: &std::path::Path| std::fs::read_to_string(staged).unwrap() != "2026.02.02";
+        assert!(!super::refreshed(&came, &kept, &version_of, &fails_from_kept).unwrap());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "2026.02.02");
+        assert!(super::kept_is_newer(&came, &kept));
+        super::settle_kept(&came, &kept, &|_| panic!("known to be the newer: neither is asked again"));
+
+        // A newer noobify brought a newer one, in a file written long before the kept
+        // one was: the kept one is not used from that moment (before anything is asked
+        // of either, so offline too), and goes once the two are compared.
+        std::fs::write(&came, "2026.03.03").unwrap();
+        at(&came, 500_000);
+        assert!(std::fs::metadata(&to).unwrap().modified().unwrap() > std::fs::metadata(&came).unwrap().modified().unwrap());
+        assert!(!super::kept_is_newer(&came, &kept));
+        super::settle_kept(&came, &kept, &version_of);
+        assert!(!to.exists() && !kept.join(super::KEPT_NEWER).exists() && !super::kept_is_newer(&came, &kept));
+
+        // A newer noobify brought one that is still older than the kept one (which had
+        // updated itself further): the kept one is used again once the two are compared.
+        assert!(super::refreshed(&came, &kept, &version_of, &updates_to("2026.05.05.123456")).unwrap());
+        std::fs::write(&came, "2026.04.04").unwrap();
         at(&came, 3_000_000);
-        assert_eq!(super::kept_ytdlp(&came, &kept), Some(to.clone()));
-        assert_eq!(std::fs::read(&to).unwrap(), b"came with a newer noobify");
+        assert!(!super::kept_is_newer(&came, &kept));
+        super::settle_kept(&came, &kept, &version_of);
+        assert!(super::kept_is_newer(&came, &kept));
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "2026.05.05.123456");
+
+        // One kept by a noobify from before this (a copy of the one it came with,
+        // nothing said of it): not used, and gone once compared, being no newer.
+        std::fs::remove_file(kept.join(super::KEPT_NEWER)).unwrap();
+        std::fs::write(&to, "2026.04.04").unwrap();
+        assert!(!super::kept_is_newer(&came, &kept));
+        super::settle_kept(&came, &kept, &version_of);
+        assert!(!to.exists());
+        // Nor one that won't say what it is.
+        std::fs::write(&to, "not a version").unwrap();
+        super::settle_kept(&came, &kept, &version_of);
+        assert!(!to.exists());
+
+        // Kept and newer, but no longer marked as a program: not used.
+        assert!(super::refreshed(&came, &kept, &version_of, &updates_to("2026.06.06")).unwrap());
+        assert!(super::kept_is_newer(&came, &kept));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!super::kept_is_newer(&came, &kept));
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(super::kept_is_newer(&came, &kept));
+        }
         // The one it came with gone: the one kept is still there to use.
         std::fs::remove_file(&came).unwrap();
-        assert_eq!(super::kept_ytdlp(&came, &kept), Some(to));
+        assert!(super::kept_is_newer(&came, &kept));
+        super::settle_kept(&came, &kept, &version_of);
+        assert!(to.exists());
         // A folder this account can write to is not fixed (its yt-dlp updates where it is).
         assert!(!super::fixed(&came_dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What yt-dlp says its version is, compared as numbers: a nightly is newer than
+    /// the release of its day, and anything else it might say is no version.
+    #[test]
+    fn a_yt_dlp_version_is_compared_as_numbers() {
+        let v = |said: &str| super::version(said);
+        assert_eq!(v("2026.03.17\n"), Some(vec![2026, 3, 17]));
+        assert!(v("2026.10.01") > v("2026.9.30") && v("2026.03.17.232108") > v("2026.03.17") && v("2027.01.01") > v("2026.12.31.999999"));
+        for said in ["", "yt-dlp", "2026.03", "2026.03.x", "Usage: yt-dlp [OPTIONS] URL"] {
+            assert_eq!(v(said), None, "{said}");
+        }
+    }
+
+    /// noobify's own yt-dlp is brought up to date only once `net` has been told whether
+    /// this start works offline: asked before, it went to GitHub on a start that was to
+    /// stay off the internet.
+    #[test]
+    fn yt_dlp_is_kept_current_only_once_working_offline_is_known() {
+        let main = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("main.rs")).unwrap();
+        let (asked, told) = (concat!("youtube::keep_", "current();"), concat!("net::start(config::load().work_", "offline);"));
+        assert_eq!((main.matches(asked).count(), main.matches(told).count()), (1, 1));
+        assert!(main.find(told) < main.find(asked), "main.rs keeps yt-dlp current before net::start");
+        let told_at = main.find(told).unwrap();
+        assert!(main[told_at..main.find(asked).unwrap()].lines().count() <= 3, "and right after it, in the same place");
     }
 
     /// A file of a tool's name that is not marked as a program (0644) is not the tool:
