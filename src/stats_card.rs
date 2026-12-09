@@ -248,7 +248,7 @@ fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
                 text_in(ui, words, &a.name, 12.5, p.text);
             }
             if resp.clicked() {
-                did = Some(Did::Go(Nav::Search(a.name.clone())));
+                did = Some(Did::Go(artist_nav(&a.name)));
             }
         }
         ui.add_space(4.0);
@@ -290,6 +290,18 @@ fn rank(ui: &Ui, at: egui::Pos2, i: usize) {
     let p = pal();
     ui.painter().circle_filled(at, 9.5, p.bg.gamma_multiply(0.92));
     ui.painter().text(at, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::monospace(10.5), p.text);
+}
+
+/// Where an artist on a card leads: their own page, found by name (the card has no id
+/// for them; see `crate::promoted`), not a search for the name.
+fn artist_nav(name: &str) -> Nav {
+    Nav::Artist(crate::api::Card { name: name.to_owned(), sub: "Artist".into(), ..Default::default() })
+}
+
+#[cfg(test)]
+#[test]
+fn an_artist_on_a_stats_card_opens_their_page_by_name() {
+    assert!(matches!(artist_nav("Tyler, The Creator"), Nav::Artist(c) if c.id.is_empty() && c.name == "Tyler, The Creator" && c.sub == "Artist"));
 }
 
 /// One row: its place (`rank`), a cover `side` high, the name and who it is by. True

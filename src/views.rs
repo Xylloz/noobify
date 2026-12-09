@@ -9291,7 +9291,7 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
     const H: f32 = 48.0;
     let mut act = None;
     let width = ui.available_width();
-    for t in songs {
+    for (i, t) in songs.iter().enumerate() {
         let (rect, resp) = ui.allocate_exact_size(vec2(width, H), Sense::click());
         let rect = snap(ui, rect);
         if !ui.is_rect_visible(rect) {
@@ -9312,7 +9312,11 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         let current = playing == Some(t.uri.as_str());
         let mid = rect.center().y;
         text_in(ui, Rect::from_min_max(pos2(left, rect.top() + 6.0), pos2((rect.right() - right).max(left), mid + 1.0)), &t.name, 14.0, if current { p.accent } else { p.text });
-        text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2((rect.right() - right).max(left), rect.bottom() - 4.0)), &t.artists, 12.0, p.dim);
+        // The artists are links to their pages, as in any list of songs. (Its own run
+        // of row numbers, apart from a list's on the same page.)
+        if let Some(nav) = credit_links(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2((rect.right() - right).max(left), rect.bottom() - 4.0)), t, 12.0, usize::MAX / 2 + i) {
+            act = Some(Act::Open(nav));
+        }
         ui.painter().text(pos2(rect.right() - 56.0, mid), Align2::RIGHT_CENTER, place, FontId::proportional(11.0), colour);
         if t.duration_ms > 0 {
             let secs = t.duration_ms / 1000;
@@ -9331,6 +9335,39 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
     }
     act
+}
+
+/// In a search's top songs the artist's name is a link to their page, where it was
+/// plain text and a click on it played the song; the rest of the row still plays it.
+#[cfg(test)]
+#[test]
+fn a_top_songs_artist_is_a_link_and_the_rest_of_its_row_plays_it() {
+    let song = Track { uri: "spotify:track:x".into(), name: "Passionfruit".into(), artists: "Drake".into(), artist_id: "3TVXtAsR1Inumwj472S9r4".into(), credits: vec![("Drake".into(), "3TVXtAsR1Inumwj472S9r4".into())], ..Default::default() };
+    let clicked = |dx: f32, dy: f32| {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let (mut top, mut did) = (pos2(0.0, 0.0), None);
+        for frame in 0..5 {
+            let at = top + vec2(dx, dy);
+            let events = match frame {
+                1 => vec![egui::Event::PointerMoved(at)],
+                2 | 3 => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: frame == 2, modifiers: Default::default() }],
+                _ => vec![],
+            };
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 400.0))), time: Some(frame as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                top = ui.cursor().min;
+                did = top_song_rows(ui, std::slice::from_ref(&song), None, &|_| false, &[]).or(did.take());
+            });
+            out.textures_delta.clear();
+        }
+        did
+    };
+    // On the artist's name (the lower line, just right of the cover): their page.
+    assert!(matches!(clicked(60.0, 34.0), Some(Act::Open(Nav::Artist(c))) if c.id == "3TVXtAsR1Inumwj472S9r4"));
+    // On the title, or past the name's end: the song plays, as before.
+    assert!(matches!(clicked(60.0, 14.0), Some(Act::PlaySongs(songs, 0)) if songs.len() == 1));
+    assert!(matches!(clicked(400.0, 34.0), Some(Act::PlaySongs(..))));
 }
 
 /// Songs as cards, a row (or rows) of them, each saying where it is from. A click plays
