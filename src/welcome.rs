@@ -191,7 +191,7 @@ fn way(ui: &mut Ui, w: &Way, small: bool, waiting: bool) -> (bool, bool) {
         egui::Spinner::new().size(18.0).color(p.accent).paint_at(ui, Rect::from_center_size(icon.center(), vec2(18.0, 18.0)));
         ui.ctx().request_repaint();
     } else {
-        let (fill, ink) = if w.first { (p.accent, Color32::WHITE) } else { (p.text.gamma_multiply(0.07), if w.soft { p.accent2 } else { p.text }) };
+        let (fill, ink) = if w.first { (p.accent, p.on_accent()) } else { (p.text.gamma_multiply(0.07), if w.soft { p.accent2 } else { p.text }) };
         painter.rect_filled(icon, 9.0, fade(fill));
         painter.text(icon.center(), egui::Align2::CENTER_CENTER, w.icon, font(18.0), fade(ink));
     }
@@ -455,7 +455,7 @@ impl App {
                 let boxed = Rect::from_center_size(pos2(rect.right() - 12.0 - 10.0, rect.center().y), vec2(20.0, 20.0));
                 if pick.on {
                     painter.rect_filled(boxed, 6.0, p.accent);
-                    painter.text(boxed.center(), egui::Align2::CENTER_CENTER, CHECK, font(11.0), Color32::WHITE);
+                    painter.text(boxed.center(), egui::Align2::CENTER_CENTER, CHECK, font(11.0), p.on_accent());
                 } else {
                     painter.rect_stroke(boxed, 6.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
                 }
@@ -509,7 +509,7 @@ impl App {
             ui.spacing_mut().item_spacing.x = 10.0;
             let later = egui::Button::new(RichText::new("Later").font(font(15.0)).color(p.text)).fill(p.hover).corner_radius(10.0).min_size(vec2(80.0, 42.0));
             let start_w = ui.available_width() - 80.0 - 10.0;
-            if ui.add(egui::Button::new(RichText::new("Start listening").font(font(15.0)).color(Color32::WHITE)).fill(p.accent).corner_radius(10.0).min_size(vec2(start_w, 42.0))).clicked() {
+            if ui.add(egui::Button::new(RichText::new("Start listening").font(font(15.0)).color(p.on_accent())).fill(p.accent).corner_radius(10.0).min_size(vec2(start_w, 42.0))).clicked() {
                 go = Some(true);
             }
             if ui.add(later).clicked() {

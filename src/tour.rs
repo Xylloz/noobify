@@ -441,7 +441,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let button = |words: &str, fill: Color32, ink: Color32| egui::Button::new(RichText::new(words).size(13.5).color(ink)).fill(fill).corner_radius(8.0).min_size(vec2(84.0, 30.0));
-                if ui.add(button(if last { "Start listening" } else { "Next" }, p.accent, Color32::WHITE)).clicked() {
+                if ui.add(button(if last { "Start listening" } else { "Next" }, p.accent, p.on_accent())).clicked() {
                     moved = Some(Move::Next);
                 }
                 if tour.at > 0 && ui.add(button("Back", p.hover, p.text)).clicked() {

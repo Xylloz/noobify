@@ -431,6 +431,24 @@ impl Palette {
     }
 }
 
+/// The least contrast words keep with what they are on, and the least a mark keeps
+/// (a dot, an icon, the edge of a control), as WCAG counts it.
+pub const TEXT_CONTRAST: f32 = 4.5;
+pub const MARK_CONTRAST: f32 = 3.0;
+
+impl Palette {
+    /// What is drawn on a fill of the accent (a primary button's words, a tick, a
+    /// play triangle): the background colour, as a lit chip has it; where that would
+    /// not read on this accent, whichever of the text colour, white and black does,
+    /// or reads best.
+    pub fn on_accent(&self) -> Color32 {
+        let fill = Color32::from_rgb(self.accent.r(), self.accent.g(), self.accent.b());
+        let inks = [self.bg, self.text, Color32::WHITE, Color32::BLACK];
+        let best = inks.into_iter().max_by(|a, b| contrast(*a, fill).total_cmp(&contrast(*b, fill))).unwrap_or(self.bg);
+        inks.into_iter().find(|c| contrast(*c, fill) >= TEXT_CONTRAST).unwrap_or(best)
+    }
+}
+
 /// The least contrast the words on a tile keep over the visualiser across the app
 /// behind it (see `Palette::reads_over`): crisp for the words, and the usual floor
 /// for small text for the quiet ones.
@@ -621,6 +639,15 @@ pub fn average(img: &ColorImage) -> Option<Color32> {
         (s.clamp(0.0, 1.0) * 255.0).round() as u8
     };
     Some(Color32::from_rgb(back(sum[0]), back(sum[1]), back(sum[2])))
+}
+
+/// The darkest and the brightest part of a picture (it is blurred already, so each
+/// pixel stands for the patch around it).
+pub fn extremes(img: &ColorImage) -> Option<(Color32, Color32)> {
+    let solid = |c: &Color32| Color32::from_rgb(c.r(), c.g(), c.b());
+    let dark = img.pixels.iter().min_by(|a, b| luminance(**a).total_cmp(&luminance(**b)))?;
+    let bright = img.pixels.iter().max_by(|a, b| luminance(**a).total_cmp(&luminance(**b)))?;
+    Some((solid(dark), solid(bright)))
 }
 
 /// Notes the theme's backdrop picture (None for a theme without one), for `viz_ground`.
@@ -1223,6 +1250,10 @@ pub fn icons() -> &'static Icons {
     };
     &NERD
 }
+
+#[cfg(test)]
+#[path = "theme_contrast_tests.rs"]
+mod contrast_tests;
 
 #[cfg(test)]
 mod tests {
