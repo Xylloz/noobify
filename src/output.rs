@@ -1079,11 +1079,15 @@ impl Decks {
         {
             self.read = [(l, r), (0.0, 0.0)];
         }
+        let mut overlap = 0.0;
         // Shaped over a hand-over in another way than a plain fade (see `shape`).
         let mut g = match (self.shaper.as_mut(), self.primary_fade) {
             (Some(sh), Some((pos, total, _))) => {
                 let t = glide.map_or(pos as f32 / total.max(1) as f32, |g| g.0);
                 (l, r) = sh.incoming(l, r, t);
+                // (Rounded off for as long as it is shaped, the song going still there
+                // or not: ended early, the next still rings through its filters.)
+                overlap = sh.overlap(t);
                 1.0
             }
             _ => self.rise(),
@@ -1101,7 +1105,6 @@ impl Decks {
             g *= self.ramp as f32 / RAMP as f32;
         }
         (l, r) = (l * g, r * g);
-        let mut overlap = 0.0;
         if let Some(f) = self.fading.as_mut() {
             let t = glide.map_or(f.fade_pos as f32 / f.fade_total.max(1) as f32, |g| g.0);
             let (fl, fr) = match (self.glide.as_mut().and_then(|g| g.a.as_mut()), glide) {
@@ -2857,6 +2860,52 @@ mod tests {
         assert!(d.pending.is_none() && d.primary_id == 2 && d.primary.len() == 8_000);
         drop(d);
         let _ = rate;
+    }
+
+    /// The loudest frame of a `Rise` over `ms` into a song at full scale, a tone where
+    /// the sweep rings most (its corner halfway), the song going ending `a_secs` in.
+    fn rise_peak(rate: u32, ms: u32, a_secs: f32) -> f32 {
+        let mut decks = Decks::new();
+        let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+        decks.claim(1, None);
+        decks.ramp = RAMP;
+        decks.primary.extend(sine(a_secs, 440.0, rate, 1.0));
+        // (All of the song going is queued: its end.)
+        decks.done = true;
+        decks.claim(2, Some(Blend::of(TransitionSpec::of(TransitionMode::Rise, ms), rate)));
+        decks.primary.extend(sine(ms as f32 / 1000.0 + 0.5, shape(TransitionMode::Rise, 0.5).1.hz, rate, 1.0));
+        let mut peak = 0.0f32;
+        let mut alone = false;
+        for _ in 0..(rate as u64 * (ms as u64 + 200) / 1000) {
+            let (l, r) = decks.frame(&mut pa, &mut pb);
+            assert!(l.is_finite() && r.is_finite());
+            alone |= decks.fading.is_none() && decks.primary_fade.is_some();
+            peak = peak.max(l.abs()).max(r.abs());
+        }
+        assert_eq!(alone, a_secs * 1000.0 < ms as f32, "the song going ended {a_secs} s in, of {ms} ms");
+        assert!(decks.fading.is_none() && decks.primary_fade.is_none() && decks.shaper.is_none());
+        peak
+    }
+
+    /// The song going ending before its `Rise` is through (its tail shorter than the
+    /// blend), the next still comes in through its ringing sweep: its peaks are rounded
+    /// off all the same, as while both play, never past full scale.
+    #[test]
+    fn early_deck_a_eof_during_rise_never_clips() {
+        let mut worst = (0.0f32, 0, 0.0);
+        for rate in [44_100, 48_000] {
+            for a_secs in [0.05, 0.5, 1.5, 2.5] {
+                let peak = rise_peak(rate, 4_000, a_secs);
+                assert!(peak > 0.9, "at {rate}, {a_secs} s: rounded off too far ({peak})");
+                if peak > worst.0 {
+                    worst = (peak, rate, a_secs);
+                }
+            }
+            // (As with both there all through.)
+            let whole = rise_peak(rate, 4_000, 5.0);
+            assert!(whole <= 1.0 && whole > 0.9, "at {rate}: {whole}");
+        }
+        assert!(worst.0 <= 1.0, "at {}, the song going ending {} s into its Rise: clipped at {:.4}", worst.1, worst.2, worst.0);
     }
 
     /// A sample that isn't a number (a damaged file's, as the decoder gives it) never
