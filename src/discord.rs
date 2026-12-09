@@ -436,11 +436,16 @@ fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -
 }
 
 /// Leaves a status only the buttons whose links Discord takes: over https, of 512
-/// characters at most. One it won't take would lose the whole status.
+/// characters at most. One it won't take would lose the whole status, and so would
+/// buttons that are none at all: with none left, the status says nothing of buttons.
 fn buttons_discord_takes(activity: &mut Value) {
     // (Asked for, never made: a status that is nothing, or has none, stays as it is.)
-    if let Some(b) = activity.get_mut("buttons").and_then(Value::as_array_mut) {
-        b.retain(|b| b["url"].as_str().is_some_and(|u| u.starts_with("https://") && u.len() <= 512));
+    let Some(b) = activity.get_mut("buttons").and_then(Value::as_array_mut) else { return };
+    b.retain(|b| b["url"].as_str().is_some_and(|u| u.starts_with("https://") && u.len() <= 512));
+    if b.is_empty()
+        && let Some(a) = activity.as_object_mut()
+    {
+        a.remove("buttons");
     }
 }
 
@@ -1228,12 +1233,16 @@ mod tests {
         let most = format!("https://noobify.xyz/{}", "d".repeat(512 - 20));
         assert_eq!(most.len(), 512);
         // What both go through.
-        let mut a = json!({"buttons": [{"label": "One", "url": "http://noobify.xyz/get"}, {"label": "Two", "url": long}, {"label": "Three", "url": most}, {"label": "Four"}, {"label": "Five", "url": "noobify://play"}, {"label": "Six", "url": "https://noobify.xyz/get"}]});
+        let mut a = json!({"buttons": [{"label": "One", "url": "http://noobify.xyz/get"}, {"label": "Two", "url": long.clone()}, {"label": "Three", "url": most}, {"label": "Four"}, {"label": "Five", "url": "noobify://play"}, {"label": "Six", "url": "https://noobify.xyz/get"}]});
         super::buttons_discord_takes(&mut a);
         assert_eq!(a["buttons"], json!([{"label": "Three", "url": most}, {"label": "Six", "url": "https://noobify.xyz/get"}]));
         let mut none = json!({"type": 0});
         super::buttons_discord_takes(&mut none);
         assert_eq!(none, json!({"type": 0}));
+        // None of them taken: no buttons at all, rather than an empty list of them.
+        let mut all = json!({"type": 0, "buttons": [{"label": "One", "url": "http://noobify.xyz/get"}, {"label": "Two", "url": long}]});
+        super::buttons_discord_takes(&mut all);
+        assert_eq!(all, json!({"type": 0}));
         let mut nothing = serde_json::Value::Null;
         super::buttons_discord_takes(&mut nothing);
         assert!(nothing.is_null());
@@ -1242,7 +1251,7 @@ mod tests {
         for showing in [Showing::Party { size: 3, paused: false }, Showing::Hosting] {
             let a = idle_activity(showing, 0, &door, None);
             assert!(super::party_url(&door).len() > 512);
-            assert_eq!(a["buttons"], json!([]), "a button over 512 characters was sent");
+            assert!(a.get("buttons").is_none(), "a button over 512 characters was sent, or an empty list of buttons");
             assert_eq!(a["type"], 0);
         }
         // …and one Discord takes is there as it was.
@@ -1254,7 +1263,7 @@ mod tests {
         // own is, none of them is a button.)
         for showing in [Showing::Party { size: 2, paused: true }, Showing::Hosting, Showing::Browsing { digging: true }] {
             let a = idle_activity(showing, 0, DOOR, None);
-            let urls: Vec<&str> = a["buttons"].as_array().unwrap().iter().filter_map(|b| b["url"].as_str()).collect();
+            let urls: Vec<&str> = a["buttons"].as_array().into_iter().flatten().filter_map(|b| b["url"].as_str()).collect();
             assert_eq!(urls.is_empty(), !crate::along::site().starts_with("https://"));
             assert!(urls.iter().all(|u| u.starts_with("https://") && u.len() <= 512));
         }
@@ -1262,7 +1271,7 @@ mod tests {
         // for it too long has neither button…
         let t = json!({"uri": "local:abc", "name": "n".repeat(600), "artists": "Childish Gambino", "duration_ms": 1000});
         assert!(super::song_url("local:abc", &"n".repeat(600), "Childish Gambino").len() > 512);
-        assert_eq!(super::activity_with(Some((&t, 0)), 1)["buttons"], json!([]), "a button over 512 characters was sent");
+        assert!(super::activity_with(Some((&t, 0)), 1).get("buttons").is_none(), "a button over 512 characters was sent, or an empty list of buttons");
         // …and a song whose links Discord takes has both, in their order.
         let t = json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "duration_ms": 1000});
         let a = super::activity_with(Some((&t, 0)), 1);
