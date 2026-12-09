@@ -282,7 +282,7 @@ fn folder() -> PathBuf {
     #[cfg(test)]
     return config::dir().join("updates");
     #[cfg(not(test))]
-    std::env::var_os("LOCALAPPDATA").map_or_else(config::dir, |local| PathBuf::from(local).join("noobify")).join("updates")
+    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map_or_else(config::dir, |local| PathBuf::from(local).join("noobify")).join("updates")
 }
 
 pub fn setup_log() -> PathBuf {

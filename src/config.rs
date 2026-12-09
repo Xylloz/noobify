@@ -348,17 +348,22 @@ pub fn dir() -> PathBuf {
 
 #[cfg(not(test))]
 fn profile_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| home_base(PathBuf::from(h))))
-        .unwrap_or_else(|| PathBuf::from("."));
+    profile_in(|name| std::env::var_os(name))
+}
+
+/// The settings folder for an environment read through `var`: under `APPDATA`
+/// (Windows), else `XDG_CONFIG_HOME`, else the home folder's usual place. One set but
+/// empty counts as not set (as the XDG rules say): read as a folder it is the empty
+/// path, and `noobify` joined to that is a folder in whichever one noobify was
+/// started from, where the settings, the tokens and the tools then went.
+fn profile_in(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let set = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let base = set("APPDATA").or_else(|| set("XDG_CONFIG_HOME")).or_else(|| set("HOME").map(home_base)).unwrap_or_else(|| PathBuf::from("."));
     base.join("noobify")
 }
 
 /// Where programs keep their settings under the home folder `home`, when nothing else
 /// says: `Library/Application Support` on macOS, `.config` elsewhere.
-#[cfg(not(test))]
 fn home_base(home: PathBuf) -> PathBuf {
     if cfg!(target_os = "macos") { home.join("Library").join("Application Support") } else { home.join(".config") }
 }
@@ -430,6 +435,23 @@ pub fn save(file: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> st
 
 #[cfg(test)]
 mod tests {
+    /// An `XDG_CONFIG_HOME` (or `APPDATA`, or `HOME`) that is set but empty is not a
+    /// folder to keep the settings in: it read as the empty path, and everything went
+    /// into `./noobify`, wherever noobify happened to be started from.
+    #[test]
+    fn an_empty_settings_folder_variable_counts_as_not_set() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| std::ffi::OsString::from(v));
+        let home = super::home_base("/home/kim".into()).join("noobify");
+        assert!(home.is_absolute());
+        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", ""), ("HOME", "/home/kim")])), home);
+        assert_eq!(super::profile_in(env(&[("APPDATA", ""), ("XDG_CONFIG_HOME", ""), ("HOME", "/home/kim")])), home);
+        assert_eq!(super::profile_in(env(&[("HOME", "/home/kim")])), home);
+        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", "/cfg"), ("HOME", "/home/kim")])), std::path::PathBuf::from("/cfg/noobify"));
+        assert_eq!(super::profile_in(env(&[("APPDATA", "/roaming"), ("XDG_CONFIG_HOME", "/cfg")])), std::path::PathBuf::from("/roaming/noobify"));
+        // (With no home at all there is nowhere better than here, as before.)
+        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", ""), ("HOME", "")])), std::path::PathBuf::from("./noobify"));
+    }
+
     /// "Music video audio" is kept beside the Video switch, and a config from before it
     /// existed reads as Auto.
     #[test]

@@ -3669,7 +3669,7 @@ pub fn exports_of(cfg: &config::Config) -> std::path::PathBuf {
     if !picked.is_empty() {
         return picked.into();
     }
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()).or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty())).map(std::path::PathBuf::from).unwrap_or_default();
     home.join("Music").join("Noobify")
 }
 
