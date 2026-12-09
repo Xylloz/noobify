@@ -6350,8 +6350,42 @@ pub(crate) fn pcm_samples(bytes: &[u8], samples: &mut [f32]) {
     }
 }
 
+/// Reads the decoder's sound into `buf` until it is full or there is no more (its
+/// end, or the decoder stopped): how many bytes came. (Not `read_exact`, which gives
+/// nothing of a last block that isn't full: up to 2047 frames of a song's end, and all
+/// of a sound shorter than one block.)
+fn read_block(pcm: &mut impl Read, buf: &mut [u8]) -> usize {
+    let mut got = 0;
+    while got < buf.len() {
+        match pcm.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    got
+}
+
+/// The song's decoder (`Ctl::decoder`) stopped and waited for as this is dropped:
+/// however its playing ends (an error or a panic too), no ffmpeg is left running, nor
+/// one ended and never waited for (which the system keeps for as long as this runs).
+struct Reaped<'a>(&'a Ctl);
+
+impl Drop for Reaped<'_> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.decoder.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
+    // (Bytes a frame: two channels of 32-bit floats.)
+    const FRAME: usize = 8;
+    let _reaped = Reaped(ctl);
     let stopped = || ctl.stop.load(Ordering::SeqCst);
     let done = || cache.done.load(Ordering::Relaxed);
     // Wait for the start of the file, which holds its index.
@@ -6410,10 +6444,13 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
             }
             let following = !done();
             let mut child = decoder(&cache.path, at, following, rate)?;
-            let mut pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
+            let pcm = child.stdout.take();
             *ctl.decoder.lock().unwrap() = Some(child);
-            let mut first = vec![0u8; FRAMES * 8];
-            let read = pcm.read_exact(&mut first).is_ok();
+            let mut pcm = pcm.ok_or("ffmpeg gave no output")?;
+            let mut first = vec![0u8; FRAMES * FRAME];
+            let got = read_block(&mut pcm, &mut first);
+            first.truncate(got);
+            let read = got >= FRAME;
             if let Some(ms) = ctl.seek.lock().unwrap().take() {
                 let_go_decoder();
                 at = ms;
@@ -6463,21 +6500,21 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
     let mut length_said = false;
     loop {
         let rate = out.rate as u64;
-        let mut bytes = [0u8; FRAMES * 8];
+        let mut bytes = [0u8; FRAMES * FRAME];
         // The first sound, read while the song is held before it (see below), or while
         // it was staged (above: its decoder carries on, at the speakers' rate).
         let (following, mut pcm, mut read_ahead) = match primed.take().filter(|p| p.0 == from_ms && p.1 == out.rate) {
             Some((_, _, following, pcm, first)) => {
-                bytes.copy_from_slice(&first);
-                (following, pcm, true)
+                bytes[..first.len()].copy_from_slice(&first);
+                (following, pcm, Some(first.len()))
             }
             None => {
                 let_go_decoder();
                 let following = !done();
                 let mut child = decoder(&cache.path, from_ms, following, out.rate)?;
-                let pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
+                let pcm = child.stdout.take();
                 *ctl.decoder.lock().unwrap() = Some(child);
-                (following, pcm, false)
+                (following, pcm.ok_or("ffmpeg gave no output")?, None)
             }
         };
         let (mut frames, mut announced, mut paused) = (0u64, false, false);
@@ -6588,8 +6625,8 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
                 // see `along::hold_start`): the decoder's start, which can take most of a
                 // second, is got over with first, so the song starts the moment it is
                 // let go. (A read that fails is failed again below, and dealt with there.)
-                if !announced && !read_ahead && !paused {
-                    read_ahead = pcm.read_exact(&mut bytes).is_ok();
+                if !announced && read_ahead.is_none() && !paused {
+                    read_ahead = Some(read_block(&mut pcm, &mut bytes));
                 }
                 if !paused {
                     paused = true;
@@ -6603,7 +6640,9 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
                 (paused, announced) = (false, false);
                 out.pause(false);
             }
-            if !std::mem::take(&mut read_ahead) && pcm.read_exact(&mut bytes).is_err() {
+            // (Its last block, not full, is played too, in whole frames: then its end.)
+            let whole = read_ahead.take().unwrap_or_else(|| read_block(&mut pcm, &mut bytes)) / FRAME;
+            if whole == 0 {
                 // Interrupted by a seek or stop, or the audio is over.
                 if stopped() {
                     break None;
@@ -6667,15 +6706,16 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
                 told = Some((pos, std::time::Instant::now()));
                 on(Event::Playing(pos));
             }
-            pcm_samples(&bytes, &mut samples);
+            let block = &mut samples[..whole * 2];
+            pcm_samples(&bytes[..whole * FRAME], block);
             // Waits for room in the queue; a stop, seek or pause ends the wait.
             let interrupted = || stopped() || ctl.seek.lock().unwrap().is_some() || ctl.paused.load(Ordering::Relaxed);
-            if out.write(&samples, interrupted) {
-                frames += FRAMES as u64;
+            if out.write(block, interrupted) {
+                frames += whole as u64;
             } else if ctl.paused.load(Ordering::Relaxed) && !stopped() && !out.broken() && ctl.seek.lock().unwrap().is_none() {
                 // Paused with this block in hand: it goes in regardless, so nothing is lost.
-                out.write(&samples, || true);
-                frames += FRAMES as u64;
+                out.write(block, || true);
+                frames += whole as u64;
             }
         };
         Ok(next)
@@ -6689,6 +6729,116 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
             // (What it still has queued is let go of, faded out: see `Deck`'s drop.)
             None => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+
+    /// A decoder's sound as it comes down a pipe: in pieces of any size, then its end.
+    struct Pieces(Vec<Vec<u8>>, bool);
+
+    impl Read for Pieces {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            // (Interrupted once: asked again, as a read should be.)
+            if std::mem::take(&mut self.1) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let Some(piece) = self.0.first_mut() else { return Ok(0) };
+            let n = piece.len().min(buf.len());
+            buf[..n].copy_from_slice(&piece[..n]);
+            piece.drain(..n);
+            if piece.is_empty() {
+                self.0.remove(0);
+            }
+            Ok(n)
+        }
+    }
+
+    /// The end of a song is played to its last whole frame: a last block that isn't
+    /// full gives what it has (`read_exact` gave none of it: up to 2047 frames lost, and
+    /// a sound under one block, 43 ms, failed as unreadable), then nothing, its end.
+    #[test]
+    fn a_decoders_last_frames_are_read_to_its_end() {
+        let frame = |i: usize| [(i as f32).to_le_bytes(), (-(i as f32)).to_le_bytes()].concat();
+        // Two blocks of 4 frames and 3 frames more, then 5 bytes of a frame cut off.
+        let mut all: Vec<u8> = (0..11).flat_map(frame).collect();
+        all.extend([1, 2, 3, 4, 5]);
+        let mut pcm = Pieces(all.chunks(7).map(<[u8]>::to_vec).collect(), true);
+        let mut heard = Vec::new();
+        let mut blocks = Vec::new();
+        loop {
+            let mut bytes = [0u8; 4 * 8];
+            let whole = read_block(&mut pcm, &mut bytes) / 8;
+            if whole == 0 {
+                break;
+            }
+            let mut samples = [0f32; 4 * 2];
+            pcm_samples(&bytes[..whole * 8], &mut samples[..whole * 2]);
+            heard.extend_from_slice(&samples[..whole * 2]);
+            blocks.push(whole);
+        }
+        assert_eq!(blocks, [4, 4, 3]);
+        assert_eq!(heard, (0..11).flat_map(|i| [i as f32, -(i as f32)]).collect::<Vec<f32>>());
+        // A sound shorter than one block: all of it, not none.
+        let mut short = Pieces(vec![frame(7), frame(8)], false);
+        let mut bytes = [0u8; 2048 * 8];
+        assert_eq!(read_block(&mut short, &mut bytes), 16);
+        assert_eq!(read_block(&mut short, &mut bytes), 0);
+        // Nothing at all, or less than a frame: no frame.
+        assert_eq!(read_block(&mut Pieces(Vec::new(), false), &mut bytes) / 8, 0);
+        assert_eq!(read_block(&mut Pieces(vec![vec![0; 7]], false), &mut bytes) / 8, 0);
+    }
+
+    /// However a song's playing ends (an error passed up by `?`, a panic), its decoder
+    /// is stopped and waited for: none left running, none ended and never let go of.
+    #[test]
+    fn a_decoder_is_stopped_and_waited_for_however_its_song_ends() {
+        let line = if cfg!(windows) { "ping -n 30 127.0.0.1 >NUL" } else { "exec sleep 30" };
+        let spawn = || crate::procs::quiet_cmd(line).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("a child");
+        #[cfg(target_os = "linux")]
+        let gone = |pid: u32| !std::path::Path::new(&format!("/proc/{pid}")).exists();
+        #[cfg(not(target_os = "linux"))]
+        let gone = |_: u32| true;
+        // An error passed up.
+        let ctl = Ctl::default();
+        let failing = |ctl: &Ctl| -> Result<(), String> {
+            let _reaped = Reaped(ctl);
+            let mut child = spawn();
+            let pcm = child.stdout.take();
+            *ctl.decoder.lock().unwrap() = Some(child);
+            let _pcm = pcm.ok_or("no output")?;
+            Err::<(), String>("the speakers couldn't be opened".into())?;
+            Ok(())
+        };
+        let began = std::time::Instant::now();
+        let child = spawn();
+        let pid = child.id();
+        *ctl.decoder.lock().unwrap() = Some(child);
+        {
+            let _reaped = Reaped(&ctl);
+        }
+        assert!(ctl.decoder.lock().unwrap().is_none() && gone(pid), "left with the song over");
+        assert!(failing(&ctl).is_err());
+        assert!(ctl.decoder.lock().unwrap().is_none(), "left after an error");
+        // A panic.
+        let ctl = Arc::new(Ctl::default());
+        let theirs = ctl.clone();
+        let pid = std::thread::spawn(move || {
+            let _reaped = Reaped(&theirs);
+            let child = spawn();
+            let pid = child.id();
+            *theirs.decoder.lock().unwrap() = Some(child);
+            std::panic::resume_unwind(Box::new(pid));
+        })
+        .join()
+        .expect_err("it panicked")
+        .downcast::<u32>()
+        .expect("the child's pid");
+        assert!(ctl.decoder.lock().unwrap_or_else(|e| e.into_inner()).is_none() && gone(*pid), "left after a panic");
+        // (Stopped, not waited out: none of them ran its 30 s.)
+        assert!(began.elapsed() < Duration::from_secs(20));
     }
 }
 
