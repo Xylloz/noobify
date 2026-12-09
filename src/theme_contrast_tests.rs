@@ -438,3 +438,26 @@ fn placeholders_and_words_on_an_accent_fill_read_in_every_theme() {
     let ember = written("Ember");
     assert_eq!(visuals(ember, &[ember.bg]).widgets.hovered.bg_fill, ember.accent.gamma_multiply(0.35));
 }
+
+#[test]
+fn a_cards_round_play_button_has_its_triangle_in_the_themes_ink() {
+    // Was near-black (grey 12 and 14) on the accent whatever the theme: 3.26:1 on
+    // Light's deep accent, where the bottom bar's own play button, drawn in the
+    // background colour, read.
+    let light = written("Light");
+    let old = contrast(Color32::from_gray(12), light.accent);
+    eprintln!("Light: grey 12 on the accent {old:.2}:1 -> {:?} {:.2}:1", light.on_accent(), contrast(light.on_accent(), light.accent));
+    assert!(old < 3.4, "{old:.2}");
+    for s in shown() {
+        let p = s.p;
+        // (The button's fill is the accent, or all but: 0.92 of it over the cover.)
+        for under in [Color32::BLACK, Color32::WHITE] {
+            let fill = over(p.accent.gamma_multiply(0.92), under);
+            assert!(contrast(p.on_accent(), fill) >= MARK_CONTRAST, "{}: the triangle on {fill:?} is {:.2}:1", s.name, contrast(p.on_accent(), fill));
+        }
+        assert!(contrast(p.on_accent(), p.accent) >= TEXT_CONTRAST, "{}", s.name);
+    }
+    let views = include_str!("views.rs");
+    assert_eq!(views.matches("convex_polygon(tip.to_vec(), p.on_accent(),").count(), 2);
+    assert!(!views.contains("convex_polygon(tip.to_vec(), Color32::from_gray"));
+}

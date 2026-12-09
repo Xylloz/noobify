@@ -9319,7 +9319,7 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
         // The triangle's weight sits left of its box's middle: nudged right to look centred.
         let c = c0 + vec2(1.5, 0.0);
         let tip = [c + vec2(-7.0, -9.5), c + vec2(-7.0, 9.5), c + vec2(9.5, 0.0)];
-        painter.add(egui::Shape::convex_polygon(tip.to_vec(), Color32::from_gray(14), Stroke::NONE));
+        painter.add(egui::Shape::convex_polygon(tip.to_vec(), p.on_accent(), Stroke::NONE));
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if resp.clicked() {
@@ -12540,7 +12540,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
         ui.painter().circle_filled(c0 + vec2(0.0, 1.5), 19.0, Color32::from_black_alpha(90));
         ui.painter().circle_filled(c0, if over { 19.0 } else { 18.0 }, if over { p.accent } else { p.accent.gamma_multiply(0.92) });
         let tip = [c0 + vec2(-5.0, -8.0), c0 + vec2(-5.0, 8.0), c0 + vec2(8.5, 0.0)];
-        ui.painter().add(egui::Shape::convex_polygon(tip.to_vec(), Color32::from_gray(12), egui::Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(tip.to_vec(), p.on_accent(), egui::Stroke::NONE));
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if resp.clicked() {
