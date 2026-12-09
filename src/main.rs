@@ -425,6 +425,10 @@ enum Msg {
     PlayAll(Vec<Track>),
     /// Go to this page: something looked up in the background has been found.
     Go(Nav),
+    /// The page loading under this id leads to another (a phone's short share link, to
+    /// the page it stands for): gone to only while that load is still the one on
+    /// screen (see `still_wanted`), never once the listener has gone elsewhere.
+    Leads(u64, Nav),
     /// A list was shared, or its link deleted: the list's `share::ListShare::key`, its
     /// link now (if it has one), whether to copy it, and what to say.
     Shared { key: String, link: Option<crate::share::Link>, copy: bool, said: String },
@@ -2223,6 +2227,21 @@ pub(crate) fn loading_line(nav: Option<&Nav>, page: &Page, loading: bool, failed
     Some(if matches!(nav, Some(Nav::Search(_))) { "Searching\u{2026}" } else { "Loading\u{2026}" })
 }
 
+/// Whether what a worker found for the page loading under `id` is still wanted: that
+/// load is still the one on screen (`current`, see `App::page_id`). What a page left
+/// behind sends late is dropped, never applied to (or gone to from) the next one.
+fn still_wanted(id: u64, current: u64) -> bool {
+    id == current
+}
+
+/// Whether a growing page is (finding its next batch, at its end) once a batch has
+/// arrived (`Msg::Grew`): `here`, it is this page's, which is no longer waiting and is
+/// at its end if the batch was `empty`. A batch for a page since left changes nothing
+/// of this one's (leaving a page lets go of its batch: see `App::go`).
+fn grew(now: (bool, bool), here: bool, empty: bool) -> (bool, bool) {
+    if here { (false, empty) } else { now }
+}
+
 /// Whether the page of this label grows at its end: the Dig as it is listened to, a
 /// radio as it is scrolled too (see `Msg::Grew`).
 fn grows(label: &str) -> bool {
@@ -3583,7 +3602,8 @@ impl App {
         self.filter.clear();
         self.chips_open = false;
         self.loading = false;
-        self.dry = false;
+        // (A batch still on its way was the page left's: see `grew`.)
+        (self.growing, self.dry) = (false, false);
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
@@ -4121,7 +4141,7 @@ impl App {
                     Nav::YouTube(url) if short_spotify(&url) => {
                         let long = follow_short(&url).ok_or("That Spotify link couldn't be opened")?;
                         let nav = pasted(&long).filter(|_| !short_spotify(&long)).ok_or("That Spotify link isn't a playlist, album, artist or song")?;
-                        send(Msg::Go(nav));
+                        send(Msg::Leads(id, nav));
                         Ok(())
                     }
                     Nav::YouTube(url) => {
@@ -5917,8 +5937,10 @@ impl App {
         if let Some(id) = crate::link::take_opened_list() {
             self.open(ctx, Nav::YouTube(format!("{SHARED_LIST}{id}")));
         }
-        let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
+            // (Read for each message: one before it in the same frame may have gone to
+            // another page, and what the page left sent is no longer this one's.)
+            let current = self.page_id();
             let page_id = match &msg {
                 Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Hero(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Grew(id, ..) | Msg::Releases(id, _) => Some(*id),
                 _ => None,
@@ -6211,6 +6233,7 @@ impl App {
                     }
                 }
                 Msg::Go(nav) => self.go(ctx, nav),
+                Msg::Leads(id, nav) if still_wanted(id, current) => self.go(ctx, nav),
                 Msg::Local(t) => self.local_changed(ctx, t),
                 Msg::Dropped(into, songs) => self.dropped(ctx, into, songs),
                 Msg::PlayAll(tracks) => {
@@ -6263,7 +6286,7 @@ impl App {
                     self.lowered.0 = usize::MAX;
                 }
                 Msg::Grew(id, more, note) => {
-                    (self.growing, self.dry) = (false, more.is_empty());
+                    (self.growing, self.dry) = grew((self.growing, self.dry), still_wanted(id, current), more.is_empty());
                     if id == current && grows(&self.page.label) {
                         // Listening from this page, it goes on in the queue too.
                         if let Some(player) = &self.player {
@@ -7563,5 +7586,61 @@ mod search_loading_tests {
         assert_eq!(loading_line(Some(&nav), &page, false, false), None);
         // Any other page says only that it is loading.
         assert_eq!(loading_line(Some(&Nav::Album("al-1".into())), &seed_page(&Nav::Album("al-1".into()), None), true, false), Some("Loading\u{2026}"));
+    }
+}
+#[cfg(test)]
+mod navigation_race_tests {
+    use super::*;
+
+    /// A short share link's page (followed for up to 8 s) is gone to only while its
+    /// load is still the one on screen: found late, after the listener went elsewhere,
+    /// it is dropped instead of pulling them back.
+    #[test]
+    fn a_short_link_found_late_never_pulls_the_listener_back() {
+        let (asked_under, nav) = match Msg::Leads(7, Nav::Album("al-1".into())) {
+            Msg::Leads(id, nav) => (id, nav),
+            _ => unreachable!(),
+        };
+        assert!(matches!(nav, Nav::Album(id) if id == "al-1"));
+        assert!(still_wanted(asked_under, 7));
+        // (Another page opened since: each `go` counts the load id up.)
+        assert!(!still_wanted(asked_under, 8));
+        // The loader sends it under its own id, and the window checks it.
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("mod turned_down_sign_in").unwrap()];
+        assert!(code.contains("send(Msg::Leads(id, nav));"));
+        assert!(code.contains("Msg::Leads(id, nav) if still_wanted(id, current) => self.go(ctx, nav),"));
+    }
+
+    /// The page on screen is read again for each message of a frame: a message that
+    /// goes to another page (a sign-in, a click answered, a row asked for) is followed
+    /// by the page left's own late ones, which are not the new page's.
+    #[test]
+    fn the_page_on_screen_is_read_for_each_message() {
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("mod turned_down_sign_in").unwrap()];
+        let drain = code.find("while let Ok(msg) = self.rx.try_recv() {").expect("the window's message loop");
+        let read = code[drain..].find("let current = self.page_id();").expect("read inside the loop");
+        // Before the first message is looked at, and nowhere outside the loop.
+        assert!(read < code[drain..].find("match msg {").unwrap());
+        assert!(!code[..drain].contains("let current = self.page_id();"));
+    }
+
+    /// A batch for a growing page (the Dig, a radio) that arrives after its page was
+    /// left changes nothing of the page now open: neither that it is at its end, nor
+    /// that its own batch is still being found.
+    #[test]
+    fn a_batch_for_a_page_left_changes_nothing_of_the_next() {
+        // This page's batch: no longer waiting, at its end only if nothing came.
+        assert_eq!(grew((true, false), true, false), (false, false));
+        assert_eq!(grew((true, false), true, true), (false, true));
+        // One for the page left: the open page still waits for its own, and is not
+        // told it has run dry (nor that it has not).
+        assert_eq!(grew((true, false), false, true), (true, false));
+        assert_eq!(grew((false, true), false, false), (false, true));
+        // (Leaving a page lets go of the batch it was waiting for.)
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("mod turned_down_sign_in").unwrap()];
+        assert!(code.contains("(self.growing, self.dry) = (false, false);"));
     }
 }
