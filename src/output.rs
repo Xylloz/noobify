@@ -423,7 +423,8 @@ fn sweep(from: f32, to: f32, u: f32) -> f32 {
 /// silent) and ends so (the one coming all there, as it is), and moves smoothly between,
 /// so a hand-over never clicks at its start, its end, or anywhere in it.
 pub fn shape(mode: TransitionMode, t: f32) -> (DeckMix, DeckMix) {
-    let t = t.clamp(0.0, 1.0);
+    // (Asked where isn't a number: at its start, the songs as they are.)
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
     match mode {
         // (A hard cut has no blend to shape.)
         TransitionMode::Fade | TransitionMode::HardCut | TransitionMode::Auto => {
@@ -490,9 +491,16 @@ struct SvfCoefs {
 impl SvfCoefs {
     /// Its corner at `hz` (kept under 0.45 of `rate`), resonance `q`.
     fn new(hz: f32, q: f32, rate: u32) -> Self {
+        Self::of(Self::g(hz, rate), 1.0 / (q as f64).max(0.1))
+    }
+
+    /// A corner at `hz` as the filter takes it, kept under 0.45 of `rate`: past half of
+    /// it the filter no longer holds (it rings for ever, or louder and louder).
+    fn g(hz: f32, rate: u32) -> f64 {
         let rate = rate.max(1) as f64;
-        let hz = (hz as f64).clamp(1.0, 0.45 * rate);
-        Self::of((std::f64::consts::PI * hz / rate).tan(), 1.0 / (q as f64).max(0.1))
+        // (Not `clamp`: at a rate of 1 or 2 its ends cross, and it panics.)
+        let hz = (hz as f64).max(1.0).min(0.45 * rate);
+        (std::f64::consts::PI * hz / rate).tan()
     }
 
     fn of(g: f64, k: f64) -> Self {
@@ -561,10 +569,7 @@ impl Shaper {
         let filters = match mode {
             TransitionMode::Fade | TransitionMode::HardCut | TransitionMode::Auto => return None,
             TransitionMode::BassSwap => Filters::LowKill { coefs: SvfCoefs::new(LOW_KILL_HZ, BUTTERWORTH_Q, rate), f: Default::default() },
-            TransitionMode::Overlap => {
-                let g = (std::f64::consts::PI * CARVE_HZ as f64 / rate.max(1) as f64).tan();
-                Filters::Carve { g, f: Default::default() }
-            }
+            TransitionMode::Overlap => Filters::Carve { g: SvfCoefs::g(CARVE_HZ, rate), f: Default::default() },
             TransitionMode::Rise => Filters::Sweep(Default::default()),
         };
         Some(Box::new(Self { mode, rate, filters, last: None }))
@@ -2865,6 +2870,45 @@ mod tests {
         assert!(d.pending.is_none() && d.primary_id == 2 && d.primary.len() == 8_000);
         drop(d);
         let _ = rate;
+    }
+
+    /// Asked where in a blend isn't a number, every way gives the blend's start (numbers
+    /// all, the songs as they are), never gains and corners that aren't. And Overlap's
+    /// carve keeps under half the speakers' rate, as the other ways' filters do: at a
+    /// rate so low that its corner is past it, it stays a filter that holds, and what
+    /// it gives stays sound.
+    #[test]
+    fn shape_and_overlap_carve_stay_finite_on_nan_and_low_sample_rates() {
+        for mode in TransitionMode::ALL {
+            let (out, rise) = shape(mode, f32::NAN);
+            for mix in [out, rise] {
+                assert!([mix.gain, mix.lows, mix.sweep, mix.hz, mix.q, mix.mid].iter().all(|x| x.is_finite()), "{mode:?}: {mix:?}");
+            }
+            let (out0, rise0) = shape(mode, 0.0);
+            assert_eq!((out.bands(), rise.bands(), out.whole()), (out0.bands(), rise0.bands(), true), "{mode:?}");
+            assert_eq!((shape(mode, f32::INFINITY).1.bands(), shape(mode, f32::NEG_INFINITY).0.bands()), ((1.0, 1.0), (1.0, 1.0)), "{mode:?}");
+        }
+        for rate in [0u32, 1, 2, 8, 100, 280, 500, 559, 560, 561, 600, 623, 1_000, 8_000, 44_100, 48_000] {
+            let mut sh = Shaper::new(TransitionMode::Overlap, rate).unwrap();
+            let Filters::Carve { g, .. } = &sh.filters else { panic!("no carve") };
+            let most = (std::f64::consts::PI * 0.45).tan();
+            assert!(g.is_finite() && *g > 0.0 && *g <= most + 1e-9, "at {rate} Hz: g = {g}");
+            if rate >= 623 {
+                assert!((g - (std::f64::consts::PI * CARVE_HZ as f64 / rate as f64).tan()).abs() < 1e-12, "at {rate} Hz: the carve moved");
+            }
+            // A second of a song through the blend, both decks: sound, and no louder.
+            let n = rate.max(200) as usize;
+            let mut peak = 0.0f32;
+            for i in 0..n {
+                let t = i as f32 / n as f32;
+                let x = if (i / 3) % 2 == 0 { 0.5 } else { -0.5 };
+                let (ol, or) = sh.outgoing(x, -x, t);
+                let (il, ir) = sh.incoming(x, -x, t);
+                assert!([ol, or, il, ir].iter().all(|y| y.is_finite()), "at {rate} Hz, frame {i}");
+                peak = [ol, or, il, ir].iter().fold(peak, |p, y| p.max(y.abs()));
+            }
+            assert!(peak <= 1.0, "at {rate} Hz: the carve rang up to {peak}");
+        }
     }
 
     /// The loudest frame of a `Rise` over `ms` into a song at full scale, a tone where

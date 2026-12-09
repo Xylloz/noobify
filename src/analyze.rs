@@ -147,21 +147,37 @@ pub struct TrackAnalysis {
 }
 
 impl TrackAnalysis {
+    /// Its tempo, where it is known: a number above none (a reading kept in a damaged
+    /// file may say anything, and nothing is planned by what isn't a number).
+    fn tempo(&self) -> Option<f64> {
+        self.bpm.filter(|b| b.is_finite() && *b > 0.0).map(|b| b as f64)
+    }
+
     /// One beat (ms), where its tempo is known.
     pub fn beat_ms(&self) -> Option<f64> {
-        self.bpm.filter(|b| *b > 0.0).map(|b| 60_000.0 / b as f64)
+        self.tempo().map(|b| 60_000.0 / b)
     }
 }
 
-/// A Camelot key's name (`8A`, `12B`).
+/// How many Camelot keys there are: 0..12 are 1A..12A, 12..24 are 1B..12B.
+const CAMELOT_KEYS: u8 = 24;
+
+/// A Camelot key as read, or none for a number that is no key (a damaged reading's).
+fn camelot(c: Option<u8>) -> Option<u8> {
+    c.filter(|c| *c < CAMELOT_KEYS)
+}
+
+/// A Camelot key's name (`8A`, `12B`). (A number past the wheel: taken round it.)
 #[cfg(test)]
 pub fn camelot_name(c: u8) -> String {
+    let c = c % CAMELOT_KEYS;
     format!("{}{}", c % 12 + 1, if c < 12 { 'A' } else { 'B' })
 }
 
 /// How far apart two Camelot keys are: 0 the same, 1 a step round the wheel or the
 /// relative major/minor, 2 two steps, up to 6 (a tritone away: they clash).
 pub fn camelot_distance(a: u8, b: u8) -> u8 {
+    let (a, b) = (a % CAMELOT_KEYS, b % CAMELOT_KEYS);
     let (na, la, nb, lb) = (a % 12, a / 12, b % 12, b / 12);
     let d = (na as i32 - nb as i32).rem_euclid(12);
     let wheel = d.min(12 - d) as u8;
@@ -1064,18 +1080,21 @@ impl Match {
 }
 
 fn tempo_match(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<Match> {
-    let (x, y) = (a.bpm? as f64, b.bpm? as f64);
-    if x <= 0.0 || y <= 0.0 {
-        return None;
-    }
+    let (x, y) = (a.tempo()?, b.tempo()?);
     [1.0, 2.0, 0.5].into_iter().map(|ratio| Match { ratio, delta: (x - y * ratio).abs() / x, speed: x / (y * ratio) }).min_by(|p, q| p.delta.total_cmp(&q.delta))
 }
 
+/// Whether a reading is sure enough (`conf` at least `least`), by a number: one that
+/// isn't (a damaged reading's) is sure of nothing.
+fn sure(conf: f32, least: f32) -> bool {
+    conf.is_finite() && conf >= least
+}
+
 fn key_distance(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<u8> {
-    if a.key_conf < KEY_CONF || b.key_conf < KEY_CONF {
+    if !(sure(a.key_conf, KEY_CONF) && sure(b.key_conf, KEY_CONF)) {
         return None;
     }
-    Some(camelot_distance(a.camelot?, b.camelot?))
+    Some(camelot_distance(camelot(a.camelot)?, camelot(b.camelot)?))
 }
 
 /// The most two beat-locked songs' beats may drift apart by the blend's midpoint (ms):
@@ -1213,7 +1232,7 @@ pub fn auto_plan(a: &TrackAnalysis, b: &TrackAnalysis) -> AutoDecision {
     let bpm_delta_pct = m.map(|m| (m.delta * 1000.0).round() as f32 / 10.0);
     let harmonic_ok = key_distance(a, b).is_none_or(|d| d <= 2);
     let decide = |mode, (fade_ms, out_trim_ms, in_offset_ms): (u32, u32, u32)| AutoDecision { mode, fade_ms, out_trim_ms, in_offset_ms, bpm_delta_pct, harmonic_ok, tempo_glide: None };
-    let sure = a.bpm_conf >= LOCK_CONF && b.bpm_conf >= LOCK_CONF;
+    let sure = sure(a.bpm_conf, LOCK_CONF) && sure(b.bpm_conf, LOCK_CONF);
     if let Some(m) = m.filter(|_| sure && a.outro_beat_ms.is_some() && b.intro_beat_ms.is_some()) {
         let builds = b.intro_drop_ms.zip(b.intro_beat_ms).is_some_and(|(d, i)| d as f64 > i as f64 + b.beat_ms().unwrap_or(0.0));
         let mut tries = Vec::new();
@@ -1286,7 +1305,7 @@ pub(crate) fn to_seam_plan(d: &AutoDecision, cur_ms: u32, next_ms: u32) -> Optio
     // Over a glide, the first song's beats the blend spans (its frames read faster or
     // slower than it sounds): begun that much before its end. (Cut short, the beats it
     // was timed by no longer fit: each plays at its own speed.)
-    let glide = d.tempo_glide.filter(|_| fade == d.fade_ms && mode != TransitionMode::HardCut);
+    let glide = d.tempo_glide.filter(|r| r.is_finite() && *r > 0.0 && fade == d.fade_ms && mode != TransitionMode::HardCut);
     let span = glide.map_or(fade, |r| (fade as f64 / (r as f64 * crate::output::glide_stretch(r as f64))).round() as u32).min(end);
     Some(crate::player::SeamPlan { mode, fade_ms: fade, due_ms: end - span, end_ms: end, in_ms, trims, tempo_glide: glide })
 }
@@ -1310,11 +1329,13 @@ pub fn to_edge(d: &AutoDecision, from_uri: &str, to_uri: &str) -> TransitionEdge
 /// keys on the Camelot wheel, and the first's end's energy against the next's start's.
 pub fn flow_score(a: &TrackAnalysis, b: &TrackAnalysis) -> f32 {
     let tempo = match tempo_match(a, b) {
-        Some(m) if a.bpm_conf >= LOCK_CONF && b.bpm_conf >= LOCK_CONF => (1.0 - m.delta / 0.12).clamp(0.0, 1.0) as f32 * if m.ratio == 1.0 { 1.0 } else { 0.9 },
+        Some(m) if sure(a.bpm_conf, LOCK_CONF) && sure(b.bpm_conf, LOCK_CONF) => (1.0 - m.delta / 0.12).clamp(0.0, 1.0) as f32 * if m.ratio == 1.0 { 1.0 } else { 0.9 },
         _ => 0.5,
     };
     let key = key_distance(a, b).map_or(0.5, |d| [1.0, 0.85, 0.6, 0.3, 0.15, 0.05, 0.0][d.min(6) as usize]);
-    let energy = 1.0 - (a.outro_energy - b.intro_energy).abs().min(1.0);
+    // (An energy that isn't a number says nothing either way.)
+    let apart = (a.outro_energy - b.intro_energy).abs();
+    let energy = if apart.is_finite() { 1.0 - apart.min(1.0) } else { 0.5 };
     (0.45 * tempo + 0.35 * key + 0.2 * energy).clamp(0.0, 1.0)
 }
 
@@ -1822,6 +1843,95 @@ mod tests {
         // The same tempo: locked, with no glide to make.
         let d = auto_plan(&a, &a);
         assert!(locked(&d) && d.tempo_glide.is_none(), "{d:?}");
+    }
+
+    /// A reading with a tempo, a sureness or an energy that isn't a number (a damaged
+    /// file's) never makes a score, a decision or a plan that isn't one: its tempo is
+    /// not known, its key not sure, and what is planned of it stays within the songs.
+    #[test]
+    fn non_finite_bpm_or_energy_never_produces_nan_flow_or_decision() {
+        let good = Song::new(124.0).read();
+        let hurt: [fn(&mut TrackAnalysis, f32); 9] = [
+            |t, x| t.bpm = Some(x),
+            |t, x| t.bpm_conf = x,
+            |t, x| t.outro_energy = x,
+            |t, x| t.intro_energy = x,
+            |t, x| t.outro_bass = x,
+            |t, x| t.intro_bass = x,
+            |t, x| t.key_conf = x,
+            |t, x| t.body_rms = x,
+            |t, x| (t.bpm, t.bpm_conf, t.outro_energy, t.intro_energy, t.outro_bass, t.intro_bass, t.key_conf) = (Some(x), x, x, x, x, x, x),
+        ];
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut no_tempo = good.clone();
+            no_tempo.bpm = Some(bad);
+            assert_eq!(no_tempo.beat_ms(), None, "{bad}");
+            assert!(tempo_match(&no_tempo, &good).is_none() && tempo_match(&good, &no_tempo).is_none(), "{bad}");
+            let mut unsure = good.clone();
+            unsure.key_conf = bad;
+            assert_eq!(key_distance(&unsure, &good), None, "a key sure by {bad}");
+            for (i, hurt) in hurt.iter().enumerate() {
+                let mut broken = good.clone();
+                hurt(&mut broken, bad);
+                for (a, b) in [(&broken, &good), (&good, &broken), (&broken, &broken)] {
+                    let flow = flow_score(a, b);
+                    assert!(flow.is_finite() && (0.0..=1.0).contains(&flow), "{bad} in {i}: flow {flow}");
+                    let d = auto_plan(a, b);
+                    assert!(d.bpm_delta_pct.is_none_or(f32::is_finite), "{bad} in {i}: {d:?}");
+                    assert!(d.tempo_glide.is_none_or(|r| (crate::output::GLIDE_MIN..=crate::output::GLIDE_MAX).contains(&r)), "{bad} in {i}: {d:?}");
+                    assert!(sane(&d, a, b) || d == AutoDecision { mode: TransitionMode::Fade, fade_ms: 3_000, out_trim_ms: 0, in_offset_ms: 0, ..d }, "{bad} in {i}: {d:?}");
+                    let plan = to_seam_plan(&d, a.length_ms, b.length_ms).unwrap();
+                    assert!(plan.due_ms <= plan.end_ms && plan.end_ms <= a.length_ms && plan.tempo_glide.is_none_or(f32::is_finite), "{bad} in {i}: {plan:?}");
+                }
+            }
+            // Flow shuffle orders by the score: every song still there, once.
+            let mut songs: Vec<(String, TrackAnalysis)> = (0..6).map(|i| (format!("s{i}"), flow_song(100.0 + 4.0 * i as f32, i))).collect();
+            (songs[2].1.bpm, songs[4].1.outro_energy, songs[5].1.intro_energy) = (Some(bad), bad, bad);
+            for (a, _) in &songs {
+                for (b, _) in &songs {
+                    let of = |uri: &str| songs.iter().find(|(u, _)| u == uri).map(|(_, t)| t).unwrap();
+                    assert!(flow_score(of(a), of(b)).is_finite(), "{bad}: {a} into {b}");
+                }
+            }
+            // A decision whose glide isn't a number (or is none at all) is played without.
+            for r in [bad, 0.0, -0.97] {
+                let d = AutoDecision { mode: TransitionMode::BassSwap, fade_ms: 7_500, out_trim_ms: 4_000, in_offset_ms: 300, bpm_delta_pct: Some(3.0), harmonic_ok: true, tempo_glide: Some(r) };
+                let plan = to_seam_plan(&d, 200_000, 200_000).unwrap();
+                assert_eq!((plan.tempo_glide, plan.fade_ms, plan.due_ms, plan.end_ms), (None, 7_500, 188_500, 196_000), "a glide at {r}");
+            }
+        }
+    }
+
+    /// A key's number past the wheel's 24 (a damaged reading's) is no key to go by: two
+    /// songs' keys are then not known, rather than a step apart or the same by chance.
+    /// Named or measured all the same, it is taken round the wheel, never past it.
+    #[test]
+    fn camelot_codes_out_of_range_are_normalized_or_rejected() {
+        let song = |key: u8| TrackAnalysis { camelot: Some(key), key_conf: 1.0, ..Default::default() };
+        for bad in [24u8, 25, 36, 47, 48, 100, 200, 255] {
+            for ok in 0..24u8 {
+                assert_eq!(key_distance(&song(bad), &song(ok)), None, "{bad} against {ok}");
+                assert_eq!(key_distance(&song(ok), &song(bad)), None, "{ok} against {bad}");
+                assert_eq!(camelot_distance(bad, ok), camelot_distance(bad % 24, ok));
+                assert_eq!(camelot_distance(ok, bad), camelot_distance(ok, bad % 24));
+                assert!(camelot_distance(bad, ok) <= 6);
+            }
+            assert_eq!(key_distance(&song(bad), &song(bad)), None);
+            assert_eq!(camelot_name(bad), camelot_name(bad % 24));
+            // (Not known: neither clashing nor in key, as a song with no key read.)
+            assert!(auto_plan(&song(bad), &song(6)).harmonic_ok);
+            assert_eq!(flow_score(&song(bad), &song(6)), flow_score(&TrackAnalysis { camelot: None, ..song(0) }, &song(6)));
+        }
+        // Every key on the wheel is as it was.
+        for a in 0..24u8 {
+            assert_eq!(key_distance(&song(a), &song(a)), Some(0));
+            let name = camelot_name(a);
+            assert!(name.ends_with(if a < 12 { 'A' } else { 'B' }) && name[..name.len() - 1].parse::<u8>().is_ok_and(|n| n == a % 12 + 1), "{name}");
+            for b in 0..24u8 {
+                assert_eq!(camelot_distance(a, b), camelot_distance(b, a));
+            }
+        }
+        assert_eq!((camelot_name(7), camelot_name(23), camelot_name(24), camelot_name(47)), ("8A".into(), "12B".into(), "1A".into(), "12B".into()));
     }
 
     /// 6..14% apart, a `Rise` at each song's own speed (no voice stretched); further, or
