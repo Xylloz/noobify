@@ -1362,10 +1362,98 @@ pub fn text_advance_em(ctx: &egui::Context) -> f32 {
 }
 
 
-/// Windows' own fonts for what the text fonts cannot draw in a song title: symbols,
-/// then Japanese, Chinese, Korean, Thai and the Indian scripts. Of each group the
-/// first file found is used.
-const FALLBACKS: [&[&str]; 7] = [&["segoeui.ttf"], &["seguisym.ttf"], &["YuGothR.ttc", "msgothic.ttc"], &["msyh.ttc"], &["malgun.ttf"], &["LeelawUI.ttf"], &["Nirmala.ttc", "Nirmala.ttf"]];
+/// The PC's own fonts for what the text fonts cannot draw in a song title or a
+/// name: plain text, symbols (two groups: Linux has them as two files), then
+/// Japanese, Chinese, Korean, Thai and the Indian scripts. Of each group the first
+/// file found is used, and a group with none on this PC is left out.
+///
+/// Each group names Windows' file first (in its Fonts folder), then where the
+/// common Linux distributions keep theirs under /usr/share/fonts (Debian and Ubuntu,
+/// Arch, Fedora), then macOS's in /System/Library/Fonts: a PC has only its own.
+/// Without the Linux ones a heart or a Japanese title in a party's recap was an
+/// empty box there. Outline fonts only: the colour emoji fonts are pictures, which
+/// are not drawn.
+const FALLBACKS: [&[&str]; 8] = [
+    &[
+        "segoeui.ttf",
+        "truetype/dejavu/DejaVuSans.ttf",
+        "TTF/DejaVuSans.ttf",
+        "dejavu/DejaVuSans.ttf",
+        "dejavu-sans-fonts/DejaVuSans.ttf",
+        "truetype/noto/NotoSans-Regular.ttf",
+        "noto/NotoSans-Regular.ttf",
+        "google-noto/NotoSans-Regular.ttf",
+        "truetype/liberation/LiberationSans-Regular.ttf",
+        "liberation/LiberationSans-Regular.ttf",
+        "Helvetica.ttc",
+    ],
+    &[
+        "seguisym.ttf",
+        "truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "noto/NotoSansSymbols2-Regular.ttf",
+        "google-noto/NotoSansSymbols2-Regular.ttf",
+        "google-noto-sans-symbols-2-fonts/NotoSansSymbols2-Regular.ttf",
+        "truetype/ancient-scripts/Symbola_hint.ttf",
+        "TTF/Symbola.ttf",
+        "gdouros-symbola/Symbola.ttf",
+        "Apple Symbols.ttf",
+    ],
+    &["truetype/noto/NotoSansSymbols-Regular.ttf", "noto/NotoSansSymbols-Regular.ttf", "google-noto/NotoSansSymbols-Regular.ttf"],
+    &[
+        "YuGothR.ttc",
+        "msgothic.ttc",
+        "opentype/noto/NotoSansCJK-Regular.ttc",
+        "truetype/noto/NotoSansCJK-Regular.ttc",
+        "noto-cjk/NotoSansCJK-Regular.ttc",
+        "google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc",
+        "opentype/ipafont-gothic/ipag.ttf",
+        "truetype/fonts-japanese-gothic.ttf",
+        "\u{30d2}\u{30e9}\u{30ae}\u{30ce}\u{89d2}\u{30b4}\u{30b7}\u{30c3}\u{30af} W3.ttc",
+        "Hiragino Sans GB.ttc",
+    ],
+    &["msyh.ttc", "truetype/wqy/wqy-microhei.ttc", "wqy-microhei/wqy-microhei.ttc", "truetype/arphic/uming.ttc", "PingFang.ttc", "STHeiti Light.ttc"],
+    &["malgun.ttf", "truetype/nanum/NanumGothic.ttf", "nanum/NanumGothic.ttf", "truetype/unfonts-core/UnDotum.ttf", "AppleSDGothicNeo.ttc"],
+    &["LeelawUI.ttf", "truetype/noto/NotoSansThai-Regular.ttf", "noto/NotoSansThai-Regular.ttf", "google-noto/NotoSansThai-Regular.ttf", "truetype/tlwg/Loma.ttf", "Thonburi.ttc", "Supplemental/Thonburi.ttc"],
+    &[
+        "Nirmala.ttc",
+        "Nirmala.ttf",
+        "truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "noto/NotoSansDevanagari-Regular.ttf",
+        "google-noto/NotoSansDevanagari-Regular.ttf",
+        "truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        "Kohinoor.ttc",
+        "Supplemental/Devanagari Sangam MN.ttc",
+    ],
+];
+
+/// Where fonts are looked for on this PC: Windows' two folders, the user's own on
+/// Linux and macOS, then the system's there.
+fn font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(p).join("Microsoft/Windows/Fonts"));
+    }
+    if let Some(p) = std::env::var_os("WINDIR") {
+        dirs.push(PathBuf::from(p).join("Fonts"));
+    }
+    if let Some(p) = std::env::var_os("HOME") {
+        dirs.push(PathBuf::from(&p).join(".local/share/fonts"));
+        dirs.push(PathBuf::from(&p).join("Library/Fonts"));
+    }
+    for d in ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/jetbrains-mono", "/usr/share/fonts/JetBrainsMonoNerd", "/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts"] {
+        dirs.push(d.into());
+    }
+    dirs
+}
+
+/// The fallback fonts there are in `dirs`: for each group of `FALLBACKS` its first
+/// file that is on disk, with the name it is installed under. None for a group
+/// with no file here.
+fn fallbacks(dirs: &[PathBuf]) -> Vec<(String, &'static str)> {
+    let on_disk = |file: &&&str| dirs.iter().any(|d| d.join(file).is_file());
+    FALLBACKS.iter().filter_map(|files| files.iter().find(on_disk)).map(|file| (format!("fallback-{file}"), *file)).collect()
+}
 
 /// A font file, mapped from disk rather than read: the pages are the system's own,
 /// shared with every other program using the font, and only the parts drawn from
@@ -1376,6 +1464,9 @@ fn mapped(dirs: &[PathBuf], file: &str) -> Option<FontData> {
         // Safe enough: font files are not rewritten while in use (Windows holds
         // them open itself), and the map is only ever read.
         let map = unsafe { memmap2::Mmap::map(&f) }.ok()?;
+        // (A file that is no font, or a damaged one, is passed over like a missing
+        // one: handed on, it would stop the app as it opens.)
+        skrifa::FontRef::from_index(&map, 0).ok()?;
         let tweak = centred(&map);
         Some(FontData::from_blob(std::sync::Arc::new(map), 0).tweak(tweak))
     })
@@ -1421,20 +1512,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         _ => ("segoeui.ttf", "seguisb.ttf"),
     };
     const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(p).join("Microsoft/Windows/Fonts"));
-    }
-    if let Some(p) = std::env::var_os("WINDIR") {
-        dirs.push(PathBuf::from(p).join("Fonts"));
-    }
-    if let Some(p) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(&p).join(".local/share/fonts"));
-        dirs.push(PathBuf::from(&p).join("Library/Fonts"));
-    }
-    for d in ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/jetbrains-mono", "/usr/share/fonts/JetBrainsMonoNerd"] {
-        dirs.push(d.into());
-    }
+    let dirs = font_dirs();
     let find = |file: &str| mapped(&dirs, file);
     let mut fonts = FontDefinitions::default();
     // Each family lists its fonts in order; a character missing from one is taken
@@ -1457,7 +1535,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("ui-bold".into(), font.into());
         heavy.insert(0, "ui-bold".into());
     }
-    for (name, font) in FALLBACKS.iter().filter_map(|files| files.iter().find_map(|file| Some((format!("fallback-{file}"), find(file)?)))) {
+    for (name, font) in fallbacks(&dirs).into_iter().filter_map(|(name, file)| Some((name, find(file)?))) {
         fonts.font_data.insert(name.clone(), font.into());
         text.push(name.clone());
         heavy.push(name.clone());
@@ -1527,6 +1605,57 @@ mod tests {
         // The icon font, built in, is read the same way and barely moves.
         let nerd = centred(include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf"));
         assert!(nerd.y_offset_factor.abs() < 0.02, "{}", nerd.y_offset_factor);
+    }
+
+    #[test]
+    fn fallback_fonts_are_found_on_linux_and_macos_too_and_only_where_they_are() {
+        let root = std::env::temp_dir().join(format!("noobify-test-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |dir: &str, file: &str| {
+            let at = root.join(dir).join(file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, b"not a font").unwrap();
+        };
+        // Nothing on disk, nothing asked for (only Windows' names were known, so a
+        // Linux PC always got none: a heart or a Japanese title was an empty box).
+        assert!(fallbacks(&[root.join("linux")]).is_empty());
+        // Ubuntu as it comes, with its CJK and symbol fonts added.
+        for file in ["truetype/dejavu/DejaVuSans.ttf", "truetype/noto/NotoSansSymbols2-Regular.ttf", "truetype/noto/NotoSansSymbols-Regular.ttf", "opentype/noto/NotoSansCJK-Regular.ttc"] {
+            put("linux", file);
+        }
+        let found: Vec<&str> = fallbacks(&[root.join("empty"), root.join("linux")]).into_iter().map(|f| f.1).collect();
+        assert_eq!(found, ["truetype/dejavu/DejaVuSans.ttf", "truetype/noto/NotoSansSymbols2-Regular.ttf", "truetype/noto/NotoSansSymbols-Regular.ttf", "opentype/noto/NotoSansCJK-Regular.ttc"]);
+        // macOS.
+        for file in ["Helvetica.ttc", "Apple Symbols.ttf", "Hiragino Sans GB.ttc", "PingFang.ttc", "AppleSDGothicNeo.ttc", "Thonburi.ttc", "Kohinoor.ttc"] {
+            put("mac", file);
+        }
+        assert_eq!(fallbacks(&[root.join("mac")]).len(), 7);
+        // Windows, as before: its own names, the first of each group.
+        for file in ["segoeui.ttf", "seguisym.ttf", "YuGothR.ttc", "msgothic.ttc", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"] {
+            put("windows", file);
+        }
+        let found: Vec<(String, &str)> = fallbacks(&[root.join("windows"), root.join("linux")]);
+        assert_eq!(found.iter().map(|f| f.1).collect::<Vec<_>>(), ["segoeui.ttf", "seguisym.ttf", "truetype/noto/NotoSansSymbols-Regular.ttf", "YuGothR.ttc", "msyh.ttc", "malgun.ttf", "LeelawUI.ttf", "Nirmala.ttc"]);
+        assert_eq!(found[0].0, "fallback-segoeui.ttf");
+        // A file that is there but is no font is passed over, not handed to egui.
+        assert!(mapped(&[root.join("linux")], "truetype/dejavu/DejaVuSans.ttf").is_none());
+        assert!(mapped(&[root.join("linux")], "truetype/nothing.ttf").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+        // Every group but the second symbol set has a Windows, a Linux and a macOS
+        // name, so none of the three is left without it.
+        for (i, files) in FALLBACKS.iter().enumerate().filter(|(i, _)| *i != 2) {
+            assert!(files.iter().any(|f| f.contains('/') && !f.starts_with("Supplemental/")), "group {i} has no Linux font");
+            assert!(!files[0].contains('/'), "group {i} leads with Windows' own");
+        }
+        // A real one, where this PC has it: read, and with the heart the built-in
+        // fonts lack.
+        if let Some(dejavu) = mapped(&font_dirs(), "truetype/dejavu/DejaVuSans.ttf") {
+            use skrifa::MetadataProvider;
+            let font = skrifa::FontRef::new(AsRef::<[u8]>::as_ref(&*dejavu.font)).unwrap();
+            assert!(font.charmap().map('\u{2661}').is_some());
+            let nerd = skrifa::FontRef::new(include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf")).unwrap();
+            assert!(nerd.charmap().map('\u{2661}').is_none());
+        }
     }
 
     #[test]
