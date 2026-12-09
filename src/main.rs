@@ -1121,6 +1121,38 @@ fn already_running() -> bool {
     false
 }
 
+/// What is said when a noobify is running but stuck and this one could not close it:
+/// how to close it by hand on the system `os` (`std::env::consts::OS`), each in its
+/// own words. (Task Manager and noobify.exe are Windows' alone.)
+fn stuck_words(os: &str) -> String {
+    match os {
+        "windows" => "noobify couldn't close the one that's stuck.\n\nClose noobify.exe in Task Manager (Ctrl+Shift+Esc, then End task), and start noobify again.".to_owned(),
+        "macos" => "noobify is already open, but it isn't responding.\n\nClose it in Force Quit Applications (Option+Command+Esc, then Force Quit), and start noobify again.".to_owned(),
+        _ => "noobify is already open, but it isn't responding.\n\nEnd it in your system monitor, or in a terminal with: pkill -x noobify\nThen start noobify again.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod stuck_tests {
+    /// How to close a noobify that is stuck is said in the system's own words: Task
+    /// Manager and noobify.exe on Windows alone (macOS and Linux were told of them too).
+    #[test]
+    fn closing_a_stuck_noobify_is_said_for_each_system() {
+        let windows = super::stuck_words("windows");
+        assert!(windows.contains("Task Manager") && windows.contains("noobify.exe") && windows.contains("Ctrl+Shift+Esc"));
+        let mac = super::stuck_words("macos");
+        assert!(mac.contains("Force Quit") && mac.contains("Option+Command+Esc"), "{mac}");
+        let linux = super::stuck_words("linux");
+        assert!(linux.contains("pkill -x noobify") && linux.contains("system monitor"), "{linux}");
+        for other in [mac, linux, super::stuck_words("freebsd")] {
+            assert!(!other.contains("Task Manager") && !other.contains(".exe") && !other.contains("Ctrl+Shift+Esc"), "{other}");
+            assert!(other.contains("isn't responding") && other.contains("start noobify again"), "{other}");
+        }
+        // (The one for this system is one of them.)
+        assert!(!super::stuck_words(std::env::consts::OS).is_empty());
+    }
+}
+
 fn main() -> eframe::Result {
     procs::join();
     // (macOS: links are handed over as events, the first as noobify starts.)
@@ -1176,11 +1208,13 @@ fn main() -> eframe::Result {
     // every start: it is offered to be closed, and this one carries on.
     let running = !crate::offscreen() && already_running();
     if running && !remote::show_running() {
-        if !ask("noobify is already open, but it isn't responding.\n\nClose it and start noobify again?") {
+        // (Asked on Windows alone: elsewhere there is no box to ask in, and no closing
+        // the other one from here, so how to close it is said at once.)
+        if cfg!(windows) && !ask("noobify is already open, but it isn't responding.\n\nClose it and start noobify again?") {
             return Ok(());
         }
         if close_others() == 0 {
-            alert("noobify couldn't close the one that's stuck.\n\nClose noobify.exe in Task Manager (Ctrl+Shift+Esc, then End task), and start noobify again.");
+            alert(&stuck_words(std::env::consts::OS));
             return Ok(());
         }
     } else if running {
