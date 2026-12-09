@@ -2097,6 +2097,30 @@ fn songs_here() -> Vec<Track> {
     songs
 }
 
+/// Where the songs behind an album's or an artist's card are, when not where
+/// `card_songs` otherwise looks (the catalogue by a `deezer:` id, else Spotify): the
+/// cards of pages that are neither's, as they are kept in Jump back in and on Home.
+#[derive(Debug, PartialEq)]
+enum Behind<'a> {
+    /// A Discogs release, by one of its songs (`Track::album_id` of a Discogs song).
+    Release,
+    /// The album one of the catalogue's songs is on (`Nav::Album("track:deezer:…")`,
+    /// see `nav_for`): the song's id.
+    SongsAlbum(&'a str),
+    /// A YouTube channel or SoundCloud profile, by its link (see `source_of`).
+    Channel,
+    Other,
+}
+
+fn behind(kind: Kind, id: &str) -> Behind<'_> {
+    match kind {
+        Kind::Album if discogs::is_found(id) => Behind::Release,
+        Kind::Album => id.strip_prefix("track:").filter(|song| catalog::is_found(song)).map_or(Behind::Other, Behind::SongsAlbum),
+        Kind::Artist if id.starts_with("https://") => Behind::Channel,
+        _ => Behind::Other,
+    }
+}
+
 /// The songs behind a card, without opening its page: a playlist's (one made here,
 /// or Spotify's less those taken out here), an album's, an artist's best known, a
 /// crate's, a YouTube or SoundCloud playlist's, Liked Songs (those liked here, and
@@ -2104,6 +2128,17 @@ fn songs_here() -> Vec<Track> {
 /// radio is found around when opened from its card.
 fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: Option<&Api>) -> Result<Vec<Track>, String> {
     let need = || api.ok_or("Sign in to Spotify to play this".to_owned());
+    // What isn't Spotify's is never asked of Spotify (see `behind`).
+    match behind(kind, &c.id) {
+        Behind::Release => return discogs::opened(&c.id).map(|r| r.3).ok_or("That release could not be found".to_owned()),
+        Behind::SongsAlbum(song) => {
+            let album = catalog::song(song).map(|t| t.album_id).filter(|a| !a.is_empty()).ok_or("That song could not be found")?;
+            return catalog::album(&album).map(|a| a.1).ok_or("That album could not be found".to_owned());
+        }
+        // (The music among its latest uploads, as its radio is seeded.)
+        Behind::Channel => return youtube::channel_page(&c.id).map(|ch| youtube::music_only(ch.tracks)),
+        Behind::Other => {}
+    }
     match kind {
         Kind::Liked => {
             let mut songs = youtube::saved();
@@ -7324,6 +7359,38 @@ mod artist_link_tests {
         // What is SoundCloud's is said to be, and has none of YouTube's rows under it.
         for (link, sound) in [("https://soundcloud.com/flume/sets/skin", true), ("https://on.soundcloud.com/abc123", true), ("https://m.soundcloud.com/flume/x", true), ("https://www.youtube.com/playlist?list=PL1", false), ("https://youtu.be/dQw4w9WgXcQ", false), ("https://evil.com/soundcloud.com/x", false), ("crate:Amapiano", false), ("soundcloud.com/flume", false)] {
             assert_eq!(crate::youtube::is_sound_link(link), sound, "{link}");
+        }
+    }
+
+    /// The cards this branch keeps in Jump back in and on Home for pages that are not
+    /// Spotify's (a catalogue song's album, a Discogs release, a channel) are played
+    /// from where they are, never asked of Spotify ("Sign in to Spotify to play this").
+    #[test]
+    fn cards_of_pages_that_arent_spotifys_are_never_played_from_spotify() {
+        use super::{Behind, Kind, Page, behind, nav_for, source_of};
+        assert_eq!(behind(Kind::Album, "discogs:249504-0"), Behind::Release);
+        assert_eq!(behind(Kind::Album, "track:deezer:3135556"), Behind::SongsAlbum("deezer:3135556"));
+        assert_eq!(behind(Kind::Artist, "https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ"), Behind::Channel);
+        assert_eq!(behind(Kind::Artist, "https://soundcloud.com/flume"), Behind::Channel);
+        // Spotify's own, the catalogue's by id, and every other kind: as before.
+        for (kind, id) in [(Kind::Album, "4aawyAB9vmqN3uQ7FjRGTy"), (Kind::Album, "track:4aawyAB9vmqN3uQ7FjRGTy"), (Kind::Album, "deezer:302127"), (Kind::Artist, "3TVXtAsR1Inumwj472S9r4"), (Kind::Artist, "deezer:27"), (Kind::Artist, "discogs:1-0"), (Kind::YtList, "https://www.youtube.com/playlist?list=PL1"), (Kind::Playlist, "discogs:1-0"), (Kind::YtVideo, "track:deezer:1")] {
+            assert_eq!(behind(kind, id), Behind::Other, "{id}");
+        }
+        // What the pages themselves write to history plays back.
+        let page = Page { label: "album", title: "Discovery".into(), link: "https://soundcloud.com/flume".into(), ..Default::default() };
+        let card = |id: &str| Card { id: id.into(), ..Default::default() };
+        let discogs_song = Track { uri: "discogs:249504-3".into(), album_id: "discogs:249504-0".into(), ..Default::default() };
+        let written = [
+            (nav_for(Kind::YtVideo, &card("deezer:3135556")), Behind::SongsAlbum("deezer:3135556")),
+            (nav_for(Kind::Album, &card(&discogs_song.album_id)), Behind::Release),
+            (Nav::Channel(card("https://soundcloud.com/flume")), Behind::Channel),
+        ];
+        for (nav, from) in written {
+            let (kind, kept) = source_of(&nav, &page).expect("played from, it is kept");
+            assert_eq!(behind(kind, &kept.id), from, "{}", kept.id);
+            // (As it comes back from history.json.)
+            let back: Card = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+            assert_eq!(behind(kind, &back.id), from);
         }
     }
 
