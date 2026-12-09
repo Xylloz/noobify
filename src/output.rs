@@ -1134,6 +1134,11 @@ impl Decks {
                 self.fading = None;
             }
         }
+        // (Over a glide, rounded off all through: read between its frames, a song at
+        // full scale overshoots it, at the blend's ends too, where it is all but alone.)
+        if glide.is_some() {
+            overlap = 1.0;
+        }
         // The glide on a beat, as the next song's frames are: halfway is half its beats.
         if let Some(g) = self.glide.as_mut() {
             g.t = (g.t + g.k * g.rate_b()).min(1.0);
@@ -2906,6 +2911,44 @@ mod tests {
             assert!(whole <= 1.0 && whole > 0.9, "at {rate}: {whole}");
         }
         assert!(worst.0 <= 1.0, "at {}, the song going ending {} s into its Rise: clipped at {:.4}", worst.1, worst.2, worst.0);
+    }
+
+    /// Two songs at full scale, their sound all edges (two frames up, two down), blended
+    /// over a tempo glide: read between their frames, the curve through them overshoots
+    /// them by up to a quarter, at the blend's ends too, where one song is all but alone
+    /// and nothing else rounds the sum off. Never past full scale, either way it glides.
+    #[test]
+    fn glided_fade_catmull_rom_never_exceeds_full_scale() {
+        let mut worst = (0.0f32, TransitionMode::Fade, 0, 0.0);
+        for rate in [44_100u32, 48_000] {
+            for r in [GLIDE_MIN, 0.97, 1.03, GLIDE_MAX] {
+                for mode in [TransitionMode::Fade, TransitionMode::BassSwap] {
+                    let edges = |frames: usize| (0..frames).flat_map(|i| { let x = if i % 4 < 2 { 1.0 } else { -1.0 }; [x, -x] }).collect::<Vec<f32>>();
+                    let mut decks = Decks::new();
+                    let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+                    decks.claim(1, None);
+                    decks.ramp = RAMP;
+                    decks.primary.extend(edges(4 * rate as usize));
+                    let blend = Blend::of(TransitionSpec::of(mode, 2_000).glide(Some(r)), rate);
+                    assert!(blend.glide.is_some());
+                    decks.claim(2, Some(blend));
+                    decks.primary.extend(edges(4 * rate as usize));
+                    let (mut peak, mut read) = (0.0f32, 0.0f32);
+                    for n in 0..blend.frames + rate as u64 / 10 {
+                        let (l, rr) = decks.frame(&mut pa, &mut pb);
+                        assert!(l.is_finite() && rr.is_finite(), "frame {n}");
+                        read = read.max(decks.read[0].0.abs()).max(decks.read[1].0.abs());
+                        peak = peak.max(l.abs()).max(rr.abs());
+                    }
+                    assert!(decks.glide.is_none() && decks.primary_fade.is_none());
+                    assert!(read > 1.2, "{mode:?} at {rate}, {r}: the curve never overshot ({read})");
+                    if peak > worst.0 {
+                        worst = (peak, mode, rate, r);
+                    }
+                }
+            }
+        }
+        assert!(worst.0 <= 1.0, "{:?} at {}, gliding at {}: clipped at {:.4}", worst.1, worst.2, worst.3, worst.0);
     }
 
     /// A sample that isn't a number (a damaged file's, as the decoder gives it) never
