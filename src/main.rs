@@ -1583,6 +1583,46 @@ fn named_in(credit: &str, find: impl Fn(&str) -> Option<Card>) -> Option<Card> {
     names.iter().find_map(|name| find(name))
 }
 
+/// What a page kept from last time is (its label isn't kept with it), by how it was
+/// opened. A channel's page that was put together with an artist's entry (see
+/// `assemble`: it names a profile among its accounts) is that artist's page still, not
+/// a channel's again until the fresh one arrives.
+fn kept_label(nav: Option<&Nav>, page: &Page) -> &'static str {
+    match nav {
+        Some(Nav::Liked | Nav::Playlist(_)) => "playlist",
+        Some(Nav::Album(_)) => "album",
+        Some(Nav::Artist(_)) => "artist",
+        Some(Nav::Channel(_)) if page.kin.iter().any(kinship::Member::profile) => "artist",
+        Some(Nav::Channel(_)) => "channel",
+        _ => "",
+    }
+}
+
+/// The list a page is, when playing from it is starting that list (see
+/// `App::page_source`): what kind, and the card that opens it again.
+fn source_of(nav: &Nav, page: &Page) -> Option<(Kind, Card)> {
+    // Its cover, or the page's, or else its first song's (a radio has none of its own).
+    let art = |of: Option<&String>| of.or(page.art.as_ref()).cloned().or_else(|| page.tracks.iter().find_map(|t| t.art_big.clone().or(t.art.clone())));
+    let own = |id: &str| Card { id: id.to_owned(), name: page.title.clone(), sub: page.sub.clone(), art: art(None), ..Default::default() };
+    let with_art = |c: &Card| Card { art: art(c.art.as_ref()), ..c.clone() };
+    Some(match nav {
+        Nav::Album(id) => (Kind::Album, own(id)),
+        Nav::Playlist(c) => (Kind::Playlist, with_art(c)),
+        Nav::Liked => (Kind::Liked, liked_card()),
+        // (Not one still known by name alone: there is no id to open it again by.)
+        Nav::Artist(c) if !c.id.is_empty() => (Kind::Artist, with_art(c)),
+        // A channel's page is its artist's: opened again by its own link (see
+        // `nav_for`), once its page has said it.
+        Nav::Channel(_) if page.link.starts_with("https://") => (Kind::Artist, Card { sub: "Artist".into(), ..own(&page.link) }),
+        Nav::Radio(c) => (Kind::Radio, with_art(c)),
+        // (A release opened from a link is opened again by that link.)
+        Nav::YouTube(url) if (page.label == "youtube" && page.keepable) || page.label == "album" => (Kind::YtList, own(url)),
+        // (A shared list: its songs played by its mix, see `transitions::list_id`.)
+        Nav::YouTube(url) if page.label == "shared list" && url.starts_with(SHARED_LIST) => (Kind::YtList, own(url)),
+        _ => return None,
+    })
+}
+
 /// The page of an artist opened by name alone (`nav`, no id: a local file's, a Discogs
 /// record's, an upload's that names its artist), once its loader has `found` who that
 /// is: the same page, by their id. Until then it has nothing to follow, pin, keep or
@@ -1857,7 +1897,8 @@ fn one_artist(nav: &Nav, id: u64, on_screen: bool, player: Option<PlayerHandle>,
         return Ok(());
     }
     let found = match nav {
-        Nav::Channel(_) => artist_named(&api, spotify, name.trim_end_matches(" - Topic")),
+        // (By the artist's name, not the channel's: "DrakeVEVO" is looked for as Drake.)
+        Nav::Channel(_) => artist_named(&api, spotify, search::channel_name(&name)),
         _ if !catalog::is_found(&c.id) => catalog::artist(&name),
         _ => None,
     };
@@ -3775,13 +3816,7 @@ impl App {
     /// behind it. What arrived before it carries on behind it too, and takes over once
     /// it holds more, or is done (see `Msg::Tracks` and `Msg::Done`).
     fn show_kept(&mut self, ctx: &egui::Context, mut page: Page) {
-        page.label = match self.nav {
-            Some(Nav::Liked | Nav::Playlist(_)) => "playlist",
-            Some(Nav::Album(_)) => "album",
-            Some(Nav::Artist(_)) => "artist",
-            Some(Nav::Channel(_)) => "channel",
-            _ => "",
-        };
+        page.label = kept_label(self.nav.as_ref(), &page);
         if page.tracks.len() <= self.page.tracks.len() && page.sections.len() <= self.page.sections.len() {
             return;
         }
@@ -5494,24 +5529,7 @@ impl App {
     /// a YouTube playlist. Not search results, a single video and what is like it, or
     /// the Dig's crates, whose songs each count as themselves.
     fn page_source(&self) -> Option<jump::Source> {
-        let page = &self.page;
-        // Its cover, or the page's, or else its first song's (a radio has none of its own).
-        let art = |of: Option<&String>| of.or(page.art.as_ref()).cloned().or_else(|| page.tracks.iter().find_map(|t| t.art_big.clone().or(t.art.clone())));
-        let own = |id: &str| Card { id: id.to_owned(), name: page.title.clone(), sub: page.sub.clone(), art: art(None), ..Default::default() };
-        let with_art = |c: &Card| Card { art: art(c.art.as_ref()), ..c.clone() };
-        let (kind, card) = match self.nav.as_ref()? {
-            Nav::Album(id) => (Kind::Album, own(id)),
-            Nav::Playlist(c) => (Kind::Playlist, with_art(c)),
-            Nav::Liked => (Kind::Liked, liked_card()),
-            // (Not one still known by name alone: there is no id to open it again by.)
-            Nav::Artist(c) if !c.id.is_empty() => (Kind::Artist, with_art(c)),
-            Nav::Radio(c) => (Kind::Radio, with_art(c)),
-            // (A release opened from a link is opened again by that link.)
-            Nav::YouTube(url) if (page.label == "youtube" && page.keepable) || page.label == "album" => (Kind::YtList, own(url)),
-            // (A shared list: its songs played by its mix, see `transitions::list_id`.)
-            Nav::YouTube(url) if page.label == "shared list" && url.starts_with(SHARED_LIST) => (Kind::YtList, own(url)),
-            _ => return None,
-        };
+        let (kind, card) = source_of(self.nav.as_ref()?, &self.page)?;
         Some(jump::Source::clean(kind, card))
     }
 
@@ -7261,6 +7279,32 @@ mod artist_link_tests {
         assert_eq!(found("Drake - Topic", &["Drake"]).0.as_deref(), Some("Drake"));
         assert_eq!(found("DrakeVEVO", &["Drake", "DrakeVEVO"]).0.as_deref(), Some("DrakeVEVO"));
         assert_eq!(found("Nobody Known", &["Drake"]).0, None);
+    }
+
+    /// A channel's page put together with an artist's entry is that artist's page:
+    /// its kept copy comes back as one, and playing from either kind of channel page
+    /// is playing from an artist (Jump back in), opened again by the channel's link.
+    #[test]
+    fn a_channels_page_is_an_artists_kept_and_played_from() {
+        use super::{Kind, Page, kept_label, source_of};
+        let link = "https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ";
+        let nav = Nav::Channel(Card { id: link.into(), name: "DrakeVEVO".into(), ..Default::default() });
+        let member = |rank: u8, page: &str| crate::kinship::Member { id: crate::kinship::kin_id(page), page: page.into(), name: "Drake".into(), rank, ..Default::default() };
+        let plain = Page { title: "DrakeVEVO".into(), link: link.into(), ..Default::default() };
+        let merged = Page { title: "Drake".into(), kin: vec![member(0, "3TVXtAsR1Inumwj472S9r4")], ..plain.clone() };
+        let with_topic = Page { kin: vec![member(4, "https://www.youtube.com/channel/UCtopic")], ..plain.clone() };
+        assert_eq!((kept_label(Some(&nav), &plain), kept_label(Some(&nav), &merged), kept_label(Some(&nav), &with_topic)), ("channel", "artist", "channel"));
+        assert_eq!((kept_label(Some(&Nav::Artist(Card::default())), &plain), kept_label(Some(&Nav::Album("x".into())), &plain), kept_label(Some(&Nav::Home), &plain)), ("artist", "album", ""));
+        for page in [&plain, &merged] {
+            let Some((kind, card)) = source_of(&nav, page) else { panic!("a channel's page is played from") };
+            assert!(kind == Kind::Artist && card.id == link && card.name == page.title);
+            assert!(matches!(super::nav_for(kind, &card), Nav::Channel(c) if c.id == link));
+        }
+        // Before the page has said its link (opened from an upload), there is nothing to open again.
+        assert!(source_of(&Nav::Channel(Card { id: "youtube:abcdefghijk".into(), ..Default::default() }), &Page::default()).is_none());
+        // An artist by name alone has no id to come back by; one found does.
+        assert!(source_of(&Nav::Artist(Card { name: "Drake".into(), ..Default::default() }), &merged).is_none());
+        assert!(source_of(&Nav::Artist(Card { id: "abc".into(), ..Default::default() }), &merged).is_some_and(|(k, c)| k == Kind::Artist && c.id == "abc"));
     }
 
     /// A page opened by an artist's name alone is theirs by id once the loader has

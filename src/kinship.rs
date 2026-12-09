@@ -614,6 +614,29 @@ mod tests {
         assert!(b.asked(&id, 10 + MB_NOT_FOUND));
     }
 
+    /// Once an artist's VEVO channel and their entry are both known (the entry is now
+    /// looked for by the artist's name, not the channel's: see `one_artist`), the two
+    /// are alike (`catalog::same_artist`), so who the channel is is worth asking
+    /// MusicBrainz, and its word puts them together. The name itself merges nothing.
+    #[test]
+    fn a_vevo_channel_is_unclear_by_its_artists_name_and_merges_only_on_musicbrainz() {
+        let mut b = Book::default();
+        let vevo = "https://www.youtube.com/channel/UCvevo";
+        b.note(seen(SPOTIFY, "Bloom", None, &songs("Bloom", 5), 1));
+        b.note(seen(vevo, "BloomVEVO", None, &[upload("Bloom - Midnight Drive (Official Video)", "BloomVEVO", 200_000)], 1));
+        // Its uploads are its own: "Bloom - …" on BloomVEVO is led by the channel's artist.
+        assert!(b.seen[vevo].songs[0].own);
+        assert_eq!(b.seen[vevo].account.kind, Kind::Channel);
+        assert_eq!(b.group(vevo, &Splits::default()).len(), 1, "a name alone, even with a shared song, merges nothing");
+        assert!(b.unclear(vevo, &Splits::default(), 10));
+        // Another channel that merely ends the same way is not the artist's.
+        b.note(seen("https://www.youtube.com/channel/UCother", "Bloomfield", None, &[], 1));
+        assert_eq!(b.around(vevo).len(), 2);
+        b.heard(vevo, vec![("mb-bloom".into(), vec![format!("https://open.spotify.com/artist/{SPOTIFY}")])], 10);
+        let g = b.group(vevo, &Splits::default());
+        assert_eq!(g.iter().map(|m| (m.rank, m.why.as_str())).collect::<Vec<_>>(), [(0, "Linked on MusicBrainz"), (5, "")]);
+    }
+
     #[test]
     fn musicbrainz_brings_in_a_renamed_channel_by_its_link() {
         let mut b = Book::default();

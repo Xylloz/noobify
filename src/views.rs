@@ -1629,7 +1629,7 @@ impl App {
                 let is_pinned = i < pins;
                 let here = match (&self.nav, kind) {
                     (Some(Nav::Playlist(x)), Kind::Playlist) | (Some(Nav::Artist(x)), Kind::Artist) => x.id == c.id,
-                    (Some(Nav::Channel(_)), Kind::Artist) => self.page.link == c.id,
+                    (Some(Nav::Channel(x)), Kind::Artist) => self.page.link == c.id || x.id == c.id || (self.page.label == "artist" && self.page.kin.iter().any(|m| m.page == c.id)),
                     (Some(Nav::Album(id)), Kind::Album) | (Some(Nav::YouTube(id)), Kind::YtList) => *id == c.id,
                     _ => false,
                 };
@@ -1782,6 +1782,8 @@ impl App {
             Nav::Album(id) if has(&self.albums, id) => Some(Pin::new(Shelf::Album, id)),
             Nav::Artist(c) if has(&self.artists, &c.id) => Some(Pin::new(Shelf::Artist, &c.id)),
             Nav::Channel(_) if has(&self.artists, &self.page.link) => Some(Pin::new(Shelf::Artist, &self.page.link)),
+            // (Followed as the artist it was put together with: see `followed_as`.)
+            Nav::Channel(_) if self.page.label == "artist" => self.page.kin.iter().find(|m| has(&self.artists, &m.page)).map(|m| Pin::new(Shelf::Artist, &m.page)),
             _ => None,
         }
     }
@@ -1883,7 +1885,8 @@ impl App {
         };
         // A channel's page is laid out as an artist's: it is the page of the artist of
         // the uploads it has.
-        let channel = matches!(self.nav, Some(Nav::Channel(_)));
+        // (One put together with an artist's entry is headed and listed as that artist's.)
+        let channel = matches!(self.nav, Some(Nav::Channel(_))) && self.page.label != "artist";
         let round = artist.is_some() || channel;
         // An artist's page lists the five best known songs until asked for all ten;
         // playing from it plays them all either way. A channel's lists all its uploads.
@@ -2114,15 +2117,23 @@ impl App {
                             // is, by its own link (once its page has said it), whoever put
                             // its uploads up.
                             let followable = followable(self.nav.as_ref(), &self.page);
-                            if let Some((id, sub)) = &followable {
+                            if let Some(own) = &followable {
+                                let (id, sub) = &followed_as(own, &self.page);
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
                                 let me = Card { id: id.clone(), name: self.page.title.clone(), sub: (*sub).into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0, explicit: false };
                                 // (An artist of several accounts is followed when any of them is.)
-                                let pages: Vec<String> = std::iter::once(id.clone()).chain(self.page.kin.iter().map(|m| m.page.clone())).collect();
+                                // (And one followed by the link its page was opened by.)
+                                let opened_by = match &self.nav {
+                                    Some(Nav::Channel(c)) if c.id.starts_with("https://") => Some(c.id.clone()),
+                                    _ => None,
+                                };
+                                let pages: Vec<String> = [id.clone(), own.0.clone()].into_iter().chain(opened_by).chain(self.page.kin.iter().map(|m| m.page.clone())).collect();
                                 let following = crate::kinship::followed(&pages, &self.artists);
                                 if chip(ui, if following { "Following" } else { "Follow" }, following) {
-                                    act = Some(Act::Follow(me.clone(), !following));
+                                    // (Stopping is about the one that is followed.)
+                                    let followed = self.artists.iter().find(|a| following && pages.contains(&a.id)).cloned();
+                                    act = Some(Act::Follow(followed.unwrap_or_else(|| me.clone()), !following));
                                 }
                                 if chip(ui, "Artist radio", false) {
                                     act = Some(Act::Open(Nav::Radio(crate::artist_radio(id, &me.name, me.art))));
@@ -11200,6 +11211,40 @@ fn followable(nav: Option<&Nav>, page: &crate::Page) -> Option<(String, &'static
         Nav::Channel(_) if page.link.starts_with("https://") => Some((page.link.clone(), if page.link.contains("//soundcloud.com/") { "SoundCloud" } else { "YouTube channel" })),
         _ => None,
     }
+}
+
+/// Who Follow and Artist radio mean on a page whose own account is `own` (see
+/// `followable`). A channel's page put together with an artist's entry (Spotify's, else
+/// the catalogue's) is that artist's page: they are who is followed and whose station
+/// plays, not the one channel the page happened to be opened by. Any other page: `own`.
+fn followed_as(own: &(String, &'static str), page: &crate::Page) -> (String, &'static str) {
+    let entry = page.kin.iter().filter(|m| m.rank <= 1 && !m.page.is_empty()).min_by_key(|m| m.rank);
+    match entry {
+        Some(m) if page.label == "artist" && own.1 != "Artist" => (m.page.clone(), "Artist"),
+        _ => own.clone(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_channel_put_together_with_an_artist_follows_and_tunes_in_to_the_artist() {
+    let link = "https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ";
+    let member = |rank: u8, page: &str| crate::kinship::Member { id: crate::kinship::kin_id(page), page: page.into(), rank, ..Default::default() };
+    let own = (link.to_owned(), "YouTube channel");
+    let plain = crate::Page { label: "channel", link: link.into(), ..Default::default() };
+    assert_eq!(followed_as(&own, &plain), own);
+    // Spotify's entry before the catalogue's, whichever order they came in; a Topic
+    // channel or a SoundCloud profile is never who the artist is followed as.
+    let merged = crate::Page { label: "artist", kin: vec![member(4, "https://www.youtube.com/channel/UCtopic"), member(1, "deezer:246791"), member(0, "3TVXtAsR1Inumwj472S9r4")], ..plain.clone() };
+    assert_eq!(followed_as(&own, &merged), ("3TVXtAsR1Inumwj472S9r4".to_owned(), "Artist"));
+    assert_eq!(crate::artist_radio(&followed_as(&own, &merged).0, "Drake", None).id, "spotify:artist:3TVXtAsR1Inumwj472S9r4");
+    let catalogue = crate::Page { kin: vec![member(1, "deezer:246791"), member(6, "https://soundcloud.com/drake")], ..merged.clone() };
+    assert_eq!(followed_as(&own, &catalogue), ("deezer:246791".to_owned(), "Artist"));
+    let channels = crate::Page { kin: vec![member(4, "https://www.youtube.com/channel/UCtopic")], ..merged.clone() };
+    assert_eq!(followed_as(&own, &channels), own);
+    // An artist's own page stays theirs, whoever else is on it.
+    let artist = ("abc".to_owned(), "Artist");
+    assert_eq!(followed_as(&artist, &merged), artist);
 }
 
 #[cfg(test)]

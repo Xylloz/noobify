@@ -1309,6 +1309,12 @@ fn channel_failure(raw: &str) -> String {
 /// those gone and those not out yet (a premiere has no length), each one knowing the
 /// channel, as the listing doesn't say it for each.
 fn channel_listing(v: &Value, link: &str) -> Channel {
+    // The channel by its id, when the listing says it: a page opened by a handle
+    // (a pasted "youtube.com/@name") is the same channel as its uploads lead to, is
+    // followed by the address that doesn't change, and is one MusicBrainz can be asked
+    // about (see `kinship::resource`).
+    let by_id = channel_link(v);
+    let link = if by_id.starts_with("https://www.youtube.com/channel/UC") { by_id.as_str() } else { link };
     let name = [&v["channel"], &v["uploader"]].iter().filter_map(|n| n.as_str()).find(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| text(&v["title"]).trim_end_matches(" - Videos").to_owned());
     let pictures: Vec<&Value> = v["thumbnails"].as_array().into_iter().flatten().collect();
     let size = |t: &Value| (t["width"].as_u64().unwrap_or(0), t["height"].as_u64().unwrap_or(0));
@@ -8220,6 +8226,16 @@ mod channel_tests {
         // so its artist link leads back here.
         assert!(c.tracks.iter().all(|t| t.artists == "zerofourtwozero" && t.channel == LINK));
         assert_eq!(channel_of(first).as_deref(), Some(LINK));
+        // Opened by its handle, it is the same channel, known by its id.
+        let by_handle = channel_listing(&v, "https://www.youtube.com/@zerofourtwozero");
+        assert_eq!(by_handle.link, LINK);
+        assert!(by_handle.tracks.iter().all(|t| t.channel == LINK));
+        // A listing that doesn't say its id (only a handle) is known by the link it
+        // was asked for.
+        let mut bare = v.clone();
+        bare.as_object_mut().unwrap().remove("channel_id");
+        bare.as_object_mut().unwrap().remove("channel_url");
+        assert_eq!(channel_listing(&bare, "https://www.youtube.com/@zerofourtwozero").link, "https://www.youtube.com/@zerofourtwozero");
     }
 
     #[test]
