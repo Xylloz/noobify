@@ -6024,7 +6024,10 @@ pub(crate) const CROSSFADE_LEAST_MS: u32 = 1_000;
 
 /// How long the song playing (`cur_ms` long) blends into the next (`next_ms` long; 0:
 /// not known) for the crossfade asked for (`cfg_ms`): never more than a third of
-/// either, and not at all for a song under 15 s, or under twice the crossfade.
+/// either, and not at all for a song under 15 s, or under twice the crossfade, or where
+/// that leaves a blend too short to be made (`CROSSFADE_LEAST_MS`, see `SeamPlan::late`:
+/// planned all the same, the next song was got ready for nothing, and a room told of it
+/// cut to the next song where its host played the first out).
 pub(crate) fn effective_crossfade_ms(cfg_ms: u32, cur_ms: u32, next_ms: u32) -> u32 {
     if cfg_ms == 0 || cur_ms < CROSSFADE_SHORTEST_MS || cur_ms < cfg_ms.saturating_mul(2) {
         return 0;
@@ -6033,7 +6036,7 @@ pub(crate) fn effective_crossfade_ms(cfg_ms: u32, cur_ms: u32, next_ms: u32) -> 
     if next_ms > 0 {
         ms = ms.min(next_ms / 3);
     }
-    ms
+    if ms < CROSSFADE_LEAST_MS { 0 } else { ms }
 }
 
 /// Whether `next` follows `cur` on the same album played straight through, where the
@@ -6142,6 +6145,10 @@ pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMod
     let mut fade = if e.mode == TransitionMode::HardCut { 0 } else { (e.fade_secs as u32 * 1000).min(end / 3) };
     if next_ms > 0 {
         fade = fade.min((next_ms - in_ms) / 3);
+    }
+    // (Too short to be made, see `late`: no blend, here as there.)
+    if fade < CROSSFADE_LEAST_MS {
+        fade = 0;
     }
     // (A blend of no length is a cut: made only where the seam asks for one, or trims.)
     if fade == 0 && e.mode != TransitionMode::HardCut && end == cur_ms && in_ms == 0 {
@@ -9927,6 +9934,37 @@ mod mix_tests {
         let plain = seam_plan(5_000, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None).unwrap();
         assert_eq!((plain.mode, plain.fade_ms, plain.due_ms, plain.in_ms, plain.trims), (TransitionMode::Fade, 5_000, 195_000, 0, false));
         assert_eq!(seam_plan(0, TransitionMode::Fade, 200_000, 180_000, NO_BARS, None), None);
+    }
+
+    /// A blend too short to be made is never planned: into a next song so short that a
+    /// third of it is under a second, there is none (the song plays out, the next starts
+    /// as usual), by Settings' crossfade or a seam alike. Whatever is planned (and told
+    /// to a listening party's room, see `along::plan_seam`) is what the player then
+    /// begins: a room never makes a cut of a blend its host let go of.
+    #[test]
+    fn effective_crossfade_ms_returns_zero_below_crossfade_least_ms() {
+        for (next_ms, third) in [(500, 166), (1_000, 333), (2_997, 999)] {
+            assert_eq!(next_ms / 3, third);
+            assert_eq!(effective_crossfade_ms(6_000, 200_000, next_ms), 0, "a blend of {third} ms");
+            assert_eq!(crossfade_for(6_000, 200_000, next_ms, NO_BARS), 0);
+            assert_eq!(seam_plan(6_000, TransitionMode::Fade, 200_000, next_ms, NO_BARS, None), None);
+            // A seam made by hand: none, or a cut where it trims.
+            assert_eq!(seam_plan(0, TransitionMode::Fade, 200_000, next_ms, NO_BARS, Some(&edge(TransitionMode::Fade, 3, 0, 0))), None);
+            let cut = seam_plan(0, TransitionMode::Fade, 200_000, next_ms, NO_BARS, Some(&edge(TransitionMode::Fade, 3, 5_000, 0))).unwrap();
+            assert_eq!((cut.mode, cut.fade_ms, cut.due_ms, cut.end_ms), (TransitionMode::HardCut, 0, 195_000, 195_000));
+        }
+        assert_eq!(effective_crossfade_ms(6_000, 200_000, 3_000), CROSSFADE_LEAST_MS);
+        assert_eq!(effective_crossfade_ms(6_000, 200_000, 3_600), 1_200);
+        assert_eq!(effective_crossfade_ms(1_000, 200_000, 200_000), 1_000);
+        // Whatever is planned is begun, when due, as planned.
+        for next_ms in [0, 400, 1_000, 2_999, 3_000, 4_000, 9_000, 30_000, 180_000] {
+            for seam in [None, Some(edge(TransitionMode::Overlap, 4, 0, 0)), Some(edge(TransitionMode::Fade, 2, 8_000, 1_500)), Some(edge(TransitionMode::HardCut, 0, 0, 0))] {
+                let Some(plan) = seam_plan(6_000, TransitionMode::Fade, 200_000, next_ms, NO_BARS, seam.as_ref()) else { continue };
+                let spec = armed(&plan, plan.due_ms.saturating_sub(CROSSFADE_ARM_MS)).unwrap_or_else(|| panic!("planned and never begun: {plan:?}"));
+                assert_eq!((spec.mode, (spec.fade_secs * 1000.0).round() as u32), (plan.mode, plan.fade_ms), "{plan:?}");
+                assert!(plan.mode == TransitionMode::HardCut || plan.fade_ms >= CROSSFADE_LEAST_MS, "{plan:?}");
+            }
+        }
     }
 
     /// The blend is armed a moment early on the very frame it is due (the speakers
