@@ -3043,10 +3043,9 @@ impl App {
             }
             Some(Act::Reload(nav)) => self.go(&ctx, nav),
             Some(Act::Report(error)) => self.open_feedback(Some(&error)),
-            Some(Act::Remove(c)) => {
-                self.hide_from_library(&ctx, &c);
-                self.go(&ctx, Nav::Home);
-            }
+            // (Asked from the playlist's own page, which `hide_from_library` leaves
+            // for Home itself: going there again here loaded Home twice.)
+            Some(Act::Remove(c)) => self.hide_from_library(&ctx, &c),
             Some(Act::Follow(artist, on)) => self.follow(&ctx, artist, on),
             Some(Act::Split(off, group, name)) => {
                 crate::kinship::split(&off, &group);

@@ -8438,6 +8438,13 @@ mod playlist_page_tests {
         let hide = &main_src[main_src.find("    fn hide_from_library(&mut self, ctx: &egui::Context, c: &Card) {").unwrap()..];
         let hide = &hide[..hide.find("\n    }\n").unwrap()];
         assert!(hide.contains("if shows_list(self.nav.as_ref(), self.page.playlist_id.as_deref(), &c.id) {\n            self.go(ctx, Nav::Home);"));
+        // The page's own "Remove from your library" (a playlist gone from Spotify) is
+        // asked only from that playlist's page, so it leaves it to that: Home once.
+        let views_src = include_str!("views.rs");
+        let views_code = &views_src[..views_src.find("#[cfg(test)]").unwrap()];
+        assert_eq!(views_code.matches("Act::Remove(c.clone())").count(), 1, "asked from one place: the open playlist's page");
+        assert!(views_code.contains("Some(Nav::Playlist(c)) if self.page_error.as_deref() == Some(crate::PLAYLIST_GONE) => {"));
+        assert!(views_code.contains("Some(Act::Remove(c)) => self.hide_from_library(&ctx, &c),"));
     }
 
     /// A page as fetched, or as kept from last time, is the page as it was: what was
