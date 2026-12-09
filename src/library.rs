@@ -37,6 +37,11 @@ struct Own {
     /// this one while there are none, so it reads as it always did).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     albums: Vec<Card>,
+    /// The playlists made here by saving a list opened from a link whole ("Save to
+    /// library"), by what was saved: the link or id its page opens by, to the playlist
+    /// it became. Absent from older files.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    kept: HashMap<String, String>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -310,6 +315,22 @@ pub fn save_album(album: &Card, on: bool) {
         if on {
             own.albums.insert(0, Card { added: crate::now_secs(), ..album.clone() });
         }
+    });
+}
+
+/// The playlist made here by saving the list `source` whole (the link or id its page
+/// opens by), while it is still here. Another playlist of the same name is not it.
+pub fn kept_as(source: &str) -> Option<String> {
+    OWN.read(|own| own.kept.get(source).filter(|id| own.lists.iter().any(|l| l.0 == **id)).cloned())
+}
+
+/// Notes that the playlist `id` is the list `source`, saved whole. (What is noted of
+/// playlists since deleted goes, now that it is past undoing.)
+pub fn keep_from(source: &str, id: &str) {
+    change(|own| {
+        let lists = &own.lists;
+        own.kept.retain(|_, kept| lists.iter().any(|l| l.0 == *kept));
+        own.kept.insert(source.to_owned(), id.to_owned());
     });
 }
 
@@ -720,6 +741,41 @@ mod tests {
         super::save_album(&b, false);
         assert!(!super::saves_album(&a.id) && mine().is_empty());
         assert_eq!(super::albums(&spotify).into_iter().filter(|c| c.id.starts_with("toggle-test:")).count(), 2);
+    }
+
+    /// "Save to library" knows what it saved by the link it was opened by: a playlist
+    /// that only has the same name is not it, and one deleted since no longer counts.
+    #[test]
+    fn a_list_saved_whole_is_known_by_its_link_not_its_name() {
+        crate::store::test_profile();
+        let link = "https://www.youtube.com/playlist?list=PLkept-by-link";
+        // A playlist of the listener's own already called what the link's is.
+        let same_name = super::create("Road trip (kept test)");
+        assert_eq!(super::kept_as(link), None);
+        let made = super::create("Road trip (kept test)");
+        super::keep_from(link, &made.id);
+        assert_eq!(super::kept_as(link).as_deref(), Some(made.id.as_str()));
+        assert_eq!(super::kept_as("https://www.youtube.com/playlist?list=PLanother"), None);
+        // Deleted, the link can be saved again; put back (an undo), it is saved still.
+        super::delete(&made.id);
+        assert_eq!(super::kept_as(link), None);
+        super::restore(&made, Vec::new());
+        assert_eq!(super::kept_as(link).as_deref(), Some(made.id.as_str()));
+        // Saved again after a delete, it is the new one; the old note is let go of.
+        super::delete(&made.id);
+        let again = super::create("Road trip (kept test)");
+        super::keep_from("spotify-list-kept-test", &again.id);
+        super::keep_from(link, &again.id);
+        assert_eq!(super::kept_as(link).as_deref(), Some(again.id.as_str()));
+        assert!(!super::load().kept.values().any(|id| *id == made.id));
+        // (Read back from the file as written, and by a build from before.)
+        let own = super::load();
+        let back: super::Own = serde_json::from_str(&serde_json::to_string(&own).unwrap()).unwrap();
+        assert_eq!(back.kept.get(link), Some(&again.id));
+        assert!(!serde_json::to_string(&super::Own::default()).unwrap().contains("kept"));
+        for id in [&same_name.id, &again.id] {
+            super::delete(id);
+        }
     }
 
     #[test]

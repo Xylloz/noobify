@@ -492,6 +492,8 @@ enum Undo {
 enum Edit {
     /// A new playlist holding these songs (played as this mix, for a shared list's).
     Create(String, Vec<Track>, Option<crate::transitions::PlaylistMix>),
+    /// A list opened from a link, saved whole as a playlist of the listener's own.
+    Keep(Kept),
     /// These songs go into this playlist.
     Add(Card, Vec<Track>),
     Remove(String, Track),
@@ -501,6 +503,50 @@ enum Edit {
     Cover(String, bool),
     /// This song's cover as the playlist's, kept as a copy of its own.
     SongCover(String, Track),
+}
+
+/// What "Save to library" keeps of the page it is on.
+struct Kept {
+    name: String,
+    songs: Vec<Track>,
+    /// A shared list's mix, kept as the new playlist's own.
+    mix: Option<crate::transitions::PlaylistMix>,
+    /// The page's cover.
+    art: Option<String>,
+    /// What was saved: the link or id the page opens by (see `kept_source`).
+    source: String,
+}
+
+/// What a page that can be saved whole is known by once it is: the link or id it
+/// opens by. Not its title: another playlist may well be called the same.
+fn kept_source(nav: Option<&Nav>) -> Option<String> {
+    match nav? {
+        Nav::YouTube(link) => Some(link.clone()),
+        Nav::Playlist(c) => Some(c.id.clone()),
+        _ => None,
+    }
+}
+
+/// The page's cover, when the playlist made of it would not show it by itself (a
+/// playlist made here shows its first song's that has one): what is kept as its own.
+fn cover_to_keep(art: Option<&str>, songs: &[Track]) -> Option<String> {
+    art.filter(|art| songs.iter().find_map(|t| t.art.as_deref()) != Some(*art)).map(str::to_owned)
+}
+
+/// Makes a playlist of these songs (played as this mix, for a shared list's).
+fn make_playlist(name: &str, with: Vec<Track>, mix: Option<crate::transitions::PlaylistMix>) -> Card {
+    let named = with.iter().any(|t| crate::resolve::is_named(&t.uri));
+    let card = library::create(name);
+    library::add(&card.id, with);
+    // (A shared list's mix, kept as the new playlist's own.)
+    if let Some(mix) = mix {
+        crate::transitions::import_mix(&card.id, mix);
+    }
+    // (Songs known by name alone in it, from a page kept whole, are looked up.)
+    if named {
+        crate::resolve::wake();
+    }
+    card
 }
 
 /// A small window asking for a playlist name.
@@ -6060,23 +6106,44 @@ impl App {
         let mut undo = None;
         // The playlists themselves change (one made, renamed or gone), not only what
         // one holds: Home shows them, so its copy kept ready is let go of below.
-        let lists_change = matches!(edit, Edit::Create(..) | Edit::Rename(..) | Edit::Delete(_));
+        let lists_change = matches!(edit, Edit::Create(..) | Edit::Keep(_) | Edit::Rename(..) | Edit::Delete(_));
         let mut leave = false;
+        // A page saved whole: the playlist it became, opened in its place below.
+        let mut kept = None;
         let done = match edit {
             Edit::Create(name, with, mix) => {
                 fetch(&with);
-                let named = with.iter().any(|t| crate::resolve::is_named(&t.uri));
-                let card = library::create(&name);
-                library::add(&card.id, with);
-                // (A shared list's mix, kept as the new playlist's own.)
-                if let Some(mix) = mix {
-                    crate::transitions::import_mix(&card.id, mix);
-                }
-                // (Songs known by name alone in it, from a page kept whole, are looked up.)
-                if named {
-                    crate::resolve::wake();
-                }
+                make_playlist(&name, with, mix);
                 format!("Created \"{name}\"")
+            }
+            Edit::Keep(Kept { name, songs, mix, art, source }) => {
+                // (Saved already, by a second click before the page changed: once.)
+                if let Some(id) = library::kept_as(&source) {
+                    kept = Some(id);
+                    format!("\"{name}\" is in your library")
+                } else {
+                    fetch(&songs);
+                    let cover = cover_to_keep(art.as_deref(), &songs);
+                    let card = make_playlist(&name, songs, mix);
+                    library::keep_from(&source, &card.id);
+                    let said = format!("Created \"{name}\"");
+                    // Its cover is kept as the page had it, as a copy of the playlist's
+                    // own (read off this thread; the playlist is there meanwhile).
+                    if let Some(cover) = cover {
+                        let (tx, wake, id, said) = (self.tx.clone(), ctx.clone(), card.id.clone(), said.clone());
+                        crate::pool::spawn(move || {
+                            let done = art::picture(&cover).and_then(|bytes| image::load_from_memory(&bytes).map_err(|e| e.to_string())).and_then(|picture| library::set_cover_picture(&id, &picture));
+                            if let Err(why) = &done {
+                                trace(&format!("kept playlist's cover: {why}"));
+                            }
+                            // (Said as it was either way: the playlist is made.)
+                            let _ = tx.send(Msg::Covered(id, Ok(said)));
+                            wake.request_repaint();
+                        });
+                    }
+                    kept = Some(card.id);
+                    said
+                }
             }
             Edit::Add(list, songs) => {
                 fetch(&songs);
@@ -6178,6 +6245,12 @@ impl App {
         }
         if leave {
             self.go(ctx, Nav::Home);
+        }
+        // The page saved is now a playlist of the library's: that is what is open,
+        // to add to, take from and rename, in place of the copy it was read from
+        // (which stays a step back).
+        if let Some(card) = kept.and_then(|id| self.playlists.iter().find(|c| c.id == id).cloned()) {
+            self.open(ctx, Nav::Playlist(card));
         }
         self.say(done, undo);
     }
@@ -8415,6 +8488,48 @@ mod playlist_page_tests {
 
     fn uris(page: &Page) -> Vec<&str> {
         page.tracks.iter().map(|t| t.uri.as_str()).collect()
+    }
+
+    /// "Save to library" keeps the page whole: its songs, its cover where the new
+    /// playlist wouldn't show it by itself, and what it was saved from (the link it
+    /// opens by, not its name). Then the playlist it became is the page open, so it
+    /// is no longer a read-only copy whose "+" makes another.
+    #[test]
+    fn a_page_saved_whole_keeps_its_cover_and_becomes_the_playlist_open() {
+        crate::store::test_profile();
+        let with_art = |uri: &str, art: Option<&str>| Track { art: art.map(str::to_owned), ..song(uri) };
+        let songs = vec![with_art("youtube:keptaaaaaaa", None), with_art("youtube:keptbbbbbbb", Some("https://i.example/b.jpg"))];
+        // The page's own picture: kept. Its first song's (what a playlist made here
+        // shows anyway), or none: nothing to keep.
+        assert_eq!(cover_to_keep(Some("https://i.example/list.jpg"), &songs).as_deref(), Some("https://i.example/list.jpg"));
+        assert_eq!(cover_to_keep(Some("https://i.example/b.jpg"), &songs), None);
+        assert_eq!(cover_to_keep(None, &songs), None);
+        assert_eq!(cover_to_keep(Some("https://i.example/list.jpg"), &[]).as_deref(), Some("https://i.example/list.jpg"));
+        // Known by the link (or, one of Spotify's, its id): nothing else can be saved whole.
+        let link = "https://www.youtube.com/playlist?list=PLkept-page-test";
+        assert_eq!(kept_source(Some(&Nav::YouTube(link.into()))).as_deref(), Some(link));
+        assert_eq!(kept_source(Some(&Nav::Playlist(Card { id: "37i9dQZF1DXkept".into(), name: "Theirs".into(), ..Default::default() }))).as_deref(), Some("37i9dQZF1DXkept"));
+        assert!(kept_source(Some(&Nav::Home)).is_none() && kept_source(Some(&Nav::Liked)).is_none() && kept_source(None).is_none());
+        // Saved with a playlist of the same name there already: a playlist of its own,
+        // holding the page's songs in the page's order, and the link's from then on.
+        let same_name = library::create("Kept page test");
+        assert!(library::kept_as(link).is_none());
+        let made = make_playlist("Kept page test", songs.clone(), None);
+        library::keep_from(link, &made.id);
+        assert!(made.id != same_name.id && library::kept_as(link).as_deref() == Some(made.id.as_str()));
+        assert_eq!(youtube::extras(&made.id).iter().map(|t| t.uri.clone()).collect::<Vec<_>>(), ["youtube:keptaaaaaaa", "youtube:keptbbbbbbb"]);
+        assert!(youtube::extras(&same_name.id).is_empty());
+        for id in [&made.id, &same_name.id] {
+            library::delete(id);
+        }
+        let main_src = include_str!("main.rs");
+        let keep = &main_src[main_src.find("            Edit::Keep(Kept { name, songs, mix, art, source }) => {").unwrap()..main_src.find("            Edit::Add(list, songs) => {").unwrap()];
+        // Once per link, with its cover and under its link.
+        assert!(keep.contains("if let Some(id) = library::kept_as(&source) {"));
+        assert!(keep.contains("let cover = cover_to_keep(art.as_deref(), &songs);") && keep.contains("library::set_cover_picture(&id, &picture)"));
+        assert!(keep.contains("library::keep_from(&source, &card.id);") && keep.contains("kept = Some(card.id);"));
+        let after = &main_src[main_src.find("            Edit::Delete(id) => {").unwrap()..main_src.find("    fn lists_changed(&mut self) {").unwrap()];
+        assert!(after.contains("if let Some(card) = kept.and_then(|id| self.playlists.iter().find(|c| c.id == id).cloned()) {\n            self.open(ctx, Nav::Playlist(card));"));
     }
 
     /// An album saved to the library opens again from it, wherever it is from: one

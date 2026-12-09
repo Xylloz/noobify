@@ -2168,11 +2168,17 @@ impl App {
                             }
                             // A playlist opened from a link (Spotify's, YouTube's, SoundCloud's)
                             // can be kept whole in one click, as a playlist of your own.
-                            if self.page.keepable {
+                            // (Known as saved by what it is, the link it opens by, not by
+                            // its name: another playlist called the same is not it. And
+                            // not while its songs are still coming in, as Share: it would
+                            // be saved with only those here so far.)
+                            if let Some(source) = crate::kept_source(self.nav.as_ref()).filter(|_| self.page.keepable) {
                                 let name = self.page.title.trim().to_owned();
-                                let kept = self.playlists.iter().any(|c| c.name == name);
-                                if chip(ui, if kept { "In your library" } else { "Save to library" }, kept) && !kept {
-                                    act = Some(Act::Edit(Edit::Create(name, self.page.tracks.clone(), self.page.shared_mix.clone())));
+                                let kept = crate::library::kept_as(&source).is_some();
+                                let (words, ready, hint) = save_whole(kept, self.loading);
+                                // (Saved, it is lit and says so, as it did; waiting, greyed.)
+                                if chip_enabled(ui, words, kept, kept || ready).on_hover_text(hint).on_disabled_hover_text(hint).clicked() && ready {
+                                    act = Some(Act::Edit(Edit::Keep(crate::Kept { name, songs: self.page.tracks.clone(), mix: self.page.shared_mix.clone(), art: self.page.art.clone(), source })));
                                     // A party's mix: its recap says it's saved, as it did
                                     // when saved from there.
                                     if let Some(Nav::YouTube(link)) = &self.nav
@@ -8365,6 +8371,11 @@ pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
 }
 
 pub(crate) fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
+    chip_enabled(ui, label, on, true)
+}
+
+/// A chip that can't be clicked for now (`enabled` false): greyed, as egui greys it.
+fn chip_enabled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.bg } else { p.text });
     let fill = if on { p.accent } else { p.hover };
@@ -8372,7 +8383,7 @@ pub(crate) fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Respons
     // room left in the row, so a row of chips that wraps never wrapped (the last one
     // ran off the page instead, widening it for the list below).
     let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, vec2(9.0, 4.0));
-    let resp = ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend));
+    let resp = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend));
     ui.spacing_mut().button_padding = padding;
     resp
 }
@@ -8490,6 +8501,17 @@ fn list_tools_beside(left: f32, need: f32) -> bool {
 fn list_tools_w(songs: usize, asks_spotify: bool, counted_w: f32) -> f32 {
     let parts = [if songs > 15 { 150.0 } else { 0.0 }, if songs > 1 { 24.0 + 10.0 + 24.0 } else { 0.0 }, if asks_spotify { 30.0 } else { 0.0 }, counted_w];
     parts.iter().filter(|w| **w > 0.0).map(|w| w + 10.0).sum::<f32>() - if parts.iter().any(|w| *w > 0.0) { 10.0 } else { 0.0 }
+}
+
+/// "Save to library" on a page opened from a link: what it says, whether it can be
+/// clicked, and why. Saved already (`kept`), it says so and does nothing more; while
+/// the page's songs are still coming in (`loading`) it waits for all of them.
+fn save_whole(kept: bool, loading: bool) -> (&'static str, bool, &'static str) {
+    match (kept, loading) {
+        (true, _) => ("In your library", false, "Saved as a playlist of your own"),
+        (false, true) => ("Save to library", false, "Once all its songs are here"),
+        (false, false) => ("Save to library", true, "Keeps all of it as a playlist of your own"),
+    }
 }
 
 /// Whether an album's page says "Saved": it is among the library's albums, saved here
@@ -13820,6 +13842,36 @@ mod playlist_header_tests {
         // On a row of their own on a narrow page, beside the buttons on a wide one.
         assert_eq!(beside_at.first().map(|b| b.1), Some(false), "{beside_at:?}");
         assert_eq!(beside_at.last().map(|b| b.1), Some(true), "{beside_at:?}");
+    }
+
+    /// "Save to library" waits for all of a page's songs (clicked mid-load it saved
+    /// only those in so far), and says "In your library" for what was saved from this
+    /// very link, not for any playlist that happens to share its name.
+    #[test]
+    fn save_to_library_waits_for_the_songs_and_knows_what_it_saved() {
+        assert_eq!(save_whole(false, false), ("Save to library", true, "Keeps all of it as a playlist of your own"));
+        let (words, ready, _) = save_whole(false, true);
+        assert!(words == "Save to library" && !ready);
+        for loading in [false, true] {
+            let (words, ready, _) = save_whole(true, loading);
+            assert!(words == "In your library" && !ready);
+        }
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("let kept = crate::library::kept_as(&source).is_some();"));
+        assert!(code.contains("let (words, ready, hint) = save_whole(kept, self.loading);"));
+        assert!(!code.contains("self.playlists.iter().any(|c| c.name == name)"));
+        // Greyed while it waits, and its click does nothing then.
+        let ctx = egui::Context::default();
+        let (mut waiting, mut lit) = (true, false);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            waiting = chip_enabled(ui, "Save to library", false, false).enabled();
+            lit = chip_enabled(ui, "In your library", true, true).enabled();
+        });
+        out.textures_delta.clear();
+        assert!(!waiting && lit);
+        // The whole page goes with it: its cover and what it was opened by.
+        assert!(code.contains("Edit::Keep(crate::Kept { name, songs: self.page.tracks.clone(), mix: self.page.shared_mix.clone(), art: self.page.art.clone(), source })"));
     }
 
     /// An album's page has Save, and Saved once it is in the library (saved here or
