@@ -2033,6 +2033,11 @@ fn pasted(text: &str) -> Option<Nav> {
     let text = with_scheme.as_deref().unwrap_or(text);
     // A phone's share link (spotify.link/…, spoti.fi/…) is followed to the page it
     // stands for once the page loads (see `Nav::YouTube`).
+    // A channel's or a profile's own link is their page (see `Nav::Channel`), with its
+    // Follow and its radio, not a list of uploads opened as a playlist.
+    if let Some(link) = youtube::channel_at(text) {
+        return Some(Nav::Channel(Card { id: link, sub: "Channel".into(), ..Default::default() }));
+    }
     if youtube::is_link(text) || short_spotify(text) {
         return Some(Nav::YouTube(text.to_owned()));
     }
@@ -7279,6 +7284,50 @@ mod artist_link_tests {
         assert_eq!(found("Drake - Topic", &["Drake"]).0.as_deref(), Some("Drake"));
         assert_eq!(found("DrakeVEVO", &["Drake", "DrakeVEVO"]).0.as_deref(), Some("DrakeVEVO"));
         assert_eq!(found("Nobody Known", &["Drake"]).0, None);
+    }
+
+    /// A pasted channel or profile link opens their page (Follow, radio, their artist),
+    /// by one address whatever tab or spelling was pasted; a playlist, a set, a video
+    /// and a short link open as they always did.
+    #[test]
+    fn a_pasted_channel_or_profile_link_opens_their_page() {
+        let channel = |text: &str| match super::pasted(text) {
+            Some(Nav::Channel(c)) => Some(c.id),
+            _ => None,
+        };
+        for (pasted, link) in [
+            ("https://www.youtube.com/@Drake", "https://www.youtube.com/@Drake"),
+            ("youtube.com/@Drake/videos", "https://www.youtube.com/@Drake"),
+            ("https://m.youtube.com/@Drake/featured?si=abc", "https://www.youtube.com/@Drake"),
+            ("https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ", "https://www.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ"),
+            ("https://www.youtube.com/c/DrakeOfficial/", "https://www.youtube.com/c/DrakeOfficial"),
+            ("https://www.youtube.com/user/DrakeVEVO", "https://www.youtube.com/user/DrakeVEVO"),
+            ("https://soundcloud.com/flume", "https://soundcloud.com/flume"),
+            ("soundcloud.com/Flume/", "https://soundcloud.com/flume"),
+            ("https://m.soundcloud.com/flume/tracks?ref=x", "https://soundcloud.com/flume"),
+        ] {
+            assert_eq!(channel(pasted).as_deref(), Some(link), "{pasted}");
+            // (And it is a page kept and opened again as any channel's.)
+            assert!(keeps(&Nav::Channel(Card { id: link.into(), ..Default::default() })));
+        }
+        for list in [
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/@Drake?list=PL123",
+            "https://www.youtube.com/@Drake/videos/more",
+            "https://www.youtube.com/results?search_query=drake",
+            "https://www.youtube.com/channel/notachannel",
+            "https://music.youtube.com/channel/UCByOQJjav0CUDwxCk-jVNRQ",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://soundcloud.com/flume/sets/skin",
+            "https://soundcloud.com/flume/never-be-like-you",
+            "https://soundcloud.com/discover",
+            "https://soundcloud.com/search?q=flume",
+            "https://on.soundcloud.com/abc123",
+        ] {
+            assert!(matches!(super::pasted(list), Some(Nav::YouTube(l)) if l == list), "{list}");
+        }
+        assert!(crate::youtube::channel_at("https://evil.com/?youtube.com/@Drake").is_none() && crate::youtube::channel_at("@Drake").is_none());
     }
 
     /// A channel's page put together with an artist's entry is that artist's page:

@@ -273,6 +273,46 @@ pub fn is_link(text: &str) -> bool {
     host == "youtu.be" || ["youtube.com", "soundcloud.com"].iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|sub| sub.ends_with('.')))
 }
 
+/// The channel or profile a link is the page of, as `channel_page` takes it: a YouTube
+/// channel's (`/@handle`, `/channel/UC…`, `/c/name`, `/user/name`, with or without one
+/// of its tabs) or a SoundCloud profile's (`soundcloud.com/name`, or its tracks). None
+/// for anything else: a video, a playlist or a set, a search, a short link, or one of
+/// SoundCloud's own pages, which open as they always did.
+pub fn channel_at(text: &str) -> Option<String> {
+    if !is_link(text) {
+        return None;
+    }
+    let uri = text.parse::<::http::Uri>().ok()?;
+    let host = uri.host()?.to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    let parts: Vec<&str> = uri.path().split('/').filter(|p| !p.is_empty()).collect();
+    // (Not music.youtube.com: a channel there is often a Topic channel, with releases
+    // and no uploads to list, and opens as it did.)
+    if matches!(host, "youtube.com" | "www.youtube.com" | "m.youtube.com") {
+        // (A link with a playlist in it is that playlist's, wherever it points.)
+        if uri.query().is_some_and(|q| q.split('&').any(|kv| kv.starts_with("list="))) {
+            return None;
+        }
+        const TABS: [&str; 9] = ["videos", "featured", "shorts", "streams", "releases", "playlists", "community", "about", "podcasts"];
+        let tab = |rest: &[&str]| rest.is_empty() || (rest.len() == 1 && TABS.contains(&rest[0]));
+        return match parts.as_slice() {
+            [at, rest @ ..] if at.len() > 1 && at.starts_with('@') && tab(rest) => Some(format!("https://www.youtube.com/{at}")),
+            ["channel", id, rest @ ..] if id.starts_with("UC") && tab(rest) => Some(format!("https://www.youtube.com/channel/{id}")),
+            [kind @ ("c" | "user"), name, rest @ ..] if tab(rest) => Some(format!("https://www.youtube.com/{kind}/{name}")),
+            _ => None,
+        };
+    }
+    if matches!(host, "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com") {
+        // SoundCloud's own pages, which are nobody's profile.
+        const OWN: [&str; 22] = ["discover", "search", "stream", "you", "upload", "charts", "settings", "pages", "terms-of-use", "people", "tags", "popular", "signin", "messages", "notifications", "feed", "jobs", "imprint", "stations", "mobile", "pro", "library"];
+        return match parts.as_slice() {
+            [name] | [name, "tracks" | "popular-tracks"] if !OWN.contains(&name.to_ascii_lowercase().as_str()) => Some(format!("https://soundcloud.com/{}", name.to_ascii_lowercase())),
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Whether this song plays from the song bank: a YouTube video (`youtube:<id>`) or a
 /// SoundCloud track (`soundcloud:<id>`). Both go through everything here the same way;
 /// with the `youtube:` taken off, a SoundCloud id still says `soundcloud:` in front, and
