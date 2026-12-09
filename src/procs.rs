@@ -295,7 +295,16 @@ fn hand_over(cmd: &mut Command) -> std::io::Result<()> {
 /// Linux): the browser, the file manager. Those keep running after noobify closes.
 #[cfg(not(windows))]
 pub fn open(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
-    hand_over(opener().arg(what))
+    hand_over(opener().arg(no_option(what.as_ref())))
+}
+
+/// `what` as the opener is to be given it: a name that starts with "-" (a file in the
+/// folder noobify runs in, named "-Z" or "--help") with "./" before it, which names the
+/// same file and is never taken for one of the opener's own options. ("--" before it
+/// would not do: `xdg-open` takes that for an option it doesn't know.)
+#[cfg(not(windows))]
+fn no_option(what: &std::ffi::OsStr) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    if what.as_encoded_bytes().first() == Some(&b'-') { std::path::Path::new(".").join(what).into_os_string().into() } else { what.into() }
 }
 
 /// Shows `file` in the file manager (macOS, Linux): selected in Finder; on Linux, where
@@ -303,9 +312,21 @@ pub fn open(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
 #[cfg(not(windows))]
 pub fn reveal(file: &std::path::Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
-    return hand_over(opener().arg("-R").arg(file));
+    return hand_over(opener().arg("-R").arg(no_option(file.as_os_str())));
     #[cfg(not(target_os = "macos"))]
-    return open(file.parent().unwrap_or(file));
+    return open(folder_of(file));
+}
+
+/// The folder `file` is in, to open in the file manager (Linux): the one noobify runs
+/// in for a bare name, which has no folder before it.
+#[cfg(not(windows))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn folder_of(file: &std::path::Path) -> &std::path::Path {
+    match file.parent() {
+        Some(folder) if folder.as_os_str().is_empty() => std::path::Path::new("."),
+        Some(folder) => folder,
+        None => file,
+    }
 }
 
 /// Ends a helper and everything it started. yt-dlp's program is a launcher that runs
@@ -650,6 +671,31 @@ mod tests {
         let _ = child.wait();
         let mut status = 0;
         unsafe { libc::waitpid(watcher, &mut status, 0) };
+    }
+
+    /// A file whose name starts with "-" is handed to the opener as a file, never as
+    /// one of its options (macOS: `open -R -Z` ended with "invalid option -- Z"), and
+    /// everything else goes as it is.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_name_starting_with_a_dash_is_no_option() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        for (what, given) in [("-Z", "./-Z"), ("--help", "./--help"), ("-", "./-"), ("-songs/a.mp3", "./-songs/a.mp3")] {
+            assert_eq!(no_option(OsStr::new(what)), OsStr::new(given), "{what}");
+            // (The same file still.)
+            assert_eq!(Path::new(given).components().next_back(), Path::new(what).components().next_back());
+        }
+        for same in ["/home/someone/-Z", "song.mp3", "./-Z", "Music/-Z", "https://noobify.xyz/", "https://example.com/-x", ""] {
+            assert_eq!(no_option(OsStr::new(same)), OsStr::new(same), "{same}");
+        }
+        // What a file is shown in: its folder, which for a bare name is this one, and is
+        // no option either.
+        assert_eq!(folder_of(Path::new("-Z")), Path::new("."));
+        assert_eq!(folder_of(Path::new("song.mp3")), Path::new("."));
+        assert_eq!(folder_of(Path::new("/home/someone/Music/-Z")), Path::new("/home/someone/Music"));
+        assert_eq!(no_option(folder_of(Path::new("-songs/a.mp3")).as_os_str()), OsStr::new("./-songs"));
+        assert_eq!(folder_of(Path::new("/")), Path::new("/"));
     }
 
     #[test]
