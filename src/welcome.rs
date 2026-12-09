@@ -457,7 +457,7 @@ impl App {
                     painter.rect_filled(boxed, 6.0, p.accent);
                     painter.text(boxed.center(), egui::Align2::CENTER_CENTER, CHECK, font(11.0), p.on_accent());
                 } else {
-                    painter.rect_stroke(boxed, 6.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    painter.rect_stroke(boxed, 6.0, Stroke::new(1.0, theme::control_edge()), egui::StrokeKind::Inside);
                 }
                 let n = counts.get(&pick.path).copied();
                 let said = match n {

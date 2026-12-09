@@ -578,6 +578,42 @@ impl Palette {
         self.reads(on.lerp_to_gamma(dim, k.clamp(0.0, 1.0)), grounds, TEXT_CONTRAST)
     }
 
+    /// The edge of a control (a text box, an empty tick box), the tiles over
+    /// `grounds`: the theme's edge colour, moved until it stands 3:1 off what the
+    /// control lies on, as the edge of something to click or type in must. (The
+    /// edges of tiles and the lines between things stay the theme's own, faint.)
+    pub fn control_edge(&self, grounds: &[Color32]) -> Color32 {
+        let on = self.surfaces(grounds.first().copied().unwrap_or(self.bg))[0];
+        self.reads(over(self.border, on), grounds, MARK_CONTRAST)
+    }
+
+    /// The fill of text boxes: a step darker than the tiles either way.
+    pub fn field(&self) -> Color32 {
+        if self.light() { self.hover } else { self.bg.gamma_multiply(0.8) }
+    }
+
+    /// The words in an empty text box that say what goes in it: the text colour at
+    /// `alpha` over the box's fill, as egui fades them, but never so faint that
+    /// they stop being readable (they were 4.10:1 in Light's text boxes).
+    pub fn placeholder(&self, alpha: f32, grounds: &[Color32]) -> Color32 {
+        let on = over(self.field(), self.surfaces(grounds.first().copied().unwrap_or(self.bg))[0]);
+        self.reads(over(self.text.gamma_multiply(alpha), on), grounds, TEXT_CONTRAST)
+    }
+
+    /// The accent as a fill under the text colour (selected words, a pressed
+    /// button), the tiles over `grounds`: at `k` of itself, or as much less as keeps
+    /// the text on it readable (at 0.55 it was 3.56:1 on Skyline).
+    pub fn under_text(&self, k: f32, grounds: &[Color32]) -> Color32 {
+        let on = self.hardest(grounds);
+        let reads = |k: f32| contrast(self.text, over(self.accent.gamma_multiply(k), on)) >= TEXT_CONTRAST;
+        // (No fainter than a twelfth: under that it is no fill at all.)
+        let mut k = k;
+        while k - 0.01 >= 0.08 && !reads(k) {
+            k -= 0.01;
+        }
+        self.accent.gamma_multiply(k)
+    }
+
     /// The colour a place songs come from goes by, as its name is written in this
     /// theme: the place's own (Spotify green, YouTube red, SoundCloud orange; grey
     /// for a file on this PC, being no service's; the accent for noobify's own
@@ -640,6 +676,12 @@ pub fn mark(colour: Color32) -> Color32 {
 pub fn quiet(k: f32) -> Color32 {
     let (p, grounds) = pal_now();
     p.quiet(k, &grounds)
+}
+
+/// The edge of a control, now (see `Palette::control_edge`).
+pub fn control_edge() -> Color32 {
+    let (p, grounds) = pal_now();
+    p.control_edge(&grounds)
 }
 
 /// The edge of what is drawn on a card, now (see `Palette::card_edge`).
@@ -1111,7 +1153,23 @@ pub fn tick(ctx: &egui::Context) {
 
 fn paint(ctx: &egui::Context, palette: Palette) {
     *PALETTE.write().unwrap() = palette;
-    let p = palette;
+    // (Over the tile as it is filled without the visualiser, see `floor_tile_now`.)
+    let v = visuals(Palette { tile: floor_tile_now(&palette), ..palette }, &grounds_now(&palette));
+    ctx.set_visuals(v);
+    // Keep scrollbars out of the content: reserve a gutter instead of overlaying it.
+    ctx.all_styles_mut(|s| {
+        // Words here are for clicking, not for selecting: left selectable, every
+        // clickable title showed the text cursor instead of a hand.
+        s.interaction.selectable_labels = false;
+        s.spacing.scroll.floating_allocated_width = 12.0;
+        // Lists sit on see-through tiles over a picture, so there is no single colour
+        // for their ends to fade into; a fade would show as a band.
+        s.spacing.scroll.fade.strength = 0.0;
+    });
+}
+
+/// egui's own widgets in the colours of `p`, its tiles over `grounds`.
+fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     let mut v = if p.light() { egui::Visuals::light() } else { egui::Visuals::dark() };
     // How solid the soft edges of letters are drawn. Thin strokes (a monospace face at
     // small sizes above all) fade into a dark background with the stock setting; this
@@ -1127,10 +1185,12 @@ fn paint(ctx: &egui::Context, palette: Palette) {
     v.window_corner_radius = CornerRadius::same(RADIUS);
     v.menu_corner_radius = CornerRadius::same(5);
     // The fill of text boxes: a step darker than the tiles either way.
-    v.extreme_bg_color = if p.light() { p.hover } else { p.bg.gamma_multiply(0.8) };
+    v.extreme_bg_color = p.field();
     v.override_text_color = Some(p.text);
+    // (What an empty text box says goes in it, kept readable.)
+    v.weak_text_color = Some(p.placeholder(v.weak_text_alpha, grounds));
     v.hyperlink_color = p.accent2;
-    v.selection.bg_fill = p.accent.gamma_multiply(0.55);
+    v.selection.bg_fill = p.under_text(0.55, grounds);
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.slider_trailing_fill = true;
     let radius = CornerRadius::same(4);
@@ -1143,20 +1203,10 @@ fn paint(ctx: &egui::Context, palette: Palette) {
     v.widgets.hovered.bg_fill = p.accent.gamma_multiply(0.35);
     v.widgets.hovered.weak_bg_fill = p.accent.gamma_multiply(0.25);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-    v.widgets.active.bg_fill = p.accent.gamma_multiply(0.5);
-    v.widgets.active.weak_bg_fill = p.accent.gamma_multiply(0.4);
+    v.widgets.active.bg_fill = p.under_text(0.5, grounds);
+    v.widgets.active.weak_bg_fill = p.under_text(0.4, grounds);
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
-    ctx.set_visuals(v);
-    // Keep scrollbars out of the content: reserve a gutter instead of overlaying it.
-    ctx.all_styles_mut(|s| {
-        // Words here are for clicking, not for selecting: left selectable, every
-        // clickable title showed the text cursor instead of a hand.
-        s.interaction.selectable_labels = false;
-        s.spacing.scroll.floating_allocated_width = 12.0;
-        // Lists sit on see-through tiles over a picture, so there is no single colour
-        // for their ends to fade into; a fade would show as a band.
-        s.spacing.scroll.fade.strength = 0.0;
-    });
+    v
 }
 
 /// Clear's frosted glass: Windows blurs what is behind the window and shows it

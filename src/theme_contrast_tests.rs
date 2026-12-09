@@ -370,3 +370,71 @@ fn over_a_dark_ground_every_tile_is_as_it_was() {
         assert_eq!(tile_fill(&written(name)), written(name).tile, "{name}");
     }
 }
+
+#[test]
+fn the_edges_of_controls_stand_out_in_every_theme() {
+    // Were the theme's edge colour, as faint as the lines between things: 1.19:1
+    // on Midnight, where a text box or an empty tick box had no edge to speak of.
+    let m = written("Midnight");
+    assert!(contrast(m.border, m.bg) < 1.25, "{:.2}", contrast(m.border, m.bg));
+    for s in shown() {
+        let (p, plain) = s.now();
+        let edge = p.control_edge(&plain);
+        let got = least_on(&p, edge, &plain);
+        if s.told() {
+            let tile = p.surfaces(plain[0])[0];
+            eprintln!("{}: control edge {:?} {:.2}:1 -> {edge:?} {got:.2}:1 at worst", s.name, over(p.border, tile), least_on(&p, over(p.border, tile), &plain));
+        }
+        assert!(got >= MARK_CONTRAST - 0.01, "{}: a control's edge {edge:?} is {got:.2}:1", s.name);
+    }
+    // The tiles' own edges and the lines between things are the theme's, untouched.
+    assert_eq!(written("Midnight").border, Color32::from_rgb(24, 24, 28));
+    let (views, welcome) = (include_str!("views.rs"), include_str!("welcome.rs"));
+    assert_eq!(views.matches("inactive.bg_stroke = Stroke::new(1.0, theme::control_edge())").count(), 4);
+    assert!(!views.contains("inactive.bg_stroke = Stroke::new(1.0, p.border)"));
+    assert!(welcome.contains("rect_stroke(boxed, 6.0, Stroke::new(1.0, theme::control_edge())"));
+}
+
+#[test]
+fn placeholders_and_words_on_an_accent_fill_read_in_every_theme() {
+    // Were the text colour faded by egui's own measure in an empty text box (4.10:1
+    // on Light), and the text colour on the accent at half strength for selected
+    // words and a pressed button (3.56:1 on Skyline, 4.39:1 on Dark).
+    let dark = written("Dark");
+    let was = contrast(dark.text, over(dark.accent.gamma_multiply(0.5), dark.hardest(&[dark.bg])));
+    assert!(was < TEXT_CONTRAST, "{was:.2}");
+    for s in shown() {
+        let (p, plain) = s.now();
+        let v = visuals(p, &plain);
+        assert_eq!(v.extreme_bg_color, p.field());
+        // The placeholder, on the box's fill wherever the box lies.
+        let hint = v.weak_text_color.unwrap();
+        // (A text box is filled as `field`, or as a pointed-at row is, on a tile or in a popup.)
+        let [tile, _, popup, _] = p.surfaces(plain[0]);
+        let fields: Vec<Color32> = [tile, popup].into_iter().flat_map(|on| [over(p.field(), on), over(p.hover, on)]).collect();
+        let got = fields.iter().map(|f| contrast(hint, *f)).fold(f32::MAX, f32::min);
+        let old = over(p.text.gamma_multiply(v.weak_text_alpha), fields[0]);
+        assert!(got >= TEXT_CONTRAST - 0.01, "{}: a placeholder {hint:?} is {got:.2}:1", s.name);
+        // Selected words and a pressed button: the text colour on the accent's fill.
+        let mut worst = (f32::MAX, f32::MAX);
+        for (fill, k) in [(v.selection.bg_fill, 0.55), (v.widgets.active.bg_fill, 0.5), (v.widgets.active.weak_bg_fill, 0.4)] {
+            for on in p.surfaces(plain[0]).into_iter().chain(fields.iter().copied()) {
+                let (was, got) = (contrast(p.text, over(p.accent.gamma_multiply(k), on)), contrast(p.text, over(fill, on)));
+                worst = (worst.0.min(was), worst.1.min(got));
+                assert!(got >= TEXT_CONTRAST - 0.01, "{}: text on the accent at {k} over {on:?} is {got:.2}:1", s.name);
+            }
+            // Still the accent and still a fill that shows, never stronger than it was
+            // (a yellow as bright as the text over it is left a tenth of itself).
+            assert!(fill.a() >= 20 && fill.a() as f32 <= 255.0 * k + 1.0, "{}: {fill:?}", s.name);
+            if s.told() {
+                assert!(contrast(over(fill, tile), tile) >= 1.15, "{}: {fill:?} on a tile does not show", s.name);
+            }
+        }
+        if s.told() {
+            eprintln!("{}: placeholder {old:?} {:.2}:1 -> {hint:?} {got:.2}:1; text on accent fills {:.2}:1 -> {:.2}:1 (selection {} of 255, was 140)", s.name, contrast(old, fields[0]), worst.0, worst.1, v.selection.bg_fill.a());
+        }
+    }
+    // Where it read already the fill is as it was.
+    let ember = written("Ember");
+    assert_eq!(visuals(ember, &[ember.bg]).widgets.hovered.bg_fill, ember.accent.gamma_multiply(0.35));
+}

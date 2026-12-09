@@ -4705,7 +4705,7 @@ impl App {
                 for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
                     w.corner_radius = egui::CornerRadius::same(10);
                 }
-                v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+                v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::control_edge());
                 v.selection.stroke = Stroke::new(1.0, p.accent);
                 egui::Grid::new("local-edit-grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     for (label, text, hint) in [("Title", &mut d.title, "Song title"), ("Artist", &mut d.artist, "Who made it"), ("Album", &mut d.album, "What it's from (optional)")] {
@@ -4808,7 +4808,7 @@ impl App {
                     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
                         w.corner_radius = egui::CornerRadius::same(10);
                     }
-                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::control_edge());
                     v.selection.stroke = Stroke::new(1.0, p.accent);
                     let margin = egui::Margin { left: 10, right: 10, top: 8, bottom: 8 };
                     let hint = match d.category {
@@ -4974,7 +4974,7 @@ impl App {
                     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
                         w.corner_radius = egui::CornerRadius::same(10);
                     }
-                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::control_edge());
                     v.selection.stroke = Stroke::new(1.0, p.accent);
                     ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Playlist name").desired_width(width).margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 7 }))
                 })
@@ -10294,7 +10294,7 @@ pub(crate) fn search_field_as(ui: &mut Ui, text: &mut String, hint: &str, width:
                 w.corner_radius = egui::CornerRadius::same(15);
             }
             // A hairline edge: on a dialog as dark as the field, it vanished.
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::control_edge());
             v.selection.stroke = Stroke::new(1.0, p.accent);
             // (The font's line has more room above the capitals than below the
             // baseline: one more point above centres the words.)
