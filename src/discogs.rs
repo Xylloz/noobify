@@ -213,6 +213,8 @@ fn tracks(id: u64, r: &Release, hit: Option<&Hit>) -> Vec<Track> {
         name: s.title.clone(),
         artists: s.artists.clone(),
         album: r.title.clone(),
+        // The release it is on, which has a page (see `opened`, by any of its songs).
+        album_id: format!("discogs:{id}-0"),
         art: art.clone().or(art_big.clone()),
         art_big: art_big.clone(),
         duration_ms: s.secs.saturating_mul(1000),

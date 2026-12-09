@@ -273,6 +273,13 @@ pub fn is_link(text: &str) -> bool {
     host == "youtu.be" || ["youtube.com", "soundcloud.com"].iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|sub| sub.ends_with('.')))
 }
 
+/// Whether a link (see `is_link`) is SoundCloud's rather than YouTube's: a set, a
+/// track, a profile, a phone's short link. What its page is said to be from.
+pub fn is_sound_link(text: &str) -> bool {
+    let host = text.parse::<::http::Uri>().ok().and_then(|uri| uri.host().map(|h| h.trim_end_matches('.').to_ascii_lowercase()));
+    is_link(text) && host.is_some_and(|h| h == "soundcloud.com" || h.ends_with(".soundcloud.com"))
+}
+
 /// The channel or profile a link is the page of, as `channel_page` takes it: a YouTube
 /// channel's (`/@handle`, `/channel/UC…`, `/c/name`, `/user/name`, with or without one
 /// of its tabs) or a SoundCloud profile's (`soundcloud.com/name`, or its tracks). None

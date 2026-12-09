@@ -1961,7 +1961,7 @@ impl App {
                 ui.vertical(|ui| {
                     if !is_home {
                         ui.add_space(if self.page.label.is_empty() { 0.0 } else if round { 30.0 } else { 14.0 });
-                        ui.label(RichText::new(caption(self.page.label)).size(12.0).color(p.accent2));
+                        ui.label(RichText::new(caption(self.page.label, self.nav.as_ref())).size(12.0).color(p.accent2));
                     }
                     let size = if is_home { 24.0 } else if round { 44.0 } else { 32.0 };
                     let title = RichText::new(&self.page.title).size(size).strong().family(theme::bold());
@@ -2402,6 +2402,7 @@ impl App {
                 // Said for people: what happened, what to do, and the raw error behind
                 // "Details" for a bug report.
                 let service = match &self.nav {
+                    Some(Nav::YouTube(url)) if crate::youtube::is_sound_link(url) => "SoundCloud",
                     Some(Nav::YouTube(_)) => "YouTube",
                     Some(Nav::Search(_)) => "the internet",
                     _ => "Spotify",
@@ -9917,8 +9918,11 @@ fn act_reload(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn caption(label: &str) -> String {
+/// The small word over a page's title: what the page is, and for a pasted link where
+/// it is from (a SoundCloud set is not said to be YouTube's).
+fn caption(label: &str, nav: Option<&Nav>) -> String {
     match label {
+        "youtube" if matches!(nav, Some(Nav::YouTube(url)) if crate::youtube::is_sound_link(url)) => "SoundCloud".to_owned(),
         "youtube" => "YouTube".to_owned(),
         _ => {
             let mut chars = label.chars();
@@ -11223,6 +11227,15 @@ fn followed_as(own: &(String, &'static str), page: &crate::Page) -> (String, &'s
         Some(m) if page.label == "artist" && own.1 != "Artist" => (m.page.clone(), "Artist"),
         _ => own.clone(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_soundcloud_page_is_not_captioned_youtube() {
+    let set = Nav::YouTube("https://soundcloud.com/flume/sets/skin".into());
+    let list = Nav::YouTube("https://www.youtube.com/playlist?list=PL1".into());
+    assert_eq!((caption("youtube", Some(&set)), caption("youtube", Some(&list)), caption("youtube", None)), ("SoundCloud".to_owned(), "YouTube".to_owned(), "YouTube".to_owned()));
+    assert_eq!((caption("album", Some(&set)), caption("shared list", None), caption("", None)), ("Album".to_owned(), "Shared list".to_owned(), String::new()));
 }
 
 #[cfg(test)]

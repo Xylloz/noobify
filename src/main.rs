@@ -179,6 +179,9 @@ fn nav_for(kind: Kind, card: &Card) -> Nav {
         Kind::Playlist => Nav::Playlist(card.clone()),
         Kind::Liked => Nav::Liked,
         Kind::Radio => Nav::Radio(card.clone()),
+        // A song of the catalogue's (Home's cards of them) opens the album it is on,
+        // as an album: kept, played from and laid out as one (see `Nav::Album`).
+        Kind::YtVideo if catalog::is_found(&card.id) => Nav::Album(format!("track:{}", card.id)),
         Kind::YtVideo | Kind::YtList => Nav::YouTube(card.id.clone()),
     }
 }
@@ -4268,7 +4271,10 @@ impl App {
                             let similar: Vec<Track> = dig::similar(&seed).into_iter().filter(|t| t.uri != first).collect();
                             send(Msg::Tracks(id, similar));
                         }
-                        for (title, kind, cards) in [("Long mixes", Kind::YtVideo, youtube::long_mixes(&topic)), ("Playlists", Kind::YtList, youtube::playlists(&topic))] {
+                        // (YouTube's mixes and playlists go with what was opened from
+                        // YouTube: a SoundCloud set or track has none of them under it.)
+                        let more = if youtube::is_sound_link(&url) { Vec::new() } else { vec![("Long mixes", Kind::YtVideo, youtube::long_mixes(&topic)), ("Playlists", Kind::YtList, youtube::playlists(&topic))] };
+                        for (title, kind, cards) in more {
                             if !cards.is_empty() && alive() {
                                 send(Msg::Section(id, shelf(title, kind, cards)));
                             }
@@ -4632,7 +4638,18 @@ impl App {
                         }
                         listed
                     }
-                    Nav::Album(album) if catalog::is_found(&album) => {
+                    Nav::Album(album) if discogs::is_found(&album) => {
+                        // A Discogs release, by any of its songs (their album link).
+                        let (title, sub, art, tracks) = discogs::opened(&album).ok_or("That release could not be found")?;
+                        send(Msg::Page(id, Page { label: "album", title, sub, art, tracks, ..Default::default() }));
+                        Ok(())
+                    }
+                    Nav::Album(album) if catalog::is_found(album.strip_prefix("track:").unwrap_or(&album)) => {
+                        // One of the catalogue's songs: the album it is on.
+                        let album = match album.strip_prefix("track:") {
+                            Some(song) => catalog::song(song).map(|t| t.album_id).filter(|a| !a.is_empty()).ok_or("That song could not be found")?,
+                            None => album,
+                        };
                         let (mut card, mut tracks) = catalog::album(&album).ok_or("That album could not be found")?;
                         // A song's one-song release saying which album it is from: that album.
                         if let Some((c, t)) = album_of_single(&card.name, &tracks, catalog::songs_found).and_then(|t| catalog::album(&t.album_id)) {
@@ -7284,6 +7301,30 @@ mod artist_link_tests {
         assert_eq!(found("Drake - Topic", &["Drake"]).0.as_deref(), Some("Drake"));
         assert_eq!(found("DrakeVEVO", &["Drake", "DrakeVEVO"]).0.as_deref(), Some("DrakeVEVO"));
         assert_eq!(found("Nobody Known", &["Drake"]).0, None);
+    }
+
+    /// One of the catalogue's songs on a card opens its album as an album (kept, played
+    /// from as one, no cover on every row), not as a pasted link; a video, a playlist
+    /// and a Discogs song's card open as they did.
+    #[test]
+    fn a_catalogue_songs_card_opens_its_album_as_an_album() {
+        use super::{Kind, nav_for};
+        let card = |id: &str| Card { id: id.into(), ..Default::default() };
+        let Nav::Album(id) = nav_for(Kind::YtVideo, &card("deezer:3135556")) else { panic!("its album opens") };
+        assert_eq!(id, "track:deezer:3135556");
+        assert!(keeps(&Nav::Album(id.clone())) && page_key(&Nav::Album(id.clone())).is_some());
+        // Played from, it is an album, opened again the same way.
+        let page = super::Page { label: "album", title: "Discovery".into(), ..Default::default() };
+        let Some((kind, again)) = super::source_of(&Nav::Album(id.clone()), &page) else { panic!("an album is played from") };
+        assert!(kind == Kind::Album && matches!(nav_for(kind, &again), Nav::Album(a) if a == id));
+        for other in ["youtube:dQw4w9WgXcQ", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "discogs:249504-0", "soundcloud:123"] {
+            assert!(matches!(nav_for(Kind::YtVideo, &card(other)), Nav::YouTube(u) if u == other), "{other}");
+        }
+        assert!(matches!(nav_for(Kind::YtList, &card("deezer:1")), Nav::YouTube(_)));
+        // What is SoundCloud's is said to be, and has none of YouTube's rows under it.
+        for (link, sound) in [("https://soundcloud.com/flume/sets/skin", true), ("https://on.soundcloud.com/abc123", true), ("https://m.soundcloud.com/flume/x", true), ("https://www.youtube.com/playlist?list=PL1", false), ("https://youtu.be/dQw4w9WgXcQ", false), ("https://evil.com/soundcloud.com/x", false), ("crate:Amapiano", false), ("soundcloud.com/flume", false)] {
+            assert_eq!(crate::youtube::is_sound_link(link), sound, "{link}");
+        }
     }
 
     /// A pasted channel or profile link opens their page (Follow, radio, their artist),
