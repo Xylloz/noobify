@@ -2291,6 +2291,61 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
     });
 }
 
+/// What was taken out of noobify's library and stays on Spotify (see
+/// `App::hide_from_library`), by id.
+fn hidden_ids() -> Vec<String> {
+    config::load().hidden.iter().map(|(id, _)| id.clone()).collect()
+}
+
+/// Lets go of the page kept ready under `key`, and of any load of it going ahead of a
+/// click (their ids are given, for what else is kept by them): it is made again when
+/// next opened. What such a load still sends is for no page, and dropped.
+fn forget_ready(ready: &mut std::collections::HashMap<String, (Instant, Page)>, ahead: &mut std::collections::HashMap<u64, (String, Page)>, key: &str) -> Vec<u64> {
+    ready.remove(key);
+    let going: Vec<u64> = ahead.iter().filter(|(_, (k, _))| k == key).map(|(id, _)| *id).collect();
+    for id in &going {
+        ahead.remove(id);
+    }
+    going
+}
+
+/// The playlists on a page of tiles and rows (Home), as the library has them now: one
+/// made here and since deleted goes, as does one of Spotify's taken out of the library
+/// (`hidden`, by id); one renamed has its new name. (Any other the library doesn't list
+/// stays: Home shows those played from a link too.)
+fn lists_as_now(page: &mut Page, playlists: &[Card], hidden: &[String]) {
+    let stays = |kind: Kind, c: &mut Card| {
+        if kind != Kind::Playlist {
+            return true;
+        }
+        match playlists.iter().find(|p| p.id == c.id) {
+            Some(p) => {
+                c.name = p.name.clone();
+                true
+            }
+            None => !library::is_own(&c.id) && !hidden.contains(&c.id),
+        }
+    };
+    page.tiles.retain_mut(|(kind, c)| stays(*kind, c));
+    for s in &mut page.sections {
+        // (A row of several kinds says each card's own, in step with its cards.)
+        let mixed = s.kinds.len() == s.cards.len() && !s.kinds.is_empty();
+        let (kind, kinds) = (s.kind, std::mem::take(&mut s.kinds));
+        let mut at = 0;
+        let mut kept = Vec::with_capacity(kinds.len());
+        s.cards.retain_mut(|c| {
+            let k = if mixed { kinds[at] } else { kind };
+            at += 1;
+            let stay = stays(k, c);
+            if stay && mixed {
+                kept.push(k);
+            }
+            stay
+        });
+        s.kinds = if mixed { kept } else { kinds };
+    }
+}
+
 /// Songs put into the playlist `list` join its page, when that is `page`: at its end,
 /// where they are when it is next opened, each once.
 fn show_added(page: &mut Page, list: &str, songs: &[Track]) {
@@ -3525,6 +3580,7 @@ impl App {
         for list in [&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.artists] {
             list.retain(|x| x.id != c.id);
         }
+        self.lists_changed();
         self.say(format!("{} is removed from noobify, not from Spotify", c.name), Some(Undo::Hidden(c.id.clone())));
     }
 
@@ -3892,6 +3948,10 @@ impl App {
     /// it holds more, or is done (see `Msg::Tracks` and `Msg::Done`).
     fn show_kept(&mut self, ctx: &egui::Context, mut page: Page) {
         page.label = kept_label(self.nav.as_ref(), &page);
+        // (Home as last kept may show a playlist renamed or deleted since.)
+        if matches!(self.nav, Some(Nav::Home)) {
+            lists_as_now(&mut page, &self.playlists, &hidden_ids());
+        }
         if page.tracks.len() <= self.page.tracks.len() && page.sections.len() <= self.page.sections.len() {
             return;
         }
@@ -5856,6 +5916,10 @@ impl App {
         // Songs from YouTube are fetched ahead of time, to play at once from the playlist.
         let fetch = |songs: &[Track]| youtube::preload(jobs::Pri::Idle, songs.iter().filter(|t| youtube::is_track(&t.uri)).filter_map(|t| youtube::source_for(t, true)).collect());
         let mut undo = None;
+        // The playlists themselves change (one made, renamed or gone), not only what
+        // one holds: Home shows them, so its copy kept ready is let go of below.
+        let lists_change = matches!(edit, Edit::Create(..) | Edit::Rename(..) | Edit::Delete(_));
+        let mut leave = false;
         let done = match edit {
             Edit::Create(name, with, mix) => {
                 fetch(&with);
@@ -5934,26 +5998,55 @@ impl App {
                 format!("Renamed to \"{name}\"")
             }
             Edit::Delete(id) => {
-                if self.page.playlist_id.as_deref() == Some(id.as_str()) {
-                    self.go(ctx, Nav::Home);
-                }
+                // (Its page is left only once it is gone: Home, opened before, was made
+                // with the playlist still there, and showed its tile.)
+                leave = self.page.playlist_id.as_deref() == Some(id.as_str());
                 if library::is_own(&id) {
                     if let Some(card) = self.playlists.iter().find(|c| c.id == id).cloned() {
                         undo = Some(Undo::List(card, youtube::extras(&id)));
                     }
                     library::delete(&id);
+                    // Nor is it gone back or forward to.
+                    for way in [&mut self.back, &mut self.forward] {
+                        way.retain(|nav| !matches!(nav, Nav::Playlist(c) if c.id == id));
+                    }
                     "Playlist deleted".to_owned()
                 } else {
                     // One of Spotify's: it leaves noobify and stays on Spotify.
                     if let Some(card) = self.playlists.iter().find(|c| c.id == id).cloned() {
                         self.hide_from_library(&card);
                     }
+                    if leave {
+                        self.go(ctx, Nav::Home);
+                    }
                     return;
                 }
             }
         };
         self.playlists = library::playlists(&self.spotify_lists);
+        if lists_change {
+            self.lists_changed();
+        }
+        if leave {
+            self.go(ctx, Nav::Home);
+        }
         self.say(done, undo);
+    }
+
+    /// The library's playlists are no longer those Home was made with (one made,
+    /// renamed, deleted, hidden or put back): its copy kept ready is let go of, so it
+    /// is made again when next opened, and Home on screen shows them as they are now.
+    fn lists_changed(&mut self) {
+        for id in forget_ready(&mut self.ready, &mut self.ahead, "home") {
+            self.hurry.remove(&id);
+        }
+        if matches!(self.nav, Some(Nav::Home)) {
+            let hidden = hidden_ids();
+            lists_as_now(&mut self.page, &self.playlists, &hidden);
+            if let Some(fresh) = self.fresh.as_mut() {
+                lists_as_now(fresh, &self.playlists, &hidden);
+            }
+        }
     }
 
     /// Shows a message for a few seconds, with what it can take back.
@@ -5987,6 +6080,7 @@ impl App {
     /// Takes back the removal the message on screen is about.
     fn undo(&mut self, ctx: &egui::Context) {
         let Some((_, undo)) = self.undo.take() else { return };
+        let lists_change = matches!(undo, Undo::List(..) | Undo::Hidden(_));
         match undo {
             Undo::Song(id, t, true) => drop(library::add(&id, vec![t])),
             Undo::Song(id, t, false) => library::undrop(&id, &t.uri),
@@ -6009,9 +6103,13 @@ impl App {
             }
         }
         self.playlists = library::playlists(&self.spotify_lists);
+        // (A playlist put back is on Home again.)
+        if lists_change {
+            self.lists_changed();
+        }
         self.toast = None;
-        // The page shows what is there again.
-        if let Some(nav) = self.nav.clone().filter(|nav| matches!(nav, Nav::Liked | Nav::Playlist(_))) {
+        // The page shows what is there again (Home, a playlist put back).
+        if let Some(nav) = self.nav.clone().filter(|nav| matches!(nav, Nav::Liked | Nav::Playlist(_)) || (lists_change && matches!(nav, Nav::Home))) {
             self.go(ctx, nav);
         }
     }
@@ -6241,6 +6339,7 @@ impl App {
                 Msg::SoundCloud(cards) => self.sc_cards = cards,
                 Msg::Covered(id, said) => {
                     self.playlists = library::playlists(&self.spotify_lists);
+                    self.lists_changed();
                     if self.page.playlist_id.as_deref() == Some(id.as_str()) {
                         self.page.art = self.playlists.iter().find(|c| c.id == id).and_then(|c| c.art.clone());
                     }
@@ -8202,6 +8301,48 @@ mod playlist_page_tests {
         let edit = &main_src[main_src.find("            Edit::Add(list, songs) => {").unwrap()..main_src.find("            Edit::Remove(id, t) => {").unwrap()];
         assert!(edit.contains("show_added(&mut self.page, &list.id, &gained)") && edit.contains("show_added(fresh, &list.id, &gained)"));
         assert!(!include_str!("saveto.rs").contains("self.page.tracks.push("));
+    }
+
+    /// A playlist made, renamed or deleted: Home, kept ready for five minutes with
+    /// the playlists as they were, is let go of (and a load of it going ahead), and
+    /// a copy of it shown meanwhile has them as they are now.
+    #[test]
+    fn home_is_made_again_once_the_playlists_change() {
+        let card = |id: &str, name: &str| Card { id: id.into(), name: name.into(), ..Default::default() };
+        let mut ready = std::collections::HashMap::from([("home".to_owned(), (Instant::now(), Page::default())), ("album-x".to_owned(), (Instant::now(), Page::default()))]);
+        let mut ahead = std::collections::HashMap::from([(7u64, ("home".to_owned(), Page::default())), (9u64, ("artist-a".to_owned(), Page::default()))]);
+        assert_eq!(forget_ready(&mut ready, &mut ahead, "home"), [7]);
+        assert!(!ready.contains_key("home") && ready.contains_key("album-x"));
+        assert!(!ahead.contains_key(&7) && ahead.contains_key(&9));
+        assert!(forget_ready(&mut ready, &mut ahead, "home").is_empty());
+
+        // The library now: one renamed, one of Spotify's; "own:2" deleted, "hid" hidden.
+        let library = [card("own:1", "New name"), card("37i9dQZF1DX0000000000a", "Theirs")];
+        let hidden = ["hid".to_owned()];
+        let mut page = Page {
+            tiles: vec![(Kind::Liked, card("liked", "Liked Songs")), (Kind::Playlist, card("own:1", "Old name")), (Kind::Playlist, card("own:2", "Deleted")), (Kind::Playlist, card("hid", "Hidden")), (Kind::Playlist, card("from-a-link", "Played from a link")), (Kind::Album, card("own:2", "An album, whatever its id"))],
+            sections: vec![
+                shelf("Local & imported", Kind::Playlist, vec![card("own:2", "Deleted"), card("own:1", "Old name")]),
+                Section { kinds: vec![Kind::Album, Kind::Playlist, Kind::YtVideo, Kind::Playlist], ..shelf("Jump back in", Kind::Album, vec![card("a", "Album"), card("own:2", "Deleted"), card("v", "Video"), card("own:1", "Old name")]) },
+                shelf("Albums", Kind::Album, vec![card("own:2", "Not a playlist")]),
+            ],
+            ..Default::default()
+        };
+        lists_as_now(&mut page, &library, &hidden);
+        let said = |cards: &[Card]| cards.iter().map(|c| format!("{}={}", c.id, c.name)).collect::<Vec<_>>();
+        assert_eq!(said(&page.tiles.iter().map(|(_, c)| c.clone()).collect::<Vec<_>>()), ["liked=Liked Songs", "own:1=New name", "from-a-link=Played from a link", "own:2=An album, whatever its id"]);
+        assert_eq!(said(&page.sections[0].cards), ["own:1=New name"]);
+        // A row of several kinds keeps each card's own kind in step.
+        assert_eq!(said(&page.sections[1].cards), ["a=Album", "v=Video", "own:1=New name"]);
+        assert!(page.sections[1].kinds == [Kind::Album, Kind::YtVideo, Kind::Playlist]);
+        assert_eq!(page.sections[2].cards.len(), 1);
+
+        // A playlist deleted from its own page: Home is opened once it is gone, not
+        // before (when it was made, and kept, with the playlist still in it).
+        let main_src = include_str!("main.rs");
+        let delete = &main_src[main_src.find("            Edit::Delete(id) => {").unwrap()..main_src.find("    fn lists_changed(&mut self) {").unwrap()];
+        let (gone, told, left) = (delete.find("library::delete(&id);").unwrap(), delete.rfind("self.lists_changed();").unwrap(), delete.rfind("self.go(ctx, Nav::Home);").unwrap());
+        assert!(gone < told && told < left, "Home is opened after the playlist is gone and its kept copy let go of");
     }
 
     /// A song liked while Liked Songs is open shows there at once, first (the newest),
