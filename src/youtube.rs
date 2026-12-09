@@ -120,7 +120,7 @@ fn kept_ytdlp(came: &std::path::Path, kept: &std::path::Path) -> Option<std::pat
 /// the folder it came with.
 fn own_dirs() -> Vec<std::path::PathBuf> {
     let Some(own) = own_tools() else { return Vec::new() };
-    let kept = Some(kept_tools()).filter(|kept| fixed(&own) && kept.join(exe_name("yt-dlp")).is_file());
+    let kept = Some(kept_tools()).filter(|kept| fixed(&own) && runnable(&kept.join(exe_name("yt-dlp"))));
     kept.into_iter().chain([own]).collect()
 }
 
@@ -148,6 +148,28 @@ fn path_dirs() -> Vec<std::path::PathBuf> {
     std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default()
 }
 
+/// Whether the file at `exe` is one to start: a file, and on macOS and Linux one marked
+/// as a program for someone. One there but not marked so (0644: unpacked or copied
+/// without its marks) was taken for the tool, would not start ("permission denied"),
+/// and kept the good one after it from ever being tried. (Windows has no such mark.)
+fn runnable(exe: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(exe).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    exe.is_file()
+}
+
+/// `name` in the first of `dirs` it can be started from (see `runnable`). `strict` is
+/// Windows' way for the folders after noobify's own: a file. Its own there are taken
+/// when anything of the name exists, as they always were.
+fn found_in<'a>(dirs: impl IntoIterator<Item = &'a std::path::PathBuf>, name: &str, strict: bool) -> Option<std::path::PathBuf> {
+    let exe = exe_name(name);
+    dirs.into_iter().map(|d| d.join(&exe)).find(|p| if cfg!(unix) || strict { runnable(p) } else { p.exists() })
+}
+
 fn exe_name(name: &str) -> String {
     if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
 }
@@ -160,7 +182,7 @@ pub fn keep_current() {
     if crate::net::sealed() || !crate::net::up() || crate::offscreen() {
         return;
     }
-    let Some(own) = own_tools().map(|d| (fixed(&d), d.join(exe_name("yt-dlp")))).filter(|(_, exe)| exe.exists()) else { return };
+    let Some(own) = own_tools().map(|d| (fixed(&d), d.join(exe_name("yt-dlp")))).filter(|(_, exe)| if cfg!(unix) { runnable(exe) } else { exe.exists() }) else { return };
     // (Not where it came when that can't be changed: inside a macOS app, writing breaks
     // the seal the app was signed with. There a copy in the settings folder is the one
     // kept current, and the one used.)
@@ -203,8 +225,8 @@ pub fn tool(name: &str) -> Command {
     dirs.extend(winget_dirs());
     // (macOS, Linux: then where people usually install them, when `PATH` has none.)
     let later = usual_dirs();
-    let elsewhere = || path_dirs().iter().chain(&later).map(|d| d.join(exe_name(name))).find(|p| p.is_file());
-    let found = dirs.iter().map(|d| d.join(exe_name(name))).find(|p| p.exists()).or_else(|| if later.is_empty() { None } else { elsewhere() });
+    let elsewhere = || found_in(path_dirs().iter().chain(&later), name, true);
+    let found = found_in(&dirs, name, false).or_else(|| if later.is_empty() { None } else { elsewhere() });
     let mut c = match found {
         Some(exe) => Command::new(exe),
         None => Command::new(name),
@@ -231,12 +253,11 @@ pub fn tool(name: &str) -> Command {
 /// Whether helper `name` (e.g. `"ffmpeg"`) can be found in noobify's own tools folder,
 /// WinGet packages, or `PATH`, without spawning any subprocess.
 pub fn has_tool(name: &str) -> bool {
-    let exe = exe_name(name);
     let mut dirs: Vec<std::path::PathBuf> = own_dirs();
     dirs.extend(winget_dirs());
     dirs.extend(path_dirs());
     dirs.extend(usual_dirs());
-    dirs.into_iter().any(|d| d.join(&exe).is_file())
+    found_in(&dirs, name, true).is_some()
 }
 
 fn winget_dirs() -> Vec<std::path::PathBuf> {
@@ -6526,6 +6547,37 @@ mod tests {
         assert_eq!(super::kept_ytdlp(&came, &kept), Some(to));
         // A folder this account can write to is not fixed (its yt-dlp updates where it is).
         assert!(!super::fixed(&came_dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file of a tool's name that is not marked as a program (0644) is not the tool:
+    /// it would not start, and it is passed over for the next folder's, which does.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_is_not_marked_as_a_program_is_passed_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::store::test_run().join("unmarked-tool");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (first, second) = (dir.join("kept"), dir.join("came"));
+        let mode = |file: &std::path::Path, mode: u32| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        for d in [&first, &second] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("yt-dlp"), b"#!/bin/sh\n").unwrap();
+        }
+        mode(&first.join("yt-dlp"), 0o644);
+        mode(&second.join("yt-dlp"), 0o755);
+        let dirs = [first.clone(), second.clone()];
+        assert!(!super::runnable(&first.join("yt-dlp")) && super::runnable(&second.join("yt-dlp")));
+        for strict in [false, true] {
+            assert_eq!(super::found_in(&dirs, "yt-dlp", strict), Some(second.join("yt-dlp")));
+        }
+        // Only the unmarked one: none to start (and `has_tool` says so, as it asks this).
+        assert_eq!(super::found_in(&dirs[..1], "yt-dlp", true), None);
+        // Marked for anyone at all it counts, and a folder of the name never does.
+        mode(&first.join("yt-dlp"), 0o700);
+        assert_eq!(super::found_in(&dirs, "yt-dlp", false), Some(first.join("yt-dlp")));
+        std::fs::create_dir_all(dir.join("folder").join("yt-dlp")).unwrap();
+        assert_eq!(super::found_in(&[dir.join("folder")], "yt-dlp", false), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
