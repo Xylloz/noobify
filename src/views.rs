@@ -2085,33 +2085,36 @@ impl App {
                             }
                         });
                     }
-                    if !self.page.tracks.is_empty() {
+                    // Liked Songs and Spotify's playlists: ask Spotify now for what
+                    // changed, instead of when it's next due.
+                    let spotify_list = match &self.nav {
+                        Some(Nav::Liked) => self.api.as_ref().is_some_and(|a| a.connected()),
+                        Some(Nav::Playlist(c)) => !crate::library::is_own(&c.id),
+                        _ => false,
+                    };
+                    // (What plays, keeps or shares its songs needs some: an empty
+                    // playlist has the rest, its menu and the check for changes.)
+                    let has_songs = !self.page.tracks.is_empty();
+                    if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading) {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
-                            if play_button(ui, "Play") {
+                            if has_songs && play_button(ui, "Play") {
                                 act = Some(Act::Play(shown.first().copied().unwrap_or(0)));
                             }
-                            if icon_button(ui, icons().shuffle, 17.0, p.dim, "Shuffle play") {
+                            if has_songs && icon_button(ui, icons().shuffle, 17.0, p.dim, "Shuffle play") {
                                 act = Some(Act::Shuffle);
                             }
-                            if self.download_button(ui) {
+                            if has_songs && self.download_button(ui) {
                                 act = Some(Act::Download);
                             }
-                            if let Some((list, m)) = &mix_now {
+                            if let Some((list, m)) = mix_now.as_ref().filter(|_| has_songs) {
                                 let words = if m.custom() { "Mix \u{2022}" } else { "Mix" };
                                 let hint = if m.enabled { "Playing as a mix: each song hands over to the next as its seam says. Click to play it as usual" } else { "Play this list as a mix: choose how each song hands over to the next" };
                                 if chip_response(ui, words, m.enabled).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
                                     crate::transitions::set_enabled(list, !m.enabled);
                                 }
                             }
-                            // Liked Songs and Spotify's playlists: ask Spotify now for what
-                            // changed, instead of when it's next due.
-                            let spotify_list = match &self.nav {
-                                Some(Nav::Liked) => self.api.as_ref().is_some_and(|a| a.connected()),
-                                Some(Nav::Playlist(c)) => !crate::library::is_own(&c.id),
-                                _ => false,
-                            };
                             let n = self.page.tracks.len();
                             // A YouTube channel or SoundCloud profile is followed as an artist
                             // is, by its own link (once its page has said it), whoever put
@@ -2156,7 +2159,7 @@ impl App {
                                 }
                             }
                             // A list of songs, shared as a link (none of your own files in it).
-                            if !self.loading && shares_as_list(self.nav.as_ref(), &self.page.label, self.page.keepable) {
+                            if has_songs && !self.loading && shares_as_list(self.nav.as_ref(), &self.page.label, self.page.keepable) {
                                 // (Its id is the page visit's own: a popover left open on
                                 // another page is never this one's.)
                                 let visit = self.visit;
@@ -2301,7 +2304,7 @@ impl App {
                                         }
                                         // One of its own songs' covers: kept as a copy, so it stays
                                         // when the song is taken out.
-                                        if crate::library::is_own(id) {
+                                        if crate::library::is_own(id) && has_songs {
                                             if let Some(Some(t)) = ui.menu_button("Use a song's cover\u{2026}", |ui| song_cover_choices(ui, &self.page.tracks)).inner {
                                                 act = Some(Act::Edit(Edit::SongCover(id.clone(), t)));
                                             }
@@ -2379,7 +2382,8 @@ impl App {
                                 }
                                 let words = if view.only.any() { format!("{} of {n} songs", shown.len()) } else { format!("{n} song{}", if n == 1 { "" } else { "s" }) };
                                 let fits = ui.painter().layout_no_wrap(words.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 <= ui.available_width();
-                                if artist.is_none() && fits {
+                                // (None counted while they are still on their way.)
+                                if artist.is_none() && fits && (has_songs || !self.loading) {
                                     ui.label(RichText::new(words).color(p.dim));
                                 }
                             });
@@ -8390,6 +8394,14 @@ fn sort_control_w(ui: &Ui, view: &crate::arrange::View, words: bool) -> f32 {
     ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), pal().dim).size().x + 16.0
 }
 
+/// Whether a page has its row of buttons under its title: any list with songs in it,
+/// and, empty, a playlist of the library's (its menu renames it, changes its cover,
+/// pins and deletes it) or a list Spotify is asked about (the check for changes).
+/// Without the row an emptied playlist could not be renamed or deleted from its page.
+fn actions_row_shows(songs: usize, library_playlist: bool, asks_spotify: bool) -> bool {
+    songs > 0 || library_playlist || asks_spotify
+}
+
 /// What the list is sorted by, in words with a caret ("Custom order"), or where
 /// there's no room for them an icon (lit while the list is sorted), and the menu it
 /// opens: each way to sort, the one on turned the other way by picking it again.
@@ -13462,5 +13474,31 @@ mod mix_mode_tests {
         // (Still written and read as it always was.)
         assert_eq!(TransitionMode::HardCut.key(), "hard_cut");
         assert_eq!(TransitionMode::from_key("hard_cut"), TransitionMode::HardCut);
+    }
+}
+
+#[cfg(test)]
+mod playlist_header_tests {
+    use super::*;
+
+    /// An emptied playlist keeps its row of buttons: its menu (rename, cover, pin,
+    /// delete) and the check for changes were out of reach without it. Only what needs
+    /// songs is left out of it.
+    #[test]
+    fn an_empty_playlist_keeps_its_menu_and_its_check_for_changes() {
+        // Any list with songs; a playlist of the library's or one Spotify is asked about, empty.
+        assert!(actions_row_shows(3, false, false));
+        assert!(actions_row_shows(0, true, false));
+        assert!(actions_row_shows(0, false, true));
+        // An album, a search or a playlist from a link with nothing in it: no row.
+        assert!(!actions_row_shows(0, false, false));
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading) {"));
+        assert!(!code.contains("if !self.page.tracks.is_empty() {\n                        ui.add_space(6.0);\n                        ui.horizontal(|ui| {"), "the row is no longer only for a list with songs");
+        // What plays, keeps or shares the songs is there only with some.
+        for needs_songs in ["if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
+            assert!(code.contains(needs_songs), "{needs_songs}");
+        }
     }
 }
