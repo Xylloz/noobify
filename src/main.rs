@@ -2305,6 +2305,15 @@ fn show_added(page: &mut Page, list: &str, songs: &[Track]) {
     }
 }
 
+/// A song liked or unliked, on Liked Songs when that is `page`: liked, it is the
+/// newest, so first (once); unliked, gone.
+fn show_liked(page: &mut Page, track: &Track, on: bool) {
+    page.tracks.retain(|t| t.uri != track.uri);
+    if on {
+        page.tracks.insert(0, Track { added_at: now_secs(), ..track.clone() });
+    }
+}
+
 /// Downloads the songs of `tracks` not in the bank yet; how many that is.
 fn fetch_missing(tracks: &[Track], pri: jobs::Pri) -> usize {
     let sources: Vec<_> = tracks.iter().filter(|t| !t.unloaded() && !youtube::is_own(t)).filter_map(|t| youtube::source_for(t, true)).collect();
@@ -5016,8 +5025,14 @@ impl App {
             if on { self.unliked.remove(&track.uri) } else { self.unliked.insert(track.uri.clone()) };
             library::set_unliked(&track.uri, !on);
         }
+        // Liked Songs, open, shows it at once (the copy loading behind it too).
+        if matches!(self.nav, Some(Nav::Liked)) {
+            show_liked(&mut self.page, &track, on);
+            if let Some(fresh) = self.fresh.as_mut() {
+                show_liked(fresh, &track, on);
+            }
+        }
         if matches!(self.nav, Some(Nav::Liked)) && !on {
-            self.page.tracks.retain(|t| t.uri != track.uri);
             self.say(format!("Removed \"{}\" from Liked Songs", track.name), Some(Undo::Liked(track)));
         }
     }
@@ -8187,5 +8202,26 @@ mod playlist_page_tests {
         let edit = &main_src[main_src.find("            Edit::Add(list, songs) => {").unwrap()..main_src.find("            Edit::Remove(id, t) => {").unwrap()];
         assert!(edit.contains("show_added(&mut self.page, &list.id, &gained)") && edit.contains("show_added(fresh, &list.id, &gained)"));
         assert!(!include_str!("saveto.rs").contains("self.page.tracks.push("));
+    }
+
+    /// A song liked while Liked Songs is open shows there at once, first (the newest),
+    /// and once; unliked, it goes.
+    #[test]
+    fn a_song_liked_shows_first_on_liked_songs_at_once() {
+        let mut page = Page { tracks: vec![song("spotify:track:a"), song("youtube:bbbbbbbbbbb")], ..Default::default() };
+        let before = now_secs();
+        show_liked(&mut page, &song("youtube:ccccccccccc"), true);
+        assert_eq!(uris(&page), ["youtube:ccccccccccc", "spotify:track:a", "youtube:bbbbbbbbbbb"]);
+        assert!(page.tracks[0].added_at >= before, "liked now, for Date added");
+        // Liked again (one unliked and put back): once, and first again.
+        show_liked(&mut page, &song("youtube:bbbbbbbbbbb"), true);
+        assert_eq!(uris(&page), ["youtube:bbbbbbbbbbb", "youtube:ccccccccccc", "spotify:track:a"]);
+        show_liked(&mut page, &song("youtube:ccccccccccc"), false);
+        assert_eq!(uris(&page), ["youtube:bbbbbbbbbbb", "spotify:track:a"]);
+        // `set_liked` shows both ways, on the page and on the copy loading behind it.
+        let main_src = include_str!("main.rs");
+        let set = &main_src[main_src.find("    fn set_liked(&mut self, track: Track, on: bool) {").unwrap()..];
+        let set = &set[..set.find("\n    }\n").unwrap()];
+        assert!(set.contains("show_liked(&mut self.page, &track, on)") && set.contains("show_liked(fresh, &track, on)"));
     }
 }
