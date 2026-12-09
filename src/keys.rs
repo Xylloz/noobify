@@ -77,7 +77,9 @@ pub const GOING: &str = "Getting around";
 pub const SIZE: &str = "Interface size";
 
 /// The modifier `Held::Ctrl` is, as shown: on a Mac it is Command (egui's `command`,
-/// which `pressed` matches), so its shortcuts are shown as "Cmd+K" there.
+/// which `pressed` matches), so its shortcuts are shown as "Cmd+K" there. (Only the
+/// tests ask for it by itself: what is shown is built by `ctrl!`.)
+#[cfg(test)]
 pub const CTRL: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
 
 /// A `Held::Ctrl` shortcut's keys as shown, in a string known when built:
