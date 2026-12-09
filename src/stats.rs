@@ -1739,6 +1739,7 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 176.0), Sense::hover());
     // Room for the scale at the left, the caption above and the dates below.
     let chart = Rect::from_min_max(pos2(area.left() + 44.0, area.top() + 24.0), pos2(area.right(), area.bottom() - 20.0));
+    let mut caption = Rect::from_min_max(area.left_top(), pos2(area.right(), chart.top()));
     let most = s.buckets.iter().map(|b| b.ms).max().unwrap_or(0).max(1);
     // The scale's step: the smallest round one that needs no more than four lines.
     const STEPS: [u64; 12] = [5, 10, 15, 30, 60, 120, 180, 240, 360, 720, 1440, 2880];
@@ -1756,6 +1757,7 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
     let inset = (step * 0.18).clamp(0.5, 5.0);
     let named = |b: &Bucket| if b.from == b.to { day_title(b.from, s.today) } else { format!("{} – {}", short_day(b.from, s.today), short_day(b.to, s.today)) };
     let (mut said, mut label_end) = (None, f32::MIN);
+    let mut drawn = Vec::new();
     for (i, b) in s.buckets.iter().enumerate() {
         let x = chart.left() + step * i as f32;
         let column = Rect::from_min_max(pos2(x, chart.top()), pos2(x + step, chart.bottom()));
@@ -1768,6 +1770,7 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
         if b.ms > 0 {
             let bar = Rect::from_min_max(pos2(x + inset, y_of(b.ms).min(chart.bottom() - 2.0)), pos2(x + step - inset, chart.bottom()));
             let round = (bar.width() * 0.3).min(4.0) as u8;
+            drawn.push(bar);
             ui.painter().rect_filled(bar, egui::CornerRadius { nw: round, ne: round, sw: 0, se: 0 }, if lit { p.accent } else { p.accent.gamma_multiply(0.72) });
         } else {
             // A day with nothing played still has its place on the line.
@@ -1799,10 +1802,26 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
         let mean = heard.iter().sum::<u64>() / heard.len() as u64;
         let y = y_of(mean);
         ui.painter().add(egui::Shape::dashed_line(&[pos2(chart.left(), y), pos2(chart.right(), y)], Stroke::new(1.0, p.accent2.gamma_multiply(0.8)), 4.0, 4.0));
-        ui.painter().text(pos2(chart.right(), y - 3.0), Align2::RIGHT_BOTTOM, format!("Average {}", length(mean)), FontId::proportional(10.5), p.accent2);
+        // Its label on the line at the right, or, where a bar stands there, above
+        // the chart beside the caption (which then ends short of it).
+        let words = ui.painter().layout_no_wrap(format!("Average {}", length(mean)), FontId::proportional(10.5), p.accent2);
+        let at = average_label(area, chart, y, words.size(), &drawn);
+        if at.top() < chart.top() - words.size().y {
+            caption.set_right(at.left() - 12.0);
+        }
+        ui.painter().galley(at.min, words, p.accent2);
     }
     let said = said.unwrap_or_else(|| format!("Listening time per {}{}", s.unit, if s.unit == "day" { "  ·  click a day to see what you played" } else { "" }));
-    ui.painter().text(area.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
+    ui.painter().with_clip_rect(caption).text(area.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
+}
+
+/// Where the chart's "Average …" label (`size`) is written: on the average's line
+/// (at `y`) at the chart's right end, as long as no bar stands there; else above the
+/// chart at the right, level with the caption, clear of every bar. (On the line it
+/// was written across the bars of a chart whose last days were its busiest.)
+fn average_label(area: Rect, chart: Rect, y: f32, size: egui::Vec2, bars: &[Rect]) -> Rect {
+    let on_line = Rect::from_min_max(pos2(chart.right() - size.x, y - 3.0 - size.y), pos2(chart.right(), y - 3.0));
+    if bars.iter().any(|bar| bar.intersects(on_line.expand(2.0))) { Rect::from_min_size(pos2(chart.right() - size.x, area.top()), size) } else { on_line }
 }
 
 /// A named share of the whole: its name, a note, a percentage and a bar.
@@ -2563,6 +2582,54 @@ mod tests {
         assert_eq!((sum.from, sum.to, sum.today, sum.time), (was.from, was.to, was.today, was.time));
         // (The demo's made-up log is shown as it is.)
         assert!(read_for(log, &looks, false, 0, today).0.iter().all(|p| p.artist == "artist"));
+    }
+
+    #[test]
+    fn the_charts_average_label_is_clear_of_the_bars() {
+        // The chart as `bars` lays it out, 700 wide, and a label of "Average 15 min".
+        let area = Rect::from_min_size(pos2(20.0, 100.0), vec2(700.0, 176.0));
+        let chart = Rect::from_min_max(pos2(area.left() + 44.0, area.top() + 24.0), pos2(area.right(), area.bottom() - 20.0));
+        let size = vec2(78.0, 13.0);
+        // Bars of these heights (shares of the chart's), one for each day.
+        let bars = |heights: &[f32]| -> Vec<Rect> {
+            let step = chart.width() / heights.len() as f32;
+            heights.iter().enumerate().filter(|(_, h)| **h > 0.0).map(|(i, h)| Rect::from_min_max(pos2(chart.left() + step * i as f32 + 3.0, chart.bottom() - chart.height() * h), pos2(chart.left() + step * (i + 1) as f32 - 3.0, chart.bottom()))).collect()
+        };
+        let line = |heights: &[f32]| {
+            let heard: Vec<f32> = heights.iter().copied().filter(|h| *h > 0.0).collect();
+            chart.bottom() - chart.height() * heard.iter().sum::<f32>() / heard.len() as f32
+        };
+        // A week whose last day is its busiest: on the line, the label was written
+        // across that day's bar.
+        let week = [0.1, 0.15, 0.1, 0.2, 0.1, 0.15, 0.95];
+        let y = line(&week);
+        let was = Rect::from_min_max(pos2(chart.right() - size.x, y - 3.0 - size.y), pos2(chart.right(), y - 3.0));
+        assert!(bars(&week).iter().any(|b| b.intersects(was)));
+        let at = average_label(area, chart, y, size, &bars(&week));
+        assert!(bars(&week).iter().all(|b| !b.intersects(at)), "{at:?}");
+        // Above the chart, inside the stats' own area: not over the scale or the dates.
+        assert!(at.bottom() <= chart.top() && at.top() >= area.top() && at.right() <= area.right());
+        // A week whose last days are quiet keeps it on the line, where it was.
+        let quiet = [0.9, 0.8, 0.95, 0.7, 0.1, 0.1, 0.1];
+        let y = line(&quiet);
+        assert_eq!(average_label(area, chart, y, size, &bars(&quiet)).right_bottom(), pos2(chart.right(), y - 3.0));
+        // Whatever the days, it never lies on a bar.
+        let mut seed = 0x2545F491u32;
+        for _ in 0..500 {
+            let days: Vec<f32> = (0..[7, 30, 52, 12][seed as usize % 4])
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    if seed % 5 == 0 { 0.0 } else { (seed % 1000) as f32 / 1000.0 }
+                })
+                .collect();
+            if days.iter().filter(|h| **h > 0.0).count() < 2 {
+                continue;
+            }
+            let at = average_label(area, chart, line(&days), size, &bars(&days));
+            assert!(bars(&days).iter().all(|b| !b.intersects(at)), "{days:?}: {at:?}");
+        }
     }
 
     /// On Repeat one, a song that blended into itself a crossfade before its end still
