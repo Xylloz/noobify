@@ -1046,6 +1046,21 @@ pub struct AutoDecision {
 struct Match {
     ratio: f64,
     delta: f64,
+    /// The next song's speed for its beat to be the first's (the first's tempo over
+    /// the next's times `ratio`).
+    speed: f64,
+}
+
+impl Match {
+    /// Whether the two can be beat-locked: the next song's beat is the first's within
+    /// what the player glides (`output::GLIDE_MIN..=GLIDE_MAX`, 6% slower or faster).
+    /// One measure for every beat-locked way and for the glide itself: by the tempos'
+    /// difference as a share of the first's, a next song 6% slower passed where it
+    /// couldn't glide (and so never locked), and one up to 6% faster that could was
+    /// turned away.
+    fn locks(&self) -> bool {
+        (crate::output::GLIDE_MIN as f64..=crate::output::GLIDE_MAX as f64).contains(&self.speed)
+    }
 }
 
 fn tempo_match(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<Match> {
@@ -1053,7 +1068,7 @@ fn tempo_match(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<Match> {
     if x <= 0.0 || y <= 0.0 {
         return None;
     }
-    [1.0, 2.0, 0.5].into_iter().map(|ratio| Match { ratio, delta: (x - y * ratio).abs() / x }).min_by(|p, q| p.delta.total_cmp(&q.delta))
+    [1.0, 2.0, 0.5].into_iter().map(|ratio| Match { ratio, delta: (x - y * ratio).abs() / x, speed: x / (y * ratio) }).min_by(|p, q| p.delta.total_cmp(&q.delta))
 }
 
 fn key_distance(a: &TrackAnalysis, b: &TrackAnalysis) -> Option<u8> {
@@ -1104,18 +1119,15 @@ fn locked(a: &TrackAnalysis, b: &TrackAnalysis, m: Match, lo: f64, hi: f64, long
     Some((fade as u32, a.length_ms - a0.round() as u32, in_ms as u32))
 }
 
-/// How far apart two beat-locked songs' tempos may be for the next to glide in at the
-/// first's (6%: within `output::GLIDE_MIN..=GLIDE_MAX`), and for a `Rise` at all (14%).
-pub const GLIDE_DELTA: f64 = 0.06;
+/// How far apart two songs' tempos may be for a `Rise` at all (14% of the first's; to
+/// be beat-locked, the next gliding in at the first's: see `Match::locks`).
 pub const RISE_DELTA: f64 = 0.14;
 
 /// The next song's speed as it glides in (the first's tempo over the next's, at the
 /// nearest of 1x, 2x, ½x), where it is within the player's ±6% and far enough from one
 /// to be worth it.
-fn glide_of(a: &TrackAnalysis, b: &TrackAnalysis, m: Match) -> Option<f64> {
-    let r = a.bpm? as f64 / (b.bpm? as f64 * m.ratio);
-    let (lo, hi) = (crate::output::GLIDE_MIN as f64, crate::output::GLIDE_MAX as f64);
-    ((lo..=hi).contains(&r) && (r - 1.0).abs() > crate::output::GLIDE_EPS as f64).then_some(r)
+fn glide_of(m: Match) -> Option<f64> {
+    (m.locks() && (m.speed - 1.0).abs() > crate::output::GLIDE_EPS as f64).then_some(m.speed)
 }
 
 /// A beat-locked blend over a tempo glide (see `output::Glide`): `n` beats of both songs
@@ -1205,10 +1217,10 @@ pub fn auto_plan(a: &TrackAnalysis, b: &TrackAnalysis) -> AutoDecision {
     if let Some(m) = m.filter(|_| sure && a.outro_beat_ms.is_some() && b.intro_beat_ms.is_some()) {
         let builds = b.intro_drop_ms.zip(b.intro_beat_ms).is_some_and(|(d, i)| d as f64 > i as f64 + b.beat_ms().unwrap_or(0.0));
         let mut tries = Vec::new();
-        if m.delta <= GLIDE_DELTA && harmonic_ok && !builds && b.intro_bass < WEAK_BASS && a.outro_energy >= 0.5 {
+        if m.locks() && harmonic_ok && !builds && b.intro_bass < WEAK_BASS && a.outro_energy >= 0.5 {
             tries.push(TransitionMode::Overlap);
         }
-        if m.delta <= GLIDE_DELTA && harmonic_ok && !builds && a.outro_bass >= STRONG_BASS && b.intro_bass >= STRONG_BASS {
+        if m.locks() && harmonic_ok && !builds && a.outro_bass >= STRONG_BASS && b.intro_bass >= STRONG_BASS {
             tries.push(TransitionMode::BassSwap);
         }
         if m.delta <= RISE_DELTA {
@@ -1216,7 +1228,7 @@ pub fn auto_plan(a: &TrackAnalysis, b: &TrackAnalysis) -> AutoDecision {
         }
         // Within 6%, the next song glides in at the first's tempo (see `glided`); too
         // near it to be worth one, both play at their own speed, beat on beat.
-        let glide = glide_of(a, b, m).filter(|_| m.delta <= GLIDE_DELTA);
+        let glide = glide_of(m);
         for mode in tries {
             let timing = match (mode, glide) {
                 (TransitionMode::Overlap, Some(r)) => glided(a, b, m, r, mode, 4_000.0, 10_000.0, 10_000.0),
@@ -1765,6 +1777,51 @@ mod tests {
         let d = auto_plan(&Song::new(121.0).read(), &soft.read());
         assert_eq!(d.mode, TransitionMode::Overlap, "{d:?}");
         assert!(d.tempo_glide.is_some(), "{d:?}");
+    }
+
+    /// The next song locks to the first's beat as far the one way as the other: up to 6%
+    /// slower or faster than its own speed (what the player glides), by one measure for
+    /// the beat-locked ways and the glide alike. Whatever is found near enough to lock
+    /// can glide; past 6% either way, nothing locks.
+    #[test]
+    fn tempo_match_and_glide_eligibility_are_symmetric_at_six_percent() {
+        let a = Song::new(120.0).read();
+        let x = a.bpm.unwrap() as f64;
+        // (The next song read as the first, at the tempo that has it come in at `r`.)
+        let at = |r: f64, ratio: f64| TrackAnalysis { bpm: Some((x / (r * ratio)) as f32), ..a.clone() };
+        let locked = |d: &AutoDecision| matches!(d.mode, TransitionMode::BassSwap | TransitionMode::Overlap);
+        for ratio in [1.0, 2.0, 0.5] {
+            for off in [0.002, 0.02, 0.04, 0.059] {
+                for r in [1.0 - off, 1.0 + off] {
+                    let b = at(r, ratio);
+                    let m = tempo_match(&a, &b).unwrap();
+                    assert!(m.ratio == ratio && near(m.speed, r, 1e-4), "{r} at {ratio}x: {m:?}");
+                    assert!(m.locks(), "{r} at {ratio}x doesn't lock: {m:?}");
+                    assert!(glide_of(m).is_some_and(|g| near(g, r, 1e-4)), "{r} at {ratio}x locks and can't glide");
+                    let d = auto_plan(&a, &b);
+                    assert!(locked(&d) && d.tempo_glide.is_some_and(|g| near(g as f64, r, 1e-4)), "{r} at {ratio}x: {d:?}");
+                }
+            }
+            // Past 6%, either way alike: no lock, no glide.
+            for r in [0.939, 1.061, 0.92, 1.08] {
+                let b = at(r, ratio);
+                let m = tempo_match(&a, &b).unwrap();
+                assert!(!m.locks() && glide_of(m).is_none(), "{r} at {ratio}x: {m:?}");
+                let d = auto_plan(&a, &b);
+                assert!(!locked(&d) && d.tempo_glide.is_none(), "{r} at {ratio}x: {d:?}");
+            }
+        }
+        // As the tempos read: from 120, a next song at 113.5 locks as one at 127.5 does
+        // (each within 6% of its own speed), and neither 113 nor 128.
+        let bpm = |y: f32| TrackAnalysis { bpm: Some(y), ..a.clone() };
+        let from = TrackAnalysis { bpm: Some(120.0), ..a.clone() };
+        for (y, locks) in [(113.5, true), (127.5, true), (113.0, false), (128.0, false)] {
+            let d = auto_plan(&from, &bpm(y));
+            assert_eq!((locked(&d), d.tempo_glide.is_some()), (locks, locks), "120 into {y}: {d:?}");
+        }
+        // The same tempo: locked, with no glide to make.
+        let d = auto_plan(&a, &a);
+        assert!(locked(&d) && d.tempo_glide.is_none(), "{d:?}");
     }
 
     /// 6..14% apart, a `Rise` at each song's own speed (no voice stretched); further, or
