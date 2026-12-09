@@ -447,6 +447,93 @@ impl Palette {
         let best = inks.into_iter().max_by(|a, b| contrast(*a, fill).total_cmp(&contrast(*b, fill))).unwrap_or(self.bg);
         inks.into_iter().find(|c| contrast(*c, fill) >= TEXT_CONTRAST).unwrap_or(best)
     }
+
+    /// A faint wash over a picture or a fill that is pointed at: a touch lighter on a
+    /// dark theme, a touch darker on a light one (white alone showed on neither Light's
+    /// paper nor its pale covers).
+    pub fn lift(&self) -> Color32 {
+        self.text.gamma_multiply(0.07)
+    }
+
+    /// The edge of something drawn on a card filled as a pointed-at row is (a search's
+    /// top result: its outline, the ring round its picture, its pill), the tiles over
+    /// `ground`: the theme's edge colour, or where that sinks into the card (Dark's
+    /// and Midnight's are as dark as it), a wash of the text colour, whichever stands
+    /// further off it.
+    pub fn card_edge(&self, ground: Color32) -> Color32 {
+        let card = self.surfaces(ground)[1];
+        let wash = self.text.gamma_multiply(0.12);
+        if contrast(over(self.border, card), card) >= contrast(over(wash, card), card) { self.border } else { wash }
+    }
+
+    /// The solid colours words sit on in this theme, its tiles over `ground`: a tile,
+    /// a pointed-at row on it, a popup (the background colour) and a pointed-at row
+    /// in one.
+    pub fn surfaces(&self, ground: Color32) -> [Color32; 4] {
+        let tile = over(self.tile, Color32::from_rgb(ground.r(), ground.g(), ground.b()));
+        [tile, over(self.hover, tile), self.bg, over(self.hover, self.bg)]
+    }
+
+    /// The surface over any of `grounds` that is hardest to read on: the lightest
+    /// of a dark theme's, the darkest of a light one's.
+    pub fn hardest(&self, grounds: &[Color32]) -> Color32 {
+        let all = grounds.iter().flat_map(|g| self.surfaces(*g));
+        let by = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
+        if self.light() { all.min_by(by) } else { all.max_by(by) }.unwrap_or(self.bg)
+    }
+
+    /// `colour` as this theme draws it for it to read: its hue kept and its lightness
+    /// moved, as little as will do, until it stands `least` off every surface over
+    /// `grounds` (see `surfaces`). A colour that reads already is left as it is.
+    pub fn reads(&self, colour: Color32, grounds: &[Color32], least: f32) -> Color32 {
+        apart(colour, self.hardest(grounds), least, 0.0, 1.0)
+    }
+
+    /// The colour a place songs come from goes by, as its name is written in this
+    /// theme: the place's own (Spotify green, YouTube red, SoundCloud orange; grey
+    /// for a file on this PC, being no service's; the accent for noobify's own
+    /// catalogue), made to read on this theme (see `reads`).
+    pub fn place_colour(&self, place: &str, grounds: &[Color32]) -> Color32 {
+        let own = match place {
+            "Spotify" => SPOTIFY,
+            "YouTube" => YOUTUBE,
+            "SoundCloud" => SOUNDCLOUD,
+            "Release" | "Catalogue" => self.accent,
+            _ => Color32::from_gray(150),
+        };
+        self.reads(own, grounds, TEXT_CONTRAST)
+    }
+}
+
+/// The colours the places songs come from go by, before a theme makes them read.
+pub const SPOTIFY: Color32 = Color32::from_rgb(30, 215, 96);
+pub const YOUTUBE: Color32 = Color32::from_rgb(240, 84, 84);
+pub const SOUNDCLOUD: Color32 = Color32::from_rgb(255, 119, 51);
+
+/// What the tiles lie over now, for what is drawn on them to be checked against:
+/// the theme's background or its picture (see `behind_tiles`).
+fn grounds_now(p: &Palette) -> Vec<Color32> {
+    vec![behind_tiles(p)]
+}
+
+/// The current theme as its tiles are filled now.
+fn pal_now() -> (Palette, Vec<Color32>) {
+    let mut p = pal();
+    let grounds = grounds_now(&p);
+    p.tile = tile_fill(&p);
+    (p, grounds)
+}
+
+/// The edge of what is drawn on a card, now (see `Palette::card_edge`).
+pub fn card_edge() -> Color32 {
+    let (p, grounds) = pal_now();
+    p.card_edge(grounds[0])
+}
+
+/// The colour of a place songs come from, as drawn now (see `Palette::place_colour`).
+pub fn place_colour(place: &str) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.place_colour(place, &grounds)
 }
 
 /// The least contrast the words on a tile keep over the visualiser across the app

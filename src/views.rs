@@ -1388,7 +1388,7 @@ impl App {
                         face(ui, mark, &name, crate::profile::picture().as_ref());
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&name).strong().color(p.text));
-                            let (dot, words) = if self.no_spotify { (p.dim, "Spotify not connected") } else { (Color32::from_rgb(30, 215, 96), "Spotify connected") };
+                            let (dot, words) = if self.no_spotify { (p.dim, "Spotify not connected") } else { (theme::place_colour("Spotify"), "Spotify connected") };
                             ui.label(RichText::new(format!("\u{25cf} {words}")).size(11.5).color(dot));
                         });
                     });
@@ -1849,7 +1849,7 @@ impl App {
         if !searching || self.search_tab.0 != self.visit {
             self.search_tab = (self.visit, 0, 0);
         }
-        let source_tab = |t: &Track| match source_of(t).0 {
+        let source_tab = |t: &Track| match source_name(t) {
             "YouTube" => 1u8,
             "SoundCloud" => 2,
             _ => 3,
@@ -1872,7 +1872,7 @@ impl App {
         }
         // The records come from Spotify when it answers the search, else from the open
         // catalogue (named "Release" on each).
-        let records_from = if self.page.tracks.iter().any(|t| source_of(t).0 == "Spotify") { "Spotify" } else { "Releases" };
+        let records_from = if self.page.tracks.iter().any(|t| source_name(t) == "Spotify") { "Spotify" } else { "Releases" };
         let (playing_uri, is_playing) = match &self.player {
             Some(pl) => {
                 let s = pl.state.locked();
@@ -9253,7 +9253,10 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
     let hovered = resp.hovered();
     let painter = ui.painter().clone();
     painter.rect_filled(rect, 10.0, if hovered { p.accent.gamma_multiply(0.14) } else { p.hover });
-    painter.rect_stroke(rect, 10.0, Stroke::new(1.0, if hovered { p.accent.gamma_multiply(0.42) } else { Color32::from_white_alpha(20) }), egui::StrokeKind::Inside);
+    // (Its edges in a colour that shows on the card in every theme: white alone
+    // was nothing on Light's paper.)
+    let edge = theme::card_edge();
+    painter.rect_stroke(rect, 10.0, Stroke::new(1.0, if hovered { p.accent.gamma_multiply(0.42) } else { edge }), egui::StrokeKind::Inside);
     // The picture, ringed so a dark one doesn't melt into the card.
     let round = if h.kind == Kind::Artist { HERO_ART / 2.0 } else { 6.0 };
     match (&h.card.art, h.kind) {
@@ -9261,9 +9264,9 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
         (url, kind) => cover(ui, l.art, url.as_deref(), round, &h.card.name, kind),
     }
     if hovered {
-        painter.rect_filled(l.art, round, Color32::from_white_alpha(14));
+        painter.rect_filled(l.art, round, p.lift());
     }
-    painter.rect_stroke(l.art, round, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+    painter.rect_stroke(l.art, round, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     font_in(ui, l.title, &h.card.name, FontId::new(25.0, theme::bold()), p.text);
     // What it is (a pill), whose, and where from, left to right, kept clear of the button.
     let what = match h.kind {
@@ -9276,17 +9279,11 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
     let g = painter.layout_no_wrap(what.to_owned(), FontId::proportional(11.5), p.text);
     let pill = Rect::from_min_size(pos2(l.meta.left(), cy - 10.0), vec2(g.size().x + 16.0, 20.0));
     if pill.right() <= l.meta.right() {
-        painter.rect_filled(pill, 10.0, Color32::from_white_alpha(18));
+        painter.rect_filled(pill, 10.0, edge);
         painter.galley(pos2(pill.left() + 8.0, cy - g.size().y / 2.0), g, p.text);
     }
     let mut x = pill.right() + 8.0;
-    let colour = match h.place.as_str() {
-        "Spotify" => Color32::from_rgb(30, 215, 96),
-        "YouTube" => Color32::from_rgb(240, 84, 84),
-        "SoundCloud" => Color32::from_rgb(255, 119, 51),
-        "Catalogue" => p.accent,
-        _ => Color32::from_gray(150),
-    };
+    let colour = theme::place_colour(&h.place);
     let place_w = if h.place.is_empty() { 0.0 } else { 11.0 + painter.layout_no_wrap(h.place.clone(), FontId::proportional(11.5), colour).size().x };
     let sub = h.card.sub.trim();
     if !(sub.is_empty() || sub == what || h.kind == Kind::Artist) {
@@ -9458,7 +9455,7 @@ fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool, is_liked:
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
         for (i, t) in songs.iter().enumerate() {
-            let place = match source_of(t).0 {
+            let place = match source_name(t) {
                 "Release" => "Catalogue",
                 other => other,
             };
@@ -11580,17 +11577,15 @@ fn search_tab_shows(mut shown: Vec<usize>, tab: u8, own: bool, tab_of: impl Fn(u
 /// Where a song is from, for a list that holds songs from more than one place: the
 /// name, and the colour that place goes by.
 fn source_of(t: &Track) -> (&'static str, Color32) {
-    use crate::arrange::Place;
-    let place = Place::of(&t.uri);
-    let colour = match place {
-        // A file on this computer: grey, being no service's.
-        Place::Local => Color32::from_gray(150),
-        Place::SoundCloud => Color32::from_rgb(255, 119, 51),
-        Place::Release => pal().accent,
-        Place::YouTube => Color32::from_rgb(240, 84, 84),
-        Place::Spotify => Color32::from_rgb(30, 215, 96),
-    };
-    (place.name(), colour)
+    // (Each place's own colour, made to read on this theme: see `theme::place_colour`.)
+    let name = source_name(t);
+    (name, theme::place_colour(name))
+}
+
+/// The name alone (a whole list is asked this every frame; the colour is worked out
+/// only for the rows drawn).
+fn source_name(t: &Track) -> &'static str {
+    crate::arrange::Place::of(&t.uri).name()
 }
 
 /// The strip between two songs of a list played as a mix, for the seam between them
@@ -12065,7 +12060,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let date_w = if info.dated && width >= 760.0 { 128.0 } else { 0.0 };
     let flex = (width - 44.0 - 126.0 - date_w).max(100.0);
     // Songs from more than one place each say where they are from.
-    let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_of(t).0 != source_of(first).0));
+    let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_name(t) != source_name(first)));
     let date_at = width - 154.0 - date_w;
     let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 154.0, width - 90.0, width - 30.0, width];
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
@@ -12525,7 +12520,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     cover(ui, art, c.art.as_deref(), round, &c.name, kind);
     // The cover lightens a touch under the pointer, so the card plainly answers it.
     if hovered {
-        ui.painter().rect_filled(art, round, Color32::from_white_alpha(18));
+        ui.painter().rect_filled(art, round, p.lift());
     }
     text_in(ui, Rect::from_min_size(pos2(rect.left(), art.bottom() + 7.0), vec2(width, 18.0)), &c.name, 14.0, p.text);
     let to_artist = if linked { name_links(ui, line, &c.by, 12.0, ("card", resp.id), "") } else { text_in(ui, line, &c.sub, 12.0, p.dim); None };

@@ -92,3 +92,84 @@ fn what_is_drawn_on_the_accent_reads_in_every_theme() {
         assert_eq!(written(name).on_accent(), written(name).bg, "{name}");
     }
 }
+
+/// The places' own colours, as they were drawn in every theme before.
+const PLACES: [(&str, Color32); 4] = [("Spotify", SPOTIFY), ("YouTube", YOUTUBE), ("SoundCloud", SOUNDCLOUD), ("Local", Color32::from_gray(150))];
+
+fn hue_apart(a: Color32, b: Color32) -> f32 {
+    let d = (to_hsl(a).0 - to_hsl(b).0).rem_euclid(360.0);
+    d.min(360.0 - d)
+}
+
+#[test]
+fn where_a_song_is_from_reads_on_tiles_rows_and_popups_in_every_theme() {
+    // Was the place's own colour whatever the theme: on Light's tiles and rows,
+    // 1.57:1 (Spotify) to 3.24:1 (YouTube) as 11 px words, and "Spotify connected"
+    // 1.66:1 on its popup.
+    let light = written("Light");
+    let rows = light.hardest(&[light.bg]);
+    for (name, own) in PLACES {
+        assert!(contrast(own, rows) < 3.3, "{name} on Light was {:.2}:1", contrast(own, rows));
+    }
+    assert!(contrast(SPOTIFY, light.bg) < 1.7);
+    for s in shown() {
+        for (name, own) in PLACES.into_iter().chain([("Catalogue", s.p.accent), ("Release", s.p.accent)]) {
+            // (A see-through tile over a bright picture is too light for any colour:
+            // that is the tile's to mend, not the colour's.)
+            let grounds: Vec<Color32> = s.grounds.iter().copied().filter(|g| contrast(s.p.dim, over(s.p.tile, *g)) >= TEXT_CONTRAST).collect();
+            let drawn = s.p.place_colour(name, &grounds);
+            // On each surface it is drawn on: tiles, pointed-at rows, popups.
+            for ground in &grounds {
+                for on in s.p.surfaces(*ground) {
+                    assert!(contrast(drawn, on) >= TEXT_CONTRAST - 0.01, "{}: {name} {drawn:?} on {on:?} is {:.2}:1", s.name, contrast(drawn, on));
+                }
+            }
+            if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
+                eprintln!("{}: {name} {own:?} {:.2}:1 -> {drawn:?} {:.2}:1 (hardest surface)", s.name, contrast(own, s.p.hardest(&s.grounds[..1])), contrast(drawn, s.p.hardest(&s.grounds[..1])));
+            }
+            // Still the place's colour: its hue kept, and not washed to grey.
+            if name != "Local" {
+                assert!(hue_apart(drawn, own) < 8.0, "{}: {name} became {drawn:?}", s.name);
+                assert!(to_hsl(drawn).1 > 0.4, "{}: {name} lost its colour: {drawn:?}", s.name);
+            }
+        }
+    }
+    // Where they read already they are the places' own: Spotify's green on Dark.
+    assert_eq!(DARK.place_colour("Spotify", &[DARK.bg]), SPOTIFY);
+    // On Light, deep enough to be ink on paper.
+    for (name, own) in PLACES {
+        let drawn = light.place_colour(name, &[light.bg]);
+        assert!(luminance(drawn) < luminance(own), "{name}");
+    }
+}
+
+#[test]
+fn the_search_cards_edges_and_washes_show_in_every_theme() {
+    // Were white at 14 to 28 of 255: 1.00:1 on Light's paper, where white on
+    // near-white is nothing.
+    let light = written("Light");
+    assert!(contrast(over(Color32::from_white_alpha(20), light.hover), light.hover) < 1.05);
+    for s in shown() {
+        let card = over(s.p.hover, over(s.p.tile, s.grounds[0]));
+        // The card's edge, the ring round its picture and its pill are the theme's
+        // own edge colour: told from the card in every theme.
+        let edge = over(s.p.card_edge(s.grounds[0]), card);
+        if !s.name.starts_with("Desktop ") || s.name == "Desktop neutral" {
+            eprintln!("{}: card edge {:.2}:1 (white at 20 was {:.2}:1, the edge colour {:.2}:1)", s.name, contrast(edge, card), contrast(over(Color32::from_white_alpha(20), card), card), contrast(over(s.p.border, card), card));
+        }
+        assert!(contrast(edge, card) >= 1.2, "{}: edge on the card {:.2}:1", s.name, contrast(edge, card));
+        // The wash over a pointed-at cover is seen on a placeholder cover, too.
+        let blank = if s.p.light() { rgb(hsl(200.0, 0.38, 0.8)) } else { rgb(hsl(200.0, 0.32, 0.26)) };
+        let washed = over(s.p.lift(), blank);
+        assert!(contrast(washed, blank) >= 1.08, "{}: wash {:.3}:1", s.name, contrast(washed, blank));
+        assert_eq!(luminance(washed) < luminance(blank), s.p.light(), "{}", s.name);
+    }
+    // And the page draws them with those, not with white.
+    let views = include_str!("views.rs");
+    let hero = &views[views.find("fn hero_card(").unwrap()..views.find("fn top_song_rows(").unwrap()];
+    // (One is left: the ring on the round play button, which lies on the accent.)
+    assert_eq!(hero.matches("from_white_alpha").count(), 1);
+    assert!(!hero.contains("from_rgb(") && hero.contains("theme::place_colour(&h.place)") && hero.contains("theme::card_edge()"));
+    let source = &views[views.find("fn source_of(").unwrap()..];
+    assert!(source[..400].contains("theme::place_colour(name)"));
+}
