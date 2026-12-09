@@ -419,7 +419,7 @@ fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -
         }
         a
     };
-    match showing {
+    let mut a = match showing {
         Showing::Party { size, paused } => party(size, format!("In {} ({size}/10)", party_called("a", name)), Some(if paused { "Paused" } else { "Picking the next song" })),
         Showing::Hosting => party(1, format!("Hosting {} (1/10)", party_called("a", name)), None),
         Showing::Browsing { digging } => json!({
@@ -430,6 +430,17 @@ fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -
             "buttons": [{"label": "Get noobify", "url": get}],
         }),
         Showing::Song | Showing::Nothing => Value::Null,
+    };
+    buttons_discord_takes(&mut a);
+    a
+}
+
+/// Leaves a status only the buttons whose links Discord takes: over https, of 512
+/// characters at most. One it won't take would lose the whole status.
+fn buttons_discord_takes(activity: &mut Value) {
+    // (Asked for, never made: a status that is nothing, or has none, stays as it is.)
+    if let Some(b) = activity.get_mut("buttons").and_then(Value::as_array_mut) {
+        b.retain(|b| b["url"].as_str().is_some_and(|u| u.starts_with("https://") && u.len() <= 512));
     }
 }
 
@@ -826,9 +837,7 @@ fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
         a["assets"]["large_text"] = json!(line(&format!("In {} ({p}){album}", party_called("a", crate::along::room_name().as_deref()))));
     }
     // A button whose link Discord won't take would lose the whole status.
-    if let Some(b) = a["buttons"].as_array_mut() {
-        b.retain(|b| b["url"].as_str().is_some_and(|u| u.starts_with("https://") && u.len() <= 512));
-    }
+    buttons_discord_takes(&mut a);
     if let Some(url) = Some(search(&artists)).filter(|u| !artists.is_empty() && fits(u)) {
         a["state_url"] = json!(url);
     }
@@ -1206,6 +1215,60 @@ mod tests {
         assert!(party(false).same(&party(false)));
         assert!(!party(false).same(&party(true)));
         assert!(!song.same(&party(false)));
+    }
+
+    /// A button whose link Discord won't take (not https, or over 512 characters) is
+    /// left out, with a song and between songs alike: between songs it was sent as it
+    /// was. The buttons Discord takes stay as they were, in their order.
+    #[test]
+    fn a_button_discord_wont_take_is_left_out_with_a_song_and_without() {
+        use serde_json::json;
+        let long = format!("https://noobify.xyz/play?d={}", "d".repeat(500));
+        assert!(long.len() > 512);
+        let most = format!("https://noobify.xyz/{}", "d".repeat(512 - 20));
+        assert_eq!(most.len(), 512);
+        // What both go through.
+        let mut a = json!({"buttons": [{"label": "One", "url": "http://noobify.xyz/get"}, {"label": "Two", "url": long}, {"label": "Three", "url": most}, {"label": "Four"}, {"label": "Five", "url": "noobify://play"}, {"label": "Six", "url": "https://noobify.xyz/get"}]});
+        super::buttons_discord_takes(&mut a);
+        assert_eq!(a["buttons"], json!([{"label": "Three", "url": most}, {"label": "Six", "url": "https://noobify.xyz/get"}]));
+        let mut none = json!({"type": 0});
+        super::buttons_discord_takes(&mut none);
+        assert_eq!(none, json!({"type": 0}));
+        let mut nothing = serde_json::Value::Null;
+        super::buttons_discord_takes(&mut nothing);
+        assert!(nothing.is_null());
+        // Between songs: a door that makes the link too long gives no button…
+        let door = "d".repeat(520);
+        for showing in [Showing::Party { size: 3, paused: false }, Showing::Hosting] {
+            let a = idle_activity(showing, 0, &door, None);
+            assert!(super::party_url(&door).len() > 512);
+            assert_eq!(a["buttons"], json!([]), "a button over 512 characters was sent");
+            assert_eq!(a["type"], 0);
+        }
+        // …and one Discord takes is there as it was.
+        let a = idle_activity(Showing::Party { size: 3, paused: false }, 0, DOOR, None);
+        assert_eq!(a["buttons"], json!([{"label": "Join party (3/10)", "url": super::party_url(DOOR)}]));
+        let b = idle_activity(Showing::Browsing { digging: false }, 0, DOOR, None);
+        assert_eq!(b["buttons"], json!([{"label": "Get noobify", "url": format!("{}/get", crate::along::site())}]));
+        // (Every link between songs is the relay's: over http, as a relay of this PC's
+        // own is, none of them is a button.)
+        for showing in [Showing::Party { size: 2, paused: true }, Showing::Hosting, Showing::Browsing { digging: true }] {
+            let a = idle_activity(showing, 0, DOOR, None);
+            let urls: Vec<&str> = a["buttons"].as_array().unwrap().iter().filter_map(|b| b["url"].as_str()).collect();
+            assert_eq!(urls.is_empty(), !crate::along::site().starts_with("https://"));
+            assert!(urls.iter().all(|u| u.starts_with("https://") && u.len() <= 512));
+        }
+        // With a song, as before: a file of this PC's with a name that makes the search
+        // for it too long has neither button…
+        let t = json!({"uri": "local:abc", "name": "n".repeat(600), "artists": "Childish Gambino", "duration_ms": 1000});
+        assert!(super::song_url("local:abc", &"n".repeat(600), "Childish Gambino").len() > 512);
+        assert_eq!(super::activity_with(Some((&t, 0)), 1)["buttons"], json!([]), "a button over 512 characters was sent");
+        // …and a song whose links Discord takes has both, in their order.
+        let t = json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "duration_ms": 1000});
+        let a = super::activity_with(Some((&t, 0)), 1);
+        assert_eq!(a["buttons"].as_array().map(Vec::len), Some(2));
+        assert_eq!((&a["buttons"][0]["label"], &a["buttons"][1]["label"]), (&json!("Listen along"), &json!("Listen on YouTube")));
+        assert!(a["buttons"].as_array().unwrap().iter().all(|b| b["url"].as_str().is_some_and(|u| u.starts_with("https://") && u.len() <= 512)));
     }
 
     #[test]
