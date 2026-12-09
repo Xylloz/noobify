@@ -941,7 +941,8 @@ mod tests {
     /// anywhere else would go round them.
     #[test]
     fn every_request_starts_where_offline_is_kept_to() {
-        for entry in std::fs::read_dir("src").unwrap() {
+        // (The source as it is in this checkout, wherever the tests are run from.)
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             // (Not this file: its words for what to look for would be found.)
