@@ -8,6 +8,7 @@
 //   node test-song.mjs
 import { playPage, sharedPage, partyPage, GET, LOGO } from "./src/page.js";
 import worker from "./src/index.js";
+import { DEVICES, visit } from "./fake-browser.mjs";
 
 globalThis.fetch = async (url) => new Response(JSON.stringify({ thumbnail_url: "https://i.scdn.co/image/abc", album: { cover_xl: "https://cdn.deezer.com/x.jpg" } }), { status: String(url).includes("nothing") ? 404 : 200 });
 
@@ -32,7 +33,7 @@ const links = (html) => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1].re
   check(html.includes('src="https://i.scdn.co/image/abc"'), "and its cover");
   const all = links(html);
   check(all.includes("noobify://play?u=spotify%3Atrack%3A4uLU6hMCjMI75M1A2tKUQC&t=Let's%20Groove&a=Earth%2C%20Wind%20%26%20Fire"), "it plays in noobify");
-  check(html.includes('location.href = "noobify://play?u=spotify%3Atrack%3A4uLU6hMCjMI75M1A2tKUQC'), "which is opened at once on Windows");
+  check(html.includes('location.href = "noobify://play?u=spotify%3Atrack%3A4uLU6hMCjMI75M1A2tKUQC'), "which is opened at once on a desktop");
   check(all.includes("https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"), "it is itself on Spotify");
   check(all.includes("https://www.youtube.com/results?search_query=Earth%2C%20Wind%20%26%20Fire%20Let's%20Groove"), "and searched for on YouTube");
   for (const where of ["https://soundcloud.com/search/sounds?q=", "https://www.deezer.com/search/", "https://music.apple.com/search?term="]) {
@@ -190,6 +191,38 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   check((await worker.fetch(new Request(`${site}/look`), env)).status === 404 && (await worker.fetch(new Request(`${site}/room/${door}/look`), env)).status === 404 && asked.length === n, "worker: a room's look is never reached from outside");
   const broken = { ROOMS: { idFromName: (n) => n, get: () => ({ fetch: async () => { throw new Error("down"); } }) } };
   check((await worker.fetch(new Request(`${site}/p/${door}?k=${pass}`), broken)).status === 200, "worker: a room that can't be asked still gives the page");
+}
+
+// ---- Who gets noobify's buttons: every desktop it runs on, and no phone or tablet ----
+{
+  const door = "partydoor0123456789ab";
+  const pass = "pass0123456789abcdefghij";
+  const on = { party: true, here: true, size: 3, host: "Kay", playing: true, song: { uri: "youtube:abc_-1", name: "Redbone", artists: "Childish Gambino", art: "https://i.ytimg.com/vi/abc_-1/hq.jpg" } };
+  const shared = await (await song("u=youtube:dQw4w9WgXcQ&t=One&a=A")).text();
+  const play = await (await playPage(new URL(`${site}/play?u=youtube:dQw4w9WgXcQ&t=One&a=A`))).text();
+  const along = await (await playPage(new URL(`${site}/play?u=youtube:dQw4w9WgXcQ&t=One&a=A&d=${door}`))).text();
+  const between = await (await playPage(new URL(`${site}/play?d=${door}`))).text();
+  const url = new URL(`${site}/p/${door}?k=${pass}`);
+  const party = await (await partyPage(url, door, on)).text();
+  const playing = "noobify://play?u=youtube%3AdQw4w9WgXcQ&t=One&a=A";
+  for (const device of DEVICES) {
+    const yes = device.desktop;
+    for (const [what, html, opens] of [["/song", shared, playing], ["/play", play, playing]]) {
+      const got = visit(html, device);
+      check(got.blocked === !yes && got.opened === (yes ? opens : null), `${device.name}: ${what} ${yes ? "shows its buttons and plays in noobify at once" : "hides noobify and opens nothing"}`);
+    }
+    // (Listening along and a party between songs are asked for by a press, never at once.)
+    for (const [what, html] of [["/play to listen along", along], ["/play at a party's door", between]]) {
+      const got = visit(html, device);
+      check(got.blocked === !yes && got.opened === null, `${device.name}: ${what} ${yes ? "shows its button" : "hides noobify"}, pressed for no one`);
+    }
+    const got = visit(party, device);
+    check(got.blocked === !yes && got.opened === (yes ? `noobify://along?d=${door}&k=${pass}` : null) && got.hash === (yes ? "#opened" : ""), `${device.name}: a party's page ${yes ? "shows its button and joins at once" : "hides noobify and joins nothing"}`);
+    check(visit(party, device, "#opened").opened === null, `${device.name}: a party's page opened before opens nothing again`);
+  }
+  for (const html of [shared, play, along, between, party]) {
+    check(!html.includes("/Windows/") && !html.includes("Windows PCs") && (!html.includes('class="other"') || html.includes("desktop computers (Windows, macOS and Linux)")), "the page says noobify is for desktops, not for Windows alone");
+  }
 }
 
 if (failed) {

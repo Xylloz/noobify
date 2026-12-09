@@ -8,6 +8,7 @@
 //   node test-list.mjs
 import worker from "./src/index.js";
 import { MOST_SONGS, TTLS } from "./src/lists.js";
+import { DEVICES, visit } from "./fake-browser.mjs";
 
 globalThis.fetch = async () => new Response(JSON.stringify({ thumbnail_url: "https://i.scdn.co/image/abc" }), { status: 200 });
 
@@ -80,7 +81,14 @@ let id;
   check(!/[0-9a-f]{64}/.test(html), "which never shows its hash");
   check(/stops working in (23|24) hours/.test(html), "and says when it stops working");
   check(html.includes("Let&#39;s Groove") && html.includes("Earth, Wind &#38; Fire"), "with its songs");
-  check(html.includes(`href="noobify://list?id=${id}"`) && html.includes(`location.href = "noobify://list?id=${id}"`), "opened in noobify, at once on Windows");
+  check(html.includes(`href="noobify://list?id=${id}"`) && html.includes(`location.href = "noobify://list?id=${id}"`), "opened in noobify, at once on a desktop");
+  // Every desktop noobify runs on gets its button and the list opened; no phone or tablet does.
+  for (const device of DEVICES) {
+    const got = visit(html, device);
+    check(got.blocked === !device.desktop && got.opened === (device.desktop ? `noobify://list?id=${id}` : null) && got.hash === (device.desktop ? "#opened" : ""), `${device.name}: ${device.desktop ? "the button shows and the list opens in noobify" : "noobify is hidden and nothing opens"}`);
+    check(visit(html, device, "#opened").opened === null, `${device.name}: a page opened before opens nothing again`);
+  }
+  check(!html.includes("/Windows/") && !html.includes("Windows PCs") && html.includes("desktop computers (Windows, macOS and Linux)"), "and it says noobify is for desktops, not for Windows alone");
   check(html.includes('location.hash !== "#opened"') && html.includes('history.replaceState(null, "", "#opened")'), "once: not again coming back to the page");
   check(html.includes('property="og:title" content="Friday"') && html.includes('property="og:image" content="https://i.scdn.co/image/abc"'), "unfurled with its title and first cover");
   check(html.includes('href="https://relay.example/"') && html.includes('id="missing"'), "and noobify for anyone without it");

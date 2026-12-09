@@ -20,7 +20,7 @@
 // (SHARES), which forgets it.
 
 import { clean } from "./clean.js";
-import { PLAYABLE, LOGO, GET, escape, cover, style, newcomer, respond } from "./page.js";
+import { PLAYABLE, LOGO, GET, DESKTOP, escape, cover, style, newcomer, respond } from "./page.js";
 
 export const LIST_ID = /^[A-Za-z0-9_-]{10}$/;
 // The most a list's request may be, and the most songs it may have.
@@ -269,7 +269,7 @@ export async function listPage(request, env, url, id) {
 <meta name="description" content="${escape(unfurl)}">
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}">
-<meta property="og:description" content="${escape(`${about}. Open it in noobify, the free music player for Windows.`)}">
+<meta property="og:description" content="${escape(`${about}. Open it in noobify, the free music player for Windows, macOS and Linux.`)}">
 <meta property="og:image" content="${escape(art)}">
 <meta name="theme-color" content="#0d0c12">
 <link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
@@ -297,10 +297,10 @@ ${style(art)}
 ${rows}
 </ol>
 ${n > SHOWN ? `<p class="more">And ${n - SHOWN} more, in noobify.</p>` : ""}
-<p class="other">noobify is a music player for Windows PCs. Open this link on one to play the playlist.</p>
+<p class="other">noobify is a music player for desktop computers (Windows, macOS and Linux). Open this link on one to play the playlist.</p>
 <div class="winonly">
 <a class="btn main" data-app href="${escape(open)}">Open in noobify</a>
-<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
+<div class="missing" id="missing">Nothing opened? noobify may not be on this computer yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
 </div>
 <div class="small"><a href="${escape(download)}">Get noobify</a></div>
 </main>
@@ -308,7 +308,8 @@ ${newcomer(download)}
 <footer>This playlist was shared from noobify. Its link is unlisted${Number.isInteger(list.expires_at) ? ` and stops working ${inTime(list.expires_at - Date.now() / 1000)}` : ""}.</footer>
 </div>
 <script nonce="${nonce}">
-if (!/Windows/i.test(navigator.userAgent)) document.body.classList.add("notwin");
+const desktop = ${DESKTOP};
+if (!desktop) document.body.classList.add("notwin");
 const watch = () => {
   let away = false;
   const gone = () => (away = true);
@@ -318,7 +319,7 @@ const watch = () => {
 };
 for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
 // (Once: back on this page, or reloaded, it isn't opened again.)
-if (/Windows/i.test(navigator.userAgent) && location.hash !== "#opened") {
+if (desktop && location.hash !== "#opened") {
   history.replaceState(null, "", "#opened");
   watch();
   location.href = ${JSON.stringify(open)};

@@ -4,6 +4,7 @@
 // refusals told plainly, and that nothing but what noobify needs is passed on:
 //   node test-discord.mjs
 import { discord } from "./src/discord.js";
+import { DEVICES, visit } from "./fake-browser.mjs";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -54,7 +55,13 @@ const links = (html) => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1].re
   const answer = await get(`/discord/callback?code=Abc123defGhi&state=${STATE}`);
   const html = await answer.text();
   check(answer.status === 200 && links(html).includes(`noobify://discord?code=Abc123defGhi&state=${STATE}`), "Discord's code goes back to noobify");
-  check(html.includes('location.href = "noobify://discord?code=Abc123defGhi'), "at once on Windows");
+  check(html.includes('location.href = "noobify://discord?code=Abc123defGhi'), "at once on a desktop");
+  // Every desktop noobify runs on is taken back to it; a phone or tablet is left on the page.
+  const link = `noobify://discord?code=Abc123defGhi&state=${STATE}`;
+  for (const device of DEVICES) {
+    check(visit(html, device).opened === (device.desktop ? link : null), `${device.name}: ${device.desktop ? "noobify is opened with the code" : "nothing is opened"}`);
+  }
+  check(!html.includes("/Windows/"), "by the same check as every other page, not for Windows alone");
   check(answer.headers.get("cache-control") === "no-store" && answer.headers.get("referrer-policy") === "no-referrer", "kept by no cache, passed on to no one");
   check(/script-src 'nonce-[^']+'/.test(answer.headers.get("content-security-policy")), "and the page runs nothing else");
 }

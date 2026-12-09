@@ -21,7 +21,7 @@
 // Errors are {error: "expired" | "revoked" | "refused" | "failed" | …}, never
 // Discord's own words.
 
-import { LOGO, GET } from "./page.js";
+import { LOGO, GET, DESKTOP } from "./page.js";
 
 const API = "https://discord.com/api/v10";
 const AUTHORIZE = "https://discord.com/oauth2/authorize";
@@ -308,7 +308,7 @@ ${button ? `<a class="btn" href="${escape(link)}">${escape(button[0])}</a>` : ""
 </main>
 <footer>noobify keeps your stats on your PC. This page keeps nothing.</footer>
 </div>
-${open && link ? `<script nonce="${nonce}">if (/Windows/.test(navigator.userAgent)) location.href = ${JSON.stringify(link)};</script>` : ""}
+${open && link ? `<script nonce="${nonce}">if (${DESKTOP}) location.href = ${JSON.stringify(link)};</script>` : ""}
 </body></html>`;
   return new Response(html, {
     headers: {

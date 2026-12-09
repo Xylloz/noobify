@@ -1,7 +1,8 @@
 // "/play": the page a song on a noobify listener's Discord status opens. One thing to
 // do comes first: ask to listen along while they share, or play the song in noobify.
 // Anyone without noobify is shown what it is and gets it in one click; on a phone or
-// a Mac (noobify is for Windows), the song on the web is offered instead.
+// a tablet (noobify is for desktops: Windows, macOS, Linux), the song on the web is
+// offered instead.
 //
 // "/song": the same page for a song someone shared from noobify's song menu. noobify
 // plays it if it is on this PC; otherwise the song is on every service it may be on,
@@ -31,6 +32,18 @@ export const GET = "https://noobify.xyz/";
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const PASS = /^[A-Za-z0-9_-]{16,64}$/;
 export const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
+
+// Whether this browser is on a desktop noobify runs on (Windows, macOS or Linux), as
+// script for a page to run: the one check every page that opens "noobify://" makes.
+// Phones and tablets are not, whatever they say: Android says Linux too, and an iPad
+// asking for the desktop site says it is a Mac (one with a touch screen, which no Mac
+// has). Nor is Chrome OS, where noobify doesn't run.
+export const DESKTOP = `(function (n) {
+  var ua = String(n.userAgent || "");
+  if (/Android|iPhone|iPad|iPod|Mobile|Tablet|CrOS/i.test(ua)) return false;
+  if (/Macintosh/i.test(ua) && n.maxTouchPoints > 1) return false;
+  return /Windows|Macintosh|Linux|X11/i.test(ua);
+})(navigator)`;
 
 export const escape = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -124,12 +137,12 @@ async function songPage(url, shared, live) {
   // and how to install it, and its Download is.)
   const download = new URL("/", url).href; // the landing page's first screen, not its download heading
   const blurb = party
-    ? "Join a listening party on noobify, the free music player for Windows."
+    ? "Join a listening party on noobify, the free music player for Windows, macOS and Linux."
     : along
-    ? "Listen along on noobify, the free music player for Windows."
+    ? "Listen along on noobify, the free music player for Windows, macOS and Linux."
     : shared
       ? "Listen on Spotify, YouTube, SoundCloud, Deezer or Apple Music, or play it on noobify."
-      : "Play it on noobify, the free music player for Windows.";
+      : "Play it on noobify, the free music player for Windows, macOS and Linux.";
   // The page's one script runs by this, and nothing else does (see the headers below).
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
   const html = `<!doctype html>
@@ -156,7 +169,7 @@ ${style(art)}
 <h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
 </div>
 </div>
-${shared ? "" : `<p class="other">noobify is a music player for Windows PCs. ${party ? "Open this link on one to join the party." : `On this device, the song is on ${service}.`}</p>`}
+${shared ? "" : `<p class="other">noobify is a music player for desktop computers (Windows, macOS and Linux). ${party ? "Open this link on one to join the party." : `On this device, the song is on ${service}.`}</p>`}
 ${open || along ? `<div class="winonly">
 ${party
     ? `<a class="btn main" data-app href="${escape(along)}">Ask to join the party</a>
@@ -166,7 +179,7 @@ ${party
 <p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what they hear, and either of you can pause, skip or queue the next song.</p>
 ${open ? `<a class="btn alt" data-app href="${escape(open)}">Just play this song</a>` : ""}`
     : `<a class="btn main" data-app href="${escape(open)}">Play in noobify</a>`}
-<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
+<div class="missing" id="missing">Nothing opened? noobify may not be on this computer yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
 </div>` : ""}
 ${where}
 <div class="small">${shared || party ? "" : `<a href="${escape(web)}" rel="noopener">Listen on ${service}</a>`}${along ? "" : `<a href="${escape(download)}"${shared ? "" : ' class="winonly"'}>Get noobify</a>`}</div>
@@ -175,9 +188,10 @@ ${newcomer(download)}
 <footer>noobify keeps nothing about you or your friend: this page is made from the link alone.</footer>
 </div>
 <script nonce="${nonce}">
-// Not Windows: the song on the web, not an app this device can't run.
-if (!/Windows/i.test(navigator.userAgent)) document.body.classList.add("notwin");
-// Opening noobify takes the browser away for a moment (Windows asks first). Still here
+// Not a desktop: the song on the web, not an app this device can't run.
+const desktop = ${DESKTOP};
+if (!desktop) document.body.classList.add("notwin");
+// Opening noobify takes the browser away for a moment (it asks first). Still here
 // well after a click: it probably isn't installed, so the download is offered.
 const watch = () => {
   let away = false;
@@ -187,7 +201,7 @@ const watch = () => {
   setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
 };
 for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
-${along || !open ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
+${along || !open ? "" : `if (desktop) { watch(); location.href = ${JSON.stringify(open)}; }`}
 </script>
 </body></html>`;
   // (A party's door: the page says what it plays now, which is never kept.)
@@ -275,21 +289,21 @@ ${style(art)}
 ${ended || none ? "" : `<p class="who">${escape(about)}</p>`}
 </div>
 </div>
-${ended ? `<p class="said">Ask your friend for a new invite to their next one.</p>` : none ? `<p class="said">It may not have started yet, or its host's noobify is closed. Ask your friend for a new invite.</p>` : `<p class="other">noobify is a music player for Windows PCs. Open this link on one to join the party.</p>
+${ended ? `<p class="said">Ask your friend for a new invite to their next one.</p>` : none ? `<p class="said">It may not have started yet, or its host's noobify is closed. Ask your friend for a new invite.</p>` : `<p class="other">noobify is a music player for desktop computers (Windows, macOS and Linux). Open this link on one to join the party.</p>
 <div class="winonly">
 <a class="btn main" id="go" data-app href="${escape(along)}">Open noobify</a>
 <p class="hint">${hint}</p>
-<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
+<div class="missing" id="missing">Nothing opened? noobify may not be on this computer yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
 </div>`}
 </main>
 ${newcomer(download)}
 <footer>noobify keeps nothing about you: this page shows the party as it is now, and nothing of your visit is kept.</footer>
 </div>
 <script nonce="${nonce}">
-// Not Windows: noobify, a Windows app, can't be opened here.
-const windows = /Windows/i.test(navigator.userAgent);
-if (!windows) document.body.classList.add("notwin");
-// Opening noobify takes the browser away for a moment (Windows asks first). Still here
+// Not a desktop: noobify, a desktop app, can't be opened here.
+const desktop = ${DESKTOP};
+if (!desktop) document.body.classList.add("notwin");
+// Opening noobify takes the browser away for a moment (it asks first). Still here
 // well after: it probably isn't installed, so the download is offered.
 const watch = () => {
   let away = false;
@@ -303,7 +317,7 @@ for (const link of document.querySelectorAll("[data-app]")) link.addEventListene
 // address says so from then on, so a reload or coming Back doesn't open it again).
 const go = document.getElementById("go");
 const href = go ? go.getAttribute("href") : "";
-if (${on ? "true" : "false"} && windows && location.hash !== "#opened" && /^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)) {
+if (${on ? "true" : "false"} && desktop && location.hash !== "#opened" && /^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)) {
   history.replaceState(null, "", "#opened");
   watch();
   location.href = href;
@@ -368,13 +382,13 @@ footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width
 // What noobify is, for someone who hasn't got it, and its download.
 export const newcomer = (download) => `<section class="new winonly">
 <h2>New to noobify?</h2>
-<p>A free music player for Windows. No account, no ads, nothing about you stored.</p>
+<p>A free music player for Windows, macOS and Linux. No account, no ads, nothing about you stored.</p>
 <ul>
 <li>YouTube, SoundCloud and your Spotify library in one place</li>
 <li>Listen along with friends on Discord, in sync</li>
 <li>Lyrics, music videos, and songs saved for offline</li>
 </ul>
-<a class="btn main" href="${escape(download)}">Get noobify for Windows</a>
+<a class="btn main" href="${escape(download)}">Get noobify</a>
 <div class="small"><a href="${GET}#faq">Is it safe to install? Questions answered</a></div>
 </section>`;
 
