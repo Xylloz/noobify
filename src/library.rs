@@ -323,7 +323,9 @@ pub fn delete(id: &str) {
 
 /// Puts songs into a playlist, each one once; a song taken out of it before is back.
 /// (One Spotify lists there already is only brought back, not added a second time.)
-pub fn add(id: &str, mut songs: Vec<Track>) {
+/// Gives the songs it holds now and did not before: those brought back, then those
+/// put in (as kept, with when), for its page, open, to show.
+pub fn add(id: &str, mut songs: Vec<Track>) -> Vec<Track> {
     let mut back = Vec::new();
     change(|own| {
         if let Some(dropped) = own.dropped.get_mut(id) {
@@ -337,7 +339,16 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
         }
     });
     let listed = crate::lists::songs(id).unwrap_or_default();
-    songs.retain(|t| !back.contains(&t.uri) && !listed.contains(&t.uri));
+    let mut gained: Vec<Track> = Vec::new();
+    songs.retain(|t| {
+        if back.contains(&t.uri) {
+            if !gained.iter().any(|g| g.uri == t.uri) {
+                gained.push(t.clone());
+            }
+            return false;
+        }
+        !listed.contains(&t.uri)
+    });
     // Each noted as put in now (for the playlist's Date added).
     let now = crate::now_secs();
     let mut added: Vec<Track> = Vec::new();
@@ -349,6 +360,7 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
             }
         }
     });
+    gained.extend(added.iter().map(|t| Track { added_at: now, ..t.clone() }));
     if !added.is_empty() && added.len() <= 20 {
         crate::taste::edit(|m| {
             for t in &added {
@@ -356,6 +368,7 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
             }
         });
     }
+    gained
 }
 
 /// Takes a song out of a playlist: one added here is forgotten, one Spotify lists

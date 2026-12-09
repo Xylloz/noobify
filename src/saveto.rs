@@ -189,10 +189,8 @@ impl App {
         }
         let Some(list) = self.playlists.iter().find(|c| c.id == id).cloned() else { return };
         if on {
+            // (Its page, open, shows it: see `Edit::Add`.)
             self.edit(ctx, Edit::Add(list, vec![track.clone()]));
-            if self.page.playlist_id.as_deref() == Some(id) && !self.page.tracks.iter().any(|t| t.uri == track.uri) {
-                self.page.tracks.push(Track { added_at: crate::now_secs(), ..track.clone() });
-            }
         } else {
             library::remove(id, &track.uri);
             if self.page.playlist_id.as_deref() == Some(id) {

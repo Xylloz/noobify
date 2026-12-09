@@ -2291,6 +2291,20 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
     });
 }
 
+/// Songs put into the playlist `list` join its page, when that is `page`: at its end,
+/// where they are when it is next opened, each once.
+fn show_added(page: &mut Page, list: &str, songs: &[Track]) {
+    if page.playlist_id.as_deref() != Some(list) || songs.is_empty() {
+        return;
+    }
+    let mut held: std::collections::HashSet<String> = page.tracks.iter().map(|t| t.uri.clone()).collect();
+    for t in songs {
+        if held.insert(t.uri.clone()) {
+            page.tracks.push(t.clone());
+        }
+    }
+}
+
 /// Downloads the songs of `tracks` not in the bank yet; how many that is.
 fn fetch_missing(tracks: &[Track], pri: jobs::Pri) -> usize {
     let sources: Vec<_> = tracks.iter().filter(|t| !t.unloaded() && !youtube::is_own(t)).filter_map(|t| youtube::source_for(t, true)).collect();
@@ -5846,7 +5860,12 @@ impl App {
             Edit::Add(list, songs) => {
                 let n = songs.len();
                 fetch(&songs);
-                library::add(&list.id, songs);
+                let gained = library::add(&list.id, songs);
+                // Its page, open, shows them at once (the copy loading behind it too).
+                show_added(&mut self.page, &list.id, &gained);
+                if let Some(fresh) = self.fresh.as_mut() {
+                    show_added(fresh, &list.id, &gained);
+                }
                 if n == 1 { format!("Added to \"{}\"", list.name) } else { format!("Added {n} songs to \"{}\"", list.name) }
             }
             Edit::Remove(id, t) => {
@@ -5954,7 +5973,7 @@ impl App {
     fn undo(&mut self, ctx: &egui::Context) {
         let Some((_, undo)) = self.undo.take() else { return };
         match undo {
-            Undo::Song(id, t, true) => library::add(&id, vec![t]),
+            Undo::Song(id, t, true) => drop(library::add(&id, vec![t])),
             Undo::Song(id, t, false) => library::undrop(&id, &t.uri),
             Undo::List(card, songs) => library::restore(&card, songs),
             Undo::Hidden(id) => self.unhide(ctx, Some(&id)),
@@ -8112,5 +8131,61 @@ mod history_tests {
         assert!(same_page(&row("Albums", &["a", "b"]), &row("Albums", &["a", "b"])));
         assert!(!same_page(&row("Albums", &["a", "b"]), &row("Albums", &["a", "c"])) && !same_page(&row("Albums", &["a"]), &row("Singles", &["a"])));
         assert!(same_page(&Nav::Home, &Nav::Home) && !same_page(&Nav::Home, &Nav::Stats));
+    }
+}
+
+#[cfg(test)]
+mod playlist_page_tests {
+    use super::*;
+
+    fn song(uri: &str) -> Track {
+        Track { uri: uri.into(), name: uri.into(), ..Default::default() }
+    }
+
+    fn uris(page: &Page) -> Vec<&str> {
+        page.tracks.iter().map(|t| t.uri.as_str()).collect()
+    }
+
+    /// A song put into the playlist open (from the queue, a search, a song's menu,
+    /// "Save to" or a file dropped: all `Edit::Add`) shows on its page at once, last,
+    /// each one once; a page of another list is left as it is.
+    #[test]
+    fn songs_added_to_the_playlist_open_show_at_once() {
+        crate::store::test_profile();
+        let list = library::create("Shows at once").id;
+        library::add(&list, vec![song("youtube:aaaaaaaaaa1")]);
+        let mut page = Page { playlist_id: Some(list.clone()), tracks: youtube::extras(&list), ..Default::default() };
+        let mut other = Page { playlist_id: Some("own:1".into()), ..Default::default() };
+        // (One of them twice, and one it holds already.)
+        let gained = library::add(&list, vec![song("youtube:aaaaaaaaaa2"), song("youtube:aaaaaaaaaa1"), song("youtube:aaaaaaaaaa3"), song("youtube:aaaaaaaaaa2")]);
+        assert_eq!(gained.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["youtube:aaaaaaaaaa2", "youtube:aaaaaaaaaa3"]);
+        assert!(gained.iter().all(|t| t.added_at > 0), "put in now, for Date added");
+        show_added(&mut page, &list, &gained);
+        show_added(&mut other, &list, &gained);
+        assert_eq!(uris(&page), ["youtube:aaaaaaaaaa1", "youtube:aaaaaaaaaa2", "youtube:aaaaaaaaaa3"]);
+        assert!(other.tracks.is_empty());
+        // As the list holds them: what opening it again shows.
+        assert_eq!(uris(&page), youtube::extras(&list).iter().map(|t| t.uri.as_str()).collect::<Vec<_>>());
+        // Put in again, nothing is gained, and nothing shows twice.
+        let again = library::add(&list, vec![song("youtube:aaaaaaaaaa2")]);
+        assert!(again.is_empty());
+        show_added(&mut page, &list, &[song("youtube:aaaaaaaaaa2")]);
+        assert_eq!(page.tracks.len(), 3);
+        // One of Spotify's, taken out here and put back: gained, though not added anew.
+        let theirs = "37i9dQZF1DXcBWIGoYBM5a".to_owned();
+        let listed = song("spotify:track:bbbbbbbbbbbbbbbbbbbbbb");
+        crate::lists::keep(&theirs, b"revision", vec![(listed.uri.clone(), 0)]);
+        assert!(library::add(&theirs, vec![listed.clone()]).is_empty(), "Spotify lists it already");
+        library::remove(&theirs, &listed.uri);
+        let back = library::add(&theirs, vec![listed.clone(), song("youtube:aaaaaaaaaa4")]);
+        assert_eq!(back.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), [listed.uri.as_str(), "youtube:aaaaaaaaaa4"]);
+        assert!(youtube::extras(&theirs).iter().all(|t| t.uri != listed.uri));
+        library::delete(&list);
+        // Every way of adding goes through `Edit::Add`, which shows them: no page
+        // patched beside it (as "Save to" once did, alone).
+        let main_src = include_str!("main.rs");
+        let edit = &main_src[main_src.find("            Edit::Add(list, songs) => {").unwrap()..main_src.find("            Edit::Remove(id, t) => {").unwrap()];
+        assert!(edit.contains("show_added(&mut self.page, &list.id, &gained)") && edit.contains("show_added(fresh, &list.id, &gained)"));
+        assert!(!include_str!("saveto.rs").contains("self.page.tracks.push("));
     }
 }
