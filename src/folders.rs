@@ -69,9 +69,19 @@ pub(crate) struct OwnList {
     pub deleted: bool,
 }
 
-/// How a folder is known in `Seen::own` (Windows paths don't mind case).
+/// Whether two names that differ only in case are one folder here: on Windows and
+/// macOS, whose disks don't mind case (as they come); not on Linux, where
+/// /home/u/Music and /home/u/music are two folders.
+const ONE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// How a folder is known in `Seen::own` (Windows and macOS paths don't mind case).
 fn key(folder: &str) -> String {
-    folder.trim_end_matches(['\\', '/']).to_lowercase()
+    key_as(folder, ONE_CASE)
+}
+
+fn key_as(folder: &str, one_case: bool) -> String {
+    let folder = folder.trim_end_matches(['\\', '/']);
+    if one_case { folder.to_lowercase() } else { folder.to_owned() }
 }
 
 /// What a folder's own playlist is called when it's made: the folder's name, and the
@@ -171,9 +181,14 @@ pub fn split_drop(dropped: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     dropped.into_iter().partition(|p| p.is_dir())
 }
 
-/// Whether two paths name one folder (Windows paths don't mind case).
+/// Whether two paths name one folder (Windows and macOS paths don't mind case).
 fn same_folder(a: &str, b: &str) -> bool {
-    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+    same_folder_as(a, b, ONE_CASE)
+}
+
+fn same_folder_as(a: &str, b: &str, one_case: bool) -> bool {
+    let (a, b) = (a.trim_end_matches(['\\', '/']), b.trim_end_matches(['\\', '/']));
+    if one_case { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
 /// A folder's path as a list of them shows it in `width` (`measure` giving the width
@@ -699,16 +714,21 @@ fn watch_one(root: &str, round: u64) {
 /// Waits while `root` is not there (a drive unplugged): looked for again now and then.
 /// False once this watching is over.
 #[cfg(not(windows))]
-fn wait_for(root: &str, round: u64) -> bool {
+fn wait_for(root: &str, live: &dyn Fn() -> bool) -> bool {
+    // (Every second at first: a folder being replaced by another of its name, `mv
+    // Music Music.old && mkdir Music`, is back in a moment. Then now and then.)
+    let mut looks = 0;
     while !Path::new(root).is_dir() {
-        for _ in 0..30 {
-            if WATCHING.load(Ordering::Relaxed) != round {
+        looks += 1;
+        let seconds = if looks <= 10 { 1 } else { 30 };
+        for _ in 0..seconds {
+            if !live() {
                 return false;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-    WATCHING.load(Ordering::Relaxed) == round
+    live()
 }
 
 /// Linux: inotify, which watches one folder at a time, so every folder under `root`
@@ -718,6 +738,18 @@ fn wait_for(root: &str, round: u64) -> bool {
 /// before this.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn watch_one(root: &str, round: u64) {
+    hear(root, &|| WATCHING.load(Ordering::Relaxed) == round, &|| wake(Wake::Changed));
+}
+
+/// `watch_one`'s watching, for as long as `live` says, each change told to `woke`.
+///
+/// A watch is on the folder it was put on, not on its path: a folder moved away
+/// takes its watch with it, and one deleted loses it. So once any folder watched is
+/// said to be moved or gone, all the watches are let go of and put again on what is
+/// at `root` now (the folder that replaced it, `mv Music Music.old && mkdir Music`,
+/// included), and nothing is heard from where the old one went.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn hear(root: &str, live: &dyn Fn() -> bool, woke: &dyn Fn()) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     const HEARD: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
@@ -736,12 +768,14 @@ fn watch_one(root: &str, round: u64) {
         }
         true
     }
+    // The watches of a folder moved or gone.
+    const LOST: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_UNMOUNT;
     let mut missing = false;
     let mut said = false;
-    while WATCHING.load(Ordering::Relaxed) == round {
+    while live() {
         if !Path::new(root).is_dir() {
             missing = true;
-            if !wait_for(root, round) {
+            if !wait_for(root, live) {
                 return;
             }
         }
@@ -754,11 +788,12 @@ fn watch_one(root: &str, round: u64) {
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let skip = skipped();
         let mut whole = watch_tree(fd.as_raw_fd(), Path::new(root), &skip);
+        // (Watched anew: whatever changed while nothing was, is read now.)
         if std::mem::take(&mut missing) {
-            wake(Wake::Changed);
+            woke();
         }
         let mut buf = [0u8; 16 * 1024];
-        while WATCHING.load(Ordering::Relaxed) == round {
+        while live() {
             if !whole && !std::mem::replace(&mut said, true) {
                 crate::trace(&format!("music folders: only part of {root} is watched for changes (the system allows no more watches: fs.inotify.max_user_watches)"));
             }
@@ -768,6 +803,7 @@ fn watch_one(root: &str, round: u64) {
             }
             // Everything heard so far is one change; a folder among it gets its watch.
             let mut folder = false;
+            let mut lost = false;
             loop {
                 let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n <= 0 {
@@ -780,11 +816,16 @@ fn watch_one(root: &str, round: u64) {
                     let mask = u32::from_ne_bytes([buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7]]);
                     let len = u32::from_ne_bytes([buf[at + 12], buf[at + 13], buf[at + 14], buf[at + 15]]) as usize;
                     folder |= mask & (libc::IN_ISDIR | libc::IN_Q_OVERFLOW) != 0;
+                    lost |= mask & LOST != 0;
                     at += 16 + len;
                 }
             }
-            wake(Wake::Changed);
+            woke();
             if !Path::new(root).is_dir() {
+                break;
+            }
+            if lost {
+                missing = true;
                 break;
             }
             if folder && whole {
@@ -831,14 +872,18 @@ fn watch_one(root: &str, round: u64) {
     while WATCHING.load(Ordering::Relaxed) == round {
         if !Path::new(root).is_dir() {
             missing = true;
-            if !wait_for(root, round) {
+            if !wait_for(root, &|| WATCHING.load(Ordering::Relaxed) == round) {
                 return;
             }
         }
+        // FSEvents names what changed by its real path, and hears nothing under a
+        // path that goes through a link (a music folder that is one, or /tmp and
+        // /var): it is given the folder the path leads to.
+        let real = std::fs::canonicalize(root).map_or_else(|_| root.to_owned(), |p| p.to_string_lossy().into_owned());
         // SAFETY: each thing made here is let go of here, once the stream that uses it
         // has stopped; the path's bytes outlive the call that copies them.
         unsafe {
-            let path = CFStringCreateWithBytes(std::ptr::null(), root.as_ptr(), root.len() as isize, UTF8, 0);
+            let path = CFStringCreateWithBytes(std::ptr::null(), real.as_ptr(), real.len() as isize, UTF8, 0);
             if path.is_null() {
                 return;
             }
@@ -1303,7 +1348,100 @@ mod tests {
 
     #[test]
     fn kept_folders_are_named_once() {
-        assert!(same_folder(r"C:\Music\", r"c:\music"));
+        // (As Windows and macOS name them: this was every system's rule.)
+        assert!(same_folder_as(r"C:\Music\", r"c:\music", true));
+        assert_eq!(key_as(r"C:\Music\", true), key_as(r"c:\music", true));
         assert!(!same_folder(r"C:\Music", r"C:\Music2"));
+        assert!(same_folder(r"C:\Music\", r"C:\Music") && same_folder("/home/u/Music/", "/home/u/Music"));
+        assert_eq!(ONE_CASE, cfg!(any(windows, target_os = "macos")));
+    }
+
+    /// Linux minds case: /home/u/Music and /home/u/music are two folders, each kept,
+    /// each with a playlist of its own.
+    #[test]
+    fn folders_that_differ_in_case_are_two_where_the_disk_minds_case() {
+        assert!(!same_folder_as("/home/u/Music", "/home/u/music", false));
+        assert!(same_folder_as("/home/u/Music/", "/home/u/Music", false));
+        assert_ne!(key_as("/home/u/Music", false), key_as("/home/u/music", false));
+        assert_eq!(key_as("/home/u/Music/", false), "/home/u/Music");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!same_folder("/home/u/Music", "/home/u/music"));
+            assert_ne!(key("/home/u/Music"), key("/home/u/music"));
+            let mut seen = Seen::default();
+            seen.own.entry(key("/home/u/Music")).or_default().list = "one".into();
+            seen.own.entry(key("/home/u/music")).or_default().list = "other".into();
+            assert_eq!(seen.own.len(), 2);
+        }
+    }
+
+    /// A music folder replaced by another of its name (`mv Music Music.old && mkdir
+    /// Music`): what is put in the new one is heard, and what is put in the old one,
+    /// wherever it went, no longer is. (inotify's watches stay on the folder they
+    /// were put on; they were never put on the new one.)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_replaced_by_another_of_its_name_is_still_heard() {
+        let dir = crate::store::test_run().join("watch-replaced");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (music, old) = (dir.join("Music"), dir.join("Music.old"));
+        std::fs::create_dir_all(&music).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (root, on) = (music.to_string_lossy().into_owned(), live.clone());
+        let watcher = std::thread::spawn(move || {
+            hear(&root, &|| on.load(Ordering::Relaxed), &|| {
+                let _ = tx.send(());
+            })
+        });
+        // Whether anything is heard within `wait`.
+        let heard = |wait: Duration| rx.recv_timeout(wait).is_ok();
+        let quiet = || while heard(Duration::from_millis(1500)) {};
+        // Heard once a file written in `folder` is (one a try, while the watching starts).
+        let written_in = |folder: &Path, what: &str| {
+            let said = (0..40).any(|n| {
+                std::fs::write(folder.join(format!("{what} {n}.mp3")), b"x").unwrap();
+                heard(Duration::from_millis(500))
+            });
+            assert!(said, "{what}: not heard");
+        };
+        written_in(&music, "a song in the folder");
+        quiet();
+        // Replaced at one stroke (the two folders change places), so that the path is
+        // never seen without a folder: the watch alone says the folder went.
+        let staged = dir.join("Staged");
+        std::fs::create_dir(&staged).unwrap();
+        let c = |p: &Path| std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str())).unwrap();
+        let swapped = unsafe { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, c(&music).as_ptr(), libc::AT_FDCWD, c(&staged).as_ptr(), libc::RENAME_EXCHANGE) } == 0;
+        if swapped {
+            assert!(heard(Duration::from_secs(10)), "the folder changing places was not heard");
+            quiet();
+            written_in(&music, "a song in the folder put in its place at one stroke");
+            quiet();
+            std::fs::write(staged.join("left behind.mp3"), b"x").unwrap();
+            assert!(!heard(Duration::from_millis(1500)), "the folder put aside is still watched");
+        }
+        // And as a shell does it, the path without a folder for a moment.
+        std::fs::rename(&music, &old).unwrap();
+        std::fs::create_dir(&music).unwrap();
+        assert!(heard(Duration::from_secs(10)), "the folder moving away was not heard");
+        quiet();
+        written_in(&music, "a song in the folder made in its place");
+        quiet();
+        std::fs::write(old.join("left behind.mp3"), b"x").unwrap();
+        assert!(!heard(Duration::from_millis(1500)), "the folder moved away is still watched");
+        // A folder under it that goes is let go of too, and the rest still heard.
+        std::fs::create_dir(music.join("an album")).unwrap();
+        assert!(heard(Duration::from_secs(10)));
+        quiet();
+        std::fs::rename(music.join("an album"), dir.join("moved out")).unwrap();
+        assert!(heard(Duration::from_secs(10)));
+        quiet();
+        std::fs::write(dir.join("moved out").join("elsewhere.mp3"), b"x").unwrap();
+        assert!(!heard(Duration::from_millis(1500)), "a folder moved out of the music folder is still watched");
+        written_in(&music, "a song after all that");
+        live.store(false, Ordering::Relaxed);
+        watcher.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
