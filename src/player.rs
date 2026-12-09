@@ -2755,7 +2755,7 @@ impl PlayerHandle {
     /// keys for the whole run and drives whichever player is the latest, so a new
     /// player (signing in) takes them over instead of leaving them with the old one.
     /// (macOS, Linux: the media keys come through the system's media panel alone, see
-    /// `panel`; the shortcuts that work anywhere are Windows' only.)
+    /// `panel`; the shortcuts that work anywhere are held in `hotkeys`.)
     pub fn media_keys(&self, woke: impl Fn() + Send + 'static) {
         // The media panel drives this player too, so it is kept even in a test run,
         // which only must not take the keys from the desktop.
@@ -2769,6 +2769,10 @@ impl PlayerHandle {
             STARTED.call_once(|| {
                 crate::pool::spawn(hotkeys);
             });
+        }
+        #[cfg(not(windows))]
+        if !crate::offscreen() {
+            crate::hotkeys::start();
         }
     }
 
@@ -6291,6 +6295,53 @@ fn retake() {
             PostThreadMessageW(thread, WM_APP, 0, 0);
         }
     }
+    #[cfg(not(windows))]
+    crate::hotkeys::retake();
+}
+
+/// Why the shortcuts that work anywhere can't work on this computer, or only partly,
+/// for Settings to say. (Windows always has them.)
+pub fn anywhere_note() -> Option<&'static str> {
+    #[cfg(not(windows))]
+    return crate::hotkeys::why_not();
+    #[cfg(windows)]
+    None
+}
+
+/// What `hotkeys` is to hold now (macOS, Linux): whether Settings wait for new keys
+/// (then nothing is held), and each shortcut that is switched on, as (its place in
+/// `keys::GLOBAL`, what it does, its keys, whether it goes on while held).
+#[cfg(not(windows))]
+pub(crate) fn anywhere_wanted() -> (bool, Vec<(usize, crate::keys::Anywhere, crate::keys::Combo, bool)>) {
+    let cfg = crate::config::load();
+    let keys = if cfg.global_keys { crate::keys::GLOBAL.iter().enumerate().map(|(n, g)| (n, g.act, cfg.anywhere_keys.combo(g.act), g.repeat)).collect() } else { Vec::new() };
+    (HELD_BACK.load(Ordering::Relaxed), keys)
+}
+
+/// Which of them another program already holds (macOS, Linux).
+#[cfg(not(windows))]
+pub(crate) fn anywhere_taken(taken: Vec<crate::keys::Anywhere>) {
+    *TAKEN.lock().unwrap() = Some(taken);
+}
+
+/// Carries out a shortcut that works anywhere, pressed just now (macOS, Linux).
+#[cfg(not(windows))]
+pub(crate) fn anywhere_pressed(act: crate::keys::Anywhere) {
+    use crate::keys::Anywhere;
+    let held = HOTKEY_PLAYER.locked();
+    let Some((player, woke)) = held.as_ref() else { return };
+    let volume = |step: f32| {
+        player.set_volume(player.volume() + step);
+        VOLUME_NUDGED.store(true, Ordering::Relaxed);
+    };
+    match act {
+        Anywhere::PlayPause => player.toggle(),
+        Anywhere::Next => player.next(),
+        Anywhere::Prev => player.prev(),
+        Anywhere::Louder => volume(0.05),
+        Anywhere::Quieter => volume(-0.05),
+    }
+    woke();
 }
 
 /// Holds the media keys and `keys::GLOBAL` as Settings say, and carries them out.

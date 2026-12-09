@@ -18,13 +18,19 @@
 //! and are tried again with the next change: a sign-in is never dropped for want of a
 //! safe place.
 //!
-//! macOS and Linux have nothing that seals for an account without asking the person
-//! (a keychain asks, and asks again for each new build of an app that isn't signed by
-//! a known developer). There secrets.bin is kept apart from the settings all the same,
-//! and is this account's alone to read: made readable and writable by its owner only
+//! macOS and Linux keep them in the system's own safe (`keyring`: the login keychain,
+//! the Secret Service), and secrets.bin there only says so. Where no such safe can be
+//! reached (no keyring running, as on a bare window manager or over ssh; a keychain the
+//! person refused), secrets.bin holds them itself, kept apart from the settings all the
+//! same and this account's alone to read: made readable and writable by its owner only
 //! (mode 0600, from the moment it exists), and set back to that if found otherwise.
 //! Another account can't read it; unlike a sealed one, a copy of it taken by this
-//! account, or by an administrator, can be read anywhere.
+//! account, or by an administrator, can be read anywhere. Once a safe can be reached
+//! again, they move into it. A safe that holds them but can't be asked just now (locked
+//! and left so) loses nothing: they are asked for again later, as when secrets.bin
+//! can't be read. (A macOS app not signed by a known developer is asked about by the
+//! keychain once for each new build of it: until noobify is signed so, an update is
+//! followed by that question.)
 //!
 //! An older noobify reads config.json without them, and asks to sign in again. It
 //! writes config.json without `secrets_sealed` too (it doesn't know it): back on this
@@ -201,17 +207,18 @@ fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
         PLAIN.store(true, Ordering::Relaxed);
         return false;
     };
-    if *saved == now && !PLAIN.load(Ordering::Relaxed) {
+    if *saved == now && !PLAIN.load(Ordering::Relaxed) && !moving() {
         return true;
     }
     let written = if now.any() {
-        serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|json| seal(&json)).and_then(|sealed| {
+        serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|json| seal_for(file, &json)).and_then(|sealed| {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
             write(file, &sealed)
         })
     } else {
+        gone(file);
         std::fs::remove_file(file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
     };
     match written {
@@ -250,7 +257,12 @@ fn read(file: &Path) -> Result<Secrets, String> {
             Err(e) => return Err(format!("couldn't read {} ({e})", file.display())),
         }
     };
-    match unseal(&bytes).map_err(|e| e.to_string()).and_then(|json| serde_json::from_slice(&json).map_err(|e| e.to_string())) {
+    let unsealed = match unseal_for(file, &bytes) {
+        // (The system's safe holds them, and can't be asked just now.)
+        Err(e) if e.kind() == NOT_NOW => return Err(format!("couldn't ask for what {} names ({e})", file.display())),
+        unsealed => unsealed,
+    };
+    match unsealed.map_err(|e| e.to_string()).and_then(|json| serde_json::from_slice(&json).map_err(|e| e.to_string())) {
         Ok(secrets) => Ok(secrets),
         Err(why) => {
             let aside = file.with_extension("damaged.bin");
@@ -259,6 +271,91 @@ fn read(file: &Path) -> Result<Secrets, String> {
             Ok(Secrets::default())
         }
     }
+}
+
+/// How `unseal_for` says that what secrets.bin names is still kept, and can't be asked
+/// for just now: nothing is set aside, and it is asked for again later.
+const NOT_NOW: std::io::ErrorKind = std::io::ErrorKind::ResourceBusy;
+
+/// secrets.bin's contents for `plain`, sealed by Windows.
+#[cfg(windows)]
+fn seal_for(_file: &Path, plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    seal(plain)
+}
+
+#[cfg(windows)]
+fn unseal_for(_file: &Path, sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+    unseal(sealed)
+}
+
+/// (Windows keeps nothing outside secrets.bin.)
+#[cfg(windows)]
+fn gone(_file: &Path) {}
+
+#[cfg(windows)]
+fn moving() -> bool {
+    false
+}
+
+/// What secrets.bin holds when the system's safe holds the secrets (macOS, Linux).
+#[cfg(not(windows))]
+const IN_KEYRING: &[u8] = b"noobify secrets, in the keyring 1\n";
+
+/// Set when secrets.bin was found holding the secrets itself while the system's safe
+/// can be asked: they are moved into it with the next look at them.
+#[cfg(not(windows))]
+static MOVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(windows))]
+fn moving() -> bool {
+    MOVE.swap(false, Ordering::Relaxed)
+}
+
+/// The safe's entry for the secrets.bin at `file`: named by where it is, so each
+/// settings folder has its own.
+#[cfg(not(windows))]
+fn entry(file: &Path) -> String {
+    file.to_string_lossy().into_owned()
+}
+
+/// secrets.bin's contents for `plain` (macOS, Linux): `plain` goes into the system's
+/// safe and the file only says so, or, where no safe can be reached, into the file
+/// itself (see `seal`).
+#[cfg(not(windows))]
+fn seal_for(file: &Path, plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    match crate::keyring::set(&entry(file), plain) {
+        Ok(()) => Ok(IN_KEYRING.to_vec()),
+        Err(why) => {
+            if crate::keyring::usable_at_all() {
+                // (Said once: what the system said, never what was to be kept.)
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    crate::trace(&format!("secrets: the system's keyring can't keep them ({why:?}); secrets.bin keeps them, readable by this account alone"));
+                }
+            }
+            seal(plain)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn unseal_for(file: &Path, sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+    if sealed != IN_KEYRING {
+        let plain = unseal(sealed)?;
+        MOVE.store(crate::keyring::usable(), Ordering::Relaxed);
+        return Ok(plain);
+    }
+    match crate::keyring::get(&entry(file)) {
+        Ok(plain) => Ok(plain),
+        Err(crate::keyring::Fail::Missing) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the system's keyring no longer has them")),
+        Err(crate::keyring::Fail::Unavailable(why)) => Err(std::io::Error::new(NOT_NOW, why)),
+    }
+}
+
+/// Signed out of everything: the safe's entry goes with secrets.bin.
+#[cfg(not(windows))]
+fn gone(file: &Path) {
+    crate::keyring::delete(&entry(file));
 }
 
 /// Told apart from other programs' sealed data: what they unseal is not this.
@@ -308,8 +405,9 @@ pub fn write(file: &Path, sealed: &[u8]) -> std::io::Result<()> {
 #[cfg(not(windows))]
 const MARK: &[u8] = b"noobify secrets 1\n";
 
-/// Not sealed here (see the top of this file): marked as noobify's, and kept from
-/// other accounts by the file it is written to (`write`).
+/// Not sealed (see the top of this file: what secrets.bin holds where no safe can be
+/// reached, and what rejoin.bin holds for the moment it lasts): marked as noobify's,
+/// and kept from other accounts by the file it is written to (`write`).
 #[cfg(not(windows))]
 pub fn seal(plain: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok([MARK, plain].concat())

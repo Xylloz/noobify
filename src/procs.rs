@@ -5,7 +5,11 @@
 //! noobify started after one) is started outside the job, with `outside`.
 //!
 //! macOS and Linux have no such job: there each helper is started as a group of its own
-//! (`grouped`), and ending it ends its whole group.
+//! (`grouped`), and ending it ends its whole group. So that they close with noobify
+//! there too, however it ends, a small second process is kept from the very start
+//! (`watch`): it holds one end of a pipe whose other end only noobify holds, each helper
+//! tells it its id as it starts, and when the pipe closes (noobify has ended: closed,
+//! crashed, or killed) it ends every helper still running, and then itself.
 
 use std::process::{Child, Command};
 
@@ -26,6 +30,149 @@ pub fn join() {
         // when noobify ends, and that ends the job.
         if set == 0 || AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
             crate::trace("procs: helpers could not be tied to noobify");
+        }
+    }
+    #[cfg(unix)]
+    match watch::begin() {
+        Ok(told) => watch::TOLD.store(told, std::sync::atomic::Ordering::Relaxed),
+        Err(e) => crate::trace(&format!("procs: helpers could not be tied to noobify ({e})")),
+    }
+}
+
+/// The process that ends the helpers once noobify has ended (macOS, Linux).
+#[cfg(unix)]
+mod watch {
+    use std::sync::atomic::AtomicI32;
+
+    /// The pipe's end each helper tells its id through, or -1 when there is no watcher.
+    /// Closed on its own when a helper becomes the program it runs, and when noobify
+    /// ends: the watcher alone is left to see it close.
+    pub static TOLD: AtomicI32 = AtomicI32::new(-1);
+
+    /// Starts the watcher: a copy of this process that does nothing else. Only ever
+    /// called as noobify starts, before it has a second thread. The end of the pipe to
+    /// tell it through.
+    pub fn begin() -> std::io::Result<i32> {
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: `ends` is the two numbers `pipe` fills in; each is this process's own
+        // from here on.
+        unsafe {
+            if libc::pipe(ends.as_mut_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for end in ends {
+                libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            match libc::fork() {
+                -1 => {
+                    let e = std::io::Error::last_os_error();
+                    libc::close(ends[0]);
+                    libc::close(ends[1]);
+                    Err(e)
+                }
+                0 => keep(ends[0]),
+                _ => {
+                    libc::close(ends[0]);
+                    Ok(ends[1])
+                }
+            }
+        }
+    }
+
+    /// When the process `pid` started, as the system counts it: what tells it from a
+    /// later process given the same id. `None` once it is gone.
+    fn started(pid: libc::pid_t) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: the buffer is a `proc_bsdinfo`, of the size said.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+            (got == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // (`/proc/<pid>/stat`: after the name, which is in brackets and may hold
+            // anything, the 20th number is when it started.)
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+        }
+    }
+
+    /// The watcher itself: takes down each helper's id as it is told, and once the pipe
+    /// closes ends every one of them that is still the process it was, with its group.
+    /// Never returns.
+    pub(super) fn keep(pipe: libc::c_int) -> ! {
+        // SAFETY: this process is a copy that has only this one thread; it lets go of
+        // everything the original had open but the pipe, and hears none of the signals
+        // meant for the original, so that it outlasts it.
+        unsafe {
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGPIPE] {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+            libc::setsid();
+            let most = libc::sysconf(libc::_SC_OPEN_MAX).clamp(64, 4096) as libc::c_int;
+            for fd in (0..most).filter(|fd| *fd != pipe) {
+                libc::close(fd);
+            }
+            // (0, 1 and 2 again, leading nowhere.)
+            for _ in 0..3 {
+                libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            }
+            libc::chdir(c"/".as_ptr());
+        }
+        let mut helpers: Vec<(libc::pid_t, u64)> = Vec::new();
+        let (mut buf, mut have) = ([0u8; 256], 0usize);
+        loop {
+            // SAFETY: read into what is left of a buffer of that size.
+            let n = unsafe { libc::read(pipe, buf[have..].as_mut_ptr().cast(), buf.len() - have) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if n <= 0 {
+                break;
+            }
+            have += n as usize;
+            let whole = have / 4 * 4;
+            for id in buf[..whole].chunks_exact(4) {
+                let pid = libc::pid_t::from_ne_bytes([id[0], id[1], id[2], id[3]]);
+                if pid > 1
+                    && !helpers.iter().any(|(known, _)| *known == pid)
+                    && let Some(at) = started(pid)
+                {
+                    helpers.push((pid, at));
+                }
+            }
+            buf.copy_within(whole..have, 0);
+            have -= whole;
+            // (Those that have ended are forgotten now and then.)
+            if helpers.len() > 64 {
+                helpers.retain(|(pid, at)| started(*pid) == Some(*at));
+            }
+        }
+        for (pid, at) in helpers {
+            if started(pid) == Some(at) {
+                // SAFETY: a group's id above 1, that of a helper noobify started.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+        // SAFETY: ends this copy at once, running none of what the original would on
+        // its way out.
+        unsafe { libc::_exit(0) }
+    }
+
+    /// Has the helper `cmd` starts tell the watcher its id through `told`, just before
+    /// it becomes the program it runs.
+    pub fn tell(cmd: &mut std::process::Command, told: libc::c_int) {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: what runs between the fork and the program's start only asks for its
+        // own id and writes four bytes to a pipe, which may be done there.
+        unsafe {
+            cmd.pre_exec(move || {
+                let pid = libc::getpid().to_ne_bytes();
+                libc::write(told, pid.as_ptr().cast(), pid.len());
+                Ok(())
+            });
         }
     }
 }
@@ -59,6 +206,11 @@ pub fn grouped(cmd: &mut Command) -> &mut Command {
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        // (And it is one of those that end with noobify, see `watch`.)
+        let told = watch::TOLD.load(std::sync::atomic::Ordering::Relaxed);
+        if told >= 0 {
+            watch::tell(cmd, told);
+        }
     }
     cmd
 }
@@ -73,6 +225,18 @@ fn opener() -> Command {
     let mut cmd = Command::new("xdg-open");
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     cmd
+}
+
+/// Has the desktop open links of the kind `mime` (`x-scheme-handler/<scheme>`) with the
+/// desktop entry `entry` (Linux): `xdg-mime`, which every desktop there comes with. Where
+/// it is missing, the entry itself still says which links it opens.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn xdg_mime(entry: &str, mime: &str) {
+    let mut cmd = Command::new("xdg-mime");
+    cmd.args(["default", entry, mime]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if hand_over(&mut cmd).is_err() {
+        crate::trace("link: xdg-mime is not there to say which program opens these links");
+    }
 }
 
 /// Starts `cmd`, which hands what it was given to another program and ends: waited for
@@ -298,6 +462,40 @@ mod tests {
             let _ = pipe.read_to_end(&mut Vec::new());
             assert!(begun.elapsed() < Duration::from_secs(3), "the pipe stayed open {:?} (ended {wait} ms in)", begun.elapsed());
         }
+    }
+
+    /// noobify gone without a word (its end of the pipe closes, as when it crashes or
+    /// is killed): the watcher ends the helper it was told of, and what that started.
+    #[cfg(unix)]
+    #[test]
+    fn helpers_end_once_noobify_is_gone() {
+        use std::io::Read;
+        let mut ends = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        for end in ends {
+            unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        // The watcher, as `watch::begin` starts it.
+        let watcher = unsafe { libc::fork() };
+        assert!(watcher >= 0);
+        if watcher == 0 {
+            watch::keep(ends[0]);
+        }
+        unsafe { libc::close(ends[0]) };
+        let mut helper = holding();
+        watch::tell(&mut helper, ends[1]);
+        let mut child = helper.stdout(Stdio::piped()).spawn().unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "the helper ended while noobify was still there");
+        // noobify ends.
+        unsafe { libc::close(ends[1]) };
+        let begun = Instant::now();
+        let _ = pipe.read_to_end(&mut Vec::new());
+        assert!(begun.elapsed() < Duration::from_secs(5), "the helper outlived noobify by {:?}", begun.elapsed());
+        let _ = child.wait();
+        let mut status = 0;
+        unsafe { libc::waitpid(watcher, &mut status, 0) };
     }
 
     #[test]

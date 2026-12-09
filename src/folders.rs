@@ -485,7 +485,6 @@ enum Wake {
     /// The folders were changed here: go through them at once.
     Now,
     /// Something in one changed on disk: go through them once it settles.
-    #[cfg_attr(not(windows), allow(dead_code))]
     Changed,
 }
 
@@ -648,7 +647,7 @@ pub fn take_changed() -> Vec<Track> {
 /// Which watching the threads are for: each ends once it no longer matches.
 static WATCHING: AtomicU64 = AtomicU64::new(0);
 
-/// Asks Windows to say when anything in `roots` changes, a thread a folder (ending
+/// Asks the system to say when anything in `roots` changes, a thread a folder (ending
 /// those watching folders no longer kept).
 fn watch(roots: &[String]) {
     let round = WATCHING.fetch_add(1, Ordering::Relaxed) + 1;
@@ -697,8 +696,224 @@ fn watch_one(root: &str, round: u64) {
     }
 }
 
+/// Waits while `root` is not there (a drive unplugged): looked for again now and then.
+/// False once this watching is over.
 #[cfg(not(windows))]
-fn watch_one(_root: &str, _round: u64) {}
+fn wait_for(root: &str, round: u64) -> bool {
+    while !Path::new(root).is_dir() {
+        for _ in 0..30 {
+            if WATCHING.load(Ordering::Relaxed) != round {
+                return false;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    WATCHING.load(Ordering::Relaxed) == round
+}
+
+/// Linux: inotify, which watches one folder at a time, so every folder under `root`
+/// has a watch of its own, and one made later gets its own as it appears. Where the
+/// system allows no more watches (`fs.inotify.max_user_watches`), the folders watched
+/// so far still are, and the rest are read when noobify next starts, as all were
+/// before this.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn watch_one(root: &str, round: u64) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    const HEARD: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+    // Watches `dir` and every folder under it (again is no harm: a folder already
+    // watched keeps the watch it has). False once the system allows no more.
+    fn watch_tree(fd: i32, dir: &Path, skip: &[PathBuf]) -> bool {
+        let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return true };
+        if unsafe { libc::inotify_add_watch(fd, name.as_ptr(), HEARD | libc::IN_ONLYDIR) } < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+            return false;
+        }
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            // (A link to a folder is not followed: it may lead back here.)
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && !skip.contains(&entry.path()) && !watch_tree(fd, &entry.path(), skip) {
+                return false;
+            }
+        }
+        true
+    }
+    let mut missing = false;
+    let mut said = false;
+    while WATCHING.load(Ordering::Relaxed) == round {
+        if !Path::new(root).is_dir() {
+            missing = true;
+            if !wait_for(root, round) {
+                return;
+            }
+        }
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            crate::trace(&format!("music folders: changes in {root} are not heard ({})", std::io::Error::last_os_error()));
+            return;
+        }
+        // SAFETY: just made, and no one else's.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let skip = skipped();
+        let mut whole = watch_tree(fd.as_raw_fd(), Path::new(root), &skip);
+        if std::mem::take(&mut missing) {
+            wake(Wake::Changed);
+        }
+        let mut buf = [0u8; 16 * 1024];
+        while WATCHING.load(Ordering::Relaxed) == round {
+            if !whole && !std::mem::replace(&mut said, true) {
+                crate::trace(&format!("music folders: only part of {root} is watched for changes (the system allows no more watches: fs.inotify.max_user_watches)"));
+            }
+            let mut ready = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut ready, 1, 1000) } <= 0 {
+                continue;
+            }
+            // Everything heard so far is one change; a folder among it gets its watch.
+            let mut folder = false;
+            loop {
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let mut at = 0usize;
+                // (Each: a watch i32, what happened u32, a cookie u32, the name's length
+                // u32, then the name.)
+                while at + 16 <= n as usize {
+                    let mask = u32::from_ne_bytes([buf[at + 4], buf[at + 5], buf[at + 6], buf[at + 7]]);
+                    let len = u32::from_ne_bytes([buf[at + 12], buf[at + 13], buf[at + 14], buf[at + 15]]) as usize;
+                    folder |= mask & (libc::IN_ISDIR | libc::IN_Q_OVERFLOW) != 0;
+                    at += 16 + len;
+                }
+            }
+            wake(Wake::Changed);
+            if !Path::new(root).is_dir() {
+                break;
+            }
+            if folder && whole {
+                whole = watch_tree(fd.as_raw_fd(), Path::new(root), &skip);
+            }
+        }
+    }
+}
+
+/// macOS: FSEvents, which watches a folder and everything under it, and says so on a
+/// queue of its own.
+#[cfg(target_os = "macos")]
+fn watch_one(root: &str, round: u64) {
+    use std::ffi::c_void;
+    type Heard = extern "C" fn(*const c_void, *mut c_void, usize, *mut c_void, *const u32, *const u64);
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventStreamCreate(alloc: *const c_void, heard: Heard, context: *const c_void, paths: *const c_void, since: u64, latency: f64, flags: u32) -> *mut c_void;
+        fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *mut c_void);
+        fn FSEventStreamStart(stream: *mut c_void) -> u8;
+        fn FSEventStreamStop(stream: *mut c_void);
+        fn FSEventStreamInvalidate(stream: *mut c_void);
+        fn FSEventStreamRelease(stream: *mut c_void);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFTypeArrayCallBacks: c_void;
+        fn CFStringCreateWithBytes(alloc: *const c_void, bytes: *const u8, len: isize, encoding: u32, external: u8) -> *const c_void;
+        fn CFArrayCreate(alloc: *const c_void, values: *const *const c_void, count: isize, callbacks: *const c_void) -> *const c_void;
+        fn CFRelease(what: *const c_void);
+    }
+    unsafe extern "C" {
+        fn dispatch_queue_create(label: *const std::ffi::c_char, attr: *const c_void) -> *mut c_void;
+        fn dispatch_release(what: *mut c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const SINCE_NOW: u64 = u64::MAX;
+    // (Said at once rather than held back, and for files, not only their folders.)
+    const FLAGS: u32 = 0x2 | 0x10;
+    extern "C" fn heard(_: *const c_void, _: *mut c_void, _: usize, _: *mut c_void, _: *const u32, _: *const u64) {
+        wake(Wake::Changed);
+    }
+    let mut missing = false;
+    while WATCHING.load(Ordering::Relaxed) == round {
+        if !Path::new(root).is_dir() {
+            missing = true;
+            if !wait_for(root, round) {
+                return;
+            }
+        }
+        // SAFETY: each thing made here is let go of here, once the stream that uses it
+        // has stopped; the path's bytes outlive the call that copies them.
+        unsafe {
+            let path = CFStringCreateWithBytes(std::ptr::null(), root.as_ptr(), root.len() as isize, UTF8, 0);
+            if path.is_null() {
+                return;
+            }
+            let paths = CFArrayCreate(std::ptr::null(), &path, 1, &raw const kCFTypeArrayCallBacks);
+            let stream = FSEventStreamCreate(std::ptr::null(), heard, std::ptr::null(), paths, SINCE_NOW, 1.0, FLAGS);
+            CFRelease(paths);
+            CFRelease(path);
+            if stream.is_null() {
+                crate::trace(&format!("music folders: changes in {root} are not heard"));
+                return;
+            }
+            let queue = dispatch_queue_create(c"noobify.folder-watch".as_ptr(), std::ptr::null());
+            FSEventStreamSetDispatchQueue(stream, queue);
+            let started = FSEventStreamStart(stream) != 0;
+            if !started {
+                crate::trace(&format!("music folders: changes in {root} are not heard"));
+            }
+            if started && std::mem::take(&mut missing) {
+                wake(Wake::Changed);
+            }
+            while started && WATCHING.load(Ordering::Relaxed) == round && Path::new(root).is_dir() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if started {
+                FSEventStreamStop(stream);
+            }
+            FSEventStreamInvalidate(stream);
+            FSEventStreamRelease(stream);
+            dispatch_release(queue);
+            if !started {
+                return;
+            }
+        }
+    }
+}
+
+/// The system does say when a folder changes (inotify on Linux, FSEvents on macOS): a
+/// file put in it, and one put in a folder made after the watching began. Not run with
+/// the others: it takes this module's one way of being woken for itself, and waits on
+/// the system.
+///   cargo test the_system_says_when_a_folder_changes -- --ignored
+#[cfg(all(test, not(windows)))]
+#[test]
+#[ignore = "waits on the system's own watching"]
+fn the_system_says_when_a_folder_changes() {
+    let dir = crate::store::test_run().join("watched-folder");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // (As the system names it: on a Mac the temporary folder is reached through a link.)
+    let dir = dir.canonicalize().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let round = WATCHING.fetch_add(1, Ordering::Relaxed) + 1;
+    let root = dir.to_string_lossy().into_owned();
+    let watcher = std::thread::spawn(move || watch_one(&root, round));
+    let heard = |what: &str| {
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Wake::Changed)), "{what} was not heard");
+        // (One change is often said more than once: wait for it to be quiet.)
+        while rx.recv_timeout(Duration::from_millis(1500)).is_ok() {}
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    while rx.try_recv().is_ok() {}
+    std::fs::write(dir.join("a song.mp3"), b"x").unwrap();
+    heard("a file put in the folder");
+    std::fs::create_dir(dir.join("an album")).unwrap();
+    heard("a folder made in it");
+    std::fs::write(dir.join("an album").join("another.mp3"), b"x").unwrap();
+    heard("a file put in the folder made since");
+    std::fs::remove_file(dir.join("a song.mp3")).unwrap();
+    heard("a file removed");
+    WATCHING.fetch_add(1, Ordering::Relaxed);
+    watcher.join().unwrap();
+    *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// The folders a music folder's scan passes over: where songs are saved as files
 /// (those are in the library already, as the songs they are), and the song bank, which

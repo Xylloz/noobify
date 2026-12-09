@@ -162,6 +162,18 @@ fn in_browser(url: &str) -> bool {
     crate::procs::open(url).is_ok()
 }
 
+/// Brings the window forward, as "show" does (macOS: for a link handed to the running
+/// noobify, which no second noobify asks for there).
+#[cfg(target_os = "macos")]
+pub fn come_forward() {
+    if let Some(ctx) = APP_WINDOW.get() {
+        use eframe::egui::ViewportCommand;
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+}
+
 /// Tells the feed which window "show" brings forward.
 pub fn window(ctx: &eframe::egui::Context) {
     let _ = APP_WINDOW.set(ctx.clone());
@@ -248,6 +260,11 @@ pub fn serve(player: PlayerHandle) {
     crate::link::register();
     if let Some(link) = crate::link::from_args() {
         crate::link::open(&link);
+    }
+    // (macOS: the link noobify was opened for, handed over as it started.)
+    #[cfg(target_os = "macos")]
+    for link in crate::link::take_early() {
+        crate::link::arrived(&link);
     }
     crate::discord::start();
     crate::discord_link::start();

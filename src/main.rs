@@ -33,6 +33,10 @@ mod http;
 mod store;
 mod mem;
 mod keys;
+#[cfg(not(windows))]
+mod hotkeys;
+#[cfg(unix)]
+mod keyring;
 mod panel;
 mod thumbbar;
 mod player;
@@ -1065,6 +1069,8 @@ fn already_running() -> bool {
 
 fn main() -> eframe::Result {
     procs::join();
+    // (macOS: links are handed over as events, the first as noobify starts.)
+    link::hear();
     // A crash on the main thread closes noobify, so it is announced; one in a
     // background task is only written down.
     let default = std::panic::take_hook();

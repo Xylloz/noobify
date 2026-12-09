@@ -198,9 +198,40 @@ fn by_file_id(volume: u64, id: &str) -> Option<PathBuf> {
     None
 }
 
-/// (macOS, Linux: a file can't be asked for by its number, so one that moved is found
-/// by where it was last seen, its name and its size.)
-#[cfg(not(windows))]
+/// Where macOS says the file with this number is now, on the drive it was on: macOS
+/// opens a file by its drive's and its own number (`/.vol/<drive>/<file>`) and then
+/// says where that is. `None` for one deleted, in the Trash, or on a drive that isn't
+/// here. (Only the drive as it was numbered when the file was last seen: a drive
+/// plugged in again may be given another number, and asking the others for the file's
+/// number could find some other file there. Such a file is found by searching, as
+/// before.)
+#[cfg(target_os = "macos")]
+fn by_file_id(volume: u64, id: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::io::AsRawFd;
+    if id.len() != 32 {
+        return None;
+    }
+    let mut number = [0u8; 8];
+    for (i, b) in number.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    let number = u64::from_le_bytes(number);
+    let f = std::fs::File::open(format!("/.vol/{volume}/{number}")).ok()?;
+    // SAFETY: `F_GETPATH` writes a path of at most `PATH_MAX` bytes, ending in 0.
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    buf.truncate(buf.iter().position(|b| *b == 0)?);
+    let path = PathBuf::from(std::ffi::OsString::from_vec(buf));
+    let trash = path.components().any(|c| matches!(c.as_os_str().to_str(), Some(".Trash" | ".Trashes")));
+    (!trash && path.is_file()).then_some(path)
+}
+
+/// (Linux: a file can't be asked for by its number, so one that moved is found by
+/// where it was last seen, its name and its size.)
+#[cfg(all(unix, not(target_os = "macos")))]
 fn by_file_id(_volume: u64, _id: &str) -> Option<PathBuf> {
     None
 }
@@ -841,8 +872,8 @@ mod tests {
 
     /// Moved where no search looks: found by the id Windows keeps for it; and the rest
     /// of its folder, moved along with it, found in the new folder by that.
-    /// (Windows alone finds a file by its id, see `by_file_id`.)
-    #[cfg(windows)]
+    /// (Windows and macOS find a file by its id, see `by_file_id`.)
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn moved_files_are_found_by_their_id_and_their_folder_follows() {
         let dir = std::env::temp_dir().join(format!("nb-local-id-test-{}", std::process::id()));
@@ -856,7 +887,7 @@ mod tests {
         let e = entry(&songs[0].uri).unwrap();
         assert!(e.volume != 0 && e.file_id.len() == 32, "no id kept for the file");
         // The whole folder moved deep and renamed, where no folder search reaches.
-        let far = dir.join(r"x\y\z\w\v\elsewhere");
+        let far = dir.join("x").join("y").join("z").join("w").join("v").join("elsewhere");
         std::fs::create_dir_all(far.parent().unwrap()).unwrap();
         std::fs::rename(dir.join("album"), &far).unwrap();
         assert_eq!(find(&songs[0].uri, false).map(same_file), Some(same_file(far.join("one.mp3"))));

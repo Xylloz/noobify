@@ -2,6 +2,10 @@
 //! noobify" page a friend's Discord status links to (relay/, `/play`). Windows hands
 //! the link to noobify as `--open <link>`: a noobify already open plays it (the new one
 //! passes it on and closes, `remote::show_running`), or else this one does as it starts.
+//! Linux does the same, by the desktop entry `register` writes (or the one that came
+//! with noobify). macOS starts no second noobify: it hands the link to the app as an
+//! event, whether it was open or is opened for it (`hear`), the app saying in its
+//! Info.plist that such links are its own (scripts/package-macos.sh).
 
 use crate::api::Track;
 
@@ -162,13 +166,226 @@ pub fn register() {
     set(r"Software\Classes\noobify\shell\open\command", None, &format!("\"{}\" --open \"%1\"", exe.display()));
 }
 
-/// (macOS, Linux: not yet. There the system is not told, and `noobify://` links are
-/// not opened by noobify.)
-#[cfg(not(windows))]
+/// (macOS: the app's Info.plist says so, for as long as the app is on the Mac; what
+/// is left to do is hear the links, see `hear`.)
+#[cfg(target_os = "macos")]
 pub fn register() {}
+
+/// Tells the desktop that `noobify://` links open this noobify (Linux), unless they
+/// already open one that is still there: a desktop entry of this account's own, which
+/// also puts noobify in the desktop's menu when nothing else has.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn register() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    // (The icon that came beside the program, when there is one.)
+    let icon = exe.with_file_name("noobify.png");
+    let icon = if icon.is_file() { icon.to_string_lossy().into_owned() } else { "noobify".to_owned() };
+    let entry = desktop::Entry { name: "noobify", exe: &exe, args: "--open %u", mime: "x-scheme-handler/noobify", icon: &icon, shown: true };
+    desktop::install("noobify.desktop", &entry);
+}
+
+/// Desktop entries (Linux): how the desktop is told which program opens a kind of link.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub mod desktop {
+    use std::path::{Path, PathBuf};
+
+    pub struct Entry<'a> {
+        pub name: &'a str,
+        pub exe: &'a Path,
+        /// What follows the program on its command line (`%u`: the link).
+        pub args: &'a str,
+        /// The kind of link it opens, as `x-scheme-handler/<scheme>`.
+        pub mime: &'a str,
+        pub icon: &'a str,
+        /// Whether it is in the desktop's menu.
+        pub shown: bool,
+    }
+
+    /// `text` as one word of an entry's `Exec` line: in quotes, with what a quote, a
+    /// backtick, a dollar sign or a backslash would mean taken from them, and `%`
+    /// doubled so no part of a path reads as a field code. (An entry's values are read
+    /// twice, as a value and then as a command line, and a backslash means something
+    /// each time: so each is written twice over.)
+    pub fn quoted(text: &str) -> String {
+        let mut out = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' | '`' | '$' => {
+                    out.push_str("\\\\");
+                    out.push(c);
+                }
+                '\\' => out.push_str("\\\\\\\\"),
+                '%' => out.push_str("%%"),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// The entry's file, as the desktop reads it.
+    pub fn text(e: &Entry) -> String {
+        let exe = e.exe.to_string_lossy();
+        format!(
+            "[Desktop Entry]\nType=Application\nName={}\nComment=A music player\nExec={} {}\nTryExec={}\nIcon={}\nTerminal=false\nCategories=AudioVideo;Audio;Player;\nMimeType={};\nStartupWMClass=noobify\nNoDisplay={}\n",
+            e.name,
+            quoted(&exe),
+            e.args,
+            exe.replace('\\', "\\\\"),
+            e.icon,
+            e.mime,
+            !e.shown
+        )
+    }
+
+    /// The program an entry's text starts (its `TryExec`), if it says.
+    pub fn program(text: &str) -> Option<PathBuf> {
+        text.lines().find_map(|l| l.strip_prefix("TryExec=")).map(|exe| PathBuf::from(exe.replace("\\\\", "\\")))
+    }
+
+    /// Where this account's own entries are kept.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn folder() -> Option<PathBuf> {
+        let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".local").join("share")))?;
+        Some(data.join("applications"))
+    }
+
+    /// Whether the entry at `file` is to be written: there is none, or the program it
+    /// starts is gone (noobify was moved, or that copy deleted). One that starts a
+    /// noobify still there is left as it is, whichever copy that is.
+    pub fn wanted(file: &Path) -> bool {
+        match std::fs::read_to_string(file) {
+            Ok(text) => !program(&text).is_some_and(|exe| exe.is_file()),
+            Err(_) => true,
+        }
+    }
+
+    /// Writes the entry as `file_name` among this account's own, when `wanted`, and has
+    /// the desktop open its kind of link with it. Never in a test, nor in a test run.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn install(file_name: &str, e: &Entry) {
+        if cfg!(test) || crate::offscreen() {
+            return;
+        }
+        let Some(dir) = folder() else { return };
+        // (One that came with a package, for everyone, already says so.)
+        if ["/usr/share/applications", "/usr/local/share/applications"].iter().any(|d| Path::new(d).join(file_name).is_file()) {
+            return;
+        }
+        let file = dir.join(file_name);
+        if !wanted(&file) {
+            return;
+        }
+        if std::fs::create_dir_all(&dir).and_then(|()| crate::config::save(&file, text(e))).is_err() {
+            crate::trace(&format!("link: {} could not be written", file.display()));
+            return;
+        }
+        crate::procs::xdg_mime(file_name, e.mime);
+    }
+}
+
+/// Links macOS handed over before there was a player to play them (the link noobify
+/// was opened for arrives as it starts): taken up once there is (`take_early`).
+#[cfg(target_os = "macos")]
+static EARLY: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(Some(Vec::new()));
+
+/// The links that arrived before noobify could carry them out; from here on they are
+/// carried out as they arrive.
+#[cfg(target_os = "macos")]
+pub fn take_early() -> Vec<String> {
+    EARLY.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()
+}
+
+/// A link the system handed to the running noobify (macOS): Discord's (`discord-…`, a
+/// friend's Join: see `discord::wake`) or one of noobify's own, carried out, with the
+/// window brought forward as when a second noobify asks (`remote`).
+#[cfg(target_os = "macos")]
+fn handed(link: String) {
+    if !link.starts_with("noobify://") && !link.starts_with("discord-") {
+        return;
+    }
+    if let Some(early) = EARLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        early.push(link);
+        return;
+    }
+    arrived(&link);
+}
+
+/// Carries out a link that came from outside noobify once it is running.
+#[cfg(target_os = "macos")]
+pub fn arrived(link: &str) {
+    if link.starts_with("discord-") {
+        crate::discord::wake();
+    } else {
+        open(link);
+    }
+    crate::remote::come_forward();
+}
+
+/// Has macOS hand this noobify the links it is opened with (macOS): asked for before
+/// the window opens, as the link noobify is started for arrives while it starts.
+#[cfg(target_os = "macos")]
+pub fn hear() {
+    use std::ffi::c_void;
+    type Handler = extern "C" fn(*const c_void, *mut c_void, *mut c_void) -> i16;
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AEInstallEventHandler(class: u32, id: u32, handler: Handler, refcon: *mut c_void, system: u8) -> i16;
+        fn AEGetParamPtr(event: *const c_void, keyword: u32, wanted: u32, actual: *mut u32, data: *mut c_void, most: isize, size: *mut isize) -> i16;
+    }
+    const GURL: u32 = u32::from_be_bytes(*b"GURL");
+    const DIRECT: u32 = u32::from_be_bytes(*b"----");
+    const UTF8: u32 = u32::from_be_bytes(*b"utf8");
+    extern "C" fn heard(event: *const c_void, _reply: *mut c_void, _refcon: *mut c_void) -> i16 {
+        let mut buf = [0u8; 4096];
+        let (mut kind, mut size) = (0u32, 0isize);
+        // SAFETY: `event` is the event macOS is handing over; its link is copied into a
+        // buffer of the size said, and no more of it is read than was written.
+        let got = unsafe { AEGetParamPtr(event, DIRECT, UTF8, &mut kind, buf.as_mut_ptr().cast(), buf.len() as isize, &mut size) };
+        // (One longer than the buffer is not a link of ours.)
+        if got == 0 && size > 0 && size as usize <= buf.len() {
+            handed(String::from_utf8_lossy(&buf[..size as usize]).into_owned());
+        }
+        0
+    }
+    // SAFETY: the handler is a function that lives as long as the program does.
+    if unsafe { AEInstallEventHandler(GURL, GURL, heard, std::ptr::null_mut(), 0) } != 0 {
+        crate::trace("link: macOS will not hand links to noobify");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn hear() {}
 
 #[cfg(test)]
 mod tests {
+    /// A desktop entry starts the program where it is, whatever its path holds, and
+    /// one whose program is gone is written again.
+    #[test]
+    fn a_desktop_entry_starts_this_noobify() {
+        use super::desktop::*;
+        let exe = std::path::Path::new("/home/a b/it's $HOME/100%/noobify");
+        let text = text(&Entry { name: "noobify", exe, args: "--open %u", mime: "x-scheme-handler/noobify", icon: "noobify", shown: true });
+        assert!(text.contains("\nExec=\"/home/a b/it's \\\\$HOME/100%%/noobify\" --open %u\n"), "{text}");
+        assert!(text.contains("\nMimeType=x-scheme-handler/noobify;\n") && text.contains("\nNoDisplay=false\n"));
+        assert_eq!(program(&text).as_deref(), Some(exe));
+        assert_eq!(quoted(r#"a"b`c\d"#), r#""a\\"b\\`c\\\\d""#);
+        let odd = std::path::Path::new(r"/home/a\b/noobify");
+        assert_eq!(program(&super::desktop::text(&Entry { name: "noobify", exe: odd, args: "", mime: "x", icon: "noobify", shown: false })).as_deref(), Some(odd));
+        let dir = crate::store::test_run().join("desktop-entry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("noobify.desktop");
+        let _ = std::fs::remove_file(&file);
+        assert!(wanted(&file), "none yet");
+        // (Any file that is there stands in for a noobify that is.)
+        let here = dir.join("noobify");
+        std::fs::write(&here, b"x").unwrap();
+        std::fs::write(&file, super::desktop::text(&Entry { name: "noobify", exe: &here, args: "--open %u", mime: "x-scheme-handler/noobify", icon: "noobify", shown: true })).unwrap();
+        assert!(!wanted(&file), "it starts a noobify that is there");
+        std::fs::remove_file(&here).unwrap();
+        assert!(wanted(&file), "the noobify it starts is gone");
+    }
+
     #[test]
     fn a_list_link_gives_its_id_and_nothing_else() {
         let site = crate::along::site();

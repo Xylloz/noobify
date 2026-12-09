@@ -2761,6 +2761,7 @@ dependencies = [
  "memmap2",
  "raw-window-handle",
  "rfd",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",
@@ -2772,6 +2773,8 @@ dependencies = [
  "ureq",
  "windows-sys 0.61.2",
  "winresource",
+ "x11rb",
+ "zbus",
 ]
 
 [[package]]

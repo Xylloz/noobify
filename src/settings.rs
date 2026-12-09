@@ -2430,6 +2430,8 @@ impl App {
             // (Folded away, keys another app holds are still said.)
             let taken = if cfg.global_keys && !open { crate::player::TAKEN.lock().unwrap().as_ref().map_or(0, |t| keys::GLOBAL.iter().filter(|g| t.contains(&g.act)).count()) } else { 0 };
             let about = match taken {
+                // (macOS, Linux: where they can't work, or only partly, that is said.)
+                _ if cfg.global_keys && crate::player::anywhere_note().is_some() => crate::player::anywhere_note().unwrap_or_default().to_owned(),
                 0 => e.about.to_owned(),
                 1 => "One is taken by another app. Customize keys to pick others.".to_owned(),
                 n => format!("{n} are taken by another app. Customize keys to pick others."),

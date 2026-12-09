@@ -680,10 +680,25 @@ fn register_launch() {
     set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\" --discord", exe.display()));
 }
 
-/// (macOS, Linux: Discord is not told how to start noobify. A friend's Join reaches a
-/// noobify that is running; one that is closed is opened by hand first.)
-#[cfg(not(windows))]
+/// (macOS: the app's Info.plist says that `discord-<app>` links are its own
+/// (scripts/package-macos.sh), which is how Discord starts it there; the link arrives
+/// as an event, see `link::hear`.)
+#[cfg(target_os = "macos")]
 fn register_launch() {}
+
+/// Tells the desktop how Discord starts noobify (Linux), as Discord's own SDK does
+/// there: a desktop entry, not shown in the menu, that opens `discord-<app>` links.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn register_launch() {
+    // (A test's stand-in for Discord launches nothing: the desktop's own setting is left be.)
+    if faked() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let mime = format!("x-scheme-handler/discord-{APP_ID}");
+    let entry = crate::link::desktop::Entry { name: "noobify (Discord)", exe: &exe, args: "--discord", mime: &mime, icon: "noobify", shown: false };
+    crate::link::desktop::install(&format!("discord-{APP_ID}.desktop"), &entry);
+}
 
 /// Listens along with the friend whose Join was clicked (or whose invite was, in a DM):
 /// the secret of a party they host is its door and its invite link's pass (see

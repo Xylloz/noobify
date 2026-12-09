@@ -21,7 +21,7 @@ const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".wrangler"
 
 // Explicit allowlist for Rust `Command::new(...)` sites that intentionally launch a
 // user-facing Windows GUI app via `procs::outside`, run only on non-Windows (`open`,
-// `xdg-open`, a test's `sh`; all three live in src/procs.rs behind `#[cfg(not(windows))]`),
+// `xdg-open`, `xdg-mime`, a test's `sh`; all four live in src/procs.rs behind `#[cfg(not(windows))]`),
 // or are a `#[cfg(test)]` dummy sentinel. Entries are anchored by `(file, anchor, count)`
 // rather than hardcoded line numbers so unrelated edits never cause false positives, while
 // any extra or stale unguarded `Command::new` call fails deterministically.
@@ -53,6 +53,13 @@ export const ALLOWED_RUST = Object.freeze([
     count: 1,
     kind: "NON_WINDOWS",
     reason: '#[cfg(not(target_os = "macos"))] inside #[cfg(not(windows))] procs::opener: Linux `xdg-open` for links and folders',
+  },
+  {
+    file: "src/procs.rs",
+    anchor: 'let mut cmd = Command::new("xdg-mime")',
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: '#[cfg(all(unix, not(target_os = "macos")))] procs::xdg_mime: Linux `xdg-mime default`, which says which desktop entry opens noobify:// links',
   },
   {
     file: "src/procs.rs",
@@ -1077,7 +1084,7 @@ export function runProve(repoRoot = REPO) {
     // The macOS/Linux launchers are allowlisted once each, in src/procs.rs only: a second
     // one there, or the same call in another file, is an unguarded spawn like any other.
     const procsRs = fs.readFileSync(path.join(repoRoot, "src", "procs.rs"), "utf8");
-    for (const program of ["open", "xdg-open", "sh"]) {
+    for (const program of ["open", "xdg-open", "xdg-mime", "sh"]) {
       const target = `let mut cmd = Command::new("${program}");`;
       check(procsRs.split(target).length === 2, `non-Windows launcher present exactly once in src/procs.rs: ${program}`, target);
       const gotDup = scanRustSource("src/procs.rs", procsRs.replace(target, `${target} ${target}`), ALLOWED_RUST);

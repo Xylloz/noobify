@@ -614,8 +614,8 @@ fn windows_said(level: Level, first: bool) {
     refresh(e);
 }
 
-/// Windows said the network changed, without saying how (older Windows).
-#[cfg_attr(not(windows), allow(dead_code))]
+/// The system said the network changed, without saying how (older Windows; macOS and
+/// Linux, see `listen` there): a reason to check.
 fn windows_changed() {
     with(|m| m.hint(now_ms()));
 }
@@ -677,7 +677,67 @@ fn listen(act: bool) {
     }
 }
 
-#[cfg(not(windows))]
+/// Listens for the network changing (macOS, Linux): the system's own feed of changes
+/// to its interfaces, addresses and routes, which any program may read (Linux: a
+/// netlink socket; macOS: a routing socket). It says that something changed, not
+/// whether the internet is there: each change is a reason to check, as on an older
+/// Windows. Without the feed, a connection lost or back is still found as before, by
+/// what fails and by noobify's own check. Not listened to in a test run.
+#[cfg(unix)]
+fn listen(act: bool) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    if !act {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, 0) };
+    #[cfg(not(target_os = "macos"))]
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        crate::trace(&format!("net: network changes are not heard ({})", std::io::Error::last_os_error()));
+        return;
+    }
+    // SAFETY: just made, and no one else's.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Links going up and down, addresses given and taken, routes changing.
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_groups = (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR | libc::RTMGRP_IPV4_ROUTE | libc::RTMGRP_IPV6_ROUTE) as u32;
+        // SAFETY: the address is a `sockaddr_nl`, of the size said.
+        if unsafe { libc::bind(fd.as_raw_fd(), (&addr as *const libc::sockaddr_nl).cast(), std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t) } != 0 {
+            crate::trace(&format!("net: network changes are not heard ({})", std::io::Error::last_os_error()));
+            return;
+        }
+    }
+    let started = std::thread::Builder::new().name("net-watch".into()).spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            // SAFETY: read into a buffer of the size said.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // (Linux says so when changes came faster than they were read: a change too.)
+            if n <= 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOBUFS) {
+                crate::trace("net: network changes are no longer heard");
+                return;
+            }
+            // One change is many messages: they are let arrive, and count as one.
+            std::thread::sleep(Duration::from_millis(300));
+            while unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+            windows_changed();
+        }
+    });
+    crate::trace(&format!("net: network changes {}", if started.is_ok() { "heard" } else { "not heard" }));
+}
+
+#[cfg(not(any(windows, unix)))]
 fn listen(_act: bool) {}
 
 // ---- Pretending (developer builds): `--pretend-offline` with a timetable of seconds

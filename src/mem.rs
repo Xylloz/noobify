@@ -41,6 +41,9 @@ pub(crate) fn private_bytes() -> usize {
             return c.PrivateUsage;
         }
     }
+    #[cfg(not(windows))]
+    return unix::memory().1;
+    #[allow(unreachable_code)]
     0
 }
 
@@ -60,7 +63,44 @@ pub(crate) fn in_ram_bytes() -> usize {
             return c.PrivateWorkingSetSize;
         }
     }
+    #[cfg(not(windows))]
+    return unix::memory().0;
+    #[allow(unreachable_code)]
     0
+}
+
+/// The same two numbers on macOS and Linux, as (in RAM, private).
+#[cfg(not(windows))]
+mod unix {
+    /// Linux: from `/proc/self/status`. In RAM is `RssAnon`, the process's own pages
+    /// that are in RAM (not the files it has mapped, which other programs share, as
+    /// Windows' private working set leaves them out); private is its own memory whether
+    /// in RAM or not, `VmData` and `VmStk` (its data and its stacks).
+    #[cfg(not(target_os = "macos"))]
+    pub fn memory() -> (usize, usize) {
+        std::fs::read_to_string("/proc/self/status").map(|status| of_status(&status)).unwrap_or_default()
+    }
+
+    /// What a `/proc/<pid>/status` says, as (in RAM, private), in bytes.
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub fn of_status(status: &str) -> (usize, usize) {
+        let kb = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.trim().strip_suffix("kB")?.trim().parse::<usize>().ok()).unwrap_or(0) * 1024;
+        (kb("RssAnon"), kb("VmData") + kb("VmStk"))
+    }
+
+    /// macOS: the process's footprint, the number Activity Monitor shows as its Memory
+    /// (its own pages, in RAM or compressed). macOS keeps no second count like Windows'
+    /// committed memory, so both are this.
+    #[cfg(target_os = "macos")]
+    pub fn memory() -> (usize, usize) {
+        // SAFETY: the buffer is a `rusage_info_v2`, the kind asked for.
+        let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        let got = unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V2, (&mut info as *mut libc::rusage_info_v2).cast()) };
+        if got != 0 {
+            return (0, 0);
+        }
+        (info.ri_phys_footprint as usize, info.ri_phys_footprint as usize)
+    }
 }
 
 /// What Windows' heaps hold committed, all of them: Rust's allocations and those of
@@ -170,12 +210,19 @@ fn line(ctx: &eframe::egui::Context) {
 mod tests {
     /// What Settings shows is the memory in RAM, which is there to be read and never
     /// more than all that is committed (what it showed before, several times higher).
-    /// (Read from Windows; elsewhere nothing is shown yet.)
-    #[cfg(windows)]
     #[test]
     fn the_memory_shown_is_what_is_in_ram() {
         let in_ram = super::in_ram_bytes();
-        assert!(in_ram > 0, "Windows says how much is in RAM");
+        assert!(in_ram > 0, "the system says how much is in RAM");
         assert!(in_ram <= super::private_bytes(), "{in_ram} in RAM, more than the {} committed", super::private_bytes());
+    }
+
+    /// Linux's own account of a process, read as (in RAM, private).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_linux_status_is_read() {
+        let status = "Name:\tnoobify\nVmRSS:\t  300000 kB\nRssAnon:\t  120000 kB\nRssFile:\t  180000 kB\nVmData:\t  500000 kB\nVmStk:\t     132 kB\n";
+        assert_eq!(super::unix::of_status(status), (120000 * 1024, 500132 * 1024));
+        assert_eq!(super::unix::of_status("nothing of the kind"), (0, 0));
     }
 }

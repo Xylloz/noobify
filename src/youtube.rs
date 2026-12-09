@@ -15,7 +15,14 @@ mod ytm_songs;
 
 /// Why yt-dlp did not start, in terms of the copy of noobify this is.
 fn missing() -> String {
-    if own_tools().is_some() {
+    if !cfg!(windows) {
+        // (macOS, Linux: no .exe, no winget.)
+        if own_tools().is_some() {
+            "yt-dlp is missing from the tools that came with noobify. Get noobify again, or install yt-dlp yourself (then restart noobify)."
+        } else {
+            "YouTube needs yt-dlp. Install it (on a Mac: brew install yt-dlp; on Linux: from your distribution, or pipx install yt-dlp), then restart noobify."
+        }
+    } else if own_tools().is_some() {
         "yt-dlp.exe is missing from noobify's tools folder. Antivirus software sometimes removes it: restore or allow it there, or unzip noobify again."
     } else if std::env::current_exe().is_ok_and(|exe| exe.with_file_name("LICENSES.txt").exists()) {
         // (A copy made for other people, which that file comes with, had the folder.)
@@ -45,8 +52,76 @@ fn own_tools_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// Whether a tools folder is inside a macOS app, which is signed as a whole.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn in_app(tools: &std::path::Path) -> bool {
     tools.ends_with("Contents/Resources/tools")
+}
+
+/// Whether the tools folder that came with noobify can't be changed where it is (macOS,
+/// Linux): inside a macOS app, or where this account may not write (installed for
+/// everyone, under `/opt` or `/usr`). Never on Windows, where it is this person's own.
+fn fixed(tools: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let writable = std::ffi::CString::new(tools.as_os_str().as_bytes()).is_ok_and(|name| unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0);
+        return (cfg!(target_os = "macos") && in_app(tools)) || !writable;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tools;
+        false
+    }
+}
+
+/// Where noobify keeps a yt-dlp of its own that it can keep current, when the one it
+/// came with can't be changed where it is (`fixed`): `tools` in the settings folder.
+/// YouTube changes often, and a yt-dlp a few weeks old stops working; ffmpeg and Deno
+/// do not age so, and stay where they came.
+fn kept_tools() -> std::path::PathBuf {
+    config::dir().join("tools")
+}
+
+/// The yt-dlp in `kept`, put there from `came` (the one noobify came with) when there
+/// is none yet, or when `came` is the newer (a newer noobify brought a newer one than
+/// the one kept, which had not managed to update itself). Written as its bytes alone,
+/// as its owner's to run: none of what the system noted about the app it came in comes
+/// along. `None` when it can't be put there.
+fn kept_ytdlp(came: &std::path::Path, kept: &std::path::Path) -> Option<std::path::PathBuf> {
+    let to = kept.join(exe_name("yt-dlp"));
+    let changed = |file: &std::path::Path| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+    let Some(came_at) = changed(came) else { return to.is_file().then_some(to) };
+    if changed(&to).is_some_and(|kept_at| kept_at >= came_at) {
+        return Some(to);
+    }
+    let put = || -> std::io::Result<()> {
+        let bytes = std::fs::read(came)?;
+        std::fs::create_dir_all(kept)?;
+        let temp = kept.join(format!("{}.{}.tmp", exe_name("yt-dlp"), std::process::id()));
+        std::fs::write(&temp, bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+        }
+        std::fs::rename(&temp, &to).inspect_err(|_| drop(std::fs::remove_file(&temp)))
+    };
+    match put() {
+        Ok(()) => Some(to),
+        Err(e) => {
+            crate::trace(&format!("tools: yt-dlp could not be put in {} ({e})", kept.display()));
+            to.is_file().then_some(to)
+        }
+    }
+}
+
+/// The folders noobify's own tools are in, the first looked in first: the yt-dlp it
+/// keeps current itself (when the one it came with is `fixed`, and one is kept), then
+/// the folder it came with.
+fn own_dirs() -> Vec<std::path::PathBuf> {
+    let Some(own) = own_tools() else { return Vec::new() };
+    let kept = Some(kept_tools()).filter(|kept| fixed(&own) && kept.join(exe_name("yt-dlp")).is_file());
+    kept.into_iter().chain([own]).collect()
 }
 
 /// Where helpers people installed themselves usually are on macOS and Linux, looked in
@@ -85,8 +160,17 @@ pub fn keep_current() {
     if crate::net::sealed() || !crate::net::up() || crate::offscreen() {
         return;
     }
-    // (Nor inside a macOS app: writing there breaks the seal it was signed with.)
-    let Some(own) = own_tools().filter(|d| !(cfg!(target_os = "macos") && in_app(d))).map(|d| d.join(exe_name("yt-dlp"))).filter(|exe| exe.exists()) else { return };
+    let Some(own) = own_tools().map(|d| (fixed(&d), d.join(exe_name("yt-dlp")))).filter(|(_, exe)| exe.exists()) else { return };
+    // (Not where it came when that can't be changed: inside a macOS app, writing breaks
+    // the seal the app was signed with. There a copy in the settings folder is the one
+    // kept current, and the one used.)
+    let own = match own {
+        (true, came) => match kept_ytdlp(&came, &kept_tools()) {
+            Some(kept) => kept,
+            None => return,
+        },
+        (false, came) => came,
+    };
     let stamp = config::dir().join("tools-checked");
     let recent = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3 * 86_400));
     if recent {
@@ -115,7 +199,7 @@ pub fn tool(name: &str) -> Command {
     // First the tools that came with noobify. Then winget's: it adds its programs to
     // PATH, but only for apps started afterwards, so its package folders are looked in
     // too (yt-dlp also wants Deno from there). Last, whatever is on PATH.
-    let mut dirs: Vec<std::path::PathBuf> = own_tools().into_iter().collect();
+    let mut dirs: Vec<std::path::PathBuf> = own_dirs();
     dirs.extend(winget_dirs());
     // (macOS, Linux: then where people usually install them, when `PATH` has none.)
     let later = usual_dirs();
@@ -148,7 +232,7 @@ pub fn tool(name: &str) -> Command {
 /// WinGet packages, or `PATH`, without spawning any subprocess.
 pub fn has_tool(name: &str) -> bool {
     let exe = exe_name(name);
-    let mut dirs: Vec<std::path::PathBuf> = own_tools().into_iter().collect();
+    let mut dirs: Vec<std::path::PathBuf> = own_dirs();
     dirs.extend(winget_dirs());
     dirs.extend(path_dirs());
     dirs.extend(usual_dirs());
@@ -6352,6 +6436,44 @@ mod tests {
         assert!(super::in_app(Path::new("/Applications/Noobify.app/Contents/Resources/tools")));
         assert!(!super::in_app(Path::new("/opt/noobify/tools")));
         assert!(!super::in_app(Path::new("/Applications/Noobify.app/Contents/MacOS/tools")));
+    }
+
+    /// Where the yt-dlp noobify came with can't be changed, one of its own is kept: put
+    /// there when there is none, left alone once it is the newer (it updated itself),
+    /// and replaced when a newer noobify brings a newer one.
+    #[test]
+    fn a_yt_dlp_of_its_own_is_kept_where_the_one_it_came_with_is_fixed() {
+        let dir = crate::store::test_run().join("kept-yt-dlp");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (came_dir, kept) = (dir.join("came"), dir.join("settings").join("tools"));
+        std::fs::create_dir_all(&came_dir).unwrap();
+        let came = came_dir.join(super::exe_name("yt-dlp"));
+        let at = |file: &std::path::Path, secs: u64| std::fs::File::options().write(true).open(file).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        std::fs::write(&came, b"came with noobify").unwrap();
+        at(&came, 1_000_000);
+        let to = super::kept_ytdlp(&came, &kept).expect("put there");
+        assert_eq!((to.parent(), std::fs::read(&to).unwrap().as_slice()), (Some(kept.as_path()), b"came with noobify".as_slice()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&to).unwrap().permissions().mode() & 0o777, 0o755);
+        }
+        // It updated itself since: the one that came is the older, and changes nothing.
+        std::fs::write(&to, b"updated itself").unwrap();
+        at(&to, 2_000_000);
+        assert_eq!(super::kept_ytdlp(&came, &kept), Some(to.clone()));
+        assert_eq!(std::fs::read(&to).unwrap(), b"updated itself");
+        // A newer noobify brought a newer one.
+        std::fs::write(&came, b"came with a newer noobify").unwrap();
+        at(&came, 3_000_000);
+        assert_eq!(super::kept_ytdlp(&came, &kept), Some(to.clone()));
+        assert_eq!(std::fs::read(&to).unwrap(), b"came with a newer noobify");
+        // The one it came with gone: the one kept is still there to use.
+        std::fs::remove_file(&came).unwrap();
+        assert_eq!(super::kept_ytdlp(&came, &kept), Some(to));
+        // A folder this account can write to is not fixed (its yt-dlp updates where it is).
+        assert!(!super::fixed(&came_dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     use super::*;

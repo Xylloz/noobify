@@ -55,6 +55,23 @@ raw-window-handle = "0.6.2"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 
+# Linux: the Secret Service, where the sign-ins are kept (see `keyring`), over the zbus
+# the pickers and MPRIS already use; and the shortcuts that work anywhere, as key grabs
+# over the x11rb the window already uses (see `hotkeys`). Both already in the build.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies.zbus]
+version = "5"
+default-features = false
+features = ["blocking-api", "tokio"]
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies.x11rb]
+version = "0.13"
+default-features = false
+
+# macOS: the login keychain, where the sign-ins are kept (see `keyring`). Already in the
+# build: the TLS noobify talks through uses it.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
 # Ends a helper program together with everything it started (see `procs::kill`).
 # Already in the build: nearly everything uses it.
 [target.'cfg(unix)'.dependencies]

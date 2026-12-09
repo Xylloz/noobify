@@ -11,9 +11,11 @@
 # What it goes by:
 #   NOOBIFY_SKIP_BUILD=1   package what is already built
 #   NOOBIFY_PROFILE=...    the Cargo profile (default: dist, as package.sh ships)
-#   NOOBIFY_TOOLS=<folder> yt-dlp, ffmpeg and ffprobe (and deno) to put inside the app, in
-#                          Contents/Resources/tools, where noobify looks first. Without
-#                          it noobify uses the ones on PATH, or in Homebrew's folder.
+#   NOOBIFY_TOOLS=...      where the tools put inside the app come from (yt-dlp, Deno
+#                          and ffmpeg, in Contents/Resources/tools, where noobify looks
+#                          first). Unset: fetched once and kept (scripts/unix-tools.sh).
+#                          A folder: taken from it as they are. "none": left out, and
+#                          noobify uses the ones on PATH, or in Homebrew's folder.
 #   NOOBIFY_JOBS=<n>       how many things Cargo builds at once (default: 4, which a
 #                          fanless Mac keeps up without slowing itself down)
 #   CARGO_TARGET_DIR       where Cargo builds, when not ./target
@@ -29,6 +31,7 @@ die() { echo "package-macos: $*" >&2; exit 1; }
 for tool in cargo rustc codesign sips iconutil ditto plutil; do
     command -v "$tool" > /dev/null || die "$tool is not on PATH"
 done
+source scripts/unix-tools.sh
 
 target=aarch64-apple-darwin
 profile="${NOOBIFY_PROFILE:-dist}"
@@ -50,6 +53,14 @@ if [ "${NOOBIFY_SKIP_BUILD:-}" != 1 ]; then
 fi
 [ -f "$built" ] || die "$built is not there (built with another profile or target folder?)"
 file "$built" | grep -q 'arm64' || die "$built is not an arm64 program"
+
+unix_tools macos-arm64
+
+# The links macOS hands this app (Info.plist's CFBundleURLTypes): noobify:// ones, and
+# the one Discord opens to start it for an invitation, named after noobify's Discord
+# application as src/discord.rs has it.
+discord_app="$(tr -d '\r' < src/discord.rs | sed -n 's/^const APP_ID: &str = "\([0-9]*\)";.*/\1/p' | head -1)"
+[ -n "$discord_app" ] || die "src/discord.rs's APP_ID couldn't be read"
 
 app="dist/macos/Noobify.app"
 rm -rf dist/macos
@@ -93,6 +104,29 @@ cat > "$app/Contents/Info.plist" << PLIST
     <string>Noobify</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>xyz.noobify.app.link</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>noobify</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>xyz.noobify.app.discord</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>discord-$discord_app</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleShortVersionString</key>
     <string>$numbers</string>
     <key>CFBundleVersion</key>
@@ -111,17 +145,24 @@ cat > "$app/Contents/Info.plist" << PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist" > /dev/null || die "Info.plist is not a property list"
+[ "$(plutil -extract CFBundleURLTypes.0.CFBundleURLSchemes.0 raw "$app/Contents/Info.plist")" = noobify ] || die "Info.plist doesn't take noobify:// links"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 
-# The helper programs, when given: inside the app, each signed before the app is.
-if [ -n "${NOOBIFY_TOOLS:-}" ]; then
-    [ -d "$NOOBIFY_TOOLS" ] || die "NOOBIFY_TOOLS ($NOOBIFY_TOOLS) is not a folder"
+# The helper programs: inside the app, each signed before the app is, and each run
+# once as signed (a program that packs itself, as yt-dlp does, must still start).
+if [ -n "$tools" ]; then
     mkdir -p "$app/Contents/Resources/tools"
     for name in yt-dlp ffmpeg ffprobe deno; do
-        [ -f "$NOOBIFY_TOOLS/$name" ] || continue
-        cp "$NOOBIFY_TOOLS/$name" "$app/Contents/Resources/tools/$name"
+        [ -f "$tools/$name" ] || continue
+        cp "$tools/$name" "$app/Contents/Resources/tools/$name"
         chmod 755 "$app/Contents/Resources/tools/$name"
         codesign --force --sign - --timestamp=none "$app/Contents/Resources/tools/$name"
+        case "$name" in ffmpeg | ffprobe) says=-version ;; *) says=--version ;; esac
+        "$app/Contents/Resources/tools/$name" "$says" > /dev/null 2>&1 || die "$name doesn't run once inside the app"
+    done
+    [ -f "$tools/ffmpeg-LICENSE.txt" ] && cp "$tools/ffmpeg-LICENSE.txt" "$app/Contents/Resources/tools/ffmpeg-LICENSE.txt"
+    for name in yt-dlp ffmpeg; do
+        [ -f "$app/Contents/Resources/tools/$name" ] || die "$tools has no $name"
     done
 fi
 
