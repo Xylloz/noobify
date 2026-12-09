@@ -14,6 +14,31 @@
 
 unix_tool_files="yt-dlp deno ffmpeg ffprobe ffmpeg-LICENSE.txt"
 
+# ffmpeg and its ffprobe are one build each, named here with its SHA-256: never
+# "latest", which is another file from one day to the next. A file that does not hash
+# to what is written here stops the packaging. To move to a newer build, change the
+# address and the hash together (sha256sum of the file as downloaded).
+#
+# Linux: the static GPL build yt-dlp's own project makes for it, the one of 31 October
+# 2026 (FFmpeg master N-128251-g6d1bfd7609). Its month-end builds are the ones kept for
+# years; the daily ones go after a fortnight.
+ffmpeg_linux_url=https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-10-31-18-18/ffmpeg-N-128251-g6d1bfd7609-linux64-gpl.tar.xz
+ffmpeg_linux_sha256=15a749965405a91d76b524ce0d1a61d230825c9e55c51110450b63c92a62036a
+# macOS: a static arm64 build (GPL) of FFmpeg 9.1, as Windows' is from gyan.dev, with
+# ffmpeg.zip and ffprobe.zip under one address.
+ffmpeg_macos_url=https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1
+ffmpeg_macos_sha256=1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1
+ffprobe_macos_sha256=6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd
+
+# unix_tools_pinned <platform>: which ffmpeg build is wanted for it, as noted in the
+# kept folder (PINNED): a folder kept from another build is filled again.
+unix_tools_pinned() {
+    case "$1" in
+        macos-arm64) echo "$ffmpeg_macos_url $ffmpeg_macos_sha256 $ffprobe_macos_sha256" ;;
+        linux-x86_64) echo "$ffmpeg_linux_url $ffmpeg_linux_sha256" ;;
+    esac
+}
+
 tools_die() { echo "tools: $*" >&2; exit 1; }
 
 # sha256 <file...>: as sha256sum prints it, on a Mac too (which has shasum instead).
@@ -24,9 +49,10 @@ sha256() {
 # Whether everything in the kept folder $1 is there, and still what was put there.
 unix_tools_kept() {
     local file
-    for file in $unix_tool_files SHA256SUMS; do
+    for file in $unix_tool_files SHA256SUMS PINNED; do
         [ -f "$1/$file" ] || return 1
     done
+    [ "$(cat "$1/PINNED")" = "$(unix_tools_pinned "${1##*/}")" ] || return 1
     (cd "$1" && sha256 $unix_tool_files | diff -q - SHA256SUMS > /dev/null 2>&1)
 }
 
@@ -36,23 +62,18 @@ fetch() {
     [ -s "$1" ] || tools_die "$2 came empty"
 }
 
-# tools_checked <file> <the SHA-256 its makers published> <what it is>: the file fetched
-# is the one published, or nothing goes on (a hash that couldn't be found is no match).
-tools_checked() {
+# tools_pinned <file> <the SHA-256 written in this script> <what it is>: the file
+# fetched is the very build named above, or nothing goes on.
+tools_pinned() {
     local have
     have="$(sha256 "$1" | awk '{ print $1 }')"
-    [ -n "$2" ] && [ "$2" = "$have" ] || tools_die "the $3 fetched is not the one its makers published ($have, not ${2:-anything listed}; if they were just putting out a new one, try again)"
-}
-
-# hash_in <file>: the first SHA-256 written in it, in small letters, or nothing.
-hash_in() {
-    tr -d '\r' < "$1" | grep -Eio '[0-9a-f]{64}' | head -1 | tr 'A-F' 'a-f' || true
+    [ -n "$2" ] && [ "$2" = "$have" ] || tools_die "the $3 fetched is not the build scripts/unix-tools.sh names (it hashes to $have, not $2)"
 }
 
 # Fills the kept folder $2 for the platform $1, in a folder beside it that takes its
 # place only once everything is in it.
 unix_tools_fill() {
-    local platform="$1" kept="$2" new="$2.new" got ytdlp deno_zip sums want have name at site
+    local platform="$1" kept="$2" new="$2.new" got ytdlp deno_zip sums want have name
     rm -rf "$new"
     mkdir -p "$new"
     got="$(mktemp -d)"
@@ -80,19 +101,11 @@ unix_tools_fill() {
 
     case "$platform" in
         macos-arm64)
-            # A static arm64 build (GPL), as Windows' is from gyan.dev, and the ffprobe
-            # made with it. "latest" leads on to the build that is the latest just now,
-            # which has its SHA-256 in a file beside it: each is checked by its own.
-            site=https://ffmpeg.martin-riedl.de
+            # The build named at the top of this file, and the ffprobe made with it.
             for name in ffmpeg ffprobe; do
-                at="$(curl -fsS --retry 3 -o /dev/null -w '%{redirect_url}' "$site/redirect/latest/macos/arm64/release/$name.zip")" || tools_die "couldn't ask $site where its latest $name is"
-                case "$at" in
-                    "$site"/download/macos/arm64/*/"$name.zip") ;;
-                    *) tools_die "$site says its latest $name is at ${at:-nowhere}, which is not one of its builds" ;;
-                esac
-                fetch "$got/$name.zip" "$at"
-                fetch "$got/$name.zip.sha256" "$at.sha256"
-                tools_checked "$got/$name.zip" "$(hash_in "$got/$name.zip.sha256")" "$name"
+                fetch "$got/$name.zip" "$ffmpeg_macos_url/$name.zip"
+                if [ "$name" = ffmpeg ]; then want="$ffmpeg_macos_sha256"; else want="$ffprobe_macos_sha256"; fi
+                tools_pinned "$got/$name.zip" "$want" "$name"
                 unzip -q -o "$got/$name.zip" -d "$got/$name"
                 sums="$(find "$got/$name" -type f -name "$name" | head -1)"
                 [ -n "$sums" ] || tools_die "no $name in what was downloaded"
@@ -106,15 +119,10 @@ are linked.
 NOTE
             ;;
         linux-x86_64)
-            # The static GPL build yt-dlp's own project makes for it.
-            # It says what each of its files hashes to, as yt-dlp does: checked by it,
-            # before anything is unpacked.
-            site=https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest
-            name=ffmpeg-master-latest-linux64-gpl.tar.xz
-            fetch "$got/ffmpeg.tar.xz" "$site/$name"
-            fetch "$got/checksums.sha256" "$site/checksums.sha256"
-            want="$(tr -d '\r' < "$got/checksums.sha256" | awk -v name="$name" '$2 == name || $2 == "*" name { print $1 }' | head -1 | tr 'A-F' 'a-f')"
-            tools_checked "$got/ffmpeg.tar.xz" "$want" ffmpeg
+            # The build named at the top of this file, checked before anything is
+            # unpacked; ffprobe is in the same archive.
+            fetch "$got/ffmpeg.tar.xz" "$ffmpeg_linux_url"
+            tools_pinned "$got/ffmpeg.tar.xz" "$ffmpeg_linux_sha256" ffmpeg
             mkdir -p "$got/ffmpeg"
             tar -xJf "$got/ffmpeg.tar.xz" -C "$got/ffmpeg"
             for name in ffmpeg ffprobe; do
@@ -134,6 +142,7 @@ NOTE
 
     chmod 755 "$new/yt-dlp" "$new/deno" "$new/ffmpeg" "$new/ffprobe"
     (cd "$new" && sha256 $unix_tool_files > SHA256SUMS)
+    unix_tools_pinned "$platform" > "$new/PINNED"
     rm -rf "$kept"
     mv "$new" "$kept"
     echo "tools: downloaded to $kept"
