@@ -6,6 +6,17 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.4-beta.5
+
+Resumable playlist folder exports that never nest folders or re-download existing songs, plus a fix for repeating "Playlist ·" subtitles.
+
+### Improved
+- **One-click Continue export**: If a playlist folder export is cancelled or your PC turns off mid-export, reopening that playlist now shows a **Continue export** button that picks up right where you left off and shows how many songs are already exported and skipped.
+- **No nested export folders**: Picking an existing exported playlist folder directly (instead of its parent folder) now resumes in place and skips already-exported songs instead of creating a nested folder inside it.
+
+### Fixed
+- **Repeated "Playlist ·" subtitle**: Opening a playlist, album, or radio from **Jump back in** and playing from it no longer stacks extra `Playlist ·` prefixes onto the header or play history (existing histories self-heal automatically).
+
 ## 0.5.4-beta.4
 
 Spotify songs load faster and work with Crossfade, Mix and Auto (DJ), with better song matching and a newer yt-dlp.
