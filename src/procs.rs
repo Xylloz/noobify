@@ -120,7 +120,11 @@ pub fn kill(child: &mut Child) {
     // id, and so its group's, can be no one else's.)
     #[cfg(unix)]
     if let Ok(None) = child.try_wait() {
-        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        // (Never 0 or 1, which as a group would be our own, or everyone.)
+        let pid = child.id() as libc::pid_t;
+        if pid > 1 {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
     }
     if child.kill().is_ok() {
         let _ = child.wait();

@@ -568,6 +568,11 @@ struct Pipe {
     held: Vec<u8>,
 }
 
+/// The most `ready` holds of what Discord sent before it is read: a frame's head and
+/// the largest body `read_frame` takes.
+#[cfg(not(windows))]
+const HELD_MOST: usize = (1 << 20) + 8;
+
 #[cfg(not(windows))]
 impl Pipe {
     /// How long Discord has to take or give each part of a message.
@@ -586,9 +591,15 @@ impl Pipe {
         self.stream.set_nonblocking(true)?;
         let mut buf = [0u8; 4096];
         let end = loop {
+            // (No more is held than the largest frame read: the rest waits in the
+            // socket.)
+            if self.held.len() >= HELD_MOST {
+                break Ok(());
+            }
             match self.stream.read(&mut buf) {
-                // (Discord closed it: said once what is held has been read.)
-                Ok(0) if self.held.is_empty() => break Err(std::io::ErrorKind::UnexpectedEof.into()),
+                // (Discord closed it. What is held may still be a whole frame, and is
+                // read first; less than a frame's head never will be one.)
+                Ok(0) if self.held.len() < 8 => break Err(std::io::ErrorKind::UnexpectedEof.into()),
                 Ok(0) => break Ok(()),
                 Ok(n) => self.held.extend_from_slice(&buf[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
@@ -1047,6 +1058,37 @@ mod tests {
             assert!(waited < 500, "a closed socket was never noticed");
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Gone part way through a frame's head: noticed all the same, not waited on
+        // for the rest of it.
+        let path = dir.join("noobify-sock-2");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut p = super::Pipe::open(path.to_str().unwrap()).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        far.write_all(&[1, 0, 0]).unwrap();
+        drop(far);
+        let mut waited = 0;
+        while p.ready().is_ok() {
+            waited += 1;
+            assert!(waited < 500, "a socket closed inside a frame was never noticed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Far more sent than a frame may be: held up to the limit, the rest left.
+        let path = dir.join("noobify-sock-3");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut p = super::Pipe::open(path.to_str().unwrap()).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        let flood = std::thread::spawn(move || {
+            let _ = far.write_all(&vec![0u8; super::HELD_MOST * 3]);
+        });
+        let mut waited = 0;
+        while p.ready().unwrap() < super::HELD_MOST {
+            waited += 1;
+            assert!(waited < 500, "what was sent never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(p.ready().unwrap() < super::HELD_MOST + 4096);
+        drop(p);
+        flood.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

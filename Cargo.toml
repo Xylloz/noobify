@@ -74,7 +74,9 @@ memprobe = ["dev"]
 # in a release: nothing but a test should be able to steer noobify.
 e2e = ["dev"]
 
-[build-dependencies]
+# (A build script's needs are chosen by the system that builds, as build.rs's own
+# `cfg(windows)` is: noobify.exe is built on Windows.)
+[target.'cfg(windows)'.build-dependencies]
 # Embeds the icon in noobify.exe, for the taskbar pin and Explorer.
 winresource = "0.1"
 

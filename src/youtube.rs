@@ -44,6 +44,11 @@ fn own_tools_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
     places.into_iter().find(|d| d.is_dir())
 }
 
+/// Whether a tools folder is inside a macOS app, which is signed as a whole.
+fn in_app(tools: &std::path::Path) -> bool {
+    tools.ends_with("Contents/Resources/tools")
+}
+
 /// Where helpers people installed themselves usually are on macOS and Linux, looked in
 /// after `PATH`: an app opened from the Finder or a desktop's menu is given a short
 /// `PATH`, without Homebrew's folders or the person's own. None on Windows (see
@@ -80,7 +85,8 @@ pub fn keep_current() {
     if crate::net::sealed() || !crate::net::up() || crate::offscreen() {
         return;
     }
-    let Some(own) = own_tools().map(|d| d.join(exe_name("yt-dlp"))).filter(|exe| exe.exists()) else { return };
+    // (Nor inside a macOS app: writing there breaks the seal it was signed with.)
+    let Some(own) = own_tools().filter(|d| !(cfg!(target_os = "macos") && in_app(d))).map(|d| d.join(exe_name("yt-dlp"))).filter(|exe| exe.exists()) else { return };
     let stamp = config::dir().join("tools-checked");
     let recent = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3 * 86_400));
     if recent {
@@ -6339,6 +6345,15 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
 
 #[cfg(test)]
 mod tests {
+    /// The yt-dlp inside a macOS app is never updated in place: the app is signed whole.
+    #[test]
+    fn a_tools_folder_inside_a_mac_app_is_known() {
+        use std::path::Path;
+        assert!(super::in_app(Path::new("/Applications/Noobify.app/Contents/Resources/tools")));
+        assert!(!super::in_app(Path::new("/opt/noobify/tools")));
+        assert!(!super::in_app(Path::new("/Applications/Noobify.app/Contents/MacOS/tools")));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
