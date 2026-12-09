@@ -16,7 +16,15 @@
 //! config.json is written again without them. Whenever they can't be sealed (Windows
 //! refuses, or secrets.bin can't be read just now), they stay in config.json as before
 //! and are tried again with the next change: a sign-in is never dropped for want of a
-//! safe place. Away from Windows there is no such place, and they stay as they were.
+//! safe place.
+//!
+//! macOS and Linux have nothing that seals for an account without asking the person
+//! (a keychain asks, and asks again for each new build of an app that isn't signed by
+//! a known developer). There secrets.bin is kept apart from the settings all the same,
+//! and is this account's alone to read: made readable and writable by its owner only
+//! (mode 0600, from the moment it exists), and set back to that if found otherwise.
+//! Another account can't read it; unlike a sealed one, a copy of it taken by this
+//! account, or by an administrator, can be read anywhere.
 //!
 //! An older noobify reads config.json without them, and asks to sign in again. It
 //! writes config.json without `secrets_sealed` too (it doesn't know it): back on this
@@ -201,7 +209,7 @@ fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            crate::config::save(file, sealed)
+            write(file, &sealed)
         })
     } else {
         std::fs::remove_file(file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
@@ -229,6 +237,8 @@ fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
 /// secrets.damaged.bin. An error only when it can't be read just now.
 fn read(file: &Path) -> Result<Secrets, String> {
     let mut tries = 0;
+    #[cfg(unix)]
+    owner_only(file);
     let bytes = loop {
         match std::fs::read(file) {
             Ok(bytes) => break bytes,
@@ -287,14 +297,63 @@ fn taken(done: windows_sys::core::BOOL, out: windows_sys::Win32::Security::Crypt
     Ok(bytes)
 }
 
+/// secrets.bin written whole or not at all, as the settings are.
+#[cfg(windows)]
+pub fn write(file: &Path, sealed: &[u8]) -> std::io::Result<()> {
+    crate::config::save(file, sealed)
+}
+
+/// How secrets.bin starts where nothing seals it (macOS, Linux): told apart from one
+/// Windows sealed (copied over with the settings folder), which is set aside.
 #[cfg(not(windows))]
-pub fn seal(_: &[u8]) -> std::io::Result<Vec<u8>> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "nothing seals them here"))
+const MARK: &[u8] = b"noobify secrets 1\n";
+
+/// Not sealed here (see the top of this file): marked as noobify's, and kept from
+/// other accounts by the file it is written to (`write`).
+#[cfg(not(windows))]
+pub fn seal(plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    Ok([MARK, plain].concat())
 }
 
 #[cfg(not(windows))]
-pub fn unseal(_: &[u8]) -> std::io::Result<Vec<u8>> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "nothing unseals them here"))
+pub fn unseal(sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+    sealed.strip_prefix(MARK).map(<[u8]>::to_vec).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "not written by noobify on this system"))
+}
+
+/// secrets.bin written whole or not at all, as the settings are, and never readable by
+/// another account: the file is made its owner's alone (0600) as it is created, before
+/// anything is written to it.
+#[cfg(not(windows))]
+pub fn write(file: &Path, sealed: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut name = file.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    let temp = file.with_file_name(name);
+    let done = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp).and_then(|mut f| {
+        // (Whatever the account's mask for new files says.)
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(sealed)?;
+        f.sync_all()
+    });
+    let done = done.and_then(|()| std::fs::rename(&temp, file));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done
+}
+
+/// Makes secrets.bin its owner's alone again, when something (a copy, a restore, an
+/// older build) left it readable by others.
+#[cfg(unix)]
+fn owner_only(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(file)
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// The secrets as they are now, to be taken out of anything written to a log. Locked
@@ -377,6 +436,7 @@ mod tests {
     }
 
     /// One at a time: both use `PLAIN`, and look at what was traced.
+    #[cfg(windows)]
     static ONE: Mutex<()> = Mutex::new(());
 
 
@@ -385,6 +445,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// macOS, Linux: the tokens leave config.json for secrets.bin, which only its owner
+    /// can read or write (whatever it was before), and come back from it.
+    #[cfg(unix)]
+    #[test]
+    fn secrets_are_kept_in_a_file_only_its_owner_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("private");
+        let secrets = dir.join("secrets.bin");
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        let mut cfg: Config = serde_json::from_str(r#"{"refresh_token": "fake-refresh-token", "discogs_token": "fake-discogs-token"}"#).unwrap();
+        cfg.from_file = true;
+        assert!(settle(&mut cfg, &secrets), "config.json is to be written again without them");
+        assert_eq!(cfg.refresh_token, "fake-refresh-token", "still signed in");
+        assert!(cfg.secrets_sealed);
+        assert_eq!(mode(&secrets), 0o600);
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("fake-"), "config.json would hold a token");
+        // Nothing of the writing is left beside it.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Read back as it was written.
+        let back: Secrets = serde_json::from_slice(&unseal(&std::fs::read(&secrets).unwrap()).unwrap()).unwrap();
+        assert_eq!((back.refresh_token.as_str(), back.discogs_token.as_str()), ("fake-refresh-token", "fake-discogs-token"));
+        // Left open to others (a copy, a restore): closed again when next read, and
+        // when next written.
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read(&secrets).unwrap(), back);
+        assert_eq!(mode(&secrets), 0o600);
+        std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o666)).unwrap();
+        cfg.discogs_token = "fake-discogs-2".into();
+        keep(&cfg, &secrets);
+        assert_eq!(mode(&secrets), 0o600);
+        assert_eq!(read(&secrets).unwrap().discogs_token, "fake-discogs-2");
+        // Signed out of everything: the file goes.
+        Secrets::default().put(&mut cfg);
+        keep(&cfg, &secrets);
+        assert!(!secrets.exists());
+        forget(&secrets);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// macOS, Linux: a secrets.bin that noobify didn't write here (one Windows sealed,
+    /// copied over with the settings folder) is set aside, not read as tokens.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_secrets_file_from_elsewhere_is_set_aside() {
+        assert!(unseal(b"\x01\x00\x00\x00sealed elsewhere").is_err());
+        assert_eq!(unseal(&seal(b"{}").unwrap()).unwrap(), b"{}");
+        let dir = folder("elsewhere");
+        let secrets = dir.join("secrets.bin");
+        std::fs::write(&secrets, b"\x01\x00\x00\x00sealed elsewhere").unwrap();
+        assert_eq!(read(&secrets).unwrap(), Secrets::default());
+        assert!(!secrets.exists() && dir.join("secrets.damaged.bin").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

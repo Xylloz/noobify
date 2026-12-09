@@ -351,9 +351,16 @@ fn profile_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| std::env::var_os("HOME").map(|h| home_base(PathBuf::from(h))))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("noobify")
+}
+
+/// Where programs keep their settings under the home folder `home`, when nothing else
+/// says: `Library/Application Support` on macOS, `.config` elsewhere.
+#[cfg(not(test))]
+fn home_base(home: PathBuf) -> PathBuf {
+    if cfg!(target_os = "macos") { home.join("Library").join("Application Support") } else { home.join(".config") }
 }
 
 fn path() -> PathBuf {

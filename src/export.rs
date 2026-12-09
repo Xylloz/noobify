@@ -1540,7 +1540,7 @@ pub fn open_folder(dir: &Path) {
     #[cfg(windows)]
     let _ = crate::procs::outside(std::process::Command::new("explorer").arg(dir));
     #[cfg(not(windows))]
-    let _ = crate::procs::outside(std::process::Command::new("xdg-open").arg(dir));
+    let _ = crate::procs::open(dir);
 }
 
 #[cfg(test)]

@@ -40,7 +40,9 @@ pub fn write(dir: &Path, r: &Rejoin) -> bool {
     let Ok(json) = serde_json::to_vec(r) else { return false };
     let Ok(sealed) = crate::secrets::seal(&json) else { return false };
     let _ = std::fs::create_dir_all(dir);
-    crate::config::save(file(dir), sealed).is_ok()
+    // (As secrets.bin is written: on macOS and Linux, where nothing seals it, the file
+    // is its owner's alone.)
+    crate::secrets::write(&file(dir), &sealed).is_ok()
 }
 
 /// What `write` wrote in `dir`, taken (the file is gone after, used or not), if it is
@@ -93,7 +95,14 @@ mod tests {
         let d = dir("once");
         assert!(write(&d, &r("0.5.0-beta.10", 1_000_000)));
         // (Sealed: the token isn't there to read.)
+        #[cfg(windows)]
         assert!(!String::from_utf8_lossy(&std::fs::read(file(&d)).unwrap()).contains("token0123456789abcdef"));
+        // (macOS, Linux: not sealed, and only its owner's to read.)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(file(&d)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         assert_eq!(take(&d, "0.5.0-beta.11", 1_005_000), Some(r("0.5.0-beta.10", 1_000_000)));
         assert_eq!(take(&d, "0.5.0-beta.11", 1_005_000), None, "used once");
         // (One from a version that wrote no `seq` reads as none.)

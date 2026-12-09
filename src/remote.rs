@@ -156,9 +156,10 @@ fn in_browser(url: &str) -> bool {
     done as usize > 32
 }
 
+/// Hands a web address to the system to open in the default browser (macOS, Linux).
 #[cfg(not(windows))]
-fn in_browser(_: &str) -> bool {
-    false
+fn in_browser(url: &str) -> bool {
+    crate::procs::open(url).is_ok()
 }
 
 /// Tells the feed which window "show" brings forward.

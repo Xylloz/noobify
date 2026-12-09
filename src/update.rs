@@ -70,6 +70,7 @@ pub struct Manifest {
 /// Whether Windows' Smart App Control is on (not merely evaluating). It then runs only
 /// programs that are signed or that Microsoft already knows, so an unsigned new version
 /// can't be installed at all: not by noobify, and not by hand from a download.
+#[cfg(windows)]
 pub fn smart_app_control_on() -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -77,6 +78,12 @@ pub fn smart_app_control_on() -> bool {
     let (mut value, mut size) = (0u32, 4u32);
     let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size) };
     read == 0 && value == 1
+}
+
+/// (Smart App Control is Windows' alone.)
+#[cfg(not(windows))]
+pub fn smart_app_control_on() -> bool {
+    false
 }
 
 /// What a page about this says, for when Smart App Control blocks a version.
@@ -262,9 +269,11 @@ fn set(state: State) {
 
 /// Whether setup put this copy here: its uninstaller sits beside the program. Only
 /// such a copy can be updated in place; a portable one is wherever it was unzipped.
+/// (Never on macOS or Linux, whatever sits beside the program: setup is Windows' own,
+/// and a copy there is replaced by hand, told of a new version and where to get it.)
 pub fn installed() -> bool {
     static IS: OnceLock<bool> = OnceLock::new();
-    *IS.get_or_init(|| std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").exists()))
+    *IS.get_or_init(|| cfg!(windows) && std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").exists()))
 }
 
 /// Downloaded setup programs, and the log of the last one run.
@@ -596,6 +605,11 @@ pub fn download_now() {
 
 /// Makes the setup program of `manifest` ready to run: downloaded and verified.
 fn download(manifest: Manifest) {
+    // (macOS, Linux: there is no setup program to fetch or run; the version is only
+    // told of. Nothing asks for this there, see `installed`.)
+    if cfg!(not(windows)) {
+        return set(State::Available(manifest));
+    }
     let Some(file) = installer(&manifest.version) else { return set(State::Failed("The update's details couldn't be read. Try again later.".into())) };
     // Already here from an earlier run.
     let have = std::fs::File::open(&file).and_then(digest);
@@ -785,7 +799,8 @@ fn page_for(m: &Manifest, hosted: bool) -> String {
 /// program: silently, closing whatever still uses noobify's files, and with the word
 /// that makes it start noobify again the way this one was started.
 pub fn finish() {
-    if !APPLY.load(Ordering::SeqCst) {
+    // (Setup is Windows' own: nothing is ever run in noobify's place elsewhere.)
+    if cfg!(not(windows)) || !APPLY.load(Ordering::SeqCst) {
         return;
     }
     let Some((file, _held)) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };

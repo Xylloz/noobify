@@ -654,6 +654,7 @@ mod tests {
     fn a_general_folder_gets_a_bank_folder_of_its_own() {
         let d = dir("nest");
         assert_eq!(nest(&d), d.join("songbank"));
+        #[cfg(windows)]
         assert_eq!(nest(Path::new("D:\\")), PathBuf::from("D:\\songbank"));
         let own = d.join("SongBank");
         std::fs::create_dir_all(&own).unwrap();

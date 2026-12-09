@@ -170,6 +170,8 @@ fn line(ctx: &eframe::egui::Context) {
 mod tests {
     /// What Settings shows is the memory in RAM, which is there to be read and never
     /// more than all that is committed (what it showed before, several times higher).
+    /// (Read from Windows; elsewhere nothing is shown yet.)
+    #[cfg(windows)]
     #[test]
     fn the_memory_shown_is_what_is_in_ram() {
         let in_ram = super::in_ram_bytes();

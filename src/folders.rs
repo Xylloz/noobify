@@ -485,6 +485,7 @@ enum Wake {
     /// The folders were changed here: go through them at once.
     Now,
     /// Something in one changed on disk: go through them once it settles.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Changed,
 }
 
@@ -994,18 +995,21 @@ mod tests {
 
     #[test]
     fn folders_of_one_name_get_playlists_of_different_names() {
-        let (c, d) = (PathBuf::from(r"C:\Users\me\Music"), PathBuf::from(r"D:\Backup\Music"));
-        let flac = PathBuf::from(r"E:\FLAC");
+        // (Each system's own way of writing where a folder is.)
+        let at = |windows: &str, others: &str| PathBuf::from(if cfg!(windows) { windows } else { others });
+        let (c, d) = (at(r"C:\Users\me\Music", "/Users/me/Music"), at(r"D:\Backup\Music", "/Volumes/D/Backup/Music"));
+        let flac = at(r"E:\FLAC", "/Volumes/E/FLAC");
         let all = [c.clone(), d.clone(), flac.clone()];
         assert_eq!(list_name(&flac, &all), "FLAC");
         assert_eq!(list_name(&c, &all), "Music (me)");
         assert_eq!(list_name(&d, &all), "Music (Backup)");
         // A folder above of the same name says nothing: the next one up.
-        let nested = [PathBuf::from(r"C:\Songs\music\Music"), PathBuf::from(r"C:\Songs\music\Backup\Music")];
+        let nested = [at(r"C:\Songs\music\Music", "/Songs/music/Music"), at(r"C:\Songs\music\Backup\Music", "/Songs/music/Backup/Music")];
         assert_eq!(list_name(&nested[0], &nested), "Music (Songs)");
         // Kept twice over is still one folder: no twin.
-        assert_eq!(list_name(&c, &[c.clone(), PathBuf::from(r"c:\users\me\music")]), "Music");
+        assert_eq!(list_name(&c, &[c.clone(), c.clone()]), "Music");
         if cfg!(windows) {
+            assert_eq!(list_name(&c, &[c.clone(), PathBuf::from(r"c:\users\me\music")]), "Music");
             assert_eq!(list_name(Path::new("E:\\"), &[]), "Drive E:");
         }
     }

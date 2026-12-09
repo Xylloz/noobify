@@ -40,13 +40,27 @@ lofty = "0.25.5"
 # build: egui's text editing uses it.
 unicode-segmentation = "1.13"
 
-[target.'cfg(windows)'.dependencies]
-# The folder picker for downloads.
+# The folder and file pickers. (Windows and macOS use the system's own; Linux gets its
+# backend below.)
 rfd = { version = "0.15", default-features = false }
-# Windows' media panel (System Media Transport Controls): the overlay by the volume
-# flyout, Quick Settings, the lock screen, and where media keys go.
+# The system's media panel, and where media keys go: Windows' System Media Transport
+# Controls (the overlay by the volume flyout, Quick Settings, the lock screen), macOS's
+# Now Playing, Linux's MPRIS.
 souvlaki = { version = "0.9.3", default-features = false }
 raw-window-handle = "0.6.2"
+
+# Linux: the pickers through the desktop portal and MPRIS over zbus, both in Rust (no
+# GTK or libdbus to build against).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+
+# Ends a helper program together with everything it started (see `procs::kill`).
+# Already in the build: nearly everything uses it.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security", "Win32_Security_Cryptography", "Win32_Globalization", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_Graphics_Gdi", "Win32_System_Power", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
 
 [features]

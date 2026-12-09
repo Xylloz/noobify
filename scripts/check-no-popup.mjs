@@ -20,7 +20,8 @@ const REPO = path.resolve(HERE, "..");
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".wrangler"]);
 
 // Explicit allowlist for Rust `Command::new(...)` sites that intentionally launch a
-// user-facing Windows GUI app via `procs::outside`, run only on non-Windows (`xdg-open`),
+// user-facing Windows GUI app via `procs::outside`, run only on non-Windows (`open`,
+// `xdg-open`, a test's `sh`; all three live in src/procs.rs behind `#[cfg(not(windows))]`),
 // or are a `#[cfg(test)]` dummy sentinel. Entries are anchored by `(file, anchor, count)`
 // rather than hardcoded line numbers so unrelated edits never cause false positives, while
 // any extra or stale unguarded `Command::new` call fails deterministically.
@@ -33,13 +34,6 @@ export const ALLOWED_RUST = Object.freeze([
     reason: "procs::outside(explorer) opens exported folder in Windows Explorer",
   },
   {
-    file: "src/export.rs",
-    anchor: 'procs::outside(std::process::Command::new("xdg-open")',
-    count: 1,
-    kind: "NON_WINDOWS",
-    reason: "#[cfg(not(windows))] xdg-open folder",
-  },
-  {
     file: "src/main.rs",
     anchor: 'procs::outside(std::process::Command::new("rundll32.exe")',
     count: 1,
@@ -47,11 +41,25 @@ export const ALLOWED_RUST = Object.freeze([
     reason: "procs::outside(rundll32.exe) opens https URL in default browser",
   },
   {
-    file: "src/main.rs",
-    anchor: 'std::process::Command::new("xdg-open")',
+    file: "src/procs.rs",
+    anchor: 'let mut cmd = Command::new("open")',
     count: 1,
     kind: "NON_WINDOWS",
-    reason: "#[cfg(not(windows))] xdg-open URL",
+    reason: '#[cfg(target_os = "macos")] inside #[cfg(not(windows))] procs::opener: macOS `open` for links, folders and Finder reveal',
+  },
+  {
+    file: "src/procs.rs",
+    anchor: 'let mut cmd = Command::new("xdg-open")',
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: '#[cfg(not(target_os = "macos"))] inside #[cfg(not(windows))] procs::opener: Linux `xdg-open` for links and folders',
+  },
+  {
+    file: "src/procs.rs",
+    anchor: 'let mut cmd = Command::new("sh")',
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: "#[cfg(all(test, not(windows)))] procs::quiet_cmd: `sh -c` stand-in for a helper in macOS/Linux tests",
   },
   {
     file: "src/main.rs",
@@ -62,10 +70,10 @@ export const ALLOWED_RUST = Object.freeze([
   },
   {
     file: "src/settings.rs",
-    anchor: 'procs::outside(std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" })',
+    anchor: 'procs::outside(std::process::Command::new("explorer")',
     count: 1,
     kind: "GUI_OUTSIDE",
-    reason: "procs::outside(explorer | xdg-open) opens folder from Settings",
+    reason: "#[cfg(windows)] procs::outside(explorer) opens folder from Settings (macOS/Linux go through procs::open)",
   },
   {
     file: "src/update.rs",
@@ -1064,6 +1072,19 @@ export function runProve(repoRoot = REPO) {
     const withDupAllowlisted = exportRs.replace(target, `${target} ${target}`);
     const gotDup = scanRustSource("src/export.rs", withDupAllowlisted, ALLOWED_RUST);
     check(gotDup.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist count cap: duplicate allowlisted Command::new in src/export.rs fails", JSON.stringify(gotDup));
+  }
+  {
+    // The macOS/Linux launchers are allowlisted once each, in src/procs.rs only: a second
+    // one there, or the same call in another file, is an unguarded spawn like any other.
+    const procsRs = fs.readFileSync(path.join(repoRoot, "src", "procs.rs"), "utf8");
+    for (const program of ["open", "xdg-open", "sh"]) {
+      const target = `let mut cmd = Command::new("${program}");`;
+      check(procsRs.split(target).length === 2, `non-Windows launcher present exactly once in src/procs.rs: ${program}`, target);
+      const gotDup = scanRustSource("src/procs.rs", procsRs.replace(target, `${target} ${target}`), ALLOWED_RUST);
+      check(gotDup.some((v) => v.rule === "rust-missing-create-no-window"), `allowlist count cap: a second Command::new("${program}") in src/procs.rs fails`, JSON.stringify(gotDup));
+      const gotElsewhere = scanRustSource("src/main.rs", `fn f() { ${target} let _ = cmd.spawn(); }`, ALLOWED_RUST);
+      check(gotElsewhere.some((v) => v.rule === "rust-missing-create-no-window"), `allowlist file scope: Command::new("${program}") outside src/procs.rs fails`, JSON.stringify(gotElsewhere));
+    }
   }
   {
     const bench = fs.readFileSync(path.join(repoRoot, "scripts", "bench-ram.mjs"), "utf8");

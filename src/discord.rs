@@ -48,6 +48,7 @@ pub fn wake() {
 
 /// Whether Discord is running on this PC: its pipe is there to connect to (asked
 /// without connecting).
+#[cfg(windows)]
 fn discord_running() -> bool {
     pipes().iter().any(|name| {
         let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
@@ -55,8 +56,17 @@ fn discord_running() -> bool {
     })
 }
 
+/// Whether Discord is running on this computer: one of its sockets is there to connect
+/// to (asked without connecting; one a Discord that quit left behind refuses later).
+#[cfg(not(windows))]
+fn discord_running() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    pipes().iter().any(|name| std::fs::metadata(name).is_ok_and(|m| m.file_type().is_socket()))
+}
+
 /// The pipes Discord may be listening on: its ten, or a test's stand-in for it alone
 /// (see `faked`).
+#[cfg(windows)]
 fn pipes() -> Vec<String> {
     match fake_pipe() {
         Some(name) => vec![name],
@@ -64,11 +74,70 @@ fn pipes() -> Vec<String> {
     }
 }
 
+/// The sockets Discord may be listening on: its ten in each folder it may keep them in
+/// (see `socket_dirs`), or a test's stand-in for it alone (see `faked`).
+#[cfg(not(windows))]
+fn pipes() -> Vec<String> {
+    match fake_pipe() {
+        Some(name) => vec![name],
+        None => sockets(&socket_dirs(|name| std::env::var(name).ok())),
+    }
+}
+
+/// Discord's ten sockets in each of `dirs`, a folder's ten before the next folder's.
+#[cfg(any(not(windows), test))]
+fn sockets(dirs: &[String]) -> Vec<String> {
+    dirs.iter().flat_map(|dir| (0..10).map(move |i| format!("{dir}/discord-ipc-{i}"))).collect()
+}
+
+/// The folders Discord keeps its socket in, the likeliest first, given the environment
+/// (`var`): the session's own folder (`XDG_RUNTIME_DIR`, Linux), there under the names
+/// its Flatpak and Snap packages use, then the temporary folder (`TMPDIR`, where macOS
+/// keeps it; `TMP`, `TEMP`), and `/tmp` when none of those is set.
+#[cfg(any(not(windows), test))]
+fn socket_dirs(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut add = |dir: String| {
+        let dir = if dir.len() > 1 { dir.trim_end_matches('/').to_owned() } else { dir };
+        if dir.starts_with('/') && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(run) = var("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        add(run.clone());
+        let run = run.trim_end_matches('/');
+        add(format!("{run}/app/com.discordapp.Discord"));
+        add(format!("{run}/snap.discord"));
+    }
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        if let Some(dir) = var(name).filter(|d| !d.is_empty()) {
+            add(dir);
+        }
+    }
+    add("/tmp".into());
+    dirs
+}
+
 /// A test's stand-in for Discord (scripts/fake-discord.mjs): the pipe it listens on,
 /// `NOOBIFY_DISCORD_PIPE` (a developer build only, see `args::var`), named
 /// `\\.\pipe\noobify-…` so it is never Discord's own.
+#[cfg(windows)]
 fn fake_pipe() -> Option<String> {
     crate::args::var("NOOBIFY_DISCORD_PIPE").filter(|p| p.starts_with(r"\\.\pipe\noobify-"))
+}
+
+/// A test's stand-in for Discord: the socket it listens on, `NOOBIFY_DISCORD_PIPE` (a
+/// developer build only, see `args::var`), a full path whose file is named `noobify-…`
+/// so it is never Discord's own.
+#[cfg(not(windows))]
+fn fake_pipe() -> Option<String> {
+    crate::args::var("NOOBIFY_DISCORD_PIPE").filter(|p| fake_socket(p))
+}
+
+/// Whether `path` may be a test's stand-in for Discord's socket (see `fake_pipe`).
+#[cfg(any(not(windows), test))]
+fn fake_socket(path: &str) -> bool {
+    path.starts_with('/') && path.rsplit('/').next().is_some_and(|file| file.starts_with("noobify-"))
 }
 
 /// Whether this run talks to a test's stand-in for Discord rather than Discord: a test
@@ -390,12 +459,14 @@ fn party_link(door: &str, pass: Option<&str>) -> String {
 /// that stops answering (busy, updating, hung) is let go and looked for again later,
 /// rather than holding this thread, and with it the status, for good. (Overlapped I/O:
 /// a plain read on a pipe can't be given up on, and holds up any write on it as well.)
+#[cfg(windows)]
 struct Pipe {
     file: std::fs::File,
     /// Set when what was asked of the pipe is done.
     event: windows_sys::Win32::Foundation::HANDLE,
 }
 
+#[cfg(windows)]
 impl Pipe {
     /// How long Discord has to take or give each part of a message, in ms.
     const WAIT: u32 = 5000;
@@ -446,8 +517,19 @@ impl Pipe {
             _ => Err(std::io::Error::last_os_error()),
         }
     }
+
+    /// How much Discord has sent that is not read yet, without waiting for more.
+    fn ready(&mut self) -> std::io::Result<usize> {
+        let mut ready = 0u32;
+        let ok = unsafe { windows_sys::Win32::System::Pipes::PeekNamedPipe(self.handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut ready, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(ready as usize)
+    }
 }
 
+#[cfg(windows)]
 impl Read for Pipe {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut ov = self.overlapped();
@@ -456,6 +538,7 @@ impl Read for Pipe {
     }
 }
 
+#[cfg(windows)]
 impl Write for Pipe {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut ov = self.overlapped();
@@ -468,9 +551,86 @@ impl Write for Pipe {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Pipe {
     fn drop(&mut self) {
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.event) };
+    }
+}
+
+/// Discord's socket (macOS, Linux), each read and write on it waited for a few seconds
+/// at most, as on Windows: a Discord that stops answering is let go and looked for
+/// again later.
+#[cfg(not(windows))]
+struct Pipe {
+    stream: std::os::unix::net::UnixStream,
+    /// What Discord sent that `ready` took off the socket to count, read first.
+    held: Vec<u8>,
+}
+
+#[cfg(not(windows))]
+impl Pipe {
+    /// How long Discord has to take or give each part of a message.
+    const WAIT: Duration = Duration::from_millis(5000);
+
+    fn open(name: &str) -> std::io::Result<Pipe> {
+        let stream = std::os::unix::net::UnixStream::connect(name)?;
+        stream.set_read_timeout(Some(Self::WAIT))?;
+        stream.set_write_timeout(Some(Self::WAIT))?;
+        Ok(Pipe { stream, held: Vec::new() })
+    }
+
+    /// How much Discord has sent that is not read yet, without waiting for more. (What
+    /// is there is taken off the socket and held for the next reads.)
+    fn ready(&mut self) -> std::io::Result<usize> {
+        self.stream.set_nonblocking(true)?;
+        let mut buf = [0u8; 4096];
+        let end = loop {
+            match self.stream.read(&mut buf) {
+                // (Discord closed it: said once what is held has been read.)
+                Ok(0) if self.held.is_empty() => break Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(0) => break Ok(()),
+                Ok(n) => self.held.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.stream.set_nonblocking(false)?;
+        end.map(|_| self.held.len())
+    }
+}
+
+#[cfg(not(windows))]
+impl Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.held.is_empty() {
+            let n = buf.len().min(self.held.len());
+            buf[..n].copy_from_slice(&self.held[..n]);
+            self.held.drain(..n);
+            return Ok(n);
+        }
+        self.stream.read(buf).map_err(timed_out)
+    }
+}
+
+#[cfg(not(windows))]
+impl Write for Pipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf).map_err(timed_out)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A socket's wait running out, said as the pipe on Windows says it.
+#[cfg(not(windows))]
+fn timed_out(e: std::io::Error) -> std::io::Error {
+    match e.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => std::io::Error::new(std::io::ErrorKind::TimedOut, "Discord stopped answering"),
+        _ => e,
     }
 }
 
@@ -478,12 +638,7 @@ impl Drop for Pipe {
 /// waiting when it sent nothing.
 fn waiting(p: &mut Pipe) -> std::io::Result<()> {
     loop {
-        let mut ready = 0u32;
-        let ok = unsafe { windows_sys::Win32::System::Pipes::PeekNamedPipe(p.handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut ready, std::ptr::null_mut()) };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if ready < 8 {
+        if p.ready()? < 8 {
             return Ok(());
         }
         let (op, body) = read_frame(p)?;
@@ -493,6 +648,7 @@ fn waiting(p: &mut Pipe) -> std::io::Result<()> {
 
 /// Tells Windows how Discord starts noobify when a friend clicks Join and noobify is
 /// not running (as Discord's own SDK does): a link kind of its own, "discord-<app>".
+#[cfg(windows)]
 fn register_launch() {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
     // (A test's stand-in for Discord launches nothing: the PC's own setting is left be.)
@@ -512,6 +668,11 @@ fn register_launch() {
     set(&format!(r"{key}\DefaultIcon"), None, &exe.display().to_string());
     set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\" --discord", exe.display()));
 }
+
+/// (macOS, Linux: Discord is not told how to start noobify. A friend's Join reaches a
+/// noobify that is running; one that is closed is opened by hand first.)
+#[cfg(not(windows))]
+fn register_launch() {}
 
 /// Listens along with the friend whose Join was clicked (or whose invite was, in a DM):
 /// the secret of a party they host is its door and its invite link's pass (see
@@ -804,6 +965,90 @@ fn heard(p: &mut Pipe, op: u32, body: &Value) -> std::io::Result<bool> {
 mod tests {
     use super::{Seen, Showing, browsing, idle_activity, showing, status_on};
     use std::time::Duration;
+
+    /// Where Discord's socket is looked for off Windows: Linux's session folder first
+    /// (and under it the names the Flatpak and Snap packages use), then the temporary
+    /// folder, where macOS keeps it, and `/tmp` last; each folder once.
+    #[test]
+    fn discords_socket_is_looked_for_where_each_system_keeps_it() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        // Linux.
+        assert_eq!(super::socket_dirs(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")])), ["/run/user/1000", "/run/user/1000/app/com.discordapp.Discord", "/run/user/1000/snap.discord", "/tmp"]);
+        // macOS: its own temporary folder (written with a slash at the end).
+        assert_eq!(super::socket_dirs(env(&[("TMPDIR", "/var/folders/ab/T/")])), ["/var/folders/ab/T", "/tmp"]);
+        // Nothing set, set empty, set to somewhere that isn't a full path, or twice the same.
+        assert_eq!(super::socket_dirs(env(&[])), ["/tmp"]);
+        assert_eq!(super::socket_dirs(env(&[("XDG_RUNTIME_DIR", ""), ("TMPDIR", "tmp"), ("TMP", "/tmp/"), ("TEMP", "/tmp")])), ["/tmp"]);
+        // A folder's ten sockets, 0 to 9, before the next folder's.
+        let all = super::sockets(&["/a".to_owned(), "/b".to_owned()]);
+        assert_eq!(all.len(), 20);
+        assert_eq!((all[0].as_str(), all[9].as_str(), all[10].as_str(), all[19].as_str()), ("/a/discord-ipc-0", "/a/discord-ipc-9", "/b/discord-ipc-0", "/b/discord-ipc-9"));
+    }
+
+    /// A test's stand-in for Discord is only ever a socket named as noobify's own, at a
+    /// full path: never Discord's.
+    #[test]
+    fn a_stand_in_socket_is_never_discords_own() {
+        assert!(super::fake_socket("/tmp/noobify-e2e-1"));
+        assert!(!super::fake_socket("/tmp/discord-ipc-0"));
+        assert!(!super::fake_socket("/tmp/noobify-x/discord-ipc-0"));
+        assert!(!super::fake_socket("noobify-e2e-1"));
+        assert!(!super::fake_socket(""));
+    }
+
+    /// Discord's socket (macOS, Linux): a message is written and read whole, what
+    /// Discord sent by itself is counted without waiting (and without losing it), and
+    /// a Discord that closed is noticed.
+    #[cfg(unix)]
+    #[test]
+    fn the_socket_carries_frames_and_counts_what_waits() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("noobify-test-discord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("noobify-sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut p = super::Pipe::open(path.to_str().unwrap()).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        // Nothing sent: nothing waits, and asking doesn't hold the thread.
+        assert_eq!(p.ready().unwrap(), 0);
+        // A frame out, as Discord reads it.
+        super::frame(&mut p, 1, &serde_json::json!({"cmd": "X"})).unwrap();
+        let mut head = [0u8; 8];
+        far.read_exact(&mut head).unwrap();
+        assert_eq!(u32::from_le_bytes(head[0..4].try_into().unwrap()), 1);
+        let mut body = vec![0u8; u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize];
+        far.read_exact(&mut body).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["cmd"], "X");
+        // Two frames in: counted whole, then read one after the other.
+        let json = br#"{"evt":"A"}"#;
+        let mut one = Vec::new();
+        one.extend(1u32.to_le_bytes());
+        one.extend((json.len() as u32).to_le_bytes());
+        one.extend(json);
+        far.write_all(&one).unwrap();
+        far.write_all(&one).unwrap();
+        let mut waited = 0;
+        while p.ready().unwrap() < one.len() * 2 {
+            waited += 1;
+            assert!(waited < 500, "what Discord sent never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..2 {
+            let (op, body) = super::read_frame(&mut p).unwrap();
+            assert_eq!((op, body["evt"].as_str()), (1, Some("A")));
+        }
+        assert_eq!(p.ready().unwrap(), 0);
+        // Discord gone: said, rather than waited on.
+        drop(far);
+        let mut waited = 0;
+        while p.ready().is_ok() {
+            waited += 1;
+            assert!(waited < 500, "a closed socket was never noticed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// "Work offline" pauses the status, whatever else would show it.
     #[test]

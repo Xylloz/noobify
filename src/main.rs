@@ -510,6 +510,8 @@ fn cursor_at(ctx: &egui::Context) -> Option<egui::Pos2> {
         let (inner, ppp) = ctx.input(|i| (i.viewport().inner_rect, i.pixels_per_point));
         return Some(egui::pos2(at.x as f32 / ppp, at.y as f32 / ppp) - inner?.min.to_vec2());
     }
+    #[cfg(not(windows))]
+    let _ = ctx;
     #[allow(unreachable_code)]
     None
 }
@@ -985,8 +987,12 @@ fn ask(text: &str) -> bool {
         let (text, title) = (wide(text), wide("noobify"));
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
     }
+    // (No box to ask in: taken as "no", and what was asked is said.)
     #[cfg(not(windows))]
-    false
+    {
+        eprintln!("noobify: {text}");
+        false
+    }
 }
 
 /// Ends every other running copy of this very noobify.exe (the same file, so never
@@ -1037,7 +1043,23 @@ fn already_running() -> bool {
         windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         GetLastError() == ERROR_ALREADY_EXISTS
     }
-    #[cfg(not(windows))]
+    // macOS, Linux: a lock on a file in the settings folder, which the system lets go
+    // of when the program ends, however it ends. (When the file can't be made or
+    // locked for any other reason, this one is taken to be the only one.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        static CLAIM: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+        let dir = config::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("running.lock")) else { return false };
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            let _ = CLAIM.set(file);
+            return false;
+        }
+        std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    }
+    #[cfg(not(any(windows, unix)))]
     false
 }
 
@@ -1206,7 +1228,7 @@ fn open_link(url: &str) {
     #[cfg(windows)]
     let done = procs::outside(std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]));
     #[cfg(not(windows))]
-    let done = std::process::Command::new("xdg-open").arg(url).spawn();
+    let done = procs::open(url);
     if done.is_err() {
         trace("link: could not be opened");
     }
@@ -5332,7 +5354,6 @@ impl App {
             youtube::fetch_for_saving(&track);
             let start = youtube::exports();
             let name = youtube::export_name(&track);
-            #[cfg(windows)]
             let picked = {
                 // The original keeps whichever ending its audio has, so none is offered.
                 let window = rfd::FileDialog::new().set_title(format!("Save \"{}\" as {what}", track.name)).set_directory(start.ancestors().find(|d| d.exists()).unwrap_or(std::path::Path::new(".")));
@@ -5343,8 +5364,6 @@ impl App {
                 }
                 .save_file()
             };
-            #[cfg(not(windows))]
-            let picked = Some(start.join(&name));
             let Some(picked) = picked else { return say(format!("Download of {} cancelled", track.name)) };
             let folder = picked.parent().map(|d| d.to_path_buf()).unwrap_or(start);
             // The ending is the kind's own, whatever was typed after the name.
@@ -5359,6 +5378,8 @@ impl App {
                         use std::os::windows::process::CommandExt;
                         procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())))
                     };
+                    #[cfg(not(windows))]
+                    let _ = procs::reveal(&file);
                     format!("Saved {} to {}", file.file_name().and_then(|n| n.to_str()).unwrap_or_default(), folder.display())
                 }
                 Err(e) => e,
@@ -5379,13 +5400,10 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
             let start = export::default_export_dir();
-            #[cfg(windows)]
             let picked = rfd::FileDialog::new()
                 .set_title(format!("Choose where to export \"{title}\""))
                 .set_directory(start.ancestors().find(|d| d.exists()).unwrap_or(std::path::Path::new(".")))
                 .pick_folder();
-            #[cfg(not(windows))]
-            let picked = Some(start.clone());
             let Some(chosen) = picked else {
                 let _ = tx.send(Msg::ExportPickCancelled(format!("Export of \"{title}\" cancelled")));
                 ctx.request_repaint();

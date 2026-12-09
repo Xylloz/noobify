@@ -430,7 +430,10 @@ fn rail_item(ui: &mut Ui, name: &str, on: bool) -> bool {
 /// Opens a folder in the file manager.
 fn reveal(folder: &std::path::Path) {
     let _ = std::fs::create_dir_all(folder);
-    let _ = crate::procs::outside(std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder));
+    #[cfg(windows)]
+    let _ = crate::procs::outside(std::process::Command::new("explorer").arg(folder));
+    #[cfg(not(windows))]
+    let _ = crate::procs::open(folder);
 }
 
 /// Which list is unfolded under its line.

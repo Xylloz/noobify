@@ -30,7 +30,42 @@ fn missing() -> String {
 /// the program, where the installer puts them. Empty when there is none.
 fn own_tools() -> Option<std::path::PathBuf> {
     static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| std::env::current_exe().ok()?.parent().map(|d| d.join("tools")).filter(|d| d.is_dir())).clone()
+    DIR.get_or_init(|| own_tools_of(&std::env::current_exe().ok()?)).clone()
+}
+
+/// The `tools` folder that goes with the program at `exe`: beside it, or, in a macOS
+/// app (`Noobify.app/Contents/MacOS/noobify`), in the app's `Contents/Resources`.
+fn own_tools_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let beside = exe.parent()?;
+    let mut places = vec![beside.join("tools")];
+    if cfg!(target_os = "macos") && beside.ends_with("Contents/MacOS") {
+        places.extend(beside.parent().map(|contents| contents.join("Resources").join("tools")));
+    }
+    places.into_iter().find(|d| d.is_dir())
+}
+
+/// Where helpers people installed themselves usually are on macOS and Linux, looked in
+/// after `PATH`: an app opened from the Finder or a desktop's menu is given a short
+/// `PATH`, without Homebrew's folders or the person's own. None on Windows (see
+/// `winget_dirs` for there).
+fn usual_dirs() -> Vec<std::path::PathBuf> {
+    static DIRS: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        if cfg!(windows) {
+            return Vec::new();
+        }
+        let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
+        let mut dirs: Vec<std::path::PathBuf> = ["/opt/homebrew/bin", "/usr/local/bin"].iter().map(std::path::PathBuf::from).collect();
+        dirs.extend(home.map(|h| h.join(".local").join("bin")));
+        dirs.retain(|d| d.is_dir());
+        dirs
+    })
+    .clone()
+}
+
+/// The folders of `PATH`.
+fn path_dirs() -> Vec<std::path::PathBuf> {
+    std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default()
 }
 
 fn exe_name(name: &str) -> String {
@@ -76,13 +111,18 @@ pub fn tool(name: &str) -> Command {
     // too (yt-dlp also wants Deno from there). Last, whatever is on PATH.
     let mut dirs: Vec<std::path::PathBuf> = own_tools().into_iter().collect();
     dirs.extend(winget_dirs());
-    let mut c = match dirs.iter().map(|d| d.join(exe_name(name))).find(|p| p.exists()) {
+    // (macOS, Linux: then where people usually install them, when `PATH` has none.)
+    let later = usual_dirs();
+    let elsewhere = || path_dirs().iter().chain(&later).map(|d| d.join(exe_name(name))).find(|p| p.is_file());
+    let found = dirs.iter().map(|d| d.join(exe_name(name))).find(|p| p.exists()).or_else(|| if later.is_empty() { None } else { elsewhere() });
+    let mut c = match found {
         Some(exe) => Command::new(exe),
         None => Command::new(name),
     };
-    if !dirs.is_empty() {
+    if !dirs.is_empty() || !later.is_empty() {
         let mut path: Vec<std::path::PathBuf> = dirs;
-        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        path.extend(path_dirs());
+        path.extend(later);
         if let Ok(joined) = std::env::join_paths(path) {
             c.env("PATH", joined);
         }
@@ -93,6 +133,8 @@ pub fn tool(name: &str) -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // no console window
     }
+    // (macOS, Linux: a group of its own, so ending it ends what it started too.)
+    crate::procs::grouped(&mut c);
     c
 }
 
@@ -102,9 +144,8 @@ pub fn has_tool(name: &str) -> bool {
     let exe = exe_name(name);
     let mut dirs: Vec<std::path::PathBuf> = own_tools().into_iter().collect();
     dirs.extend(winget_dirs());
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
-    }
+    dirs.extend(path_dirs());
+    dirs.extend(usual_dirs());
     dirs.into_iter().any(|d| d.join(&exe).is_file())
 }
 
@@ -418,7 +459,8 @@ fn sound_auth() -> SoundAuth {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let file = config::dir().join(format!("soundcloud-{}-{}.netrc", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     let wanted = format!("machine soundcloud login oauth password {token}\n");
-    SoundAuth(crate::config::save(&file, wanted).is_ok().then_some(file))
+    // (Written as secrets.bin is: on macOS and Linux, never readable by another account.)
+    SoundAuth(crate::secrets::write(&file, wanted.as_bytes()).is_ok().then_some(file))
 }
 
 /// The name of a SoundCloud profile as its links have it, from that name or a link.
@@ -6462,6 +6504,7 @@ mod tests {
     }
 
     /// A download as `fill` is given it, into a file of its own.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn job(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));
         Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() }
@@ -6469,6 +6512,7 @@ mod tests {
 
     /// Runs `fill` with `fake` for yt-dlp, its guard waiting `waits` (for the first
     /// bytes, and for more) or else as usual; how long it took.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn fill_with(cache: &Cache, fake: &str, waits: Option<(Duration, Duration)>) -> Duration {
         *FAKE_DOWNLOAD.lock().unwrap() = Some(fake.to_owned());
         *GUARD_WAITS.lock().unwrap() = waits;
@@ -7026,6 +7070,7 @@ mod tests {
 
     /// A banked song with its search's answer kept (as a search found it), its notes
     /// beside it: the old upload's id, its music video's note, tempo and map.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn banked_match(key: &str, query: &str, secs: u32, id: &str, asked: &str, answer: &[&str]) -> Source {
         let _ = std::fs::create_dir_all(bank());
         let base = bank().join(key);
@@ -7043,6 +7088,7 @@ mod tests {
         Source::Match(query.into(), secs, key.into(), Mark::Unknown)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn unbank(key: &str) {
         let base = bank().join(key);
         for ext in ["audio", "ok", "id", "q", "video", "info", "map", "pick", "stale", "swap", "swapid", "swapok", "loud"] {

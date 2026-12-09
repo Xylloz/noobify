@@ -1201,7 +1201,7 @@ struct Output {
 /// Some speakers, told apart by Windows' own id for them. (Not by name: two can share
 /// one, and cpal's reading of it can panic while a device is being plugged in or out.)
 enum Speakers {
-    Device(cpal::Device),
+    Device(#[cfg_attr(not(windows), allow(dead_code))] cpal::Device),
     #[cfg(test)]
     Named(&'static str),
 }

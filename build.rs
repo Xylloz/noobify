@@ -1,12 +1,12 @@
 //! Embeds the logo in noobify.exe as its icon, so Explorer and a taskbar pin show it
 //! while noobify is closed. The running window still recolours its own icon.
 
+#[cfg(windows)]
 #[path = "src/logo.rs"]
 mod logo;
 
-use std::path::PathBuf;
-
 /// The sizes Windows picks from, small to large.
+#[cfg(windows)]
 const SIZES: [usize; 6] = [16, 24, 32, 48, 64, 256];
 
 fn main() {
@@ -20,6 +20,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    #[cfg(windows)]
+    resource(&version);
+}
+
+/// The icon and version details of noobify.exe. (On a Windows machine only: the
+/// resource compiler is Windows' own.)
+#[cfg(windows)]
+fn resource(version: &str) {
+    use std::path::PathBuf;
     // Windows' own version number, with the hotfix as its fourth part.
     // (An experimental version, 0.5.0-beta.1, is its version's numbers: 0.5.0.0.)
     let n: Vec<u64> = version.split('-').next().unwrap().split('.').map(|p| p.parse().unwrap_or(0)).chain(std::iter::repeat(0)).take(4).collect();
@@ -32,8 +41,8 @@ fn main() {
         .set_icon(path.to_str().unwrap())
         .set_version_info(winresource::VersionInfo::FILEVERSION, packed)
         .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed)
-        .set("FileVersion", &version)
-        .set("ProductVersion", &version)
+        .set("FileVersion", version)
+        .set("ProductVersion", version)
         .set("CompanyName", "xylloz")
         .set("LegalCopyright", "Copyright (c) 2026 xylloz")
         .compile()
@@ -41,6 +50,7 @@ fn main() {
 }
 
 /// An .ico file holding the logo at each of `SIZES`, as 32-bit bitmaps.
+#[cfg(windows)]
 fn ico() -> Vec<u8> {
     let images: Vec<Vec<u8>> = SIZES.iter().map(|&size| bitmap(size)).collect();
     let mut file = Vec::new();
@@ -60,6 +70,7 @@ fn ico() -> Vec<u8> {
 
 /// One icon image: a bitmap header, the pixels as BGRA from the bottom row up, then
 /// the one-bit mask that 32-bit icons carry but leave empty.
+#[cfg(windows)]
 fn bitmap(size: usize) -> Vec<u8> {
     let rgba = logo::draw(logo::ACCENT, logo::ACCENT2, logo::INK, size);
     let mut image = Vec::new();

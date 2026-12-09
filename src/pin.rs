@@ -171,6 +171,7 @@ fn screens() -> Vec<Screen> {
 /// (-4), else per-monitor (-3), which an older Windows 10 has alone. The context it was,
 /// to put back; None when neither is taken, and the monitors are then not asked: the
 /// places Windows would give are not in each monitor's own pixels.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn become_aware(set: impl Fn(isize) -> isize) -> Option<isize> {
     [-4, -3].into_iter().map(set).find(|was| *was != 0)
 }

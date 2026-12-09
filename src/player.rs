@@ -2754,22 +2754,23 @@ impl PlayerHandle {
     /// `woke` is called after each key so the screen updates. One thread holds the
     /// keys for the whole run and drives whichever player is the latest, so a new
     /// player (signing in) takes them over instead of leaving them with the old one.
-    #[cfg(windows)]
+    /// (macOS, Linux: the media keys come through the system's media panel alone, see
+    /// `panel`; the shortcuts that work anywhere are Windows' only.)
     pub fn media_keys(&self, woke: impl Fn() + Send + 'static) {
         // The media panel drives this player too, so it is kept even in a test run,
         // which only must not take the keys from the desktop.
         *HOTKEY_PLAYER.locked() = Some((self.clone(), Box::new(woke)));
-        if crate::offscreen() {
-            return;
+        #[cfg(windows)]
+        {
+            if crate::offscreen() {
+                return;
+            }
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            STARTED.call_once(|| {
+                crate::pool::spawn(hotkeys);
+            });
         }
-        static STARTED: std::sync::Once = std::sync::Once::new();
-        STARTED.call_once(|| {
-            crate::pool::spawn(hotkeys);
-        });
     }
-
-    #[cfg(not(windows))]
-    pub fn media_keys(&self, _woke: impl Fn() + Send + 'static) {}
 
     pub fn rematch(&self, track: Track, want: Option<String>) {
         let _ = self.tx.send(Cmd::Rematch(track, want));
@@ -5750,7 +5751,6 @@ fn keep_known(found: Vec<(String, Track)>) {
 }
 
 /// The player the keys drive, and how to wake the window after one.
-#[cfg(windows)]
 static HOTKEY_PLAYER: Mutex<Option<(PlayerHandle, Box<dyn Fn() + Send>)>> = Mutex::new(None);
 /// The thread holding the keys, to tell when Settings change.
 #[cfg(windows)]
@@ -5781,7 +5781,6 @@ pub fn set_panel(on: bool) {
 }
 
 /// Carries out a button from the media panel on the current player.
-#[cfg(windows)]
 pub fn drive(act: impl FnOnce(&PlayerHandle)) {
     if let Some((player, woke)) = HOTKEY_PLAYER.locked().as_ref() {
         act(player);

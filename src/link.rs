@@ -140,6 +140,7 @@ pub fn play(link: &str) {
 /// Tells Windows that `noobify://` links open this noobify, unless they already open
 /// one (the installed copy registers itself; a copy run from a folder only fills in
 /// when none has).
+#[cfg(windows)]
 pub fn register() {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegGetValueW, RegSetKeyValueW, RRF_RT_REG_SZ};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -160,6 +161,11 @@ pub fn register() {
     set(r"Software\Classes\noobify\DefaultIcon", None, &exe.display().to_string());
     set(r"Software\Classes\noobify\shell\open\command", None, &format!("\"{}\" --open \"%1\"", exe.display()));
 }
+
+/// (macOS, Linux: not yet. There the system is not told, and `noobify://` links are
+/// not opened by noobify.)
+#[cfg(not(windows))]
+pub fn register() {}
 
 #[cfg(test)]
 mod tests {

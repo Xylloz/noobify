@@ -107,6 +107,7 @@ pub(crate) fn id_of(path: &Path) -> Option<(String, u64)> {
 }
 
 /// The drive serial and id of the file (or folder) at `path`.
+#[cfg(windows)]
 fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx};
@@ -114,10 +115,22 @@ fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
     id_of_handle(&f, |h, info: &mut FILE_ID_INFO| unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) } != 0)
 }
 
+#[cfg(windows)]
 fn id_of_handle(f: &std::fs::File, ask: impl Fn(windows_sys::Win32::Foundation::HANDLE, &mut windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO) -> bool) -> Option<(u64, [u8; 16])> {
     use std::os::windows::io::AsRawHandle;
     let mut info = windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO::default();
     ask(f.as_raw_handle(), &mut info).then_some((info.VolumeSerialNumber, info.FileId.Identifier)).filter(|(_, id)| id.iter().any(|b| *b != 0))
+}
+
+/// The device and file number of the file (or folder) at `path` (macOS, Linux): what
+/// stays the same when it is renamed or moved within its drive.
+#[cfg(not(windows))]
+fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&m.ino().to_le_bytes());
+    Some((m.dev(), id)).filter(|(_, id)| id.iter().any(|b| *b != 0))
 }
 
 fn hex(id: &[u8; 16]) -> String {
@@ -135,6 +148,7 @@ pub(crate) fn note_id(e: &mut Entry, path: &Path) {
 /// Where Windows says the file with this id is now, on the drive with this serial
 /// (whatever letter it has today). `None` for one deleted, in the Recycle Bin, or on
 /// a drive that isn't here.
+#[cfg(windows)]
 fn by_file_id(volume: u64, id: &str) -> Option<PathBuf> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -181,6 +195,13 @@ fn by_file_id(volume: u64, id: &str) -> Option<PathBuf> {
         }
         return Some(path);
     }
+    None
+}
+
+/// (macOS, Linux: a file can't be asked for by its number, so one that moved is found
+/// by where it was last seen, its name and its size.)
+#[cfg(not(windows))]
+fn by_file_id(_volume: u64, _id: &str) -> Option<PathBuf> {
     None
 }
 
@@ -615,6 +636,7 @@ fn look_for(uri: &str, e: &Entry) -> Option<PathBuf> {
 
 /// Where Windows keeps this person's Music folder (it may have been moved to another
 /// drive, or into OneDrive).
+#[cfg(windows)]
 pub(crate) fn music_folder() -> Option<PathBuf> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders".encode_utf16().chain([0]).collect();
@@ -624,6 +646,35 @@ pub(crate) fn music_folder() -> Option<PathBuf> {
     let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) } == 0;
     let text = String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]);
     (ok && !text.is_empty()).then(|| PathBuf::from(text))
+}
+
+/// This person's Music folder (macOS, Linux): the one the desktop names as theirs
+/// (Linux: `XDG_MUSIC_DIR` in `user-dirs.dirs`, which may be translated or moved), or
+/// `Music` in their home folder. `None` when there is no such folder.
+#[cfg(not(windows))]
+pub(crate) fn music_folder() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").filter(|h| !h.is_empty())?);
+    let named = if cfg!(target_os = "macos") {
+        None
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME").filter(|c| !c.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+        std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|text| xdg_music_dir(&text, &home))
+    };
+    Some(named.unwrap_or_else(|| home.join("Music"))).filter(|dir| dir.is_dir())
+}
+
+/// The Music folder a `user-dirs.dirs` file names: its `XDG_MUSIC_DIR="…"` line, which
+/// is a full path or starts with `$HOME`. (One that names the home folder itself means
+/// "none", as the desktop writes it for a folder that was removed.)
+#[cfg(any(not(windows), test))]
+fn xdg_music_dir(text: &str, home: &Path) -> Option<PathBuf> {
+    let value = text.lines().filter_map(|l| l.trim().strip_prefix("XDG_MUSIC_DIR=")).next_back()?.trim().trim_matches('"');
+    let dir = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None if value.starts_with('/') => PathBuf::from(value),
+        None => return None,
+    };
+    (dir.components().ne(home.components())).then_some(dir)
 }
 
 /// Points the song at a file picked by hand, when it was moved somewhere not looked
@@ -692,6 +743,20 @@ fn forget_missing(uri: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Music folder Linux's desktop names: under the home folder or anywhere else,
+    /// the last line said; not one written as the home folder itself (a folder that was
+    /// removed), nor anything that isn't a full path.
+    #[test]
+    fn the_desktops_music_folder_is_read_from_user_dirs() {
+        let home = Path::new("/home/kim");
+        assert_eq!(xdg_music_dir("# comment\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_MUSIC_DIR=\"$HOME/Musik\"\n", home), Some(PathBuf::from("/home/kim/Musik")));
+        assert_eq!(xdg_music_dir("XDG_MUSIC_DIR=\"/mnt/big/music\"", home), Some(PathBuf::from("/mnt/big/music")));
+        assert_eq!(xdg_music_dir("XDG_MUSIC_DIR=\"$HOME/a\"\n  XDG_MUSIC_DIR=\"$HOME/b\"", home), Some(PathBuf::from("/home/kim/b")));
+        assert_eq!(xdg_music_dir("XDG_MUSIC_DIR=\"$HOME/\"", home), None);
+        assert_eq!(xdg_music_dir("XDG_MUSIC_DIR=\"Music\"", home), None);
+        assert_eq!(xdg_music_dir("XDG_VIDEOS_DIR=\"$HOME/Videos\"", home), None);
+    }
 
     /// A file dropped is read, known again when moved and renamed, and its edits and
     /// cover stay with it.
@@ -776,6 +841,8 @@ mod tests {
 
     /// Moved where no search looks: found by the id Windows keeps for it; and the rest
     /// of its folder, moved along with it, found in the new folder by that.
+    /// (Windows alone finds a file by its id, see `by_file_id`.)
+    #[cfg(windows)]
     #[test]
     fn moved_files_are_found_by_their_id_and_their_folder_follows() {
         let dir = std::env::temp_dir().join(format!("nb-local-id-test-{}", std::process::id()));

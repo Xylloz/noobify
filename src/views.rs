@@ -4273,8 +4273,13 @@ impl App {
             }
             LocalDo::Reveal => {
                 if let Some(file) = crate::local::path(&t.uri) {
-                    use std::os::windows::process::CommandExt;
-                    let _ = crate::procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())));
+                    #[cfg(windows)]
+                    let _ = {
+                        use std::os::windows::process::CommandExt;
+                        crate::procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())))
+                    };
+                    #[cfg(not(windows))]
+                    let _ = crate::procs::reveal(&file);
                 }
             }
             LocalDo::Cover | LocalDo::NoCover | LocalDo::Locate => {

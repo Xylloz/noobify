@@ -138,6 +138,7 @@ impl Combo {
     }
 
     /// The modifiers, as `RegisterHotKey` takes them (MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn mods(self) -> u32 {
         self.alt as u32 | (self.ctrl as u32) << 1 | (self.shift as u32) << 2
     }
@@ -220,6 +221,7 @@ pub fn vk_of(key: Key, physical: Option<Key>) -> Option<u16> {
 pub struct Global {
     pub act: Anywhere,
     pub default: Combo,
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub repeat: bool,
     pub what: &'static str,
 }

@@ -1,6 +1,8 @@
 //! Windows' media panel (System Media Transport Controls): the box with the cover,
 //! the song and play/skip buttons that Windows shows beside the volume flyout, in
 //! Quick Settings and on the lock screen, as it does for Spotify and browsers.
+//! On macOS it is Now Playing (Control Centre, the lock screen, the keyboard's media
+//! keys); on Linux, MPRIS, which the desktop's own media controls and keys go by.
 //!
 //! Joining it also changes how media keys reach noobify: Windows hands them to the
 //! player used last, so noobify no longer takes them from other players while it
@@ -9,7 +11,6 @@
 
 use crate::api::Track;
 
-#[cfg(windows)]
 pub struct Panel {
     /// None if Windows wouldn't give the media panel (the taskbar buttons still work).
     controls: Option<souvlaki::MediaControls>,
@@ -25,18 +26,24 @@ pub struct Panel {
     told: Option<(std::time::Instant, u32, bool)>,
 }
 
-#[cfg(windows)]
 impl Panel {
     /// The panel for noobify's window, and its taskbar preview buttons. None when
     /// Windows gives neither (or in a test run, which must not show up there).
     pub fn new(frame: &eframe::Frame) -> Option<Self> {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         // Test runs stay out of it, unless a test is of the panel itself (--panel).
         if crate::offscreen() && !crate::args::all().any(|a| a == "--panel") {
             return None;
         }
-        let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else { return None };
-        let config = souvlaki::PlatformConfig { display_name: "noobify", dbus_name: "noobify", hwnd: Some(handle.hwnd.get() as *mut std::ffi::c_void) };
+        // Windows' panel belongs to a window; macOS's and Linux's to the program.
+        #[cfg(windows)]
+        let hwnd = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else { return None };
+            Some(handle.hwnd.get() as *mut std::ffi::c_void)
+        };
+        #[cfg(not(windows))]
+        let hwnd = None;
+        let config = souvlaki::PlatformConfig { display_name: "noobify", dbus_name: "noobify", hwnd };
         let controls = souvlaki::MediaControls::new(config).ok();
         let thumbbar = crate::thumbbar::ThumbBar::new(frame);
         if controls.is_none() && thumbbar.is_none() {
@@ -99,7 +106,6 @@ impl Panel {
 }
 
 /// A button in the panel, a media key or a headset button.
-#[cfg(windows)]
 fn press(event: souvlaki::MediaControlEvent) {
     use souvlaki::{MediaControlEvent as E, SeekDirection};
     crate::player::drive(|player| {
@@ -120,16 +126,4 @@ fn press(event: souvlaki::MediaControlEvent) {
             _ => {}
         }
     });
-}
-
-#[cfg(not(windows))]
-pub struct Panel;
-
-#[cfg(not(windows))]
-impl Panel {
-    pub fn new(_frame: &eframe::Frame) -> Option<Self> {
-        None
-    }
-
-    pub fn sync(&mut self, _track: Option<&Track>, _playing: bool, _pos: u32) {}
 }

@@ -104,6 +104,7 @@ pub struct Machine {
 
 /// What Windows says of the connection (its "connectivity hint").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum Level {
     /// It can't tell, or doesn't say.
     Unknown,
@@ -606,6 +607,7 @@ fn probe() -> Probed {
 // ---- What Windows says.
 
 /// Windows said `level` (at the start, `first`).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_said(level: Level, first: bool) {
     crate::trace(&format!("net: Windows says {level:?}"));
     let e = with(|m| m.windows_says(level, first, now_ms()));
@@ -613,6 +615,7 @@ fn windows_said(level: Level, first: bool) {
 }
 
 /// Windows said the network changed, without saying how (older Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_changed() {
     with(|m| m.hint(now_ms()));
 }

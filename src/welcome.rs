@@ -25,6 +25,7 @@ const BACK: &str = "\u{f053}";
 const CHECK: &str = "\u{f00c}";
 const PLUS: &str = "\u{f067}";
 const MUSIC: &str = "\u{f001}";
+#[cfg(windows)]
 const USB: &str = "\u{f287}";
 const FOLDER: &str = "\u{f07b}";
 
