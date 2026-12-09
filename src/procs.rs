@@ -79,9 +79,59 @@ mod watch {
         }
     }
 
+    /// A helper the watcher was told of: its id, which is its group's as well, and when
+    /// it started (`None`: gone before it could be looked at).
+    pub(super) type Helper = (libc::pid_t, Option<u64>);
+
+    /// Takes down the helper `pid`, started at `at`, in place of whatever was known
+    /// under that id: each helper tells once, so the same id again is the id given to
+    /// a new helper, and the one known is long gone. (It was passed over as known
+    /// already, and the new one, with what it started, was never ended.)
+    pub(super) fn told(helpers: &mut Vec<Helper>, pid: libc::pid_t, at: Option<u64>) {
+        if pid <= 1 {
+            return;
+        }
+        match helpers.iter_mut().find(|(known, _)| *known == pid) {
+            Some(known) => known.1 = at,
+            None => helpers.push((pid, at)),
+        }
+    }
+
+    /// Whether anything is left of the group `pid`.
+    pub(super) fn group_left(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 asks whether it could be signalled, and signals nothing.
+        pid > 1 && unsafe { libc::kill(-pid, 0) } == 0
+    }
+
+    /// Whether the group of a helper started at `at` is still to be ended, given what
+    /// holds its id `now`: the helper itself, or no one. The helper may well have ended
+    /// before what it started (it was only while it ran that its group was ended, and
+    /// what it left running was left for good); and while anything of its group is
+    /// left, the system gives its id to no one else, so a group of that id whose id no
+    /// process has is still its group. Not when the id is another process's by now:
+    /// then the helper's group is gone, and a group of that id is the newcomer's.
+    ///
+    /// (What this can't tell: a newcomer given the id after the whole group ended,
+    /// that made a group of its own, started something in it and ended, all since the
+    /// watcher last forgot the groups that were gone, which it does each time it is
+    /// told of a helper. That takes the system going once round all its ids in between.)
+    pub(super) fn still_ours(at: Option<u64>, now: Option<u64>) -> bool {
+        now.is_none() || now == at
+    }
+
+    /// Ends every helper's group that is still its own (`still_ours`).
+    pub(super) fn end(helpers: &[Helper]) {
+        for &(pid, at) in helpers {
+            if pid > 1 && still_ours(at, started(pid)) {
+                // SAFETY: a group's id above 1, that of a helper noobify started.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+    }
+
     /// When the process `pid` started, as the system counts it: what tells it from a
     /// later process given the same id. `None` once it is gone.
-    fn started(pid: libc::pid_t) -> Option<u64> {
+    pub(super) fn started(pid: libc::pid_t) -> Option<u64> {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: the buffer is a `proc_bsdinfo`, of the size said.
@@ -100,8 +150,8 @@ mod watch {
     }
 
     /// The watcher itself: takes down each helper's id as it is told, and once the pipe
-    /// closes ends every one of them that is still the process it was, with its group.
-    /// Never returns.
+    /// closes ends the group of every one of them, whether or not the helper itself
+    /// still runs (see `still_ours`). Never returns.
     pub(super) fn keep(pipe: libc::c_int) -> ! {
         // SAFETY: this process is a copy that has only this one thread; it lets go of
         // everything the original had open but the pipe, and hears none of the signals
@@ -121,7 +171,7 @@ mod watch {
             }
             libc::chdir(c"/".as_ptr());
         }
-        let mut helpers: Vec<(libc::pid_t, u64)> = Vec::new();
+        let mut helpers: Vec<Helper> = Vec::new();
         let (mut buf, mut have) = ([0u8; 256], 0usize);
         loop {
             // SAFETY: read into what is left of a buffer of that size.
@@ -136,26 +186,17 @@ mod watch {
             let whole = have / 4 * 4;
             for id in buf[..whole].chunks_exact(4) {
                 let pid = libc::pid_t::from_ne_bytes([id[0], id[1], id[2], id[3]]);
-                if pid > 1
-                    && !helpers.iter().any(|(known, _)| *known == pid)
-                    && let Some(at) = started(pid)
-                {
-                    helpers.push((pid, at));
-                }
+                told(&mut helpers, pid, started(pid));
             }
             buf.copy_within(whole..have, 0);
             have -= whole;
-            // (Those that have ended are forgotten now and then.)
-            if helpers.len() > 64 {
-                helpers.retain(|(pid, at)| started(*pid) == Some(*at));
+            // (Those with nothing left of their group are forgotten each time: an id
+            // is only ever kept while its group is there to keep it from anyone else.)
+            if whole > 0 {
+                helpers.retain(|(pid, _)| group_left(*pid));
             }
         }
-        for (pid, at) in helpers {
-            if started(pid) == Some(at) {
-                // SAFETY: a group's id above 1, that of a helper noobify started.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-        }
+        end(&helpers);
         // SAFETY: ends this copy at once, running none of what the original would on
         // its way out.
         unsafe { libc::_exit(0) }
@@ -280,13 +321,29 @@ pub fn kill(child: &mut Child) {
     // so nothing more is started after the look at what it started.)
     //
     // macOS, Linux: the helper is the head of a group of its own (`grouped`), ended
-    // whole and at once. (Only while the helper has not been waited for: until then its
-    // id, and so its group's, can be no one else's.)
+    // whole and at once: also when the helper itself has ended and what it started has
+    // not (only a helper still running had its group ended, and one that ended first
+    // left the rest running). Its id is its own, and its group's no one else's, until
+    // it has been waited for; so it is looked at without waiting for it (`unwaited`),
+    // and only then asked through `child`: still running, or ended and collected by
+    // that very look (after which nothing of ours is left under the id). A `child`
+    // collected some time ago is neither, and its id, which may be another helper's by
+    // now, is left alone. (Between collecting it and ending its group the id is still
+    // kept from everyone else by whatever is left of the group; with nothing left,
+    // there is no group to end.)
     #[cfg(unix)]
-    if let Ok(None) = child.try_wait() {
+    {
         // (Never 0 or 1, which as a group would be our own, or everyone.)
         let pid = child.id() as libc::pid_t;
-        if pid > 1 {
+        let its_own = pid > 1
+            && unwaited(pid)
+            && match child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) => !unwaited(pid),
+                Err(_) => false,
+            };
+        if its_own {
+            // SAFETY: a group's id above 1, that of a helper noobify started.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
     }
@@ -312,6 +369,17 @@ pub fn kill(child: &mut Child) {
                 ended.push(pid);
             }
         }
+    }
+}
+
+/// Whether `pid` is a process this one started and has not waited for yet: running,
+/// or ended and not collected. Asked without collecting it.
+#[cfg(unix)]
+fn unwaited(pid: libc::pid_t) -> bool {
+    // SAFETY: `info` is the `siginfo_t` that `waitid` fills in, and nothing is read of it.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0
     }
 }
 
@@ -462,6 +530,92 @@ mod tests {
             let _ = pipe.read_to_end(&mut Vec::new());
             assert!(begun.elapsed() < Duration::from_secs(3), "the pipe stayed open {:?} (ended {wait} ms in)", begun.elapsed());
         }
+    }
+
+    // `sh` starts `sleep` and ends at once: `sleep` is left in its group, holding the pipe.
+    #[cfg(unix)]
+    fn leaving() -> Command {
+        quiet_cmd("sleep 30 & exit 0")
+    }
+
+    /// A helper that has ended, but not what it started: ending it still ends the rest
+    /// of its group. (It was only while the helper itself ran that its group was ended.)
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_helper_that_ended_first_ends_what_it_left_running() {
+        use std::io::Read;
+        let mut child = leaving().stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut pipe = child.stdout.take().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(unwaited(pid) && watch::group_left(pid), "ended, not collected, and something of its group is left");
+        kill(&mut child);
+        let begun = Instant::now();
+        let _ = pipe.read_to_end(&mut Vec::new());
+        assert!(begun.elapsed() < Duration::from_secs(3), "what it left running held the pipe {:?}", begun.elapsed());
+        // Collected by then: its id is no longer its own, and is not gone by again.
+        assert!(!unwaited(pid));
+        kill(&mut child);
+        // One collected before it is ever ended: nothing is signalled under its id.
+        let mut left = leaving().stdout(Stdio::piped()).spawn().unwrap();
+        let mut held = left.stdout.take().unwrap();
+        let _ = left.wait();
+        assert!(!unwaited(left.id() as libc::pid_t));
+        kill(&mut left);
+        assert!(watch::group_left(left.id() as libc::pid_t), "a helper waited for long ago is not ended by its id");
+        // (The watcher's way ends that one: see below.)
+        watch::end(&[(left.id() as libc::pid_t, None)]);
+        let _ = held.read_to_end(&mut Vec::new());
+    }
+
+    /// noobify gone, the watcher ends each helper's group though the helper itself has
+    /// long ended (and been collected), as long as its id is no one else's by now; and
+    /// an id told again is the new helper's, not passed over as known.
+    #[cfg(unix)]
+    #[test]
+    fn the_watcher_ends_what_a_helper_that_ended_first_left_running() {
+        use std::io::Read;
+        let mut child = leaving().stdout(Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut pipe = child.stdout.take().unwrap();
+        let mut helpers = Vec::new();
+        watch::told(&mut helpers, pid, watch::started(pid));
+        let _ = child.wait();
+        assert_eq!(watch::started(pid), None, "the helper itself is gone");
+        assert!(watch::group_left(pid), "what it started is not");
+        watch::end(&helpers);
+        let begun = Instant::now();
+        let _ = pipe.read_to_end(&mut Vec::new());
+        assert!(begun.elapsed() < Duration::from_secs(3), "what it left running outlived noobify by {:?}", begun.elapsed());
+        let gone = Instant::now();
+        while watch::group_left(pid) && gone.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!watch::group_left(pid));
+
+        // The helper itself, or no one, under its id: its group is ended. Another
+        // process under it: that one's group is never ended in its place.
+        assert!(watch::still_ours(Some(7), Some(7)) && watch::still_ours(Some(7), None) && watch::still_ours(None, None));
+        assert!(!watch::still_ours(Some(7), Some(8)) && !watch::still_ours(None, Some(8)));
+        // A helper still running stands in for the newcomer: known under its id as one
+        // started at another time (or never looked at), it is left running.
+        let mut other = holding().spawn().unwrap();
+        let id = other.id() as libc::pid_t;
+        let at = watch::started(id).expect("running");
+        watch::end(&[(id, Some(at + 1)), (id, None)]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(other.try_wait().unwrap().is_none() && watch::group_left(id), "another process's group was ended");
+        // (As the helper it is, it is ended.)
+        watch::end(&[(id, Some(at))]);
+        let _ = other.wait();
+        // An id told again takes the place of the one known under it, once.
+        let mut helpers = vec![(100, Some(5)), (200, Some(6))];
+        watch::told(&mut helpers, 100, Some(9));
+        watch::told(&mut helpers, 100, Some(9));
+        watch::told(&mut helpers, 300, None);
+        watch::told(&mut helpers, 1, Some(1));
+        watch::told(&mut helpers, 0, Some(1));
+        assert_eq!(helpers, [(100, Some(9)), (200, Some(6)), (300, None)]);
     }
 
     /// noobify gone without a word (its end of the pipe closes, as when it crashes or
