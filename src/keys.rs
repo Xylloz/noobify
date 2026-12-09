@@ -76,38 +76,58 @@ pub const PLAYBACK: &str = "Playback";
 pub const GOING: &str = "Getting around";
 pub const SIZE: &str = "Interface size";
 
+/// The modifier `Held::Ctrl` is, as shown: on a Mac it is Command (egui's `command`,
+/// which `pressed` matches), so its shortcuts are shown as "Cmd+K" there.
+pub const CTRL: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
+/// A `Held::Ctrl` shortcut's keys as shown, in a string known when built:
+/// `ctrl!("K")` is "Ctrl+K", and "Cmd+K" on a Mac.
+#[cfg(not(target_os = "macos"))]
+macro_rules! ctrl {
+    ($key:literal) => {
+        concat!("Ctrl+", $key)
+    };
+}
+#[cfg(target_os = "macos")]
+macro_rules! ctrl {
+    ($key:literal) => {
+        concat!("Cmd+", $key)
+    };
+}
+pub(crate) use ctrl;
+
 /// Every shortcut, in the order the sheet lists them.
 pub const ALL: [Shortcut; 27] = [
     s(Act::PlayPause, Key::Space, Held::Nothing, "Space", "Play or pause", PLAYBACK, false),
-    s(Act::Next, Key::ArrowRight, Held::Ctrl, "Ctrl+→", "Next song (or chapter)", PLAYBACK, false),
-    s(Act::Prev, Key::ArrowLeft, Held::Ctrl, "Ctrl+←", "Previous song (or chapter)", PLAYBACK, false),
+    s(Act::Next, Key::ArrowRight, Held::Ctrl, ctrl!("→"), "Next song (or chapter)", PLAYBACK, false),
+    s(Act::Prev, Key::ArrowLeft, Held::Ctrl, ctrl!("←"), "Previous song (or chapter)", PLAYBACK, false),
     s(Act::Ahead5, Key::ArrowRight, Held::Nothing, "→", "Forward 5 seconds", PLAYBACK, false),
     s(Act::Back5, Key::ArrowLeft, Held::Nothing, "←", "Back 5 seconds", PLAYBACK, false),
     s(Act::Louder, Key::ArrowUp, Held::Nothing, "↑", "Volume up", PLAYBACK, false),
     s(Act::Quieter, Key::ArrowDown, Held::Nothing, "↓", "Volume down", PLAYBACK, false),
     s(Act::Mute, Key::M, Held::Nothing, "M", "Mute or unmute", PLAYBACK, false),
-    s(Act::Shuffle, Key::S, Held::Ctrl, "Ctrl+S", "Shuffle, smart shuffle or off", PLAYBACK, false),
-    s(Act::Repeat, Key::R, Held::Ctrl, "Ctrl+R", "Repeat: off, all, this song", PLAYBACK, false),
+    s(Act::Shuffle, Key::S, Held::Ctrl, ctrl!("S"), "Shuffle, smart shuffle or off", PLAYBACK, false),
+    s(Act::Repeat, Key::R, Held::Ctrl, ctrl!("R"), "Repeat: off, all, this song", PLAYBACK, false),
     s(Act::Like, Key::L, Held::Nothing, "L", "Save the song, or unsave it", PLAYBACK, false),
     s(Act::Home, Key::H, Held::Nothing, "H", "Home", GOING, false),
     s(Act::Dig, Key::D, Held::Nothing, "D", "Dig", GOING, false),
     s(Act::NowPlaying, Key::N, Held::Nothing, "N", "Now Playing, and back", GOING, false),
     s(Act::Search, Key::Slash, Held::Nothing, "/", "Search", GOING, false),
-    s(Act::Search, Key::K, Held::Ctrl, "Ctrl+K", "Search", GOING, true),
+    s(Act::Search, Key::K, Held::Ctrl, ctrl!("K"), "Search", GOING, true),
     s(Act::Queue, Key::Q, Held::Nothing, "Q", "Show or hide the queue", GOING, false),
     s(Act::PageBack, Key::ArrowLeft, Held::Alt, "Alt+←", "Back (or the mouse's back button)", GOING, false),
     s(Act::PageForward, Key::ArrowRight, Held::Alt, "Alt+→", "Forward", GOING, false),
-    s(Act::Settings, Key::Comma, Held::Ctrl, "Ctrl+,", "Settings", GOING, true),
-    s(Act::Theme, Key::T, Held::Ctrl, "Ctrl+T", "Next theme", GOING, false),
-    s(Act::Shortcuts, Key::Slash, Held::Ctrl, "Ctrl+/", "These shortcuts", GOING, true),
+    s(Act::Settings, Key::Comma, Held::Ctrl, ctrl!(","), "Settings", GOING, true),
+    s(Act::Theme, Key::T, Held::Ctrl, ctrl!("T"), "Next theme", GOING, false),
+    s(Act::Shortcuts, Key::Slash, Held::Ctrl, ctrl!("/"), "These shortcuts", GOING, true),
     // The same as Ctrl+/, for whoever reaches for "?" as in many apps.
     s(Act::Shortcuts, Key::Questionmark, Held::Shift, "?", "These shortcuts", GOING, false),
     // As in a browser: Ctrl with = (where + is, unshifted), -, and 0. The number pad's
     // + and - too. (Interface size in Settings; see `scale`.)
-    s(Act::Bigger, Key::Equals, Held::Ctrl, "Ctrl+=", "Everything larger", SIZE, true),
-    s(Act::Bigger, Key::Plus, Held::Ctrl, "Ctrl++", "Everything larger", SIZE, true),
-    s(Act::Smaller, Key::Minus, Held::Ctrl, "Ctrl+-", "Everything smaller", SIZE, true),
-    s(Act::NormalSize, Key::Num0, Held::Ctrl, "Ctrl+0", "The usual size", SIZE, true),
+    s(Act::Bigger, Key::Equals, Held::Ctrl, ctrl!("="), "Everything larger", SIZE, true),
+    s(Act::Bigger, Key::Plus, Held::Ctrl, ctrl!("+"), "Everything larger", SIZE, true),
+    s(Act::Smaller, Key::Minus, Held::Ctrl, ctrl!("-"), "Everything smaller", SIZE, true),
+    s(Act::NormalSize, Key::Num0, Held::Ctrl, ctrl!("0"), "The usual size", SIZE, true),
 ];
 
 pub const ANYWHERE: &str = "Anywhere on your PC";
@@ -449,6 +469,25 @@ mod tests {
         assert_eq!(press(Key::Num0, egui::Modifiers::COMMAND), [Act::NormalSize]);
         // Without Ctrl they are only keys.
         assert!(press(Key::Minus, egui::Modifiers::NONE).is_empty());
+    }
+
+    /// Each shortcut is shown with the modifier that works it: Command on a Mac, where
+    /// `pressed` takes egui's `command` for `Held::Ctrl`, and Ctrl elsewhere.
+    #[test]
+    fn shortcuts_are_shown_with_the_modifier_that_works_them() {
+        assert_eq!(CTRL, if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
+        assert_eq!(ctrl!("K"), format!("{CTRL}+K"));
+        let other = if cfg!(target_os = "macos") { "Ctrl+" } else { "Cmd+" };
+        for s in &ALL {
+            assert_eq!(s.held == Held::Ctrl, s.keys.starts_with(&format!("{CTRL}+")), "{}", s.keys);
+            assert!(!s.keys.contains(other), "{}", s.keys);
+            // (As pressed: the modifier shown is the one that does it.)
+            if s.held == Held::Ctrl {
+                assert!(press(s.key, egui::Modifiers::COMMAND).contains(&s.act), "{}", s.keys);
+            }
+        }
+        assert_eq!(keys(Act::Search), "/");
+        assert_eq!(keys(Act::Settings), format!("{CTRL}+,"));
     }
 
     #[test]

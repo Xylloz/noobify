@@ -32,6 +32,52 @@ fn say(why: Option<&'static str>) {
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Which press of a shortcut that goes on while held is down now (macOS, where the
+/// system says a key went down once and noobify does the repeating): each press has a
+/// number no other press ever has, so the repeating a press began ends with that
+/// press, and never takes a later press of the same key for its own.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+struct Presses {
+    /// Every press so far.
+    count: AtomicU64,
+    /// The press down now, as `press` gave it: its number above the key's 32 bits. 0: none.
+    down: AtomicU64,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl Presses {
+    const fn new() -> Self {
+        Self { count: AtomicU64::new(0), down: AtomicU64::new(0) }
+    }
+
+    /// `key` went down: this press, for `held` to be asked about. Never 0.
+    fn press(&self, key: u32) -> u64 {
+        let press = (self.count.fetch_add(1, Ordering::Relaxed) + 1) << 32 | key as u64;
+        self.down.store(press, Ordering::Relaxed);
+        press
+    }
+
+    /// `key` came up: its press is over, if it is the one down. (Another key's coming
+    /// up ends nothing.)
+    fn release(&self, key: u32) {
+        let down = self.down.load(Ordering::Relaxed);
+        if down != 0 && down as u32 == key {
+            // (Another press since is not this one's to end.)
+            let _ = self.down.compare_exchange(down, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    /// No key is down any more (the keys are being taken again).
+    fn clear(&self) {
+        self.down.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether `press` is still the one down.
+    fn held(&self, press: u64) -> bool {
+        self.down.load(Ordering::Relaxed) == press
+    }
+}
+
 /// Starts holding the keys (once), as Settings say.
 pub fn start() {
     if !STARTED.swap(true, Ordering::Relaxed) {
@@ -172,8 +218,8 @@ mod os {
     /// touched on the main thread.
     static HELD: Mutex<Vec<(usize, Anywhere, bool)>> = Mutex::new(Vec::new());
     static INSTALLED: AtomicBool = AtomicBool::new(false);
-    /// The shortcut being held down that goes on while held (its id), or 0.
-    static DOWN: AtomicU64 = AtomicU64::new(0);
+    /// The shortcut being held down that goes on while held, by its press.
+    static DOWN: Presses = Presses::new();
 
     extern "C" fn heard(_next: *mut c_void, event: *mut c_void, _user: *mut c_void) -> i32 {
         let mut id = EventHotKeyID::default();
@@ -187,18 +233,17 @@ mod os {
         let found = HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate().find(|(n, _)| *n as u32 + 1 == id.id).map(|(_, held)| (held.1, held.2));
         let Some((act, repeat)) = found else { return 0 };
         if kind == RELEASED {
-            DOWN.store(0, Ordering::Relaxed);
+            DOWN.release(id.id);
         } else if kind == PRESSED {
             crate::player::anywhere_pressed(act);
             if repeat {
                 // Carbon says a key went down once: held, it goes on from here.
-                let (mine, round) = (id.id as u64, ROUND.load(Ordering::Relaxed));
-                DOWN.store(mine, Ordering::Relaxed);
+                let (mine, round) = (DOWN.press(id.id), ROUND.load(Ordering::Relaxed));
                 crate::pool::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(400));
                     // (Never for longer than a hand holds a key: a release can be missed.)
                     for _ in 0..150 {
-                        if DOWN.load(Ordering::Relaxed) != mine || ROUND.load(Ordering::Relaxed) != round {
+                        if !DOWN.held(mine) || ROUND.load(Ordering::Relaxed) != round {
                             return;
                         }
                         crate::player::anywhere_pressed(act);
@@ -211,7 +256,7 @@ mod os {
     }
 
     extern "C" fn take(_: *mut c_void) {
-        DOWN.store(0, Ordering::Relaxed);
+        DOWN.clear();
         // SAFETY: on the main thread (see `retake`), where the app's events are handled;
         // every pointer handed to Carbon outlives the call it is handed to.
         unsafe {
@@ -404,6 +449,53 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A volume key tapped twice: the repeating the first tap began (it waits 400 ms
+    /// before it goes on) must not take the second tap for its own, though both are
+    /// the same key. Told apart by the key alone, two taps made three presses and a
+    /// tap then a hold twice the presses of a hold.
+    #[test]
+    fn the_repeating_of_a_press_ends_with_that_press() {
+        let down = Presses::new();
+        let first = down.press(4);
+        assert!(first != 0 && down.held(first));
+        down.release(4);
+        assert!(!down.held(first));
+        // The same key again, before the first tap's repeating has looked.
+        let second = down.press(4);
+        assert_ne!(first, second);
+        assert!(!down.held(first), "the first tap's repeating goes on with the second");
+        assert!(down.held(second));
+        down.release(4);
+        assert!(!down.held(first) && !down.held(second));
+        // Nothing down: a key coming up changes nothing.
+        down.release(4);
+        down.release(0);
+        assert_eq!(down.down.load(Ordering::Relaxed), 0);
+        assert!(down.press(4) > second);
+    }
+
+    /// Only the key held ends its own repeating by coming up: another shortcut's key
+    /// let go of meanwhile does not.
+    #[test]
+    fn another_key_coming_up_ends_no_repeating() {
+        let down = Presses::new();
+        let louder = down.press(4);
+        down.release(1);
+        assert!(down.held(louder), "another key's release ended the repeating");
+        // Quieter pressed while louder is still down: the later press is the one held,
+        // and louder's coming up leaves it be.
+        let quieter = down.press(5);
+        assert!(!down.held(louder) && down.held(quieter));
+        down.release(4);
+        assert!(down.held(quieter));
+        down.release(5);
+        assert!(!down.held(quieter));
+        // The keys taken again: nothing is down.
+        let again = down.press(5);
+        down.clear();
+        assert!(!down.held(again));
+    }
 
     /// Every key a shortcut may be on (`keys::vk_of`) has its key on X11 and on a Mac,
     /// the defaults among them, and no two share one.

@@ -570,7 +570,7 @@ static ROWS: [Entry; 54] = [
     e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline"),
     e(Row::Wallpaper, Tab::Appearance, "Wallpaper", "Your Wallpaper Engine video behind noobify: still or moving, with or without the beat.", "background pulse music"),
     e(Row::Font, Tab::Appearance, "Font", "", "typeface text segoe jetbrains cascadia bahnschrift"),
-    e(Row::Size, Tab::Appearance, "Interface size", "Text, buttons and covers, larger together. Ctrl+= and Ctrl+- too.", "zoom scale dpi bigger smaller ui"),
+    e(Row::Size, Tab::Appearance, "Interface size", concat!("Text, buttons and covers, larger together. ", keys::ctrl!("="), " and ", keys::ctrl!("-"), " too."), "zoom scale dpi bigger smaller ui"),
     e(Row::VizStyle, Tab::Appearance, "Visualizer", "The animation behind the cover on Now Playing.", "visualiser style look stage aurora classic preview"),
     e(Row::VizAcross, Tab::Appearance, "Visualizer across the app", "Carries Now Playing's visualizer behind every page while a song plays.", "visualiser background everywhere"),
     e(Row::VizBar, Tab::Appearance, "Player bar visualizer", "The spectrum behind the player bar.", "visualiser wave bars"),
@@ -598,7 +598,7 @@ static ROWS: [Entry; 54] = [
     e(Row::LastFm, Tab::Connections, "Last.fm", "Sends the songs you play to your Last.fm profile.", "lastfm scrobble scrobbling api key keys shared secret"),
     e(Row::MediaKeys, Tab::Shortcuts, "Hardware media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", "pause next previous"),
     e(Row::Global, Tab::Shortcuts, "Global shortcuts", "Play, skip and set the volume from any app or game.", "hotkey hotkeys keybind keybinds keybinding rebind keys work from anywhere customize customise"),
-    e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", "Every key noobify knows. Ctrl+/ from anywhere.", "keyboard hotkey cheat sheet help list"),
+    e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", concat!("Every key noobify knows. ", keys::ctrl!("/"), " from anywhere."), "keyboard hotkey cheat sheet help list"),
     e(Row::Version, Tab::Updates, "noobify", "Check for updates, see what's new, or take the tour again.", "version update about changelog release notes whats new replay"),
     e(Row::UpdateAuto, Tab::Updates, "Update automatically", "Downloads new versions by itself, ready for your next restart.", "auto automatic"),
     e(Row::Feedback, Tab::Updates, "Send feedback", "Report a bug, request a feature or share feedback. Straight to the developer, zero tracking.", "bug report issue problem feature request idea suggestion contact developer help support"),
@@ -1284,7 +1284,7 @@ impl App {
         let search_w = (column * 0.55).clamp(150.0, 300.0).min(right - left);
         let pill = egui::Rect::from_min_max(pos2(right - search_w, head.top()), pos2(right, head.bottom()));
         let mut find = ui.new_child(egui::UiBuilder::new().id_salt("settings search").max_rect(pill).layout(Layout::left_to_right(Align::Center)));
-        crate::views::search_field_as(&mut find, &mut self.settings.query, "Search settings (Ctrl+F)", search_w, Some(search));
+        crate::views::search_field_as(&mut find, &mut self.settings.query, concat!("Search settings (", keys::ctrl!("F"), ")"), search_w, Some(search));
         let named = egui::Rect::from_min_max(head.min, pos2((pill.left() - 12.0).max(head.left()), head.bottom()));
         let mut top = ui.new_child(egui::UiBuilder::new().id_salt("settings head").max_rect(named).layout(Layout::left_to_right(Align::Center)));
         top.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
@@ -1627,7 +1627,7 @@ impl App {
             let names = theme::LISTED.map(|t| theme::theme(t).name);
             let now = theme::LISTED.iter().position(|t| *t == cfg.theme).unwrap_or(0);
             // (The shortcut, and whose city Skyline's is, are said on hover.)
-            let tip = |at: usize| if names[at] == "Skyline" { "Skyline's city is by catzz.work. Ctrl+T for the next theme.".to_owned() } else { "Ctrl+T for the next theme.".to_owned() };
+            let tip = |at: usize| if names[at] == "Skyline" { concat!("Skyline's city is by catzz.work. ", keys::ctrl!("T"), " for the next theme.").to_owned() } else { concat!(keys::ctrl!("T"), " for the next theme.").to_owned() };
             row_wide(ui, entry(Row::Theme).title, &hint, |ui| theme_picked = choice_tips(ui, &names, now, tip));
             if let Some(at) = theme_picked {
                 self.set_theme(ctx, theme::LISTED[at]);

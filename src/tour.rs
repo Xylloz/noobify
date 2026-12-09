@@ -412,7 +412,7 @@ impl App {
                 } else {
                     say(ui, &format!("From any app: {} plays or pauses, {} and {} skip back and on, {} and {} turn noobify down and up. Change them in Settings, under Shortcuts.", key(PlayPause), key(Prev), key(Next), key(Quieter), key(Louder)));
                 }
-                say(ui, "Ctrl+S twice turns on smart shuffle: your list shuffled, with songs like it mixed in. Ctrl+/ shows every shortcut.");
+                say(ui, concat!(crate::keys::ctrl!("S"), " twice turns on smart shuffle: your list shuffled, with songs like it mixed in. ", crate::keys::ctrl!("/"), " shows every shortcut."));
             }
             _ => {
                 match coming {
