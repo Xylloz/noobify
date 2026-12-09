@@ -2176,13 +2176,37 @@ impl App {
                                     && let Some(pending) = self.pending_export.as_ref().filter(|p| p.matches(&page_key, page_title))
                                 {
                                     let track_len = self.page.tracks.len();
-                                    let (dir_exists, existing) = match self.pending_export_seen {
-                                        Some((v, n, ok, ex)) if v == visit && n == track_len => (ok, ex),
-                                        _ => {
-                                            let ok = pending.target_dir.is_dir();
-                                            let ex = if ok { crate::export::count_existing_tracks(&pending.target_dir, &self.page.tracks, pending.format) } else { 0 };
-                                            self.pending_export_seen = Some((visit, track_len, ok, ex));
-                                            (ok, ex)
+                                    let cached = self.pending_export_seen.as_ref().and_then(|(v, n, dir, fmt, ok, ex)| {
+                                        (*v == visit && *n == track_len && *dir == pending.target_dir && *fmt == pending.format).then_some((*ok, *ex))
+                                    });
+                                    let (dir_exists, existing) = match cached {
+                                        Some(res) => res,
+                                        None => {
+                                            let in_flight = self.pending_export_checking.as_ref().is_some_and(|(v, n, dir, fmt)| {
+                                                *v == visit && *n == track_len && *dir == pending.target_dir && *fmt == pending.format
+                                            });
+                                            if !in_flight {
+                                                let target_dir = pending.target_dir.clone();
+                                                let format = pending.format;
+                                                self.pending_export_checking = Some((visit, track_len, target_dir.clone(), format));
+                                                let tracks = self.page.tracks.clone();
+                                                let tx = self.tx.clone();
+                                                let wake = ui.ctx().clone();
+                                                crate::pool::spawn(move || {
+                                                    let dir_exists = target_dir.is_dir();
+                                                    let existing = if dir_exists { crate::export::count_existing_tracks(&target_dir, &tracks, format) } else { 0 };
+                                                    let _ = tx.send(crate::Msg::PendingExportCount {
+                                                        visit,
+                                                        tracks_len: track_len,
+                                                        target_dir,
+                                                        format,
+                                                        dir_exists,
+                                                        existing,
+                                                    });
+                                                    wake.request_repaint();
+                                                });
+                                            }
+                                            (false, 0)
                                         }
                                     };
                                     if dir_exists {

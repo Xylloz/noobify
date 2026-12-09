@@ -432,6 +432,15 @@ enum Msg {
     ExportPickCancelled(String),
     /// A portable playlist folder export finished (or was cancelled).
     ExportDone(export::ExportSummary, Vec<Track>),
+    /// Background count of already-exported tracks for `pending_export` on a page visit.
+    PendingExportCount {
+        visit: u64,
+        tracks_len: usize,
+        target_dir: std::path::PathBuf,
+        format: export::Format,
+        dir_exists: bool,
+        existing: usize,
+    },
     /// Dropped playlist folders / `.m3u8` / `noobify-playlist.json` files finished reading.
     ImportedPlaylists(Vec<Result<export::ImportedPlaylist, String>>),
     /// A music library from elsewhere was imported (see `importers`): how it went.
@@ -702,9 +711,11 @@ struct App {
     export_notice: Option<ExportNotice>,
     /// Persisted unfinished playlist folder export (for 1-click "Continue export").
     pending_export: Option<export::PendingExport>,
-    /// Cached `(visit, track_count, dir_exists, existing_count)` for `pending_export` on the
-    /// current page so we never scan disk every frame.
-    pending_export_seen: Option<(u64, usize, bool, usize)>,
+    /// Cached `(visit, track_count, target_dir, format, dir_exists, existing_count)` for
+    /// `pending_export` computed off the UI thread so we never stat disk on the UI thread.
+    pending_export_seen: Option<(u64, usize, std::path::PathBuf, export::Format, bool, usize)>,
+    /// In-flight background check key `(visit, track_count, target_dir, format)` for `pending_export`.
+    pending_export_checking: Option<(u64, usize, std::path::PathBuf, export::Format)>,
     /// The page's songs that couldn't be downloaded are listed, with why (its
     /// Download button opens it).
     download_fails: bool,
@@ -2746,6 +2757,7 @@ impl App {
             export_notice: None,
             pending_export: export::load_pending(),
             pending_export_seen: None,
+            pending_export_checking: None,
             download_fails: false,
             searching_more: None,
             save_to: None,
@@ -3763,10 +3775,10 @@ impl App {
                 };
                 match nav {
                     Nav::Shelf(_) | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
-                    Nav::Radio(c) => {
+                    Nav::Radio(mut c) => {
+                        c.sub = jump::strip_kind_prefix(Kind::Radio, &c.sub).to_owned();
                         let seed = radio::seed_of(&c);
-                        let radio_sub = jump::strip_kind_prefix(Kind::Radio, &c.sub);
-                        let sub = if radio_sub.is_empty() { String::new() } else { format!("Songs like {radio_sub}") };
+                        let sub = if c.sub.is_empty() { String::new() } else { format!("Songs like {}", c.sub) };
                         let page = Page { label: "radio", title: c.name.clone(), sub, art: c.art.clone(), ..Default::default() };
                         send(Msg::Page(id, page));
                         // Spotify's own station is one more source, for its own songs and
@@ -5420,17 +5432,17 @@ impl App {
     }
 
     /// Resumes an unfinished playlist folder export directly into `target_dir` without
-    /// opening the OS folder picker (using `resolve_target_dir` so it never nests).
+    /// opening the OS folder picker or re-running `resolve_target_dir` (so even a renamed
+    /// playlist resumes in-place without nesting).
     fn start_export_folder_direct(&mut self, ctx: &egui::Context, playlist_key: String, title: String, tracks: Vec<Track>, target_dir: std::path::PathBuf, format: export::Format) {
         if self.export_picking || self.export_job.is_some() {
             self.toast = Some((Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
             return;
         }
-        let resolved = export::resolve_target_dir(&target_dir, &title);
         let pending = export::PendingExport {
             playlist_key,
             playlist_name: title.clone(),
-            target_dir: resolved.clone(),
+            target_dir: target_dir.clone(),
             format,
         };
         export::save_pending(&pending);
@@ -5446,6 +5458,7 @@ impl App {
         }));
         self.pending_export = Some(pending);
         self.pending_export_seen = None;
+        self.pending_export_checking = None;
         self.export_job = Some(ExportJob {
             title: title.clone(),
             cancel: cancel.clone(),
@@ -5455,7 +5468,7 @@ impl App {
         crate::pool::spawn(move || {
             let progress_cb = progress.clone();
             let wake = ctx.clone();
-            let summary = export::export_playlist(&title, &tracks, &resolved, format, cancel, move |p| {
+            let summary = export::export_playlist_to_dir(&title, &tracks, &target_dir, format, cancel, move |p| {
                 if let Ok(mut guard) = progress_cb.lock() {
                     *guard = p;
                 }
@@ -6007,6 +6020,7 @@ impl App {
                     self.export_picking = false;
                     self.pending_export = Some(pending);
                     self.pending_export_seen = None;
+                    self.pending_export_checking = None;
                     self.export_job = Some(ExportJob { title, cancel, progress });
                 }
                 Msg::ExportPickCancelled(said) => {
@@ -6017,6 +6031,7 @@ impl App {
                     self.export_picking = false;
                     self.export_job = None;
                     self.pending_export_seen = None;
+                    self.pending_export_checking = None;
                     let playlist_key = self.pending_export.as_ref().map(|p| p.playlist_key.clone()).unwrap_or_default();
                     if !summary.cancelled && summary.failed.is_empty() {
                         export::clear_pending();
@@ -6033,6 +6048,12 @@ impl App {
                         title: summary.playlist_name,
                         tracks,
                     });
+                }
+                Msg::PendingExportCount { visit, tracks_len, target_dir, format, dir_exists, existing } => {
+                    if self.pending_export_checking.as_ref().is_some_and(|k| k.0 == visit && k.1 == tracks_len && k.2 == target_dir && k.3 == format) {
+                        self.pending_export_checking = None;
+                    }
+                    self.pending_export_seen = Some((visit, tracks_len, target_dir, format, dir_exists, existing));
                 }
                 Msg::ImportedPlaylists(results) => self.imported_playlists(ctx, results),
                 Msg::LibraryImported(said) => {

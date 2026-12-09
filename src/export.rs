@@ -116,16 +116,51 @@ fn export_dir_of(cfg: &crate::config::Config) -> PathBuf {
     crate::youtube::exports_of(cfg)
 }
 
+/// Whether a filename starts with a numbered export track prefix like `"01 - "` or `"100 - "`.
+fn has_numbered_track_prefix(name: &str) -> bool {
+    let digits = name.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits >= 2 && name[digits..].starts_with(" - ")
+}
+
+/// Whether `dir` looks like a playlist export folder (or an empty folder ready for one),
+/// rather than a populated general directory like `C:\Users\x\Music`.
+fn looks_like_export_dir(dir: &Path) -> bool {
+    if dir.join(MANIFEST_FILE).is_file() || dir.join(M3U8_FILE).is_file() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut empty = true;
+    for entry in entries.flatten() {
+        empty = false;
+        if entry.file_type().is_ok_and(|t| t.is_file())
+            && entry.file_name().to_str().is_some_and(has_numbered_track_prefix)
+        {
+            return true;
+        }
+    }
+    empty
+}
+
 /// Resolves the actual export target directory for `playlist_name` given `chosen_dir`.
 ///
 /// Prevents folder-in-folder nesting (`.../rip/rip/`) when the user re-picks an existing
-/// playlist export folder instead of its parent: if `chosen_dir`'s leaf name matches the
-/// sanitized playlist folder name (ASCII case-insensitive), OR `chosen_dir` already
-/// contains a `noobify-playlist.json` manifest for this playlist, `chosen_dir` itself is
-/// returned; otherwise `chosen_dir.join(sanitize_folder_name(playlist_name))`.
+/// playlist export folder instead of its parent:
+/// - If `chosen_dir` already contains a `noobify-playlist.json` manifest matching
+///   `playlist_name` (ignoring ASCII case or sanitized folder name), `chosen_dir` itself
+///   is returned.
+/// - If `chosen_dir`'s leaf name matches the sanitized playlist folder name (ASCII
+///   case-insensitive) AND `chosen_dir` looks like an export folder (has a manifest,
+///   `playlist.m3u8`, at least one `^\d{2,} - ` numbered file, or is empty), `chosen_dir`
+///   itself is returned. Populated general folders like `C:\Users\x\Music` for a playlist
+///   named `"Music"` still nest into `Music/Music/` so unrelated library files are untouched.
+/// - Otherwise `chosen_dir.join(sanitize_folder_name(playlist_name))`.
 pub fn resolve_target_dir(chosen_dir: &Path, playlist_name: &str) -> PathBuf {
     let folder_name = sanitize_folder_name(playlist_name);
-    if chosen_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(&folder_name)) {
+    if chosen_dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(&folder_name))
+        && looks_like_export_dir(chosen_dir)
+    {
         return chosen_dir.to_path_buf();
     }
     let manifest_path = chosen_dir.join(MANIFEST_FILE);
@@ -213,8 +248,11 @@ pub fn clear_pending() {
 
 /// Counts how many tracks from `tracks` already have a non-empty exported audio file in
 /// `target_dir` for `format` (ignoring 0-byte files and `.part` leftovers).
+///
+/// Uses `local::quick` rather than `local::path` so missing or moved local files never
+/// trigger folder walks or DB writes during background resume checks.
 pub fn count_existing_tracks(target_dir: &Path, tracks: &[Track], format: Format) -> usize {
-    count_existing_tracks_with(target_dir, tracks, format, |uri| crate::local::path(uri))
+    count_existing_tracks_with(target_dir, tracks, format, |uri| crate::local::quick(uri))
 }
 
 fn count_existing_tracks_with(target_dir: &Path, tracks: &[Track], format: Format, resolve_local: impl Fn(&str) -> Option<PathBuf>) -> usize {
@@ -1210,6 +1248,30 @@ pub fn export_playlist(
     )
 }
 
+/// Exports `tracks` directly into `target_dir` without running `resolve_target_dir`,
+/// used by 1-click "Continue export" so even a renamed playlist resumes in-place.
+pub fn export_playlist_to_dir(
+    playlist_name: &str,
+    tracks: &[Track],
+    target_dir: &Path,
+    format: Format,
+    cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+) -> ExportSummary {
+    export_playlist_inner(
+        playlist_name,
+        tracks,
+        target_dir,
+        true,
+        format,
+        cancel,
+        on_progress,
+        |uri| crate::local::path(uri),
+        fetch_bank_audio,
+        transcode_with_ffmpeg,
+    )
+}
+
 /// Internal testable export pipeline with injectable local-path, bank-fetch, and transcode
 /// steps so unit tests can exercise real file copying, resumable skip, manifests, and
 /// cancellation with zero live network or external processes.
@@ -1220,12 +1282,28 @@ fn export_playlist_with(
     chosen_dir: &Path,
     format: Format,
     cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+    resolve_local: impl Fn(&str) -> Option<PathBuf>,
+    fetch_remote: impl FnMut(&Track, &AtomicBool, &mut dyn FnMut(String)) -> Result<PathBuf, Result<String, ()>>,
+    transcode: impl FnMut(&Path, &Path, Format, &Track, usize, usize, &AtomicBool) -> Result<(), TranscodeErr>,
+) -> ExportSummary {
+    export_playlist_inner(playlist_name, tracks, chosen_dir, false, format, cancel, on_progress, resolve_local, fetch_remote, transcode)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_playlist_inner(
+    playlist_name: &str,
+    tracks: &[Track],
+    chosen_dir: &Path,
+    direct_target: bool,
+    format: Format,
+    cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
     resolve_local: impl Fn(&str) -> Option<PathBuf>,
     mut fetch_remote: impl FnMut(&Track, &AtomicBool, &mut dyn FnMut(String)) -> Result<PathBuf, Result<String, ()>>,
     mut transcode: impl FnMut(&Path, &Path, Format, &Track, usize, usize, &AtomicBool) -> Result<(), TranscodeErr>,
 ) -> ExportSummary {
-    let target_dir = resolve_target_dir(chosen_dir, playlist_name);
+    let target_dir = if direct_target { chosen_dir.to_path_buf() } else { resolve_target_dir(chosen_dir, playlist_name) };
     let mut summary = ExportSummary {
         playlist_name: playlist_name.to_owned(),
         target_dir: target_dir.clone(),
@@ -2146,7 +2224,7 @@ mod tests {
 
         let mut map = HashMap::new();
         let mut tracks = Vec::new();
-        for i in 1..=3u32 {
+        for i in 1..=3u8 {
             let p = src.join(format!("t{i}.wav"));
             std::fs::write(&p, tiny_wav(40 + i)).unwrap();
             let uri = format!("local:00000000000000e{i}");
@@ -2247,6 +2325,91 @@ mod tests {
         assert_eq!(count_existing_tracks_with(&target, &tracks, Format::Mp3, |u| local_map.get(u).cloned()), 2);
         assert_eq!(count_existing_tracks_with(&target, &tracks, Format::Wav, |u| local_map.get(u).cloned()), 2);
         assert_eq!(count_existing_tracks_with(&target, &tracks, Format::Original, |u| local_map.get(u).cloned()), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_target_dir_guards_populated_general_folders() {
+        let dir = temp_dir("general-folder-guard");
+
+        // Populated general folder (e.g. C:\Users\x\Music) with unrelated files must nest Music/Music/.
+        let music_general = dir.join("a").join("Music");
+        std::fs::create_dir_all(music_general.join("Albums")).unwrap();
+        std::fs::write(music_general.join("random.mp3"), b"audio").unwrap();
+        assert_eq!(resolve_target_dir(&music_general, "Music"), music_general.join("Music"));
+
+        // Folder with a numbered export track (^\d{2,} - ) reuses Music/ directly.
+        let music_numbered = dir.join("b").join("Music");
+        std::fs::create_dir_all(&music_numbered).unwrap();
+        std::fs::write(music_numbered.join("01 - Artist - Song.mp3"), b"audio").unwrap();
+        assert_eq!(resolve_target_dir(&music_numbered, "Music"), music_numbered);
+
+        // Folder with playlist.m3u8 reuses Music/ directly.
+        let music_m3u8 = dir.join("c").join("Music");
+        std::fs::create_dir_all(&music_m3u8).unwrap();
+        std::fs::write(music_m3u8.join(M3U8_FILE), b"#EXTM3U\n").unwrap();
+        assert_eq!(resolve_target_dir(&music_m3u8, "Music"), music_m3u8);
+
+        // Empty folder named Music reuses Music/ directly.
+        let music_empty = dir.join("d").join("Music");
+        std::fs::create_dir_all(&music_empty).unwrap();
+        assert_eq!(resolve_target_dir(&music_empty, "Music"), music_empty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_target_resumes_renamed_playlist_without_nesting() {
+        let dir = temp_dir("direct-resume-renamed");
+        let src = dir.join("src");
+        let out = dir.join("Exports");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let mut map = HashMap::new();
+        let mut tracks = Vec::new();
+        for i in 1..=3u8 {
+            let p = src.join(format!("t{i}.wav"));
+            std::fs::write(&p, tiny_wav(50 + i)).unwrap();
+            let uri = format!("local:00000000000000c{i}");
+            map.insert(uri.clone(), p);
+            tracks.push(Track { uri, name: format!("Track {i}"), artists: "Dev".into(), duration_ms: 120_000, ..Default::default() });
+        }
+
+        // First export under original name "rip" -> Exports/rip
+        let first = export_playlist_with(
+            "rip",
+            &tracks,
+            &out,
+            Format::Mp3,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |uri| map.get(uri).cloned(),
+            |_, _, _| unreachable!(),
+            |_, _, _, _, _, _, _| unreachable!(),
+        );
+        assert_eq!(first.target_dir, out.join("rip"));
+        assert_eq!(first.exported, 3);
+
+        // Playlist was renamed to "rip v2"; Continue export resumes directly into Exports/rip with zero nesting.
+        let resumed = export_playlist_inner(
+            "rip v2",
+            &tracks,
+            &first.target_dir,
+            true,
+            Format::Mp3,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |uri| map.get(uri).cloned(),
+            |_, _, _| unreachable!(),
+            |_, _, _, _, _, _, _| unreachable!(),
+        );
+        assert_eq!(resumed.target_dir, out.join("rip"));
+        assert_eq!(resumed.skipped, 3);
+        assert_eq!(resumed.exported, 0);
+        assert!(resumed.failed.is_empty());
+        assert!(!out.join("rip").join("rip v2").exists(), "renamed direct resume must never nest rip/rip v2");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
