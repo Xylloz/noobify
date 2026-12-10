@@ -4069,6 +4069,9 @@ struct Along {
     /// Whether this last made the song play (true) or pause, to tell the listener
     /// pausing it themselves from the room doing so.
     made: Option<bool>,
+    /// When this last told the player to play the song on, the player not seen playing
+    /// since: what it was told is still on its way to it (see `listener_paused`).
+    told: Option<Instant>,
     /// Whether it was found not to play here (the listener was told why).
     cant: bool,
     /// How long the audio playing here is, when not the host's song's length (another
@@ -4084,7 +4087,7 @@ struct Along {
 
 impl Along {
     fn new(track: Track, start: i64, playing: bool, cue: bool) -> Along {
-        Along { track, start, playing, asked: None, placed: false, made: None, cant: false, length: None, measured: None, cue, due: None }
+        Along { track, start, playing, asked: None, placed: false, made: None, told: None, cant: false, length: None, measured: None, cue, due: None }
     }
 }
 
@@ -4941,6 +4944,19 @@ fn over(pos: u32, there: Option<u32>, host: u32, here: u32) -> bool {
     near_end(pos, here) || there.is_some_and(|t| near_end(t, host) || near_end(t, here))
 }
 
+/// How long a player told to play on is waited for before it is told again.
+const PLAY_ON_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether a player found not playing while the room plays (`room_plays`, and its song
+/// not `over` here) was paused by the listener: only one this last made play (`made`)
+/// and has seen playing since. One `told` to play on and not playing yet (the room
+/// paused and played on; what the player is told reaches it a moment later, and the
+/// room's next word may be here before that) is the room's doing, never the listener's:
+/// nobody is put out of a party by a pause the party made.
+fn listener_paused(made: Option<bool>, told: bool, room_plays: bool, playing: bool, over: bool) -> bool {
+    made == Some(true) && !told && room_plays && !playing && !over
+}
+
 /// Makes the player do what the room says: the song, from where the host is in it,
 /// playing or paused. False once the listener has gone their own way (another song
 /// than the room's, that this didn't start). `ahead`: how far the host's clock is
@@ -4976,7 +4992,7 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
             }
             note(&format!("playing {} by {}", a.track.name, a.track.artists));
             player.play_tracks(vec![a.track.clone()], 0);
-            (a.asked, a.placed, a.made, a.cant, a.length, a.measured) = (Some(Instant::now()), false, None, false, None, None);
+            (a.asked, a.placed, a.made, a.told, a.cant, a.length, a.measured) = (Some(Instant::now()), false, None, None, false, None, None);
             return true;
         }
         // Asked, and still on its way (or the player hasn't moved to it yet).
@@ -5016,7 +5032,7 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
         }
         note(&format!("starting with the room ({late} ms after it)"));
         let_go(&a.track.uri);
-        (a.placed, a.made, a.due) = (true, Some(true), None);
+        (a.placed, a.made, a.told, a.due) = (true, Some(true), Some(Instant::now()), None);
         return true;
     }
     // It can't play here (YouTube limiting this PC, say): the listener stays in the
@@ -5041,8 +5057,12 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
     let there = (now_ms() + ahead - a.start).max(0) as u32;
     // (Over here and the host jumped since: it starts again, from where the host is.)
     let ended = over(pos, a.playing.then_some(there), a.track.duration_ms, here) || (done && a.placed);
+    // (Playing: what the player was told has reached it.)
+    if playing {
+        a.told = None;
+    }
     // The listener paused while the room played on: they went their own way.
-    if a.made == Some(true) && a.playing && !playing && !ended && !done {
+    if listener_paused(a.made, a.told.is_some(), a.playing, playing, ended || done) {
         note("the listener paused: leaving");
         return false;
     }
@@ -5055,9 +5075,12 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
             player.seek(there);
             a.placed = true;
         }
-        if !playing {
+        // (Told to a moment ago, and not playing yet: it is on its way there. Told
+        // again, it might be told to pause instead: see `PlayerHandle::toggle`.)
+        if !playing && a.told.is_none_or(|at| at.elapsed() >= PLAY_ON_WAIT) {
             note("playing on");
             player.toggle();
+            a.told = Some(Instant::now());
         }
     } else if playing {
         note("paused");
@@ -5070,6 +5093,25 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::api::Track;
+
+    /// The room paused and played on: the player, told to play on, isn't playing yet
+    /// when the room's next word comes. That is no pause of the listener's, and nobody
+    /// leaves the party for it; a pause found once the player was seen playing is.
+    #[test]
+    fn a_pause_the_party_made_is_not_the_listeners() {
+        use super::listener_paused;
+        // Told to play on, not playing yet: the room's doing.
+        assert!(!listener_paused(Some(true), true, true, false, false));
+        // Seen playing since, and paused now while the room plays: the listener's.
+        assert!(listener_paused(Some(true), false, true, false, false));
+        // Never one this didn't make play, nor with the room paused, the song over
+        // here, or the player playing.
+        assert!(!listener_paused(Some(false), false, true, false, false));
+        assert!(!listener_paused(None, false, true, false, false));
+        assert!(!listener_paused(Some(true), false, false, false, false));
+        assert!(!listener_paused(Some(true), false, true, false, true));
+        assert!(!listener_paused(Some(true), false, true, true, false));
+    }
 
     fn song(uri: &str, artist: &str, name: &str, secs: u32) -> Track {
         Track { uri: uri.into(), name: name.into(), artists: artist.into(), duration_ms: secs * 1000, ..Default::default() }
