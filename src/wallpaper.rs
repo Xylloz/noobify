@@ -62,7 +62,7 @@ fn read(config: &Path, monitor: usize) -> Option<(PathBuf, Option<PathBuf>)> {
     // Settings are kept per Windows user (other keys, like "?installdirectory", aren't
     // users): this user's, else the first that has any.
     let picked = |v: &serde_json::Value| v.pointer("/general/wallpaperconfig/selectedwallpapers").and_then(|s| s.as_object()).cloned();
-    let user = std::env::var("USERNAME").ok();
+    let user = crate::config::user_name();
     let chosen = user.and_then(|u| all.get(&u).and_then(picked)).or_else(|| all.as_object()?.values().find_map(picked))?;
     // One per monitor, "Monitor0" for the first Windows lists. With a single screen,
     // whatever is there is on it.

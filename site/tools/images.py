@@ -80,6 +80,7 @@ if os.path.exists(party):
 poster = os.path.join(shots, "stage-loop-00.png")
 if os.path.exists(poster):
     import glob, shutil, subprocess, tempfile
+    hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # ffmpeg with no console window of its own on Windows
     save_all(Image.open(poster), "stage-poster", [640, 1024, 1600])
     frames = sorted(glob.glob(os.path.join(shots, "stage-loop-*.png")))
     frames = frames + frames[-2:0:-1]
@@ -87,8 +88,8 @@ if os.path.exists(poster):
         for i, f in enumerate(frames):
             shutil.copy(f, os.path.join(tmp, f"{i:03d}.png"))
         common = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", "10", "-i", os.path.join(tmp, "%03d.png"), "-vf", "scale=1280:-2:flags=lanczos", "-an"]
-        subprocess.run(common + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "26", "-preset", "slow", "-movflags", "+faststart", os.path.join(img_dir, "stage.mp4")], check=True)
-        subprocess.run(common + ["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "38", "-row-mt", "1", os.path.join(img_dir, "stage.webm")], check=True)
+        subprocess.run(common + ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "26", "-preset", "slow", "-movflags", "+faststart", os.path.join(img_dir, "stage.mp4")], check=True, creationflags=hidden)
+        subprocess.run(common + ["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "38", "-row-mt", "1", os.path.join(img_dir, "stage.webm")], check=True, creationflags=hidden)
 
 
 def logo(size, a=(155, 125, 255), b=(120, 200, 255), ink=(14, 14, 18), bleed=False):

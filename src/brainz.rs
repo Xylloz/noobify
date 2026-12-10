@@ -9,10 +9,6 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Who is asking, as MusicBrainz wants it said: the app, its version and where to find
-/// out about it.
-pub(crate) const AGENT: &str = concat!("noobify/", env!("NOOBIFY_VERSION"), " ( https://noobify.xyz )");
-
 /// When MusicBrainz was last asked anything, by anyone here.
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -35,7 +31,7 @@ fn ask(path: &str) -> Result<Option<serde_json::Value>, String> {
     }
     pace();
     crate::trace(&format!("musicbrainz: {path}"));
-    match crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", AGENT).header("Accept", "application/json").call() {
+    match crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", crate::http::USER_AGENT).header("Accept", "application/json").call() {
         Ok(mut answer) => answer.body_mut().read_json().map(Some).map_err(|e| e.to_string()),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
         Err(e) => Err(e.to_string()),

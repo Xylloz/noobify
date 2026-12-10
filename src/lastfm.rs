@@ -95,7 +95,7 @@ fn call_with(pass: &crate::limits::Pass, method: &str, params: &[(&str, &str)], 
         all.push(("api_sig".into(), md5(format!("{plain}{secret}").as_bytes())));
     }
     all.push(("format".into(), "json".into()));
-    let agent = "noobify (desktop music player)";
+    let agent = crate::http::USER_AGENT;
     let sent = if post {
         crate::http::post(ROOT).header("User-Agent", agent).send_form(all.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     } else {

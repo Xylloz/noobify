@@ -67,6 +67,11 @@ where
 }
 
 pub async fn open(token: Result<String, String>) -> Result<Session, String> {
+    // (Not while offline, or from a sealed run: librespot connects on its own, past
+    // `http`, so it asks here first.)
+    if !crate::net::allows("spotify.com") {
+        return Err(crate::net::OFFLINE.into());
+    }
     let saved = saved();
     let by_saved = saved.clone().map(|saved| async move {
         let session = Session::new(SessionConfig::default(), None);

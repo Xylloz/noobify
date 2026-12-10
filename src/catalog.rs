@@ -12,9 +12,7 @@ pub fn is_found(uri: &str) -> bool {
     uri.starts_with("deezer:")
 }
 
-fn encode(q: &str) -> String {
-    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
+use crate::http::encode;
 
 /// One answer from the catalogue, kept for a week: records do not change.
 fn get(path: &str) -> Value {
@@ -30,7 +28,7 @@ fn ask(pass: &crate::limits::Pass, path: &str) -> Value {
     if cfg!(test) {
         return Value::Null;
     }
-    let asked = crate::http::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", "noobify (desktop music player)").call();
+    let asked = crate::http::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", crate::http::USER_AGENT).call();
     let v = asked.ok().and_then(|mut r| r.body_mut().read_json().ok()).unwrap_or(Value::Null);
     if quota(&v) {
         pass.refused(None);

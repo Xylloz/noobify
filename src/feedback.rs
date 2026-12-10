@@ -383,7 +383,7 @@ fn send_with(url: &str, body: &str, working_offline: bool) -> Result<(), Failure
     }
     // (No redirects: a 307 or 308 would send the report again, to wherever it pointed.)
     let agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(PATIENCE)).max_redirects(0).http_status_as_error(false).https_only(!local));
-    let answer = agent.post(url).header("User-Agent", crate::update::USER_AGENT).header("Content-Type", "application/json").send(body.as_bytes());
+    let answer = agent.post(url).header("User-Agent", crate::http::USER_AGENT).header("Content-Type", "application/json").send(body.as_bytes());
     let mut answer = match answer {
         Ok(answer) => answer,
         Err(ureq::Error::Io(e)) if e.to_string().contains(crate::net::OFFLINE) => return Err(Failure::Offline),
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(send_with(&url, &json, false), Ok(()));
         let asked = asked.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(asked.starts_with("POST /api/feedback "), "{asked}");
-        assert_eq!(header(&asked, "user-agent"), Some(crate::update::USER_AGENT));
+        assert_eq!(header(&asked, "user-agent"), Some(crate::http::USER_AGENT));
         assert_eq!(header(&asked, "content-type"), Some("application/json"));
         assert!(asked.ends_with(&json), "{asked}");
     }

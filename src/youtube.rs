@@ -726,8 +726,7 @@ fn kept_file(name: &str) -> std::path::PathBuf {
         0 => name.to_owned(),
         run => format!("{run}|{name}"),
     };
-    let mut hash = 0xcbf29ce484222325u64;
-    name.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    let hash = crate::hash::fnv1a64(name.bytes());
     config::dir().join("pages").join(format!("sc-{hash:016x}.json"))
 }
 
@@ -2113,9 +2112,7 @@ pub fn topic(title: &str) -> String {
     title.split(['(', '[', '|']).next().unwrap_or(title).trim().to_owned()
 }
 
-fn encode(q: &str) -> String {
-    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
+use crate::http::encode;
 
 /// Long uploads (20 minutes or more) about `topic` (an artist, or a kind of music):
 /// DJ sets and mixes of their songs. Each has to be YouTube's Music, name the topic,
@@ -3783,8 +3780,7 @@ pub(crate) fn bank_key(uri: &str) -> Option<String> {
 fn matched_key(uri: &str, match_spotify: bool) -> Option<String> {
     // A local file in a Spotify playlist: never Spotify's to play, so always matched.
     if uri.starts_with("spotify:local:") {
-        let mut hash = 0xcbf29ce484222325u64;
-        uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+        let hash = crate::hash::fnv1a64(uri.bytes());
         return Some(format!("lo-{hash:016x}"));
     }
     // A song imported by its name alone, not matched yet (see `resolve`): matched the
@@ -3848,8 +3844,7 @@ pub fn exports_of(cfg: &config::Config) -> std::path::PathBuf {
     if !picked.is_empty() {
         return picked.into();
     }
-    let home = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()).or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty())).map(std::path::PathBuf::from).unwrap_or_default();
-    home.join("Music").join("Noobify")
+    crate::config::home_dir().unwrap_or_default().join("Music").join("Noobify")
 }
 
 /// The file name a download is offered under: "Artist - Title", without an ending.

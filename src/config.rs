@@ -368,6 +368,28 @@ fn home_base(home: PathBuf) -> PathBuf {
     if cfg!(target_os = "macos") { home.join("Library").join("Application Support") } else { home.join(".config") }
 }
 
+/// The listener's home folder: `USERPROFILE` on Windows (else `HOME`), `HOME` on macOS
+/// and Linux. One set but empty counts as not set, as for the settings folder.
+pub fn home_dir() -> Option<PathBuf> {
+    home_in(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn home_in(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if windows { set("USERPROFILE").or_else(|| set("HOME")) } else { set("HOME") }
+}
+
+/// The name the listener signed in to this computer with: `USERNAME` on Windows,
+/// `USER` (else `LOGNAME`) on macOS and Linux. `None` when it can't be told.
+pub fn user_name() -> Option<String> {
+    user_in(cfg!(windows), |name| std::env::var(name).ok())
+}
+
+fn user_in(windows: bool, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |name: &str| var(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    if windows { set("USERNAME") } else { set("USER").or_else(|| set("LOGNAME")) }
+}
+
 fn path() -> PathBuf {
     dir().join("config.json")
 }
@@ -435,6 +457,25 @@ pub fn save(file: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> st
 
 #[cfg(test)]
 mod tests {
+    /// The home folder and the sign-in name, as each system names them.
+    #[test]
+    fn home_and_user_are_read_as_each_system_names_them() {
+        use std::path::PathBuf;
+        let vars = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| (*v).to_owned());
+        let os = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| vars(pairs)(name).map(std::ffi::OsString::from);
+        // Windows: the profile folder, else HOME (Git Bash, MSYS); an empty one is unset.
+        assert_eq!(super::home_in(true, os(&[("USERPROFILE", r"C:\Users\kim"), ("HOME", "/c/x")])), Some(PathBuf::from(r"C:\Users\kim")));
+        assert_eq!(super::home_in(true, os(&[("USERPROFILE", ""), ("HOME", "/c/Users/kim")])), Some(PathBuf::from("/c/Users/kim")));
+        // macOS, Linux: HOME alone (a stray USERPROFILE is not theirs).
+        assert_eq!(super::home_in(false, os(&[("USERPROFILE", r"C:\Users\kim"), ("HOME", "/Users/kim")])), Some(PathBuf::from("/Users/kim")));
+        assert_eq!(super::home_in(false, os(&[("USERPROFILE", r"C:\Users\kim")])), None);
+        assert_eq!(super::home_in(false, os(&[("HOME", "")])), None);
+        assert_eq!(super::user_in(true, vars(&[("USERNAME", "kim"), ("USER", "x")])).as_deref(), Some("kim"));
+        assert_eq!(super::user_in(false, vars(&[("USERNAME", "x"), ("USER", "kim")])).as_deref(), Some("kim"));
+        assert_eq!(super::user_in(false, vars(&[("USER", " "), ("LOGNAME", "kim")])).as_deref(), Some("kim"));
+        assert_eq!(super::user_in(false, vars(&[("USERNAME", "kim")])), None);
+    }
+
     /// An `XDG_CONFIG_HOME` (or `APPDATA`, or `HOME`) that is set but empty is not a
     /// folder to keep the settings in: it read as the empty path, and everything went
     /// into `./noobify`, wherever noobify happened to be started from.
@@ -881,5 +922,16 @@ mod tests {
         let set = super::Config { shuffle: 2, repeat: 1, ..Default::default() };
         let kept: super::Config = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
         assert_eq!((kept.shuffle, kept.repeat), (2, 1));
+    }
+
+    /// Settings as 0.5.0 (`update::FLOOR`, the oldest a copy can go back to) wrote
+    /// them still read, keeping what was set.
+    #[test]
+    fn settings_written_by_the_oldest_kept_version_still_read() {
+        let old: super::Config = serde_json::from_str(include_str!("fixtures/golden-0.5.0/config.json")).unwrap();
+        assert_eq!((old.volume, old.theme, old.viz_style, old.bank_gb, old.lyric_words), (0.55, 6, 2, 10, 1));
+        assert_eq!(old.discord_link.hidden, ["top_playlist"]);
+        let again: super::Config = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!((again.volume, again.theme, again.bank_gb), (0.55, 6, 10));
     }
 }

@@ -77,6 +77,24 @@ impl Connector<()> for Watch {
     }
 }
 
+/// Who noobify says it is to every site it asks: its name, its version, and where to
+/// find it (MusicBrainz asks for a way to reach whoever made a client; the relay reads
+/// the version from it, see relay/src/stats.js `versionFrom`).
+pub const USER_AGENT: &str = concat!("noobify/", env!("NOOBIFY_VERSION"), " ( https://noobify.xyz )");
+
+/// `text` made safe to put in an address's path or query (RFC 3986): letters, digits
+/// and `-` `_` `.` `~` as they are, every other byte of its UTF-8 as `%XX`.
+pub fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 pub fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     agent().get(url)
 }
@@ -151,6 +169,20 @@ impl Lookup {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_is_encoded_as_rfc_3986_says() {
+        assert_eq!(super::encode("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(super::encode("Childish Gambino & co/x?y=z#1+%"), "Childish%20Gambino%20%26%20co%2Fx%3Fy%3Dz%231%2B%25");
+        assert_eq!(super::encode("Beyonc\u{e9} \u{5b87}\u{591a}\u{7530}"), "Beyonc%C3%A9%20%E5%AE%87%E5%A4%9A%E7%94%B0");
+        assert_eq!(super::encode(""), "");
+    }
+
+    #[test]
+    fn noobify_names_itself_with_its_version_and_where_to_find_it() {
+        let version = super::USER_AGENT.strip_prefix("noobify/").and_then(|v| v.strip_suffix(" ( https://noobify.xyz )")).unwrap();
+        assert_eq!(version, crate::update::CURRENT);
+    }
+
     use super::*;
 
     /// A request over a connection kept open from before is refused while this thread

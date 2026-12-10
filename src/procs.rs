@@ -329,6 +329,21 @@ fn folder_of(file: &std::path::Path) -> &std::path::Path {
     }
 }
 
+/// Opens a file or a folder with whatever Windows opens it with (Explorer, for a
+/// folder), which keeps running after noobify closes. (Links go through
+/// `remote::open_url`.)
+#[cfg(windows)]
+pub fn open(what: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    outside(Command::new("explorer").arg(what)).map(drop)
+}
+
+/// Shows `file` in Explorer, selected in its folder.
+#[cfg(windows)]
+pub fn reveal(file: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    outside(Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display()))).map(drop)
+}
+
 /// Ends a helper and everything it started. yt-dlp's program is a launcher that runs
 /// the real yt-dlp as a second process: ending the launcher alone leaves that one
 /// working, and holding open the pipe its output comes through, so whatever reads it

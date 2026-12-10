@@ -160,8 +160,8 @@ fn limit_in(gb: u32, holds: u64, dir: &std::path::Path) -> (u64, bool) {
 }
 
 /// The nearest folder of `dir` that is there (itself, or one it would be made in), to
-/// ask Windows about its drive: nothing is made to ask, so a drive unplugged stays so.
-#[cfg(windows)]
+/// ask the system about its drive: nothing is made to ask, so a drive unplugged stays so.
+#[cfg(any(windows, unix))]
 fn there(dir: &std::path::Path) -> Option<&std::path::Path> {
     dir.ancestors().find(|d| d.is_dir())
 }
@@ -177,9 +177,23 @@ fn free_space(dir: &std::path::Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-#[cfg(not(windows))]
-fn free_space(_: &std::path::Path) -> Option<u64> {
-    None
+/// The space left for this program on the drive `dir` is on (macOS, Linux): the blocks
+/// free to someone who is not root, as `df` counts them.
+#[cfg(unix)]
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    let fs = statvfs(dir)?;
+    Some((fs.f_bavail as u64).saturating_mul(fs.f_frsize as u64))
+}
+
+/// What the file system `dir` is on says of itself (macOS, Linux).
+#[cfg(unix)]
+fn statvfs(dir: &std::path::Path) -> Option<libc::statvfs> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(there(dir)?.as_os_str().as_bytes()).ok()?;
+    let mut fs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path is NUL-terminated and outlives the call, and `fs` is written whole
+    // by a call that returns 0; it is read only then.
+    (unsafe { libc::statvfs(dir.as_ptr(), fs.as_mut_ptr()) } == 0).then(|| unsafe { fs.assume_init() })
 }
 
 /// The size of the drive `dir` is on.
@@ -193,9 +207,11 @@ fn drive_size(dir: &std::path::Path) -> Option<u64> {
     (ok != 0 && total > 0).then_some(total)
 }
 
-#[cfg(not(windows))]
-fn drive_size(_: &std::path::Path) -> Option<u64> {
-    None
+#[cfg(unix)]
+fn drive_size(dir: &std::path::Path) -> Option<u64> {
+    let fs = statvfs(dir)?;
+    let total = (fs.f_blocks as u64).saturating_mul(fs.f_frsize as u64);
+    (total > 0).then_some(total)
 }
 
 /// Starts the keeper: it tidies now, after songs come in (once things are quiet for a
@@ -514,6 +530,20 @@ pub fn clear_unsaved() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The drive's free space and size are told on every system (macOS and Linux from
+    /// statvfs), so the bank keeps within the drive there too.
+    #[test]
+    fn the_drive_says_its_free_space_and_size() {
+        let dir = crate::store::test_run();
+        std::fs::create_dir_all(&dir).unwrap();
+        let (free, size) = (free_space(&dir).expect("free space"), drive_size(&dir).expect("drive size"));
+        assert!(free <= size && size > 0, "{free} of {size}");
+        // A folder not made yet is asked about by the nearest one that is.
+        assert_eq!(drive_size(&dir.join("not-made").join("yet")), Some(size));
+        let reserve = reserve_in(&dir);
+        assert!((5_000_000_000..=20_000_000_000).contains(&reserve));
+    }
 
     #[test]
     fn clearing_waits_while_it_moves_or_its_drive_is_away() {

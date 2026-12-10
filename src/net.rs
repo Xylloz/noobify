@@ -773,7 +773,7 @@ fn pretended(now: u64) -> Option<State> {
 }
 
 /// Pretends the PC is offline from now for `secs` (a test's `offline`, see `e2e`).
-#[allow(dead_code)]
+#[cfg(feature = "e2e")]
 pub fn pretend_for(secs: u64) {
     let now = now_ms();
     PRETEND.lock().unwrap_or_else(|e| e.into_inner()).push((now, Some(now + secs * 1000), State::Down));

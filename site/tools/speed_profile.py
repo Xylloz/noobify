@@ -21,6 +21,9 @@
 # <out dir>/files.txt the files the run that drops them in is given.
 import json, os, random, re, shutil, subprocess, sys, time
 
+# ffmpeg run with no console window of its own on Windows (as capture_clips.py runs its tools).
+HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
 META, OUT = sys.argv[1], sys.argv[2]
 PROF = f'{OUT}/seed/Roaming/noobify'
 MUSIC = os.path.abspath(f'{OUT}/music')
@@ -333,9 +336,9 @@ def tone(path, secs, f0, fmt):
                 f"+0.05*sin(2*PI*{f0 * 1.5:.2f}*t)*(0.5+0.5*sin(2*PI*t/{b * 4:.4f}))+0.12*exp(-mod(t,{b:.4f})*9)*sin(2*PI*55*t)")
         os.makedirs(f'{OUT}/loops', exist_ok=True)
         loops[(f0, b)] = f'{OUT}/loops/{len(loops)}.wav'
-        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', f"aevalsrc='{expr}|{expr}':s=48000:d={b * 16:.4f}", '-c:a', 'pcm_s16le', loops[(f0, b)]], check=True)
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', f"aevalsrc='{expr}|{expr}':s=48000:d={b * 16:.4f}", '-c:a', 'pcm_s16le', loops[(f0, b)]], check=True, creationflags=HIDDEN)
     args = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-stream_loop', '-1', '-i', loops[(f0, b)], '-t', f'{secs:.3f}'] + fmt + [path]
-    subprocess.run(args, check=True)
+    subprocess.run(args, check=True, creationflags=HIDDEN)
 
 
 bank = f'{PROF}/songbank'
@@ -387,7 +390,7 @@ for title, kind in KINDS.items():
         tags = ['-metadata', f"title={t['title']}", '-metadata', f"artist={t['artist']['name']}", '-metadata', f'album_artist={artist}', '-metadata', f'album={title}',
                 '-metadata', f'date={year}', '-metadata', f'track={n}/{len(tracks)}']
         subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', raw, '-i', f'{folder}/cover.jpg', '-map', '0:a', '-map', '1:v', '-c:v', 'mjpeg' if kind == 'mp3' else 'copy',
-                        '-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)'] + codec + tags + [out], check=True)
+                        '-disposition:v', 'attached_pic', '-metadata:s:v', 'title=Album cover', '-metadata:s:v', 'comment=Cover (front)'] + codec + tags + [out], check=True, creationflags=HIDDEN)
         os.remove(raw)
         files.append(out)
 

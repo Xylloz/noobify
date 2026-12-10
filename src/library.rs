@@ -665,4 +665,18 @@ mod tests {
         crate::arrange::arrange(&held, &mut shown, &crate::arrange::View { sort: crate::arrange::Sort::Added, desc: true, ..Default::default() }, &crate::arrange::Known::default());
         assert_eq!(held[shown[0]].uri, "local:dropped");
     }
+
+    /// The library as 0.5.0 (`update::FLOOR`) wrote it still reads, whole.
+    #[test]
+    fn the_library_written_by_the_oldest_kept_version_still_reads() {
+        let old: super::Own = serde_json::from_str(include_str!("fixtures/golden-0.5.0/library.json")).unwrap();
+        assert_eq!(old.lists, [("noobify-list-1".to_owned(), "Road trip".to_owned()), ("noobify-list-2".to_owned(), "Local files".to_owned())]);
+        assert_eq!(old.names["37i9dQZF1DXcBWIGoYBM5M"], "Hits, renamed");
+        assert_eq!(old.dropped["37i9dQZF1DXcBWIGoYBM5M"], ["spotify:track:4uLU6hMCjMI75M1A2tKUQC"]);
+        assert_eq!(old.unliked, ["spotify:track:7GhIk7Il098yCjg4BQjzvb"]);
+        assert_eq!((old.artists.len(), old.artists[0].name.as_str(), old.artists[0].added), (1, "Drake", 1764700000));
+        assert_eq!(old.covers["noobify-list-1"], "noobify-list-1.jpg");
+        assert_eq!(old.catch_all.as_deref(), Some("noobify-list-2"));
+        assert_eq!(old.imported, ["noobify-list-3"]);
+    }
 }

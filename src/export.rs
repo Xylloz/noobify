@@ -1537,9 +1537,6 @@ fn export_playlist_inner(
 
 /// Safely opens an exported folder in the OS file manager without spawning a console popup.
 pub fn open_folder(dir: &Path) {
-    #[cfg(windows)]
-    let _ = crate::procs::outside(std::process::Command::new("explorer").arg(dir));
-    #[cfg(not(windows))]
     let _ = crate::procs::open(dir);
 }
 

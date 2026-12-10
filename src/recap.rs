@@ -83,7 +83,7 @@ fn mark(ui: &Ui, rect: Rect, s: &Stretch, who: &Person) {
             let fill = if who.name == "You" { p.accent } else { lively(theme::tint(&who.name)) };
             ui.painter().circle_filled(rect.center(), rect.width() / 2.0, fill);
             let letter: String = who.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-            let ink = if luma(fill) > 0.55 { Color32::from_gray(24) } else { Color32::WHITE };
+            let ink = theme::on_fill(fill);
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.46, theme::bold()), ink);
         }
     }
@@ -93,10 +93,6 @@ fn mark(ui: &Ui, rect: Rect, s: &Stretch, who: &Person) {
 fn lively(c: Color32) -> Color32 {
     let p = pal();
     if p.light() { c.lerp_to_gamma(Color32::from_gray(90), 0.25) } else { c.lerp_to_gamma(Color32::WHITE, 0.22) }
-}
-
-fn luma(c: Color32) -> f32 {
-    (0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32) / 255.0
 }
 
 /// "Jules" for someone, "you" in a sentence.

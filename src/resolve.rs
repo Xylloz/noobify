@@ -68,9 +68,7 @@ pub fn key(artist: &str, title: &str) -> String {
 }
 
 fn hash(text: &str) -> u64 {
-    let mut h = 0xcbf29ce484222325u64;
-    text.bytes().for_each(|b| h = (h ^ b as u64).wrapping_mul(0x100000001b3));
-    h
+    crate::hash::fnv1a64(text.bytes())
 }
 
 /// The uri of a song known only by its name: `named:` and 16 hex digits of its `key`,

@@ -201,7 +201,12 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const urls = [...sitemap.matchAll(/<url><loc>([^<]+)<\/loc><lastmod>([^<]+)<\/lastmod><\/url>/g)];
   check(sitemap.startsWith('<?xml version="1.0" encoding="UTF-8"?>') && sitemap.includes('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">') && sitemap.trim().endsWith("</urlset>") && (sitemap.match(/<url>/g) || []).length === urls.length, "sitemap.xml is a sitemap, every entry whole");
   const locs = urls.map((m) => m[1]);
-  check(["https://noobify.xyz/", "https://noobify.xyz/releases", "https://noobify.xyz/privacy", "https://noobify.xyz/llms.txt"].every((u) => locs.includes(u)) && urls.every((m) => m[2] === "2026-12-02" && m[1].startsWith("https://noobify.xyz/")), "sitemap.xml lists the home page, releases, privacy and llms.txt, at noobify.xyz");
+  check(["https://noobify.xyz/", "https://noobify.xyz/releases", "https://noobify.xyz/privacy", "https://noobify.xyz/llms.txt"].every((u) => locs.includes(u)) && urls.every((m) => m[1].startsWith("https://noobify.xyz/")), "sitemap.xml lists the home page, releases, privacy and llms.txt, at noobify.xyz");
+  // Its dates are whatever day the site last changed: real days, one for every page, none to come.
+  const lastmod = urls[0]?.[2] ?? "";
+  const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(lastmod);
+  const real = day && new Date(`${lastmod}T00:00:00Z`).toISOString().startsWith(lastmod);
+  check(real && urls.every((m) => m[2] === lastmod) && lastmod <= new Date().toISOString().slice(0, 10), `sitemap.xml dates every page the same real day, not one to come (${lastmod})`);
 
   const llms = read("./public/llms.txt");
   check(/^# noobify\r?\n/.test(llms) &&/^> /m.test(llms) && ["https://noobify.xyz/", "https://noobify.xyz/download", "https://noobify.xyz/releases", "https://github.com/Xylloz/noobify"].every((u) => llms.includes(`(${u})`)), "llms.txt is a fact sheet with the site, download, releases and source links");
@@ -214,8 +219,6 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const ld = [...home.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
   const graph = ld.flatMap((d) => d["@graph"] || [d]);
   const app = graph.find((n) => n["@type"] === "SoftwareApplication") || {};
-  const want = { name: "Noobify", softwareVersion: "0.5.3", operatingSystem: "Windows 10, Windows 11", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
-  check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", "its SoftwareApplication data names noobify 0.5.3, free, GPL-3.0, with its download and source");
   const cargo = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8");
   // A stable Cargo.toml is the site's version exactly; an experimental one (0.5.4-beta.1)
   // keeps the site on the newest stable version in CHANGELOG.md, so a beta never leaks there.
@@ -223,8 +226,12 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
   const stable = (changelog.match(/^## (\d+\.\d+\.\d+)\r?$/m) || [])[1];
   const siteWants = cargoVersion?.includes("-") ? stable : cargoVersion;
+  const want = { name: "Noobify", softwareVersion: siteWants, operatingSystem: "Windows 10, Windows 11", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
+  check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", `its SoftwareApplication data names noobify ${siteWants}, free, GPL-3.0, with its download and source`);
   check(siteWants && app.softwareVersion === siteWants, cargoVersion?.includes("-") ? "the version it gives is CHANGELOG.md's newest stable one, not Cargo.toml's experimental one" : "the version it gives is Cargo.toml's");
   check(llms.includes(`- Current version: ${app.softwareVersion} `), "llms.txt gives the same current version");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  check(readme.includes(`badge/version-v${siteWants}-`) && readme.includes(`alt="Version ${siteWants}"`), `the README's version badge says ${siteWants}, as the site does`);
   // Every question in the data is one the page shows, answered the same, word for word.
   const text = (html) => html.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\s+/g, " ").trim();
   const shown = new Map([...home.matchAll(/<summary>([^<]*)<svg[\s\S]*?<\/summary>\s*<p>([\s\S]*?)<\/p>\s*<\/details>/g)].map((m) => [text(m[1]), text(m[2])]));

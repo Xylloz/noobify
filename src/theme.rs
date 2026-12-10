@@ -741,6 +741,13 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// What a letter or label on a solid `fill` is drawn in: near-black or white, whichever
+/// stands further off it by WCAG 2.1's contrast ratio (white when they tie).
+pub fn on_fill(fill: Color32) -> Color32 {
+    const DARK: Color32 = Color32::from_gray(24);
+    if contrast(DARK, fill) > contrast(Color32::WHITE, fill) { DARK } else { Color32::WHITE }
+}
+
 /// `top` (premultiplied, as egui keeps it) laid over the solid `under`, as egui draws it.
 pub fn over(top: Color32, under: Color32) -> Color32 {
     let k = 1.0 - top.a() as f32 / 255.0;
@@ -1428,18 +1435,21 @@ const FALLBACKS: [&[&str]; 8] = [
 ];
 
 /// Where fonts are looked for on this PC: Windows' two folders, the user's own on
-/// Linux and macOS, then the system's there.
-fn font_dirs() -> Vec<PathBuf> {
+/// Linux and macOS (under `home`, `config::home_dir`), then the system's there.
+fn font_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(p).join("Microsoft/Windows/Fonts"));
+    #[cfg(windows)]
+    {
+        if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(PathBuf::from(p).join("Microsoft/Windows/Fonts"));
+        }
+        if let Some(p) = std::env::var_os("WINDIR") {
+            dirs.push(PathBuf::from(p).join("Fonts"));
+        }
     }
-    if let Some(p) = std::env::var_os("WINDIR") {
-        dirs.push(PathBuf::from(p).join("Fonts"));
-    }
-    if let Some(p) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(&p).join(".local/share/fonts"));
-        dirs.push(PathBuf::from(&p).join("Library/Fonts"));
+    if let Some(home) = home {
+        dirs.push(home.join(".local/share/fonts"));
+        dirs.push(home.join("Library/Fonts"));
     }
     for d in ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/jetbrains-mono", "/usr/share/fonts/JetBrainsMonoNerd", "/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts", "/Library/Fonts"] {
         dirs.push(d.into());
@@ -1513,7 +1523,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         _ => ("segoeui.ttf", "seguisb.ttf"),
     };
     const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
-    let dirs = font_dirs();
+    let dirs = font_dirs(crate::config::home_dir());
     let find = |file: &str| mapped(&dirs, file);
     let mut fonts = FontDefinitions::default();
     // Each family lists its fonts in order; a character missing from one is taken
@@ -1609,6 +1619,19 @@ mod tests {
     }
 
     #[test]
+    fn ink_on_a_fill_is_whichever_reads_better() {
+        for fill in [Color32::BLACK, Color32::from_rgb(29, 185, 84), Color32::from_rgb(88, 101, 242), Color32::from_rgb(200, 30, 60), Color32::from_gray(90), Color32::from_gray(200), Color32::WHITE, Color32::from_rgb(255, 200, 0)] {
+            let ink = on_fill(fill);
+            let other = if ink == Color32::WHITE { Color32::from_gray(24) } else { Color32::WHITE };
+            assert!(contrast(ink, fill) >= contrast(other, fill), "{fill:?}");
+        }
+        assert_eq!(on_fill(Color32::WHITE), Color32::from_gray(24));
+        assert_eq!(on_fill(Color32::BLACK), Color32::WHITE);
+        // Spotify's green, where the older luma rules said white: dark reads better (6.9:1 to 2.6:1).
+        assert_eq!(on_fill(Color32::from_rgb(29, 185, 84)), Color32::from_gray(24));
+    }
+
+    #[test]
     fn fallback_fonts_are_found_on_linux_and_macos_too_and_only_where_they_are() {
         let root = std::env::temp_dir().join(format!("noobify-test-fonts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1661,7 +1684,7 @@ mod tests {
         }
         // A real one, where this PC has it: read, and with the heart the built-in
         // fonts lack.
-        if let Some(dejavu) = mapped(&font_dirs(), "truetype/dejavu/DejaVuSans.ttf") {
+        if let Some(dejavu) = mapped(&font_dirs(crate::config::home_dir()), "truetype/dejavu/DejaVuSans.ttf") {
             use skrifa::MetadataProvider;
             let font = skrifa::FontRef::new(AsRef::<[u8]>::as_ref(&*dejavu.font)).unwrap();
             assert!(font.charmap().map('\u{2661}').is_some());
