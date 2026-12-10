@@ -226,6 +226,82 @@ fn a_song_s_menu_is_reached_through_the_one_dispatcher() {
     }
 }
 
+/// A song's heart, its ⋯ and its right-click menu are drawn in one place,
+/// `views::song_chrome`, whatever surface the song is on: no renderer places a heart
+/// or a ⋯ of its own, or attaches a song's menu itself. And every one of the twelve
+/// surfaces reaches it.
+#[test]
+fn every_surface_draws_a_song_s_chrome_through_song_chrome() {
+    let views = include_str!("views.rs");
+    let at = views.find("\npub(crate) fn song_chrome(").expect("the one chrome") + 1;
+    let end = at + views[at..].find("\n}\n").unwrap();
+    let body = &views[at..end];
+    assert_eq!(body.matches("crate::songs::heart(").count(), 1);
+    assert_eq!(body.matches("crate::songs::more(").count(), 1);
+    assert_eq!(body.matches("crate::entity_menu::context(on, |ui| entity_menu(ui, site, EntityRef::Track(t),").count(), 1);
+    // Nowhere else: not in the pages, the queue, the player bar, Stats or the pin.
+    let mut line_at = 0;
+    for (file, n, line) in code_lines() {
+        if file == "songs.rs" || file == "parity_matrix_tests.rs" {
+            continue;
+        }
+        let inside = file == "views.rs" && {
+            // (Where this line starts in the file, to tell whether it is the chrome's.)
+            let from = if n == 1 { 0 } else { line_at };
+            let found = views[from..].find(line.as_str()).map_or(from, |i| from + i);
+            line_at = found;
+            found > at && found < end
+        };
+        let quoted = line.contains("assert") || line.contains("let drawn") || line.contains("for part in");
+        if inside || quoted {
+            continue;
+        }
+        for own in ["songs::heart(", "songs::more("] {
+            assert!(!line.contains(own), "{file}:{n}: a song's heart and ⋯ are `song_chrome`'s to draw: {line}");
+        }
+        // (The dispatcher's own arm names the pattern; nothing else hands it a song.)
+        let hands = line.contains("EntityRef::Track(") && !line.trim_start().starts_with("EntityRef::Track(t) =>");
+        assert!(!hands, "{file}:{n}: a song's menu is opened by `song_chrome`: {line}");
+    }
+    // Each surface's way to it. The pages (Home, an artist's, an album's, a playlist's,
+    // Liked Songs, the crates) share the page's rows, told which they are by the page.
+    assert_eq!(Surface::ALL.len(), 12);
+    for (surface, label, liked, home) in [(Surface::Home, "", false, true), (Surface::Artist, "artist", false, false), (Surface::Album, "album", false, false), (Surface::Playlist, "playlist", false, false), (Surface::Liked, "", true, false), (Surface::Crates, "crate", false, false), (Surface::Search, "search", false, false)] {
+        assert!(Surface::of_page(label, liked, home) == surface, "{label}");
+    }
+    let ways = [
+        // The page's rows and its song tiles and shelves.
+        "let surface = Surface::of_page(self.page.label, matches!(self.nav, Some(Nav::Liked)), is_home);",
+        "let spot = Site::in_playlist(info.surface, info.playlist_id);",
+        "chrome(ui, &spot, t, liked, info.playlists, (\"row\", index), Chrome { on: Some(&resp), heart: Some(heart), more: Some(more), hot: Some(hot), ..Default::default() })",
+        "chrome(ui, &Site::on(surface), t, liked, playlists, (\"tile\", i), Chrome { on: Some(&resp), ..Default::default() })",
+        // A search's top result and its top songs.
+        "chrome(ui, &Site::on(Surface::Search), t, is_liked(&t.uri), playlists, (\"top-result\", &t.uri), Chrome { on: Some(&resp), ..Default::default() })",
+        "chrome(ui, &Site::on(Surface::Search), t, liked, playlists, (\"top-song\", &t.uri), Chrome { on: Some(&resp), heart: Some(heart), more: Some(l.more), hot: Some(hot), ..Default::default() })",
+        // The queue: the song playing, what is next, Recent; and For You.
+        "chrome(ui, &Site::on(Surface::Queue), &cur, liked, &self.playlists, \"queue-now\", Chrome { on: Some(&row_resp), heart: Some(heart), more: Some(more), hot: Some(hot), ..Default::default() })",
+        "let place = Site::queued(i, false);",
+        "(self.is_liked(&t.uri), Site::recent());",
+        "let place = Site::on(Surface::ForYou);",
+        "let did = chrome(ui, site, t, liked, playlists, id, Chrome { on: Some(&resp), heart: Some(spot(1)), more: Some(spot(0)), hot: Some(hot), ..Default::default() });",
+        // The song playing: its page and the player bar.
+        "chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, \"now-playing-title\", Chrome { on: Some(&title), ..Default::default() })",
+        "song_chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, \"now-playing\", Chrome { more: Some(",
+        "chrome(ui, &Site::on(Surface::MiniPlayer), t, liked, &self.playlists, \"bar\", Chrome { heart: Some(spot), always: true, heart_size: Some(15.0), keys: Some(Hot::Like), ..Default::default() })",
+        "song_chrome(ui, &Site::on(Surface::MiniPlayer), t, liked, &self.playlists, \"bar\", Chrome { more: Some(",
+    ];
+    for way in ways {
+        assert!(views.contains(way), "{way}");
+    }
+    // Stats, and a party member's.
+    assert!(include_str!("stats.rs").contains("crate::views::song_chrome(ui, &crate::entity_menu::Site::on(crate::entity_menu::Surface::Stats), &t, (self.liked)(&t.uri), self.playlists, id, at)"));
+    // And the menu it opens is the matrix's: the same on every surface (see above).
+    for surface in Surface::ALL {
+        let t = song(Origin::Spotify);
+        assert_eq!(song_actions(&Site::on(surface), &t, false), song_actions(&Site::on(Surface::Home), &t, false), "{surface:?}");
+    }
+}
+
 /// Where a listen was played from is said only by what says it (see `stats::Play`):
 /// its reckoning never ends in a bare Spotify for a uri it does not know.
 #[test]
