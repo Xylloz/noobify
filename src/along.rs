@@ -2991,8 +2991,19 @@ pub fn picked_by(uri: &str) -> String {
     if following().is_none() {
         return added_by(uri);
     }
-    let (song, by) = NOW_BY.lock().unwrap().clone();
-    if song == shared_uri(uri) && !by.is_empty() { by } else { HOST.to_owned() }
+    let now = NOW_BY.lock().unwrap().clone();
+    picked(&shared_uri(uri), (&now.0, &now.1), room_queue().as_deref())
+}
+
+/// `picked_by`, listening along: who picked the song `uri` (as the room names it) by
+/// the room's word of its song (`now`: the song, and who picked it), or, for a song
+/// blended into here a moment before the room says it plays (see `PartyMixCue`), by the
+/// room's queue, where it is still the next to come with who added it. Else the host's.
+fn picked(uri: &str, now: (&str, &str), queue: Option<&[(Track, String)]>) -> String {
+    if now.0 == uri {
+        return if now.1.is_empty() { HOST.to_owned() } else { now.1.to_owned() };
+    }
+    queue.and_then(|q| q.first()).filter(|(t, by)| t.uri == uri && !by.is_empty()).map_or_else(|| HOST.to_owned(), |(_, by)| by.clone())
 }
 
 /// The room's song as the host last said it, and who picked it (see `picked_by`).
@@ -6401,6 +6412,27 @@ mod tests {
         room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, cue.at_ms + 100);
         assert!(room.mix_early.is_none() && room.mix_told.is_none() && waits(&room) && FIRED.lock().unwrap().is_none());
         *ROOM_QUEUE.lock().unwrap() = None;
+    }
+
+    /// A listener blends into a song a guest queued before the room says that song
+    /// plays: it is that guest's pick from its first moment here (as the room's queue
+    /// has it), not the host's until the room's word, which the recap would keep.
+    #[test]
+    fn blended_guest_preserves_guest_picker_attribution() {
+        use super::*;
+        let (a, b, c) = (mix_song("youtube:mixaaaaaaaa"), mix_song("youtube:mixbbbbbbbb"), mix_song("youtube:mixcccccccc"));
+        let queue = vec![(b.clone(), "guest7".to_owned()), (c.clone(), "guest9".to_owned())];
+        // Blended into B, the room's word still A (the host's own pick).
+        assert_eq!(picked(&b.uri, (&a.uri, HOST), Some(&queue)), "guest7", "a guest's song is the host's until the room says it plays");
+        // The room's word of B: as it says.
+        assert_eq!(picked(&b.uri, (&b.uri, "guest7"), Some(&queue[1..])), "guest7");
+        // The song the room says, whoever queued one like it after: as the room says.
+        assert_eq!(picked(&a.uri, (&a.uri, HOST), Some(&[(a.clone(), "guest9".to_owned())])), HOST);
+        assert_eq!(picked(&a.uri, (&a.uri, ""), Some(&queue)), HOST, "an older host says nothing of it");
+        // Only the next to come can be what was blended into; anything else, the host's.
+        assert_eq!(picked(&c.uri, (&a.uri, HOST), Some(&queue)), HOST);
+        assert_eq!(picked(&b.uri, (&a.uri, HOST), None), HOST, "no queue shared (an older host)");
+        assert_eq!(picked(&b.uri, (&a.uri, HOST), Some(&[(b.clone(), String::new())])), HOST);
     }
 
     /// A listener that blended a moment before the room would have, the room then not
