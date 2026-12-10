@@ -3383,6 +3383,36 @@ fn list_radio(kind: Kind, c: &Card, songs: Option<&[Track]>) -> Option<Card> {
     Some(radio::list_card(what, id, &c.name, c.art.clone(), songs))
 }
 
+/// What a radio was started from, as a page to go to, with its name as the radio's
+/// page says it: the artist's page, the album or the list itself, a song's artist.
+/// None where what it is from has no page (a song that names nobody).
+fn radio_seed(c: &Card) -> Option<(String, Nav)> {
+    let page = |id: &str, name: &str| Card { id: id.to_owned(), name: name.to_owned(), ..Default::default() };
+    match radio::seed_of(c) {
+        radio::Seed::Artist(id, name) if !id.is_empty() && !name.is_empty() => {
+            let nav = match id.strip_prefix("spotify:artist:") {
+                Some(own) => Nav::artist(Card { sub: "Artist".into(), ..page(own, &name) }),
+                None if id.starts_with("https://") => Nav::channel(Card { sub: "Channel".into(), ..page(&id, &name) }),
+                None => Nav::artist(Card { sub: "Artist".into(), ..page(&id, &name) }),
+            };
+            Some((name, nav))
+        }
+        // (A song's radio is said by who the song is by: "Songs like Burial".)
+        radio::Seed::Song(t) if !t.artists.is_empty() => Some((t.artists.clone(), artist_page(&t))),
+        radio::Seed::List(kind, id, name) => {
+            let nav = match kind.as_str() {
+                "liked" => Nav::Liked,
+                "album" if !id.is_empty() => Nav::Album(id),
+                "playlist" if !id.is_empty() => Nav::Playlist(page(&id, &name)),
+                "list" if !id.is_empty() => Nav::YouTube(id),
+                _ => return None,
+            };
+            Some((name, nav))
+        }
+        _ => None,
+    }
+}
+
 /// The line under an artist's name: only what Spotify's session really says, which
 /// is where the work begins and how much of it there is (it gives no listener counts).
 /// The line under an artist's name, the same on every artist page whichever service

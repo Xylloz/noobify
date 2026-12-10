@@ -2097,9 +2097,17 @@ impl App {
                                     act = Some(Act::Open(nav));
                                 }
                             }
-                            None => {
-                                ui.label(RichText::new(&self.page.sub).color(p.dim));
-                            }
+                            None => match radio_line(&self.nav, &self.page.sub) {
+                                // A radio says what it is of, and that is the way there.
+                                Some(line) => {
+                                    if let Some(nav) = linked_line(ui, &line, p.dim) {
+                                        act = Some(Act::Open(nav));
+                                    }
+                                }
+                                None => {
+                                    ui.label(RichText::new(&self.page.sub).color(p.dim));
+                                }
+                            },
                         }
                     }
                     // A shared list plays as its sharer's mix: said, not changed here.
@@ -7671,6 +7679,16 @@ fn top_five(artist: Option<&str>, here: bool) -> bool {
     !here && artist.is_some_and(|id| !id.is_empty())
 }
 
+/// A radio's line under its name ("Songs like Burial") with what it is of a link to
+/// that page (see `crate::radio_seed`). None for any other page, or a line that does
+/// not name what the radio is of: said as it is.
+fn radio_line(nav: &Option<Nav>, sub: &str) -> Option<Vec<(String, Option<Nav>)>> {
+    let Some(Nav::Radio(c)) = nav else { return None };
+    let (name, to) = crate::radio_seed(c)?;
+    let before = sub.strip_suffix(name.as_str()).filter(|_| !name.is_empty())?;
+    Some(vec![(before.to_owned(), None), (name, Some(to))])
+}
+
 /// How wide the ⋯ of the song in the player bar is, in a left block `left_w` wide: none
 /// only where it would leave the title no room.
 fn bar_more(left_w: f32) -> f32 {
@@ -9291,6 +9309,35 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// A radio's page says what it is of, and that is a link to it: the artist, the
+/// album, the list, a song's artist.
+#[cfg(test)]
+#[test]
+fn a_radio_s_seed_is_a_link_to_what_it_is_of() {
+    let line = |c: Card, sub: &str| radio_line(&Some(Nav::Radio(c)), sub);
+    // An artist's: their page, by their own id.
+    let of = line(crate::artist_radio("4tZwfgrHOc3mvqYlEYSvVi", "Burial", None), "Songs like Burial").unwrap();
+    assert_eq!((of[0].0.as_str(), of[1].0.as_str()), ("Songs like ", "Burial"));
+    assert!(of[0].1.is_none() && matches!(&of[1].1, Some(Nav::Artist(crate::ArtistRef::Spotify(c))) if c.id == "4tZwfgrHOc3mvqYlEYSvVi" && c.name == "Burial"));
+    assert!(matches!(&line(crate::artist_radio("https://www.youtube.com/channel/UCabc", "Boiler Room", None), "Songs like Boiler Room").unwrap()[1].1, Some(Nav::Artist(crate::ArtistRef::Channel(c))) if c.id == "https://www.youtube.com/channel/UCabc"));
+    // A list's: the list.
+    let list = |kind: Kind, id: &str| crate::list_radio(kind, &Card { id: id.into(), name: "Untrue".into(), ..Default::default() }, None).unwrap();
+    assert!(matches!(&line(list(Kind::Album, "al1"), "Songs like Untrue").unwrap()[1].1, Some(Nav::Album(id)) if id == "al1"));
+    assert!(matches!(&line(list(Kind::Playlist, "pl1"), "Songs like Untrue").unwrap()[1].1, Some(Nav::Playlist(c)) if c.id == "pl1" && c.name == "Untrue"));
+    assert!(matches!(&line(list(Kind::Liked, "x"), "Songs like Untrue").unwrap()[1].1, Some(Nav::Liked)));
+    assert!(matches!(&line(list(Kind::YtList, "https://www.youtube.com/playlist?list=PL1"), "Songs like Untrue").unwrap()[1].1, Some(Nav::YouTube(id)) if id.ends_with("PL1")));
+    // A song's: whoever it is by, as its line names them.
+    let song = |artists: &str| Track { uri: format!("test:radio-seed:{artists}"), name: "Archangel".into(), artists: artists.into(), ..Default::default() };
+    let by = line(crate::radio_card(&song("Burial")), "Songs like Burial").unwrap();
+    assert!(by[1].0 == "Burial" && matches!(&by[1].1, Some(Nav::Artist(c)) if c.name == "Burial"));
+    assert!(line(crate::radio_card(&song("")), "Songs like ").is_none());
+    // A line that does not end in its name is said as it is; so is any other page's.
+    assert!(line(crate::artist_radio("4tZwfgrHOc3mvqYlEYSvVi", "Burial", None), "Finding songs").is_none());
+    assert!(radio_line(&Some(Nav::Liked), "Songs like Burial").is_none() && radio_line(&None, "Songs like Burial").is_none());
+    let src = include_str!("views.rs");
+    assert!(src[..src.find("#[cfg(test)]").unwrap()].contains("None => match radio_line(&self.nav, &self.page.sub) {"));
 }
 
 /// A song's card on Home that is liked has nothing to turn down: not the song (its own
