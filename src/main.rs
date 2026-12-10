@@ -741,8 +741,11 @@ struct App {
     dig_rest: Option<(Instant, u64)>,
     /// Home's rows of songs being loaded now (see `want_row`), by `Section::row`.
     rows_loading: Vec<u8>,
-    /// The crates whose covers this page asked for (see `want_covers`).
+    /// The crates whose covers were asked for since noobify started (see `want_covers`):
+    /// none is asked for twice, on a page or on coming back to it.
     covers_asked: std::collections::HashSet<String>,
+    /// Those of them whose lookup failed, to be asked again on a later visit.
+    covers_failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// The song row the pointer rests on, since when, and whether its sound was asked for.
     resting: Option<(String, Instant, bool)>,
     /// When Home was last got ready again because the song changed.
@@ -3410,6 +3413,7 @@ impl App {
             dig_rest: None,
             rows_loading: Vec::new(),
             covers_asked: std::collections::HashSet::new(),
+            covers_failed: Default::default(),
             resting: None,
             home_redone: None,
             home_for: String::new(),
@@ -4053,7 +4057,7 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
-        self.covers_asked.clear();
+        dig::covers_asked_on_leaving(&mut self.covers_asked, &mut lock(&self.covers_failed));
         // (Home's rows that ask YouTube may be made again while it is being opened.)
         dig::set_home_shown(matches!(nav, Nav::Home) && !self.mini && in_view(ctx));
 
@@ -5207,10 +5211,11 @@ impl App {
         if crates.is_empty() {
             return;
         }
-        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
+        let (tx, ctx, id, failed) = (self.tx.clone(), ctx.clone(), self.page_id(), self.covers_failed.clone());
         crate::pool::spawn(move || {
             let found = crate::limits::area("crates", || dig::cards_now(&crates).1);
-            let cards = crate::limits::area("crates", || dig::covered(found));
+            let cards = crate::limits::area("crates", || dig::covered(found.clone()));
+            lock(&failed).extend(dig::covers_failed(&found));
             let _ = tx.send(Msg::Covers(id, cards));
             ctx.request_repaint();
         });
@@ -6893,7 +6898,9 @@ impl App {
                         self.fill_row(HOME_ROW_REPEAT, section);
                     }
                 }
-                Msg::Covers(id, found) if id == current => {
+                // (Or asked for by a page of crates since left and come back to: its
+                // cards are the same crates', and are not asked for again.)
+                Msg::Covers(id, found) if id == current || self.page.label == "crates" => {
                     let page = self.fresh.as_mut().unwrap_or(&mut self.page);
                     for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
                         if let Some(art) = found.iter().find(|f| f.id == card.id).and_then(|f| f.art.clone()) {

@@ -1128,6 +1128,22 @@ fn covered_now(crates: Vec<&'static Crate>) -> Vec<Card> {
     crates.into_iter().zip(covers).map(|(cr, (cover, _))| card(cr, cover)).collect()
 }
 
+/// Of these crates just looked up (`covered`), the ones whose lookup failed: still
+/// without a cover, and not for YouTube having no picture for them (a miss, kept a
+/// week). Those are worth asking for again on a later visit.
+pub fn covers_failed(crates: &[&'static Crate]) -> Vec<String> {
+    cards_now(crates).1.into_iter().map(|cr| cr.name.to_owned()).collect()
+}
+
+/// A page of crates is left: what becomes of the crates whose covers it asked for
+/// (`asked`), given those whose lookup failed (`failed`, emptied). A cover asked for is
+/// not asked again this session, on this page or on coming back to it, unless its
+/// lookup failed; that one is asked again by the next page that shows its card.
+pub fn covers_asked_on_leaving(asked: &mut std::collections::HashSet<String>, failed: &mut std::collections::HashSet<String>) {
+    asked.retain(|name| !failed.contains(name));
+    failed.clear();
+}
+
 /// The entry that opens the list of every crate.
 pub fn all_card() -> Card {
     Card { id: "crates:".into(), name: "Crates".into(), sub: format!("{} scenes to dig through", CRATES.len()), ..Default::default() }
@@ -2602,6 +2618,33 @@ pub(crate) mod counts {
             });
             assert!(!songs.is_empty());
             assert!(matches!(rows.first(), Some(("Playlists from this crate", n)) if *n > 0), "{rows:?}");
+        });
+    }
+
+    /// Going Back to a page of crates asks again for no cover it asked for already this
+    /// session, only for those whose lookup failed (refused, or no answer).
+    #[test]
+    fn a_cover_asked_for_is_asked_again_only_if_it_failed() {
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<std::collections::HashSet<String>>();
+        let (mut asked, mut failed) = (set(&["Afrobeat", "Highlife", "Zamrock"]), set(&["Highlife"]));
+        covers_asked_on_leaving(&mut asked, &mut failed);
+        assert_eq!(asked, set(&["Afrobeat", "Zamrock"]));
+        assert!(failed.is_empty());
+        // (Left again with nothing new failed: as it was.)
+        covers_asked_on_leaving(&mut asked, &mut failed);
+        assert_eq!(asked, set(&["Afrobeat", "Zamrock"]));
+        // Which failed: a crate looked up and found is none of them, nor one YouTube
+        // had no picture for (asked again in a week); one never answered is.
+        with_fixtures(|| {
+            let run = new_run();
+            let crates: Vec<&'static Crate> = CRATES.iter().take(12).collect();
+            let (_, failed) = counted(run, "crates", || {
+                covered(crates.clone());
+                covers_failed(&crates)
+            });
+            assert_eq!(failed, Vec::<String>::new());
+            let (_, never_asked) = counted(new_run(), "crates", || covers_failed(&crates[..2]));
+            assert_eq!(never_asked, vec![crates[0].name.to_owned(), crates[1].name.to_owned()]);
         });
     }
 
