@@ -7,6 +7,7 @@
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -145,6 +146,48 @@ stable = rm.changes(real, "0.5.0")
 check([g["group"] for g in stable] == ["New", "Improved", "Changed", "Fixed"] and all(i["name"] and i["about"] for g in stable for i in g["items"]), "the real CHANGELOG.md's 0.5.0 reads as grouped changes, every entry named and said")
 
 check(rm.order("0.5.0-beta.2") < rm.order("0.5.0") < rm.order("0.5.0.1") < rm.order("0.5.1-beta.1") and rm.order("latest") is None, "versions fall in the order the app puts them in")
+
+# The build on GitHub (.github/workflows/release.yml): macOS and Linux beside Windows.
+# Read as text, as nothing here needs more than Python itself.
+def text(*path):
+    with open(os.path.join(here, "..", *path), encoding="utf-8") as f:
+        return f.read().replace("\r\n", "\n")
+
+
+workflow = text(".github", "workflows", "release.yml")
+jobs = {}
+for line in workflow.split("\njobs:\n", 1)[1].splitlines():
+    found = re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)
+    if found:
+        jobs[found.group(1)] = []
+    elif jobs:
+        jobs[list(jobs)[-1]].append(line)
+jobs = {name: "\n".join(lines) for name, lines in jobs.items()}
+check(list(jobs) == ["release", "macos", "linux", "unix-assets"], "the build on GitHub: Windows' job first, then macOS, Linux and their files' upload")
+windows = jobs.get("release", "")
+check("runs-on: windows-2025" in windows and "needs:" not in windows, "Windows' job is built on Windows, and waits for no other")
+for gate in ("node scripts/check-invariants.mjs\n", "node scripts/check-invariants.mjs --prove\n", "node scripts/check-no-popup.mjs\n", "node scripts/check-no-popup.mjs --prove\n", "for t in relay/test-*.mjs; do", "node site/test-routes.mjs\n", "python scripts/test-release-manifests.py\n", "cargo.exe test --release -q\n"):
+    check(gate in windows, f"its gates are all there: {gate.strip()}")
+check("dist/Noobify-*.zip\n" in windows and "dist/Noobify-*-setup.exe\n" in windows and "./release.sh --packaged --publish --github-only" in windows, "and it publishes the setup program and the zip under the names they had")
+for name, runner, script, kept, made in (
+    ("macos", "macos-15", "package-macos.sh", "Noobify-*-macos-arm64.zip", ('zip="dist/Noobify-$version-macos-arm64.zip"\n',)),
+    ("linux", "ubuntu-24.04", "package-linux.sh", "noobify-*-linux-x86_64.tar.gz", ('name="noobify-$version-linux-x86_64"\n', 'tarball="dist/$name.tar.gz"\n')),
+):
+    job = jobs.get(name, "")
+    check(f"runs-on: {runner}\n" in job and f"bash scripts/{script}\n" in job, f"{name}: built on {runner} by scripts/{script}")
+    check("cargo test --release -q\n" in job and "bash scripts/test-unix-tools.sh\n" in job, f"{name}: tested before it is packaged")
+    check("needs:" not in job and "secrets." not in job, f"{name}: waits for nothing, and is given no secret")
+    # The file kept is the one its script makes, and the one the upload adds.
+    check(f"path: dist/{kept}\n" in job and all(line in text("scripts", script) for line in made), f"{name}: keeps the file scripts/{script} makes ({kept})")
+    check(f"dist/{kept}" in jobs.get("unix-assets", ""), f"{name}: and that file is added to the release")
+# No Apple Developer signing: ad hoc alone, in the script, and nothing to sign with here.
+signing = [line for line in workflow.splitlines() if not line.lstrip().startswith("#") and re.search(r"notar|certificate|keychain|APPLE_|MACOS_CERT|P12|codesign --sign [^-]|--sign \"", line, re.I)]
+check(not signing and "codesign --force --sign - " in text("scripts", "package-macos.sh") and "Developer ID" not in text("scripts", "package-macos.sh"), "macOS is signed ad hoc alone: no identity, certificate or notarising")
+check(sorted(set(re.findall(r"secrets\.([A-Z_]+)", workflow))) == ["RELEASES_TOKEN", "VT_API_KEY"], "the secrets are the two there were: none to sign with")
+upload = jobs.get("unix-assets", "")
+check("needs: [release, macos, linux]\n" in upload and "needs.release.result == 'success'" in upload and "!cancelled()" in upload and "github.ref_type == 'tag'" in upload, "their upload: on a tag, after Windows' release is made, with whichever of the two was built")
+check('gh release upload "$GITHUB_REF_NAME"' in upload and '--repo "$RELEASE_REPO"' in upload and "gh release create" not in upload and ".json" not in upload and ".exe" not in upload, "it adds to that release, and touches no manifest and no Windows file")
+check("pattern: release-*\n" in upload and "name: release\n" in windows, "(Windows' own kept files are not among the ones it takes)")
 
 print(f"{failed} failed" if failed else "all ok")
 sys.exit(1 if failed else 0)

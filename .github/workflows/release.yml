@@ -132,3 +132,115 @@ jobs:
           PYTHON: python
         run: ./virustotal.sh
 
+
+  # noobify for macOS on Apple Silicon (scripts/package-macos.sh), beside Windows'.
+  # Signed ad hoc alone, as that script does with `codesign --sign -`: there is no
+  # Apple Developer identity, no certificate and no signing secret here, and nothing
+  # is notarised. The app runs on another Mac once the person opening it allows it.
+  macos:
+    runs-on: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+
+      - name: An Apple Silicon runner
+        run: '[ "$(uname -m)" = arm64 ] || { echo "this runner is $(uname -m), and the app is built for arm64" >&2; exit 1; }'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      # (The packaging's own tests: the tools it fetches and what it zips.)
+      - name: Test
+        run: |
+          bash scripts/test-unix-tools.sh
+          cargo test --release -q
+
+      - name: Package
+        run: bash scripts/package-macos.sh
+
+      - name: Keep the file
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/Noobify-*-macos-arm64.zip
+          if-no-files-found: error
+
+  # noobify for Linux on x86_64 (scripts/package-linux.sh). Built on Ubuntu 24.04, so
+  # it needs glibc 2.39 or later, as its README.txt says.
+  linux:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+
+      # What it is built against: ALSA for sound, OpenSSL for TLS.
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: |
+          bash scripts/test-unix-tools.sh
+          cargo test --release -q
+
+      - name: Package
+        run: bash scripts/package-linux.sh
+
+      - name: Keep the file
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/noobify-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # The macOS and Linux files, added to the release the Windows job made on the GitHub
+  # mirror. After it, and only when it published: neither of them holds a Windows
+  # release back, and whichever of the two was built is added without the other.
+  # Nothing a copy of noobify reads is touched: the setup program, the zip and the
+  # update manifest are the Windows job's, under the names they always had.
+  unix-assets:
+    needs: [release, macos, linux]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.release.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Add them to the release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=(dist/Noobify-*-macos-arm64.zip dist/noobify-*-linux-x86_64.tar.gz)
+          [ "${#files[@]}" -gt 0 ] || { echo "neither the macOS nor the Linux file was built; nothing to add"; exit 0; }
+          sha256sum "${files[@]}"
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$RELEASE_REPO" --clobber
