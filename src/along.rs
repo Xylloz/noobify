@@ -986,6 +986,17 @@ fn took_fired(uri: &str) -> bool {
     FIRED.lock().unwrap().take().is_some_and(|f| f.cue.to_uri == uri)
 }
 
+/// Listening along: whether this player has blended into `uri` by the room's word, the
+/// room's song already (see `Listening::room_song`). Taken, if so.
+fn fired_into(uri: &str) -> bool {
+    let mut fired = FIRED.lock().unwrap();
+    let into = fired.as_ref().is_some_and(|f| f.cue.to_uri == uri);
+    if into {
+        *fired = None;
+    }
+    into
+}
+
 /// Listening along: whether what plays here (`current`) is the song blended into from
 /// the room's song `from` (by the room's word), still waiting at `now` for the room to
 /// say it plays it too. Waited for too long, it is let go of.
@@ -1023,6 +1034,14 @@ fn mix_target(cue: &PartyMixCue, room: &Track, queue: &[(Track, String)]) -> Opt
     }
     queue.first().filter(|(t, _)| t.uri == cue.to_uri).map(|(t, _)| t.clone())
 }
+
+/// How long before a blend it named a host may say its next song plays, for a listener
+/// to make its own blend still (ms): the moment a host's player hands over ahead of the
+/// blend (`player::CROSSFADE_ARM_MS`), and what either clock may be off by. And how long
+/// after the last moment for it (`MIX_GRACE_MS` past due) the player's blend is waited
+/// for before the song is played as any (ms).
+const MIX_EARLY_MS: i64 = 1_500;
+const MIX_EARLY_SLACK_MS: i64 = 300;
 
 /// How far a hand-over the player was told of may move here, as the host's clock is
 /// known better, before it is told again (ms).
@@ -4117,6 +4136,10 @@ struct Listening {
     /// The room's hand-over last passed to the player, and when it was due here then
     /// (see `mix_heard`).
     mix_told: Option<(PartyMixCue, i64)>,
+    /// The room's next song, said to play a moment before the blend into it that the
+    /// player was told of is due, and until when that blend is waited for (see
+    /// `room_song`).
+    mix_early: Option<(String, i64)>,
 }
 
 /// What a listener keeps of one connection to the room.
@@ -4170,7 +4193,7 @@ fn hello_msg(by: &str, who: &str, name: &str, status: &str, pic: Option<Option<A
 
 impl Listening {
     fn new(f: Follow) -> Listening {
-        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), more_at: None, cued: Vec::new(), cued_at: None, before: None, mix_told: None }
+        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), more_at: None, cued: Vec::new(), cued_at: None, before: None, mix_told: None, mix_early: None }
     }
 
     async fn run(&mut self, mut ws: Ws, asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Listened {
@@ -4347,17 +4370,81 @@ impl Listening {
         f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
         f.playing.store(playing, Ordering::Relaxed);
         *f.song.lock().unwrap() = track.uri.clone();
-        along_heard(&mut self.along, track, start, playing, now["cue"] == true);
-        // How the room's song hands over to the next, if the host said (see `PartyMixCue`).
-        let room = self.along.as_ref().map(|a| a.track.clone());
-        if let Some(room) = room {
-            self.mix_heard(now.get("mix").and_then(PartyMixCue::heard), &room, playing);
-        }
+        // (And how it hands over to the next, if the host said: see `PartyMixCue`.)
+        self.room_song(track, start, playing, now["cue"] == true, now.get("mix").and_then(PartyMixCue::heard), now_ms());
         // Carried out at once: a new song is got ready here as soon as the room says.
         if !self.carry() {
             return Some(Listened::Done);
         }
         None
+    }
+
+    /// The room's song as its host says it now (see `along_heard`), and how it hands
+    /// over to the next, if the host said (`mix`, see `mix_heard`).
+    ///
+    /// A host's player hands over to the next song a moment before the blend it named
+    /// is due (`player::CROSSFADE_ARM_MS`: armed, the speakers begin it on its frame), and
+    /// the room hears of the next song from then. Heard here before this listener's own
+    /// blend into that song is due (any listener nearer the host than that moment is
+    /// long), it is not the room going on without the blend: the blend the player was
+    /// told of stays, made when due, and the song is waited for as one blended into
+    /// (see `mix_waited`), never started here over it. Only that song, playing, and
+    /// only within `MIX_EARLY_MS` of the blend: a skip to it earlier, or to another
+    /// song, is played as any.
+    fn room_song(&mut self, track: Track, start: i64, playing: bool, cue: bool, mix: Option<PartyMixCue>, now: i64) {
+        self.mix_waited(now);
+        let waited = playing && self.mix_early.as_ref().is_some_and(|(uri, _)| *uri == track.uri);
+        // (Waited for, and the room is on another song, or paused: as any from here.)
+        if !waited {
+            self.mix_early_off();
+        }
+        let due = self.mix_told.as_ref().filter(|(c, at)| {
+            let from_here = self.along.as_ref().is_some_and(|a| a.track.uri == c.from_uri);
+            playing && c.to_uri == track.uri && c.from_uri != c.to_uri && from_here && now <= at + MIX_GRACE_MS && at - now <= MIX_EARLY_MS
+        });
+        // (Made already: the room's word of it, as ever.)
+        let early = due.map(|(_, at)| *at).filter(|_| !waited && !FIRED.lock().unwrap().as_ref().is_some_and(|f| f.cue.to_uri == track.uri));
+        along_heard(&mut self.along, track, start, playing, cue);
+        if let Some(at) = early
+            && let Some(a) = self.along.as_mut()
+        {
+            note(&format!("the room is on {} {} ms before the blend into it: blending as told", a.track.name, at - now));
+            (a.asked, a.placed, a.made, a.cue) = (Some(Instant::now()), true, Some(true), false);
+            self.mix_early = Some((a.track.uri.clone(), at + MIX_GRACE_MS + MIX_EARLY_SLACK_MS));
+        }
+        if self.mix_early.is_some() {
+            return;
+        }
+        let room = self.along.as_ref().map(|a| a.track.clone());
+        if let Some(room) = room {
+            self.mix_heard(mix, &room, playing);
+        }
+    }
+
+    /// The blend waited for into the room's song said a moment early (see `room_song`):
+    /// made by the player, the song plays on as it is, as one blended into before the
+    /// room said so; not made by a moment after it was due (the next song wasn't ready,
+    /// or isn't what plays here), the song is played here as any, from where the room is.
+    fn mix_waited(&mut self, now: i64) {
+        let Some((uri, until)) = self.mix_early.clone() else { return };
+        if fired_into(&uri) {
+            (self.mix_early, self.mix_told) = (None, None);
+        } else if now > until {
+            self.mix_early_off();
+        }
+    }
+
+    /// The blend waited for (see `mix_waited`) is off: the player is told, and the
+    /// room's song is to be played here as any.
+    fn mix_early_off(&mut self) {
+        let Some((uri, _)) = self.mix_early.take() else { return };
+        self.mix_told = None;
+        if let Some(player) = crate::remote::player() {
+            player.party_mix(None);
+        }
+        if let Some(a) = self.along.as_mut().filter(|a| a.track.uri == uri) {
+            (a.asked, a.placed, a.made) = (None, false, None);
+        }
     }
 
     /// The room's host said how its song (`room`, `playing` or not) hands over to the
@@ -4389,6 +4476,7 @@ impl Listening {
     /// Makes the player do what the room says (see `carry_out`). False once the
     /// listener has gone their own way, and left the room.
     fn carry(&mut self) -> bool {
+        self.mix_waited(now_ms());
         let ahead = self.clock.ahead();
         if let Some(a) = self.along.as_mut()
             && !carry_out(a, ahead)
@@ -6177,6 +6265,82 @@ mod tests {
         mix_fired(&fired(&a, &b));
         along_heard(&mut along, b.clone(), t0 - 12_000, false, false);
         assert!(along.as_ref().is_some_and(|n| n.placed && !n.playing));
+    }
+
+    /// The host's player hands over 200 ms before the blend it named, and the room says
+    /// its next song from then: a listener that hears it before its own blend is due (at
+    /// no latency, all 200 ms before) keeps the blend it was told of, and waits for the
+    /// song as one blended into; made, it plays on as it is; not made in time, it is
+    /// played as any. A skip to that song well before the blend, or to another, is a skip.
+    #[test]
+    fn a_guest_at_no_latency_blends_when_the_host_hands_over_a_moment_early() {
+        use super::*;
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b, c) = (mix_song("youtube:mixQQQQQQQQ"), mix_song("youtube:mixRRRRRRRR"), mix_song("youtube:mixSSSSSSSS"));
+        *FIRED.lock().unwrap() = None;
+        *ROOM_QUEUE.lock().unwrap() = Some(vec![(b.clone(), HOST.to_owned())]);
+        // Listening to A with the room, its blend into B told to the player, due at `at`
+        // here (the host's clock is this one's).
+        let armed = |until: i64| {
+            let f = Follow { room: Room { door: "d".repeat(22), token: "t".repeat(22) }, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: String::new(), asks: tokio::sync::mpsc::unbounded_channel().0, rejoin: false };
+            let mut room = Listening::new(f);
+            let here = now_ms();
+            room.clock.heard(here, here, Instant::now());
+            let mut along = Along::new(a.clone(), here - 190_000, true, false);
+            (along.asked, along.placed, along.made) = (Some(Instant::now()), true, Some(true));
+            room.along = Some(along);
+            let cue = mix_cue(&a.uri, &b.uri, here + until);
+            room.mix_heard(Some(cue.clone()), &a, true);
+            assert_eq!(room.mix_told.as_ref().map(|t| t.1), Some(cue.at_ms), "not told of the blend");
+            (room, cue, here)
+        };
+        let waits = |room: &Listening| room.along.as_ref().is_some_and(|n| n.track.uri == b.uri && n.asked.is_some() && n.placed && n.made == Some(true));
+        // The host hands over 200 ms before the blend, and is heard at once (no mix said
+        // with the next song): the blend told stays, and the song is waited for.
+        let (mut room, cue, here) = armed(200);
+        room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, here);
+        assert!(room.mix_told.is_some(), "the blend with the room was called off 200 ms before it");
+        assert!(waits(&room), "the room's next song is started here over the blend");
+        // (Said again meanwhile, as the host's song comes in: still waited for.)
+        room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, here + 50);
+        assert!(room.mix_told.is_some() && waits(&room));
+        // The player made it: the song plays on as it is, and nothing of the blend is kept.
+        mix_fired(&PartyMixGo { cue: cue.clone(), from: a.clone(), to: b.clone(), local_at: cue.at_ms });
+        room.mix_waited(cue.at_ms + 10);
+        assert!(room.mix_early.is_none() && room.mix_told.is_none() && FIRED.lock().unwrap().is_none());
+        assert!(waits(&room));
+        // (And a jump of the host's in it later is one: nothing of the blend hides it.)
+        room.room_song(b.clone(), cue.at_ms - 60_000, true, false, None, cue.at_ms + 5_000);
+        assert!(room.along.as_ref().is_some_and(|n| !n.placed), "a jump after the blend wasn't placed");
+        // Not made in time (the next song not ready here): played as any, the player told.
+        let (mut room, cue, here) = armed(200);
+        room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, here);
+        room.mix_waited(cue.at_ms + MIX_GRACE_MS);
+        assert!(waits(&room), "given up before the last moment for it");
+        room.mix_waited(cue.at_ms + MIX_GRACE_MS + MIX_EARLY_SLACK_MS + 1);
+        assert!(room.mix_early.is_none() && room.mix_told.is_none());
+        assert!(room.along.as_ref().is_some_and(|n| n.track.uri == b.uri && n.asked.is_none() && !n.placed), "never played here");
+        // Paused by the room meanwhile, or on to another song: as any.
+        for (track, playing) in [(b.clone(), false), (c.clone(), true)] {
+            let (mut room, cue, here) = armed(200);
+            room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, here);
+            room.room_song(track.clone(), cue.at_ms - 12_000, playing, false, None, here + 50);
+            assert!(room.mix_early.is_none() && room.mix_told.is_none());
+            assert!(room.along.as_ref().is_some_and(|n| n.track.uri == track.uri && n.asked.is_none()));
+        }
+        // A skip to the next song well before the blend (5 s), or to another song: a skip.
+        for (track, until) in [(b.clone(), 5_000), (c.clone(), 200)] {
+            let (mut room, _, here) = armed(until);
+            room.room_song(track.clone(), here, true, false, None, here);
+            assert!(room.mix_told.is_none() && room.mix_early.is_none(), "{}: the blend kept", track.uri);
+            assert!(room.along.as_ref().is_some_and(|n| n.track.uri == track.uri && n.asked.is_none()));
+        }
+        // Blended already as the room says so: as ever (see `along_heard`).
+        let (mut room, cue, _) = armed(200);
+        mix_fired(&PartyMixGo { cue: cue.clone(), from: a.clone(), to: b.clone(), local_at: cue.at_ms });
+        room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, cue.at_ms + 100);
+        assert!(room.mix_early.is_none() && room.mix_told.is_none() && waits(&room) && FIRED.lock().unwrap().is_none());
+        *ROOM_QUEUE.lock().unwrap() = None;
     }
 
     /// A party over, or one taken over by this noobify as its host, keeps nothing of a
