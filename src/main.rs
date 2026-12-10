@@ -859,6 +859,12 @@ struct App {
     covers_asked: std::collections::HashSet<String>,
     /// Those of them whose lookup failed, to be asked again on a later visit.
     covers_failed: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The covers looked up ahead for crates not opened yet (see `want_prefill`): this
+    /// run's budget of them, whether one is being looked up now, and when the last was
+    /// begun.
+    prefill: dig::Prefill,
+    prefilling: Arc<std::sync::atomic::AtomicBool>,
+    prefill_at: Option<Instant>,
     /// The song row the pointer rests on, since when, and whether its sound was asked for.
     resting: Option<(String, Instant, bool)>,
     /// When Home was last got ready again because the song changed.
@@ -3638,6 +3644,9 @@ impl App {
             rows_loading: Vec::new(),
             covers_asked: std::collections::HashSet::new(),
             covers_failed: Default::default(),
+            prefill: Default::default(),
+            prefilling: Default::default(),
+            prefill_at: None,
             resting: None,
             home_redone: None,
             home_for: String::new(),
@@ -5498,6 +5507,38 @@ impl App {
             let cards = crate::limits::area("crates", || dig::covered(found.clone()));
             lock(&failed).extend(dig::covers_failed(&found));
             let _ = tx.send(Msg::Covers(id, cards));
+            ctx.request_repaint();
+        });
+    }
+
+    /// How long after one cover lookup ahead the next may begin.
+    const PREFILL_APART: Duration = Duration::from_millis(700);
+
+    /// The first crates of the shelf in view on Your crates (`shelf`, as shown): the
+    /// next of them without a collage has its covers looked up in the catalogue, one
+    /// crate at a time and a few in a run of noobify (see `dig::Prefill`), and its
+    /// card shows them when they are there. A song starting, a page loading and a
+    /// crate being dug into go first; nothing is asked in the demo, offline or in a
+    /// sealed run, and a crate nothing came of keeps its sleeve.
+    fn want_prefill(&mut self, ctx: &egui::Context, shelf: Vec<String>) {
+        if self.demo || self.prefill.left() == 0 || self.prefilling.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(wait) = self.prefill_at.and_then(|at| Self::PREFILL_APART.checked_sub(at.elapsed())) {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        let busy = self.loading || self.player.as_ref().is_some_and(|p| p.state.locked().loading);
+        let Some(cr) = self.prefill.next(&shelf, busy) else { return };
+        self.prefilling.store(true, Ordering::Relaxed);
+        self.prefill_at = Some(Instant::now());
+        let (tx, ctx, id, under_way) = (self.tx.clone(), ctx.clone(), self.page_id(), self.prefilling.clone());
+        crate::pool::spawn(move || {
+            let found = crate::limits::area("crates", || dig::prefill(cr));
+            under_way.store(false, Ordering::Relaxed);
+            if found {
+                let _ = tx.send(Msg::Covers(id, dig::covered(vec![cr])));
+            }
             ctx.request_repaint();
         });
     }

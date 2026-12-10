@@ -1332,6 +1332,12 @@ pub fn note_collage(cr: &Crate, songs: &[Track]) -> bool {
     if covers.len() < COLLAGE {
         return false;
     }
+    keep_collage(cr, covers)
+}
+
+/// These four covers are the crate's collage from now on, kept in the profile. Says
+/// whether that changed anything.
+fn keep_collage(cr: &Crate, covers: Vec<String>) -> bool {
     let json = collages(|all| {
         if all.get(cr.name) == Some(&covers) {
             return None;
@@ -1342,6 +1348,194 @@ pub fn note_collage(cr: &Crate, songs: &[Track]) -> bool {
     let Some(json) = json else { return false };
     let _ = crate::config::save(collages_file(), json);
     true
+}
+
+/// Where a crate's sleeve stands on the colour wheel among the crates of its part of
+/// the world, and how many places that wheel has (one for each of them): what
+/// `views::sleeve_look` turns its hue by. The places are evenly apart, and a crate is
+/// a long stride round from the one listed before it in `CRATES`, so no two crates of
+/// one part of the world share a colour, and those listed together are far apart.
+/// None for a crate not listed there.
+pub fn sleeve_turn(cr: &Crate) -> Option<(usize, usize)> {
+    let count = CRATES.iter().filter(|c| c.region == cr.region).count();
+    let nth = CRATES.iter().filter(|c| c.region == cr.region).position(|c| c.name == cr.name)?;
+    Some(((nth * sleeve_stride(count)) % count, count))
+}
+
+/// The stride round a wheel of `count` places that visits every one: the first at or
+/// past the golden section of it that shares no factor with it.
+fn sleeve_stride(count: usize) -> usize {
+    let shared = |mut a: usize, mut b: usize| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let from = ((count as f32 * 0.382).round() as usize).max(1);
+    (from..).find(|s| shared(*s, count) == 1).unwrap_or(1)
+}
+
+/// How many crates' covers are looked up ahead in one run of noobify (`Prefill`), at
+/// most: a shelf's worth, once. The rest keep their sleeves until they are opened.
+pub const PREFILL_A_SESSION: usize = 8;
+/// How far along the shelf in view covers are looked up ahead: its first crates, the
+/// ones a listener sees as the page opens.
+pub const PREFILL_A_SHELF: usize = 8;
+/// Whose catalogue the covers looked up ahead come from (`catalog`): the host asked.
+pub const PREFILL_HOST: &str = "api.deezer.com";
+
+/// What the catalogue is searched for, for a crate's covers ahead of its opening: the
+/// crate's name up to its "&" ("Coladeira & funaná": "Coladeira"), without the words
+/// that are about the crate rather than its music ("Boom bap deep cuts": "Boom bap").
+/// Not its `query`, which is worded for YouTube's search ("underground hip hop 1995 12
+/// inch") and finds nothing in a catalogue.
+pub fn prefill_query(cr: &Crate) -> String {
+    let head = cr.name.split(" & ").next().unwrap_or(cr.name);
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let two = words.get(i + 1).map(|next| format!("{} {next}", words[i]).to_lowercase());
+        if two.as_deref() == Some("deep cuts") {
+            i += 2;
+        } else if words[i].eq_ignore_ascii_case("tapes") {
+            i += 1;
+        } else {
+            kept.push(words[i]);
+            i += 1;
+        }
+    }
+    kept.join(" ")
+}
+
+/// Words that name no scene by themselves: a playlist is not taken for a crate's
+/// because its name says "pop".
+const PREFILL_PLAIN: [&str; 26] = ["pop", "rock", "folk", "jazz", "rap", "soul", "funk", "music", "deep", "cuts", "new", "early", "tapes", "and", "the", "of", "club", "beat", "scene", "beats", "old", "antigo", "modern", "revival", "hip", "hop"];
+
+/// A name as its words, folded (see `fold`): lower case, no accents, letters and
+/// digits only.
+fn plain_words(name: &str) -> Vec<String> {
+    crate::fold::fold(name).to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// The word a playlist's name must say to be taken for this crate's: the longest of
+/// what it is searched by that names a scene ("Zamrock", "Memphis" of "Memphis rap"),
+/// else of the crate's whole name. None when no word of it does ("Funk & pop").
+fn prefill_word(cr: &Crate) -> Option<String> {
+    let telling = |name: &str| plain_words(name).into_iter().filter(|w| w.chars().count() > 2 && !PREFILL_PLAIN.contains(&w.as_str())).rev().max_by_key(|w| w.chars().count());
+    telling(&prefill_query(cr)).or_else(|| telling(cr.name))
+}
+
+/// A crate's four covers out of what the catalogue's playlists for it are shown by
+/// (`catalog::list_covers`: name and cover, best first): the first four, each a
+/// different picture, of playlists whose name says the crate's word (`prefill_word`).
+/// None with fewer than four: the crate keeps its sleeve.
+pub fn prefill_pick(cr: &Crate, lists: &[(String, String)]) -> Option<Vec<String>> {
+    let word = prefill_word(cr)?;
+    let mut covers: Vec<String> = Vec::new();
+    for (name, cover) in lists {
+        let said = plain_words(name);
+        if covers.len() < COLLAGE && !cover.is_empty() && !covers.contains(cover) && (said.contains(&word) || said.concat().contains(&word)) {
+            covers.push(cover.clone());
+        }
+    }
+    (covers.len() == COLLAGE).then_some(covers)
+}
+
+/// How many crates are being dug into right now (`crate_songs`): while one is, no
+/// cover is looked up ahead (`Prefill::next`).
+static OPENING_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// (In a test, on its own thread only: the tests dig into crates all at once.)
+#[cfg(test)]
+thread_local!(static OPENING_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Whether a crate is being dug into right now.
+pub fn opening_now() -> bool {
+    #[cfg(test)]
+    return OPENING_HERE.get() > 0;
+    #[cfg(not(test))]
+    return OPENING_NOW.load(std::sync::atomic::Ordering::Relaxed) > 0;
+}
+
+/// A crate being dug into, for as long as this is held.
+struct OpeningNow;
+
+impl OpeningNow {
+    fn begin() -> OpeningNow {
+        #[cfg(test)]
+        OPENING_HERE.set(OPENING_HERE.get() + 1);
+        OPENING_NOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        OpeningNow
+    }
+}
+
+impl Drop for OpeningNow {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        OPENING_HERE.set(OPENING_HERE.get() - 1);
+        OPENING_NOW.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Real covers for crates not opened yet: the first few crates of the shelf in view
+/// get four covers from the catalogue (Deezer's, `catalog::list_covers`: one light
+/// question each, of playlists of their scene), kept as their collage for good
+/// (`crate-collages.json`), until the crate is opened and its own songs' covers take
+/// their place (`note_collage`). Never YouTube: a cover was a playlist search there
+/// for every crate shown.
+/// Gently: `PREFILL_A_SESSION` crates in a run of noobify at most, each asked about
+/// once whatever came of it, one at a time; nothing while offline or in a sealed run
+/// (`net::allows`), while the catalogue limits noobify, nor while a song is starting,
+/// a page is loading or a crate is being dug into (`busy`): those go first, and the
+/// crate waits for a later frame with its place in the budget untouched.
+pub struct Prefill {
+    left: usize,
+    asked: std::collections::HashSet<String>,
+}
+
+impl Default for Prefill {
+    fn default() -> Self {
+        Prefill { left: PREFILL_A_SESSION, asked: Default::default() }
+    }
+}
+
+impl Prefill {
+    /// How many crates may still be looked up this run.
+    pub fn left(&self) -> usize {
+        self.left
+    }
+
+    /// The crate to look up now, of the shelf in view (`shelf`: its crates' names in
+    /// the order shown): the first of its first `PREFILL_A_SHELF` that has no collage
+    /// and was not asked about yet. None while anything else wants the line (`busy`),
+    /// while nothing may be asked, or once the run's budget is spent; taking one
+    /// spends it.
+    pub fn next(&mut self, shelf: &[String], busy: bool) -> Option<&'static Crate> {
+        if busy || self.left == 0 || opening_now() || !crate::net::allows(PREFILL_HOST) || crate::limits::DEEZER.limited() {
+            return None;
+        }
+        let cr = shelf.iter().take(PREFILL_A_SHELF).filter(|name| !self.asked.contains(*name)).filter_map(|name| by_name(name)).find(|cr| collage(cr.name).is_none())?;
+        self.asked.insert(cr.name.to_owned());
+        self.left -= 1;
+        Some(cr)
+    }
+}
+
+/// Looks one crate's covers up in the catalogue (`Prefill`) and keeps them as its
+/// collage: one question, none when the crate has a collage by now or when one is
+/// being dug into. Says whether it has a collage it had not. On anything else (no
+/// answer, fewer than four covers) the crate keeps its sleeve.
+pub fn prefill(cr: &Crate) -> bool {
+    if collage(cr.name).is_some() || opening_now() || !crate::net::allows(PREFILL_HOST) {
+        return false;
+    }
+    let lists = crate::limits::labelled("cover", || crate::catalog::list_covers(&prefill_query(cr)));
+    // (Opened meanwhile: its own songs' covers are its collage, and stay.)
+    if collage(cr.name).is_some() {
+        return false;
+    }
+    prefill_pick(cr, &lists).is_some_and(|covers| keep_collage(cr, covers))
 }
 
 /// When a crate is from, as its sleeve stamps it: "70s", "60s–70s" for one that spans
@@ -1640,6 +1834,8 @@ pub fn crate_songs(cr: &Crate, max: usize, alive: Alive) -> Vec<Track> {
     }
     let cut = cut(cr.name);
     let purse = Purse::of(CHECKS_A_CRATE);
+    // (No cover is looked up ahead meanwhile: see `Prefill`.)
+    let _opening = OpeningNow::begin();
     let (songs, waiting) = crate::limits::labelled("gems", || gems_now(cr, max, cut, u64::MAX, false, alive, Check::Sure(&purse)));
     let of = |songs: Vec<Track>| songs.into_iter().map(|t| of_crate(cr, t)).collect::<Vec<_>>();
     let (songs, waiting) = (of(songs), of(waiting));
@@ -3477,6 +3673,170 @@ pub(crate) mod counts {
             let (_, never_opened) = counted(new_run(), "crates", || covers_failed(&crates[..2]));
             assert_eq!(never_opened, vec![crates[0].name.to_owned(), crates[1].name.to_owned()]);
         });
+    }
+
+    /// What a run wanted of the catalogue (Deezer) and of YouTube, with what it gave.
+    fn asked_of_both<R>(run: u64, f: impl FnOnce() -> R) -> (usize, usize, R) {
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let got = crate::limits::area("crates", f);
+            let of = |service: &str| crate::limits::wanted(service).iter().map(|(_, n)| n).sum::<usize>();
+            (of("Deezer"), of("YouTube"), got)
+        })
+    }
+
+    /// Covers looked up ahead keep to their budget and to the front of the shelf in
+    /// view: eight crates in a run of noobify, the shelf's first eight and no further,
+    /// one question of the catalogue each and none of YouTube, each crate asked about
+    /// once whatever came of it; and a crate that has a collage is not asked about.
+    #[test]
+    fn covers_ahead_keep_to_their_budget_and_the_front_of_the_shelf() {
+        assert!(PREFILL_A_SESSION <= 8 && (6..=8).contains(&PREFILL_A_SHELF));
+        with_fixtures(|| {
+            crate::limits::tests::open(&crate::limits::DEEZER);
+            let shelf: Vec<String> = CRATES.iter().take(20).map(|c| c.name.to_owned()).collect();
+            let (catalogue, youtube, (taken, left, again)) = asked_of_both(new_run(), || {
+                let mut ahead = Prefill::default();
+                let mut taken = Vec::new();
+                while let Some(cr) = ahead.next(&shelf, false) {
+                    taken.push(cr.name.to_owned());
+                    // (Nothing answers in a test: its sleeve stays.)
+                    assert!(!prefill(cr));
+                    assert_eq!(collage(cr.name), None);
+                }
+                // Spent: another shelf, further down, gets nothing this run.
+                let further: Vec<String> = CRATES.iter().skip(40).take(8).map(|c| c.name.to_owned()).collect();
+                (taken, ahead.left(), ahead.next(&shelf, false).is_some() || ahead.next(&further, false).is_some())
+            });
+            assert_eq!(taken, shelf[..PREFILL_A_SHELF.min(PREFILL_A_SESSION)]);
+            assert_eq!((catalogue, youtube), (taken.len(), 0), "one light question a crate, none of YouTube");
+            assert_eq!((left, again), (PREFILL_A_SESSION - taken.len(), false));
+            // The front of the shelf only, and only what has no collage there: with its
+            // first crate's collage kept and budget to spare, the ninth is still not asked.
+            let (catalogue, youtube, (taken, left)) = asked_of_both(new_run(), || {
+                let song = |n: usize| Track { uri: format!("youtube:AheadHas{n:03}"), art: Some(format!("https://i.ytimg.com/vi/AheadHas{n:03}/hqdefault.jpg")), ..Default::default() };
+                assert!(note_collage(&CRATES[0], &(0..4).map(song).collect::<Vec<_>>()));
+                let mut ahead = Prefill { left: 20, asked: Default::default() };
+                let mut taken = Vec::new();
+                while let Some(cr) = ahead.next(&shelf, false) {
+                    taken.push(cr.name.to_owned());
+                    prefill(cr);
+                }
+                // (And one that has a collage is never asked about, even asked outright.)
+                assert!(!prefill(&CRATES[0]));
+                (taken, ahead.left())
+            });
+            assert_eq!(taken, shelf[1..PREFILL_A_SHELF]);
+            assert_eq!((catalogue, youtube, left), (PREFILL_A_SHELF - 1, 0, 20 - (PREFILL_A_SHELF - 1)));
+        });
+    }
+
+    /// Covers are looked up ahead only when nothing else wants the line and something
+    /// may be asked: not while a song is starting or a page loading (`busy`), not while
+    /// a crate is being dug into, not offline, not in a sealed run, not while the
+    /// catalogue limits noobify. Then nothing is asked of anyone, and nothing is spent
+    /// of the run's budget: the crate is still first in line afterwards.
+    #[test]
+    fn covers_ahead_wait_for_everything_else_and_ask_nothing_offline_or_sealed() {
+        let shelf: Vec<String> = CRATES.iter().skip(20).take(8).map(|c| c.name.to_owned()).collect();
+        let quiet = |held: &'static str, hold: &(dyn Fn() + Sync), busy: bool| {
+            let shelf = shelf.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    with_fixtures(|| {
+                        crate::limits::tests::open(&crate::limits::DEEZER);
+                        let (catalogue, youtube, left) = asked_of_both(new_run(), || {
+                            hold();
+                            let mut ahead = Prefill::default();
+                            assert!(ahead.next(&shelf, busy).is_none(), "{held}: a cover was looked up ahead");
+                            // (Even asked outright, nothing leaves offline or sealed.)
+                            if !crate::net::allows(PREFILL_HOST) {
+                                assert!(!prefill(by_name(&shelf[0]).unwrap()), "{held}");
+                            }
+                            ahead.left()
+                        });
+                        assert_eq!((catalogue, youtube, left), (0, 0, PREFILL_A_SESSION), "{held}");
+                        crate::limits::tests::open(&crate::limits::DEEZER);
+                    });
+                })
+                .join()
+                .unwrap();
+            });
+        };
+        quiet("busy", &|| {}, true);
+        quiet("offline", &crate::net::offline_here, false);
+        quiet("sealed", &|| crate::net::SEALED_HERE.with(|s| s.set(true)), false);
+        quiet("limited", &|| crate::limits::tests::hold(&crate::limits::DEEZER), false);
+        // A crate being dug into (its page opening, its card's play button): it goes first.
+        with_fixtures(|| {
+            crate::limits::tests::open(&crate::limits::DEEZER);
+            let (catalogue, _, (during, after)) = asked_of_both(new_run(), || {
+                let mut ahead = Prefill::default();
+                let opening = OpeningNow::begin();
+                let during = (ahead.next(&shelf, false).is_some(), prefill(by_name(&shelf[0]).unwrap()), ahead.left());
+                drop(opening);
+                (during, ahead.next(&shelf, false).map(|cr| cr.name.to_owned()))
+            });
+            assert_eq!(during, (false, false, PREFILL_A_SESSION));
+            assert_eq!((after.as_deref(), catalogue), (Some(shelf[0].as_str()), 0));
+        });
+        // Digging into a crate holds the line for as long as it digs, and no longer.
+        // (Read with its lines ended one way: a Windows checkout ends them "\r\n".)
+        let src = include_str!("dig.rs").replace("\r\n", "\n");
+        let from = src.find("\npub fn crate_songs(").unwrap();
+        assert!(src[from..from + src[from..].find("\n}\n").unwrap()].contains("let _opening = OpeningNow::begin();"));
+        assert!(!opening_now());
+    }
+
+    /// What the catalogue is searched for, for a crate's covers, and which of what it
+    /// answers are taken: four different covers of playlists that name the crate's
+    /// scene, kept as its collage for good, until the crate's own songs' covers take
+    /// their place. Fewer than four, or playlists of something else: its sleeve stays.
+    #[test]
+    fn covers_ahead_are_four_of_its_scenes_playlists_kept_for_good() {
+        let named = |name: &'static str| Crate { name, place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "worded for youtube 1970s 12 inch", now: false };
+        for (name, query, word) in [("Boom bap deep cuts", "Boom bap", "boom"), ("Memphis rap tapes", "Memphis rap", "memphis"), ("Coladeira & funaná", "Coladeira", "coladeira"), ("Zamrock", "Zamrock", "zamrock"), ("Québec chanson & prog", "Québec chanson", "chanson"), ("Jazz rap & abstract", "Jazz rap", "abstract")] {
+            let cr = named(name);
+            assert_eq!((prefill_query(&cr).as_str(), prefill_word(&cr).as_deref()), (query, Some(word)), "{name}");
+        }
+        assert_eq!(prefill_word(&named("Funk & pop")), None);
+        // Every crate there is has something to be searched by.
+        assert!(CRATES.iter().all(|cr| !prefill_query(cr).trim().is_empty()));
+        let list = |name: &str, cover: &str| (name.to_owned(), cover.to_owned());
+        let zam = named("Zamrock");
+        let lists = [list("Zamrock", "a"), list("Latin Grammy 2026", "x"), list("zam rock", "b"), list("ZAMROCK!", "a"), list("Welcome to Zamrock", "c"), list("70s rock", "y"), list("Zamrock nights", ""), list("Zamrock & more", "d"), list("Zamrock again", "e")];
+        assert_eq!(prefill_pick(&zam, &lists), Some(["a", "b", "c", "d"].map(str::to_owned).to_vec()));
+        assert_eq!(prefill_pick(&zam, &lists[..6]), None, "three covers are no collage");
+        assert_eq!(prefill_pick(&named("Funk & pop"), &lists), None);
+        with_fixtures(|| {
+            crate::limits::tests::open(&crate::limits::DEEZER);
+            let cr = named("Ahead Kept 840 & more");
+            let (catalogue, youtube, ()) = asked_of_both(new_run(), || {
+                let answer = |covers: &[&str]| serde_json::json!({"data": covers.iter().map(|c| serde_json::json!({"title": "Ahead Kept 840 mix", "picture_medium": format!("https://covers.test/{c}.jpg"), "picture_type": "cover"})).collect::<Vec<_>>()});
+                // Three covers: nothing is kept, and its sleeve stays.
+                crate::catalog::list_covers_answered("Ahead Kept 840", answer(&["a", "b", "b", "c"]));
+                assert!(!prefill(&cr));
+                assert_eq!(collage(cr.name), None);
+                crate::catalog::list_covers_answered("Ahead Kept 840", answer(&["a", "b", "b", "c", "d", "e"]));
+                assert!(prefill(&cr));
+                let four = ["a", "b", "c", "d"].map(|c| format!("https://covers.test/{c}.jpg"));
+                assert_eq!(collage(cr.name), Some(four.clone()));
+                // Kept in the profile, where every collage is; and not looked up again.
+                let kept: std::collections::HashMap<String, Vec<String>> = serde_json::from_slice(&std::fs::read(collages_file()).unwrap()).unwrap();
+                assert_eq!(kept.get(cr.name), Some(&four.to_vec()));
+                assert!(!prefill(&cr));
+                // Opened, its own songs' covers are its collage from then on.
+                let song = |n: usize| Track { uri: format!("youtube:AheadOwn{n:03}"), art: Some(format!("own-{n}")), ..Default::default() };
+                assert!(note_collage(&cr, &(0..4).map(song).collect::<Vec<_>>()));
+                assert_eq!(collage(cr.name).map(|c| c[0].clone()), Some("own-0".to_owned()));
+            });
+            // (Answered from what was kept: nothing was asked of anyone.)
+            assert_eq!((catalogue, youtube), (0, 0));
+        });
+        // Never YouTube's search: the catalogue's, and nothing else.
+        let src = include_str!("dig.rs").replace("\r\n", "\n");
+        let from = src.find("\npub fn prefill(").unwrap();
+        let body = &src[from..from + src[from..].find("\n}\n").unwrap()];
+        assert!(body.contains("crate::catalog::list_covers(") && !body.contains("youtube") && !body.contains("discogs"), "{body}");
     }
 
     /// A crate's card is its sleeve until the crate is opened, then four of its songs'

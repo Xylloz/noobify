@@ -1901,6 +1901,9 @@ impl App {
         let mut rest_dig = false;
         let mut want_rows: Vec<u8> = Vec::new();
         let mut want_covers: Vec<String> = Vec::new();
+        // The first crates of the shelf in view on Your crates (see `want_prefill`).
+        let storefront = matches!(&self.nav, Some(Nav::YouTube(u)) if u == "crates:");
+        let mut shelf_in_view: Option<Vec<String>> = None;
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
         // (Made again when the list changes, by its `stamp`: by its length alone, a
@@ -3023,6 +3026,9 @@ impl App {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
                     for &(kind, c) in cards {
                         let (mut clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
+                        if storefront && shelf_in_view.is_none() && ui.is_rect_visible(resp.rect) {
+                            shelf_in_view = Some(cards.iter().take(crate::dig::PREFILL_A_SHELF).filter_map(|(_, c)| c.id.strip_prefix("crate:").map(str::to_owned)).collect());
+                        }
                         if crates_page && c.art.is_none() && near(ui, resp.rect.top()) {
                             if let Some(name) = c.id.strip_prefix("crate:") {
                                 want_covers.push(name.to_owned());
@@ -3168,6 +3174,9 @@ impl App {
         }
         if !want_covers.is_empty() {
             self.want_covers(&ctx, want_covers);
+        }
+        if let Some(shelf) = shelf_in_view.filter(|shelf| !shelf.is_empty()) {
+            self.want_prefill(&ctx, shelf);
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
         // Played while the list is still arriving (whole, in its own order): the rest
@@ -8256,55 +8265,118 @@ fn sleeve_ink(fill: Color32, text: Color32) -> Color32 {
     inks.into_iter().find(|c| theme::contrast(*c, fill) >= theme::TEXT_CONTRAST).unwrap_or(best)
 }
 
-/// A crate's sleeve, drawn rather than fetched: the colour of its part of the world
-/// (`theme::tint`, so it sits with the theme), a record's grooves coming out of one
-/// corner, when it is from stamped on the accent (`dig::era_stamp`), its family of
-/// sound, and its name and place in the theme's own faces. A small one (a tile's, the
-/// rail's) is its colour, its grooves and its stamp.
+/// What one crate's sleeve is made of: its card's colour and what is written on it,
+/// its record's label (its sticker's colour too) and what is written on that, the
+/// record itself, where the record sits (`motif`) and how the card is trimmed.
+pub(crate) struct SleeveLook {
+    pub fill: Color32,
+    pub ink: Color32,
+    pub label: Color32,
+    pub label_ink: Color32,
+    pub vinyl: Color32,
+    pub motif: u8,
+    pub trim: u8,
+}
+
+/// How many ways a record sits on its sleeve (`SleeveLook::motif`).
+pub(crate) const SLEEVE_MOTIFS: u8 = 4;
+
+/// A crate's own look, worked out from its name, when it is from and its part of the
+/// world, the same every time. Every crate of one part of the world was that part's
+/// one colour: sixteen hip-hop crates from North America made a wall of one green.
+/// Now each has a hue of its own, its place on a colour wheel shared out evenly among
+/// the crates of its part of the world (`dig::sleeve_turn`), and its record sits as
+/// its place there says, so the crates nearest it in colour hold their record another
+/// way. Its tone, its label's colour and its trim are drawn by lot from its name, time
+/// and place. Deep on the dark themes and pastel on the light ones (as `theme::tint`),
+/// and what is written reads on what it is written on (`sleeve_ink`).
+pub(crate) fn sleeve_look(cr: &crate::dig::Crate, p: &theme::Palette) -> SleeveLook {
+    let step = |h: u32, b: u8| (h ^ b as u32).wrapping_mul(0x01000193);
+    let lot = crate::dig::era_stamp(cr).bytes().chain([0, cr.region]).fold(cr.name.bytes().fold(0x811c9dc5u32, step), step);
+    // (A crate listed nowhere has a place by lot.)
+    let (place, places) = crate::dig::sleeve_turn(cr).unwrap_or(((lot % 89) as usize, 89));
+    let hue = (cr.region as f32 * 47.0 + place as f32 * 360.0 / places as f32) % 360.0;
+    // Four ways round the wheel, so three places either side hold theirs another way
+    // (and the last place, where the wheel closes on a place that would hold it alike).
+    let motif = if place + 1 == places && place % SLEEVE_MOTIFS as usize == 0 && places > 2 { 2 } else { (place % SLEEVE_MOTIFS as usize) as u8 };
+    let light = p.light();
+    let tones: [(f32, f32); 3] = if light { [(0.40, 0.80), (0.48, 0.76), (0.34, 0.84)] } else { [(0.34, 0.24), (0.42, 0.20), (0.30, 0.27)] };
+    let (s, l) = tones[(lot >> 12) as usize % 3];
+    let of = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+    let fill = of(theme::hsl(hue, s, l));
+    // Its label, from across the colour wheel or next to it: it stands out or it sits in.
+    let label_hue = hue + [150.0, 180.0, 210.0, 38.0][(lot >> 16) as usize % 4];
+    let label = of(if light { theme::hsl(label_hue, 0.55, 0.28) } else { theme::hsl(label_hue, 0.55, 0.72) });
+    let vinyl = of(if light { theme::hsl(hue, 0.22, 0.17) } else { theme::hsl(hue, 0.25, 0.07) });
+    SleeveLook { fill, ink: sleeve_ink(fill, p.text), label, label_ink: sleeve_ink(label, p.text), vinyl, motif, trim: ((lot >> 20) % 3) as u8 }
+}
+
+/// A crate's sleeve, drawn rather than fetched: a record sleeve of its own colours
+/// (`sleeve_look`), its record coming out of it one of four ways, when it is from on
+/// a sticker (`dig::era_stamp`) and its family of sound stamped beside it. Its name
+/// and its place are not written on it: a card says both right under its cover, and
+/// said them twice. A small one (a tile's, the rail's) is its colour, a record in its
+/// corner and when it is from.
 fn sleeve(ui: &Ui, rect: Rect, cr: &crate::dig::Crate, radius: f32) {
     let p = pal();
-    let tint = theme::tint(crate::dig::REGIONS[cr.region as usize % crate::dig::REGIONS.len()]);
-    let fill = Color32::from_rgb(tint.r(), tint.g(), tint.b());
-    let ink = sleeve_ink(fill, p.text);
+    let look = sleeve_look(cr, &p);
     let w = rect.width().min(rect.height());
-    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_filled(rect, radius, look.fill);
     let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
-    // The record, most of it off the sleeve: its grooves, and the edge of its label.
-    let centre = rect.right_bottom() + vec2(w * 0.06, w * 0.06);
-    let step = (w * 0.05).max(3.0);
-    let mut groove = w * 0.34;
-    while groove < w * 1.2 {
-        painter.circle_stroke(centre, groove, Stroke::new(1.0, ink.gamma_multiply(0.07)));
+    let small = w < 90.0;
+    // How it is trimmed: a spine down its left edge, or two stripes across a corner.
+    let band = mix(look.fill, look.label, 0.55);
+    let spine = if !small && look.trim == 1 { (w * 0.055).round() } else { 0.0 };
+    if spine > 0.0 {
+        painter.rect_filled(Rect::from_min_size(rect.min, vec2(spine, rect.height())), 0.0, band);
+    }
+    if !small && look.trim == 2 {
+        for off in [0.0, 0.13] {
+            let (a, b) = (w * (0.44 - off), w * (0.37 - off));
+            painter.add(egui::Shape::convex_polygon(vec![pos2(rect.right() - a, rect.top()), pos2(rect.right() - b, rect.top()), pos2(rect.right(), rect.top() + b), pos2(rect.right(), rect.top() + a)], band, Stroke::NONE));
+        }
+    }
+    // The record: out of the side, out of a corner, whole, or rising from below.
+    let (centre, r) = match if small { 1 } else { look.motif } {
+        0 => (pos2(rect.right() + w * 0.10, rect.top() + w * 0.58), w * 0.50),
+        1 => (rect.right_bottom() + vec2(w * 0.06, w * 0.06), if small { w * 0.50 } else { w * 0.74 }),
+        2 => (pos2(rect.left() + w * 0.5, rect.top() + w * 0.61), w * 0.33),
+        _ => (pos2(rect.left() + w * 0.5, rect.bottom() + w * 0.05), w * 0.52),
+    };
+    painter.circle_filled(centre, r, look.vinyl);
+    let step = (r * 0.09).max(2.5);
+    let mut groove = r * 0.44;
+    while groove < r * 0.97 {
+        painter.circle_stroke(centre, groove, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.09)));
         groove += step;
     }
-    painter.circle_filled(centre, w * 0.24, mix(fill, p.accent, 0.45));
-    painter.circle_filled(centre, w * 0.035, fill);
+    painter.circle_stroke(centre, r, Stroke::new(1.0, look.ink.gamma_multiply(0.16)));
+    painter.circle_filled(centre, r * 0.36, look.label);
+    painter.circle_stroke(centre, r * 0.25, Stroke::new(1.0, look.label_ink.gamma_multiply(0.28)));
+    painter.circle_filled(centre, (r * 0.055).max(1.5), look.fill);
     let stamp = crate::dig::era_stamp(cr);
-    if w < 90.0 {
-        painter.text(rect.center() - vec2(w * 0.06, w * 0.06), egui::Align2::CENTER_CENTER, stamp, FontId::new((w * 0.24).clamp(9.0, 15.0), theme::bold()), ink);
+    if small {
+        painter.text(rect.center() - vec2(w * 0.08, w * 0.08), egui::Align2::CENTER_CENTER, stamp, FontId::new((w * 0.24).clamp(9.0, 15.0), theme::bold()), look.ink);
     } else {
         let pad = (w * 0.08).clamp(7.0, 14.0);
-        // When it is from, on the accent, as a price sticker sits on a sleeve.
-        let words = painter.layout_no_wrap(stamp, FontId::new((w * 0.075).clamp(10.0, 12.5), theme::bold()), p.on_accent());
-        let sticker = Rect::from_min_size(rect.min + vec2(pad, pad), words.size() + vec2(12.0, 6.0));
-        painter.rect_filled(sticker, sticker.height() / 2.0, p.accent);
-        painter.galley(sticker.min + vec2(6.0, 3.0), words, p.on_accent());
+        // When it is from, on its label's colour, as a price sticker sits on a sleeve.
+        let words = painter.layout_no_wrap(stamp, FontId::new((w * 0.075).clamp(10.0, 12.5), theme::bold()), look.label_ink);
+        let sticker = Rect::from_min_size(rect.min + vec2(pad + spine, pad), words.size() + vec2(12.0, 6.0));
+        painter.rect_filled(sticker, sticker.height() / 2.0, look.label);
+        painter.galley(sticker.min + vec2(6.0, 3.0), words, look.label_ink);
         if w >= 130.0 {
-            let family = crate::dig::FAMILIES[cr.family as usize % crate::dig::FAMILIES.len()];
-            painter.text(pos2(rect.right() - pad, sticker.center().y), egui::Align2::RIGHT_CENTER, family, FontId::proportional((w * 0.065).clamp(9.5, 11.5)), ink.gamma_multiply(0.72));
+            // Its family of sound, rubber-stamped: on a plate of the sleeve's own colour,
+            // so it reads there whatever of the record or the trim lies under it.
+            let family = crate::dig::FAMILIES[cr.family as usize % crate::dig::FAMILIES.len()].to_uppercase();
+            let words = painter.layout_no_wrap(family, FontId::new((w * 0.056).clamp(9.0, 10.5), theme::bold()), look.ink);
+            let plate = Rect::from_min_size(pos2(rect.right() - pad - words.size().x - 10.0, sticker.center().y - words.size().y / 2.0 - 3.0), words.size() + vec2(10.0, 6.0));
+            // (Only where there is room for it beside the sticker.)
+            if plate.left() >= sticker.right() + 6.0 {
+                painter.rect_filled(plate, 3.0, look.fill);
+                painter.rect_stroke(plate, 3.0, Stroke::new(1.0, look.ink.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+                painter.galley(plate.min + vec2(5.0, 3.0), words, look.ink);
+            }
         }
-        // Its name, as large as fits in the lower half, over its place.
-        let room = w - 2.0 * pad;
-        let place = painter.layout(cr.place.to_owned(), FontId::proportional((w * 0.07).clamp(9.5, 12.5)), ink.gamma_multiply(0.78), room);
-        let mut size = (w * 0.115).clamp(12.0, 22.0);
-        let mut name = painter.layout(cr.name.to_owned(), FontId::new(size, theme::bold()), ink, room);
-        while size > 10.0 && name.size().y + place.size().y > w * 0.56 {
-            size -= 1.0;
-            name = painter.layout(cr.name.to_owned(), FontId::new(size, theme::bold()), ink, room);
-        }
-        let place_at = pos2(rect.left() + pad, rect.bottom() - pad - place.size().y);
-        painter.galley(pos2(rect.left() + pad, place_at.y - 2.0 - name.size().y), name, ink);
-        painter.galley(place_at, place, ink);
     }
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
 }
@@ -8345,14 +8417,161 @@ fn every_crate_has_a_sleeve_drawn_in_code() {
         assert!(theme::contrast(ink, fill) >= theme::TEXT_CONTRAST, "{ink:?} on {fill:?}: {}", theme::contrast(ink, fill));
     }
     // Drawn with what is here: no picture file, no new face.
-    let src = include_str!("views.rs");
+    // (Read with its lines ended one way: a Windows checkout ends them "\r\n".)
+    let src = include_str!("views.rs").replace("\r\n", "\n");
     let from = src.find("\nfn sleeve(").unwrap();
     let body = &src[from..from + src[from..].find("\n}\n").unwrap()];
     for none in ["include_bytes", "art_image", "Image::", ".png", ".jpg", "FontFamily::Name"] {
         assert!(!body.contains(none), "a sleeve uses {none}");
     }
-    assert!(body.contains("theme::tint(") && body.contains("p.on_accent()") && body.contains("theme::bold()"));
+    assert!(body.contains("sleeve_look(") && body.contains("crate::dig::era_stamp(") && body.contains("theme::bold()"));
+    // Neither its name nor its place: its card says both under it.
+    for twice in ["cr.name", "cr.place"] {
+        assert!(!body.contains(twice), "a sleeve writes {twice}");
+    }
     assert!(src.matches(&format!("{}(ui, ", "card_cover")).count() >= 5, "cards draw their cover through it");
+}
+
+/// Every word in what was drawn, in the order drawn, with where each is.
+#[cfg(test)]
+fn words_drawn(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Pos2)> {
+    fn of(shape: &egui::Shape, into: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => into.push((t.galley.text().to_owned(), t.pos)),
+            egui::Shape::Vec(all) => all.iter().for_each(|s| of(s, into)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    shapes.iter().for_each(|s| of(&s.shape, &mut found));
+    found
+}
+
+/// A crate's sleeve writes when it is from and its family of sound, never the crate's
+/// name or its place: its card says those right under its cover, and said them twice
+/// (once in the square, once below it).
+#[cfg(test)]
+#[test]
+fn a_sleeve_writes_neither_its_crates_name_nor_its_place() {
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    for cr in crate::dig::CRATES {
+        for side in [212.0, 180.0, 132.0, 120.0, 44.0] {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| sleeve(ui, Rect::from_min_size(pos2(20.0, 20.0), vec2(side, side)), cr, 4.0));
+            out.textures_delta.clear();
+            let words: Vec<String> = words_drawn(&out.shapes).into_iter().map(|(w, _)| w).collect();
+            let family = crate::dig::FAMILIES[cr.family as usize].to_uppercase();
+            let stamp = crate::dig::era_stamp(cr);
+            assert!(words.contains(&stamp), "{} at {side}: no era on it, {words:?}", cr.name);
+            for word in &words {
+                assert!(*word == stamp || *word == family, "{} at {side} writes {word:?}", cr.name);
+                assert!(word != cr.name && word != cr.place, "{} at {side} writes its {word:?} twice", cr.name);
+            }
+        }
+    }
+}
+
+/// A crate's card is the same card whether its cover is its sleeve or its collage: as
+/// large, in the same place, its name and its place written once each under the
+/// cover at the same spots, so a collage arriving moves nothing.
+#[cfg(test)]
+#[test]
+fn a_collage_arriving_moves_nothing_on_its_card() {
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    let cr = &crate::dig::CRATES[0];
+    let tag = crate::limits::Tag { run: crate::dig::counts::new_run(), ..Default::default() };
+    crate::limits::with_tag(tag, || {
+        let shown = |art: Option<String>| {
+            let mut rects = Vec::new();
+            let mut words = Vec::new();
+            // (Twice: a first frame lays out, the second is as it is seen.)
+            for _ in 0..2 {
+                rects.clear();
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 680.0))), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
+                        for c in [crate::dig::card(cr, art.clone()), crate::dig::card(&crate::dig::CRATES[1], None)] {
+                            rects.push(card(ui, &c, Kind::YtList, 180.0).1.rect);
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+                words = words_drawn(&out.shapes);
+            }
+            let at = |what: &str| words.iter().filter(|(w, _)| w == what).map(|(_, at)| *at).collect::<Vec<_>>();
+            (rects, at(cr.name), at(cr.place))
+        };
+        assert_eq!(crate::dig::collage(cr.name), None);
+        let sleeved = shown(None);
+        let songs: Vec<crate::api::Track> = (0..4).map(|n| crate::api::Track { uri: format!("youtube:CardStays{n:03}"), art: Some(format!("file:///nowhere/card-stays-{n}.jpg")), ..Default::default() }).collect();
+        assert!(crate::dig::note_collage(cr, &songs));
+        let collaged = shown(crate::dig::collage(cr.name).map(|[first, ..]| first));
+        assert_eq!(sleeved.0, collaged.0, "the cards moved or changed size");
+        assert_eq!(sleeved.0[0].size(), vec2(180.0, 180.0 + 46.0));
+        // Its name and its place: once each, under the cover, where they were.
+        assert_eq!((sleeved.1.len(), sleeved.2.len()), (1, 1), "written {:?} {:?}", sleeved.1, sleeved.2);
+        assert_eq!((&sleeved.1, &sleeved.2), (&collaged.1, &collaged.2));
+        assert!(sleeved.1[0].y >= sleeved.0[0].top() + 180.0 && sleeved.2[0].y > sleeved.1[0].y);
+    });
+    // And the room a card takes is its width alone: nothing of its cover says how tall.
+    let src = include_str!("views.rs").replace("\r\n", "\n");
+    let from = src.find("\nfn card(ui: &mut Ui").unwrap();
+    assert!(src[from..].contains("ui.allocate_exact_size(vec2(width, width + 46.0), Sense::click())"));
+}
+
+/// No two crates of one part of the world wear the same sleeve: each has a colour of
+/// its own (they were all their part's one: North America's sixteen hip-hop crates a
+/// wall of one green), crates listed together are far apart on the colour wheel, and
+/// the ones nearest each other in colour hold their record another way. In the dark
+/// themes and the light ones alike.
+#[cfg(test)]
+#[test]
+fn neighbouring_crates_wear_different_sleeves() {
+    let hue_of = |c: Color32| {
+        let (r, g, b) = (c.r() as f32, c.g() as f32, c.b() as f32);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let h = if max == min { 0.0 } else if max == r { 60.0 * ((g - b) / (max - min)) } else if max == g { 60.0 * (2.0 + (b - r) / (max - min)) } else { 60.0 * (4.0 + (r - g) / (max - min)) };
+        h.rem_euclid(360.0)
+    };
+    let apart = |a: f32, b: f32| ((a - b).abs() % 360.0).min(360.0 - (a - b).abs() % 360.0);
+    let palettes: Vec<theme::Palette> = theme::THEMES.iter().filter_map(|t| t.palette).collect();
+    assert!(palettes.iter().any(|p| p.light()) && palettes.iter().any(|p| !p.light()), "a dark theme and a light one");
+    for p in &palettes {
+        for region in 0..crate::dig::REGIONS.len() as u8 {
+            let of: Vec<&crate::dig::Crate> = crate::dig::CRATES.iter().filter(|c| c.region == region).collect();
+            let looks: Vec<SleeveLook> = of.iter().map(|cr| sleeve_look(cr, p)).collect();
+            for i in 0..of.len() {
+                for j in 0..i {
+                    let (a, b) = (&looks[i], &looks[j]);
+                    assert_ne!(a.fill, b.fill, "{} and {} are one colour", of[i].name, of[j].name);
+                    let gap = apart(hue_of(a.fill), hue_of(b.fill));
+                    assert!(gap >= 20.0 || a.motif != b.motif || (a.label, a.trim) != (b.label, b.trim), "{} and {} look alike: {gap} apart, record {} and {}", of[i].name, of[j].name, a.motif, b.motif);
+                }
+                // (Listed together, as a shelf of one scene's crates often shows them.)
+                if i > 0 {
+                    let gap = apart(hue_of(looks[i].fill), hue_of(looks[i - 1].fill));
+                    assert!(gap >= 90.0, "{} and {} are {gap} apart", of[i].name, of[i - 1].name);
+                }
+            }
+        }
+        // North America's hip-hop, the wall of one green: sixteen crates, sixteen colours.
+        let wall: Vec<Color32> = crate::dig::CRATES.iter().filter(|c| c.region == 8 && c.family == 4).map(|cr| sleeve_look(cr, p).fill).collect();
+        assert!(wall.len() >= 12, "{}", wall.len());
+        let mut hues: Vec<f32> = wall.iter().map(|c| hue_of(*c)).collect();
+        hues.sort_by(f32::total_cmp);
+        assert!(hues.windows(2).all(|w| w[1] - w[0] >= 4.0), "{hues:?}");
+        assert!(hues.last().unwrap() - hues[0] >= 180.0, "they span the wheel: {hues:?}");
+    }
+    // The same every time, and from its name, its time and its place: another crate of
+    // the same place is another colour, the same crate asked twice is the same.
+    let p = palettes[0];
+    let (a, b) = (&crate::dig::CRATES[0], &crate::dig::CRATES[1]);
+    assert_eq!((sleeve_look(a, &p).fill, sleeve_look(a, &p).motif), (sleeve_look(a, &p).fill, sleeve_look(a, &p).motif));
+    assert_ne!(sleeve_look(a, &p).fill, sleeve_look(b, &p).fill);
+    assert!(crate::dig::CRATES.iter().map(|cr| sleeve_look(cr, &p).motif).collect::<std::collections::HashSet<u8>>().len() == SLEEVE_MOTIFS as usize);
 }
 
 /// Bytes as people read them: "640 MB", "1.7 GB".

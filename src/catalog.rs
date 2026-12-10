@@ -425,6 +425,29 @@ pub fn albums_found(query: &str) -> Vec<Card> {
     list(&get(&format!("search/album?q={}&limit=8", encode(query)))).filter_map(|v| album_card(v, "")).collect()
 }
 
+/// The covers the catalogue's playlists for a search are shown by, best first, each
+/// with its playlist's name (one request, kept as every answer is: a week). Only a
+/// playlist shown by a record's cover: one with a picture of its maker's own may show
+/// anything.
+pub fn list_covers(query: &str) -> Vec<(String, String)> {
+    list_covers_of(&get(&list_covers_path(query)))
+}
+
+fn list_covers_path(query: &str) -> String {
+    format!("search/playlist?q={}&limit=25", encode(query))
+}
+
+/// For a test: the catalogue's answer to `list_covers(query)` is `answer`, as if it
+/// had been asked and kept (in the test's own run).
+#[cfg(test)]
+pub(crate) fn list_covers_answered(query: &str, answer: Value) {
+    crate::youtube::kept_anew(&format!("deezer {}", list_covers_path(query)), |_: &Value| false, || answer);
+}
+
+fn list_covers_of(v: &Value) -> Vec<(String, String)> {
+    list(v).filter(|l| l["picture_type"].as_str() == Some("cover")).filter_map(|l| Some((l["title"].as_str()?.to_owned(), l["picture_medium"].as_str().filter(|p| !p.is_empty())?.to_owned()))).collect()
+}
+
 /// The catalogue's songs for a search, as it gives them (one request).
 pub fn songs_found(query: &str) -> Vec<Track> {
     list(&get(&format!("search?q={}&limit=10", encode(query)))).filter_map(|v| track(v, None)).collect()
@@ -648,6 +671,24 @@ pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The covers a search's playlists are shown by: a record's cover only (a picture
+    /// of its maker's own may show anything), each with its playlist's name, in the
+    /// order given; a playlist without a name or a picture is passed over.
+    #[test]
+    fn playlists_covers_are_records_covers_only() {
+        let v = serde_json::json!({"data": [
+            {"title": "Zamrock", "picture_medium": "https://covers.test/a.jpg", "picture_type": "cover"},
+            {"title": "zam rock", "picture_medium": "https://covers.test/own.jpg", "picture_type": "playlist"},
+            {"title": "Zamrock 70s", "picture_medium": "", "picture_type": "cover"},
+            {"picture_medium": "https://covers.test/unnamed.jpg", "picture_type": "cover"},
+            {"title": "Welcome to Zamrock", "picture_medium": "https://covers.test/b.jpg", "picture_type": "cover"},
+        ]});
+        assert_eq!(super::list_covers_of(&v), [("Zamrock".to_owned(), "https://covers.test/a.jpg".to_owned()), ("Welcome to Zamrock".to_owned(), "https://covers.test/b.jpg".to_owned())]);
+        assert!(super::list_covers_of(&serde_json::Value::Null).is_empty() && super::list_covers_of(&serde_json::json!({"error": {"code": 4}})).is_empty());
+        // One request, of the catalogue's search for playlists.
+        assert_eq!(super::list_covers_path("Boom bap"), "search/playlist?q=Boom%20bap&limit=25");
+    }
     fn copy(name: &str, artists: &str, album: &str, album_id: &str) -> Track {
         Track { uri: format!("deezer:{album_id}{name}"), name: name.into(), artists: artists.into(), album: album.into(), album_id: album_id.into(), ..Default::default() }
     }

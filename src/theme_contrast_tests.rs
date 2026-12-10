@@ -111,6 +111,34 @@ fn what_is_drawn_on_the_accent_reads_in_every_theme() {
     }
 }
 
+/// A crate's sleeve is of colours of its own (`views::sleeve_look`), not the theme's:
+/// what is written on it reads all the same in every theme, dark and light, for
+/// every crate. When it is from on its sticker, its family of sound on the sleeve
+/// (both words: 4.5:1), and its label stands out from the sleeve as a mark does.
+#[test]
+fn every_crates_sleeve_reads_in_every_theme() {
+    let (mut dark, mut light) = (0, 0);
+    for s in shown() {
+        let (p, _) = s.now();
+        if p.light() { light += 1 } else { dark += 1 }
+        let mut least = (f32::MAX, f32::MAX, f32::MAX);
+        for cr in crate::dig::CRATES {
+            let look = crate::views::sleeve_look(cr, &p);
+            let (on_sleeve, on_sticker, label) = (contrast(look.ink, look.fill), contrast(look.label_ink, look.label), contrast(look.label, look.fill));
+            assert!(on_sleeve >= TEXT_CONTRAST, "{}, {}: {:?} on its sleeve {:?} is {on_sleeve:.2}:1", s.name, cr.name, look.ink, look.fill);
+            assert!(on_sticker >= TEXT_CONTRAST, "{}, {}: {:?} on its sticker {:?} is {on_sticker:.2}:1", s.name, cr.name, look.label_ink, look.label);
+            assert!(label >= 2.0, "{}, {}: its label {:?} on its sleeve {:?} is {label:.2}:1", s.name, cr.name, look.label, look.fill);
+            // (Deep on a dark theme, pastel on a light one: it sits with its page.)
+            assert_eq!(contrast(look.fill, Color32::WHITE) < contrast(look.fill, Color32::BLACK), p.light(), "{}, {}", s.name, cr.name);
+            least = (least.0.min(on_sleeve), least.1.min(on_sticker), least.2.min(label));
+        }
+        if s.told() {
+            eprintln!("{}: sleeves at least {:.2}:1 written, {:.2}:1 on the sticker, label {:.2}:1", s.name, least.0, least.1, least.2);
+        }
+    }
+    assert!(dark > 0 && light > 0, "{dark} dark themes and {light} light ones");
+}
+
 /// The places' own colours, as they were drawn in every theme before.
 const PLACES: [(&str, Color32); 4] = [("Spotify", SPOTIFY), ("YouTube", YOUTUBE), ("SoundCloud", SOUNDCLOUD), ("Local", Color32::from_gray(150))];
 
