@@ -723,7 +723,7 @@ impl State {
     }
 
     /// Songs added at the end of the queue. With shuffle on they are dealt in among
-    /// what is still to come. True when the first of them starts playing.
+    /// what is still to come of the list. True when the first of them starts playing.
     fn append(&mut self, tracks: Vec<Track>) -> bool {
         let start = self.index.is_none() && !tracks.is_empty();
         for t in tracks {
@@ -735,7 +735,8 @@ impl State {
                     self.deal();
                 }
             } else if self.shuffle {
-                let from = (self.at + 1).min(self.order.len());
+                // (After the songs anyone queued themselves, which come first.)
+                let from = (self.at + 1 + self.mine_ahead()).min(self.order.len());
                 let slot = from + self.random(self.order.len() - from + 1);
                 self.order.insert(slot, new);
             }
@@ -743,8 +744,8 @@ impl State {
         start
     }
 
-    /// A list played from its song at `index` in a listening party: as alone (see
-    /// `PlayerHandle::play_tracks`), but the songs anyone queued themselves, still to
+    /// A list played from its song at `index` (see `PlayerHandle::play_tracks`), alone
+    /// or hosting a listening party: the songs anyone queued themselves, still to
     /// come, stay, in their order, between that song and the rest of the list; what
     /// was to come of the last list played goes.
     fn play_list(&mut self, tracks: Vec<Track>, index: usize) {
@@ -2359,9 +2360,13 @@ impl PlayerHandle {
         if let Some(hints) = hints {
             s.hints = hints;
         }
-        // Hosting a party, what anyone in it queued themselves stays, ahead of the list.
-        if crate::along::started() && crate::along::following().is_none() {
-            crate::along::host_listed(&tracks);
+        // What the listener queued themselves stays, ahead of the list (hosting a party,
+        // what anyone in it queued). Listening along, the queue is the party's: the
+        // room's song takes its place whole.
+        if crate::along::following().is_none() {
+            if crate::along::started() {
+                crate::along::host_listed(&tracks);
+            }
             s.play_list(tracks, index);
         } else {
             s.queue = tracks;
@@ -2606,7 +2611,7 @@ impl PlayerHandle {
         if tracks.is_empty() || crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
             return;
         }
-        self.queue_all_mine(tracks, true);
+        self.queue_all_mine(tracks);
     }
 
     /// Adds the rest of a list that is playing to the end of the queue (songs that
@@ -2621,21 +2626,39 @@ impl PlayerHandle {
             self.append_list(tracks);
             return;
         }
-        self.queue_all_mine(tracks, false);
+        self.list_goes_on(tracks);
     }
 
-    /// `once`: queued by the listener (Add to queue), not the list going on: played
+    /// Alone, more of the list playing: at the end of the queue, after the rest of the
+    /// list and whatever the listener queued, and not their own queue (as `queue_mine`
+    /// made it, each batch went ahead of the rest of the one before, and a song queued
+    /// after it behind the whole batch). The songs autoplay picked make way, as for
+    /// anything the listener adds; a song of the list that smart shuffle had mixed in
+    /// is the list's now, and comes round again under Repeat.
+    fn list_goes_on(&self, tracks: Vec<Track>) {
+        let mut s = self.state.locked();
+        s.drop_auto();
+        for t in &tracks {
+            s.once.remove(&t.uri);
+            s.unsuggest(&t.uri);
+        }
+        let start = s.append(tracks);
+        drop(s);
+        if start {
+            self.load_chosen();
+        } else {
+            self.next_changed();
+        }
+    }
+
+    /// Queued by the listener (Add to queue), not the list going on: each played
     /// once, not each time Repeat goes round.
-    fn queue_all_mine(&self, tracks: Vec<Track>, once: bool) {
+    fn queue_all_mine(&self, tracks: Vec<Track>) {
         let mut s = self.state.locked();
         s.drop_auto();
         let mut start = false;
         for t in tracks {
-            if once {
-                s.once.insert(t.uri.clone());
-            } else {
-                s.once.remove(&t.uri);
-            }
+            s.once.insert(t.uri.clone());
             start |= s.queue_mine(t);
         }
         drop(s);
@@ -9785,12 +9808,71 @@ mod steady_ten {
         let p = picks_coming(&s)[0].clone();
         assert!(s.once.contains(&p));
         let handle = handle_of(s);
-        handle.queue_all_mine(vec![song(&p)], false);
+        handle.list_goes_on(vec![song(&p)]);
         let s = handle.state.locked();
         assert!(!s.suggested(&p), "unmarked");
         assert!(!s.once.contains(&p), "no longer plays once");
         let i = s.queue.iter().position(|t| t.uri == p).unwrap();
         assert!(s.loops(i), "comes round again under Repeat: all");
+    }
+
+    /// Alone, a list or a song played keeps the songs the listener queued themselves:
+    /// they come right after the new pick, in their order, as in a party's host's queue
+    /// (they were wiped, and Add to queue lost to the next click on a song).
+    #[test]
+    fn a_song_played_alone_keeps_what_the_listener_queued() {
+        for shuffle in [false, true] {
+            let handle = handle_of(plain_state(0));
+            handle.state.locked().set_shuffle(shuffle);
+            handle.play_tracks(vec![song("a"), song("b"), song("c")], 0);
+            handle.enqueue(song("q1"), false);
+            handle.enqueue(song("q2"), false);
+            handle.play_tracks(vec![song("d")], 0);
+            let s = handle.state.locked();
+            assert_eq!(s.current().map(|t| t.uri.as_str()), Some("d"), "shuffle {shuffle}");
+            let coming: Vec<String> = s.upcoming().into_iter().map(|i| s.queue[i].uri.clone()).collect();
+            assert_eq!(coming, ["q1", "q2"], "shuffle {shuffle}: the queued songs follow the pick, the last list's rest gone");
+            assert_eq!(s.mine_ahead(), 2);
+            assert!(s.once.contains("q1") && s.once.contains("q2"), "still played once");
+        }
+    }
+
+    /// Alone, more of the list playing (songs that arrived after Play, a radio's next
+    /// batch) goes to the end of the queue, in its order, and is not the listener's
+    /// own queue: it was put ahead of the rest of the first batch, and a song queued
+    /// after it went behind the whole batch.
+    #[test]
+    fn more_of_a_list_played_alone_goes_to_the_end_and_is_not_the_listeners_queue() {
+        let handle = handle_of(plain_state(0));
+        handle.play_tracks(vec![song("a1"), song("a2"), song("a3")], 0);
+        handle.enqueue_listed(vec![song("b1"), song("b2")]);
+        let coming = |h: &PlayerHandle| -> Vec<String> {
+            let s = h.state.locked();
+            s.upcoming().into_iter().map(|i| s.queue[i].uri.clone()).collect()
+        };
+        assert_eq!(coming(&handle), ["a2", "a3", "b1", "b2"]);
+        assert_eq!(handle.state.locked().mine_ahead(), 0, "the list's songs are not the listener's queue");
+        // A song queued now plays next, not after the batch.
+        handle.enqueue(song("q"), false);
+        assert_eq!(coming(&handle), ["q", "a2", "a3", "b1", "b2"]);
+        // The next batch still goes to the end, behind the song queued.
+        handle.enqueue_listed(vec![song("c1")]);
+        assert_eq!(coming(&handle), ["q", "a2", "a3", "b1", "b2", "c1"]);
+        // And the next list played takes the list's place, not the queued song's.
+        handle.play_tracks(vec![song("z")], 0);
+        assert_eq!(coming(&handle), ["q"]);
+        // Shuffled, the batch is dealt in after the songs queued, never ahead of them.
+        for _ in 0..40 {
+            let handle = handle_of(plain_state(0));
+            handle.state.locked().set_shuffle(true);
+            handle.play_tracks(vec![song("a1"), song("a2"), song("a3")], 0);
+            handle.enqueue(song("q1"), false);
+            handle.enqueue(song("q2"), false);
+            handle.enqueue_listed(vec![song("b1"), song("b2")]);
+            let next = coming(&handle);
+            assert_eq!(next[..2], ["q1", "q2"], "{next:?}");
+            assert_eq!(next.len(), 6);
+        }
     }
 
     /// Choose a version of a suggestion: the new version plays once too, the old one
