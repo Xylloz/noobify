@@ -757,7 +757,7 @@ mod play_tests {
         std::fs::write(&notes, b"words").unwrap();
         let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
         // (What is played is the file itself, wherever the path given leads.)
-        let real = song.canonicalize().unwrap();
+        let real = super::plain(song.canonicalize().unwrap());
         assert_eq!(play_file(Some(&text(&song))), Ok(real.clone()));
         std::fs::write(dir.join("LOUD.FLAC"), b"fLaC").unwrap();
         assert!(play_file(Some(&text(&dir.join("LOUD.FLAC")))).is_ok());
@@ -835,7 +835,8 @@ mod play_tests {
     fn the_state_asks_the_local_songs_with_the_player_let_go() {
         let text = include_str!("remote.rs");
         let from = text.find(concat!("pub(crate) fn ", "state()")).unwrap();
-        let body = &text[from..from + text[from..].find("\n}\n").unwrap()];
+        // (Up to the brace that ends it, however this file's lines end where it was checked out.)
+        let body = &text[from..from + text[from..].find("\n}").unwrap()];
         let (held, free) = body.split_once(concat!("drop", "(s);")).expect("the player is let go of by name");
         assert!(held.contains("player.state.locked()") && !free.contains(".locked()"), "locked once, before it is let go");
         assert!(!body.contains("local::"), "the local songs are asked through playing_from alone");
