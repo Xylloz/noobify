@@ -414,11 +414,10 @@ fn read(stream: TcpStream) {
                     if crate::along::following().is_some() {
                         return Err("not while listening along");
                     }
-                    let songs = crate::local::import(&[path]);
-                    if songs.is_empty() {
-                        return Err("that file couldn't be read");
-                    }
-                    player.play_tracks(songs, 0);
+                    // The one file that was looked at, where it really is: taken alone, so
+                    // a folder or a link put in its place since is neither walked nor followed.
+                    let song = crate::local::import_with_meta(&path, None, None, None, None).ok_or("that file couldn't be read")?;
+                    player.play_tracks(vec![song], 0);
                     Ok(())
                 });
                 // One write, so it can't land inside a line the feed is sending.
@@ -434,7 +433,8 @@ fn read(stream: TcpStream) {
 /// What more than the first commands this feed takes, said in every state line.
 const CAPS: [&str; 1] = ["play-file"];
 
-/// The music file a "play" asks for, or why it is refused. Only a file of this PC's,
+/// The music file a "play" asks for, where it really is (any link followed, and on
+/// Windows without the `\\?\` it comes resolved with), or why it is refused. Only a file of this PC's,
 /// named whole: an absolute path with no ".." in it, to a regular file (followed
 /// through any link, and the link's own name too) of a kind the player takes
 /// (`local::KINDS`). Never an address (https, file://, anything with a scheme) nor a
@@ -468,7 +468,23 @@ fn play_file(file: Option<&str>) -> Result<std::path::PathBuf, &'static str> {
     if !crate::local::takes(path) || !crate::local::takes(&real) {
         return Err("not a music file noobify plays");
     }
-    Ok(path.to_owned())
+    Ok(plain(real))
+}
+
+/// A resolved path on one of this PC's drives as it is usually written: `C:\Music`, not
+/// the `\\?\C:\Music` Windows gives it resolved (which is kept, and shown, as the
+/// song's place).
+#[cfg(windows)]
+fn plain(real: std::path::PathBuf) -> std::path::PathBuf {
+    match real.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if own_drive(&real) => rest.into(),
+        _ => real,
+    }
+}
+
+#[cfg(not(windows))]
+fn plain(real: std::path::PathBuf) -> std::path::PathBuf {
+    real
 }
 
 /// Whether a file, as Windows says where it really is, is on one of this PC's drives
@@ -740,7 +756,9 @@ mod play_tests {
         std::fs::write(&song, b"RIFF").unwrap();
         std::fs::write(&notes, b"words").unwrap();
         let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        assert_eq!(play_file(Some(&text(&song))), Ok(song.clone()));
+        // (What is played is the file itself, wherever the path given leads.)
+        let real = song.canonicalize().unwrap();
+        assert_eq!(play_file(Some(&text(&song))), Ok(real.clone()));
         std::fs::write(dir.join("LOUD.FLAC"), b"fLaC").unwrap();
         assert!(play_file(Some(&text(&dir.join("LOUD.FLAC")))).is_ok());
         let refused = [
@@ -782,7 +800,7 @@ mod play_tests {
                 std::os::unix::fs::symlink(to, &at).unwrap();
                 text(&at)
             };
-            assert!(play_file(Some(&link("linked.wav", &song))).is_ok());
+            assert_eq!(play_file(Some(&link("linked.wav", &song))), Ok(real.clone()));
             assert_eq!(play_file(Some(&link("words.wav", &notes))), Err("not a music file noobify plays"));
             assert_eq!(play_file(Some(&link("plain", &song))), Err("not a music file noobify plays"));
             assert_eq!(play_file(Some(&link("folder.wav", &dir))), Err("not a regular file"));
@@ -803,6 +821,8 @@ mod play_tests {
         for own in [r"C:\Music\song.wav", r"\\?\C:\Music\song.wav", r"\\?\d:\song.wav"] {
             assert!(own_drive(Path::new(own)), "{own}");
         }
+        assert_eq!(super::plain(r"\\?\C:\Music\song.wav".into()), Path::new(r"C:\Music\song.wav"));
+        assert_eq!(super::plain(r"\\?\UNC\server\share\song.wav".into()), Path::new(r"\\?\UNC\server\share\song.wav"));
         for away in [r"\\?\UNC\server\share\song.wav", r"\\server\share\song.wav", r"\\.\C:\song.wav", r"\\.\pipe\song.wav", r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\song.wav", r"\Music\song.wav", r"Music\song.wav", ""] {
             assert!(!own_drive(Path::new(away)), "{away}");
         }
