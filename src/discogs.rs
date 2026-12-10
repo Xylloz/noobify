@@ -92,6 +92,9 @@ struct Song {
     secs: u32,
     /// The YouTube video the release names for this song, when one fits it.
     video: Option<String>,
+    /// The disc it is on, where its place in the tracklist says (see `disc_of`).
+    #[serde(default)]
+    disc: Option<u8>,
 }
 
 /// A YouTube video listed on a release: its id, what it is called (letters and
@@ -191,7 +194,7 @@ fn release(v: &Value) -> Option<Release> {
     let listed = videos(v);
     let songs = v["tracklist"].as_array()?.iter().filter(|t| t["type_"].as_str().is_none_or(|kind| kind == "track")).filter_map(|t| {
         let (title, own, secs) = (words(&t["title"])?, artists(&t["artists"]), seconds(t["duration"].as_str().unwrap_or_default()));
-        Some(Song { video: fitting(&title, secs, &listed), title, artists: if own.is_empty() { by.clone() } else { own }, secs })
+        Some(Song { video: fitting(&title, secs, &listed), title, artists: if own.is_empty() { by.clone() } else { own }, secs, disc: disc_of(t["position"].as_str().unwrap_or_default()) })
     });
     Some(Release {
         title: words(&v["title"])?,
@@ -218,9 +221,21 @@ fn tracks(id: u64, r: &Release, hit: Option<&Hit>) -> Vec<Track> {
         art: art.clone().or(art_big.clone()),
         art_big: art_big.clone(),
         duration_ms: s.secs.saturating_mul(1000),
+        disc: s.disc,
         ..Default::default()
     });
     made.collect()
+}
+
+/// The disc a tracklist's `position` says a song is on: Discogs writes a release of
+/// several discs as "1-01", "2-03" (or "CD2-3", "2.3"), the disc before the song. A
+/// record's sides ("A1", "B2"), a bare number or nothing say no disc.
+pub(crate) fn disc_of(position: &str) -> Option<u8> {
+    let p = position.trim();
+    let p = p.strip_prefix("CD").or_else(|| p.strip_prefix("cd")).unwrap_or(p);
+    let (disc, song) = p.split_once(['-', '.'])?;
+    let (disc, song) = (disc.trim().parse::<u8>().ok()?, song.trim());
+    (disc > 0 && !song.is_empty() && song.chars().all(|c| c.is_ascii_alphanumeric())).then_some(disc)
 }
 
 /// A number after `x` that looks nothing like it, for drawing lots from one seed.
@@ -758,7 +773,7 @@ mod tests {
 
     /// A release of three songs; with `video`, it names one for its last.
     fn a_release(id: u64, video: bool) -> Release {
-        let song = |n: usize| Song { title: format!("Lookin Song {id} {n}"), artists: format!("Lookin Artist {id}"), secs: 200, video: (video && n == 2).then(|| format!("lk{id:05}v{n:03}")) };
+        let song = |n: usize| Song { title: format!("Lookin Song {id} {n}"), artists: format!("Lookin Artist {id}"), secs: 200, video: (video && n == 2).then(|| format!("lk{id:05}v{n:03}")), disc: None };
         Release { title: format!("Record {id}"), country: "Japan".into(), year: 1975, art: None, art_big: None, songs: (0..3).map(song).collect() }
     }
 

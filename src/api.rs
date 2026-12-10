@@ -50,6 +50,10 @@ pub struct Track {
     /// Larger cover for cards and the now-playing panel.
     pub art_big: Option<String>,
     pub duration_ms: u32,
+    /// Which disc of its release it is on, where the release's own listing says (a
+    /// Discogs release of several: see `discogs::disc_of`). None when it does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disc: Option<u8>,
     /// Marked explicit by its catalogue (Spotify's `explicit`, Deezer's
     /// `explicit_lyrics`): the record as it was made, swearing and all. False when not,
     /// or not known. What matching wants a record's explicit copy by (see
@@ -174,6 +178,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         art,
         art_big,
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
+        disc: None,
         explicit: v["explicit"].as_bool().unwrap_or(false),
         clean: v["explicit"].as_bool() == Some(false),
         uploader: String::new(),

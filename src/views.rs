@@ -157,6 +157,9 @@ struct RowInfo<'a> {
     one_album: bool,
     /// The page the rows are on (see `Surface::of_page`).
     surface: Surface,
+    /// Rows without the columns' header over them: a later disc of an album, whose
+    /// first disc has it (see `disc_groups`).
+    headless: bool,
 }
 
 /// Whether a list's songs can be dragged into a new order: a playlist made here,
@@ -2811,10 +2814,25 @@ impl App {
                 let kept = self.nav.as_ref().and_then(crate::page_key).is_some_and(|k| config::load().kept_pages.contains(&k));
                 // (An album's page, Spotify's or the catalogue's: its songs are all its own.)
                 let one_album = matches!(self.nav, Some(Nav::Album(_))) || self.page.label == "album";
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag), one_album, surface: Surface::of_page(app.page.label, matches!(app.nav, Some(Nav::Liked)), is_home) };
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag), one_album, surface: Surface::of_page(app.page.label, matches!(app.nav, Some(Nav::Liked)), is_home), headless: false };
                 // A playlist played as a mix shows its seams (see `transitions`).
                 let mut mix = mix_on.as_ref().map(|(list, m)| MixRows::new(ui, list, m, &self.page.tracks, rows, self.player.as_ref()));
-                track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, mix.as_mut());
+                match disc_groups(&self.page.tracks, rows).filter(|_| one_album && mix.is_none() && !reorder) {
+                    // An album of several discs, in its own order: each disc under its
+                    // name, the columns' header over the first only.
+                    Some(discs) => {
+                        for (n, (disc, of)) in discs.iter().enumerate() {
+                            if n > 0 {
+                                ui.add_space(10.0);
+                            }
+                            ui.label(RichText::new(format!("Disc {disc}")).size(13.0).strong().color(pal().dim));
+                            ui.add_space(2.0);
+                            let info = RowInfo { headless: n > 0, ..info };
+                            track_rows(ui, &self.page.tracks, of, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, None);
+                        }
+                    }
+                    None => track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, mix.as_mut()),
+                }
                 self.list_drag = drag.get();
                 // A search goes on as far as it's scrolled: YouTube's next page comes in
                 // once the end of the list is near.
@@ -7781,6 +7799,23 @@ fn recent_searches(ui: &Ui, search: &egui::Response, empty: bool) -> Option<crat
     asked
 }
 
+/// An album's songs by disc, for a header over each: `shown` (places in `tracks`) cut
+/// where the disc changes. Only when every song shown says its disc (see
+/// `Track::disc`), there is more than one, and they come disc after disc (the album's
+/// own order: sorted another way, or filtered down to one disc, it is one list).
+fn disc_groups(tracks: &[Track], shown: &[usize]) -> Option<Vec<(u8, Vec<usize>)>> {
+    let mut out: Vec<(u8, Vec<usize>)> = Vec::new();
+    for &i in shown {
+        let disc = tracks.get(i)?.disc?;
+        match out.last_mut() {
+            Some((last, of)) if *last == disc => of.push(i),
+            Some((last, _)) if *last > disc => return None,
+            _ => out.push((disc, vec![i])),
+        }
+    }
+    (out.len() > 1).then_some(out)
+}
+
 /// A radio's line under its name ("Songs like Burial") with what it is of a link to
 /// that page (see `crate::radio_seed`). None for any other page, or a line that does
 /// not name what the radio is of: said as it is.
@@ -9437,6 +9472,49 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// An album whose release says which disc each song is on (a Discogs release of
+/// several) is listed disc by disc, a header over each; any other album, or one
+/// sorted out of its own order, is one list as before.
+#[cfg(test)]
+#[test]
+fn an_album_of_several_discs_is_headed_disc_by_disc() {
+    // Discogs' own way of writing a place on a release of several discs.
+    use crate::discogs::disc_of;
+    assert_eq!((disc_of("1-01"), disc_of("2-3"), disc_of("CD2-11"), disc_of("3.4"), disc_of(" 2-1 ")), (Some(1), Some(2), Some(2), Some(3), Some(2)));
+    // A record's sides, a bare number, nothing: no disc is said, and none is made up.
+    for none in ["A1", "B", "7", "", "A-1", "0-1", "1-", "Video 1"] {
+        assert_eq!(disc_of(none), None, "{none}");
+    }
+    let album = |discs: &[Option<u8>]| discs.iter().enumerate().map(|(i, d)| Track { uri: format!("discogs:1-{i}"), disc: *d, ..Default::default() }).collect::<Vec<_>>();
+    let all = |n: usize| (0..n).collect::<Vec<usize>>();
+    let two = album(&[Some(1), Some(1), Some(2), Some(2), Some(2)]);
+    assert_eq!(disc_groups(&two, &all(5)), Some(vec![(1, vec![0, 1]), (2, vec![2, 3, 4])]));
+    // One disc, or no disc said (every other source), or said of only some: one list.
+    assert_eq!(disc_groups(&album(&[Some(1), Some(1)]), &all(2)), None);
+    assert_eq!(disc_groups(&album(&[None, None, None]), &all(3)), None);
+    assert_eq!(disc_groups(&album(&[Some(1), None, Some(2)]), &all(3)), None);
+    // Sorted out of the album's order, or filtered down to one disc: one list.
+    assert_eq!(disc_groups(&two, &[4, 0, 2, 1, 3]), None);
+    assert_eq!(disc_groups(&two, &[2, 3]), None);
+    assert_eq!(disc_groups(&two, &[]), None);
+    // Kept with a page as any of a song's details, and absent where there is none.
+    let kept = serde_json::to_string(&two[2]).unwrap();
+    assert!(kept.contains("\"disc\":2") && !serde_json::to_string(&Track::default()).unwrap().contains("disc"));
+    assert_eq!(serde_json::from_str::<Track>(&kept).unwrap().disc, Some(2));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    assert!(code.contains("match disc_groups(&self.page.tracks, rows).filter(|_| one_album && mix.is_none() && !reorder) {"));
+    assert!(code.contains("ui.label(RichText::new(format!(\"Disc {disc}\")).size(13.0).strong().color(pal().dim));"));
+    assert!(code.contains("let info = RowInfo { headless: n > 0, ..info };"));
+    // Only Discogs says a disc: nothing else fills it in.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for name in ["catalog.rs", "api.rs", "youtube.rs", "local.rs"] {
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(!text.contains("disc: Some(") && !text.contains("disc: s.disc"), "{name}");
+    }
+    assert!(include_str!("discogs.rs").contains("disc: disc_of(t[\"position\"].as_str().unwrap_or_default())"));
 }
 
 /// A song marked explicit by its catalogue says so with a badge before its artists,
@@ -13851,9 +13929,10 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let editor_h = if open.is_some() { seam_editor_h(width) } else { 0.0 };
     let pitch = row_h + seam_h;
     let height = shown.len() as f32 * row_h + shown.len().saturating_sub(1) as f32 * seam_h + editor_h;
-    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + height), Sense::hover());
+    let head = if info.headless { 0.0 } else { HEADER };
+    let (area, _) = ui.allocate_exact_size(vec2(width, head + height), Sense::hover());
     let clip = ui.clip_rect();
-    let top = area.top() + HEADER;
+    let top = area.top() + head;
     // Where row `row` starts, and which row is at `y` (in rows, from the first).
     let row_y = |row: usize| top + row as f32 * pitch + if open.is_some_and(|o| row > o) { editor_h } else { 0.0 };
     let (first, last) = rows_in_view(top, pitch, open, editor_h, clip.top()..=clip.bottom(), shown.len());
@@ -13871,8 +13950,12 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     // list's own order. The one sorted by is lit, with which way it goes.
     use crate::arrange::Sort;
     let header = Rect::from_min_size(area.min, vec2(width, HEADER - 6.0));
-    text_in(ui, cell(header, 0), "#", 12.0, p.dim);
-    for (c, label, sort) in [(1, "Title", Sort::Title), (2, "Album", Sort::Album), (3, "Date added", Sort::Added), (5, "Time", Sort::Duration)] {
+    let sorts: &[(usize, &str, Sort)] = if info.headless { &[] } else { &[(1, "Title", Sort::Title), (2, "Album", Sort::Album), (3, "Date added", Sort::Added), (5, "Time", Sort::Duration)] };
+    if !info.headless {
+        text_in(ui, cell(header, 0), "#", 12.0, p.dim);
+        ui.painter().hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.border));
+    }
+    for &(c, label, sort) in sorts {
         if c == 2 && !with_album || c == 3 && date_w == 0.0 {
             continue;
         }
@@ -13893,7 +13976,6 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             *act = Some(Act::Arrange(next));
         }
     }
-    ui.painter().hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.border));
     let now = crate::now_secs();
 
     // While YouTube refuses this computer, songs that would have to come from it are
@@ -15853,7 +15935,7 @@ mod playlist_header_tests {
             let (mut moved, mut picked_up) = (None, false);
             for events in frames {
                 let liked = |_: &str| false;
-                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held), one_album: false, surface: Surface::Playlist };
+                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held), one_album: false, surface: Surface::Playlist, headless: false };
                 let mut act = None;
                 let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), ..Default::default() }, |ui| {
                     track_rows(ui, &tracks, &shown, None, false, false, &info, &mut act, None);

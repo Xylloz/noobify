@@ -4679,6 +4679,7 @@ impl Engine {
                     added_at: 0,
                     from: None,
                     // (A station doesn't say.)
+                    disc: None,
                     explicit: false,
                     clean: false,
                 })
@@ -4863,6 +4864,7 @@ fn track_from(t: &librespot_metadata::Track) -> Track {
         art: image("ab67616d00004851"),
         art_big: image("ab67616d00001e02"),
         duration_ms: t.duration.max(0) as u32,
+        disc: None,
         // (librespot's own mark, read here and nowhere else: see `Track::explicit`.)
         explicit: t.is_explicit,
         clean: !t.is_explicit,
