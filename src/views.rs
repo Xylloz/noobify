@@ -1386,6 +1386,8 @@ impl App {
             }
             if keys::hit(ui.ctx(), Hot::Search) {
                 search.request_focus();
+                // What was searched for last is taken in whole, so typing replaces it.
+                select_whole(ui.ctx(), search.id, &self.search);
             }
             if search.changed() {
                 self.typed = Some((self.search.trim().to_owned(), std::time::Instant::now()));
@@ -7647,6 +7649,19 @@ fn each_linked(credits: &[(String, String)]) -> bool {
     credits.iter().filter(|(_, id)| !id.is_empty()).count() > 1
 }
 
+/// The whole of `text` as a selection, from its end back to its start; none when empty.
+fn whole(text: &str) -> Option<egui::text_selection::CCursorRange> {
+    use egui::text::CCursor;
+    (!text.is_empty()).then(|| egui::text_selection::CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count())))
+}
+
+/// Selects all of the text field `id`, which holds `text`: typing then replaces it.
+fn select_whole(ctx: &egui::Context, id: egui::Id, text: &str) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(whole(text));
+    state.store(ctx, id);
+}
+
 /// How wide the ⋯ of the song in the player bar is, in a left block `left_w` wide: none
 /// only where it would leave the title no room.
 fn bar_more(left_w: f32) -> f32 {
@@ -9267,6 +9282,22 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// The search shortcut (`/` or Ctrl+K) goes to the search box with what is in it
+/// selected, so the next search is typed over the last one.
+#[cfg(test)]
+#[test]
+fn the_search_shortcut_selects_what_was_searched_for() {
+    assert!(whole("").is_none());
+    // (By letters, not bytes.)
+    let all = whole("beyoncé").unwrap();
+    assert!(all.secondary == egui::text::CCursor::new(0) && all.primary == egui::text::CCursor::new(7));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    let hit = code.find("if keys::hit(ui.ctx(), Hot::Search) {").unwrap();
+    let then = &code[hit..hit + 320];
+    assert!(then.contains("search.request_focus();") && then.contains("select_whole(ui.ctx(), search.id, &self.search);"));
 }
 
 /// The song playing has its ⋯ in sight, in the player bar and on its page, with the same
