@@ -112,6 +112,20 @@ pub(crate) fn offline_page(r: &ArtistRef, pool: &[Track], online: bool) -> Optio
     (!online && !vm.is_empty()).then(|| vm.page(true))
 }
 
+/// Who an artist known by name is, as `find` looks them up: not looked up at all
+/// offline, when nobody can be asked (an answer kept from an earlier search would
+/// lead to a page that cannot load; what this PC has of them is shown, see `unfound`).
+pub(crate) fn asked<T>(online: bool, find: impl FnOnce() -> Option<T>) -> Option<T> {
+    if online { find() } else { None }
+}
+
+/// Whether a catalogue's page of an artist came to nothing because this PC is
+/// offline: nothing about them was `known` and none of their `things` (songs,
+/// releases) were kept from before. Online, an artist with nothing is just that.
+pub(crate) fn came_to_nothing(online: bool, known: bool, things: usize) -> bool {
+    !online && !known && things == 0
+}
+
 /// The link an artist's page is shared by: the artist's own page where they are (on
 /// Spotify by their id, a channel's or a profile's own link), as a link pasted into
 /// the search box opens it (see `crate::pasted`). None for an artist known only here
@@ -130,6 +144,37 @@ pub(crate) fn link(r: &ArtistRef, page_link: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::api::Card;
+
+    /// Offline, an artist clicked by name is never looked up (a hit kept from an
+    /// earlier search led to the catalogue's page of them, which came up empty): the
+    /// page is what this PC has of them. And a catalogue's page that loads nothing
+    /// offline says so, so the same is shown in its place.
+    #[test]
+    fn an_artist_opened_offline_is_shown_from_this_pc() {
+        // By name: nobody is asked offline; online, whoever is found is who they are.
+        assert_eq!(asked(false, || -> Option<u8> { panic!("looked up while offline") }), None);
+        assert_eq!(asked(true, || Some(7)), Some(7));
+        assert_eq!(asked(true, || None::<u8>), None);
+        let pool = [song("local:1", "Archangel", "Burial"), song("youtube:abcdefghijk", "Near Dark", "Burial")];
+        for r in [ArtistRef::Local(named("Burial")), ArtistRef::Discogs(named("Burial")), ArtistRef::ByName(named("Burial"))] {
+            let Unfound::Page(page) = unfound(&r, &pool, false) else { panic!("an offline click on a name is a page") };
+            assert_eq!((page.tracks.len(), page.title.as_str()), (2, "Burial"));
+        }
+        // The loader asks through `asked`, with whether this PC is online.
+        let src = include_str!("main.rs");
+        assert!(src.contains("let Some(found) = artists::asked(net::up(), || named_in(&c.name, |name| artist_named(&api, spotify, name))) else {"));
+        // By the catalogue's id: nothing loaded and offline is a failure, not a page.
+        assert!(came_to_nothing(false, false, 0));
+        assert!(!came_to_nothing(false, true, 0) && !came_to_nothing(false, false, 3) && !came_to_nothing(true, false, 0));
+        let fails = src.find("if artists::came_to_nothing(net::up(), known, top.len() + albums.len() + singles.len() + compilations.len()) {\n        return Err(net::OFFLINE.into());").expect("the catalogue's page says it is offline");
+        assert!(src[..fails].rfind("fn catalogue_artist(").is_some_and(|at| !src[at..fails].contains("\nfn ")));
+        // And the failure is answered with what this PC has of them.
+        assert!(src.contains("match loaded.as_ref().err().and_then(|_| artists::offline_page(&shown, &artists::pool(), net::up())) {"));
+        let theirs = ArtistRef::Catalogue(Card { id: "deezer:artist:1".into(), ..named("Burial") });
+        let page = offline_page(&theirs, &pool, false).expect("their songs here");
+        assert_eq!(page.tracks.len(), 2);
+        assert!(offline_page(&theirs, &pool, true).is_none());
+    }
 
     fn song(uri: &str, name: &str, artists: &str) -> Track {
         Track { uri: uri.into(), name: name.into(), artists: artists.into(), ..Default::default() }

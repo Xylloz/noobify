@@ -1893,10 +1893,18 @@ fn catalogue_artist(c: &Card, id: u64, put: Put, alive: &dyn Fn() -> bool) -> Re
     put(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
     // The card that led here may carry a small picture or none (a song's artist link is
     // only a name): the page is filled in from the artist's own entry.
-    let (name, art, followers) = catalog::about(&c.id).unwrap_or((c.name.clone(), None, None));
+    let about = catalog::about(&c.id);
+    let known = about.is_some();
+    let (name, art, followers) = about.unwrap_or((c.name.clone(), None, None));
     let art = art.or(c.art.clone());
-    put(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
+    let top = catalog::top(&c.id, 10);
+    put(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: top.clone(), ..Default::default() }));
     let [albums, singles, compilations] = catalog::discography(&c.id);
+    // Offline with nothing of the page kept from before: that is said, so what this
+    // PC has of them is shown instead of an empty page (see `artists::offline_page`).
+    if artists::came_to_nothing(net::up(), known, top.len() + albums.len() + singles.len() + compilations.len()) {
+        return Err(net::OFFLINE.into());
+    }
     // The same line as every artist page has.
     let since = first_year(&albums.iter().chain(&singles).chain(&compilations).collect::<Vec<_>>());
     let facts = artist_facts(since, [albums.len(), singles.len(), compilations.len(), 0], followers);
@@ -4601,7 +4609,9 @@ impl App {
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
                     Nav::Artist(c) if c.named() => {
-                        let Some(found) = named_in(&c.name, |name| artist_named(&api, spotify, name)) else {
+                        // (Offline nobody is asked, not even what an earlier search kept:
+                        // a page it found could only come up empty. See `artists::asked`.)
+                        let Some(found) = artists::asked(net::up(), || named_in(&c.name, |name| artist_named(&api, spotify, name))) else {
                             // Nobody of that name: a search for it, where the card
                             // asks for one (taken only by the page that asked); else
                             // what this PC has of them (offline, nobody could be asked).
