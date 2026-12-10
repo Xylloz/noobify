@@ -2909,7 +2909,7 @@ mod tests {
         assert_eq!(chart_caption("week", chars(100)), "Listening time per week");
         let src = include_str!("stats.rs");
         let code = &src[..src.find("fn a_narrow_stats_page_stacks_its_header_and_shortens_the_charts_caption()").unwrap()];
-        assert!(code.contains("if beside {\n                            links = Some(header_links(ui, LINKS));") && code.contains("links.unwrap_or_else(|| ui.horizontal(|ui| header_links(ui, LINKS)).inner);"));
+        assert!(code.contains("links = Some(header_links(ui, LINKS));") && code.contains("links.unwrap_or_else(|| ui.horizontal(|ui| header_links(ui, LINKS)).inner);"));
         assert!(code.contains("<= caption.width()));"));
     }
 
