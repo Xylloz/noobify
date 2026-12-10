@@ -8554,12 +8554,14 @@ fn list_tools_w(songs: usize, asks_spotify: bool, counted_w: f32) -> f32 {
 
 /// How long a list plays for, in words: "3 hr 12 min", "47 min", "1 hr", or "40 sec"
 /// for one under a minute. Only songs whose length is known are counted (a local file
-/// not read yet, or a song known by name alone, has none); `None` when none is.
+/// not read yet, or a song known by name alone, has none); `None` when none is, or
+/// when they come to under a second (never "0 sec").
 fn length_said(songs: &[Track]) -> Option<String> {
     let secs = songs.iter().map(|t| u64::from(t.duration_ms)).sum::<u64>() / 1000;
     let (hours, mins) = (secs / 3600, secs % 3600 / 60);
     match (hours, mins) {
-        _ if !songs.iter().any(|t| t.duration_ms > 0) => None,
+        // (Under a second in all, as when no length is known: nothing worth saying.)
+        _ if secs == 0 => None,
         (0, 0) => Some(format!("{secs} sec")),
         (0, _) => Some(format!("{mins} min")),
         (_, 0) => Some(format!("{hours} hr")),
@@ -13976,6 +13978,10 @@ mod playlist_header_tests {
         // Songs of no known length count for nothing; a list of only those says none.
         assert_eq!(said(&[0, 600, 0, 660]).as_deref(), Some("21 min"));
         assert_eq!((said(&[0, 0]), said(&[])), (None, None));
+        // Nor do lengths known that come to under a second say "0 sec".
+        let short = |ms: &[u32]| length_said(&ms.iter().map(|ms| Track { duration_ms: *ms, ..Default::default() }).collect::<Vec<_>>());
+        assert_eq!((short(&[400]), short(&[400, 599, 0])), (None, None));
+        assert_eq!(short(&[400, 600]).as_deref(), Some("1 sec"));
         // Milliseconds add up before they are rounded down, and a long list's don't overflow.
         assert_eq!(length_said(&[Track { duration_ms: 59_500, ..Default::default() }, Track { duration_ms: 500, ..Default::default() }]).as_deref(), Some("1 min"));
         assert_eq!(length_said(&vec![Track { duration_ms: u32::MAX, ..Default::default() }; 3]).as_deref(), Some("3579 hr 8 min"));
