@@ -2137,6 +2137,12 @@ impl App {
                                 let (glyph, words, ink) = if saved { (crate::songs::HEART, "Saved", p.accent) } else { (crate::songs::HEART_OUTLINE, "Save crate", p.dim) };
                                 let text = egui::text::LayoutJob::simple_singleline(format!("{glyph}  {words}"), FontId::proportional(12.5), ink);
                                 let hint = if saved { "In your saved crates: click to take it out" } else { "Keeps it at the top of Your crates" };
+                                // Another cut of the crate: other songs, from another corner of it.
+                                let cuts = egui::text::LayoutJob::simple_singleline("\u{f021}  Fresh cuts".to_owned(), FontId::proportional(12.5), p.dim);
+                                if !self.loading && ui.add(Label::new(cuts).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::dig::FRESH_CUTS_HINT).clicked() {
+                                    crate::dig::fresh_cut(&name);
+                                    act = self.nav.clone().map(Act::Reload);
+                                }
                                 if ui.add(Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
                                     act = Some(Act::LikeCrate(name, !saved));
                                 }
@@ -2571,7 +2577,9 @@ impl App {
                     ui.label(RichText::new(empty).color(p.dim));
                 }
                 // A dig or a crate that brought nothing up says why, and can be drawn again.
-                if let Some((said, why, again)) = crate::dig::nothing_dug(self.page.label, config::load().dig.mode, crate::net::up()) {
+                // (Not a crate whose songs wait to be checked: that is said under it.)
+                let waiting = self.page.label == "crate" && self.crate_open().is_some_and(|cr| crate::dig::crate_waits(cr).songs > 0);
+                if let Some((said, why, again)) = crate::dig::nothing_dug(self.page.label, config::load().dig.mode, crate::net::up()).filter(|_| !waiting) {
                     ui.add_space(14.0);
                     ui.label(RichText::new(said).size(15.0));
                     ui.label(RichText::new(why).color(p.dim));
@@ -2790,6 +2798,35 @@ impl App {
                     }
                 }
                 ui.add_space(22.0);
+            }
+            // A crate opened shows only what YouTube is known to file as music, a few
+            // asked about at a time: what still waits is said, and asked about when
+            // asked for, or as its end is scrolled to.
+            if let Some(cr) = self.crate_open().filter(|_| self.page.label == "crate" && !self.loading && self.page_error.is_none()) {
+                let waits = crate::dig::crate_waits(cr);
+                if let Some((line, button)) = crate::dig::waits_said(waits, self.page.tracks.len()) {
+                    let mut asked = false;
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        if self.growing {
+                            ui.spinner();
+                            ui.label(RichText::new("Checking a few more\u{2026}").size(12.0).color(p.dim));
+                        } else {
+                            ui.label(RichText::new(line).size(12.0).color(p.dim));
+                            if let Some(button) = button {
+                                asked = ui.link(RichText::new(button).size(12.0)).on_hover_text(crate::dig::CHECK_MORE_HINT).clicked();
+                            }
+                        }
+                    });
+                    let scrolled = ui.min_rect().top() < ui.clip_rect().top() - 40.0;
+                    let near = ui.cursor().top() < ui.clip_rect().bottom() + ROW_H * 4.0;
+                    let by_itself = button.is_some() && crate::dig::looks_further(scrolled, near, self.page.tracks.len(), self.crate_looked);
+                    if !self.growing && (asked || by_itself) {
+                        self.crate_looked = Some(self.page.tracks.len());
+                        self.more_crate(ui.ctx());
+                    }
+                    ui.add_space(22.0);
+                }
             }
             if crate::dig::keeps_digging(self.page.label, self.loading, crate::dig::endless(), self.page.tracks.len()) {
                 // The dig goes on: by itself once the song playing is among its last

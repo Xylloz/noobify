@@ -1277,33 +1277,374 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
     gems_at(cr, max, 0, u64::MAX, false)
 }
 
+/// How many music checks one opening of a crate may ask for (its page, its card's play
+/// button, or one more look further into it: `crate_more`). The hour has forty for all
+/// that isn't the song playing (`youtube::CHECKS_KEPT_FOR_SONGS`), and one crate wanted
+/// about seventy-four of them: its playlists', forty songs', its long sets'.
+pub const CHECKS_A_CRATE: usize = 12;
+
+/// How long a crate opened stays as it was found, in seconds: a quarter of an hour, so
+/// going Back to it, or playing it from its card and then opening it, asks nothing again.
+pub const CRATE_KEPT: u64 = 15 * 60;
+
+/// What is left of the music checks one opening of a crate may ask for.
+pub struct Purse(std::sync::Mutex<usize>);
+
+impl Purse {
+    pub fn of(checks: usize) -> Self {
+        Purse(std::sync::Mutex::new(checks))
+    }
+
+    pub fn left(&self) -> usize {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes up to `wanted` of what is left: how many it got.
+    fn take(&self, wanted: usize) -> usize {
+        let mut left = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let got = (*left).min(wanted);
+        *left -= got;
+        got
+    }
+
+    fn give(&self, back: usize) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) += back;
+    }
+}
+
+/// A video's id as the music filter knows it (`youtube::music_only`).
+fn video_id(t: &Track) -> String {
+    t.uri.trim_start_matches("youtube:").to_owned()
+}
+
+/// Which of these videos YouTube files as music, for certain, and which are still not
+/// asked about. What it said before is free (`youtube::filed_known`); of the rest, as
+/// many as `purse` holds and the hour's allowance leaves are asked now, through the
+/// music filter itself (`youtube::music_only`: its checks, its allowance, its record of
+/// each answer). One still unasked after that is given back as unasked: never as music.
+/// (The music filter alone lets through what it could not ask about; a crate opened
+/// shows only what was answered.)
+fn sure_music(ids: &[String], purse: &Purse) -> (std::collections::HashSet<String>, Vec<String>) {
+    use crate::youtube::{Spend, checks_left_for, filed_known};
+    let mut unknown: Vec<String> = Vec::new();
+    for id in ids {
+        if filed_known(id).is_none() && !unknown.contains(id) {
+            unknown.push(id.clone());
+        }
+    }
+    let asked = purse.take(unknown.len().min(checks_left_for(Spend::Listed)));
+    if asked > 0 {
+        let ask: Vec<Track> = unknown[..asked].iter().map(|id| Track { uri: format!("youtube:{id}"), ..Default::default() }).collect();
+        let _ = crate::youtube::music_only(ask);
+    }
+    let music = ids.iter().filter(|id| filed_known(id) == Some(true)).cloned().collect();
+    let unasked = unknown.into_iter().filter(|id| filed_known(id).is_none()).collect();
+    (music, unasked)
+}
+
+/// The video a playlist is judged by, as the music filter judges one
+/// (`youtube::playlists`): the one on its cover; of a list with a cover of its own, its
+/// first, which takes a browse (only with `browse`).
+fn list_first(l: &Card, browse: bool) -> Option<String> {
+    let cover = l.art.as_deref().and_then(|a| a.split("/vi/").nth(1)).and_then(|a| a.split('/').next()).filter(|id| id.len() == 11).map(str::to_owned);
+    cover.or_else(|| browse.then(|| crate::limits::part("browse", || crate::youtube::playlist_kept(&l.id)).first().map(|(t, _)| video_id(t))).flatten())
+}
+
+/// The two playlists a crate opened takes its songs from, of those `listed` for it: the
+/// day's choice among the first six, as ever, but each one sure to be music (two checks
+/// at most, from `purse`, and two browses) where the music filter would ask about all
+/// fourteen. One that cannot be made sure of is passed over for the next.
+fn sure_lists(listed: &[Card], day: u64, purse: &Purse) -> Vec<Card> {
+    let n = listed.len().min(6);
+    let mut order: Vec<usize> = Vec::new();
+    for step in [0, 3, 1, 4, 2, 5] {
+        let i = (day as usize + step) % n.max(1);
+        if i < n && !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    let own = Purse::of(purse.take(2));
+    let (mut out, mut browses) = (Vec::new(), 2usize);
+    for i in order {
+        if out.len() >= 2 {
+            break;
+        }
+        let l = &listed[i];
+        let Some(first) = list_first(l, false).or_else(|| {
+            let browsed = (browses > 0).then(|| list_first(l, true)).flatten();
+            browses = browses.saturating_sub(1);
+            browsed
+        }) else {
+            continue;
+        };
+        if sure_music(std::slice::from_ref(&first), &own).0.contains(&first) {
+            out.push(l.clone());
+        }
+    }
+    purse.give(own.left());
+    out
+}
+
+/// A crate as it was last opened: the cut of it shown (`cut`), when, what is left of
+/// that opening's checks for the rows under its songs, its songs sure to be music and
+/// those still waiting to be asked about, and the same of its two rows.
+#[derive(Clone, Default)]
+struct Opening {
+    cut: u64,
+    made: u64,
+    left: usize,
+    songs: Vec<Track>,
+    waiting: Vec<Track>,
+    rows_made: bool,
+    lists: Vec<Card>,
+    lists_waiting: Vec<Card>,
+    sets: Vec<Card>,
+    sets_waiting: Vec<Track>,
+}
+
+static OPENED: std::sync::Mutex<Option<std::collections::HashMap<String, Opening>>> = std::sync::Mutex::new(None);
+static CUTS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+/// What a crate's opening and its cut are kept under: its name (a test's own run
+/// apart from every other's, see `limits::Tag::run`).
+fn opening_key(name: &str) -> String {
+    #[cfg(test)]
+    if crate::limits::tag().run != 0 {
+        return format!("{}|{name}", crate::limits::tag().run);
+    }
+    name.to_owned()
+}
+
+/// Which cut of a crate is shown: 0 as noobify starts, one further for each "Fresh cuts".
+pub fn cut(name: &str) -> u64 {
+    CUTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(&opening_key(name)).copied().unwrap_or(0)
+}
+
+/// "Fresh cuts": the crate's next cut, other songs from another corner of it. The cut
+/// shown before is let go of, so opening the crate again digs this one.
+pub fn fresh_cut(name: &str) {
+    *CUTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(opening_key(name)).or_insert(0) += 1;
+}
+
+/// Whether a crate opened at `made` is still shown as it was found, at `now`.
+fn opening_fresh(made: u64, now: u64) -> bool {
+    now < made + CRATE_KEPT
+}
+
+/// The crate's opening, if it is of the cut now shown.
+fn opened(cr: &Crate) -> Option<Opening> {
+    let cut = cut(cr.name);
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).get(&opening_key(cr.name)).filter(|o| o.cut == cut).cloned()
+}
+
+fn keep_opening(cr: &Crate, o: Opening) {
+    let mut all = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    // (A few dozen crates at most: the oldest goes.)
+    if all.len() >= 48 && !all.contains_key(&opening_key(cr.name)) {
+        if let Some(oldest) = all.iter().min_by_key(|(_, o)| o.made).map(|(k, _)| k.clone()) {
+            all.remove(&oldest);
+        }
+    }
+    all.insert(opening_key(cr.name), o);
+}
+
 /// A crate's songs for its own page and its card's play button, each named for its
 /// crate as the Dig names them (see `from_crates`): what is learned from a song played
 /// or skipped there is learned of its crate too (`taste::crate_of`), and its album
 /// column says where it was dug from.
+/// Only songs YouTube is known to file as music, asking about `CHECKS_A_CRATE` of them
+/// at most (see `sure_music`): the rest wait (`crate_waits`) until looked further into
+/// (`crate_more`), and are not shown meanwhile. Opened again within a quarter of an
+/// hour (`CRATE_KEPT`) it is as it was found, asking nothing, less what the listener
+/// turned down since (`still_wanted`); "Fresh cuts" (`fresh_cut`) digs another cut.
 /// Nothing more is asked once `alive` no longer holds (the page was left).
 pub fn crate_songs(cr: &Crate, max: usize, alive: Alive) -> Vec<Track> {
-    gems_while(cr, max, 0, u64::MAX, false, alive).into_iter().map(|t| of_crate(cr, t)).collect()
+    let now = crate::now_secs();
+    if let Some(o) = opened(cr).filter(|o| opening_fresh(o.made, now) && !o.songs.is_empty()) {
+        let mut songs = still_wanted(o.songs);
+        songs.truncate(max);
+        return songs;
+    }
+    let cut = cut(cr.name);
+    let purse = Purse::of(CHECKS_A_CRATE);
+    let (songs, waiting) = crate::limits::labelled("gems", || gems_now(cr, max, cut, u64::MAX, false, alive, Check::Sure(&purse)));
+    let of = |songs: Vec<Track>| songs.into_iter().map(|t| of_crate(cr, t)).collect::<Vec<_>>();
+    let (songs, waiting) = (of(songs), of(waiting));
+    if !songs.is_empty() || !waiting.is_empty() {
+        keep_opening(cr, Opening { cut, made: now, left: purse.left(), songs: songs.clone(), waiting, ..Default::default() });
+    }
+    songs
 }
 
 /// Whether what is being made is still wanted: the page it is for is still the one
 /// open. Asked before each round of questions, so a page left stops asking.
 pub type Alive<'a> = &'a (dyn Fn() -> bool + Sync);
 
+pub const ROW_LISTS: &str = "Playlists from this crate";
+pub const ROW_SETS: &str = "Long sets and albums";
+
 /// The rows under a crate's songs, each handed over as it is found: playlists from its
 /// scene, then long sets. Neither is asked for once the page was left (`alive`).
+/// Of each, only those YouTube is known to file as music (a playlist by the video on its
+/// cover), asking with what the crate's opening has left of its checks; the rest wait
+/// with its songs (`crate_waits`, `crate_more`).
 pub fn crate_rows(cr: &Crate, alive: Alive, each: &mut dyn FnMut(&'static str, crate::Kind, Vec<Card>)) {
-    use crate::Kind;
-    let rows: [(&'static str, Kind, fn(&str) -> Vec<Card>); 2] = [("Playlists from this crate", Kind::YtList, crate::youtube::playlists), ("Long sets and albums", Kind::YtVideo, crate::youtube::long_mixes)];
-    for (title, kind, find) in rows {
+    if !alive() {
+        return;
+    }
+    let mut o = opened(cr).unwrap_or_else(|| Opening { cut: cut(cr.name), made: crate::now_secs(), left: CHECKS_A_CRATE, ..Default::default() });
+    if !o.rows_made {
+        let purse = Purse::of(o.left);
+        let listed = crate::limits::part("lists", || crate::youtube::playlists_listed(cr.query));
         if !alive() {
             return;
         }
-        let cards = find(cr.query);
+        // (A list with a cover of its own is judged by its first video, which takes a
+        // browse: looked into later, with the rest that wait.)
+        let firsts: Vec<Option<String>> = listed.iter().map(|l| list_first(l, false)).collect();
+        let (music, _) = sure_music(&firsts.iter().flatten().cloned().collect::<Vec<_>>(), &purse);
+        for (l, first) in listed.into_iter().zip(firsts) {
+            match first.as_ref().map(|f| (music.contains(f), crate::youtube::filed_known(f))) {
+                Some((true, _)) => o.lists.push(l),
+                Some((false, Some(false))) => {}
+                _ => o.lists_waiting.push(l),
+            }
+        }
+        if !alive() {
+            return;
+        }
+        let found = crate::youtube::long_sets_found(cr.query);
+        if !alive() {
+            return;
+        }
+        let (music, unasked) = sure_music(&found.iter().map(video_id).collect::<Vec<_>>(), &purse);
+        o.sets = found.iter().filter(|t| music.contains(&video_id(t))).map(crate::youtube::long_card).collect();
+        o.sets_waiting = found.into_iter().filter(|t| unasked.contains(&video_id(t))).collect();
+        (o.left, o.rows_made) = (purse.left(), true);
+        keep_opening(cr, o.clone());
+    }
+    for (title, kind, cards) in [(ROW_LISTS, crate::Kind::YtList, o.lists), (ROW_SETS, crate::Kind::YtVideo, o.sets)] {
         if !cards.is_empty() && alive() {
             each(title, kind, cards);
         }
     }
+}
+
+/// What of a crate opened still waits to be asked about, for its page to say: how many
+/// songs, how many playlists and long sets, and whether the hour has a check left to
+/// ask with (`spent`: none, so asking now would learn nothing).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Waits {
+    pub songs: usize,
+    pub rows: usize,
+    pub spent: bool,
+}
+
+pub fn crate_waits(cr: &Crate) -> Waits {
+    let Some(o) = opened(cr) else { return Waits::default() };
+    Waits { songs: o.waiting.len(), rows: o.lists_waiting.len() + o.sets_waiting.len(), spent: crate::youtube::checks_left_for(crate::youtube::Spend::Listed) == 0 }
+}
+
+/// What a crate's page says under its songs of what still waits there, and what its
+/// link to ask about some of it is called (none once the hour's checks are used up:
+/// asking then would learn nothing). None when nothing waits. `shown`: how many songs
+/// the page shows.
+pub fn waits_said(w: Waits, shown: usize) -> Option<(String, Option<&'static str>)> {
+    if w.songs + w.rows == 0 {
+        return None;
+    }
+    let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let what = match (w.songs, w.rows) {
+        (songs, 0) => plural(songs, "more song", "more songs"),
+        (0, rows) => plural(rows, "playlist or long set", "playlists and long sets"),
+        (songs, rows) => format!("{} and {}", plural(songs, "more song", "more songs"), plural(rows, "playlist or long set", "playlists and long sets")),
+    };
+    let verb = if w.songs + w.rows == 1 { "is" } else { "are" };
+    let so_far = if shown == 0 { "None of this crate is known to be music yet: " } else { "" };
+    if w.spent {
+        return Some((format!("{so_far}{what} here {verb} not checked for being music yet. This hour's checks are used up, so they are asked about later."), None));
+    }
+    Some((format!("{so_far}{what} here {verb} not checked for being music yet, so not shown."), Some("Check more")))
+}
+
+pub const CHECK_MORE_HINT: &str = "Asks YouTube whether a few more of them are music, twelve at most. Only those that are get shown";
+pub const FRESH_CUTS_HINT: &str = "Another cut of this crate: other songs, from another corner of it";
+
+/// Whether a crate's page looks further into it by itself this frame: its end is near
+/// the view (`near`) after the listener scrolled there (`scrolled`: a short page has
+/// its end in view as it opens, and would go on asking by itself until the hour's
+/// checks were gone), and not again until the last such look brought more songs
+/// (`looked`: how many it showed then).
+pub fn looks_further(scrolled: bool, near: bool, songs: usize, looked: Option<usize>) -> bool {
+    scrolled && near && looked.is_none_or(|n| songs > n)
+}
+
+/// What looking further into a crate found (`crate_more`): the songs to add under those
+/// shown, and each row that gained something, whole.
+#[derive(Default)]
+pub struct More {
+    pub songs: Vec<Track>,
+    pub rows: Vec<(&'static str, crate::Kind, Vec<Card>)>,
+}
+
+/// Looks further into a crate opened: another `CHECKS_A_CRATE` checks at most, asked of
+/// what waits. Its rows first, a third of them (so they show at all), then its songs,
+/// and whatever is left over back to its rows. What YouTube says isn't music is let go
+/// of; what is still unasked goes on waiting.
+pub fn crate_more(cr: &Crate, alive: Alive) -> More {
+    let Some(mut o) = opened(cr) else { return More::default() };
+    if !alive() {
+        return More::default();
+    }
+    let purse = Purse::of(CHECKS_A_CRATE);
+    let (lists_before, sets_before) = (o.lists.len(), o.sets.len());
+    let rows = Purse::of(purse.take(CHECKS_A_CRATE / 3));
+    more_rows(&mut o, &rows);
+    purse.give(rows.left());
+    let ids: Vec<String> = o.waiting.iter().map(video_id).collect();
+    let (music, unasked) = sure_music(&ids, &purse);
+    let found: Vec<Track> = still_wanted(o.waiting.iter().filter(|t| music.contains(&video_id(t))).cloned().collect());
+    o.waiting.retain(|t| unasked.contains(&video_id(t)));
+    let found: Vec<Track> = found.into_iter().filter(|t| !o.songs.iter().any(|s| s.uri == t.uri)).collect();
+    o.songs.extend(found.iter().cloned());
+    more_rows(&mut o, &purse);
+    let mut more = More { songs: found, rows: Vec::new() };
+    if o.lists.len() > lists_before {
+        more.rows.push((ROW_LISTS, crate::Kind::YtList, o.lists.clone()));
+    }
+    if o.sets.len() > sets_before {
+        more.rows.push((ROW_SETS, crate::Kind::YtVideo, o.sets.clone()));
+    }
+    if !alive() {
+        return More::default();
+    }
+    keep_opening(cr, o);
+    more
+}
+
+/// `crate_more`'s look at the rows: the playlists waiting, each by its first video (a
+/// browse for one with a cover of its own; one whose first video cannot be found is let
+/// go of, as it can never be made sure of), then the long sets waiting. Half of `purse`
+/// to each while both wait.
+fn more_rows(o: &mut Opening, purse: &Purse) {
+    let share = if o.sets_waiting.is_empty() { purse.left() } else { purse.left().div_ceil(2) };
+    let lists: Vec<Card> = o.lists_waiting.drain(..share.min(o.lists_waiting.len())).collect();
+    let firsts: Vec<Option<String>> = lists.iter().map(|l| list_first(l, true)).collect();
+    let (music, unasked) = sure_music(&firsts.iter().flatten().cloned().collect::<Vec<_>>(), purse);
+    let mut back = Vec::new();
+    for (l, first) in lists.into_iter().zip(firsts) {
+        match first {
+            Some(f) if music.contains(&f) => o.lists.push(l),
+            Some(f) if unasked.contains(&f) => back.push(l),
+            _ => {}
+        }
+    }
+    back.append(&mut o.lists_waiting);
+    o.lists_waiting = back;
+    let (music, unasked) = sure_music(&o.sets_waiting.iter().map(video_id).collect::<Vec<_>>(), purse);
+    o.sets.extend(o.sets_waiting.iter().filter(|t| music.contains(&video_id(t))).map(crate::youtube::long_card));
+    o.sets_waiting.retain(|t| unasked.contains(&video_id(t)));
 }
 
 /// A song as one dug from this crate: its album names the crate and its place.
@@ -1324,12 +1665,24 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
 /// `gems_at`, for as long as it is still wanted (see `Alive`): nothing more is asked,
 /// and nothing given, once it isn't.
 pub fn gems_while(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, alive: Alive) -> Vec<Track> {
-    crate::limits::labelled("gems", || gems_now(cr, max, salt, most_plays, digging, alive))
+    crate::limits::labelled("gems", || gems_now(cr, max, salt, most_plays, digging, alive, Check::Batch).0)
 }
 
-fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, alive: Alive) -> Vec<Track> {
+/// How what a crate's searches found is checked for being music.
+enum Check<'a> {
+    /// As the Dig and Home's rows are: a batch at a time by the music filter, which
+    /// lets through what the hour's checks do not reach.
+    Batch,
+    /// As a crate opened is: only what YouTube is known to file as music, asking at
+    /// most what the purse holds; the rest waits.
+    Sure(&'a Purse),
+}
+
+/// The crate's songs, and (for a crate opened, `Check::Sure`) those of them still
+/// waiting to be asked about, in the order they would be shown.
+fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, alive: Alive, check: Check) -> (Vec<Track>, Vec<Track>) {
     if !alive() {
-        return Vec::new();
+        return Default::default();
     }
     use crate::limits::part;
     let day = || day() + salt;
@@ -1344,13 +1697,22 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, a
     let look = if cr.now { crate::youtube::search_recent } else { crate::youtube::search_counted };
     // Two places to look: playlists that people who know the scene put together (the
     // main source; which two of them changes by the day), and plain searches.
-    let lists = part("lists", || crate::youtube::playlists(cr.query));
+    let lists = part("lists", || match check {
+        Check::Batch => crate::youtube::playlists(cr.query),
+        Check::Sure(_) => crate::youtube::playlists_listed(cr.query),
+    });
     // (Left meanwhile: its searches and browses, and the music checks of what they
     // would find, are not spent on a page nobody is looking at.)
     if !alive() {
-        return Vec::new();
+        return Default::default();
     }
-    let chosen: Vec<&Card> = (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).collect();
+    let chosen: Vec<Card> = match check {
+        Check::Batch => (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).cloned().collect(),
+        Check::Sure(purse) => sure_lists(&lists, day(), purse),
+    };
+    if !alive() {
+        return Default::default();
+    }
     let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = crate::pool::scope(|s| {
         let sounds = s.spawn(|| part("sound", || crate::youtube::sound_search(cr.query, 20)));
         let searches: Vec<_> = asks.iter().map(|q| s.spawn(move || part("search", || look(q).into_iter().take(16).collect::<Vec<_>>()))).collect();
@@ -1361,7 +1723,7 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, a
     let found: Vec<(Track, u64)> = found.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
     let sounds: Vec<(Track, u64)> = sounds.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
     if !alive() {
-        return Vec::new();
+        return Default::default();
     }
     let lean = match (digging, cr.now) {
         (true, false) => 1.2,
@@ -1369,7 +1731,17 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, a
         (false, false) => 0.6,
         (false, true) => 0.0,
     };
-    let picked = pick_at(found, max, lean, salt);
+    let (picked, waiting) = match check {
+        Check::Batch => (pick_at(found, max, lean, salt), Vec::new()),
+        Check::Sure(purse) => {
+            // Down the order, those that may yet be shown: asked about as far as the
+            // purse goes, shown only if YouTube said music.
+            let ranked: Vec<Track> = ranked_at(found, lean, salt).into_iter().filter(|t| crate::youtube::filed_known(&video_id(t)) != Some(false)).take(max).collect();
+            let (music, unasked) = sure_music(&ranked.iter().map(video_id).collect::<Vec<_>>(), purse);
+            let (sure, rest): (Vec<Track>, Vec<Track>) = ranked.into_iter().partition(|t| music.contains(&video_id(t)));
+            (sure, rest.into_iter().filter(|t| unasked.contains(&video_id(t))).collect())
+        }
+    };
     // From SoundCloud too, one to YouTube's two: single songs that have been listened
     // to, one per uploader, starting somewhere else in the answers each day.
     let heard = history();
@@ -1394,7 +1766,7 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, a
     sounds.truncate(max / 3);
     let mut all = crate::youtube::blend(picked, sounds, crate::youtube::same_song);
     all.truncate(max);
-    all
+    (all, waiting)
 }
 
 /// From songs with their play counts, a varied handful: single tracks, one per uploader,
@@ -1406,6 +1778,23 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, a
 /// than the hit YouTube lists first.
 /// The shuffle is the one of `turn` days from now.
 fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Track> {
+    // Only music: checked a batch at a time, down the order, until there is enough.
+    let mut picked: Vec<Track> = Vec::new();
+    let ranked = ranked_at(found, lean, turn);
+    for batch in ranked.chunks(max.max(8)) {
+        if picked.len() >= max {
+            break;
+        }
+        picked.extend(crate::youtube::music_only(batch.to_vec()));
+    }
+    picked.truncate(max);
+    picked
+}
+
+/// `pick_at`'s order, before any of it is checked for being music: the songs worth
+/// showing, one per artist, shuffled and leant as it says, then as the listener's taste
+/// has them (`by_taste`).
+fn ranked_at(found: Vec<(Track, u64)>, lean: f32, turn: u64) -> Vec<Track> {
     let day = || day() + turn;
     let heard: Vec<(String, String)> = history().into_iter().map(|t| (t.uri, t.artists.to_lowercase())).collect();
     let mut ranked: Vec<(f32, Track)> = Vec::new();
@@ -1441,17 +1830,19 @@ fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Tr
         seen.push(by);
         new
     });
-    // Only music: checked a batch at a time, down the order, until there is enough.
-    let mut picked: Vec<Track> = Vec::new();
-    let ranked: Vec<Track> = ranked.into_iter().map(|(_, t)| t).collect();
-    for batch in ranked.chunks(max.max(8)) {
-        if picked.len() >= max {
-            break;
-        }
-        picked.extend(crate::youtube::music_only(batch.to_vec()));
-    }
-    picked.truncate(max);
-    picked
+    by_taste(ranked.into_iter().map(|(_, t)| t).collect())
+}
+
+/// Songs found, in the order the listener's taste has them (`taste::rerank`: gently, so
+/// with nothing learned of any of them the order stays as it was), and those cooling
+/// off after being skipped (`taste::cooling`) last: not gone, but behind everything
+/// else, where a crate's few music checks seldom reach them.
+pub(crate) fn by_taste(songs: Vec<Track>) -> Vec<Track> {
+    let now = crate::now_secs();
+    let (mut keen, cooling): (Vec<Track>, Vec<Track>) = songs.into_iter().partition(|t| !crate::taste::cooling(t, now));
+    crate::taste::rerank(&mut keen, now);
+    keen.extend(cooling);
+    keen
 }
 
 /// Uploads the Dig leaves out: beats and instrumentals for sale, slowed or sped-up
@@ -2918,30 +3309,203 @@ pub(crate) mod counts {
         assert!(tabs.contains("\"Your crates\", \"Yours\"") && tabs.contains("crate::dig::tab_name("), "{tabs}");
     }
 
+    /// The music checks asked for under the fixtures' YouTube so far in this run
+    /// (`limits::wanted`'s "(check)" labels): asked for, whether or not the hour's
+    /// allowance had one to give.
     /// What opening one crate spends of the hour's music checks (YouTube's player, one
-    /// video each: the playlists' covers, the songs picked, the long sets), printed for
-    /// whoever weighs it; and that a crate left before it loaded spends none of them.
-    /// (A crate of its own, so no other test's checks are already kept for its videos.)
+    /// video each), measured both ways on two crates of their own (so no other test's
+    /// checks are already kept for their videos): as it was opened before (the music
+    /// filter asked about all its playlists, forty songs and its long sets, and took
+    /// the hour's whole forty), and as it is opened now, within `CHECKS_A_CRATE`.
+    /// And a crate left before it loaded spends none of them.
     #[test]
     fn what_one_crate_opened_spends_of_the_hour_s_checks() {
         with_fixtures(|| {
-            let cr = Crate { name: "Checks Counted 835", place: "Nowhere, 1970s", region: 0, family: 0, query: "checks counted 835 crate", now: false };
             let used = crate::youtube::checks_used;
+            let cr = Crate { name: "Checks Counted 835", place: "Nowhere, 1970s", region: 0, family: 0, query: "checks counted 835 crate", now: false };
             let before = used();
             counted(new_run(), "crates", || {
                 crate_songs(&cr, 40, &|| false);
                 crate_rows(&cr, &|| false, &mut |_, _, _| {});
             });
             assert_eq!(used() - before, 0, "a crate left spends no checks");
-            let (asked, (songs, after_songs)) = counted(new_run(), "crates", || {
-                let songs = crate_songs(&cr, 40, &|| true).len();
-                let after_songs = used();
-                crate_rows(&cr, &|| true, &mut |_, _, _| {});
-                (songs, after_songs)
+            // Before: its songs by the music filter's batches, its playlists and long sets
+            // checked whole, as its page asked until now.
+            let old = Crate { name: "Checks Counted 840 Before", query: "checks counted 840 before crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, query: "", now: false } };
+            let (old_asked, (old_songs, old_spent)) = crate::youtube::with_fresh_checks(|| {
+                counted(new_run(), "crates", || {
+                    let songs = gems_while(&old, 40, 0, u64::MAX, false, &|| true).len();
+                    let _ = (crate::youtube::playlists(old.query), crate::youtube::long_mixes(old.query));
+                    (songs, used())
+                })
             });
-            println!("one crate opened: {} checks for its {songs} songs, {} more for its rows; lookups {asked:?}", after_songs - before, used() - after_songs);
-            assert!(songs > 0 && after_songs > before);
+            // Now.
+            let (asked, (songs, after_songs, spent, waits)) = crate::youtube::with_fresh_checks(|| {
+                counted(new_run(), "crates", || {
+                    let songs = crate_songs(&cr, 40, &|| true);
+                    let after_songs = used();
+                    crate_rows(&cr, &|| true, &mut |_, _, _| {});
+                    (songs, after_songs, used(), crate_waits(&cr))
+                })
+            });
+            println!("one crate opened, before: {old_spent} checks for {old_songs} songs and its rows; lookups {} {old_asked:?}", total(&old_asked));
+            println!("one crate opened, now: {spent} checks ({after_songs} by its songs) for {} songs sure to be music, {} songs and {} rows waiting; lookups {} {asked:?}", songs.len(), waits.songs, waits.rows, total(&asked));
+            assert_eq!(old_spent, 40, "before, one crate took all the hour has for what isn't the song playing");
+            assert!(!songs.is_empty() && after_songs > 0);
+            assert!(spent <= CHECKS_A_CRATE, "a crate opened spent {spent} checks");
+            assert!(spent * 10 <= old_spent * 4, "at least 60% fewer: {spent} against {old_spent}");
+            assert!(total(&asked) < total(&old_asked), "and fewer lookups: {asked:?} against {old_asked:?}");
         });
+    }
+
+    /// A crate opened shows only songs YouTube said are music: none it said isn't, and
+    /// none it was not asked about (the music filter alone lets those through when the
+    /// hour's checks run out; a crate opened never does). Those wait, are said to, and
+    /// are asked about twelve at a time when looked further into; with the hour's checks
+    /// used up nothing more is shown, and the page says they are asked about later.
+    #[test]
+    fn a_crate_opened_shows_only_what_youtube_said_is_music() {
+        with_fixtures(|| {
+            let cr = Crate { name: "Sure Music 840", place: "Nowhere, 1970s", region: 0, family: 0, query: "sure music 840 crate", now: false };
+            let used = crate::youtube::checks_used;
+            let sure = |songs: &[Track]| songs.iter().all(|t| crate::youtube::filed_known(&video_id(t)) == Some(true) && !t.uri.ends_with(['d', 'e', 'f']));
+            let run = new_run();
+            let (_, (songs, waits, spent)) = counted(run, "crates", || {
+                let songs = crate_songs(&cr, 40, &|| true);
+                crate_rows(&cr, &|| true, &mut |_, _, cards| assert!(!cards.is_empty()));
+                (songs, crate_waits(&cr), used())
+            });
+            assert!(!songs.is_empty() && sure(&songs), "{:?}", songs.iter().map(|t| &t.uri).collect::<Vec<_>>());
+            assert!(spent <= CHECKS_A_CRATE && songs.len() <= spent, "{} songs for {spent} checks", songs.len());
+            assert!(waits.songs > 0 && !waits.spent, "{waits:?}");
+            let (line, button) = waits_said(waits, songs.len()).expect("what waits is said");
+            assert!(line.contains("not checked for being music yet") && button == Some("Check more"), "{line}");
+            // Looked further into: twelve more checks at most, and only music is added.
+            let (_, (more, after)) = counted(run, "crates", || (crate_more(&cr, &|| true), crate_waits(&cr)));
+            assert!(used() - spent <= CHECKS_A_CRATE, "a further look spent {}", used() - spent);
+            assert!(sure(&more.songs) && more.songs.iter().all(|t| t.album == "Sure Music 840 · Nowhere, 1970s" && !songs.iter().any(|s| s.uri == t.uri)));
+            assert!(after.songs + after.rows < waits.songs + waits.rows, "{after:?} after {waits:?}");
+            for (_, _, cards) in &more.rows {
+                assert!(!cards.is_empty());
+            }
+            // A page left meanwhile takes nothing, and keeps what waits waiting.
+            let (_, left) = counted(run, "crates", || crate_more(&cr, &|| false));
+            assert!(left.songs.is_empty() && left.rows.is_empty());
+            assert_eq!(counted(run, "crates", || crate_waits(&cr)).1, after);
+            // The hour's checks used up (by anything else): asked again, nothing is
+            // shown unasked, and what waits is said to be asked about later.
+            let rest: Vec<Track> = (0..60).map(|i| Track { uri: format!("youtube:{}", video("sure music 840 others", i)), ..Default::default() }).collect();
+            crate::youtube::music_only(rest);
+            assert_eq!(crate::youtube::checks_left_for(crate::youtube::Spend::Listed), 0);
+            let at = used();
+            let (_, (none, spent_out)) = counted(run, "crates", || (crate_more(&cr, &|| true), crate_waits(&cr)));
+            assert_eq!((none.songs.len(), used()), (0, at));
+            assert!(spent_out.spent && spent_out.songs == after.songs, "{spent_out:?}");
+            let (line, button) = waits_said(spent_out, songs.len() + more.songs.len()).unwrap();
+            assert!(line.contains("used up") && button.is_none(), "{line}");
+            // A fresh opening while they are used up: what is known to be music, no more.
+            let dry = Crate { name: "Sure Music 840 Dry", query: "sure music 840 dry crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, query: "", now: false } };
+            let (_, (dry_songs, dry_waits)) = counted(new_run(), "crates", || (crate_songs(&dry, 40, &|| true), crate_waits(&dry)));
+            assert_eq!(used(), at, "a crate opened with the hour's checks used up spent one");
+            assert!(dry_songs.iter().all(|t| !t.uri.starts_with("youtube:")), "shown unasked: {:?}", dry_songs.iter().map(|t| &t.uri).collect::<Vec<_>>());
+            assert!(dry_waits.songs > 0 && dry_waits.spent);
+        });
+    }
+
+    /// A crate opened again within a quarter of an hour (Back, or its card's play button
+    /// and then its page) is as it was found: nothing asked, no check spent. Less what
+    /// was turned down since. "Fresh cuts" digs another cut, which is also without it.
+    #[test]
+    fn a_crate_opened_again_is_as_found_less_what_was_turned_down() {
+        with_fixtures(|| {
+            let cr = Crate { name: "Kept Crate 840", place: "Nowhere, 1970s", region: 0, family: 0, query: "kept crate 840", now: false };
+            let used = crate::youtube::checks_used;
+            let run = new_run();
+            let uris = |songs: &[Track]| songs.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
+            let open = || {
+                let mut rows = Vec::new();
+                let songs = crate_songs(&cr, 40, &|| true);
+                crate_rows(&cr, &|| true, &mut |title, _, cards| rows.push((title, cards.len())));
+                (songs, rows)
+            };
+            let (first_asked, (first, first_rows)) = counted(run, "crates", open);
+            let spent = used();
+            assert!(first.len() >= 3 && total(&first_asked) > 0);
+            let (again_asked, (again, again_rows)) = counted(run, "crates", open);
+            assert_eq!((total(&again_asked), used()), (0, spent), "{again_asked:?}");
+            assert_eq!((uris(&again), &again_rows), (uris(&first), &first_rows));
+            // Turned down since: left out of the crate as kept.
+            let gone = first[1].clone();
+            pass(0, &gone.uri, "Kept Crate 840 song");
+            let (asked, (kept, _)) = counted(run, "crates", open);
+            assert_eq!(total(&asked), 0);
+            assert_eq!(uris(&kept), uris(&first).into_iter().filter(|u| *u != gone.uri).collect::<Vec<_>>());
+            // Fresh cuts: another cut, dug anew (it asks again), also without it.
+            // (Asked as the page asks: in this test's own run, see `opening_key`.)
+            let (_, cuts) = counted(run, "crates", || {
+                let before = cut(cr.name);
+                fresh_cut(cr.name);
+                (before, cut(cr.name))
+            });
+            assert_eq!(cuts, (0, 1));
+            let (fresh_asked, (fresh, _)) = counted(run, "crates", open);
+            assert!(used() - spent <= CHECKS_A_CRATE);
+            assert!(!fresh.is_empty() && !fresh.iter().any(|t| t.uri == gone.uri), "{:?} after {fresh_asked:?}", uris(&fresh));
+            assert_ne!(uris(&fresh), uris(&kept), "the same cut again");
+            unpass(Some(gone.uri.trim_start_matches("youtube:")));
+            // How long it is kept.
+            assert_eq!(CRATE_KEPT, 900);
+            assert!(opening_fresh(1_000, 1_000) && opening_fresh(1_000, 1_899) && !opening_fresh(1_000, 1_900));
+        });
+    }
+
+    /// What the listener's taste says of songs found has its say in a crate, the Dig and
+    /// a Discogs dig: with nothing learned of any of them the order stays as found, and
+    /// a song cooling off after being skipped again and again goes behind the rest.
+    #[test]
+    fn songs_dug_are_ordered_by_taste_and_cooling_ones_go_last() {
+        let run = new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let song = |n: usize| Track { uri: format!("youtube:TasteOrd{n:03}"), name: format!("Taste Order Song {n}"), artists: format!("Taste Order Band {n}"), duration_ms: 200_000, ..Default::default() };
+            let found: Vec<Track> = (0..6).map(song).collect();
+            let uris = |songs: &[Track]| songs.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
+            assert_eq!(uris(&by_taste(found.clone())), uris(&found));
+            for _ in 0..3 {
+                heard_out(&found[1], true);
+            }
+            assert!(crate::taste::cooling(&found[1], crate::now_secs()));
+            let ordered = by_taste(found.clone());
+            assert_eq!(ordered.last().map(|t| &t.uri), Some(&found[1].uri));
+            assert_eq!(uris(&ordered[..5]), [0, 2, 3, 4, 5].map(|n| found[n].uri.clone()));
+            crate::taste::forgive(crate::taste::CooledKind::Track, &song_key(&found[1]));
+            // (Each of the three goes through it.)
+            let (dig, discogs) = (include_str!("dig.rs"), include_str!("discogs.rs"));
+            let ranked = &dig[dig.find("\nfn ranked_at(").unwrap()..];
+            assert!(ranked[..ranked.find("\n}\n").unwrap()].contains("by_taste("));
+            let pick = &dig[dig.find("\nfn pick_at(").unwrap()..];
+            assert!(pick[..pick.find("\n}\n").unwrap()].contains("ranked_at("));
+            let draw = &discogs[discogs.find("\nfn draw(").unwrap()..];
+            assert!(draw[..draw.find("\n}\n").unwrap()].contains("crate::dig::by_taste("));
+        });
+    }
+
+    /// A crate's page looks further into it by itself only as its end is scrolled to, and
+    /// not again until that brought more songs; and what waits is said plainly.
+    #[test]
+    fn a_crate_looks_further_only_when_scrolled_to_its_end() {
+        assert!(looks_further(true, true, 9, None));
+        assert!(!looks_further(false, true, 9, None), "a short page, its end in view as it opens");
+        assert!(!looks_further(true, false, 9, None));
+        assert!(!looks_further(true, true, 9, Some(9)), "the last look brought nothing");
+        assert!(looks_further(true, true, 17, Some(9)));
+        assert_eq!(waits_said(Waits::default(), 9), None);
+        let said = |songs, rows, spent, shown| waits_said(Waits { songs, rows, spent }, shown).unwrap();
+        assert_eq!(said(1, 0, false, 9), ("1 more song here is not checked for being music yet, so not shown.".to_owned(), Some("Check more")));
+        assert_eq!(said(31, 12, false, 9).0, "31 more songs and 12 playlists and long sets here are not checked for being music yet, so not shown.");
+        assert_eq!(said(0, 1, false, 9).0, "1 playlist or long set here is not checked for being music yet, so not shown.");
+        assert!(said(31, 0, false, 0).0.starts_with("None of this crate is known to be music yet: 31 more songs"));
+        assert_eq!(said(31, 0, true, 9), ("31 more songs here are not checked for being music yet. This hour's checks are used up, so they are asked about later.".to_owned(), None));
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

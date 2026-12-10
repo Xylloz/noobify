@@ -566,7 +566,8 @@ fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> 
             }
         }
     }
-    Ok(out)
+    // As the listener's taste has them, those cooling off after a skip last.
+    Ok(crate::dig::by_taste(out))
 }
 
 /// The release and the place on it that a song's uri names.

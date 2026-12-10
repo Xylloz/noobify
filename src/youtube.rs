@@ -1962,7 +1962,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
     lists.into_iter().zip(firsts).filter(|(_, first)| first.as_ref().is_none_or(|f| music.contains(f))).map(|(l, _)| l).collect()
 }
 
-fn long_card(t: &Track) -> Card {
+pub(crate) fn long_card(t: &Track) -> Card {
     let (id, secs) = (video_id(t), t.duration_ms / 1000);
     let length = if secs >= 3600 { format!("{} h {} min", secs / 3600, secs % 3600 / 60) } else { format!("{} min", secs / 60) };
     Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new(), by: Vec::new(), added: 0, explicit: false }
@@ -2124,11 +2124,18 @@ use crate::http::encode;
 /// mixes and endless regional mashups. When YouTube cannot say which are music, none
 /// are shown rather than all.
 pub fn long_mixes(topic: &str) -> Vec<Card> {
+    music_only(long_sets_found(topic)).iter().map(long_card).collect()
+}
+
+/// What `long_mixes` finds for `topic` before any of it is checked for being music: for
+/// a crate opened, which asks about them within its own few checks (`dig::crate_rows`)
+/// and shows only those YouTube is known to file as music.
+pub fn long_sets_found(topic: &str) -> Vec<Track> {
     // YouTube's search filter: videos only, over 20 minutes.
     const LONG: &str = "EgQQARgC";
     let about = topic.to_lowercase();
     let regional = crate::dig::regional_ok();
-    let found: Vec<Track> = search_with(&format!("{topic} mix"), LONG)
+    search_with(&format!("{topic} mix"), LONG)
         .into_iter()
         .filter(|(t, plays)| {
             let (title, by) = (t.name.to_lowercase(), t.artists.to_lowercase());
@@ -2139,8 +2146,7 @@ pub fn long_mixes(topic: &str) -> Vec<Card> {
                 && (regional || !elsewhere(&format!(" {title} {by} ")))
         })
         .map(|(t, _)| t)
-        .collect();
-    music_only(found).iter().map(long_card).collect()
+        .collect()
 }
 
 /// Whether a long video's title (lower case) says it is a mix or a set of songs, and

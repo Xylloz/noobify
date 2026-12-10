@@ -243,6 +243,16 @@ const SLOT_PLAYLISTS: u8 = 3;
 const SLOT_LIBRARY: u8 = 4;
 const SLOT_YOUTUBE: u8 = 5;
 const SLOT_SOUNDCLOUD: u8 = 6;
+/// A crate's two rows under its songs, each put again in its own place when looking
+/// further into the crate finds more for it (see `Msg::CrateMore`).
+const SLOT_CRATE_LISTS: u8 = 7;
+const SLOT_CRATE_SETS: u8 = 8;
+
+/// A row under a crate's songs (`dig::crate_rows`, `dig::crate_more`) as a section, in
+/// its own slot.
+fn crate_row(title: &'static str, kind: Kind, cards: Vec<Card>) -> Section {
+    Section { slot: if title == dig::ROW_LISTS { SLOT_CRATE_LISTS } else { SLOT_CRATE_SETS }, ..shelf(title, kind, cards) }
+}
 
 impl Section {
     /// The kind of card `i`.
@@ -383,6 +393,8 @@ enum Msg {
     Instead(u64, Nav),
     /// The next stretch of a page that grows (see `grows`), for the page it was asked from.
     Grew(u64, Vec<Track>, Option<String>),
+    /// What looking further into the crate open found (see `dig::crate_more`).
+    CrateMore(u64, dig::More),
     Tiles(u64, Vec<(Kind, Card)>),
     /// A search's top result, given way once to an artist only SoundCloud knows.
     Hero(u64, Hero),
@@ -742,6 +754,10 @@ struct App {
     hurry: std::collections::HashMap<u64, Hurry>,
     /// A page that was loading ahead when it was opened: the page on screen follows it.
     following: Option<u64>,
+    /// How many songs the crate open showed when it was last looked further into by
+    /// itself (its end scrolled to): not again until that brought more (see
+    /// `dig::looks_further`).
+    crate_looked: Option<usize>,
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
@@ -3477,6 +3493,7 @@ impl App {
             ahead_ids: AHEAD_IDS,
             hurry: std::collections::HashMap::new(),
             following: None,
+            crate_looked: None,
             hovering: None,
             dig_rest: None,
             rows_loading: Vec::new(),
@@ -4009,6 +4026,32 @@ impl App {
         });
     }
 
+    /// Looks further into the crate open (see `dig::crate_more`): a few more of what
+    /// waits there is asked about, and what is music joins the page (`Msg::CrateMore`).
+    pub(crate) fn more_crate(&mut self, ctx: &egui::Context) {
+        let Some(cr) = self.crate_open() else { return };
+        if self.growing {
+            return;
+        }
+        self.growing = true;
+        let (tx, ctx, id, live) = (self.tx.clone(), ctx.clone(), self.page_id(), self.load_id.clone());
+        crate::pool::spawn(move || {
+            let alive = || live.load(Ordering::Relaxed) == id;
+            let more = crate::limits::area("crates", || dig::crate_more(cr, &alive));
+            trace(&format!("crate more: {} songs, {} rows", more.songs.len(), more.rows.len()));
+            let _ = tx.send(Msg::CrateMore(id, more));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The crate whose page is open, if one is.
+    pub(crate) fn crate_open(&self) -> Option<&'static dig::Crate> {
+        match &self.nav {
+            Some(Nav::YouTube(u)) => u.strip_prefix("crate:").and_then(dig::by_name),
+            _ => None,
+        }
+    }
+
     /// Looks up the next stretch of the releases the open row still has by id only.
     fn more_releases(&mut self, ctx: &egui::Context) {
         let (Some(section), Some(player), false) = (self.page.sections.first_mut(), self.player.clone(), self.releases_loading) else { return };
@@ -4130,6 +4173,7 @@ impl App {
         self.loading = false;
         // (A batch still on its way was the page left's: see `grew`.)
         (self.growing, self.dry) = (false, false);
+        self.crate_looked = None;
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
@@ -4628,7 +4672,7 @@ impl App {
                         let songs = dig::crate_songs(cr, 40, &alive);
                         let page = Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), art: songs.first().and_then(|t| t.art.clone()), tracks: songs, ..Default::default() };
                         send(Msg::Page(id, page));
-                        dig::crate_rows(cr, &alive, &mut |title, kind, cards| send(Msg::Section(id, shelf(title, kind, cards))));
+                        dig::crate_rows(cr, &alive, &mut |title, kind, cards| send(Msg::Section(id, crate_row(title, kind, cards))));
                         Ok(())
                     }
                     Nav::YouTube(url) if url.starts_with(SHARED_LIST) => {
@@ -6630,7 +6674,7 @@ impl App {
             // another page, and what the page left sent is no longer this one's.)
             let current = self.page_id();
             let page_id = match &msg {
-                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Hero(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Grew(id, ..) | Msg::Releases(id, _) => Some(*id),
+                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Hero(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Grew(id, ..) | Msg::CrateMore(id, _) | Msg::Releases(id, _) => Some(*id),
                 _ => None,
             };
             if let Some(id) = page_id.filter(|id| self.ahead.contains_key(id)) {
@@ -7022,6 +7066,30 @@ impl App {
                         self.page.tracks.extend(more);
                         if let Some(note) = note {
                             self.toast = Some((Instant::now(), note));
+                        }
+                    }
+                }
+                Msg::CrateMore(id, more) => {
+                    if id == current {
+                        self.growing = false;
+                    }
+                    if id == current && self.page.label == "crate" {
+                        // Listening from this crate, it goes on in the queue too.
+                        if let Some(player) = &self.player {
+                            let playing = player.state.locked().current().cloned();
+                            if let Some(playing) = playing.filter(|p| self.page.tracks.iter().any(|t| t.uri == p.uri)) {
+                                let mut songs = more.songs.clone();
+                                songs.iter_mut().for_each(|t| t.from = playing.from.clone());
+                                player.enqueue_listed(songs);
+                            }
+                        }
+                        self.check_liked(ctx, &more.songs);
+                        if self.page.art.is_none() {
+                            self.page.art = more.songs.first().and_then(|t| t.art.clone());
+                        }
+                        self.page.tracks.extend(more.songs);
+                        for (title, kind, cards) in more.rows {
+                            put_section(&mut self.page, crate_row(title, kind, cards));
                         }
                     }
                 }
