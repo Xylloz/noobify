@@ -242,7 +242,7 @@ sed -i 's/$/\r/' "$out/README.txt" "$out/LICENSES.txt"
 
 zip="dist/Noobify-$version.zip"
 rm -f "$zip"
-powershell.exe -NoProfile -Command "Compress-Archive -Path '$(winpath dist/package/Noobify)' -DestinationPath '$(winpath "$zip")'"
+powershell.exe -NoProfile -WindowStyle Hidden -Command "Compress-Archive -Path '$(winpath dist/package/Noobify)' -DestinationPath '$(winpath "$zip")'"
 du -sh "$out"/* "$out"/tools/* "$zip"
 
 # The installer, when Inno Setup is on this computer.

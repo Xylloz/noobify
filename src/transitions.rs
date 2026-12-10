@@ -653,4 +653,16 @@ mod shared_tests {
         m.edges.truncate(1);
         assert_eq!(m.summary(), "Mix \u{b7} 1 custom seam");
     }
+
+    /// Mixes in the shape the first version with them wrote (0.5.4-beta.1; 0.5.0,
+    /// `update::FLOOR`, had none, so read as none) still read, every field kept.
+    #[test]
+    fn mixes_written_by_the_oldest_kept_version_still_read() {
+        let old: TransitionStore = serde_json::from_str(include_str!("fixtures/golden-0.5.0/transitions.json")).unwrap();
+        let mix = &old["noobify-list-1"];
+        assert!(mix.enabled && mix.default_mode == Some(TransitionMode::BassSwap) && mix.default_fade_secs == Some(6));
+        assert_eq!(mix.edges[0], TransitionEdge { from_uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), to_uri: "youtube:dQw4w9WgXcQ".into(), from_slot: None, mode: TransitionMode::HardCut, fade_secs: 0, out_trim_ms: 1500, in_offset_ms: 250 });
+        assert_eq!((mix.edges[1].from_slot, mix.edges[1].mode, mix.edges[1].fade_secs), (Some(3), TransitionMode::Rise, 8));
+        assert_eq!(old["noobify-list-2"], PlaylistMix::default());
+    }
 }

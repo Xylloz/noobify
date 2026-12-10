@@ -87,11 +87,11 @@ mod output;
 mod transitions;
 mod analyze;
 mod captions;
-mod closing;
 mod dig;
 mod taste;
 mod discogs;
 mod genres;
+mod hash;
 mod eq;
 mod video;
 mod details;
@@ -1316,8 +1316,7 @@ fn start_size() -> [f32; 2] {
 
 /// Where a song's lyrics are kept.
 fn lyrics_file(uri: &str) -> std::path::PathBuf {
-    let mut hash = 0xcbf29ce484222325u64;
-    uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    let hash = crate::hash::fnv1a64(uri.bytes());
     config::dir().join("lyrics").join(format!("{hash:016x}.json"))
 }
 
@@ -1975,8 +1974,12 @@ fn one_artist(nav: &Nav, id: u64, on_screen: bool, player: Option<PlayerHandle>,
 /// or song (`open.spotify.com/...` or `spotify:...`), or a YouTube or SoundCloud video,
 /// playlist or set. None for anything else, which is searched for.
 /// A short Spotify share link, as the phone app gives.
+/// Its host is read from the address itself, not looked for anywhere in it: a link
+/// elsewhere that only mentions one in its path or query is no share link.
 fn short_spotify(text: &str) -> bool {
-    ["spotify.link/", "spoti.fi/"].iter().any(|h| text.contains(h)) && text.starts_with("https://")
+    let Ok(uri) = text.trim().parse::<::http::Uri>() else { return false };
+    let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+    uri.scheme_str() == Some("https") && uri.port().is_none() && matches!(host.as_str(), "spotify.link" | "spoti.fi") && uri.path().len() > 1
 }
 
 /// Where a short share link leads (its first redirect), without following it further.
@@ -2584,14 +2587,12 @@ fn page_key(nav: &Nav) -> Option<String> {
         Nav::Artist(c) if !c.id.is_empty() => format!("artist-{}", c.id),
         // (By a hash of where it is: a link, or an upload's uri.)
         Nav::Channel(c) => {
-            let mut hash = 0xcbf29ce484222325u64;
-            c.id.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+            let hash = crate::hash::fnv1a64(c.id.bytes());
             format!("channel-{hash:016x}")
         }
         // A shuffle through the crates as the filter is now set.
         Nav::YouTube(url) if url == "crates:dig" => {
-            let mut hash = 0xcbf29ce484222325u64;
-            serde_json::to_string(&config::load().dig).unwrap_or_default().bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+            let hash = crate::hash::fnv1a64(serde_json::to_string(&config::load().dig).unwrap_or_default().bytes());
             format!("dig-{hash:016x}")
         }
         _ => return None,
@@ -2777,7 +2778,7 @@ fn demo_radio(mut tracks: Vec<Track>, seed: &str) -> Vec<Track> {
     // (FNV-1a over the seed and the song, its bits then stirred so the last letters
     // count as the first do: a place for each that only the two decide.)
     let place = |t: &Track| {
-        let h = seed.bytes().chain(t.uri.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        let h = crate::hash::fnv1a64(seed.bytes().chain(t.uri.bytes()));
         (h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
     };
     tracks.sort_by_key(place);
@@ -5453,7 +5454,7 @@ impl App {
         if !self.no_spotify && !self.user.is_empty() {
             return self.user.clone();
         }
-        let mut name: Vec<char> = std::env::var("USERNAME").unwrap_or_default().chars().collect();
+        let mut name: Vec<char> = config::user_name().unwrap_or_default().chars().collect();
         if let Some(c) = name.first_mut() {
             *c = c.to_uppercase().next().unwrap_or(*c);
         }
@@ -5866,12 +5867,6 @@ impl App {
             say(format!("Saving {} as {what}…", track.name));
             say(match youtube::export(&track, kind, &folder, Some(&named)) {
                 Ok(file) => {
-                    #[cfg(windows)]
-                    let _ = {
-                        use std::os::windows::process::CommandExt;
-                        procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())))
-                    };
-                    #[cfg(not(windows))]
                     let _ = procs::reveal(&file);
                     format!("Saved {} to {}", file.file_name().and_then(|n| n.to_str()).unwrap_or_default(), folder.display())
                 }
@@ -7540,6 +7535,11 @@ mod link_tests {
         assert!(matches!(pasted("https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"), Some(Nav::Playlist(c)) if c.id == "37i9dQZF1DXcBWIGoYBM5M"));
         assert!(matches!(pasted("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"), Some(Nav::Playlist(_))));
         assert!(is_yt("https://spotify.link/ZcYhXRbPbBb"));
+        assert!(super::short_spotify("https://spoti.fi/3abcDEF") && super::short_spotify("https://SPOTIFY.link/ZcYhXRbPbBb"));
+        // Only the host counts: one named in another site's path or query is not a share link.
+        for not in ["https://evil.example/?x=spotify.link/", "https://evil.example/spotify.link/ZcYhXRbPbBb", "https://spotify.link.evil.example/ZcYhXRbPbBb", "https://evil.example@spotify.link.evil.example/x", "http://spotify.link/ZcYhXRbPbBb", "https://spotify.link/", "spotify.link/ZcYhXRbPbBb"] {
+            assert!(!super::short_spotify(not), "{not}");
+        }
         assert!(pasted("just some words").is_none());
     }
 }

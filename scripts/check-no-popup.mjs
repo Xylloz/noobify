@@ -1,8 +1,11 @@
 // Layer 2 zero-popup static check for Windows background child processes.
-// Scans scripts/, relay/, qa/, and src/ (plus src-tauri/src/ if present) to catch:
+// Scans scripts/, relay/, qa/, src/ (plus src-tauri/src/ if present), the root *.sh and
+// site/tools/ to catch:
 //   - Node spawn / spawnSync / execFile / execFileSync / exec / execSync missing `windowsHide: true`
 //   - Node powershell.exe / pwsh invocations missing `-WindowStyle Hidden`
 //   - Embedded or .ps1 PowerShell `Start-Process` missing `-WindowStyle Hidden`
+//   - shell scripts running powershell.exe / pwsh without `-WindowStyle Hidden`
+//   - Python subprocess calls missing `creationflags=` (CREATE_NO_WINDOW), and os.system
 //   - Rust `Command::new(...)` missing `creation_flags(0x0800_0000)` / `CREATE_NO_WINDOW`
 //     (except explicitly documented GUI / non-Windows / test-sentinel allowlist entries)
 //
@@ -20,25 +23,19 @@ const REPO = path.resolve(HERE, "..");
 const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".wrangler"]);
 
 // Explicit allowlist for Rust `Command::new(...)` sites that intentionally launch a
-// user-facing Windows GUI app via `procs::outside`, run only on non-Windows (`open`,
+// user-facing Windows GUI app via `procs::outside` (Explorer, only ever from `procs::open`
+// and `procs::reveal`; the installer and a relaunch from src/update.rs), run only on non-Windows (`open`,
 // `xdg-open`, `xdg-mime`, a test's `sh`; all four live in src/procs.rs behind `#[cfg(not(windows))]`),
 // or are a `#[cfg(test)]` dummy sentinel. Entries are anchored by `(file, anchor, count)`
 // rather than hardcoded line numbers so unrelated edits never cause false positives, while
 // any extra or stale unguarded `Command::new` call fails deterministically.
 export const ALLOWED_RUST = Object.freeze([
   {
-    file: "src/export.rs",
-    anchor: 'procs::outside(std::process::Command::new("explorer")',
-    count: 1,
+    file: "src/procs.rs",
+    anchor: 'outside(Command::new("explorer")',
+    count: 2,
     kind: "GUI_OUTSIDE",
-    reason: "procs::outside(explorer) opens exported folder in Windows Explorer",
-  },
-  {
-    file: "src/main.rs",
-    anchor: 'procs::outside(std::process::Command::new("rundll32.exe")',
-    count: 1,
-    kind: "GUI_OUTSIDE",
-    reason: "procs::outside(rundll32.exe) opens https URL in default browser",
+    reason: "#[cfg(windows)] procs::open and procs::reveal: Explorer opens a folder or file, or shows one selected (every caller goes through these two)",
   },
   {
     file: "src/procs.rs",
@@ -69,20 +66,6 @@ export const ALLOWED_RUST = Object.freeze([
     reason: "#[cfg(all(test, not(windows)))] procs::quiet_cmd: `sh -c` stand-in for a helper in macOS/Linux tests",
   },
   {
-    file: "src/main.rs",
-    anchor: 'procs::outside(std::process::Command::new("explorer")',
-    count: 1,
-    kind: "GUI_OUTSIDE",
-    reason: "procs::outside(explorer /select) reveals saved track",
-  },
-  {
-    file: "src/settings.rs",
-    anchor: 'procs::outside(std::process::Command::new("explorer")',
-    count: 1,
-    kind: "GUI_OUTSIDE",
-    reason: "#[cfg(windows)] procs::outside(explorer) opens folder from Settings (macOS/Linux go through procs::open)",
-  },
-  {
     file: "src/update.rs",
     anchor: "procs::outside(std::process::Command::new(&file)",
     count: 1,
@@ -95,13 +78,6 @@ export const ALLOWED_RUST = Object.freeze([
     count: 1,
     kind: "GUI_OUTSIDE",
     reason: "procs::outside(current_exe) relaunches GUI noobify.exe after Smart App Control alert",
-  },
-  {
-    file: "src/views.rs",
-    anchor: 'procs::outside(std::process::Command::new("explorer")',
-    count: 1,
-    kind: "GUI_OUTSIDE",
-    reason: "procs::outside(explorer /select) reveals local track file",
   },
   {
     file: "src/youtube.rs",
@@ -607,6 +583,88 @@ export function scanPs1Source(filePath, src) {
   return violations;
 }
 
+// Shell scripts (the root *.sh, scripts/*.sh, site/tools/*.sh): `powershell.exe` / `pwsh`
+// run without `-WindowStyle Hidden` (package.sh's Compress-Archive among them), and an
+// embedded `Start-Process` without it. Comment lines are skipped; `\` continuations join.
+const SH_POWERSHELL_RE = /(?:^|[\s;|&(`"'])(?:powershell|pwsh)(?:\.exe)?(?=[\s"'`;)]|$)/i;
+export function scanShSource(filePath, src) {
+  const violations = [];
+  const lines = src.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const startLine = idx + 1;
+    if (/^\s*#/.test(lines[idx])) continue;
+    let logical = lines[idx];
+    while (/\\\s*$/.test(logical) && idx + 1 < lines.length) {
+      idx++;
+      logical = logical.replace(/\\\s*$/, " ") + lines[idx];
+    }
+    if (SH_POWERSHELL_RE.test(logical) && !/(?:^|\s)-WindowStyle\s+Hidden\b/i.test(logical)) {
+      violations.push({ file: filePath, line: startLine, rule: "sh-powershell-missing-hidden", detail: "powershell.exe / pwsh run from a shell script without `-WindowStyle Hidden`" });
+    }
+    if (/\bStart-Process\b/i.test(logical)) checkPowerShellStatements(filePath, startLine, logical, violations);
+  }
+  return violations;
+}
+
+// Python (scripts/*.py, site/tools/*.py): `subprocess.run/Popen/call/check_call/
+// check_output(...)` without a top-level `creationflags=` (CREATE_NO_WINDOW, as
+// site/tools/capture_clips.py passes it), and `os.system` / `os.popen`, which can't.
+const PY_SPAWN_RE = /\bsubprocess\s*\.\s*(run|Popen|call|check_call|check_output)\s*\(/g;
+export function stripPython(src) {
+  const out = src.split("");
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "#") {
+      while (i < src.length && src[i] !== "\n") out[i++] = " ";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const triple = src.startsWith(ch.repeat(3), i);
+      const close = triple ? ch.repeat(3) : ch;
+      out.fill(" ", i, i + close.length);
+      i += close.length;
+      while (i < src.length && !src.startsWith(close, i)) {
+        if (src[i] === "\\") out[i++] = " ";
+        if (!triple && src[i] === "\n") break;
+        if (i < src.length && src[i] !== "\n") out[i] = " ";
+        i++;
+      }
+      const stop = Math.min(src.length, i + close.length);
+      for (; i < stop; i++) out[i] = " ";
+      continue;
+    }
+    i++;
+  }
+  return out.join("");
+}
+export function scanPySource(filePath, src) {
+  const violations = [];
+  const code = stripPython(src);
+  let m;
+  PY_SPAWN_RE.lastIndex = 0;
+  while ((m = PY_SPAWN_RE.exec(code)) !== null) {
+    const open = m.index + m[0].length - 1;
+    const close = findMatchingParen(code, open);
+    const args = code.slice(open + 1, close < 0 ? code.length : close);
+    let depth = 0;
+    let top = "";
+    for (const c of args) {
+      if ("([{".includes(c)) depth++;
+      else if (")]}".includes(c)) depth--;
+      else if (depth === 0) top += c;
+    }
+    if (!/(?:^|[\s,])creationflags\s*=/.test(top)) {
+      violations.push({ file: filePath, line: lineAt(src, m.index), rule: "py-missing-create-no-window", detail: `subprocess.${m[1]}(...) missing top-level \`creationflags=\` (CREATE_NO_WINDOW)` });
+    }
+  }
+  const sysRe = /\bos\s*\.\s*(system|popen)\s*\(/g;
+  while ((m = sysRe.exec(code)) !== null) {
+    violations.push({ file: filePath, line: lineAt(src, m.index), rule: "py-os-system", detail: `os.${m[1]}(...) can't hide its console: use subprocess with creationflags` });
+  }
+  return violations;
+}
+
 // Lexes Rust source by replacing comments (`//`, nested `/* ... */`), normal/byte/raw
 // string literals, and char literals with spaces while preserving `\n` and lifetimes.
 export function stripRust(src) {
@@ -834,11 +892,36 @@ function extractRustCallContext(src, code, pos, stmtStart) {
   return normalizeRustAnchor(src.slice(prefixStart, callEnd));
 }
 
+// File-local helpers that take a `Command`, hide its window and hand it back, such as
+// src/youtube.rs's `fn dressed(mut c: Command) -> Command { ... c.creation_flags(0x0800_0000) ... }`.
+// A `Command::new(...)` handed straight to one, or bound and later handed to one in the
+// same fn, is hidden by it.
+export function hidingWrappers(code) {
+  const names = new Set();
+  const fnRe = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(?:mut\s+)?[A-Za-z_][A-Za-z0-9_]*\s*:\s*(?:std::process::)?Command\s*\)\s*->\s*(?:std::process::)?Command\s*\{/g;
+  let m;
+  while ((m = fnRe.exec(code)) !== null) {
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = code.length;
+    for (let i = open; i < code.length; i++) {
+      if (code[i] === "{") depth++;
+      else if (code[i] === "}" && --depth === 0) {
+        close = i;
+        break;
+      }
+    }
+    if (RUST_NO_WINDOW_RE.test(code.slice(open, close))) names.add(m[1]);
+  }
+  return names;
+}
+
 export function scanRustSource(filePath, src, allowedEntries = ALLOWED_RUST, allowCounts = null) {
   const violations = [];
   const code = stripRust(src);
   const entries = Array.isArray(allowedEntries) ? allowedEntries : [];
   const counts = allowCounts ?? new Map();
+  const wrappers = hidingWrappers(code);
   const cmdRe = /(?<![A-Za-z0-9_])Command::new\s*\(/g;
   let m;
   while ((m = cmdRe.exec(code)) !== null) {
@@ -850,6 +933,10 @@ export function scanRustSource(filePath, src, allowedEntries = ALLOWED_RUST, all
     // 1. Direct method chain: `Command::new(...).creation_flags(0x0800_0000)`
     if (RUST_NO_WINDOW_RE.test(stmt)) continue;
 
+    // 1b. Handed straight to a file-local hiding helper: `dressed(Command::new(...))`
+    const callee = /([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*$/.exec(code.slice(Math.max(0, pos - 80), pos));
+    if (callee && wrappers.has(callee[1])) continue;
+
     // 2. Bound variable: `let [mut] <var> = ... Command::new(...) ...;` followed by `<var>....creation_flags(0x0800_0000)` in same fn
     const letMatch = /^\s*let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\b/.exec(stmt);
     if (letMatch) {
@@ -860,6 +947,8 @@ export function scanRustSource(filePath, src, allowedEntries = ALLOWED_RUST, all
         `(?<![A-Za-z0-9_])${varName}\\b[^;]*?\\.creation_flags\\s*\\([^)]*(?:0x0*800_?0000\\b|CREATE_NO_WINDOW\\b)[^)]*\\)`,
       );
       if (varChainRe.test(restOfFn)) continue;
+      // ...or later handed whole to a file-local hiding helper: `dressed(c)`
+      if ([...wrappers].some((w) => new RegExp(`(?<![A-Za-z0-9_])${w}\\s*\\(\\s*${varName}\\s*\\)`).test(restOfFn))) continue;
     }
 
     const callCtx = extractRustCallContext(src, code, pos, start);
@@ -908,11 +997,14 @@ export function checkRepo(repoRoot = REPO, allowedEntries = ALLOWED_RUST) {
     ...walkFiles(path.join(repoRoot, "qa"), [".mjs", ".js", ".ps1"]),
     ...walkFiles(path.join(repoRoot, "src"), [".rs"]),
     ...walkFiles(path.join(repoRoot, "src-tauri", "src"), [".rs"]),
+    ...walkFiles(path.join(repoRoot, "scripts"), [".sh", ".py"]),
+    ...walkFiles(path.join(repoRoot, "site", "tools"), [".sh", ".py"]),
+    ...fs.readdirSync(repoRoot).filter((n) => n.endsWith(".sh")).map((n) => path.join(repoRoot, n)),
   ].sort();
 
   const violations = [];
   const allowCounts = new Map();
-  const counts = { js: 0, ps1: 0, rs: 0 };
+  const counts = { js: 0, ps1: 0, rs: 0, sh: 0, py: 0 };
 
   for (const full of targets) {
     const rel = path.relative(repoRoot, full).replace(/\\/g, "/");
@@ -924,6 +1016,12 @@ export function checkRepo(repoRoot = REPO, allowedEntries = ALLOWED_RUST) {
     } else if (ext === ".ps1") {
       counts.ps1++;
       violations.push(...scanPs1Source(rel, src));
+    } else if (ext === ".sh") {
+      counts.sh++;
+      violations.push(...scanShSource(rel, src));
+    } else if (ext === ".py") {
+      counts.py++;
+      violations.push(...scanPySource(rel, src));
     } else if (ext === ".rs") {
       counts.rs++;
       violations.push(...scanRustSource(rel, src, allowedEntries, allowCounts));
@@ -1034,6 +1132,8 @@ export function runProve(repoRoot = REPO) {
     ["bound Command::new missing creation_flags", 'fn f() { let mut cmd = std::process::Command::new("ffmpeg"); let _ = cmd.spawn(); }'],
     ["wrong creation_flags(0)", 'fn f() { let mut c = Command::new("cmd"); c.creation_flags(0); }'],
     ["second unbound Command::new not masked by first", 'fn f() { let mut c = Command::new("ok"); c.creation_flags(0x0800_0000); let _ = Command::new("bad").spawn(); }'],
+    ["helper that hides nothing is no hiding helper", 'fn dressed(c: Command) -> Command { c } fn f() { let _ = dressed(Command::new("x")).spawn(); }'],
+    ["bound var never handed to the hiding helper", 'fn dressed(mut c: Command) -> Command { c.creation_flags(0x0800_0000); c } fn f() { let c = Command::new("x"); let d = dressed(Command::new("y")); c }'],
   ];
   for (const [name, snippet] of badRustCases) {
     const got = scanRustSource("<prove-rs>", snippet, []);
@@ -1056,10 +1156,64 @@ export function runProve(repoRoot = REPO) {
       let _ = Command::new("ffmpeg").arg("-version").creation_flags(CREATE_NO_WINDOW).status();
       c
     }
+    fn dressed(mut c: Command) -> Command {
+      #[cfg(windows)]
+      c.creation_flags(0x0800_0000);
+      c
+    }
+    fn g(exe: &Path) -> Command {
+      let _ = dressed(Command::new(exe)).arg("--version").output();
+      let mut c = match Some(exe) { Some(e) => Command::new(e), None => Command::new("yt-dlp") };
+      c.env("PATH", "");
+      dressed(c)
+    }
   `;
   {
     const got = scanRustSource("<prove-good-rs>", goodRust, []);
     check(got.length === 0, "good Rust passes (ignores comments/strings/raw-strings/lifetimes, accepts 0x0800_0000 & CREATE_NO_WINDOW)", JSON.stringify(got));
+  }
+
+  // 4b. Shell scripts and Python
+  {
+    const PS = ["power", "shell.exe"].join("");
+    const badSh = [
+      ["powershell.exe without -WindowStyle Hidden", `${PS} -NoProfile -Command "Compress-Archive -Path a -DestinationPath b"\n`],
+      ["pwsh after && without -WindowStyle Hidden", `cd dist && pwsh -NoProfile -File x.ps1\n`],
+      ["powershell.exe on a continued line without -WindowStyle Hidden", `${PS} -NoProfile \\\n  -Command "1"\n`],
+      ["powershell in $( ) without -WindowStyle Hidden", `v="$(${PS} -NoProfile -Command '1')"\n`],
+    ];
+    for (const [name, snippet] of badSh) {
+      const got = scanShSource("<prove-sh>", snippet);
+      check(got.some((v) => v.rule === "sh-powershell-missing-hidden"), `bad shell fails: ${name}`, JSON.stringify(got));
+    }
+    const sp = scanShSource("<prove-sh>", `x=1; ${SP} -FilePath noobify.exe\n`);
+    check(sp.some((v) => v.rule === "ps-start-process-missing-hidden"), "bad shell fails: embedded Start-Process without -WindowStyle Hidden", JSON.stringify(sp));
+    const goodSh = `# ${PS} -Command "in a comment"\n${PS} -NoProfile -WindowStyle Hidden -Command "Compress-Archive"\necho powershell_like_word\n`;
+    const gotGoodSh = scanShSource("<prove-good-sh>", goodSh);
+    check(gotGoodSh.length === 0, "good shell passes (comments skipped, -WindowStyle Hidden accepted)", JSON.stringify(gotGoodSh));
+
+    const badPy = [
+      ["subprocess.run without creationflags", "subprocess.run(['ffmpeg', '-y'], check=True)\n", "py-missing-create-no-window"],
+      ["Popen with creationflags only inside a nested call", "subprocess.Popen(cmd(creationflags=HIDDEN), stdout=PIPE)\n", "py-missing-create-no-window"],
+      ["creationflags only in a string", "subprocess.check_output(['x', 'creationflags=1'])\n", "py-missing-create-no-window"],
+      ["os.system", "os.system('ffmpeg -version')\n", "py-os-system"],
+    ];
+    for (const [name, snippet, rule] of badPy) {
+      const got = scanPySource("<prove-py>", snippet);
+      check(got.some((v) => v.rule === rule), `bad Python fails: ${name}`, JSON.stringify(got));
+    }
+    const goodPy = "HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n# subprocess.run(['in', 'comment'])\ns = 'subprocess.run(x)'\nsubprocess.run(['ffmpeg', '-y',\n    '-i', 'a)'], check=True, creationflags=HIDDEN)\n";
+    const gotGoodPy = scanPySource("<prove-good-py>", goodPy);
+    check(gotGoodPy.length === 0, "good Python passes (comments and strings ignored, multi-line creationflags accepted)", JSON.stringify(gotGoodPy));
+
+    const pkg = fs.readFileSync(path.join(repoRoot, "package.sh"), "utf8");
+    const cut = pkg.replace("-NoProfile -WindowStyle Hidden -Command", "-NoProfile -Command");
+    check(cut !== pkg && scanShSource("package.sh", cut).some((v) => v.rule === "sh-powershell-missing-hidden"), "in-memory mutation: cutting -WindowStyle Hidden from package.sh's Compress-Archive fails");
+    const speed = fs.readFileSync(path.join(repoRoot, "site", "tools", "speed_profile.py"), "utf8");
+    const cutPy = speed.replace("subprocess.run(args, check=True, creationflags=HIDDEN)", "subprocess.run(args, check=True)");
+    check(cutPy !== speed && scanPySource("site/tools/speed_profile.py", cutPy).some((v) => v.rule === "py-missing-create-no-window"), "in-memory mutation: cutting creationflags from site/tools/speed_profile.py fails");
+    const scanned = checkRepo(repoRoot).targets.map((t) => path.relative(repoRoot, t).replace(/\\/g, "/"));
+    check(["package.sh", "check.sh", "release.sh", "site/tools/video_encode.sh", "site/tools/capture_clips.py"].every((f) => scanned.includes(f)), "the root *.sh and site/tools/ are scanned");
   }
 
   // 5. Real-file in-memory mutation & resilience probes
@@ -1070,15 +1224,24 @@ export function runProve(repoRoot = REPO) {
     check(got.length === 0, "line-shift resilience: prepending blank lines to src/main.rs still passes", JSON.stringify(got));
   }
   {
-    const exportRs = fs.readFileSync(path.join(repoRoot, "src", "export.rs"), "utf8");
-    const target = 'let _ = crate::procs::outside(std::process::Command::new("explorer").arg(dir));';
-    const withExtraSameLine = exportRs.replace(target, `${target} let _ = std::process::Command::new("cmd").spawn();`);
-    const gotExtra = scanRustSource("src/export.rs", withExtraSameLine, ALLOWED_RUST);
-    check(gotExtra.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist strictness: extra Command::new on same line in src/export.rs fails", JSON.stringify(gotExtra));
+    // Explorer is started in src/procs.rs alone (procs::open, procs::reveal): a third
+    // there, another call on the same line, or the same call in any other file fails.
+    const procsRs = fs.readFileSync(path.join(repoRoot, "src", "procs.rs"), "utf8");
+    const target = 'outside(Command::new("explorer").arg(what))';
+    check(procsRs.split(target).length === 2, "Explorer launcher present exactly once as procs::open in src/procs.rs", target);
+    const withExtraSameLine = procsRs.replace(target, `${target}.and_then(|_| Command::new("cmd").spawn())`);
+    const gotExtra = scanRustSource("src/procs.rs", withExtraSameLine, ALLOWED_RUST);
+    check(gotExtra.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist strictness: extra Command::new on the Explorer line in src/procs.rs fails", JSON.stringify(gotExtra));
 
-    const withDupAllowlisted = exportRs.replace(target, `${target} ${target}`);
-    const gotDup = scanRustSource("src/export.rs", withDupAllowlisted, ALLOWED_RUST);
-    check(gotDup.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist count cap: duplicate allowlisted Command::new in src/export.rs fails", JSON.stringify(gotDup));
+    const withDupAllowlisted = procsRs.replace(target, `${target}.and_then(|_| ${target})`);
+    const gotDup = scanRustSource("src/procs.rs", withDupAllowlisted, ALLOWED_RUST);
+    check(gotDup.some((v) => v.rule === "rust-missing-create-no-window"), "allowlist count cap: a third Explorer Command::new in src/procs.rs fails", JSON.stringify(gotDup));
+
+    for (const file of ["src/export.rs", "src/settings.rs", "src/main.rs", "src/views.rs"]) {
+      const back = `fn f(dir: &Path) { #[cfg(windows)] let _ = crate::procs::outside(std::process::Command::new("explorer").arg(dir)); }`;
+      const got = scanRustSource(file, back, ALLOWED_RUST);
+      check(got.some((v) => v.rule === "rust-missing-create-no-window"), `allowlist file scope: an Explorer launch of its own in ${file} fails (procs::open / procs::reveal only)`, JSON.stringify(got));
+    }
   }
   {
     // The macOS/Linux launchers are allowlisted once each, in src/procs.rs only: a second
@@ -1113,9 +1276,9 @@ export function runProve(repoRoot = REPO) {
   }
   {
     const yt = fs.readFileSync(path.join(repoRoot, "src", "youtube.rs"), "utf8");
-    const mutated = yt.replace("c.creation_flags(0x0800_0000);", "// cut");
+    const mutated = yt.replace("c.creation_flags(0x0800_0000); // no console window", "// cut");
     const got = scanRustSource("src/youtube.rs", mutated, ALLOWED_RUST);
-    check(got.length >= 2 && got.every((v) => v.rule === "rust-missing-create-no-window"), "in-memory mutation: cutting creation_flags(0x0800_0000) in src/youtube.rs fails", JSON.stringify(got));
+    check(mutated !== yt && got.length >= 2 && got.every((v) => v.rule === "rust-missing-create-no-window"), "in-memory mutation: cutting creation_flags(0x0800_0000) from src/youtube.rs's dressed() fails every Command::new it hides", JSON.stringify(got));
   }
   {
     const procs = fs.readFileSync(path.join(repoRoot, "src", "procs.rs"), "utf8");
@@ -1159,7 +1322,7 @@ if (process.argv[1] && sameRealPath(fileURLToPath(import.meta.url), process.argv
     process.exit(1);
   }
 
-  console.log(`ok   scanned ${counts.js} JS/MJS, ${counts.ps1} PS1, ${counts.rs} Rust files: 0 unguarded spawns`);
+  console.log(`ok   scanned ${counts.js} JS/MJS, ${counts.ps1} PS1, ${counts.rs} Rust, ${counts.sh} shell, ${counts.py} Python files: 0 unguarded spawns`);
   console.log(`ok   verified ${matchedTotal}/${expectedTotal} ALLOWED_RUST entries exact (0 stale)`);
   process.exit(0);
 }

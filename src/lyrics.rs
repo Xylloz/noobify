@@ -6,15 +6,13 @@ use serde_json::Value;
 /// One line, with the time it is sung at when the lyrics are synced.
 pub type Line = (Option<u32>, String);
 
-fn encode(q: &str) -> String {
-    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
+use crate::http::encode;
 
 /// One answer of LRCLIB's: None when it has no entry there (404). Err when it couldn't
 /// be asked or didn't answer (this PC offline, say): nothing is learned, and the song's
 /// answer is then "couldn't tell" (see `Found::unsure`), never kept as "no words".
 fn get(path: &str) -> Result<Option<Value>, ()> {
-    match crate::http::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", "noobify (desktop music player)").call() {
+    match crate::http::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", crate::http::USER_AGENT).call() {
         Ok(mut r) => r.body_mut().read_json().map(Some).map_err(|_| ()),
         Err(ureq::Error::StatusCode(404)) => Ok(None),
         Err(_) => Err(()),

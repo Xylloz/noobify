@@ -519,8 +519,10 @@ pub fn from_library(text: &str) -> Result<Imported, String> {
 /// Where Apple Music or iTunes keep their library's file on this PC, by the profile
 /// folder `home`. Only whether each is there is looked at: nothing is read until the
 /// listener asks for it to be imported.
-fn library_files(home: &Path) -> [PathBuf; 3] {
-    [home.join("Music").join("iTunes").join("iTunes Library.xml"), home.join("Music").join("iTunes").join("iTunes Music Library.xml"), home.join("Music").join("Apple Music").join("Apple Music Library.xml")]
+fn library_files(home: &Path) -> [PathBuf; 4] {
+    // (The last is where macOS's Music app shares its library as XML, when asked to in
+    // its Advanced settings.)
+    [home.join("Music").join("iTunes").join("iTunes Library.xml"), home.join("Music").join("iTunes").join("iTunes Music Library.xml"), home.join("Music").join("Apple Music").join("Apple Music Library.xml"), home.join("Music").join("Music").join("Library.xml")]
 }
 
 fn found_in(home: &Path) -> Option<PathBuf> {
@@ -534,7 +536,7 @@ pub fn found_library() -> Option<PathBuf> {
         return None;
     }
     static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    FOUND.get_or_init(|| std::env::var_os("USERPROFILE").and_then(|home| found_in(Path::new(&home)))).clone()
+    FOUND.get_or_init(|| crate::config::home_dir().and_then(|home| found_in(&home))).clone()
 }
 
 // ---- Apple's privacy export
@@ -1095,6 +1097,11 @@ mod tests {
         let home = crate::config::dir().join(format!("apple-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(found_in(&home), None);
+        // macOS's Music app, sharing its library as XML.
+        let mac = home.join("Music").join("Music").join("Library.xml");
+        std::fs::create_dir_all(mac.parent().unwrap()).unwrap();
+        std::fs::write(&mac, LIBRARY).unwrap();
+        assert_eq!(found_in(&home), Some(mac.clone()));
         let file = home.join("Music").join("Apple Music").join("Apple Music Library.xml");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, LIBRARY).unwrap();

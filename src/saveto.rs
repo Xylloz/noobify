@@ -286,7 +286,7 @@ fn place_row(ui: &mut Ui, card: Option<(&Card, bool)>, name: &str, sub: &str, ma
     match mark {
         Mark::On => {
             ui.painter().circle_filled(tick, 10.0, p.accent);
-            let on = contrast(p.accent);
+            let on = crate::theme::on_fill(p.accent);
             let stroke = Stroke::new(2.0, on);
             ui.painter().line_segment([tick + vec2(-4.5, 0.2), tick + vec2(-1.2, 3.4)], stroke);
             ui.painter().line_segment([tick + vec2(-1.2, 3.4), tick + vec2(4.8, -3.6)], stroke);
@@ -298,12 +298,6 @@ fn place_row(ui: &mut Ui, card: Option<(&Card, bool)>, name: &str, sub: &str, ma
         Mark::New => {}
     }
     resp
-}
-
-/// Black or white, whichever reads better on `fill`.
-fn contrast(fill: Color32) -> Color32 {
-    let lum = 0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32;
-    if lum > 150.0 { Color32::from_gray(20) } else { Color32::WHITE }
 }
 
 #[cfg(test)]

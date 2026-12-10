@@ -126,7 +126,7 @@ fn dir() -> PathBuf {
 
 /// Where a picture is kept on disk: named by a hash of its address.
 fn file_for(url: &str) -> PathBuf {
-    let hash = url.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let hash = crate::hash::fnv1a64(url.bytes());
     dir().join(format!("{hash:016x}"))
 }
 

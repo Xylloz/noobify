@@ -6,8 +6,9 @@
 #   secret   RELEASES_TOKEN        a token that may create releases in RELEASE_REPO
 #                                  (fine-grained: Contents read and write, that repo only)
 #
-# Nothing else runs here: pushes are checked on the developer's machine first
-# (check.sh, through .githooks/pre-push), in a minute instead of twenty.
+# Pushes are checked on the developer's machine first (check.sh, through
+# .githooks/pre-push), in a minute instead of twenty; only its quick gates and the
+# tests run again here, so a tag can't skip them.
 
 name: release
 
@@ -48,6 +49,24 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The same gates as check.sh, so a release is never built from code that slipped
+      # past them: layers 1-3 (check-invariants, check-no-popup, each with its --prove
+      # mutation self-test), every relay test, the site's routes and the update manifests.
+      - name: Gates
+        run: |
+          node scripts/check-invariants.mjs
+          node scripts/check-invariants.mjs --prove
+          node scripts/check-no-popup.mjs
+          node scripts/check-no-popup.mjs --prove
+          # (Not the ones driven against a running relay, given its address: run by hand.)
+          for t in relay/test-*.mjs; do grep -q process.argv "$t" && continue; echo "== $t"; node "$t"; done
+          node site/test-routes.mjs
+          python scripts/test-release-manifests.py
 
       - uses: dtolnay/rust-toolchain@stable
 

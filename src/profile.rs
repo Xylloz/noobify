@@ -30,7 +30,7 @@ pub fn picture() -> Option<Arc<Vec<u8>>> {
         if let Some(big) = kept.take_if(|b| b.len() > MOST_BYTES) {
             kept = shrunk(&big, u32::MAX);
             if let Some(small) = &kept {
-                let _ = std::fs::write(path(), small);
+                let _ = crate::config::save(path(), small);
             }
         }
         *p = (true, kept.map(Arc::new));
@@ -49,7 +49,8 @@ pub fn set(from: Option<&std::path::Path>) -> Result<(), String> {
     let bytes = std::fs::read(from).map_err(|e| format!("Couldn't read that file ({e})"))?;
     let small = shrunk(&bytes, u32::MAX).ok_or("That file isn't a picture noobify can read")?;
     let _ = std::fs::create_dir_all(crate::config::dir());
-    std::fs::write(path(), &small).map_err(|e| format!("Couldn't keep the picture ({e})"))?;
+    // (Whole or not at all: a picture half written reads as none, see `config::save`.)
+    crate::config::save(path(), &small).map_err(|e| format!("Couldn't keep the picture ({e})"))?;
     *PICTURE.lock().unwrap() = (true, Some(Arc::new(small)));
     Ok(())
 }

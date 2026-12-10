@@ -99,10 +99,7 @@ pub(crate) fn id_of(path: &Path) -> Option<(String, u64)> {
     let size = f.metadata().ok()?.len();
     let mut head = vec![0u8; 64 * 1024];
     let n = f.read(&mut head).ok()?;
-    let mut hash = 0xcbf29ce484222325u64;
-    for b in size.to_le_bytes().iter().chain(&head[..n]) {
-        hash = (hash ^ *b as u64).wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::hash::fnv1a64(size.to_le_bytes().iter().chain(&head[..n]).copied());
     Some((format!("local:{hash:016x}"), size))
 }
 
@@ -516,7 +513,7 @@ pub fn find_covers(uris: &[String]) -> Vec<Track> {
 /// Err when it couldn't be asked or didn't answer.
 fn itunes_cover(artist: &str, title: &str) -> Result<Option<String>, ()> {
     let term: String = format!("{artist} {title}").bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().map_err(|_| ())?.body_mut().read_json().map_err(|_| ())?;
+    let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", crate::http::USER_AGENT).call().map_err(|_| ())?.body_mut().read_json().map_err(|_| ())?;
     let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
     let Some(results) = found["results"].as_array() else { return Err(()) };
     Ok(results.iter().find(|r| crate::lyrics::norm(r["trackName"].as_str().unwrap_or_default()) == want_title && crate::lyrics::norm(r["artistName"].as_str().unwrap_or_default()) == want_artist).and_then(|r| r["artworkUrl100"].as_str()).map(|u| u.replace("100x100bb", "600x600bb")))
@@ -640,7 +637,7 @@ fn look_for(uri: &str, e: &Entry) -> Option<PathBuf> {
     if let Some(music) = music_folder() {
         add(music);
     }
-    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+    if let Some(home) = crate::config::home_dir() {
         for d in ["Music", "Downloads", "Desktop", "OneDrive\\Music"] {
             add(home.join(d));
         }

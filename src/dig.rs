@@ -2222,9 +2222,7 @@ pub(crate) mod counts {
     use serde_json::{Value, json};
 
     fn hash(s: &str) -> u64 {
-        let mut h = 0xcbf29ce484222325u64;
-        s.bytes().for_each(|b| h = (h ^ b as u64).wrapping_mul(0x100000001b3));
-        h
+        crate::hash::fnv1a64(s.bytes())
     }
 
     /// An 11-character video id for the `n`th answer to `what`.

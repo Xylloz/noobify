@@ -39,10 +39,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const CURRENT: &str = env!("NOOBIFY_VERSION");
-/// What noobify says it is when it asks for its manifests and list of releases (and
-/// sends feedback): its name and this version, as people see it (0.3.6.1, not Cargo's
-/// 0.3.6+1), so noobify's own server can tell which versions are looking.
-pub const USER_AGENT: &str = concat!("noobify/", env!("NOOBIFY_VERSION"));
+// What noobify says it is when it asks for its manifests and list of releases (and
+// sends feedback), as everywhere else: its name and this version, as people see it
+// (0.3.6.1, not Cargo's 0.3.6+1), so noobify's own server can tell which versions are
+// looking (see `http::USER_AGENT`; MusicBrainz wants the address after it).
+use crate::http::USER_AGENT;
 /// A day between looks, and an hour between asking whether a day has passed: noobify
 /// can stay open for days, or be asleep with the computer when one ends.
 const DAY: u64 = 86_400;
@@ -281,8 +282,10 @@ fn folder() -> PathBuf {
     // (A test's is in its own profile, never the PC's: see `config::dir`.)
     #[cfg(test)]
     return config::dir().join("updates");
-    #[cfg(not(test))]
-    std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map_or_else(config::dir, |local| PathBuf::from(local).join("noobify")).join("updates")
+    #[cfg(all(not(test), windows))]
+    return std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map_or_else(config::dir, |local| PathBuf::from(local).join("noobify")).join("updates");
+    #[cfg(all(not(test), not(windows)))]
+    config::dir().join("updates")
 }
 
 pub fn setup_log() -> PathBuf {
@@ -521,10 +524,7 @@ fn no_stats_marker() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(|local| PathBuf::from(local).join("noobify-ops").join("no-stats"))
-            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".config").join("noobify-ops").join("no-stats")))
+        config::home_dir().map(|home| home.join(".config").join("noobify-ops").join("no-stats"))
     }
 }
 
@@ -1292,11 +1292,11 @@ pub fn stay() {
 
 #[cfg(test)]
 mod tests {
-    /// What noobify says it is: "noobify/" and this version, nothing else.
+    /// What noobify says it is: "noobify/" and this version, then where to find it.
     #[test]
     fn user_agent_is_noobify_and_this_version() {
-        assert_eq!(super::USER_AGENT, format!("noobify/{}", super::CURRENT));
-        let version = super::USER_AGENT.strip_prefix("noobify/").unwrap();
+        assert_eq!(super::USER_AGENT, format!("noobify/{} ( https://noobify.xyz )", super::CURRENT));
+        let version = super::USER_AGENT.strip_prefix("noobify/").and_then(|v| v.split(' ').next()).unwrap();
         assert!(super::order(version).is_some(), "{version}");
         assert!(!version.contains('+') && !version.contains(' '));
     }
@@ -1542,7 +1542,13 @@ mod tests {
         let summary = |notes: &str| {
             let file = dir.join("notes.md");
             std::fs::write(&file, notes).unwrap();
-            let out = std::process::Command::new("sh").arg("-c").arg(read).env("notes", &file).output().unwrap();
+            let mut sh = std::process::Command::new("sh");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                sh.creation_flags(0x0800_0000);
+            }
+            let out = sh.arg("-c").arg(read).env("notes", &file).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap()
         };
@@ -1837,5 +1843,15 @@ mod tests {
         let off = capture(false);
         assert_eq!(header(&off, "user-agent").as_deref(), Some(super::USER_AGENT), "{off}");
         assert_eq!(header(&off, "x-noobify-no-stats"), None, "{off}");
+    }
+
+    /// Every kept file is checked against what `FLOOR` wrote (`fixtures/golden-<FLOOR>`):
+    /// moving the floor means adding that version's files too.
+    #[test]
+    fn the_oldest_kept_version_has_its_files_to_read() {
+        let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("fixtures").join(format!("golden-{}", super::FLOOR));
+        for name in ["config.json", "library.json", "parties.json", "party-now.json", "transitions.json"] {
+            assert!(golden.join(name).is_file(), "{} is missing", golden.join(name).display());
+        }
     }
 }

@@ -121,15 +121,13 @@ fn key(audio: &[f32]) -> String {
     format!("{} {mode}", NAMES[root])
 }
 
-fn encode(q: &str) -> String {
-    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
+use crate::http::encode;
 
 // Through the one pace every MusicBrainz question keeps (at most one a second, as
 // MusicBrainz asks), with the same name, beside the artist pages' (see `brainz`).
 fn musicbrainz(path: &str) -> Option<Value> {
     crate::brainz::pace();
-    let mut r = crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", crate::brainz::AGENT).call().ok()?;
+    let mut r = crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", crate::http::USER_AGENT).call().ok()?;
     r.body_mut().read_json().ok()
 }
 

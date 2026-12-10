@@ -76,7 +76,7 @@ impl Folders {
                 (p, !downloads)
             }).collect(),
             None => {
-                let downloads = std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"));
+                let downloads = crate::config::home_dir().map(|h| h.join("Downloads"));
                 crate::local::music_folder().map(|m| (m, true)).into_iter().chain(downloads.map(|d| (d, false))).collect()
             }
         };

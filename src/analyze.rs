@@ -15,9 +15,6 @@
 //! cache key, with the file's size and `SCHEMA_VERSION`: a song changed on disk, or
 //! read by an older way of reading, is read again; any other is read once ever.
 
-// Wired into Settings, the Mix bar and the player in #665 PR 2, and Flow Shuffle in PR 3.
-#![allow(dead_code)]
-
 use crate::transitions::{TransitionEdge, TransitionMode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,6 +69,7 @@ fn ms(samples: f64) -> f64 {
     samples * 1000.0 / SR as f64
 }
 
+#[cfg(test)]
 fn samples(ms: f64) -> f64 {
     ms * SR as f64 / 1000.0
 }
@@ -156,6 +154,7 @@ impl TrackAnalysis {
 }
 
 /// A Camelot key's name (`8A`, `12B`).
+#[cfg(test)]
 pub fn camelot_name(c: u8) -> String {
     format!("{}{}", c % 12 + 1, if c < 12 { 'A' } else { 'B' })
 }
@@ -288,11 +287,6 @@ impl Edge {
     /// Where sample `at` of it is in the song (ms).
     fn ms_at(&self, at: f64) -> f64 {
         self.start_ms + ms(at)
-    }
-
-    /// Which sample of it is at `song_ms` in the song.
-    fn at_ms(&self, song_ms: f64) -> f64 {
-        samples(song_ms - self.start_ms)
     }
 
     /// The song's time of spectral frame `j`'s middle (ms).
@@ -617,6 +611,7 @@ fn key_of(chroma: &[f32; 12]) -> (Option<u8>, f32) {
 
 /// A song's reading from its two edges' (`intro` from its start, `outro` up to its
 /// end), the song `length_ms` long.
+#[cfg(test)]
 pub(crate) fn analyze_edges(intro: &[f32], outro: &[f32], length_ms: u32) -> Option<TrackAnalysis> {
     let ie = Edge::of(intro, 0.0);
     let oe = Edge::of(outro, (length_ms as f64 - ms(outro.len() as f64)).max(0.0));
@@ -919,12 +914,6 @@ pub fn get(key: &str) -> Option<TrackAnalysis> {
     READINGS.read(|r| r.get(key).filter(|k| k.analysis.schema == SCHEMA_VERSION).map(|k| k.analysis.clone()))
 }
 
-/// The song `key`'s reading of its file `path` as it is now: kept, or read now (and
-/// kept). Slow the first time (two ffmpeg runs): never on the player's thread.
-pub fn ensure_for(key: &str, path: &Path) -> Option<TrackAnalysis> {
-    ensure_with(key, path, |p| analyze_file(p, None))
-}
-
 /// Songs' keys by their uri, as the player found their audio (see `ensure_soon`): what
 /// a playlist's seams look their readings up by (see `of_uri`).
 static KEYS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
@@ -939,7 +928,7 @@ pub fn of_uri(uri: &str) -> Option<TrackAnalysis> {
     get(&key)
 }
 
-/// The song `uri` (`key`, its audio at `path`) read beside the player (see `ensure_for`),
+/// The song `uri` (`key`, its audio at `path`) read beside the player (see `ensure_with`),
 /// unless it is read already, or being read: never twice at once, nor again after it
 /// couldn't be. `ready` once a reading is kept. Whether it was started.
 pub fn ensure_soon(uri: &str, key: String, path: PathBuf, ready: impl FnOnce() + Send + 'static) -> bool {

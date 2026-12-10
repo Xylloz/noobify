@@ -240,9 +240,6 @@ impl eframe::App for App {
             crate::discord::touched();
         }
         crate::record::keys(raw);
-        // A click outside the popup on top closes it, and only that (after the test
-        // clicks above, so theirs are taken alike).
-        crate::closing::swallow(ctx, raw);
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
@@ -4313,12 +4310,6 @@ impl App {
             }
             LocalDo::Reveal => {
                 if let Some(file) = crate::local::path(&t.uri) {
-                    #[cfg(windows)]
-                    let _ = {
-                        use std::os::windows::process::CommandExt;
-                        crate::procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())))
-                    };
-                    #[cfg(not(windows))]
                     let _ = crate::procs::reveal(&file);
                 }
             }
@@ -9586,8 +9577,7 @@ fn initial_disc(ui: &Ui, rect: Rect, name: &str) {
     let fill = if p.light() { fill.lerp_to_gamma(Color32::from_gray(90), 0.25) } else { fill.lerp_to_gamma(Color32::WHITE, 0.22) };
     ui.painter().circle_filled(rect.center(), rect.width() / 2.0, fill);
     let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-    let luma = (0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32) / 255.0;
-    let ink = if luma > 0.55 { Color32::from_gray(24) } else { Color32::WHITE };
+    let ink = theme::on_fill(fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.46, theme::bold()), ink);
 }
 

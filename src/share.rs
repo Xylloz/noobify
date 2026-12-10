@@ -98,9 +98,9 @@ pub fn list_share(title: &str, tracks: &[Track], mix: Option<&PlaylistMix>) -> L
     let title = crate::along::clean(title.trim_matches('"'), MOST);
     let mut songs = Vec::new();
     let mut skipped = 0;
-    let mut hash = 0xcbf29ce484222325u64;
+    let mut hash = crate::hash::START;
     let mut hashed = |s: &str| {
-        s.bytes().chain([0]).for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+        hash = crate::hash::fnv1a64_on(hash, s.bytes().chain([0]));
     };
     hashed(&title);
     // (Where each song sent is in the list: what the mix's seams go by.)

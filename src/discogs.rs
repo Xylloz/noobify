@@ -293,9 +293,7 @@ fn years(eras: u8, this_year: u32) -> Vec<u32> {
     all
 }
 
-pub(crate) fn encode(q: &str) -> String {
-    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
+pub(crate) use crate::http::encode;
 
 /// The search for what is wanted, without its page. One year is asked for at a time,
 /// drawn by lot from the times chosen: Discogs hands out only the first 10,000
@@ -421,7 +419,7 @@ fn ask(path: &str, token: &str) -> Result<Value, String> {
 
 /// `ask`, its turn already taken.
 fn asked(path: &str, token: &str) -> Result<Value, String> {
-    let mut asking = crate::http::get(&format!("https://api.discogs.com/{path}")).header("User-Agent", concat!("noobify/", env!("NOOBIFY_VERSION")));
+    let mut asking = crate::http::get(&format!("https://api.discogs.com/{path}")).header("User-Agent", crate::http::USER_AGENT);
     if !token.is_empty() {
         asking = asking.header("Authorization", &format!("Discogs token={token}"));
     }

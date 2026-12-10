@@ -2373,4 +2373,26 @@ mod tests {
         assert!(ended && read.now.is_none() && read.past.len() == 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The recaps and the party going on, as 0.5.0 (`update::FLOOR`) wrote them, still
+    /// read: the one left going is ended into a recap, the kept one is whole.
+    #[test]
+    fn parties_written_by_the_oldest_kept_version_still_read() {
+        let dir = std::env::temp_dir().join(format!("noobify-party-log-golden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("parties.json"), include_str!("fixtures/golden-0.5.0/parties.json")).unwrap();
+        std::fs::write(dir.join("party-now.json"), include_str!("fixtures/golden-0.5.0/party-now.json")).unwrap();
+        let (log, ended) = Log::read(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ended);
+        assert_eq!(log.past.len(), 2);
+        let now = &log.past[0].stretch;
+        assert_eq!((now.room.as_str(), now.me.as_str(), now.host.as_str(), now.plays.len()), ("party-1234", "me-id", "Mara", 1));
+        assert_eq!(now.plays[0].key, "youtube:dQw4w9WgXcQ");
+        let kept = &log.past[1];
+        assert_eq!((kept.name.as_deref(), kept.saved, kept.stretch.plays.len()), (Some("Friday night"), true, 1));
+        assert!(kept.stretch.reacts_kept && kept.stretch.reactions.len() == 1);
+        assert!(!kept.stretch.night(&[]).chapters.is_empty());
+    }
 }
