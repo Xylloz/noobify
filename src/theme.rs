@@ -2030,23 +2030,78 @@ fn cap_offset(ascent: f32, descent: f32, leading: f32, cap: f32, em: f32) -> f32
     (-low / em).clamp(-0.15, 0.15)
 }
 
+/// The files of the first text font (the Font row's "Segoe UI" on Windows, "System"
+/// elsewhere), each with its heavier cut ("" where it has none in a file of its own),
+/// best first: `os` is `std::env::consts::OS`. Windows has Segoe UI and nothing else is
+/// asked for there. macOS has its own interface font (San Francisco), then Helvetica
+/// Neue, then Arial; Linux has DejaVu Sans, Liberation Sans, Noto Sans or Ubuntu,
+/// under whichever folder its distribution keeps them in (Debian and Ubuntu, Arch,
+/// Fedora). Only "segoeui.ttf" was asked for, so off Windows "System" came out as
+/// JetBrains Mono. The names are looked for under `font_dirs`.
+///
+/// A collection (.ttc) is read at its first face alone (`mapped`), which is the
+/// regular one in Helvetica Neue's; its bold is a later face of the same file, so it
+/// has no heavier cut here, like San Francisco, which is one file for every weight.
+fn system_fonts(os: &str) -> &'static [(&'static str, &'static str)] {
+    match os {
+        "windows" => &[("segoeui.ttf", "seguisb.ttf")],
+        "macos" => &[
+            ("SFNS.ttf", ""),
+            ("SFNSText.ttf", ""),
+            ("HelveticaNeue.ttc", ""),
+            ("Supplemental/Arial.ttf", "Supplemental/Arial Bold.ttf"),
+            ("Arial.ttf", "Arial Bold.ttf"),
+        ],
+        _ => &[
+            ("truetype/dejavu/DejaVuSans.ttf", "truetype/dejavu/DejaVuSans-Bold.ttf"),
+            ("TTF/DejaVuSans.ttf", "TTF/DejaVuSans-Bold.ttf"),
+            ("dejavu/DejaVuSans.ttf", "dejavu/DejaVuSans-Bold.ttf"),
+            ("dejavu-sans-fonts/DejaVuSans.ttf", "dejavu-sans-fonts/DejaVuSans-Bold.ttf"),
+            ("truetype/liberation/LiberationSans-Regular.ttf", "truetype/liberation/LiberationSans-Bold.ttf"),
+            ("truetype/liberation2/LiberationSans-Regular.ttf", "truetype/liberation2/LiberationSans-Bold.ttf"),
+            ("liberation/LiberationSans-Regular.ttf", "liberation/LiberationSans-Bold.ttf"),
+            ("liberation-sans/LiberationSans-Regular.ttf", "liberation-sans/LiberationSans-Bold.ttf"),
+            ("liberation-sans-fonts/LiberationSans-Regular.ttf", "liberation-sans-fonts/LiberationSans-Bold.ttf"),
+            ("truetype/noto/NotoSans-Regular.ttf", "truetype/noto/NotoSans-Bold.ttf"),
+            ("noto/NotoSans-Regular.ttf", "noto/NotoSans-Bold.ttf"),
+            ("google-noto/NotoSans-Regular.ttf", "google-noto/NotoSans-Bold.ttf"),
+            ("truetype/ubuntu/Ubuntu-R.ttf", "truetype/ubuntu/Ubuntu-B.ttf"),
+            ("truetype/ubuntu/Ubuntu[wdth,wght].ttf", ""),
+            ("ubuntu/Ubuntu-R.ttf", "ubuntu/Ubuntu-B.ttf"),
+            ("ubuntu-font-family/Ubuntu-R.ttf", "ubuntu-font-family/Ubuntu-B.ttf"),
+        ],
+    }
+}
+
+/// Which of `fonts` (`system_fonts`) to install: the first whose regular file `has`
+/// finds. With one to choose from (Windows) it is that one unasked, and with none
+/// found the first, which then is not there to install either.
+fn system_font(fonts: &'static [(&'static str, &'static str)], has: impl Fn(&str) -> bool) -> (&'static str, &'static str) {
+    match fonts {
+        [] => ("", ""),
+        [only] => *only,
+        _ => *fonts.iter().find(|(regular, _)| has(regular)).unwrap_or(&fonts[0]),
+    }
+}
+
 pub fn install_fonts(ctx: &egui::Context) {
     // `--font N` on the command line overrides the setting, for trying one out.
     let choice = crate::args::all().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
     // The regular and heavier files of the text font. JetBrains Mono is the icon
     // font itself, so it needs no file of its own.
     MONO_TEXT.store(matches!(choice, 1 | 2), Ordering::Relaxed);
+    const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
+    let dirs = font_dirs(crate::config::home_dir());
+    let find = |file: &str| mapped(&dirs, file);
     let (regular, heavier) = match choice {
         1 => ("", ""),
         2 => ("CascadiaCode.ttf", ""),
         // Every Windows from 10 on has it. Like Segoe UI it keeps times and small
         // labels in JetBrains Mono.
         3 => ("bahnschrift.ttf", ""),
-        _ => ("segoeui.ttf", "seguisb.ttf"),
+        // Segoe UI on Windows; elsewhere the system's own font (`system_fonts`).
+        _ => system_font(system_fonts(std::env::consts::OS), |file| find(file).is_some()),
     };
-    const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
-    let dirs = font_dirs(crate::config::home_dir());
-    let find = |file: &str| mapped(&dirs, file);
     let mut fonts = FontDefinitions::default();
     // Each family lists its fonts in order; a character missing from one is taken
     // from the next, which is how icons reach text set in Segoe UI.
@@ -2217,6 +2272,54 @@ mod tests {
             let nerd = skrifa::FontRef::new(include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf")).unwrap();
             assert!(nerd.charmap().map('\u{2661}').is_none());
         }
+    }
+
+    #[test]
+    fn the_system_font_is_the_systems_own_before_the_monospace_one() {
+        // Windows: Segoe UI and its semibold, as ever, and nothing else.
+        assert_eq!(system_fonts("windows"), [("segoeui.ttf", "seguisb.ttf")]);
+        // It is not looked for before it is installed: the one there is, is it.
+        assert_eq!(system_font(system_fonts("windows"), |_| panic!("Windows' one font is not asked after")), ("segoeui.ttf", "seguisb.ttf"));
+        // macOS: San Francisco (under both names it has had), Helvetica Neue, Arial,
+        // in that order. Only "segoeui.ttf" was asked for, so "System" was JetBrains Mono.
+        assert_eq!(
+            system_fonts("macos"),
+            [("SFNS.ttf", ""), ("SFNSText.ttf", ""), ("HelveticaNeue.ttc", ""), ("Supplemental/Arial.ttf", "Supplemental/Arial Bold.ttf"), ("Arial.ttf", "Arial Bold.ttf")]
+        );
+        // Linux (and anything else): DejaVu Sans, Liberation Sans, Noto Sans, Ubuntu.
+        let family = |file: &str| -> &'static str {
+            let name = file.rsplit('/').next().unwrap();
+            ["DejaVuSans", "LiberationSans", "NotoSans", "Ubuntu"].into_iter().find(|f| name.starts_with(f)).unwrap_or_else(|| panic!("{file} is none of the four"))
+        };
+        for os in ["linux", "freebsd"] {
+            let mut families: Vec<&str> = system_fonts(os).iter().map(|f| family(f.0)).collect();
+            families.dedup();
+            assert_eq!(families, ["DejaVuSans", "LiberationSans", "NotoSans", "Ubuntu"], "{os}");
+            assert_eq!(system_fonts(os)[0], ("truetype/dejavu/DejaVuSans.ttf", "truetype/dejavu/DejaVuSans-Bold.ttf"));
+        }
+        for os in ["macos", "linux"] {
+            for (regular, heavier) in system_fonts(os) {
+                // None is a monospace face or Windows' own, and a heavier cut is of
+                // the same font, from the same folder.
+                assert!(!regular.contains("Mono") && !regular.starts_with("segoe"), "{regular}");
+                assert!(heavier.is_empty() || std::path::Path::new(heavier).parent() == std::path::Path::new(regular).parent(), "{heavier}");
+                // Linux's are under a folder of /usr/share/fonts; macOS's are not
+                // (but for the ones in Supplemental).
+                assert_eq!(regular.contains('/') && !regular.starts_with("Supplemental/"), os == "linux", "{regular}");
+            }
+        }
+        // The first that is there is taken, with its own heavier cut.
+        let pick = |os: &str, there: &[&str]| system_font(system_fonts(os), |file| there.contains(&file));
+        assert_eq!(pick("macos", &["Arial.ttf", "HelveticaNeue.ttc", "SFNS.ttf"]), ("SFNS.ttf", ""));
+        assert_eq!(pick("macos", &["Arial.ttf", "HelveticaNeue.ttc"]), ("HelveticaNeue.ttc", ""));
+        assert_eq!(pick("macos", &["Supplemental/Arial.ttf"]), ("Supplemental/Arial.ttf", "Supplemental/Arial Bold.ttf"));
+        assert_eq!(pick("linux", &["truetype/ubuntu/Ubuntu-R.ttf", "truetype/noto/NotoSans-Regular.ttf"]), ("truetype/noto/NotoSans-Regular.ttf", "truetype/noto/NotoSans-Bold.ttf"));
+        assert_eq!(pick("linux", &["truetype/liberation/LiberationSans-Regular.ttf", "truetype/dejavu/DejaVuSans.ttf"]).0, "truetype/dejavu/DejaVuSans.ttf");
+        // A heavier cut alone on disk picks nothing.
+        assert_eq!(pick("linux", &["truetype/ubuntu/Ubuntu-B.ttf"]).0, "truetype/dejavu/DejaVuSans.ttf");
+        // None there: the first is named, is not found, and JetBrains Mono it is.
+        assert_eq!(pick("macos", &[]), ("SFNS.ttf", ""));
+        assert_eq!(system_font(&[], |_| true), ("", ""));
     }
 
     #[test]
