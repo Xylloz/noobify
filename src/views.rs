@@ -2758,8 +2758,8 @@ impl App {
             ui.add_space(10.0);
 
             if !self.page.tiles.is_empty() && !searching {
-                if let Some(nav) = quick_tiles(ui, &self.page.tiles, false) {
-                    act = Some(Act::Open(nav));
+                if let Some(a) = quick_tiles(ui, &self.page.tiles, false, &|kind, c| self.radio_bare(kind, c)) {
+                    act = Some(a);
                 }
                 ui.add_space(22.0);
             }
@@ -9340,6 +9340,33 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
 }
 
+/// Home's quick tiles do what a card does: a play button while pointed at, which plays
+/// it there, and the card's own menu on a right-click.
+#[cfg(test)]
+#[test]
+fn a_quick_tile_plays_from_its_button_and_has_its_card_s_menu() {
+    let album = Card { id: "al1".into(), name: "Untrue".into(), ..Default::default() };
+    assert!(matches!(tile_click(true, Kind::Album, &album), Act::PlayCard(Kind::Album, c) if c.id == "al1"));
+    assert!(matches!(tile_click(false, Kind::Album, &album), Act::Open(Nav::Album(id)) if id == "al1"));
+    // What plays from a tile is what plays from a card's cover.
+    assert!(plays_from_card(Kind::Album, &album) && plays_from_card(Kind::Playlist, &album) && plays_from_card(Kind::Artist, &album));
+    assert!(!plays_from_card(Kind::Liked, &album) && !plays_from_card(Kind::Radio, &album));
+    assert!(!plays_from_card(Kind::YtList, &Card { id: "crates:all".into(), ..Default::default() }));
+    // The button is inside the tile, at its right end.
+    let tile = Rect::from_min_size(pos2(40.0, 100.0), vec2(300.0, 58.0));
+    let button = tile_play(tile);
+    assert!(tile.contains_rect(button) && button.center().x > tile.center().x && button.center().y == tile.center().y);
+    let src = include_str!("views.rs");
+    let at = src.find("\nfn quick_tiles(").unwrap();
+    let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+    assert!(body.contains("let plays = plays_from_card(*kind, c) && (ui.rect_contains_pointer(rect) || resp.is_pointer_button_down_on());"));
+    assert!(body.contains("let lines = crate::cards::menu(*kind, &crate::cards::Place { bare: bare(*kind, c), ..Default::default() });"));
+    assert!(body.contains("crate::entity_menu::context(&resp, |ui| {") && body.contains("picked = card_act(a, *kind, c);"));
+    assert!(body.contains("picked = Some(tile_click(over, *kind, c));"));
+    // And a card's cover asks the same question.
+    assert!(src.contains("    let playable = plays_from_card(kind, c);"));
+}
+
 /// A card's Add to queue and Play next queue the whole of what it stands for, the
 /// same from every place a card is: Home and a page's shelves, a search, its top
 /// result, the library's rows, and a list's own page (whose songs are at hand).
@@ -10961,9 +10988,36 @@ fn song_shelf(ui: &mut Ui, surface: Surface, s: &crate::Section, single: bool, p
     act
 }
 
-/// The grid of wide shortcut tiles at the top of Home. Returns the one clicked.
+/// Whether what a card stands for is played from the card itself (its cover's play
+/// button, a quick tile's): anything with songs behind it. Not Liked Songs or a radio,
+/// which are opened; nor the crates' own card.
+fn plays_from_card(kind: Kind, c: &Card) -> bool {
+    !matches!(kind, Kind::Liked | Kind::Radio) && !c.id.starts_with("crates:")
+}
+
+/// The round play button on a card's cover and a quick tile, `r` across its half: the
+/// accent (lit while the pointer is `over` it) over a soft shadow, its triangle in
+/// the theme's ink for the accent.
+fn round_play(ui: &Ui, c0: egui::Pos2, r: f32, over: bool) {
+    let (p, k) = (pal(), r / 18.0);
+    ui.painter().circle_filled(c0 + vec2(0.0, 1.5), r + 1.0, Color32::from_black_alpha(90));
+    ui.painter().circle_filled(c0, if over { r + 1.0 } else { r }, if over { p.accent } else { p.accent.gamma_multiply(0.92) });
+    let tip = [c0 + vec2(-5.0, -8.0) * k, c0 + vec2(-5.0, 8.0) * k, c0 + vec2(8.5, 0.0) * k];
+    ui.painter().add(egui::Shape::convex_polygon(tip.to_vec(), p.on_accent(), egui::Stroke::NONE));
+}
+
+/// Where a quick tile's play button is, there while the pointer is on the tile: at
+/// its right end, in the middle of its height.
+fn tile_play(tile: Rect) -> Rect {
+    Rect::from_center_size(pos2(tile.right() - 28.0, tile.center().y), vec2(36.0, 36.0))
+}
+
+/// The grid of wide shortcut tiles at the top of Home. Gives what was done with one:
+/// opened by a click, played by its play button (there while it is pointed at, as on
+/// a card's cover), or a line of its menu on a right-click, the card's own (see
+/// `cards::menu`; `bare`: known to hold nothing, see `App::radio_bare`).
 /// `told`: each says what it is and whose ("Album · Drake"), as a search's top result.
-fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
+fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool, bare: &dyn Fn(Kind, &Card) -> bool) -> Option<Act> {
     let h: f32 = if told { 72.0 } else { 58.0 };
     const GAP: f32 = 10.0;
     let p = pal();
@@ -10993,7 +11047,10 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
             (Some(url), _) => art_image(ui, url, art).corner_radius(corners).paint_at(ui, art),
             (None, _) => cover(ui, art, None, 5.0, &c.name, *kind),
         }
-        let text = Rect::from_min_max(pos2(art.right() + 12.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
+        // Its play button takes the end of the tile while the pointer is on it.
+        let plays = plays_from_card(*kind, c) && (ui.rect_contains_pointer(rect) || resp.is_pointer_button_down_on());
+        let button = tile_play(rect);
+        let text = Rect::from_min_max(pos2(art.right() + 12.0, rect.top()), pos2(if plays { button.left() - 6.0 } else { rect.right() - 10.0 }, rect.bottom()));
         if told {
             let what = match kind {
                 Kind::Album => "Album",
@@ -11011,11 +11068,30 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
         if matches!(kind, Kind::Liked | Kind::Playlist) {
             drop_target(ui, rect, c);
         }
+        let over = plays && ui.rect_contains_pointer(button);
+        if plays {
+            round_play(ui, button.center(), 16.0, over);
+        }
+        // Its menu is its card's, wherever else the card is (see `card_act`).
+        let lines = crate::cards::menu(*kind, &crate::cards::Place { bare: bare(*kind, c), ..Default::default() });
+        if !lines.is_empty() {
+            crate::entity_menu::context(&resp, |ui| {
+                if let Some(a) = crate::cards::pick(ui, &lines) {
+                    picked = card_act(a, *kind, c);
+                }
+            });
+        }
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            picked = Some(nav_for(*kind, c));
+            picked = Some(tile_click(over, *kind, c));
         }
     }
     picked
+}
+
+/// What a click on a quick tile does: plays it, on its play button (`on_play`), else
+/// opens it.
+fn tile_click(on_play: bool, kind: Kind, c: &Card) -> Act {
+    if on_play { Act::PlayCard(kind, c.clone()) } else { Act::Open(nav_for(kind, c)) }
 }
 
 /// Someone without a picture: the first letter of their name on a disc of a colour of
@@ -14243,7 +14319,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     let to_artist = if linked { name_links(ui, line, &c.by, 12.0, ("card", resp.id), "") } else { text_in(ui, line, &c.sub, 12.0, p.dim); None };
     // Anything with songs behind it can be played from its cover: the button shows
     // while the pointer is on the card, and a click on it does not open the page.
-    let playable = !matches!(kind, Kind::Liked | Kind::Radio) && !c.id.starts_with("crates:");
+    let playable = plays_from_card(kind, c);
     // Offline (see `net`), a radio or a crate is greyed: its songs come from the internet.
     if (kind == Kind::Radio || crate::dig::card_needs_net(&c.id)) && !crate::net::up() {
         ui.painter().rect_filled(art, round, p.bg.gamma_multiply(0.6));
@@ -14253,11 +14329,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     if playable && (hovered || resp.is_pointer_button_down_on()) {
         let button = Rect::from_center_size(art.right_bottom() - vec2(26.0, 26.0), vec2(36.0, 36.0));
         let over = ui.rect_contains_pointer(button);
-        let c0 = button.center();
-        ui.painter().circle_filled(c0 + vec2(0.0, 1.5), 19.0, Color32::from_black_alpha(90));
-        ui.painter().circle_filled(c0, if over { 19.0 } else { 18.0 }, if over { p.accent } else { p.accent.gamma_multiply(0.92) });
-        let tip = [c0 + vec2(-5.0, -8.0), c0 + vec2(-5.0, 8.0), c0 + vec2(8.5, 0.0)];
-        ui.painter().add(egui::Shape::convex_polygon(tip.to_vec(), p.on_accent(), egui::Stroke::NONE));
+        round_play(ui, button.center(), 18.0, over);
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if resp.clicked() {
