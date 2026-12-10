@@ -6,13 +6,14 @@
 
 <p align="center">
   <b>All your music. One fast, native player.</b><br>
-  A lightweight, open-source music player for Windows, written in Rust. Your own files,
-  YouTube, SoundCloud and your Spotify library in one place: offline, with timed lyrics,
-  music videos and Discord listening parties. No ads, no account, no tracking.
+  A lightweight, open-source music player for Windows (plus native macOS arm64 preview and
+  Linux x86_64 builds), written in Rust. Your own files, YouTube, SoundCloud and your
+  Spotify library in one place: offline, with timed lyrics, music videos, Auto (DJ)
+  crossfade and Discord listening parties. No ads, no account, no tracking.
 </p>
 
 <p align="center">
-  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.3-orange" alt="Version 0.5.3"></a>
+  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.5-orange" alt="Version 0.5.5"></a>
   <a href="https://noobify.xyz/download"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-B7410E?logo=rust" alt="Rust, 2024 edition">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
@@ -33,14 +34,21 @@
 
 ## Get it
 
-**[Download the installer](https://noobify.xyz/download)** (always the newest
-`Noobify-<version>-setup.exe`) and open it. It runs on Windows 10 or 11, 64-bit, installs
-without admin rights, and updates itself from then on, each update checked before it's
-installed.
+**Windows (primary):** **[Download the installer](https://noobify.xyz/download)** (always the
+newest `Noobify-<version>-setup.exe`, with a portable `Noobify-<version>.zip` beside it on
+[noobify.xyz/releases](https://noobify.xyz/releases)). It runs on Windows 10 or 11, 64-bit,
+installs without admin rights, and updates itself from then on, each update checked before
+it's installed.
 
 If Windows says "Windows protected your PC", click **More info**, then **Run anyway**:
-noobify isn't code signed yet. Every version, and what changed in it, is on
-[noobify.xyz/releases](https://noobify.xyz/releases) and in [CHANGELOG.md](CHANGELOG.md).
+noobify isn't code signed yet.
+
+**macOS & Linux:** Native builds for Apple Silicon Macs (`Noobify-<version>-macos-arm64.zip`,
+unsigned preview) and Linux x86_64 (`noobify-<version>-linux-x86_64.tar.gz`, glibc 2.39+) are
+published alongside Windows on
+[GitHub Releases](https://github.com/Xylloz/noobify-releases/releases). Every version, and
+what changed in it, is on [noobify.xyz/releases](https://noobify.xyz/releases) and in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Why noobify
 
@@ -85,11 +93,11 @@ your own files and saved songs start the moment you press play.
     <td align="center"><sub><b>Listening parties</b> with friends</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="site/public/img/dig-1024.png" alt="The Dig in noobify"></td>
+    <td width="50%"><img src="site/public/img/dig-1024.png" alt="Crates in noobify"></td>
     <td width="50%"><img src="site/public/img/stats-1024.png" alt="Listening stats in noobify"></td>
   </tr>
   <tr>
-    <td align="center"><sub><b>The Dig</b>: music you'd never have found</sub></td>
+    <td align="center"><sub><b>Crates</b>: music you'd never have found</sub></td>
     <td align="center"><sub><b>Listening stats</b>, counted on your PC</sub></td>
   </tr>
 </table>
@@ -144,15 +152,26 @@ analytics, in the app or on the website. See [License and privacy](#license-and-
 
 ### Also in there
 
-- The Dig: crates by sound, place and era, plus Discogs records sorted by how few people
-  own them. For you suggests songs from what you actually play.
-- Listening stats: time listened, top artists and songs, every play and streaks. Import
-  your Spotify history to start with years of it.
+- **Crates**: over 150 scene crates by sound, place and era with real covers, plus Discogs
+  records sorted by how few people own them. For You suggests songs from what you actually
+  play.
+- **Crossfade, Auto (DJ), Playlist Mix & Flow shuffle**: blend songs with Fade, Bass Swap,
+  Overlap, Rise or beat-locked Auto (DJ) transitions, customize individual seams per
+  playlist with local Preview, share Mix links, and order shuffled queues by tempo and key.
+- **Storage, import & export**: move your offline song bank and cache to another drive from
+  **Settings → Library**, export playlists to resumable portable folders (MP3, original
+  audio or WAV with `.m3u8`), and import Apple Music, CSV, M3U, exported folders or your
+  Spotify streaming history.
+- **Listening stats**: time listened, top artists and songs, every play and streaks, all
+  counted locally.
 - Paste any Spotify, YouTube or SoundCloud playlist link to open it.
 - Chapters for long mixes, and downloads as MP3 or WAV.
-- Themes and visualisers. The Desktop theme follows your wallpaper, Wallpaper Engine and
-  video wallpapers included.
-- Last.fm scrobbling, a global play/pause hotkey, media keys and Windows' media panel.
+- **11 themes & Theme colors**: Desktop (follows your wallpaper, including Wallpaper Engine
+  and video wallpapers), Dark, Midnight, Light, Ember, Skyline, Clear (Windows 11), Dusk,
+  Sakura, Moss and Nord — plus a Theme colors customizer with contrast checks and shareable
+  codes, and built-in visualisers.
+- Last.fm scrobbling, global hotkeys, media keys and system media controls (Windows SMTC,
+  macOS Now Playing, Linux MPRIS).
 
 ## Build from source
 

@@ -45,7 +45,7 @@
       "@type": "SoftwareApplication",
       "name": "Noobify",
       "description": "A lightweight, open-source music player for Windows, native and written in Rust. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no tracking.",
-      "softwareVersion": "0.5.3",
+      "softwareVersion": "0.5.5",
       "operatingSystem": "Windows 10, Windows 11",
       "applicationCategory": "MultimediaApplication",
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
@@ -285,9 +285,9 @@
       <div class="row r-pair r-media">
         <article class="tile t-dig reveal">
           <div class="tile-copy">
-            <p class="tag">The Dig</p>
+            <p class="tag">Crates</p>
             <h3>Music you'd never have found.</h3>
-            <p>An endless shuffle through more than 150 crates. Each crate is one scene from one place and time, from 1970s Nigerian afrobeat to Seoul's hip-hop today. Inside a crate, the less-played songs come first.</p>
+            <p>More than 150 crates with real covers, each one scene from one place and time — from 1970s Nigerian afrobeat to Seoul's hip-hop today. Dig endlessly or browse by sound, place and era, with the less-played songs first.</p>
           </div>
           <div class="clip clip-dig" data-clip="dig">
             <picture>
@@ -298,7 +298,7 @@
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/dig-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/dig-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/dig-dark.avif?v=8">
-              <img src="/img/clips/dig-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="The Dig, playing: its filters by mode, sound, place, time and depth, Jazz and the 1970s picked; then its crates by sound, scrolled from Funk & soul through Jazz to Hip-hop, each crate with where and when its music is from.">
+              <img src="/img/clips/dig-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="Crates, playing: its filters by mode, sound, place, time and depth, Jazz and the 1970s picked; then its crates by sound, scrolled from Funk & soul through Jazz to Hip-hop, each crate with where and when its music is from.">
             </picture>
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>
@@ -528,6 +528,8 @@
     <div class="spec reveal" aria-labelledby="spec-h">
       <h3 id="spec-h" class="spec-h">And the little things</h3>
       <dl class="spec-list">
+        <div><dt>Crossfade &amp; Auto (DJ)</dt><dd>Fade, Bass Swap, Overlap, Rise or beat-locked Auto (DJ) blends, Flow shuffle, and custom Playlist Mixes heard in sync at parties.</dd></div>
+        <div><dt>Move &amp; import/export</dt><dd>Move your offline song bank to another drive, export playlists to resumable portable folders, and import Apple Music, CSV, M3U or Spotify history.</dd></div>
         <div><dt>Offline downloads</dt><dd>Keep any playlist on your PC, with Pause and Try again. Or save songs as MP3 or WAV.</dd></div>
         <div><dt>Your queue plays next</dt><dd>Songs you add play right after this one, in the order you added them.</dd></div>
         <div><dt>Sort and filter</dt><dd>By title, artist, album, date added, length, source or last played.</dd></div>
@@ -743,7 +745,7 @@
           </tr>
           <tr>
             <th scope="row">Phone apps</th>
-            <td class="us"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, Windows only</span></td>
+            <td class="us"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, desktop only</span></td>
             <td data-col="spotify"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
@@ -761,8 +763,8 @@
 <section class="sec" id="themes" aria-labelledby="themes-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <h2 id="themes-h">Seven themes, one that follows your desktop</h2>
-      <p>Desktop takes its colors from your wallpaper, Wallpaper Engine included. Clear shows what's behind noobify through frosted glass. Ctrl+T steps through them.</p>
+      <h2 id="themes-h">Eleven themes, plus your own colors</h2>
+      <p>Eleven built-in themes — including Desktop (tinted from your wallpaper, Wallpaper Engine included), Clear (frosted glass on Windows 11), and four mood palettes (Dusk, Sakura, Moss, Nord) — plus Theme colors in Settings to customize any accent or slot. Ctrl+T steps through them.</p>
     </header>
     <div class="themes reveal" data-themes>
       <div class="swatches" role="group" aria-label="Pick a theme to preview">
@@ -862,7 +864,7 @@
         </details>
         <details>
           <summary>Is it Windows only?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes: Windows 10 or 11, 64-bit. The Clear theme needs Windows 11.</p>
+          <p>Windows 10 or 11 (64-bit) is the primary release with automatic updates. Native builds for Apple Silicon Macs (unsigned preview) and Linux x86_64 are also published alongside Windows on GitHub. The Clear theme needs Windows 11.</p>
         </details>
         <details>
           <summary>What data do you keep?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -916,7 +918,7 @@
         <p class="sent" role="status"></p>
       </div>
       <dl class="get-spec">
-        <div><dt>Runs on</dt><dd>Windows 10 or 11, 64-bit</dd></div>
+        <div><dt>Runs on</dt><dd>Windows 10 or 11, 64-bit · plus macOS arm64 (preview) &amp; Linux x86_64 builds</dd></div>
         <div><dt>Costs</dt><dd>Nothing: no ads, no account</dd></div>
         <div><dt>Installs</dt><dd>Without admin rights</dd></div>
         <div><dt>Updates</dt><dd>By itself, each one checked first</dd></div>

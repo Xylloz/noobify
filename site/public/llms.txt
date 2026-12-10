@@ -2,8 +2,8 @@
 
 > noobify is a lightweight, open-source music player for Windows 10 and 11, written in Rust as a native desktop app (no browser engine inside). It plays your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library, one queue and one search. It plays offline, shows timed lyrics and lined-up music videos, and runs Discord listening parties. No ads, no noobify account, no tracking. Licensed under the GNU GPL, version 3.
 
-- Current version: 0.5.3 (stable)
-- Platform: Windows 10 or 11, 64-bit. Installs without admin rights and keeps itself up to date.
+- Current version: 0.5.5 (stable)
+- Platform: Windows 10 or 11, 64-bit (primary, installs without admin rights and keeps itself up to date). Native builds for macOS arm64 (Apple Silicon, unsigned preview) and Linux x86_64 are also published on GitHub Releases.
 - License: GPL-3.0-only
 - Price: free. noobify itself has no ads, no paid tier and no noobify account.
 

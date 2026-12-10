@@ -6,6 +6,34 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.5
+
+Crates with real covers, Auto (DJ) and Playlist Mix, unified song menus across every page, 11 themes with a color customizer, native macOS and Linux builds, and steadier listening parties.
+
+### New
+- **Crates**: Formerly The Dig, Crates has a new storefront, compact filters, unique record sleeves, and real four-cover collages preloaded for the shelf in view as you browse.
+- **Auto (DJ), Crossfade style & Flow shuffle**: Pick **Fade**, **Bass Swap**, **Overlap**, **Rise**, or **Auto (DJ)** in **Settings → Playback → Crossfade style** for beat-locked tempo glides and sample-exact transitions; **Flow shuffle** orders your shuffled queue for smooth tempo and key continuity.
+- **Playlist Mix**: Give any playlist custom DJ transitions from its Mix bar with an inline seam editor, local **Preview**, shareable Mix links, and synced **Listening party Mix** blends.
+- **Four new mood themes & Theme colors**: **Dusk**, **Sakura**, **Moss**, and **Nord** bring the lineup to 11 themes, alongside **Theme colors** in Settings to pick any accent or customize every color slot with contrast checks and shareable theme codes.
+- **Native macOS and Linux builds**: Native builds for Apple Silicon Macs (unsigned preview) and x86_64 Linux are now published alongside Windows, using each system's keyring, media controls, fonts, and wording.
+- **Word-aligned lyrics & Genius notes**: Lyrics line up word by word in the language sung, with optional Genius lyric notes.
+
+### Improved
+- **Song menus everywhere & library UX**: Every song row, card, queue item, search result, stats row, and the player bar now share one heart button and `⋯` / right-click menu; plus multi-disc album groupings, recent searches with one-click clear, explicit badges, Quick Grid play buttons, **Add to queue** / **Play next** for whole playlists and albums, saving albums to your library without Spotify, and offline artist pages.
+- **Account menu & Profile card**: Click your picture in the Account menu to change it directly, or your name to jump straight into **Edit profile** in Settings' **Account** chapter, with an aligned Profile card and uniform controls.
+- **Listening Stats & Party Recap**: Cleaner layouts, readable contrast, grouped figures, and **Copy PNG** on Party Recap; skips under 30 seconds are now left out of recap counts, chapters, peaks, and past-party totals.
+- **Resumable playlist folder exports**: Interrupted portable playlist exports offer one-click **Continue export**, skip songs already on disk, and resume in place without nesting folders.
+- **Refreshed tour & shortcut sheet**: The 11-step onboarding tour covers 0.5.5's features and lights only what is on screen, and the shortcut sheet lists Settings search, Escape, video double-click, volume scroll wheel, and only the global hotkeys supported on your system.
+
+### Changed
+- **Unified Spotify playback**: Legacy direct Spotify streaming has been removed; Spotify songs now play through the same engine as everything else so they load faster and work with Crossfade, Auto (DJ), Playlist Mix, Flow shuffle, EQ, the song bank, and Listening Party Mixes.
+- **Default theme off Windows 11**: Fresh installs on systems without Windows 11's frosted glass start in **Skyline** instead of **Clear**.
+
+### Fixed
+- **Listening party sync & host handover**: A dropped host now triggers the grace timer and hands the party to the next member cleanly; guests wait for the room's song before firing an Auto (DJ) blend and are no longer put out of a party by a pause the party itself made.
+- **Auto (DJ) & Mix reliability**: Fixed beat-lock and tempo-glide edge cases, audio device switches during armed blends, short-track trims, and Repeat All single-song blends.
+- **Repeated "Playlist ·" subtitles**: Playing from **Jump back in** no longer stacks extra `Playlist ·` prefixes onto headers or play history.
+
 ## 0.5.4-beta.5
 
 Resumable playlist folder exports that never nest folders or re-download existing songs, plus a fix for repeating "Playlist ·" subtitles.
@@ -27,7 +55,6 @@ Spotify songs load faster and work with Crossfade, Mix and Auto (DJ), with bette
 
 ### Changed
 - **Spotify songs play like everything else**: Streaming Spotify Premium directly through librespot is deprecated and now off for everyone, including after updating. Spotify songs load faster and work with Crossfade, playlist **Mix**, **Auto (DJ)**, **Flow shuffle**, EQ and loudness, the song bank and listening party Mixes.
-- **Legacy Spotify streaming (deprecated)**: The old way can still be turned on in **Settings -> Advanced** while Spotify is connected, until it is removed in a later version.
 
 ### Fixed
 - **Newer yt-dlp**: noobify now comes with yt-dlp 2026.12.06, which fixes solving YouTube's JavaScript "n" challenge (yt-dlp #18123).
