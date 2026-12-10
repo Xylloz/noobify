@@ -34,7 +34,6 @@ pub(crate) struct SyncState<'a> {
     /// `Some(false)` = switching to studio/record audio.
     pub revoicing: Option<bool>,
     pub can_pick_version: bool,
-    pub spotify_streams: bool,
 }
 
 /// Recovery actions that need `&mut App` to carry out.
@@ -58,8 +57,6 @@ pub(crate) struct AudioStatusInput {
     pub video_failed: bool,
     pub auto_video: bool,
     pub plays_own_sound: bool,
-    pub picture_clean: bool,
-    pub spotify_streams: bool,
     /// Settings' "Music video audio", which a song left on Auto follows.
     pub global: MvAudio,
     pub lyrics_on_video: bool,
@@ -106,9 +103,6 @@ pub(crate) fn audio_status(s: &AudioStatusInput) -> StatusText {
     let auto_reason = match (s.sound, s.global) {
         (Sound::Auto, MvAudio::Studio) => Some("Auto follows Settings: Always studio audio"),
         (Sound::Auto, MvAudio::Video) => Some("Auto follows Settings: Always video audio"),
-        // (A Spotify stream under a clean video plays the studio copy lined up with it:
-        // only one not downloaded yet goes to the video's audio.)
-        (Sound::Auto, MvAudio::Auto) if s.auto_video && s.spotify_streams && s.picture_clean => Some("Auto uses video audio until the studio copy lined up with this video is downloaded"),
         (Sound::Auto, MvAudio::Auto) if s.auto_video => Some("Auto uses video audio because this video has a long intro or cuts"),
         _ => None,
     };
@@ -174,8 +168,6 @@ pub(crate) fn show(ui: &mut Ui, s: &SyncState<'_>) -> Option<SyncAction> {
             video_failed: s.video_failed,
             auto_video,
             plays_own_sound: plays_own,
-            picture_clean: picture.clean(),
-            spotify_streams: s.spotify_streams,
             global: crate::video::mv_audio(),
             lyrics_on_video: s.lyrics_on_video,
             unplaced_reason: s.unplaced_reason,
@@ -479,31 +471,10 @@ mod tests {
             video_failed: false,
             auto_video: false,
             plays_own_sound: false,
-            picture_clean: true,
-            spotify_streams: false,
             global: MvAudio::Auto,
             lyrics_on_video: false,
             unplaced_reason: None,
         }
-    }
-
-    #[test]
-    fn clean_spotify_mv_explains_spotify_streams_accurately() {
-        // Fixes the old false "doesn't line up with this video cleanly" message on clean
-        // Spotify MVs. (Only a stream whose studio copy isn't downloaded is on video audio.)
-        let s = audio_status(&AudioStatusInput {
-            sound: Sound::Auto,
-            voiced: true,
-            auto_video: true,
-            plays_own_sound: true,
-            picture_clean: true,
-            spotify_streams: true,
-            ..base_status()
-        });
-        assert!(!s.spinner);
-        assert_eq!(s.primary, "Playing video audio \u{b7} lyrics synced to song");
-        assert_eq!(s.auto_reason, Some("Auto uses video audio until the studio copy lined up with this video is downloaded"));
-        assert!(!s.auto_reason.unwrap().contains("doesn't line up"));
     }
 
     /// A song left on Auto says it follows "Music video audio" when that is set; a song
@@ -533,8 +504,6 @@ mod tests {
             voiced: true,
             auto_video: true,
             plays_own_sound: true,
-            picture_clean: false,
-            spotify_streams: false,
             lyrics_on_video: false,
             ..base_status()
         });

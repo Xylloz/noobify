@@ -17,7 +17,7 @@ pub struct Config {
     /// (beta.9 wrote yes for them unshown; that can't be told from a real finish, so
     /// it stands.)
     pub tour_seen: bool,
-    /// The Spotify sign-in, and the playback session's own (librespot's credentials).
+    /// The Spotify sign-in, and the Spotify session's own (librespot's credentials).
     /// These and the other tokens below are kept in secrets.bin, sealed, and never
     /// written here (see `secrets`); only read from here, from before that.
     #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
@@ -123,6 +123,13 @@ pub struct Config {
     pub theater: bool,
     /// How much of Now Playing's width the music video takes beside the lyrics.
     pub video_share: f32,
+    /// Now Playing's layout, a preview to pick from (see `views::NowVariant`): 0 as it
+    /// has always been, 1 tempo, key and samples in a "Track info" pill and the video
+    /// wider, 2 the pill and the lyrics held to a narrow rail beside the video. 0 unless
+    /// chosen in Settings.
+    pub now_layout: u8,
+    /// With layout 1 or 2: tempo, key and samples kept under the title, as in 0.
+    pub pin_track_info: bool,
     /// How tall (in pixels) the last music video was watched: the next is fetched
     /// that sharp from the start, rather than again once it's made bigger.
     pub video_px: u32,
@@ -259,11 +266,8 @@ pub struct Config {
     /// say) is added to the listening stats here (see `stats::keep_recent`). On by
     /// default, settings from before it was a choice included.
     pub keep_spotify_recent: bool,
-    /// Deprecated: Premium's songs streamed from Spotify itself, through librespot, rather
-    /// than played as everything else is (see `player::legacy_spotify_stream`). Off unless
-    /// turned on in Settings, settings from before it was a choice included.
-    #[serde(default)]
-    pub legacy_spotify_stream: bool,
+    // (`legacy_spotify_stream`, Premium's songs streamed through librespot, is gone: a
+    // config that still says it is read as ever, the key let go of unread.)
     /// The sound device picked by name in the player bar's Audio popover (see
     /// `output::choose_device`). Empty: whichever Windows plays through, as before.
     pub output_device: String,
@@ -279,7 +283,7 @@ fn crossfade_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::trans
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, legacy_spotify_stream: false, output_device: String::new() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, now_layout: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
     }
 }
 
@@ -982,18 +986,20 @@ mod tests {
         assert!(!kept.keep_spotify_recent);
     }
 
-    /// Settings from before streaming from Spotify itself was a choice come off it once;
-    /// turned on, it stays on, however often they are read and written.
+    /// Settings written by 0.5.0 (`update::FLOOR`, the oldest one can go back to), with
+    /// streaming from Spotify itself still on, read whole: its other choices kept, the
+    /// streaming key let go of, and nothing of it written back.
     #[test]
-    fn legacy_spotify_streaming_is_off_in_older_settings_and_stays_on_once_chosen() {
-        assert!(!super::Config::default().legacy_spotify_stream);
-        let old: super::Config = serde_json::from_str(r#"{"client_id":"abc","volume":0.5}"#).unwrap();
-        assert!(!old.legacy_spotify_stream);
-        let mut cfg = super::Config { legacy_spotify_stream: true, ..old };
-        for _ in 0..2 {
-            cfg = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-            assert!(cfg.legacy_spotify_stream);
-        }
+    fn settings_from_0_5_0_with_legacy_spotify_streaming_still_read() {
+        let old = r#"{"client_id":"abc","seen_version":"0.5.0","refresh_token":"","volume":0.4,"lyrics":true,"theme":3,"shuffle":1,"repeat":2,"video":true,"video_share":0.5,"crossfade_secs":0,"keep_spotify_recent":false,"legacy_spotify_stream":true,"output_device":"Headphones"}"#;
+        let cfg: super::Config = serde_json::from_str(old).unwrap();
+        assert_eq!((cfg.client_id.as_str(), cfg.seen_version.as_str(), cfg.theme, cfg.shuffle, cfg.repeat), ("abc", "0.5.0", 3, 1, 2));
+        assert!((cfg.volume - 0.4).abs() < 1e-6 && !cfg.keep_spotify_recent && cfg.output_device == "Headphones");
+        let written = serde_json::to_string(&cfg).unwrap();
+        assert!(!written.contains("legacy_spotify_stream"), "{written}");
+        // (Off, as most 0.5.0 settings were: the same.)
+        let off: super::Config = serde_json::from_str(&old.replace(r#""legacy_spotify_stream":true"#, r#""legacy_spotify_stream":false"#)).unwrap();
+        assert_eq!(off.theme, 3);
     }
 
     #[test]

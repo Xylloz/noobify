@@ -1,7 +1,6 @@
 //! Stand-ins: while YouTube limits noobify, the same song from somewhere else, so a
-//! song that would have to come from YouTube still plays. From Spotify (the whole
-//! song, through the player's own Spotify, when an account that streams is signed
-//! in), else an upload on SoundCloud, else a file on this PC; each matched strictly
+//! song that would have to come from YouTube still plays. From an upload on
+//! SoundCloud, else a file on this PC; each matched strictly
 //! by title, artist and length, and never a cover, remix or live take unless the song
 //! itself is one. A song with no such match stays as it is: passed over until YouTube
 //! answers again.
@@ -17,19 +16,17 @@ use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Where a song's stand-in comes from: a Spotify, SoundCloud or local song's uri.
+/// Where a song's stand-in comes from: a SoundCloud or local song's uri.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StandIn {
-    Spotify(String),
     SoundCloud(String),
     Local(String),
 }
 
 impl StandIn {
-    /// The service, as said beside the song ("from Spotify").
+    /// The service, as said beside the song ("from SoundCloud").
     pub fn from(&self) -> &'static str {
         match self {
-            StandIn::Spotify(_) => "Spotify",
             StandIn::SoundCloud(_) => "SoundCloud",
             StandIn::Local(_) => "this PC",
         }
@@ -37,7 +34,7 @@ impl StandIn {
 
     pub fn uri(&self) -> &str {
         match self {
-            StandIn::Spotify(u) | StandIn::SoundCloud(u) | StandIn::Local(u) => u,
+            StandIn::SoundCloud(u) | StandIn::Local(u) => u,
         }
     }
 }
@@ -152,24 +149,10 @@ static PLANNER: Planner = Planner::new();
 /// How many lookups at once.
 const WORKERS: usize = 2;
 
-/// The signed-in account's web API, for Spotify's search.
-static SPOTIFY: Mutex<Option<crate::api::Api>> = Mutex::new(None);
-
-/// The account the window is signed in with (none: Spotify isn't asked).
-pub fn set_spotify(api: Option<crate::api::Api>) {
-    *SPOTIFY.lock().unwrap() = api.filter(|a| a.connected());
-}
-
-/// Whether an account is kept for stand-ins (a test's view).
-#[cfg(test)]
-pub(crate) fn spotify_set() -> bool {
-    SPOTIFY.lock().unwrap().is_some()
-}
-
 /// Whether this song would have to come from YouTube: not on this PC, not in the
 /// song bank, and not its own service's to stream (offline, nothing streams).
 pub fn needs_one(t: &Track) -> bool {
-    let streams = crate::net::up() && (t.uri.starts_with("soundcloud:") || crate::player::spotify_streams(t) || crate::youtube::chose_sound(t));
+    let streams = crate::net::up() && (t.uri.starts_with("soundcloud:") || crate::youtube::chose_sound(t));
     !t.unloaded() && !streams && !crate::local::is_local(&t.uri) && !crate::youtube::is_banked(t) && crate::youtube::source_for(t, true).is_some()
 }
 
@@ -177,16 +160,12 @@ pub fn needs_one(t: &Track) -> bool {
 static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// For the demo: every other of these songs that needs a stand-in has one, from
-/// Spotify or SoundCloud by turns; the rest have none.
+/// SoundCloud; the rest have none.
 pub fn demo(tracks: &[Track]) {
     DEMO.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut plan = PLANNER.plan.lock().unwrap();
     for (i, t) in tracks.iter().filter(|t| needs_one(t)).enumerate() {
-        let found = match i % 4 {
-            0 => Some(StandIn::Spotify(format!("spotify:track:stand{i}"))),
-            2 => Some(StandIn::SoundCloud(format!("soundcloud:stand{i}"))),
-            _ => None,
-        };
+        let found = (i % 2 == 0).then(|| StandIn::SoundCloud(format!("soundcloud:stand{i}")));
         plan.found.insert(t.uri.clone(), found);
     }
 }
@@ -211,8 +190,8 @@ pub fn want(tier: Tier, tracks: &[Track]) {
 }
 
 /// The stand-in that would play for this song now, if there is one: only while
-/// YouTube limits noobify, and from Spotify only while it streams to this account.
-/// Offline, only a file on this PC: Spotify's and SoundCloud's need the internet.
+/// YouTube limits noobify. Offline, only a file on this PC: SoundCloud's needs the
+/// internet.
 pub fn ready(t: &Track) -> Option<StandIn> {
     if !looked_for() {
         return None;
@@ -220,11 +199,11 @@ pub fn ready(t: &Track) -> Option<StandIn> {
     if !crate::net::up() {
         return PLANNER.found(&t.uri).filter(|s| matches!(s, StandIn::Local(_)));
     }
-    PLANNER.found(&t.uri).filter(|s| !matches!(s, StandIn::Spotify(_)) || crate::player::spotify_streaming() || DEMO.load(std::sync::atomic::Ordering::Relaxed))
+    PLANNER.found(&t.uri)
 }
 
 /// The song playing, and where its stand-in is from when it plays from one that
-/// isn't banked under its name (Spotify's, a file here): for the tag beside it.
+/// isn't banked under its name (a file here): for the tag beside it.
 static PLAYING_FROM: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
 
 /// The player started this song from this stand-in (or from its own: `None`).
@@ -233,7 +212,7 @@ pub(crate) fn playing(uri: &str, from: Option<&StandIn>) {
 }
 
 /// Where what is heard of this song comes from, when that is a stand-in, for the
-/// small tag beside it ("from Spotify"). The song playing says what it plays from;
+/// small tag beside it ("from SoundCloud"). The song playing says what it plays from;
 /// another, what it would play from now.
 pub fn heard_from(t: &Track) -> Option<&'static str> {
     if let Some((uri, from)) = PLAYING_FROM.lock().unwrap().as_ref()
@@ -268,7 +247,7 @@ fn start() {
                 loop {
                     // (Offline, only this PC's files are looked through: what the others
                     // would have said is asked once back, see `back_online`.)
-                    let online: &[Service] = &[("Spotify", &spotify), ("SoundCloud", &soundcloud), ("this PC", &local)];
+                    let online: &[Service] = &[("SoundCloud", &soundcloud), ("this PC", &local)];
                     let offline: &[Service] = &[("this PC", &local)];
                     if !looked_for() || !PLANNER.step(if crate::net::up() { online } else { offline }) {
                         PLANNER.wait();
@@ -294,18 +273,6 @@ fn paced<R>(last: &Mutex<Option<Instant>>, gap: Duration, ask: impl FnOnce() -> 
 fn words(t: &Track) -> (String, String, String) {
     let (artist, title, _) = crate::lyrics::wanted(t);
     (format!("{artist} {title}"), artist, title)
-}
-
-fn spotify(t: &Track) -> Option<StandIn> {
-    let api = SPOTIFY.lock().unwrap().clone()?;
-    // (Only what can be played: Spotify streams to Premium, and not to every app.)
-    if !crate::player::spotify_streaming() || crate::limits::SPOTIFY.limited() {
-        return None;
-    }
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let (query, ..) = words(t);
-    let found = paced(&LAST, Duration::from_millis(300), || api.search_tracks(&query, 8)).ok()?;
-    found.into_iter().find(|c| fits(t, c)).map(|c| StandIn::Spotify(c.uri))
 }
 
 fn soundcloud(t: &Track) -> Option<StandIn> {

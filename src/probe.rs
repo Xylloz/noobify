@@ -21,7 +21,7 @@ impl log::Log for Stderr {
     fn flush(&self) {}
 }
 
-/// `--probe-session`: connects the playback session with the token of the saved
+/// `--probe-session`: connects the Spotify session with the token of the saved
 /// sign-in, never the browser, with librespot's log on screen.
 pub fn session() {
     use librespot_core::{Session, SessionConfig, authentication::Credentials};
@@ -123,32 +123,6 @@ pub fn library() {
                 Err(e) => println!("{set} failed: {e}"),
             }
         }
-    });
-}
-
-/// `--probe-play`: plays one track for a few seconds with librespot's log on screen.
-pub fn play() {
-    use librespot_playback::{audio_backend, config::{AudioFormat, PlayerConfig}, mixer::{self, MixerConfig}, player::Player};
-    let _ = log::set_logger(&Stderr);
-    log::set_max_level(log::LevelFilter::Debug);
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(async {
-        let session = match crate::session::open({ let cfg = config::load(); Auth::resume(&cfg.client_id, &cfg.refresh_token).and_then(|a| a.token()) }).await {
-            Ok(s) => s,
-            Err(e) => return println!("session failed: {e}"),
-        };
-        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
-        let backend = audio_backend::find(None).unwrap();
-        let player = Player::new(PlayerConfig::default(), session, mixer.get_soft_volume(), move || backend(None, AudioFormat::default()));
-        let mut events = player.get_player_event_channel();
-        player.load(SpotifyUri::from_uri("spotify:track:6bUNEbXT7HovLW6BgPCBsb").unwrap(), true, 0);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(12), async {
-            while let Some(ev) = events.recv().await {
-                let line: String = format!("{ev:?}").chars().take(160).collect();
-                println!("EVENT {line}");
-            }
-        })
-        .await;
     });
 }
 

@@ -19,8 +19,8 @@ pub static EXTRA_DELAY_MS: std::sync::atomic::AtomicI32 = std::sync::atomic::Ato
 /// Faults a test asks of the speakers (`e2e`'s `device-switch` and `device-wedge`), in a
 /// build made for a test alone (`--features e2e`, which no release is built with). They
 /// pretend what Windows would report, and nothing else: the speakers are found gone and
-/// opened again by the same code as for a real change (`Watch::moved`, `Output::watch`,
-/// `Line::gone`, `SpotifySink::put`). No device of the PC's is touched.
+/// opened again by the same code as for a real change (`Watch::moved`, `Output::watch`).
+/// No device of the PC's is touched.
 #[cfg(feature = "e2e")]
 pub mod fault {
     use std::collections::VecDeque;
@@ -76,15 +76,10 @@ pub mod fault {
         (Some(ASKED.rate.load(Ordering::SeqCst)).filter(|r| *r > 0), ASKED.wedged.load(Ordering::SeqCst))
     }
 
-    /// Says to the test that speakers were opened (`output`: songs decoded here;
-    /// `spotify`), and the rate they are fed at.
+    /// Says to the test that speakers were opened (`output`: songs decoded here), and
+    /// the rate they are fed at.
     pub fn opened(what: &str, rate: u32) {
         crate::e2e::said(&format!("speakers opened {what} {rate}"));
-    }
-
-    /// Says to the test that speakers opened again went away unheard, and no more are tried.
-    pub fn gave_up(what: &str) {
-        crate::e2e::said(&format!("speakers gave-up {what}"));
     }
 
     /// The faults as some opened speakers see them: asked of them each time, and whether
@@ -175,8 +170,6 @@ mod fault {
     use std::collections::VecDeque;
 
     pub const fn opened(_what: &str, _rate: u32) {}
-
-    pub const fn gave_up(_what: &str) {}
 
     #[derive(Clone, Copy)]
     pub struct Hooks;
@@ -1926,276 +1919,9 @@ fn show(from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32) {
     }
 }
 
-/// `show`, into a tap of the test's own, as of `now`.
-#[cfg(test)]
-fn hand(tap: &mut crate::viz::Tap, from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32, now: Instant) -> Option<crate::viz::Fed> {
-    let fed = (!heard.is_empty()).then(|| tap.feed(from, heard, rate, now));
-    heard.clear();
-    fed
-}
-
-/// What the device's callback and `SpotifySink` share.
-struct Fed {
-    /// Stereo samples at the device's rate, left then right.
-    queue: Mutex<VecDeque<f32>>,
-    /// Set when the device goes away, the default device changed, or it stopped taking sound.
-    broken: AtomicBool,
-    /// Set once the device has taken queued sound: these speakers do play.
-    heard: AtomicBool,
-}
-
-impl Fed {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { queue: Mutex::new(VecDeque::new()), broken: AtomicBool::new(false), heard: AtomicBool::new(false) })
-    }
-}
-
-/// What the device's callback does for Spotify's sound: `out` filled from the queue
-/// (silence once it is empty), and the speakers noted as heard once they take any.
-/// `heard` is given what was played, in mono, for the visualiser: as `Output` gives
-/// it, at the device's rate and whether or not the run is silent. Only sound that was
-/// queued, though: speakers open with nothing to play say nothing, so they never
-/// stand in the way of a song `Output` is playing (`viz::Tap::feed`).
-fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(fed: &Fed, pace: &mut fault::Pace, hooks: fault::Hooks, out: &mut [T], channels: usize, silent: bool, heard: &mut Vec<f32>) {
-    if held(hooks, out) {
-        return;
-    }
-    let mut queue = fed.queue.locked();
-    if !queue.is_empty() {
-        fed.heard.store(true, Ordering::Relaxed);
-    }
-    for frame in out.chunks_mut(channels) {
-        let queued = !queue.is_empty();
-        let (l, r) = pace.frame(&mut queue);
-        if queued {
-            heard.push((l + r) * 0.5);
-        }
-        if silent { place(frame, 0.0, 0.0) } else { place(frame, l, r) }
-    }
-}
-
-/// Spotify's stereo sound (44.1 kHz) brought to the device's rate, on straight lines
-/// between samples, as rodio did it.
-struct Resample {
-    /// How far one frame out moves through the frames in.
-    step: f64,
-    /// Where the next frame out lies between `last` (0) and the frame in hand (1).
-    at: f64,
-    last: [f32; 2],
-}
-
-impl Resample {
-    fn new(to: u32) -> Self {
-        Self { step: librespot_playback::SAMPLE_RATE as f64 / to.max(1) as f64, at: 0.0, last: [0.0; 2] }
-    }
-
-    fn run(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        for cur in input.chunks_exact(2) {
-            while self.at < 1.0 {
-                let t = self.at as f32;
-                out.push(self.last[0] + (cur[0] - self.last[0]) * t);
-                out.push(self.last[1] + (cur[1] - self.last[1]) * t);
-                self.at += self.step;
-            }
-            self.at -= 1.0;
-            self.last = [cur[0], cur[1]];
-        }
-    }
-}
-
-/// Speakers opened for Spotify's sound.
-struct Line {
-    fed: Arc<Fed>,
-    resample: Resample,
-    /// How many samples the queue may hold: half a second, as rodio's did.
-    room: usize,
-    watch: Watch,
-    /// (None only for a test's line.)
-    _stream: Option<cpal::Stream>,
-}
-
-impl Line {
-    fn new(rate: u32, speakers: Option<Speakers>, stream: Option<cpal::Stream>, fed: Arc<Fed>) -> Self {
-        Self { fed, resample: Resample::new(rate), room: rate as usize, watch: Watch::new(speakers), _stream: stream }
-    }
-
-    /// Opens the speakers to play through as they are now (the device picked, else
-    /// Windows' default: see `open_on`).
-    fn open() -> Result<Self, String> {
-        open_on(Self::open_device)
-    }
-
-    fn open_device(device: cpal::Device) -> Result<Self, String> {
-        let config = device.default_output_config().map_err(|e| e.to_string())?;
-        let channels = config.channels() as usize;
-        // (The device's own rate, but for a test's `device-switch`: see `fault`.)
-        let hooks = fault::Hooks::now();
-        let rate = hooks.rate(config.sample_rate().0);
-        let pace = hooks.pace(config.sample_rate().0);
-        let fed = Fed::new();
-        fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, fed: Arc<Fed>, hooks: fault::Hooks, mut pace: fault::Pace) -> Result<cpal::Stream, cpal::BuildStreamError> {
-            let fail = fed.clone();
-            let mut heard: Vec<f32> = Vec::new();
-            let rate = config.sample_rate.0 as f32;
-            device.build_output_stream(
-                config,
-                // (A test run plays everything, but silently.)
-                move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-                    play(&fed, &mut pace, hooks, out, channels, silent(), &mut heard);
-                    show(crate::viz::Source::Spotify, &mut heard, rate);
-                },
-                move |e| {
-                    fail.broken.store(true, Ordering::Relaxed);
-                    crate::trace(&format!("spotify: stream error: {e}"));
-                },
-                None,
-            )
-        }
-        let stream_config: cpal::StreamConfig = config.clone().into();
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fed.clone(), hooks, pace),
-            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fed.clone(), hooks, pace),
-            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fed.clone(), hooks, pace),
-            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fed.clone(), hooks, pace),
-            other => return Err(format!("Unsupported audio format {other:?}")),
-        }
-        .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
-        crate::trace(&format!("spotify: speakers opened at {rate} Hz, {channels} channels"));
-        fault::opened("spotify", rate);
-        let mut line = Self::new(rate, Some(Speakers::of(&device)), Some(stream), fed);
-        // (As these were opened: a change said since then is still seen.)
-        line.watch.hooks = hooks;
-        Ok(line)
-    }
-
-    /// Whether these speakers can no longer be played to: a stream error, or the
-    /// default device is another now.
-    fn gone(&self, now: &dyn Fn() -> Option<Speakers>) -> bool {
-        if self.fed.broken.load(Ordering::Relaxed) {
-            return true;
-        }
-        let moved = self.watch.moved(now);
-        if moved {
-            self.fed.broken.store(true, Ordering::Relaxed);
-            crate::trace("spotify: the default speakers changed");
-        }
-        moved
-    }
-}
-
-/// Where librespot puts Spotify's sound: our own stream on the default speakers, not
-/// rodio's, which was opened once and never again, so that after the speakers changed
-/// or went away songs played on unheard. No equaliser here.
-pub struct SpotifySink {
-    line: Option<Line>,
-    open: Box<dyn FnMut() -> Result<Line, String>>,
-    /// Gives the default speakers.
-    now: Box<dyn Fn() -> Option<Speakers>>,
-    /// Speakers that take nothing for this long while sound waits count as gone.
-    stall: Duration,
-    /// The speakers in `line` were opened because the ones before went away, and have
-    /// not been heard yet. If these go away unheard too, opening more would go on for
-    /// ever (each takes half a second of sound before it shows): the write fails instead.
-    reopened_unheard: bool,
-}
-
-impl SpotifySink {
-    pub fn new() -> Self {
-        Self { line: None, open: Box::new(Line::open), now: Box::new(default_speakers), stall: Duration::from_secs(2), reopened_unheard: false }
-    }
-
-    fn reopen(&mut self, why: &str) -> Result<(), String> {
-        crate::trace(&format!("spotify: opening the speakers ({why})"));
-        self.line = None; // the old stream is let go of first
-        self.line = Some((self.open)().inspect_err(|e| crate::trace(&format!("spotify: the speakers could not be opened: {e}")))?);
-        Ok(())
-    }
-
-    /// Queues stereo samples at Spotify's rate, waiting while the queue is full. Speakers
-    /// that went away are opened again, but not a second time before any were heard:
-    /// then it fails (and librespot pauses). It never waits on ones that take nothing.
-    fn put(&mut self, samples: &[f32]) -> Result<(), String> {
-        'line: loop {
-            match &self.line {
-                Some(line) if line.gone(&*self.now) => {
-                    if line.fed.heard.load(Ordering::Relaxed) {
-                        self.reopened_unheard = false;
-                    }
-                    if self.reopened_unheard {
-                        crate::trace("spotify: the speakers opened again went away unheard too");
-                        fault::gave_up("spotify");
-                        return Err("the speakers went away again before any sound was heard".into());
-                    }
-                    self.reopen("they went away")?;
-                    self.reopened_unheard = true;
-                }
-                Some(_) => {}
-                None => self.reopen("none were open")?,
-            }
-            let Some(line) = self.line.as_mut() else { return Err("no speakers".into()) };
-            let mut block = Vec::with_capacity(samples.len() * 2);
-            line.resample.run(samples, &mut block);
-            // (The queue only shrinks while the device takes sound.)
-            let (mut least, mut since) = (usize::MAX, Instant::now());
-            loop {
-                if line.gone(&*self.now) {
-                    continue 'line;
-                }
-                {
-                    let mut queue = line.fed.queue.locked();
-                    if queue.len() < line.room {
-                        queue.extend(block);
-                        return Ok(());
-                    }
-                    if queue.len() < least {
-                        (least, since) = (queue.len(), Instant::now());
-                    }
-                }
-                if since.elapsed() >= self.stall {
-                    crate::trace("spotify: the speakers stopped taking sound");
-                    line.fed.broken.store(true, Ordering::Relaxed);
-                    continue 'line;
-                }
-                std::thread::sleep(Duration::from_millis(4));
-            }
-        }
-    }
-}
-
-impl librespot_playback::audio_backend::Sink for SpotifySink {
-    /// Each start (a song begun, or carried on after a pause) opens whatever the
-    /// default speakers are by then.
-    fn start(&mut self) -> librespot_playback::audio_backend::SinkResult<()> {
-        self.reopened_unheard = false;
-        self.reopen("starting").map_err(librespot_playback::audio_backend::SinkError::ConnectionRefused)
-    }
-
-    /// Lets what is queued play out, as rodio's sink did, then lets go of the speakers.
-    fn stop(&mut self) -> librespot_playback::audio_backend::SinkResult<()> {
-        self.reopened_unheard = false;
-        if let Some(line) = self.line.take() {
-            let since = Instant::now();
-            while !line.fed.queue.locked().is_empty() && !line.gone(&*self.now) && since.elapsed() < Duration::from_secs(1) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            crate::trace("spotify: speakers closed");
-        }
-        Ok(())
-    }
-
-    fn write(&mut self, packet: librespot_playback::decoder::AudioPacket, converter: &mut librespot_playback::convert::Converter) -> librespot_playback::audio_backend::SinkResult<()> {
-        use librespot_playback::audio_backend::SinkError;
-        let samples = packet.samples().map_err(|e| SinkError::OnWrite(e.to_string()))?;
-        self.put(&converter.f64_to_f32(samples)).map_err(SinkError::OnWrite)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use librespot_playback::audio_backend::{Sink, SinkResult};
-    use std::sync::mpsc;
 
     /// The device picked is played through only while it's there: none picked, or one
     /// unplugged (or renamed), is Windows' default, whatever is listed, never a panic.
@@ -2211,182 +1937,6 @@ mod tests {
         assert_eq!(pick_device("Head", listed), None);
         // Listing the PC's devices never panics, with or without any.
         let _ = output_devices();
-    }
-
-    fn fed() -> Arc<Fed> {
-        Fed::new()
-    }
-
-    type Name = Arc<Mutex<Option<&'static str>>>;
-
-    fn named(name: &'static str) -> Name {
-        Arc::new(Mutex::new(Some(name)))
-    }
-
-    /// A sink whose speakers are the `lines` given, in turn (none left: opening fails),
-    /// and whose default device is the one named in `now`. It looks for a change of
-    /// device every time, not once a second.
-    fn sink(lines: Vec<Arc<Fed>>, now: Name, stall: Duration) -> (SpotifySink, Arc<AtomicU32>) {
-        let opened = Arc::new(AtomicU32::new(0));
-        let (count, mut lines, at_open) = (opened.clone(), lines.into_iter(), now.clone());
-        let open = move || -> Result<Line, String> {
-            count.fetch_add(1, Ordering::Relaxed);
-            let mut line = Line::new(44_100, at_open.locked().map(Speakers::Named), None, lines.next().ok_or("No audio output device")?);
-            line.watch.every = Duration::ZERO;
-            Ok(line)
-        };
-        (SpotifySink { line: None, open: Box::new(open), now: Box::new(move || now.locked().map(Speakers::Named)), stall, reopened_unheard: false }, opened)
-    }
-
-    /// (A test's sink holds no real stream, so it may cross to another thread.)
-    struct Sent(SpotifySink);
-    unsafe impl Send for Sent {}
-
-    /// Writes 441 frames on a thread of its own: an answer must come, whatever it is.
-    fn write(sink: SpotifySink) -> (SinkResult<()>, SpotifySink) {
-        let (tx, rx) = mpsc::channel();
-        let sent = Sent(sink);
-        std::thread::spawn(move || {
-            let mut sent = sent;
-            let packet = librespot_playback::decoder::AudioPacket::Samples(vec![0.25; 882]);
-            let result = sent.0.write(packet, &mut librespot_playback::convert::Converter::new(None));
-            let _ = tx.send((result.map_err(|e| e.to_string()), sent));
-        });
-        let (result, sent) = rx.recv_timeout(Duration::from_secs(10)).expect("the write hung");
-        (result.map_err(librespot_playback::audio_backend::SinkError::OnWrite), sent.0)
-    }
-
-    fn fill(fed: &Fed) {
-        fed.queue.locked().extend(std::iter::repeat(0.0).take(44_100));
-    }
-
-    #[test]
-    fn a_stream_that_breaks_mid_write_is_opened_again() {
-        let (first, second) = (fed(), fed());
-        let (mut sink, opened) = sink(vec![first.clone(), second.clone()], named("Speakers"), Duration::from_secs(60));
-        sink.start().unwrap();
-        // The first speakers take nothing more, and a moment into the write they break.
-        fill(&first);
-        let breaking = first.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
-            breaking.broken.store(true, Ordering::Relaxed);
-        });
-        let (result, _sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-        assert_eq!(second.queue.locked().len(), 882);
-        assert_eq!(first.queue.locked().len(), 44_100);
-    }
-
-    #[test]
-    fn a_write_fails_when_no_speakers_can_be_opened_again() {
-        let first = fed();
-        let (mut sink, opened) = sink(vec![first.clone()], named("Speakers"), Duration::from_secs(60));
-        sink.start().unwrap();
-        fill(&first);
-        first.broken.store(true, Ordering::Relaxed);
-        let (result, _sink) = write(sink);
-        assert!(result.is_err());
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn speakers_that_take_nothing_are_not_opened_again_for_ever() {
-        // No speakers here ever take a sample or report an error, and each starts
-        // empty, as really opened ones do: writes fill the first, which is given up
-        // on; they fill the second, and then a write fails. A third is never opened.
-        let lines = vec![fed(), fed(), fed(), fed()];
-        let (mut sink, opened) = sink(lines.clone(), named("Speakers"), Duration::from_millis(50));
-        sink.start().unwrap();
-        let mut written = 0;
-        let failed = loop {
-            let (result, back) = write(sink);
-            sink = back;
-            if result.is_err() {
-                break true;
-            }
-            written += 1;
-            if written > 1000 {
-                break false;
-            }
-        };
-        assert!(failed, "writes went on being taken");
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-        assert!(lines[2].queue.locked().is_empty());
-        // Asked again, it fails again, still without opening more.
-        let (result, mut sink) = write(sink);
-        assert!(result.is_err());
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-        // A stop and a start (as after librespot's pause) try afresh.
-        sink.stop().unwrap();
-        sink.start().unwrap();
-        let (result, _sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!((opened.load(Ordering::Relaxed), lines[2].queue.locked().len()), (3, 882));
-    }
-
-    #[test]
-    fn speakers_that_break_right_after_opening_unheard_end_the_write() {
-        let lines = vec![fed(), fed(), fed()];
-        let (mut sink, opened) = sink(lines.clone(), named("Speakers"), Duration::from_secs(60));
-        sink.start().unwrap();
-        lines[0].broken.store(true, Ordering::Relaxed);
-        let (result, sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-        // The ones opened in their place break before a sample of theirs was heard
-        // (a start that fails a moment after it seemed to work).
-        lines[1].broken.store(true, Ordering::Relaxed);
-        let (result, _sink) = write(sink);
-        assert!(result.is_err());
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn speakers_that_were_heard_and_then_break_are_opened_again_each_time() {
-        let lines = vec![fed(), fed(), fed()];
-        let (mut sink, opened) = sink(lines.clone(), named("Speakers"), Duration::from_secs(60));
-        sink.start().unwrap();
-        lines[0].broken.store(true, Ordering::Relaxed);
-        let (result, sink) = write(sink);
-        assert!(result.is_ok());
-        // The second played (its device took sound) before it broke in turn.
-        lines[1].heard.store(true, Ordering::Relaxed);
-        lines[1].broken.store(true, Ordering::Relaxed);
-        let (result, _sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!((opened.load(Ordering::Relaxed), lines[2].queue.locked().len()), (3, 882));
-    }
-
-    #[test]
-    fn a_new_default_device_is_opened_at_the_next_write() {
-        let (first, second) = (fed(), fed());
-        let now = named("Speakers");
-        let (mut sink, opened) = sink(vec![first.clone(), second.clone()], now.clone(), Duration::from_secs(60));
-        sink.start().unwrap();
-        let (result, sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!((opened.load(Ordering::Relaxed), first.queue.locked().len()), (1, 882));
-        // No stream error comes when only the default changes.
-        *now.locked() = Some("Headphones");
-        let (result, _sink) = write(sink);
-        assert!(result.is_ok());
-        assert!(first.broken.load(Ordering::Relaxed));
-        assert_eq!((opened.load(Ordering::Relaxed), second.queue.locked().len()), (2, 882));
-    }
-
-    #[test]
-    fn each_start_opens_the_speakers_afresh() {
-        let (mut sink, opened) = sink(vec![fed(), fed()], Arc::new(Mutex::new(None)), Duration::from_secs(60));
-        sink.start().unwrap();
-        sink.stop().unwrap();
-        assert!(sink.line.is_none());
-        sink.start().unwrap();
-        assert_eq!(opened.load(Ordering::Relaxed), 2);
-        // With none left to open, a start says so.
-        sink.stop().unwrap();
-        assert!(sink.start().is_err());
     }
 
     #[test]
@@ -2453,21 +2003,6 @@ mod tests {
         assert_eq!(Watch::new(None).every, Duration::from_secs(1));
     }
 
-    #[test]
-    fn resampling_keeps_the_length_and_the_level() {
-        let mut out = Vec::new();
-        let mut resample = Resample::new(48_000);
-        // One second in two uneven blocks: the seam loses and adds nothing.
-        resample.run(&vec![0.5; 2 * 30_000], &mut out);
-        resample.run(&vec![0.5; 2 * 14_100], &mut out);
-        assert!((out.len() as i64 - 2 * 48_000).abs() <= 4, "{}", out.len());
-        assert!(out[4..].iter().all(|s| (s - 0.5).abs() < 1e-6));
-        // The device's rate the same as Spotify's: every frame through, as it was.
-        let (mut same, mut out) = (Resample::new(44_100), Vec::new());
-        same.run(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &mut out);
-        assert_eq!(out, [0.0, 0.0, 0.1, 0.2, 0.3, 0.4]);
-    }
-
     /// A build no test drives has no faults to ask about: each answer is a constant,
     /// worked out when noobify is built, with nothing held or read behind it, and a
     /// frame is taken from the queue as it always was.
@@ -2477,7 +2012,7 @@ mod tests {
         const HOOKS: fault::Hooks = fault::Hooks::now();
         const NEVER: bool = HOOKS.switched() || HOOKS.wedged();
         const OWN: u32 = HOOKS.rate(48_000);
-        const _: () = { fault::opened("output", 48_000); fault::gave_up("spotify") };
+        const _: () = fault::opened("output", 48_000);
         assert!(!NEVER);
         assert_eq!(OWN, 48_000);
         assert_eq!((std::mem::size_of::<fault::Hooks>(), std::mem::size_of::<fault::Pace>()), (0, 0));
@@ -2495,56 +2030,8 @@ mod tests {
         Box::leak(Box::new(fault::Faults::new()))
     }
 
-    /// A sink as `sink` makes, whose speakers see `faults` and are fed at the rate
-    /// `faults` pretends (their own is 48 kHz), as `Line::open` opens them. With `device`,
-    /// each has a device taking its sound (see `play`) until it is let go of. Gives the
-    /// rates opened at, and each speakers' queue.
-    #[cfg(feature = "e2e")]
-    fn faulty(faults: &'static fault::Faults, device: bool, stall: Duration) -> (SpotifySink, Arc<Mutex<Vec<u32>>>, Arc<Mutex<Vec<Arc<Fed>>>>) {
-        let (rates, lines) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
-        let (opened, made) = (rates.clone(), lines.clone());
-        let open = move || -> Result<Line, String> {
-            let hooks = fault::Hooks::of(faults);
-            let rate = hooks.rate(48_000);
-            let fed = Fed::new();
-            opened.locked().push(rate);
-            made.locked().push(fed.clone());
-            let mut line = Line::new(rate, Some(Speakers::Named("Speakers")), None, fed.clone());
-            (line.watch.every, line.watch.hooks) = (Duration::ZERO, hooks);
-            if device {
-                let mut pace = hooks.pace(48_000);
-                let fed = Arc::downgrade(&fed);
-                std::thread::spawn(move || {
-                    // (A tenth of a second each time: faster than a real device, so that
-                    // only a wedged one ever keeps a write waiting.)
-                    let mut out = [0.0f32; 9600];
-                    while let Some(fed) = fed.upgrade().filter(|f| Arc::strong_count(f) > 2) {
-                        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut Vec::new());
-                        drop(fed);
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                });
-            }
-            Ok(line)
-        };
-        (SpotifySink { line: None, open: Box::new(open), now: Box::new(|| Some(Speakers::Named("Speakers"))), stall, reopened_unheard: false }, rates, lines)
-    }
-
-    /// Writes until one fails (true) or `most` were taken (false).
-    #[cfg(feature = "e2e")]
-    fn write_until_failed(mut sink: SpotifySink, most: usize) -> (bool, SpotifySink) {
-        for _ in 0..most {
-            let (result, back) = write(sink);
-            sink = back;
-            if result.is_err() {
-                return (true, sink);
-            }
-        }
-        (false, sink)
-    }
-
-    /// `device-switch`: the speakers count as moved at once (as `Output::watch` asks, and
-    /// `Line::gone`), whatever Windows says and without asking it; ones opened after it
+    /// `device-switch`: the speakers count as moved at once (as `Output::watch` asks),
+    /// whatever Windows says and without asking it; ones opened after it
     /// don't.
     #[cfg(feature = "e2e")]
     #[test]
@@ -2566,108 +2053,20 @@ mod tests {
         assert_eq!(after.hooks.rate(44_100), 44_100);
     }
 
-    /// `device-switch 16000` under Spotify's sound: the speakers are opened again, once,
-    /// at the new rate, and the sound is brought to it.
+    /// A wedged device is given silence, and is given sound again once unwedged.
     #[cfg(feature = "e2e")]
     #[test]
-    fn a_switch_opens_spotifys_speakers_again_at_the_new_rate() {
+    fn a_wedged_device_is_given_silence() {
         let faults = faults();
-        let (mut sink, rates, lines) = faulty(faults, false, Duration::from_secs(60));
-        sink.start().unwrap();
-        let (result, sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(*rates.locked(), [48_000]);
-        faults.switch(16_000);
-        let (result, sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(*rates.locked(), [48_000, 16_000]);
-        let lines = lines.locked().clone();
-        assert!(lines[0].broken.load(Ordering::Relaxed));
-        // 441 frames at 44.1 kHz are 160 at 16 kHz.
-        let queued = lines[1].queue.locked().len() as i64;
-        assert!((queued - 320).abs() <= 4, "{queued}");
-        // Nothing more changed: the same speakers take the next write.
-        let (result, _sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(*rates.locked(), [48_000, 16_000]);
-        for rate in fault::RATES {
-            faults.switch(rate);
-            assert_eq!(fault::Hooks::of(faults).rate(48_000), rate);
-        }
-    }
-
-    /// `device-wedge on`: speakers that played stop taking sound. They are opened again
-    /// once; those take nothing either, and the write fails. No third is opened, however
-    /// often it is asked. `device-wedge off`, and a stop and a start (as after librespot's
-    /// pause): the sound is taken again.
-    #[cfg(feature = "e2e")]
-    #[test]
-    fn wedged_speakers_end_the_write_after_one_more_try_and_come_back_unwedged() {
-        let faults = faults();
-        let (mut sink, rates, lines) = faulty(faults, true, Duration::from_millis(300));
-        sink.start().unwrap();
-        // Three seconds of sound, all taken by the device.
-        let (failed, sink) = write_until_failed(sink, 300);
-        assert!(!failed);
-        assert_eq!(rates.locked().len(), 1);
-        assert!(lines.locked()[0].heard.load(Ordering::Relaxed));
-        faults.wedge(true);
-        let (failed, sink) = write_until_failed(sink, 1000);
-        assert!(failed, "writes went on being taken");
-        assert_eq!(rates.locked().len(), 2);
-        assert!(!lines.locked()[1].heard.load(Ordering::Relaxed));
-        let (result, mut sink) = write(sink);
-        assert!(result.is_err());
-        assert_eq!(rates.locked().len(), 2);
-        faults.wedge(false);
-        sink.stop().unwrap();
-        sink.start().unwrap();
-        let (failed, _sink) = write_until_failed(sink, 300);
-        assert!(!failed);
-        assert_eq!(rates.locked().len(), 3);
-        assert!(lines.locked()[2].heard.load(Ordering::Relaxed));
-    }
-
-    /// Unwedged before the speakers opened again were given up on: they play, and
-    /// nothing fails.
-    #[cfg(feature = "e2e")]
-    #[test]
-    fn speakers_unwedged_in_time_carry_on() {
-        let faults = faults();
-        let (mut sink, rates, lines) = faulty(faults, true, Duration::from_millis(300));
-        sink.start().unwrap();
-        faults.wedge(true);
-        // The first take nothing: given up on, and others opened in their place.
-        while rates.locked().len() < 2 {
-            let (result, back) = write(sink);
-            assert!(result.is_ok());
-            sink = back;
-        }
-        faults.wedge(false);
-        let (failed, _sink) = write_until_failed(sink, 300);
-        assert!(!failed);
-        assert_eq!(rates.locked().len(), 2);
-        assert!(lines.locked()[1].heard.load(Ordering::Relaxed));
-    }
-
-    /// A wedged device is given silence and the queue is left as it is; unwedged, the
-    /// queue is played.
-    #[cfg(feature = "e2e")]
-    #[test]
-    fn a_wedged_device_takes_nothing_from_the_queue() {
-        let faults = faults();
-        let (hooks, fed) = (fault::Hooks::of(faults), fed());
-        fed.queue.locked().extend([0.5; 8]);
-        let mut pace = hooks.pace(48_000);
+        let hooks = fault::Hooks::of(faults);
         faults.wedge(true);
         let mut out = [0.25f32; 4];
         assert!(held(hooks, &mut out));
-        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut Vec::new());
-        assert_eq!((out, fed.queue.locked().len(), fed.heard.load(Ordering::Relaxed)), ([0.0; 4], 8, false));
+        assert_eq!(out, [0.0; 4]);
         faults.wedge(false);
+        let mut out = [0.25f32; 4];
         assert!(!held(hooks, &mut out));
-        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut Vec::new());
-        assert_eq!((out, fed.queue.locked().len(), fed.heard.load(Ordering::Relaxed)), ([0.5; 4], 4, true));
+        assert_eq!(out, [0.25; 4]);
     }
 
     /// A song fed at the pretended rate plays at its own speed on the real device: a
@@ -2689,73 +2088,6 @@ mod tests {
         let mut queue: VecDeque<f32> = [0.1, 0.2, 0.3, 0.4].into();
         let mut same = fault::Pace::new(48_000, 48_000);
         assert_eq!((same.frame(&mut queue), same.frame(&mut queue), same.frame(&mut queue)), ((0.1, 0.2), (0.3, 0.4), (0.0, 0.0)));
-    }
-
-    /// What Spotify's speakers play is given to the visualiser as `Output` gives its
-    /// own: each frame in mono, also in a silent run; and nothing once the queue is
-    /// empty.
-    #[test]
-    fn spotifys_sound_is_given_to_the_visualiser() {
-        let (fed, hooks) = (fed(), fault::Hooks::now());
-        let mut pace = hooks.pace(48_000);
-        fed.queue.locked().extend([0.2, 0.4, -0.5, 0.1]);
-        let (mut out, mut heard) = ([1.0f32; 8], Vec::new());
-        play(&fed, &mut pace, hooks, &mut out, 2, true, &mut heard);
-        assert_eq!(out, [0.0; 8]);
-        assert_eq!(heard.len(), 2, "{heard:?}");
-        assert!((heard[0] - 0.3).abs() < 1e-6 && (heard[1] + 0.2).abs() < 1e-6, "{heard:?}");
-        // Nothing queued: nothing said.
-        heard.clear();
-        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut heard);
-        assert!(heard.is_empty());
-    }
-
-    /// What was played reaches the visualiser's tap as Spotify's, at the device's rate,
-    /// and is taken from `heard`; with nothing played the tap is left as it was.
-    #[test]
-    fn what_was_played_is_handed_to_the_tap_and_cleared() {
-        let mut tap = crate::viz::Tap::new();
-        let now = Instant::now();
-        let mut heard = vec![0.25f32; 16];
-        hand(&mut tap, crate::viz::Source::Spotify, &mut heard, 44_100.0, now);
-        assert!(heard.is_empty());
-        assert_eq!(tap.fresh_at(now), Some((vec![0.25; 16], 44_100.0)));
-        assert_eq!(tap.from(), Some(crate::viz::Source::Spotify));
-        hand(&mut tap, crate::viz::Source::Output, &mut heard, 48_000.0, now + Duration::from_secs(1));
-        assert_eq!(tap.from(), Some(crate::viz::Source::Spotify));
-    }
-
-    /// After the default device changes mid-song, the visualiser is fed by the speakers
-    /// opened in its place, at their rate, and the ones before are let go of (with them
-    /// their stream, so nothing of noobify's stays open on the old device).
-    #[cfg(feature = "e2e")]
-    #[test]
-    fn after_a_switch_the_visualiser_is_fed_by_the_new_speakers_alone() {
-        let faults = faults();
-        let (mut sink, rates, lines) = faulty(faults, false, Duration::from_secs(60));
-        sink.start().unwrap();
-        let (mut tap, mut heard, mut out) = (crate::viz::Tap::new(), Vec::new(), [0.0f32; 64]);
-        let begun = Instant::now();
-        let mut device = |n: usize, rate: u32, at: Instant, tap: &mut crate::viz::Tap| {
-            let (fed, hooks) = (lines.locked()[n].clone(), fault::Hooks::of(faults));
-            play(&fed, &mut hooks.pace(rate), hooks, &mut out, 2, false, &mut heard);
-            hand(tap, crate::viz::Source::Spotify, &mut heard, rate as f32, at)
-        };
-        let (result, sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(device(0, 48_000, begun, &mut tap), Some(crate::viz::Fed::Begun));
-        assert_eq!(tap.fresh_at(begun).map(|(_, rate)| rate), Some(48_000.0));
-        faults.switch(44_100);
-        let (result, _sink) = write(sink);
-        assert!(result.is_ok());
-        assert_eq!(*rates.locked(), [48_000, 44_100]);
-        // The old speakers are held by nothing but this test's own list of them.
-        assert_eq!(Arc::strong_count(&lines.locked()[0]), 1);
-        // The new ones feed the picture at once (no wait for the old to go stale), afresh.
-        let at = begun + Duration::from_millis(10);
-        assert_eq!(device(1, 44_100, at, &mut tap), Some(crate::viz::Fed::Begun));
-        let (sound, rate) = tap.fresh_at(at).unwrap();
-        assert_eq!((rate, sound.len()), (44_100.0, 32));
     }
 
     /// A test run is silent, unless it was told to be heard; a run that is no test

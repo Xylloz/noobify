@@ -64,9 +64,8 @@
 //! For the speakers going wrong, pretended (see `output::fault`; no device of the PC's
 //! is touched): `device-switch 48000|44100|16000|own` (the default device changed, to
 //! one running at that rate, or at the real one's own) and `device-wedge on|off` (the
-//! speakers take no sound). Speakers opened are said as `speakers opened output|spotify
-//! <rate>`, and Spotify's given up on as `speakers gave-up spotify`; `status` says what
-//! is pretended, in `device_rate` and `device_wedged`.
+//! speakers take no sound). Speakers opened are said as `speakers opened output
+//! <rate>`; `status` says what is pretended, in `device_rate` and `device_wedged`.
 //!
 //! For memory over playback (scripts/bench-ram.mjs): `stop` (nothing chosen any more,
 //! what played let go, and the test's music video too; said as `stopped`), so what is

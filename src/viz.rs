@@ -1,8 +1,8 @@
 //! Spectrum visualiser, in the spirit of `cava`: turns the sound noobify itself is
-//! playing into bars. Both of its ways out to the speakers hand it what they play
-//! (`tap`: songs decoded here from `output::Output`, Spotify's from
-//! `output::SpotifySink`), so nothing is opened on any sound device for it: it has no
-//! device to follow when the default one changes, and none to be left open on.
+//! playing into bars. Its way out to the speakers hands it what it plays (`tap`:
+//! songs decoded here, from `output::Output`), so nothing is opened on any sound device
+//! for it: it has no device to follow when the default one changes, and none to be
+//! left open on.
 
 use crate::Locked;
 use std::collections::VecDeque;
@@ -37,8 +37,6 @@ pub struct Viz {
 pub enum Source {
     /// Songs decoded here (`output::Output`).
     Output,
-    /// Spotify's (`output::SpotifySink`).
-    Spotify,
 }
 
 /// What became of a block handed to the tap.
@@ -90,12 +88,6 @@ impl Tap {
     /// The sound and its rate, if it was added to within `FRESH` of `now`.
     pub(crate) fn fresh_at(&self, now: Instant) -> Option<(Vec<f32>, f32)> {
         self.at.is_some_and(|at| now.saturating_duration_since(at) < FRESH).then(|| (self.samples.iter().copied().collect(), self.rate))
-    }
-
-    /// The source that fed last.
-    #[cfg(test)]
-    pub(crate) fn from(&self) -> Option<Source> {
-        self.from
     }
 
     /// The sound playing now and its rate (none: nothing of noobify's is sounding).
@@ -266,32 +258,13 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
-    /// While one output feeds the tap, the other's blocks are left out, so two never
-    /// feed it at once; once the first has said nothing for `FRESH`, the other takes
-    /// over, and nothing of the first's is left in what is drawn.
-    #[test]
-    fn one_output_feeds_the_tap_at_a_time() {
-        let (mut tap, t) = (Tap::new(), Instant::now());
-        assert_eq!(tap.feed(Source::Output, &[0.5; 100], 48000.0, t), Fed::Begun);
-        assert_eq!(tap.feed(Source::Output, &[0.5; 100], 48000.0, t + MS * 10), Fed::Added);
-        assert_eq!(tap.feed(Source::Spotify, &[0.9; 100], 48000.0, t + MS * 20), Fed::LeftOut);
-        assert_eq!(tap.feed(Source::Spotify, &[0.9; 100], 48000.0, t + MS * 259), Fed::LeftOut);
-        assert_eq!(tap.fresh_at(t + MS * 259), Some((vec![0.5; 200], 48000.0)));
-        // (Being left out did not keep the first one's sound fresh.)
-        assert_eq!(tap.fresh_at(t + MS * 260), None);
-        assert_eq!(tap.feed(Source::Spotify, &[0.9; 100], 48000.0, t + MS * 260), Fed::Begun);
-        assert_eq!(tap.fresh_at(t + MS * 260), Some((vec![0.9; 100], 48000.0)));
-        assert_eq!(tap.from(), Some(Source::Spotify));
-        assert_eq!(tap.feed(Source::Output, &[0.5; 100], 48000.0, t + MS * 300), Fed::LeftOut);
-    }
-
     /// Speakers opened at another rate (the default device changed) begin the tap
     /// afresh at once: sound at two rates is never analysed as one.
     #[test]
     fn another_rate_begins_the_tap_afresh() {
         let (mut tap, t) = (Tap::new(), Instant::now());
-        tap.feed(Source::Spotify, &[0.5; 300], 48000.0, t);
-        assert_eq!(tap.feed(Source::Spotify, &[0.1; 50], 44100.0, t + MS), Fed::Begun);
+        tap.feed(Source::Output, &[0.5; 300], 48000.0, t);
+        assert_eq!(tap.feed(Source::Output, &[0.1; 50], 44100.0, t + MS), Fed::Begun);
         assert_eq!(tap.fresh_at(t + MS), Some((vec![0.1; 50], 44100.0)));
     }
 

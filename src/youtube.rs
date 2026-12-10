@@ -3943,18 +3943,11 @@ pub fn export(track: &Track, kind: u8, folder: &std::path::Path, named: Option<&
 
 /// Starts fetching a song's audio into the bank, so it is on its way (or there) by the
 /// time the user has said where to save it.
-/// Not for a song Spotify streams to this account: its sound never comes from YouTube,
-/// so fetching it only spent YouTube's patience (and this PC's) on nothing. (Saving
-/// one as a file is the listener's own ask: `fetch_for_saving`.)
 pub fn fetch_ahead(track: &Track) {
-    if crate::player::spotify_streams(track) {
-        return;
-    }
     fetch_for_saving(track);
 }
 
-/// `fetch_ahead`, for a song the listener asked to save as a file: fetched whatever
-/// plays it here.
+/// `fetch_ahead`, for a song the listener asked to save as a file.
 pub fn fetch_for_saving(track: &Track) {
     if refused() && !is_sound(&track.uri) {
         return;
@@ -3993,22 +3986,12 @@ pub fn matched_soundcloud(query: &str, secs: u32) -> bool {
     [Mark::Explicit, Mark::Clean, Mark::Unknown].into_iter().any(|mark| kept_only::<Vec<String>>(&match_name(query, secs, mark)).is_some_and(|ids| ids.iter().any(|id| is_sound(id))))
 }
 
-/// How many of these songs `ensure_for` was asked for (a download begun, or joined),
-/// for the e2e stress test's asserts.
-#[cfg(feature = "e2e")]
-pub fn ensured_of(tracks: &[Track]) -> usize {
-    let asked: std::collections::HashSet<String> = ENSURED.lock().unwrap().iter().cloned().collect();
-    tracks.iter().filter_map(|t| source_for(t, true)).filter(|s| asked.contains(&key_of(s))).count()
-}
-
 /// Gets ready for the songs most likely to be played from a page just opened (its
 /// first few, in order): the first one's audio starts arriving, and for the next few
 /// records the upload to play is worked out, so that a click on any of them has less
 /// left to wait for. One download and a handful of quick searches per page.
-/// Songs Spotify streams to this account are left out: their sound never comes from
-/// YouTube.
 pub fn warm(tracks: &[Track]) {
-    let tracks: Vec<Track> = tracks.iter().take(5).filter(|t| !crate::player::spotify_streams(t)).cloned().collect();
+    let tracks: Vec<Track> = tracks.iter().take(5).cloned().collect();
     if tracks.is_empty() {
         return;
     }
@@ -8961,37 +8944,18 @@ mod coldstart_tests {
         ENSURED.lock().unwrap().iter().filter(|k| *k == key).count()
     }
 
-    /// A song Spotify streams to this account never takes its audio from YouTube, so a
-    /// row hovered over (`fetch_ahead`) or a page opened (`warm`) asks YouTube nothing
-    /// for it: no `ensure`, so no download and no `audio` ask. (On the old code both
-    /// went to `ensure` for every song, Premium or not.) Saving one as a file still
-    /// fetches it: the listener asked for that.
+    /// A Spotify song takes its audio from the bank or YouTube, so a row hovered over
+    /// (`fetch_ahead`) fetches it ahead, whoever is signed in; saving one as a file
+    /// fetches it too.
     #[test]
-    fn songs_spotify_streams_are_never_fetched_from_youtube_ahead() {
-        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    fn spotify_songs_are_fetched_ahead() {
         // (Saving is turned away while YouTube refuses: the gates are this test's.)
         let _gates = crate::limits::tests::lock();
         crate::limits::tests::open(&crate::limits::YOUTUBE);
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::player::spotify_streams_for_tests(false);
-            }
-        }
-        let _reset = Reset;
         let (track, key) = banked_spotify_song("0c0ld5tart0premium0ahead");
-        crate::player::spotify_streams_for_tests(true);
-        assert!(crate::player::spotify_streams(&track));
         fetch_ahead(&track);
-        warm(std::slice::from_ref(&track));
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(ensured(&key), 0, "fetched from YouTube a song Spotify streams");
-        // Saving it as a file: the listener's own ask.
+        assert_eq!(ensured(&key), 1, "a Spotify song not fetched ahead");
         fetch_for_saving(&track);
-        assert_eq!(ensured(&key), 1);
-        // Not streamed (signed out, free): still fetched ahead as before.
-        crate::player::spotify_streams_for_tests(false);
-        fetch_ahead(&track);
         assert_eq!(ensured(&key), 2);
     }
 

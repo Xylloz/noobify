@@ -110,11 +110,10 @@ pub struct Found {
     pub unsure: bool,
 }
 
-/// Whether the upload a song will be heard from is known yet (always, for Spotify
-/// Premium streams, a song that is itself the upload, from SoundCloud or on this PC).
+/// Whether the upload a song will be heard from is known yet (always, for a song that
+/// is itself the upload, from SoundCloud or on this PC).
 pub fn upload_known(t: &Track) -> bool {
-    crate::player::spotify_streams(t)
-        || t.uri.starts_with("youtube:")
+    t.uri.starts_with("youtube:")
         || crate::youtube::is_track(&t.uri)
         || crate::youtube::matched_id(t).is_some()
 }
@@ -142,14 +141,10 @@ pub fn fetch_on_video(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> 
     found
 }
 
-/// The YouTube upload a song is heard from and how long that is (seconds): none for
-/// Spotify Premium streams (which play Spotify's own record directly), itself for a
-/// video, and for a song matched to one its match, waited for a while since a song
+/// The YouTube upload a song is heard from and how long that is (seconds): itself for
+/// a video, and for a song matched to one its match, waited for a while since a song
 /// that has just started may still be looking for it.
 fn heard_from(t: &Track) -> (Option<String>, Option<f64>) {
-    if crate::player::spotify_streams(t) {
-        return (None, None);
-    }
     if let Some(id) = t.uri.strip_prefix("youtube:") {
         return ((id.len() == 11).then(|| id.to_owned()), None);
     }
@@ -277,7 +272,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
         };
         (upload, own.join().ok().flatten())
     });
-    *known = upload.is_some() || crate::player::spotify_streams(t) || (crate::youtube::is_track(&t.uri) && !t.uri.starts_with("youtube:"));
+    *known = upload.is_some() || (crate::youtube::is_track(&t.uri) && !t.uri.starts_with("youtube:"));
     // How long what is heard runs: times written for a record of another length are
     // not this audio's.
     let clock = heard_secs.unwrap_or(secs);
@@ -517,14 +512,11 @@ fn note_offset(all: &mut Vec<(String, i32)>, key: String, ms: i32) {
 }
 
 /// The audio a song is heard from, as its lyrics offset goes by: the music video whose
-/// own sound plays (`voiced`), Spotify's, or the upload it is matched to ("-" when
-/// none is known).
+/// own sound plays (`voiced`), or the upload it is matched to ("-" when none is
+/// known).
 pub fn audio_heard(t: &Track, voiced: Option<&str>) -> String {
     if let Some(id) = voiced {
         return id.to_owned();
-    }
-    if t.uri.starts_with("spotify:track:") && crate::player::spotify_streams(t) {
-        return "spotify".into();
     }
     if let Some(id) = t.uri.strip_prefix("youtube:") {
         return id.to_owned();
@@ -716,42 +708,4 @@ mod tests {
         assert!(heard.is_empty(), "stale word timings survived failed align: {heard:?}");
     }
 
-    /// Under Spotify Premium (`spotify_streams == true`), `upload_known` is immediately
-    /// `true`, `heard_from` immediately returns `(None, None)` without waiting 10 s for
-    /// a YouTube match, and `fetch_heard` keeps Spotify's timed LRC intact with
-    /// `timed_to_upload == true`.
-    #[test]
-    fn spotify_premium_returns_immediately_and_keeps_spotify_lrc() {
-        let _turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                crate::player::spotify_streams_for_tests(false);
-            }
-        }
-        let _reset = Reset;
-        crate::player::spotify_streams_for_tests(true);
-
-        let track = Track {
-            uri: "spotify:track:premium_fast_test".into(),
-            name: "Windowlicker".into(),
-            artists: "Aphex Twin".into(),
-            duration_ms: 210_000,
-            ..Default::default()
-        };
-        assert!(super::upload_known(&track));
-        let start = std::time::Instant::now();
-        assert_eq!(super::heard_from(&track), (None, None));
-        assert!(start.elapsed() < std::time::Duration::from_millis(500), "heard_from stalled for {:?}", start.elapsed());
-
-        let lrc: Vec<Line> = vec![
-            (Some(12_000), "first line".into()),
-            (Some(24_000), "second line".into()),
-        ];
-        let found = super::fetch_heard(&track, &|_| Some(lrc.clone()));
-        assert_eq!(found.lines, lrc);
-        assert!(found.timed_to_upload);
-        assert!(found.heard.is_empty());
-        assert!(!found.unsure);
-    }
 }

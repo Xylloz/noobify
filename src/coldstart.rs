@@ -8,9 +8,8 @@
 //! lookup (150 ms, 10% answered 429), librespot's allowance of asks shared by the
 //! lookups and the music (300 at once, 10 more a second, the rest turned away at once:
 //! `player::Bucket`), the song's own metadata asks (a probe every 250 ms), Spotify
-//! slow to connect (3 s, and then failing: `player::CONNECT_HANGS`), the session going
-//! invalid mid-import (connecting again), and what Spotify says of a refused song
-//! (`player::PROBE_SAYS`). Real: the pace lookups go at and their hold while a song
+//! slow to connect (3 s, and then failing: `player::CONNECT_HANGS`), and the session
+//! going invalid mid-import (connecting again). Real: the pace lookups go at and their hold while a song
 //! gets ready (`player::lookup_turn`), the player's two lanes and its connecting, the
 //! songs clicked (the test's own, see `e2e::song`), YouTube's `warm` and `fetch_ahead`,
 //! the background downloads' places (`jobs::background_slot`), and the 500 covers
@@ -20,8 +19,7 @@
 //! rested on: `fetch_ahead` of its song), `search <words>` (a search of the library,
 //! then `warm` of what it found, as the search page does), `searchplay <words>` (the
 //! first song of the test's own among what a search found, clicked: its list played
-//! from it), `stressrefuse <n>` (Spotify's player refuses `n` songs while its allowance
-//! is spent), `stressreport` (said back as `stress {json}`).
+//! from it), `stressreport` (said back as `stress {json}`).
 
 use crate::api::Track;
 use crate::player::{self, Bucket, PlayerHandle};
@@ -170,12 +168,8 @@ fn start(player: &PlayerHandle, rest: &str) -> Result<(), String> {
     let run = Arc::new(Run { began: Some(Instant::now()), total, least_left: AtomicU64::new(u64::MAX), ..Default::default() });
     *RUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(run.clone());
     *LIBRARY.lock().unwrap_or_else(|e| e.into_inner()) = all;
-    // A Premium account streaming the old way (`legacy_spotify_stream`, which goes on
-    // with it), as far as YouTube's fetching ahead goes; Spotify slow to
-    // connect; and what it says of refused songs (see `stressrefuse`).
-    player::pretend_premium(true);
+    // Spotify slow to connect.
     *player::CONNECT_HANGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Duration::from_millis(CONNECT_MS));
-    *player::PROBE_SAYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused_for_a_while);
     // Reads through the session as the sidebar and pages begin.
     flood(&run, player, 200);
     // The import: the liked songs in chunks of 100 as the Liked Songs page asks, and
@@ -249,15 +243,6 @@ fn start(player: &PlayerHandle, rest: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What Spotify says of a song asked for again while its allowance is spent (or just
-/// after): for a while only, and the account's kind not said yet (`ProductInfo` 3 s
-/// late, past the player's 2 s wait for it).
-fn refused_for_a_while(_song: &str) -> (Option<bool>, player::Probe) {
-    let spent = run().is_some_and(|run| !take(&run));
-    let said = if spent { "resource_exhausted: rate limited" } else { "HTTP 429 Too Many Requests" };
-    (None, player::Probe::Transient(said.to_owned()))
-}
-
 fn search(words: &str) -> (Vec<Track>, u32) {
     let began = Instant::now();
     // (As Spotify's search answers: a moment, then the songs that match.)
@@ -294,13 +279,12 @@ fn spread(mut v: Vec<u32>) -> serde_json::Value {
 fn report() -> serde_json::Value {
     let Some(run) = run() else { return serde_json::json!({ "error": "not started" }) };
     let dispatch = player::take_dispatch();
-    let kinds = ["LoadCurrent", "Play", "Pause", "Overdue", "Seek", "Yt", "Connected", "Refused"];
+    let kinds = ["LoadCurrent", "Play", "Pause", "Overdue", "Seek", "Yt", "Connected"];
     let mut by_kind = serde_json::Map::new();
     for kind in kinds {
         by_kind.insert(kind.into(), spread(dispatch.iter().filter(|(k, _)| *k == kind).map(|(_, us)| *us / 1000).collect()));
     }
     let fg_us: Vec<u32> = dispatch.iter().filter(|(k, _)| ["LoadCurrent", "Play", "Pause", "Overdue", "Seek"].contains(k)).map(|(_, us)| *us).collect();
-    let (passed_over, refused, retrying) = *player::REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
     let (bg_now, bg_peak_loading) = crate::jobs::background_counts();
     let least = run.least_left.load(Ordering::Relaxed);
     let least = if least == u64::MAX { player::SPOTIFY_BUCKET } else { least as f64 / 1000.0 };
@@ -325,13 +309,9 @@ fn report() -> serde_json::Value {
         "hovers": run.hovers.load(Ordering::Relaxed),
         "dispatch_ms": by_kind,
         "foreground_dispatch_us": spread(fg_us),
-        "passed_over": passed_over,
-        "refused": refused,
-        "retrying": retrying,
         "background_downloads_now": bg_now,
         "background_peak_while_loading": bg_peak_loading,
         "background_cap": crate::jobs::BACKGROUND_DOWNLOADS,
-        "streamed_ensures": crate::youtube::ensured_of(&LIBRARY.lock().unwrap_or_else(|e| e.into_inner())),
         "audio_asks": crate::youtube::asks_of(&["audio"], Duration::from_secs(3600)),
         "page_asks": crate::youtube::asks_of(&["page"], Duration::from_secs(3600)),
         "pace": format!("{:?}", crate::youtube::pace()),
@@ -377,14 +357,6 @@ pub fn line(what: &str, rest: &str, player: &PlayerHandle) -> Option<Result<(), 
                 None => Err(format!("nothing of the test's found for {rest}")),
             }
         }
-        "stressrefuse" => {
-            let n: usize = rest.trim().parse().unwrap_or(1);
-            let songs: Vec<String> = LIBRARY.lock().unwrap_or_else(|e| e.into_inner()).iter().take(n).map(|t| t.uri.clone()).collect();
-            for song in songs {
-                player.e2e_unavailable(song);
-            }
-            Ok(())
-        }
         "stressreport" => {
             crate::e2e::said(&format!("stress {}", report()));
             Ok(())
@@ -394,8 +366,6 @@ pub fn line(what: &str, rest: &str, player: &PlayerHandle) -> Option<Result<(), 
                 run.done.store(true, Ordering::Relaxed);
             }
             *player::CONNECT_HANGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            *player::PROBE_SAYS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            player::pretend_premium(false);
             Ok(())
         }
         _ => return None,

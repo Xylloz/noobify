@@ -163,19 +163,15 @@ try {
   say("search out of my mind");
   clicks.push(await click("searchplay out of my mind", "youtube:e2eA"));
 
-  // Past the session going invalid (20 s in), then Spotify's player refusing songs
-  // while its allowance is spent and the account's kind isn't said yet: while a song
-  // is still getting ready (a refusal of a song no longer waiting to start says
-  // nothing), which then plays.
+  // Past the session going invalid (20 s in), a song picked while lookups go on, which
+  // then plays.
   await saw(/stress session invalidated/, Math.max(1000, 40_000 - (Date.now() - began)), { from: 0, fail: false });
   await sleep(Math.max(0, 35_000 - (Date.now() - began)));
   say("fetch 4000");
   const slow = lines().length;
   say("pick youtube:e2eC Take On Me");
   await saw(/picked youtube:e2eC/, 20_000, { from: slow });
-  await sleep(300);
-  say("stressrefuse 5");
-  await sleep(1500);
+  await sleep(1800);
   say("fetch 1200");
   await saw(/plays youtube:e2eC/, LIMIT_MS, { from: slow });
   const from = lines().length;
@@ -191,12 +187,7 @@ try {
   check(fg.n > 0 && fg.p99 < 100_000, "foreground commands dispatched in under 100 ms (p99)", `n ${fg.n}, p50 ${fg.p50} µs, p95 ${fg.p95} µs, p99 ${fg.p99} µs, max ${fg.max} µs`);
   for (const c of clicks) check(c.how !== "neither" && c.ms <= LIMIT_MS, `click on ${c.uri} plays or says why inside the limit`, `${c.how} in ${c.ms} ms`);
   check(presses.every((p) => p.ok), "every pause and play press took", `slowest ${Math.max(...presses.map((p) => p.ms))} ms`);
-  check(report.passed_over === 0, "no Premium song passed over under the allowance and 429 storms", `${report.passed_over}`);
-  check(report.refused === false, "the account never taken as refused", `${report.refused}`);
-  check(report.retrying >= 1, "refused songs are tried on Spotify again", `${report.retrying} retrying`);
   check(report.pace === "Calm", "YouTube's pace stays calm", report.pace);
-  check(report.streamed_ensures === 0, "no YouTube download begun for a song Spotify streams (hovers, searches warmed)", `${report.streamed_ensures}`);
-  check(report.audio_asks === 0, "no YouTube audio asked for", `${report.audio_asks}`);
   check(report.background_peak_while_loading <= report.background_cap, "background downloads within their cap while a song loads", `peak ${report.background_peak_while_loading} of ${report.background_cap}`);
   check(report.probes > 0 && report.probes_turned_away === 0, "the music's own asks of Spotify never turned away (no resource_exhausted)", `${report.probes} probes`);
   check(report.bucket_reserve_pct >= report.bucket_reserve_floor_pct, `at least ${report.bucket_reserve_floor_pct}% of Spotify's allowance always left for the music`, `fewest left ${report.bucket_least_left} (${report.bucket_reserve_pct}%)`);

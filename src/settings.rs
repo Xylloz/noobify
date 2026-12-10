@@ -601,10 +601,11 @@ pub(crate) enum Row {
     Feedback,
     AudioDelay,
     VizUnfocused,
+    NowLayout,
+    PinTrackInfo,
     Experimental,
     Older,
     OwnSpotify,
-    LegacySpotifyStream,
     Discogs,
     AppData,
 }
@@ -681,10 +682,11 @@ static ROWS: [Entry; 55] = [
     e(Row::Feedback, Tab::Updates, "Send feedback", "Report a bug, request a feature or share feedback. Straight to the developer, zero tracking.", "bug report issue problem feature request idea suggestion contact developer help support"),
     adv(Row::AudioDelay, "Audio delay", "Lyrics or video ahead of the sound (Bluetooth, a mixer)? Slide right.", "latency sync offset lag headphones"),
     adv(Row::VizUnfocused, "Pause visualizers when unfocused", "Rests them while another window is focused. Saves a percent or two.", "visualiser background performance cpu"),
+    adv(Row::NowLayout, "Now Playing layout (preview)", "A: as it is. B: Track info pill, wider video. C: pill, narrow lyrics rail.", "now playing layout video lyrics rail pill track info preview bpm key samples"),
+    adv(Row::PinTrackInfo, "Pin track info", "With layout B or C: tempo, key and samples stay under the title.", "bpm key samples sampled tempo pill now playing"),
     adv(Row::Experimental, "Experimental updates", "Early versions with new features; they can have bugs.", "beta preview prerelease channel stable"),
     adv(Row::Older, "Older versions", "Go back to an earlier noobify. Your library and settings are kept.", "rollback downgrade previous install"),
     adv(Row::OwnSpotify, "Own Spotify app", "Leave empty, or your own Spotify app's Client ID.", "developer api redirect uri"),
-    adv(Row::LegacySpotifyStream, "Legacy Spotify streaming (deprecated)", "Stream Spotify Premium via librespot (removing soon). Off unlocks Crossfade, Auto (DJ), Flow and cache.", "librespot spotify premium playback youtube deprecated old legacy stream direct"),
     adv(Row::Discogs, "Discogs token", "Free from discogs.com/settings/developers. Makes digging faster.", "api records dig"),
     adv(Row::AppData, "App data folder", "Your settings, history and song cache.", "files appdata config noobify's open"),
 ];
@@ -733,15 +735,15 @@ struct Has {
     older: bool,
 }
 
-/// Whether a row has anything to show: plays from other Spotify devices and streaming
-/// from Spotify itself only with Spotify connected, the wallpaper's row only on a theme that shows it, and so on.
+/// Whether a row has anything to show: plays from other Spotify devices only with
+/// Spotify connected, the wallpaper's row only on a theme that shows it, and so on.
 fn present(row: Row, has: &Has) -> bool {
     match row {
         Row::Wallpaper => has.wallpaper,
         Row::Hidden => has.hidden,
         Row::Showcase => has.sharing,
         Row::StatsFields => has.sharing || has.widget,
-        Row::SpotifyDevices | Row::LegacySpotifyStream => has.spotify,
+        Row::SpotifyDevices => has.spotify,
         Row::Discord => has.discord,
         Row::DiscordWidget => has.discord_widget,
         Row::UpdateAuto => has.update_auto,
@@ -2835,6 +2837,25 @@ impl App {
                 config::update(|c| c.calm = on);
             }
         }
+        if f.shows(Row::NowLayout) {
+            let e = entry(Row::NowLayout);
+            row(ui, e.title, e.about, |ui| {
+                if let Some(n) = segmented(ui, &["A", "B", "C"], cfg.now_layout.min(2) as usize) {
+                    crate::views::NowVariant::set(n as u8);
+                    config::update(|c| c.now_layout = n as u8);
+                }
+            });
+        }
+        if f.shows(Row::PinTrackInfo) {
+            let e = entry(Row::PinTrackInfo);
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, cfg.pin_track_info) {
+                    let on = !cfg.pin_track_info;
+                    crate::views::set_info_pinned(on);
+                    config::update(|c| c.pin_track_info = on);
+                }
+            });
+        }
         if f.shows(Row::Experimental) {
             let about = experimental_about(update::experimental(update::CURRENT), update::past_floor());
             row(ui, entry(Row::Experimental).title, &about, |ui| {
@@ -2865,16 +2886,6 @@ impl App {
             if let Some(why) = self.settings.own_app {
                 ui.label(RichText::new(why).size(11.5).color(p.accent));
             }
-        }
-        if f.shows(Row::LegacySpotifyStream) {
-            let e = entry(Row::LegacySpotifyStream);
-            row(ui, e.title, e.about, |ui| {
-                if switch(ui, cfg.legacy_spotify_stream) {
-                    let next = !cfg.legacy_spotify_stream;
-                    crate::player::set_legacy_spotify_stream(next);
-                    config::update(|c| c.legacy_spotify_stream = next);
-                }
-            });
         }
         if f.shows(Row::Discogs) {
             let e = entry(Row::Discogs);
@@ -3193,24 +3204,8 @@ mod tests {
         assert_eq!(on(Row::Reactions), (Tab::Connections, false));
         assert_eq!(on(Row::LastFm), (Tab::Connections, false));
         assert_eq!(on(Row::MediaKeys), (Tab::Shortcuts, false));
-        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::Experimental, Row::Older, Row::OwnSpotify, Row::LegacySpotifyStream, Row::Discogs, Row::AppData] {
+        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::NowLayout, Row::PinTrackInfo, Row::Experimental, Row::Older, Row::OwnSpotify, Row::Discogs, Row::AppData] {
             assert_eq!(on(deep), (Tab::Updates, true));
-        }
-    }
-
-    /// Streaming from Spotify itself is under Advanced, there only with Spotify connected,
-    /// and found by what it is called and what it is made of.
-    #[test]
-    fn legacy_spotify_streaming_is_in_advanced_only_with_spotify_and_found_by_its_words() {
-        let row = Row::LegacySpotifyStream;
-        assert_eq!((entry(row).tab, entry(row).advanced), (Tab::Updates, true));
-        assert!(present(row, &Has { spotify: true, ..Default::default() }));
-        let without = Has { spotify: false, ..all() };
-        assert!(!present(row, &without));
-        for query in ["librespot", "legacy", "deprecated", "spotify stream"] {
-            assert!(matching(query).contains(&row), "{query:?} doesn't find it: {:?}", matching(query));
-            assert!(Filter::new(query, &all()).shows(row), "{query:?}");
-            assert!(!Filter::new(query, &without).shows(row), "{query:?} shows it without Spotify");
         }
     }
 

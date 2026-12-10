@@ -1042,19 +1042,6 @@ impl App {
     /// other sound's clock. Asked once for each change, while the song plays.
     fn revoice(&mut self, player: &crate::player::PlayerHandle, t: &Track, picture: &crate::video::Picture, choice: crate::video::Choice, voiced: bool, pos: u32, playing: bool) {
         let want = self.video_on && !crate::youtube::refused() && crate::video::plays_own_sound(t, picture, choice);
-        // A song Spotify streams, its video watched with the record's sound: the copy
-        // the video was lined up with takes over from the stream, from the same place
-        // in the song, once the picture has shown a moment (see
-        // `video::copy_under_picture`). The song plays on with it to its end.
-        if self.video_on && !want && !voiced && crate::video::copy_under_picture(t) && !player.state.locked().copied() {
-            let rendered = self.video.as_ref().is_some_and(|(id, video, shown)| *id == picture.id && shown.is_some() && !video.failed());
-            let asking = (t.uri.clone(), false);
-            if playing && rendered && self.gate_in.dwell_met && self.revoicing.as_ref() != Some(&asking) {
-                self.revoicing = Some(asking);
-                player.revoice(&t.uri, false, pos);
-            }
-            return;
-        }
         if want == voiced {
             // Taken back before it was made (the Video switch flipped back, say): it
             // isn't made after all.
@@ -5267,20 +5254,32 @@ impl App {
         let facts = self.facts.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, f)| f);
         let tempo = facts.and_then(|f| f.tempo.clone()).flatten();
         let (uses, used_by) = facts.and_then(|f| f.samples.clone()).unwrap_or_default();
+        // The layout picked (a preview, see `NowVariant`): with the pill, tempo, key and
+        // samples are behind "Track info" by the switches rather than under the title.
+        let variant = NowVariant::now();
+        let in_pill = variant != NowVariant::Stacked && !info_pinned();
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
         // The cover and the words under it come first: in a short window it gives way
         // to them, and is left out when too little is left (see `now_viz_fit`).
         // Beside the lyrics the video takes the share of the width it was dragged to.
         // Theater gives it more: the share dragged to, and a fifth more of the width.
-        let bump = if theater { 0.2 } else { 0.0 };
+        // (The pill's layout gives it 15 points more; the rail's, all the lyrics' rail
+        // leaves: see `rail_share`.)
+        let bump = match variant {
+            _ if theater => 0.2,
+            NowVariant::Stacked => 0.0,
+            NowVariant::Pill => 0.15,
+            NowVariant::Rail => rail_share(full.width(), self.video_share) - self.video_share,
+        };
         let share = (self.video_share + bump).clamp(0.3, 0.8);
+        let measure = if variant == NowVariant::Rail && wide { NOW_RAIL_MOST } else { NOW_LYRICS_MOST };
         let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF {
             0.0
         } else {
-            let fact_lines = !has_words as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
+            let fact_lines = !has_words as usize + (!in_pill && !uses.is_empty()) as usize + (!in_pill && !used_by.is_empty()) as usize;
             let stacked = has_words && full.width() < 620.0;
             // (The tallest the picture could be with no visualiser at all.)
-            let most = if stacked { 0.0 } else { now_layout(Rect::from_min_max(full.min + vec2(0.0, NOW_SWITCHES), full.max), wide, has_words, false, share, fact_lines).art.height() };
+            let most = if stacked { 0.0 } else { now_layout_in(Rect::from_min_max(full.min + vec2(0.0, NOW_SWITCHES), full.max), wide, has_words, false, share, fact_lines, measure).art.height() };
             now_viz_fit(full.height(), has_words, now_art_least(wide, has_words, stacked), now_text_h(false, fact_lines), most)
         };
         let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { NOW_VIZ_GAP } else { 0.0 }));
@@ -5293,12 +5292,12 @@ impl App {
         // the album and the tempo each get their own line there from the first frame, not
         // only once the tempo is known (the album sat to the left until then).
         let own_line = !has_words;
-        let fact_lines = own_line as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
+        let fact_lines = own_line as usize + (!in_pill && !uses.is_empty()) as usize + (!in_pill && !used_by.is_empty()) as usize;
         // Right-click the picture or the title for everything that can be done with it.
         let liked = self.is_liked(&t.uri);
         let mut song_pick = None;
         // Where the picture, its words and the lyrics go (see `now_layout`).
-        let NowLayout { side, art, info, text, lyrics: words_area, stacked } = now_layout(top, wide, has_words, theater, share, fact_lines);
+        let NowLayout { side, art, info, text, lyrics: words_area, stacked } = now_layout_in(top, wide, has_words, theater, share, fact_lines, measure);
         // The switches always sit top right, in the room kept for them: the same place
         // in every layout, and while lyrics are being looked for.
         // (Never wider than the page: in a narrow one they stay inside its left edge.)
@@ -5357,7 +5356,6 @@ impl App {
                 choice,
                 revoicing,
                 can_pick_version: crate::youtube::can_pick(&t),
-                spotify_streams: crate::player::spotify_streams(&t),
             };
             let mut sync_act = None;
             egui::Popup::menu(&sync_btn)
@@ -5383,6 +5381,52 @@ impl App {
                     self.toast = Some((std::time::Instant::now(), "Refreshing lyrics\u{2026}".into()));
                 }
                 None => {}
+            }
+        }
+        if in_pill && !theater && (tempo.is_some() || !uses.is_empty() || !used_by.is_empty()) {
+            let pill = switch_response(&mut corner, "Track info", false, "Tempo, key and samples");
+            let mut look = None;
+            let mut pin = false;
+            let popup = egui::Popup::menu(&pill)
+                .align(egui::RectAlign::BOTTOM_END)
+                .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::TOP_END, egui::RectAlign::TOP_START])
+                .gap(6.0)
+                .frame(popover_frame())
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            // (`--info-open`: shown open, for a look at it.)
+            let popup = if crate::args::all().any(|a| a == "--info-open") { popup.open(true) } else { popup };
+            popup.show(|ui| {
+                ui.set_max_width(340.0);
+                if let Some((bpm, key)) = &tempo {
+                    ui.label(RichText::new(format!("{key}  ·  {bpm:.0} BPM")).size(12.5).color(p.accent2)).on_hover_text("Estimated by noobify from the audio");
+                }
+                for (label, list) in [("Samples", &uses), ("Sampled in", &used_by)] {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(label).size(11.5).color(p.dim));
+                    for (title, by) in list.iter().take(8) {
+                        let name = if by.is_empty() { title.clone() } else { format!("{title} — {by}") };
+                        let line = ui.add(Label::new(RichText::new(name).size(12.5)).truncate().sense(Sense::click()));
+                        if line.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("From MusicBrainz. Click to search for it.").clicked() {
+                            look = Some(format!("{by} {title}"));
+                        }
+                    }
+                    if list.len() > 8 {
+                        ui.label(RichText::new(format!("+{} more", list.len() - 8)).size(11.5).color(p.dim));
+                    }
+                }
+                ui.add_space(6.0);
+                pin = ui.add(Label::new(RichText::new("Pin under the title").size(11.5).color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("As before: tempo, key and samples under the title (also in Settings)").clicked();
+            });
+            if pin {
+                set_info_pinned(true);
+                config::update(|c| c.pin_track_info = true);
+            }
+            if let Some(q) = look {
+                self.search = q.clone();
+                self.open(&ctx, Nav::Search(q));
             }
         }
 
@@ -5517,7 +5561,7 @@ impl App {
         }
         let mut look_up = None;
         let tempo_label = |ui: &mut Ui| {
-            if let Some((bpm, key)) = &tempo {
+            if let Some((bpm, key)) = tempo.as_ref().filter(|_| !in_pill) {
                 ui.label(RichText::new(format!("{key}  ·  {bpm:.0} BPM")).size(12.0).color(p.accent2)).on_hover_text("Estimated by noobify from the audio");
             }
         };
@@ -5547,7 +5591,7 @@ impl App {
             tempo_label(&mut words_ui);
         }
         for (label, list) in [("Samples", &uses), ("Sampled in", &used_by)] {
-            if list.is_empty() || theater {
+            if list.is_empty() || theater || in_pill {
                 continue;
             }
             let names: Vec<String> = list.iter().take(3).map(|(title, by)| if by.is_empty() { title.clone() } else { format!("{title} — {by}") }).collect();
@@ -8243,7 +8287,13 @@ struct NowLayout {
 /// (`has_words`), in Theater or not, the video taking `share` of the width beside
 /// lyrics, and `fact_lines` more lines under the album. Only the page's geometry goes
 /// in: the font can't change any of it.
+#[cfg(test)]
 fn now_layout(top: Rect, wide: bool, has_words: bool, theater: bool, share: f32, fact_lines: usize) -> NowLayout {
+    now_layout_in(top, wide, has_words, theater, share, fact_lines, NOW_LYRICS_MOST)
+}
+
+/// `now_layout`, the lyrics beside the picture held to `measure` at the widest.
+fn now_layout_in(top: Rect, wide: bool, has_words: bool, theater: bool, share: f32, fact_lines: usize, measure: f32) -> NowLayout {
     // Narrow windows stack the cover above the lyrics instead of beside them.
     let stacked = has_words && top.width() < 620.0;
     let text_h = now_text_h(theater, fact_lines);
@@ -8288,9 +8338,9 @@ fn now_layout(top: Rect, wide: bool, has_words: bool, theater: bool, share: f32,
     // picture and lyrics together are centred in it, rather than lines lost at the left
     // of a column running to the far edge. (Not stacked, nor in Theater, where the
     // video fills the room.)
-    if has_words && !stacked && !theater && lyrics.width() > NOW_LYRICS_MOST {
-        let by = vec2((lyrics.width() - NOW_LYRICS_MOST) / 2.0, 0.0);
-        let lyrics = Rect::from_min_size(lyrics.min + by, vec2(NOW_LYRICS_MOST, lyrics.height()));
+    if has_words && !stacked && !theater && lyrics.width() > measure {
+        let by = vec2((lyrics.width() - measure) / 2.0, 0.0);
+        let lyrics = Rect::from_min_size(lyrics.min + by, vec2(measure, lyrics.height()));
         return NowLayout { side, art: art.translate(by), info: info.translate(by), text: text.translate(by), lyrics, stacked };
     }
     NowLayout { side, art, info, text, lyrics, stacked }
@@ -8300,6 +8350,88 @@ fn now_layout(top: Rect, wide: bool, has_words: bool, theater: bool, share: f32,
 /// some 60 letters. Wider than they are in the usual window (1280 by 800, at most 823
 /// points, with two lines of samples under the cover), so that one doesn't move.
 const NOW_LYRICS_MOST: f32 = 840.0;
+
+/// The narrowest and widest the lyrics' rail is beside a video in `NowVariant::Rail`.
+const NOW_RAIL_LEAST: f32 = 280.0;
+const NOW_RAIL_MOST: f32 = 360.0;
+/// The room between Now Playing's picture and its lyrics (see `now_layout`).
+const NOW_LYRICS_GAP: f32 = 40.0;
+
+/// Now Playing's layouts to pick from (Settings' "Now Playing layout", a preview).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NowVariant {
+    /// As it has always been: tempo, key and samples under the title, the video taking
+    /// the share of the width it was dragged to (half, at first).
+    Stacked,
+    /// Tempo, key and samples behind a "Track info" pill by the switches, and the
+    /// video 15 points of the width more.
+    Pill,
+    /// The pill, and the lyrics on a rail of their own measure (`rail_share`), the
+    /// video taking the rest.
+    Rail,
+}
+
+/// The layout picked, as `config::now_layout` (`u8::MAX`: not read yet).
+static NOW_VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+/// Whether tempo, key and samples are pinned under the title (`u8::MAX`: not read yet).
+static INFO_PINNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+impl NowVariant {
+    fn of(n: u8) -> Self {
+        match n {
+            1 => NowVariant::Pill,
+            2 => NowVariant::Rail,
+            _ => NowVariant::Stacked,
+        }
+    }
+
+    /// The layout picked: `--now-layout a|b|c` for a look at each, else Settings'.
+    pub(crate) fn now() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut n = NOW_VARIANT.load(Relaxed);
+        if n == u8::MAX {
+            n = match crate::args::all().skip_while(|a| a != "--now-layout").nth(1).as_deref() {
+                Some("a") => 0,
+                Some("b") => 1,
+                Some("c") => 2,
+                _ => config::load().now_layout,
+            };
+            NOW_VARIANT.store(n, Relaxed);
+        }
+        Self::of(n)
+    }
+
+    /// Picked in Settings.
+    pub(crate) fn set(n: u8) {
+        NOW_VARIANT.store(n.min(2), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether tempo, key and samples stay under the title in a layout with the pill:
+/// `--pin-info` for a look, else Settings' "Pin track info".
+pub(crate) fn info_pinned() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut on = INFO_PINNED.load(Relaxed);
+    if on == u8::MAX {
+        on = (crate::args::all().any(|a| a == "--pin-info") || config::load().pin_track_info) as u8;
+        INFO_PINNED.store(on, Relaxed);
+    }
+    on == 1
+}
+
+/// Pinned or not, in Settings or the pill.
+pub(crate) fn set_info_pinned(on: bool) {
+    INFO_PINNED.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The share of `width` a video takes beside the lyrics' rail (`NowVariant::Rail`):
+/// the rail a quarter of the width, 280 to 360 points, the rest the video's; `share`
+/// dragged from a half moves it as far as the rail lets it go either way.
+fn rail_share(width: f32, share: f32) -> f32 {
+    let of = |rail: f32| (width - NOW_LYRICS_GAP - rail) / width.max(1.0);
+    let fluid = (width * 0.25).clamp(NOW_RAIL_LEAST, NOW_RAIL_MOST);
+    (of(fluid) + share - 0.5).clamp(of(NOW_RAIL_MOST), of(NOW_RAIL_LEAST))
+}
 
 /// Now Playing's visualiser, `tall`, along the bottom of `full` (see `now_full`).
 fn now_viz_area(full: Rect, tall: f32) -> Rect {
@@ -13721,6 +13853,32 @@ fn usual_now_top() -> Rect {
     let full = Rect::from_min_size(pos2(98.0, 68.0), vec2(1122.0, 588.0));
     let viz = now_viz_height(full.height(), true);
     Rect::from_min_max(pos2(full.left(), full.top() + NOW_SWITCHES), pos2(full.right(), full.bottom() - viz - NOW_VIZ_GAP))
+}
+
+/// The rail's layout (`NowVariant::Rail`, a preview): the lyrics a quarter of the
+/// width, never under 280 nor over 360 points, the video the rest; dragged, as far as
+/// the rail lets it go. The layout picked unless another is chosen is as it always was.
+#[cfg(test)]
+#[test]
+fn the_rail_keeps_the_lyrics_between_280_and_360_points() {
+    assert_eq!(NowVariant::of(config::Config::default().now_layout), NowVariant::Stacked);
+    assert!(!config::Config::default().pin_track_info);
+    for w in [700.0, 1000.0, 1244.0, 1404.0, 1884.0] {
+        for dragged in [0.3, 0.5, 0.75] {
+            let rail = w - NOW_LYRICS_GAP - w * rail_share(w, dragged);
+            assert!((NOW_RAIL_LEAST - 0.01..=NOW_RAIL_MOST + 0.01).contains(&rail), "{w} {dragged} {rail}");
+        }
+    }
+    // Not dragged, 1244 points wide: a quarter, 311; dragged on, the video grows.
+    let rail = |dragged: f32| 1244.0 - NOW_LYRICS_GAP - 1244.0 * rail_share(1244.0, dragged);
+    assert!((rail(0.5) - 311.0).abs() < 0.01 && rail(0.52) < rail(0.5));
+    // Laid out, the lyrics take the rail: beside a video held by the width, and beside
+    // one held by the height, centred with it and no wider.
+    for tall in [2000.0, 400.0] {
+        let top = Rect::from_min_size(pos2(0.0, 0.0), vec2(1244.0, tall));
+        let l = now_layout_in(top, true, true, false, rail_share(1244.0, 0.5), 0, NOW_RAIL_MOST);
+        assert!((NOW_RAIL_LEAST - 0.01..=NOW_RAIL_MOST + 0.01).contains(&l.lyrics.width()), "{tall}: {l:?}");
+    }
 }
 
 /// In the usual window the cover and the video sit where they always have, to the

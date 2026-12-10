@@ -646,39 +646,9 @@ pub fn hold_start(uri: &str) -> bool {
     hold
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The song held for a party as a test on this thread has it (see `HeldHere`), so
-    /// songs other tests start beside it don't let go of it.
-    static HELD_HERE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
-/// A song held for a party on this test's thread (see `primed`), for as long as it is kept.
-#[cfg(test)]
-pub(crate) struct HeldHere;
-
-#[cfg(test)]
-impl HeldHere {
-    pub(crate) fn new(uri: &str) -> Self {
-        HELD_HERE.set(uri.to_owned());
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for HeldHere {
-    fn drop(&mut self) {
-        HELD_HERE.set(String::new());
-    }
-}
-
 /// Told by the player (inside its state's lock) that a song stands ready at its start:
 /// whether it is one held for the party (see `hold_start`), which then waits there.
 pub fn primed(uri: &str) -> bool {
-    #[cfg(test)]
-    if HELD_HERE.with_borrow(|h| h == uri) {
-        return true;
-    }
     let held = *HOLDING.lock().unwrap() == uri;
     if held {
         *PRIMED.lock().unwrap() = uri.to_owned();

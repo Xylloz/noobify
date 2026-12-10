@@ -289,7 +289,7 @@ pub struct Picture {
 
 impl Picture {
     /// The picture of an upload under its own sound: in step by nature.
-    fn own(id: &str) -> Self {
+    pub(crate) fn own(id: &str) -> Self {
         Self { id: id.to_owned(), pieces: vec![(0, 0)], off: Vec::new(), unsure: Vec::new(), sure: 100, len_ms: 0, own: true }
     }
 
@@ -1432,69 +1432,20 @@ pub fn gate(i: GateInput) -> Gate {
 /// Whether the song plays its video's own sound while the video shows, rather than
 /// the record's: as the listener chose for it, or for every song ("Music video audio",
 /// see `sound_chosen`), or, left to itself, when the record does not line up cleanly with
-/// the picture (a short film first, a scene, a place not surely known), or when the
-/// record's copy that was lined up with it isn't here to play under it (see
-/// `aligned_copy`). Never for a song that is the video's own upload: that is its sound.
-pub fn plays_own_sound(track: &Track, picture: &Picture, choice: Choice) -> bool {
-    own_sound(picture, sound_chosen(choice, mv_audio()), || aligned_copy(track))
+/// the picture (a short film first, a scene, a place not surely known). Never for a
+/// song that is the video's own upload: that is its sound.
+pub fn plays_own_sound(_track: &Track, picture: &Picture, choice: Choice) -> bool {
+    own_sound(picture, sound_chosen(choice, mv_audio()))
 }
 
-/// `plays_own_sound`, for the sound chosen (`sound_chosen`) and where the record's
-/// lined-up copy is (asked only for `Auto`).
-fn own_sound(picture: &Picture, sound: Sound, aligned: impl FnOnce() -> Aligned) -> bool {
+/// `plays_own_sound`, for the sound chosen (`sound_chosen`).
+fn own_sound(picture: &Picture, sound: Sound) -> bool {
     !picture.own
         && match sound {
             Sound::Video => true,
             Sound::Song => false,
-            Sound::Auto => !picture.clean() || !aligned().plays(),
+            Sound::Auto => !picture.clean(),
         }
-}
-
-/// The record's sound a song would play under its picture, against the copy the
-/// picture was lined up with (the song bank's: see `find_picture`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Aligned {
-    /// The song plays that copy anyway.
-    Plays,
-    /// It plays from elsewhere (Spotify's own stream, whose lead-in may differ by a
-    /// few hundred ms), and that copy is here whole: it plays under the picture
-    /// instead (see `copy_under_picture`).
-    Here,
-    /// It plays from elsewhere and that copy isn't here (not fetched, thrown out, or a
-    /// stand-in in its place): the video's own sound goes with the picture, as before.
-    Missing,
-}
-
-impl Aligned {
-    fn plays(self) -> bool {
-        self != Aligned::Missing
-    }
-}
-
-/// Whether the song's record plays, under its picture, the copy the picture was lined
-/// up with (see `Aligned`). What it is streamed from is said by its source, not by
-/// which player streams it: today only Spotify's own stream is another copy.
-pub fn aligned_copy(track: &Track) -> Aligned {
-    if !crate::player::spotify_streams(track) {
-        Aligned::Plays
-    } else if crate::youtube::source_for(track, true).is_some_and(|copy| crate::youtube::is_here(&copy)) {
-        // (Its own copy, not a stand-in, and not one to be matched again: that would
-        // ask YouTube, and may not be the copy the picture was lined up with.)
-        Aligned::Here
-    } else {
-        Aligned::Missing
-    }
-}
-
-/// Whether the song, streamed from elsewhere, plays its lined-up copy from the bank in
-/// place of the stream while its video shows with the record's sound: the picture is
-/// in step with that copy to the ms, not with the stream (see `Aligned::Here`). Only
-/// while the video is watched (`is_voicing`), as a video's own sound is: the song
-/// plays on as it is when the window is left, and the next starts on the stream. Read
-/// from what is here: never asks YouTube, so a YouTube that limits noobify changes
-/// nothing of it.
-pub fn copy_under_picture(track: &Track) -> bool {
-    is_voicing() && aligned_copy(track) == Aligned::Here && known_picture(track).is_some_and(|picture| !picture.own && !plays_own_sound(track, &picture, choice(track)))
 }
 
 /// Whether the listener has the song play the record's sound under its video: the
@@ -4152,27 +4103,18 @@ mod tests {
 
         let clean = Picture { sure: 100, ..picture(vec![(0, 900)]) };
         let rough = picture(vec![(0, 31_000)]);
-        let never = || -> Aligned { panic!("asked where the copy is for a sound already chosen") };
-        // Premium, a clean video: the explicit record under the clean video, from its
-        // copy here; not here (not fetched, or YouTube holding noobify back from
-        // fetching it), the video's own sound.
-        assert!(clean.clean() && !own_sound(&clean, Sound::Auto, || Aligned::Here));
-        assert!(own_sound(&clean, Sound::Auto, || Aligned::Missing));
-        assert!(!own_sound(&clean, Sound::Auto, || Aligned::Plays));
-        // A video with a long intro or cuts goes with its own sound on Auto, whoever streams.
-        for aligned in [Aligned::Plays, Aligned::Here, Aligned::Missing] {
-            assert!(own_sound(&rough, Sound::Auto, || aligned));
-        }
-        // "Always studio" and "Always video" (or a song's own choice) hold for Premium too.
-        assert!(!own_sound(&clean, sound_chosen(with(Sound::Auto), MvAudio::Studio), never));
-        assert!(!own_sound(&rough, sound_chosen(with(Sound::Auto), MvAudio::Studio), never));
-        assert!(own_sound(&clean, sound_chosen(with(Sound::Auto), MvAudio::Video), never));
-        assert!(!own_sound(&clean, sound_chosen(with(Sound::Song), MvAudio::Video), never));
-        assert!(own_sound(&clean, sound_chosen(with(Sound::Video), MvAudio::Studio), never));
+        // A clean video: the record under it, on Auto.
+        assert!(clean.clean() && !own_sound(&clean, Sound::Auto));
+        // A video with a long intro or cuts goes with its own sound on Auto.
+        assert!(own_sound(&rough, Sound::Auto));
+        // "Always studio" and "Always video" (or a song's own choice) hold.
+        assert!(!own_sound(&clean, sound_chosen(with(Sound::Auto), MvAudio::Studio)));
+        assert!(!own_sound(&rough, sound_chosen(with(Sound::Auto), MvAudio::Studio)));
+        assert!(own_sound(&clean, sound_chosen(with(Sound::Auto), MvAudio::Video)));
+        assert!(!own_sound(&clean, sound_chosen(with(Sound::Song), MvAudio::Video)));
+        assert!(own_sound(&clean, sound_chosen(with(Sound::Video), MvAudio::Studio)));
         // The video's own upload is its own sound, whatever is set.
-        assert!(!own_sound(&Picture::own("vid"), sound_chosen(with(Sound::Auto), MvAudio::Video), never));
-        // A song nobody streams plays the copy the picture was lined up with anyway.
-        assert_eq!(aligned_copy(&Track { uri: "deezer:1".into(), ..Default::default() }), Aligned::Plays);
+        assert!(!own_sound(&Picture::own("vid"), sound_chosen(with(Sound::Auto), MvAudio::Video)));
         // Settings keep it, and an older config without it reads as Auto.
         let kept: MvAudio = serde_json::from_str(&serde_json::to_string(&MvAudio::Video).unwrap()).unwrap();
         assert_eq!(kept, MvAudio::Video);

@@ -1256,10 +1256,6 @@ fn main() -> eframe::Result {
     if crate::args::all().any(|a| a == "--probe-session") {
         return Ok(probe::session());
     }
-    if crate::args::all().any(|a| a == "--probe-play") {
-        probe::play();
-        return Ok(());
-    }
     if crate::args::all().any(|a| a == "--probe") {
         probe::run();
         return Ok(());
@@ -1463,11 +1459,10 @@ fn apply_lyrics_msg(
     true
 }
 
-/// Where a song's lyrics are kept, for the audio it plays from (Spotify's own stream
-/// under Premium, else the YouTube upload matched to it), since words timed to one
-/// upload are out of step with another.
+/// Where a song's lyrics are kept, for the audio it plays from (the YouTube upload
+/// matched to it), since words timed to one upload are out of step with another.
 fn lyrics_key_file(track: &Track) -> std::path::PathBuf {
-    let audio = if player::spotify_streams(track) { "spotify".to_owned() } else { youtube::matched_id(track).unwrap_or_default() };
+    let audio = youtube::matched_id(track).unwrap_or_default();
     lyrics_file(&format!("{} {audio}", track.uri))
 }
 
@@ -3485,7 +3480,9 @@ impl App {
             visit: 0,
             side_visit: 0,
             filter: String::new(),
-            show_queue: views::QUEUE_AT_START.0,
+            // (`--no-queue`: shut, for a look at the page without it.)
+            show_queue: views::QUEUE_AT_START.0
+                && !crate::args::all().any(|a| a == "--no-queue"),
             queue_drawer: views::QUEUE_AT_START.1,
             queue_narrow: false,
             side_party: false,
@@ -3702,7 +3699,6 @@ impl App {
         }
 
         let api = Api::new(auth);
-        standin::set_spotify(Some(api.clone()));
         let repaint = ctx.clone();
         match PlayerHandle::start(false, Some(api.clone()), Arc::new(move || repaint.request_repaint()), self.volume) {
             Ok(p) => {
@@ -5719,6 +5715,14 @@ impl App {
     /// times, further apart each time (see `video::Retries`); never while YouTube
     /// refuses this computer, as asking keeps the refusal going.
     fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> Option<video::Picture> {
+        // (A demo's `--video <id> --demo-mv`: that upload is its own music video, nothing
+        // asked, for a look at the layout.)
+        if self.demo
+            && crate::args::all().any(|a| a == "--demo-mv")
+            && let Some(id) = track.uri.strip_prefix("youtube:")
+        {
+            return Some(video::Picture::own(id));
+        }
         // Synchronously hydrate any picture already noted on disk on the very first frame
         // (pure local read: zero network, zero `banked_within` wait) so MV audio never
         // runs a raw video clock against record lyrics while async lookup runs. If the
@@ -5854,6 +5858,13 @@ impl App {
         // Mixes and albums in one video are not one song; the demo has no real songs.
         if self.demo || track.duration_ms > 15 * 60 * 1000 {
             self.facts = Some((track.uri.clone(), Facts { tempo: Some(None), samples: Some(Default::default()) }));
+            // (`--demo-facts`: made-up ones, for a look at where they go.)
+            if self.demo && crate::args::all().any(|a| a == "--demo-facts") {
+                let link = |title: &str, by: &str| (title.to_owned(), by.to_owned());
+                let uses = vec![link("Harbour Lights", "Sundial Choir"), link("Velvet Static", "Neon Pines")];
+                let used_by = vec![link("Paper Moons", "The Wireframes"), link("Northbound", "Sundial Choir"), link("Afterglow Drive", "Neon Pines"), link("Soft Machines", "The Wireframes")];
+                self.facts = Some((track.uri.clone(), Facts { tempo: Some(Some((124.0, "A minor".into()))), samples: Some((uses, used_by)) }));
+            }
             return;
         }
         for job in 0..2 {
@@ -7522,12 +7533,8 @@ fn forget_turned_down_sign_in() {
     let_go_of_spotify();
 }
 
-/// No Spotify account any more (signed out, its sign-in turned down, or none chosen):
-/// stand-ins are no longer looked for on Spotify with the old one, and no song is
-/// taken to stream from it.
+/// No Spotify account any more (signed out, its sign-in turned down, or none chosen).
 fn let_go_of_spotify() {
-    standin::set_spotify(None);
-    player::spotify_let_go();
     // (Nor the account's most played songs, kept for "On repeat".)
     lock(&SPOTIFY_TOP).clear();
 }
@@ -7587,43 +7594,18 @@ mod turned_down_sign_in {
     }
 
     /// Spotify ending the sign-in leaves neither its token nor its session to connect
-    /// with: the next sign-in starts afresh. Nor its account for stand-ins, nor any song
-    /// taken to stream from Spotify.
+    /// with: the next sign-in starts afresh.
     #[test]
     fn a_turned_down_sign_in_forgets_its_session_too() {
         super::config::update(|c| {
             c.refresh_token = "fake-turned-down-token".into();
             c.spotify_session = r#"{"username":"fake-old-account"}"#.into();
         });
-        let _turn = signed_in_for_a_moment();
         super::forget_turned_down_sign_in();
         let cfg = super::config::load();
         assert!(cfg.refresh_token.is_empty() && cfg.spotify_session.is_empty());
-        assert!(!super::standin::spotify_set() && !super::player::spotify_streaming());
-    }
-
-    /// Signed out, or going on without Spotify: the same.
-    #[test]
-    fn letting_go_of_spotify_leaves_no_account_behind() {
-        let _turn = signed_in_for_a_moment();
-        super::let_go_of_spotify();
-        assert!(!super::standin::spotify_set() && !super::player::spotify_streaming());
-    }
-
-    /// As a Premium account signed in leaves it: its account kept for stand-ins, its
-    /// songs streaming. (Shared by the whole run, so only for as long as a test needs.)
-    fn signed_in_for_a_moment() -> std::sync::MutexGuard<'static, ()> {
-        let turn = crate::SPOTIFY_TEST_TURN.lock().unwrap_or_else(|e| e.into_inner());
-        super::standin::set_spotify(Some(super::Api::new(super::Auth::saved("fake-client-id", "fake-refresh-token"))));
-        super::player::spotify_streams_for_tests(true);
-        assert!(super::standin::spotify_set() && super::player::spotify_streaming());
-        turn
     }
 }
-
-/// Serializes tests that toggle the global `player::spotify_streams_for_tests` flag.
-#[cfg(test)]
-pub(crate) static SPOTIFY_TEST_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod lyrics_msg_race_tests {

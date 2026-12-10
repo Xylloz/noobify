@@ -16,8 +16,7 @@ log = "0.4"
 cpal = "0.16.0"
 librespot-metadata = "0.8.0"
 librespot-oauth = "0.8.0"
-librespot-playback = "0.8.0"
-# The kind of sign-in the playback session remembers (see `session`). Already in the
+# The kind of sign-in the Spotify session remembers (see `session`). Already in the
 # build: librespot-core uses it.
 librespot-protocol = "0.8.0"
 serde = { version = "1.0.229", features = ["derive"] }

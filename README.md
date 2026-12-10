@@ -288,10 +288,9 @@ Also by others, each under its own license:
 - The font built into noobify.exe, [JetBrainsMono Nerd Font](https://www.nerdfonts.com), is
   [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), © The JetBrains Mono Project
   Authors, under the [SIL Open Font License 1.1](assets/JetBrainsMono-OFL.txt).
-- The Spotify session (and deprecated, opt-in direct Spotify streaming, off by default) uses
-  [librespot](https://github.com/librespot-org/librespot) (`librespot-core` and its sister
-  crates, MIT); Spotify songs play via YouTube by default. `vendor/librespot-core` is a copy
-  with one change, described in `vendor/librespot-core/NOOBIFY.md`.
+- The Spotify session uses [librespot](https://github.com/librespot-org/librespot)
+  (`librespot-core` and its sister crates, MIT) for the library, playlists, lyrics and
+  sign-in; it plays no sound. `vendor/librespot-core` is a copy with one change, described in `vendor/librespot-core/NOOBIFY.md`.
 - The website's pages fall back to Selawik, © Microsoft
   Corporation, under the SIL Open Font License 1.1, where Segoe UI isn't installed.
 
