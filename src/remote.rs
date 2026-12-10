@@ -8,9 +8,15 @@
 //!        {"t":"e","cmd":"play","error":".."}   a "play" that was refused, and why
 //!        {"t":"f","b":[..],"k":n}   spectrum bars (0-255, bass first) and the beat accent (0-255)
 //!        {"t":"v","song":uri,"name":"velvet","colors":[[r,g,b],..],"energy":0..1,"valence":0..1,
-//!         "bpm":n|null,"section":"intro|verse|chorus|drop|outro","lift":0..1,"pos":seconds}
+//!         "bpm":n|null,"section":"intro|verse|chorus|drop|outro","lift":0..1,"pos":seconds,
+//!         "genres":["Deep House",..],"family":[0..1 x7]}
 //!                                   the song's vibe (see `vibe`): colours[0] is the one the
-//!                                   visualiser shows in front now; sent when it changes
+//!                                   visualiser shows in front now; sent when it changes.
+//!                                   "genres": its fine genres, finest first, 8 at most, []
+//!                                   while unknown; sent again at once when they are found.
+//!                                   "family": the share of each family of sound, in the
+//!                                   fixed order funk & soul, jazz, rock & psych, electronic,
+//!                                   hip-hop, folk & roots, pop (`dig::FAMILIES`), by 0.05
 //!        {"t":"m","song":uri,"bpm":n,"beat0":s,"bars":4,"sections":[{"at":s,"kind":..,"energy":0..1}],
 //!         "drops":[s..],"peaks":[s..],"bar_energy":[0..1 per bar from beat0]}
 //!                                   the song's map, worked out ahead from its audio, once a song
@@ -573,6 +579,8 @@ fn write(mut stream: TcpStream) {
     let (mut vibe_sent, mut vibe_at) = (String::new(), Instant::now() - Duration::from_secs(60));
     // The song whose map was sent.
     let mut mapped = Value::Null;
+    // How often the song's genres had been found when its vibe was last sent.
+    let mut told_sent = crate::vibe::told();
     let step = Duration::from_millis(1000 / RATE);
     loop {
         let began = Instant::now();
@@ -598,18 +606,20 @@ fn write(mut stream: TcpStream) {
             crate::vibe::clock(now["track"]["duration_ms"].as_u64().unwrap_or(0) as u32, now["position_ms"].as_u64().unwrap_or(0) as u32);
         }
         // The vibe when it changes, at most every two seconds, and every ten regardless.
+        // (Read before the vibe, so genres found meanwhile are never taken as sent.)
+        let told = crate::vibe::told();
         if let Some(vibe) = crate::vibe::message(now["position_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0) {
             let mut key = vibe.clone();
             key["pos"] = Value::Null;
             let key = key.to_string();
             // A new song's vibe goes at once, for its first beat.
             let new_song = !vibe_sent.contains(&format!("\"song\":{}", vibe["song"]));
-            let due = new_song || vibe_at.elapsed() >= Duration::from_secs(if key == vibe_sent { 10 } else { 2 });
-            if due {
+            // So does one whose genres were just found, once (see `vibe::regenre`).
+            if vibe_due(new_song, told != told_sent, key == vibe_sent, vibe_at.elapsed()) {
                 if writeln!(stream, "{vibe}").is_err() {
                     return;
                 }
-                (vibe_sent, vibe_at) = (key, Instant::now());
+                (vibe_sent, vibe_at, told_sent) = (key, Instant::now(), told);
             }
         }
         // The song's map, once it is ready, once a song.
@@ -621,6 +631,13 @@ fn write(mut stream: TcpStream) {
         }
         std::thread::sleep(step.saturating_sub(began.elapsed()));
     }
+}
+
+/// Whether the vibe is sent now: a new song's at once, and one whose genres were just
+/// found (`found`) at once; otherwise when it changed (not `same`), two seconds after
+/// the last was sent, and ten when it did not.
+fn vibe_due(new_song: bool, found: bool, same: bool, since: Duration) -> bool {
+    new_song || found || since >= Duration::from_secs(if same { 10 } else { 2 })
 }
 
 /// The bars of `viz::Viz`, from noobify's own sound only and without the peak markers.
@@ -699,6 +716,70 @@ impl Spectrum {
         }
         let level = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         (self.bars.iter().map(|b| level(*b)).collect(), level(self.beat))
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use serde_json::{Value, json};
+
+    /// The bytes a second of the feed while a song plays, over ten seconds of it: the
+    /// state each second, the spectrum `RATE` times a second (bars as music gives them,
+    /// or every one at the top), and the vibe at each two-second turn it may change at
+    /// (five) plus once more for its genres found (more often than Discogs is asked,
+    /// see `genres::GAP`). The map, once a song, is left out.
+    fn a_second(vibe: &Value, loudest: bool) -> usize {
+        let line = |v: &Value| v.to_string().len() + 1;
+        let state = json!({
+            "t": "s",
+            "track": {
+                "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+                "name": "A Rather Long Song Title (Extended Club Mix) [Remastered 2019]",
+                "artists": "First Artist, Second Artist, Third Featured Artist",
+                "album": "An Album Whose Name Runs On For Quite A While (Deluxe Edition)",
+                "art": "https://i.scdn.co/image/ab67616d0000b273e8b066f70c206551210d902b",
+                "duration_ms": 412_345,
+            },
+            "playing": true, "loading": false, "ended": false,
+            "position_ms": 123_456, "volume": 0.73, "caps": super::CAPS,
+        });
+        let bars: Vec<u8> = (0..super::BARS).map(|i| if loudest { 255 } else { (230 - i * 6) as u8 }).collect();
+        let frame = json!({"t": "f", "b": bars, "k": if loudest { 255 } else { 87 }});
+        (10 * line(&state) + 10 * super::RATE as usize * line(&frame) + 6 * line(vibe)).div_ceil(10)
+    }
+
+    /// Genres found mid-song go at once, once; every other turn is as it was.
+    #[test]
+    fn found_genres_are_sent_at_once() {
+        use super::vibe_due;
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert!(vibe_due(false, true, false, ms(100)) && vibe_due(false, true, true, ms(0)));
+        // Without genres found: a change after two seconds, the same after ten, a new
+        // song at once.
+        assert!(!vibe_due(false, false, false, ms(1999)) && vibe_due(false, false, false, ms(2000)));
+        assert!(!vibe_due(false, false, true, ms(9999)) && vibe_due(false, false, true, ms(10_000)));
+        assert!(vibe_due(true, false, true, ms(0)));
+        // Found counts once: the feed keeps what it last told (see `write`).
+        let feed = include_str!("remote.rs");
+        assert!(feed.contains("(vibe_sent, vibe_at, told_sent) = (key, Instant::now(), told)"));
+        let read = feed.find("let told = crate::vibe::told();").expect("told is read");
+        assert!(read < feed.find("crate::vibe::message(now[").expect("the vibe is read"), "told is read before the vibe");
+    }
+
+    #[test]
+    fn the_playing_feed_stays_under_five_and_a_half_kb_a_second() {
+        let eight = ["Progressive Melodic Ambient Psychedelic", "Drum n Bass Liquid Funk Jungle", "Contemporary Jazz Fusion Long", "Experimental Electronic Noise", "Deep House Lo-Fi Chill Vibes", "Industrial Techno Hard Groove", "Psychedelic Space Rock Jams", "Neo-Soul Contemporary R&B"];
+        let after = crate::vibe::longest_message(&eight, [0.13, 0.27, 0.0, 0.33, 0.0, 0.07, 0.2]);
+        let mut before = after.clone();
+        before.as_object_mut().expect("an object").retain(|k, _| k != "genres" && k != "family");
+        assert_eq!(after["genres"].as_array().map(Vec::len), Some(8));
+        for loudest in [false, true] {
+            let (was, is) = (a_second(&before, loudest), a_second(&after, loudest));
+            println!("a second playing{}: {was} bytes before, {is} after", if loudest { ", every bar at the top" } else { "" });
+            assert!(is < 5500, "{is} bytes a second");
+            assert!(is - was <= 250, "the genres and families add {} bytes a second", is - was);
+        }
     }
 }
 

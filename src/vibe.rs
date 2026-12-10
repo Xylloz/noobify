@@ -411,6 +411,10 @@ struct Song {
     last: Instant,
     /// Its map, worked out ahead from the whole song, once ready.
     map: Option<crate::details::SongMap>,
+    /// The song itself, for its genres to be read again as they are found (`regenre`).
+    track: Option<crate::api::Track>,
+    /// Its fine genres, as the feed tells them (see `labels`): none while unknown.
+    genres: Vec<String>,
 }
 
 /// The setting, kept here so a frame need not read the settings file: whether the
@@ -560,6 +564,8 @@ fn fresh(uri: &str, family: [f32; 7]) -> Song {
         bass_share: 0.0,
         last: Instant::now(),
         map: None,
+        track: None,
+        genres: Vec::new(),
     }
 }
 
@@ -569,6 +575,7 @@ pub fn song(track: &crate::api::Track) {
     let family =
         crate::dig::families_in(&format!("{} {} {}", track.name, track.album, track.artists));
     let mut s = fresh(&track.uri, family);
+    s.track = Some(track.clone());
     let previous = SONG.locked().as_ref().map(|old| old.now);
     let lately = LATELY.locked().clone();
     s.now = choose(&s, &lately);
@@ -595,6 +602,12 @@ pub fn song(track: &crate::api::Track) {
                 .trim()
                 .to_owned()
         });
+    // Its genres, from what is kept here (nothing is asked): read off the window's
+    // thread, and told to the feed at once when there are any (see `told`).
+    let it = track.clone();
+    crate::pool::spawn(move || {
+        set_genres(&it.uri, genres_of(&it));
+    });
     let uri = track.uri.clone();
     if artist.len() > 1 {
         crate::pool::spawn(move || {
@@ -819,12 +832,17 @@ pub fn fading() -> bool {
 }
 
 /// What the Orca plugin is told: the vibe's name, its colours as the visualiser shows
-/// them now (the one in front first), energy, mood, tempo, the section and the lift.
+/// them now (the one in front first), energy, mood, tempo, the section and the lift;
+/// then the song's fine genres (`labels`) and how much each family of sound fits it.
 pub fn message(pos_secs: f32) -> Option<serde_json::Value> {
     let (colors, lift, _) = now()?;
     let song = SONG.locked();
     let s = song.as_ref()?;
     let v = kept().unwrap_or(&VIBES[s.now]);
+    Some(message_of(s, v, colors, lift, pos_secs))
+}
+
+fn message_of(s: &Song, v: &Vibe, colors: [Color32; 4], lift: f32, pos_secs: f32) -> serde_json::Value {
     let front = colors[1].lerp_to_gamma(colors[2], lift * 0.8);
     let rgb = |c: Color32| [c.r(), c.g(), c.b()];
     let energy = if s.heard > 4.0 {
@@ -833,7 +851,7 @@ pub fn message(pos_secs: f32) -> Option<serde_json::Value> {
         v.energy
     };
     let round = |x: f32| (x * 20.0).round() / 20.0;
-    Some(serde_json::json!({
+    serde_json::json!({
         "t": "v",
         "song": s.uri,
         "name": v.name,
@@ -845,12 +863,301 @@ pub fn message(pos_secs: f32) -> Option<serde_json::Value> {
         "section": s.section,
         "lift": round(lift),
         "pos": (pos_secs * 10.0).round() / 10.0,
-    }))
+        "genres": s.genres,
+        // (By 0.05 in f64, so each is told as short as "0.35".)
+        "family": family_shares(&s.family).map(|f| (f64::from(f) * 20.0).round() / 20.0),
+    })
+}
+
+/// How much each family of sound fits, as shares of the whole (0 to 1, together 1;
+/// all 0 while nothing is known), in the order of `dig::FAMILIES`, which is the feed's
+/// contract: funk & soul, jazz, rock & psych, electronic, hip-hop, folk & roots, pop.
+/// (The order is fixed rather than named in each message: seven names cost more bytes
+/// every two seconds than they tell; a test holds it.)
+fn family_shares(family: &[f32; 7]) -> [f32; 7] {
+    let total: f32 = family.iter().map(|f| f.max(0.0)).sum();
+    if !(total > 0.0) {
+        return [0.0; 7];
+    }
+    family.map(|f| f.max(0.0) / total)
+}
+
+/// The longest vibe the feed can tell, with these genres and families (for the feed's
+/// size, see `remote`'s tests).
+#[cfg(test)]
+pub(crate) fn longest_message(genres: &[&str], family: [f32; 7]) -> serde_json::Value {
+    let mut s = fresh("spotify:track:4uLU6hMCjMI75M1A2tKUQC", family);
+    (s.genres, s.tempo, s.section, s.heard, s.slow) = (labels(genres.iter().copied()), Some((127.3, true)), "chorus", 9.0, 0.17);
+    let v = VIBES.iter().max_by_key(|v| v.name.len() + v.feel.len()).expect("vibes");
+    message_of(&s, v, v.colors, 0.35, 123.4)
+}
+
+/// The most fine genres the feed tells of a song, and the longest each may be (chars).
+pub const GENRES_MOST: usize = 8;
+pub const GENRE_LONGEST: usize = 32;
+
+/// Bumped each time the playing song's genres change once found, so the feed sends
+/// its vibe at once rather than at its next turn (see `remote::write`).
+static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the playing song's genres were found and changed (see `TOLD`).
+pub fn told() -> u64 {
+    TOLD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Gives the song `uri` these genres, if it is still the one playing: what was found
+/// for a song since gone is dropped. True when they changed (and `TOLD` was bumped).
+fn set_genres(uri: &str, list: Vec<String>) -> bool {
+    let mut song = SONG.locked();
+    let Some(s) = song.as_mut().filter(|s| s.uri == uri) else {
+        return false;
+    };
+    if s.genres == list {
+        return false;
+    }
+    s.genres = list;
+    TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Something was found or kept of a song's genres (see `genres::work`, `genres::heard`):
+/// the playing song's are read again, from what is kept, and told when they changed.
+/// What was looked up is never what labels the song: only its own, read now.
+pub fn regenre() -> bool {
+    // (A test's lookups are never the song's: the tests give `refresh` their own.)
+    !cfg!(test) && refresh(genres_of)
+}
+
+/// (`regenre` with how the genres are read given, for the tests.) The song is read as
+/// it plays now, and its genres given to it only if it still plays once they are read.
+fn refresh(read: impl FnOnce(&crate::api::Track) -> Vec<String>) -> bool {
+    let Some(track) = SONG.locked().as_ref().and_then(|s| s.track.clone()) else {
+        return false;
+    };
+    set_genres(&track.uri, read(&track))
+}
+
+/// A song's fine genres, from what is kept here (nothing is asked): Discogs' styles
+/// (`genres::of`), then the genre its own file's tags name (a local song), then
+/// Discogs' broad genres. See `labels` for what is kept of them.
+fn genres_of(track: &crate::api::Track) -> Vec<String> {
+    let kept = crate::genres::of(track).unwrap_or_default();
+    let tag = crate::local::is_local(&track.uri)
+        .then(|| crate::local::entry(&track.uri))
+        .flatten()
+        .map(|e| e.genre)
+        .unwrap_or_default();
+    let tags = tag.split([';', ',', '\0', '|']).map(str::to_owned).collect::<Vec<_>>();
+    labels(
+        kept.styles
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(tags.iter().map(String::as_str))
+            .chain(kept.genres.iter().map(|(n, _)| n.as_str())),
+    )
+}
+
+/// The names fit to tell, in their order: each tidied (`label`), the first of any
+/// told twice (in any case) kept, `GENRES_MOST` at most.
+pub fn labels<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names.into_iter().filter_map(label) {
+        if out.len() == GENRES_MOST {
+            break;
+        }
+        if !out.iter().any(|o| o.to_lowercase() == name.to_lowercase()) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// One genre's name as told: spaces made single, an ID3 genre's number ("(17)") left
+/// off, cut to `GENRE_LONGEST` characters. `None` for what is no genre's name: a
+/// number, anything like a path, an address or a key, or nothing at all.
+fn label(raw: &str) -> Option<String> {
+    let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    // ID3's "(17)Rock" and "(17)": the number of a genre in its old list.
+    while let Some(rest) = text.strip_prefix('(').and_then(|r| r.split_once(')')).filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        text = rest.1.trim().to_owned();
+    }
+    let looks_like_a_path = text.starts_with(['/', '.', '~']) || text.contains("//") || text.chars().nth(1) == Some(':');
+    let odd = |c: char| c.is_control() || matches!(c, '\\' | ':' | '@' | '=' | '<' | '>' | '{' | '}' | '[' | ']' | '"' | '`' | '$' | '%' | '#' | '?' | '*');
+    let keyish = |w: &str| {
+        let n = w.chars().count();
+        n > 20 || (n >= 12 && w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(char::is_alphabetic))
+    };
+    if text.is_empty() || looks_like_a_path || text.chars().any(odd) || text.split(' ').any(keyish) || !text.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    let cut: String = text.chars().take(GENRE_LONGEST).collect();
+    Some(cut.trim_end().to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests that play a song of their own through `SONG`, one at a time.
+    static PLAYING: Mutex<()> = Mutex::new(());
+
+    fn playing(uri: &str, family: [f32; 7]) {
+        let mut s = fresh(uri, family);
+        s.track = Some(crate::api::Track { uri: uri.into(), ..Default::default() });
+        *SONG.locked() = Some(s);
+    }
+
+    fn told_of(s: &Song) -> serde_json::Value {
+        message_of(s, &VIBES[3], VIBES[3].colors, 0.5, 12.34)
+    }
+
+    /// The vibe as it was told before the genres and families were: kept here so the
+    /// new fields are seen to be only added.
+    fn old_message(s: &Song, v: &Vibe, colors: [Color32; 4], lift: f32, pos_secs: f32) -> serde_json::Value {
+        let front = colors[1].lerp_to_gamma(colors[2], lift * 0.8);
+        let rgb = |c: Color32| [c.r(), c.g(), c.b()];
+        let energy = if s.heard > 4.0 { (s.slow * 2.2).clamp(0.0, 1.0) } else { v.energy };
+        let round = |x: f32| (x * 20.0).round() / 20.0;
+        serde_json::json!({
+            "t": "v",
+            "song": s.uri,
+            "name": v.name,
+            "feel": v.feel,
+            "colors": [rgb(front), rgb(colors[3]), rgb(colors[1]), rgb(colors[0])],
+            "energy": round(energy),
+            "valence": round(v.valence),
+            "bpm": s.tempo.map(|t| (t.0 * 10.0).round() / 10.0),
+            "section": s.section,
+            "lift": round(lift),
+            "pos": (pos_secs * 10.0).round() / 10.0,
+        })
+    }
+
+    #[test]
+    fn the_vibe_tells_the_songs_genres_and_families() {
+        let mut s = fresh("spotify:track:x", [0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 1.0]);
+        s.genres = labels(["Dubstep", "Drum n Bass", "Electronic"]);
+        let m = told_of(&s);
+        assert_eq!(m["genres"], serde_json::json!(["Dubstep", "Drum n Bass", "Electronic"]));
+        assert_eq!(m["family"], serde_json::json!([0.0, 0.0, 0.5, 0.25, 0.0, 0.0, 0.25]));
+        // Nothing known: no genres, and no family more than another.
+        let m = told_of(&fresh("spotify:track:y", [0.0; 7]));
+        assert_eq!(m["genres"], serde_json::json!([]));
+        assert_eq!(m["family"], serde_json::json!(vec![0.0; 7]));
+        // Shares by 0.05, together about 1.
+        let m = told_of(&fresh("spotify:track:z", [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(m["family"], serde_json::json!([0.35, 0.35, 0.35, 0.0, 0.0, 0.0, 0.0]));
+    }
+
+    /// The order of "family" is the feed's contract: whatever reads it counts on it.
+    #[test]
+    fn the_families_are_told_in_their_fixed_order() {
+        assert_eq!(crate::dig::FAMILIES, ["Funk & soul", "Jazz", "Rock & psych", "Electronic", "Hip-hop", "Folk & roots", "Pop"]);
+        let shares = |words: &str| told_of(&fresh("spotify:track:x", crate::dig::families_in(words)))["family"].clone();
+        let top = |words: &str| {
+            let f = shares(words);
+            (0..7).max_by(|a, b| f[*a].as_f64().unwrap().total_cmp(&f[*b].as_f64().unwrap())).unwrap()
+        };
+        assert_eq!(top("dubstep"), 3);
+        assert_eq!(top("metal"), 2);
+        assert_eq!(top("bebop"), 1);
+        let feed = include_str!("remote.rs");
+        assert!(feed.contains("fixed order funk & soul, jazz, rock & psych, electronic,") && feed.contains("hip-hop, folk & roots, pop"), "the feed's notes say the order");
+    }
+
+    #[test]
+    fn genres_are_kept_in_order_once_each_eight_at_most_and_short() {
+        assert_eq!(labels(["Deep House", "deep  house", "House", "DEEP HOUSE", "Techno"]), ["Deep House", "House", "Techno"]);
+        let many: Vec<String> = (0..12).map(|i| format!("Style {}", (b'A' + i) as char)).collect();
+        let kept = labels(many.iter().map(String::as_str));
+        assert_eq!(kept.len(), GENRES_MOST);
+        assert_eq!(kept[0], "Style A");
+        assert_eq!(kept[7], "Style H");
+        let long = labels(["Progressive Melodic Ambient Psychedelic Space Rock Forever"]);
+        assert_eq!(long, ["Progressive Melodic Ambient Psyc"]);
+        assert_eq!(long[0].chars().count(), GENRE_LONGEST);
+        let accents = labels(["Música Popular Brasileira Contemporânea Tropicália"]);
+        assert!(accents[0].chars().count() <= GENRE_LONGEST);
+        // ID3's genre numbers, and what is no genre at all.
+        assert_eq!(labels(["(17)Rock", "(17)", "17", "  ", "", "Funk / Soul"]), ["Rock", "Funk / Soul"]);
+        let never = [
+            "/home/someone/Music/song.mp3",
+            "C:\\Users\\someone\\song.mp3",
+            "~/music",
+            "https://example.com/x",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "sk-ant-api03-AbCdEf123456",
+            "token=abc",
+            "a@b",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "Rock\u{7}",
+        ];
+        for bad in never {
+            assert!(labels([bad]).is_empty(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn found_genres_are_told_at_once_and_only_to_their_own_song() {
+        let _one = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+        playing("spotify:track:now", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let before = told();
+        assert!(refresh(|t| {
+            assert_eq!(t.uri, "spotify:track:now");
+            labels(["Dubstep"])
+        }));
+        assert_eq!(told(), before + 1, "told once");
+        let m = message(3.0).expect("a song plays");
+        assert_eq!(m["genres"], serde_json::json!(["Dubstep"]));
+        // The same found again: nothing more to tell.
+        assert!(!refresh(|_| labels(["Dubstep"])));
+        assert_eq!(told(), before + 1);
+        // A lookup that ends after its song has gone labels nothing.
+        assert!(!refresh(|_| {
+            playing("spotify:track:next", [0.0; 7]);
+            labels(["Death Metal"])
+        }));
+        assert_eq!(told(), before + 1);
+        assert_eq!(message(1.0).expect("a song plays")["genres"], serde_json::json!([]));
+        // Nor does one given for another song.
+        assert!(!set_genres("spotify:track:now", labels(["Polka"])));
+        assert_eq!(message(1.0).expect("a song plays")["genres"], serde_json::json!([]));
+        assert!(set_genres("spotify:track:next", labels(["Grime"])));
+        assert_eq!(message(1.0).expect("a song plays")["genres"], serde_json::json!(["Grime"]));
+        *SONG.locked() = None;
+    }
+
+    /// The new fields are only added: without them, the vibe is told as it was.
+    #[test]
+    fn without_genres_and_family_the_vibe_is_told_as_before() {
+        let mut s = fresh("spotify:track:x", [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        s.genres = labels(["Hard Bop"]);
+        s.tempo = Some((123.456, true));
+        s.section = "chorus";
+        for (heard, slow) in [(0.0, 0.0), (9.0, 0.21)] {
+            (s.heard, s.slow) = (heard, slow);
+            for (i, v) in VIBES.iter().enumerate().step_by(5) {
+                let colors = VIBES[(i + 1) % VIBES.len()].colors;
+                let mut m = message_of(&s, v, colors, 0.37, 61.27);
+                let obj = m.as_object_mut().unwrap();
+                assert!(obj.remove("genres").is_some() && obj.remove("family").is_some());
+                assert_eq!(m.to_string(), old_message(&s, v, colors, 0.37, 61.27).to_string());
+            }
+        }
+    }
+
+    /// One vibe as the feed tells it, for the notes (`--nocapture`).
+    #[test]
+    fn a_vibe_as_told() {
+        let mut s = fresh("spotify:track:4uLU6hMCjMI75M1A2tKUQC", crate::dig::families_in("dubstep"));
+        for (f, a) in s.family.iter_mut().zip([0.0, 0.0, 0.4, 1.2, 0.3, 0.0, 0.1]) {
+            *f += a;
+        }
+        s.genres = labels(["Dubstep", "Bass Music", "Electronic"]);
+        s.tempo = Some((140.0, true));
+        s.section = "drop";
+        println!("{}", message_of(&s, &VIBES[5], VIBES[5].colors, 0.8, 74.2));
+    }
 
     fn pixels(rgb: [u8; 3]) -> Vec<u8> {
         rgb.iter().copied().cycle().take(3 * 400).collect()

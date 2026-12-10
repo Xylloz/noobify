@@ -50,6 +50,9 @@ pub struct Entry {
     /// (FAT and exFAT, as on many USB sticks).
     pub volume: u64,
     pub file_id: String,
+    /// The genre its tags name ("Deep House", "Rock; Pop"), as written; empty when they
+    /// name none, or for a song read before this was kept.
+    pub genre: String,
 }
 
 pub fn is_local(uri: &str) -> bool {
@@ -391,6 +394,9 @@ pub(crate) fn read(path: &Path, uri: &str, size: u64) -> Entry {
     }
     if let Some(album) = clean(tag.album()) {
         e.album = album;
+    }
+    if let Some(genre) = clean(tag.genre()) {
+        e.genre = genre;
     }
     // The front cover (else the first picture) is kept beside the others here.
     let pics = tag.pictures();

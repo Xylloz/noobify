@@ -517,11 +517,12 @@ pub fn heard(track: &Track, seconds: u64, position_ms: Option<u32>) {
     if seconds < ENOUGH {
         return;
     }
-    let start = with(|s| {
+    let (start, grew) = with(|s| {
         // (A song that isn't a mix is done with once it is in the queue.)
         if s.done.as_deref() == Some(track.uri.as_str()) {
-            return false;
+            return (false, false);
         }
+        let mut grew = false;
         let wants: Vec<Want> = match s.chapters(track) {
             Some(list) => {
                 let heard = chapters_heard(&list, seconds, position_ms);
@@ -531,6 +532,7 @@ pub fn heard(track: &Track, seconds: u64, position_ms: Option<u32>) {
                     mix.extend(&new);
                     mix.sort_unstable();
                     s.save();
+                    grew = true;
                 }
                 new.iter().filter_map(|&i| who(&chapter_song(&list[i].1))).collect()
             }
@@ -550,8 +552,12 @@ pub fn heard(track: &Track, seconds: u64, position_ms: Option<u32>) {
         if start {
             s.working = true;
         }
-        start
+        (start, grew)
     });
+    // A chapter heard whose genres were kept already: the mix's may have changed.
+    if grew {
+        crate::vibe::regenre();
+    }
     if start {
         std::thread::spawn(work);
     }
@@ -578,6 +584,8 @@ fn work() {
                 answered(s.cache(), &want, artist, got, crate::now_secs());
                 s.save();
             });
+            // The song playing is told its genres at once, if these were its own.
+            crate::vibe::regenre();
         }
     }
 }
