@@ -506,7 +506,7 @@ fn a_browsers_request_is_told_from_ours() {
 pub(crate) fn state() -> Value {
     let Some(player) = player() else { return json!({"t": "s", "track": null, "playing": false, "caps": CAPS}) };
     let s = player.state.locked();
-    let track = s.current().map(|t| {
+    let mut track = s.current().map(|t| {
         json!({
             "uri": t.uri,
             "name": t.name,
@@ -514,21 +514,34 @@ pub(crate) fn state() -> Value {
             "album": t.album,
             "art": t.art_big.as_ref().or(t.art.as_ref()),
             "duration_ms": t.duration_ms,
-            // A song from a file: where it plays from.
-            "file": crate::local::entry(&t.uri).map(|e| crate::local::file_url(std::path::Path::new(&e.path))),
         })
     });
+    let (playing, loading, ended, position_ms) = (s.playing && !s.loading, s.loading, s.ended, s.position_ms());
+    // The player is let go of before the local songs are asked about: they are read from
+    // their file the first time, which the player (and the window, waiting on it) must
+    // not be held through, nor one lock taken inside the other.
+    drop(s);
+    if let Some(file) = track.as_ref().and_then(|t| t["uri"].as_str()).and_then(playing_from) {
+        track.as_mut().expect("a track, as just read")["file"] = file.into();
+    }
     json!({
         "t": "s",
         "track": track,
-        "playing": s.playing && !s.loading,
-        "loading": s.loading,
+        "playing": playing,
+        "loading": loading,
         // The queue ran out (as against paused).
-        "ended": s.ended,
-        "position_ms": s.position_ms(),
+        "ended": ended,
+        "position_ms": position_ms,
         "volume": player.volume(),
         "caps": CAPS,
     })
+}
+
+/// A song from a file: the file:// address it plays from. Asked only of a local song
+/// (`local:`), so no other song has the local songs read for it.
+fn playing_from(uri: &str) -> Option<String> {
+    let entry = crate::local::is_local(uri).then(|| crate::local::entry(uri)).flatten()?;
+    Some(crate::local::file_url(std::path::Path::new(&entry.path)))
 }
 
 fn write(mut stream: TcpStream) {
@@ -793,6 +806,25 @@ mod play_tests {
         for away in [r"\\?\UNC\server\share\song.wav", r"\\server\share\song.wav", r"\\.\C:\song.wav", r"\\.\pipe\song.wav", r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\song.wav", r"\Music\song.wav", r"Music\song.wav", ""] {
             assert!(!own_drive(Path::new(away)), "{away}");
         }
+    }
+
+    /// The state reads the local songs only after it has let go of the player, and only
+    /// for a local song: `state` itself never asks them, `playing_from` does, after
+    /// `drop(s)`, and not at all for a song that isn't a file.
+    #[test]
+    fn the_state_asks_the_local_songs_with_the_player_let_go() {
+        let text = include_str!("remote.rs");
+        let from = text.find(concat!("pub(crate) fn ", "state()")).unwrap();
+        let body = &text[from..from + text[from..].find("\n}\n").unwrap()];
+        let (held, free) = body.split_once(concat!("drop", "(s);")).expect("the player is let go of by name");
+        assert!(held.contains("player.state.locked()") && !free.contains(".locked()"), "locked once, before it is let go");
+        assert!(!body.contains("local::"), "the local songs are asked through playing_from alone");
+        assert!(!held.contains("playing_from") && free.contains("playing_from"));
+        // (Looked up as a local song would be, had it been asked: it never is.)
+        let uri = "spotify:track:6habFhsOp2NvshLv26DqMb";
+        crate::local::put(vec![(uri.to_owned(), crate::local::Entry { path: "/music/never.wav".into(), ..Default::default() })]);
+        assert_eq!(super::playing_from(uri), None);
+        crate::local::forget(&[uri.to_owned()]);
     }
 
     /// Every state line says the feed plays files.
