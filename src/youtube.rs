@@ -2643,6 +2643,8 @@ struct Ctl {
     /// A staged sound let go (see `Playback::crossfade_in`): it takes the speakers over,
     /// playing or paused as `paused` says (released while paused, it stays paused).
     released: AtomicBool,
+    /// The blend it is coming in over is to end now (see `Playback::hurry`).
+    hurry: AtomicBool,
     /// The speakers it plays through (a seam's preview has its own: see `play_preview`).
     lane: crate::output::Lane,
 }
@@ -2713,6 +2715,17 @@ impl Playback {
 
     pub fn pause(&self, paused: bool) {
         self.0.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Ends the blend this is coming in over, within a tenth of a second and without a
+    /// step (crossfade turned off as it plays: see `output::Deck::hurry`).
+    pub fn hurry(&self) {
+        self.0.hurry.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hurried(&self) -> bool {
+        self.0.hurry.load(Ordering::Relaxed)
     }
 
     pub fn seek(&self, ms: u32) {
@@ -6605,6 +6618,9 @@ fn stream(cache: &Cache, ctl: &Arc<Ctl>, volume: &Arc<AtomicU32>, hold: &dyn Fn(
             }
             // (Windows sends no stream error when only the default device changes.)
             out.watch();
+            if ctl.hurry.swap(false, Ordering::Relaxed) {
+                out.hurry();
+            }
             if out.broken() {
                 // A song fading out as the speakers change is let go of there: the
                 // song after it plays on through the new ones.

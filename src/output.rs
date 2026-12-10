@@ -943,6 +943,32 @@ impl Decks {
         }
     }
 
+    /// A blend under way is brought to its end over the next `frames` (crossfade turned
+    /// off as it plays): both decks go on from the gains they have now, with no step,
+    /// and a tempo glide reaches the next song's own speed by then too. One with less
+    /// than that left is left as it is.
+    fn hurry(&mut self, frames: u64) {
+        let frames = frames.max(1);
+        let short = |pos: &mut u64, total: &mut u64| {
+            if *total - *pos > frames {
+                let t = *pos as f64 / (*total).max(1) as f64;
+                *pos = (t * frames as f64 / (1.0 - t)).round() as u64;
+                *total = *pos + frames;
+            }
+        };
+        if let Some((pos, total, _)) = self.primary_fade.as_mut() {
+            short(pos, total);
+        }
+        if let Some(f) = self.fading.as_mut() {
+            short(&mut f.fade_pos, &mut f.fade_total);
+        }
+        // (`t` goes by the next song's speed each frame, never under the lesser of its
+        // two: so it is there within `frames`.)
+        if let Some(g) = self.glide.as_mut() {
+            g.k = g.k.max((1.0 - g.t) / (frames as f64 * g.r.min(1.0)));
+        }
+    }
+
     /// Both decks let go of (a seek, a skip): faded out in a moment, never cut.
     fn clear(&mut self) {
         self.drop_primary();
@@ -1798,6 +1824,18 @@ impl Deck {
         }
         if decks.primary_id == self.id {
             self.out.shared.paused.store(on, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends the blend this deck is coming in over within a tenth of a second (see
+    /// `Decks::hurry`); armed to take over still, it does so with a blend that short.
+    pub fn hurry(&self) {
+        let frames = self.out.rate as u64 / 10;
+        let mut decks = self.out.shared.decks.locked();
+        if let Some(p) = decks.pending.as_mut().filter(|p| p.id == self.id) {
+            p.blend.frames = p.blend.frames.min(frames);
+        } else if decks.primary_id == self.id {
+            decks.hurry(frames);
         }
     }
 
@@ -3283,6 +3321,51 @@ mod tests {
         let after: Vec<f64> = out[total + 10..].iter().map(|f| f.1 as f64 * 1e6).collect();
         for w in after.windows(2) {
             assert!((w[1] - w[0] - 1.0).abs() < 0.2 && (w[1] - w[1].round()).abs() < 0.2, "not frame for frame after the glide: {w:?}");
+        }
+    }
+
+    /// Crossfade turned off a second into a 12 s blend (plain, shaped, beat-locked): the
+    /// blend is over within a tenth of a second, the song going gone and the next at its
+    /// own speed and full, and the sound never steps on the way.
+    #[test]
+    fn set_crossfade_zero_mid_blend_cancels_active_fading_deck() {
+        let rate = 48_000u32;
+        for (mode, glide) in [(TransitionMode::Fade, None), (TransitionMode::Fade, Some(0.95f32)), (TransitionMode::Fade, Some(1.05)), (TransitionMode::BassSwap, None)] {
+            let blend = Blend::of(TransitionSpec::of(mode, 12_000).glide(glide), rate);
+            let mut decks = Decks::new();
+            let (mut pa, mut pb) = (fault::Hooks::now().pace(rate), fault::Hooks::now().pace(rate));
+            decks.claim(1, None);
+            decks.ramp = RAMP;
+            decks.primary.extend(level(14 * rate as usize, 0.5));
+            decks.claim(2, Some(blend));
+            decks.primary.extend(level(14 * rate as usize, 0.5));
+            let mut last = 0.0;
+            for _ in 0..rate {
+                last = decks.frame(&mut pa, &mut pb).0;
+            }
+            // Left alone, it is still blending 9 s on (the defect: that, with crossfade off).
+            assert!(decks.fading.is_some() && decks.primary_fade.is_some() && decks.glide.is_some() == glide.is_some());
+            decks.hurry(rate as u64 / 10);
+            let mut step = 0.0f32;
+            for n in 0..rate as usize / 10 + 2 {
+                let l = decks.frame(&mut pa, &mut pb).0;
+                // (The filters of a shaped blend settle as fast as they sweep: a little more.)
+                step = step.max((l - last).abs());
+                last = l;
+                assert!(l.is_finite() && l.abs() <= 1.0, "{mode:?} {glide:?}: frame {n}: {l}");
+            }
+            assert!(decks.fading.is_none() && decks.primary_fade.is_none() && decks.glide.is_none() && decks.shaper.is_none(), "{mode:?} {glide:?}: still blending a tenth of a second on");
+            assert!(step < 0.02, "{mode:?} {glide:?}: stepped by {step}");
+            let alone = decks.frame(&mut pa, &mut pb).0;
+            assert!((alone - 0.5).abs() < 1e-3, "{mode:?} {glide:?}: the next song at {alone}");
+            // (One nearly over already is left as it is.)
+            let mut decks = Decks::new();
+            decks.claim(1, None);
+            decks.primary.extend(level(rate as usize, 0.5));
+            decks.claim(2, Some(Blend::of(TransitionSpec::of(mode, 50).glide(glide), rate)));
+            let held = (decks.primary_fade, decks.glide.as_ref().map(|g| g.k));
+            decks.hurry(rate as u64 / 10);
+            assert_eq!((decks.primary_fade, decks.glide.as_ref().map(|g| g.k)), held);
         }
     }
 

@@ -3722,7 +3722,10 @@ impl Engine {
             }
             Cmd::RevoiceGo(number) => self.revoice_due(number),
             Cmd::Crossfade(look) => self.crossfade_check(look),
-            Cmd::CrossfadeChanged | Cmd::MixChanged => self.crossfade_changed(),
+            Cmd::CrossfadeChanged | Cmd::MixChanged => {
+                self.blend_off();
+                self.crossfade_changed()
+            }
             Cmd::PartyMix(go) => self.party_mix(go.map(|g| *g)),
             Cmd::PartyMixStep(look) => self.party_step(look),
             Cmd::Preview(ask) => self.preview_start(*ask),
@@ -4359,6 +4362,23 @@ impl Engine {
             self.crossfade_staged = None;
         }
         self.crossfade_plan();
+    }
+
+    /// Crossfade turned off (no playlist's Mix on either) as a blend plays: the blend is
+    /// brought to its end at once (within a tenth of a second, without a step), not
+    /// played out for its seconds left with the next song still gliding to its speed.
+    /// One begun whose next song is still to come in comes in that short. (A blend with
+    /// the room is the room's, however this listener's crossfade is set.)
+    fn blend_off(&mut self) {
+        if crossfade_ms() != 0 || self.mixing() || crate::along::listening_along() {
+            return;
+        }
+        if let Some((_, spec)) = self.crossfade_go.as_mut() {
+            *spec = crate::output::TransitionSpec::of(crate::transitions::TransitionMode::Fade, 100);
+        } else if let (Some(_), Some((_, yt))) = (&self.fading_yt, &self.yt) {
+            crate::trace("audio: crossfade turned off; the blend playing is ended");
+            yt.hurry();
+        }
     }
 
     /// A blend begun (the next song loading to come in), or one with the room armed
@@ -11047,6 +11067,66 @@ mod mix_tests {
         assert!(paused(&mut lanes));
         engine.preview_stop(None);
         assert_eq!(preview_state().stage, PreviewStage::Idle);
+    }
+
+    /// Crossfade set to 0 as a blend plays: the song coming in is told to end the blend
+    /// (see `output::Decks::hurry`, where it is heard to); one begun and not yet heard
+    /// comes in over a tenth of a second. Not with crossfade still on, a playlist's Mix
+    /// on, or a blend that is the room's.
+    #[test]
+    fn set_crossfade_zero_mid_blend_cancels_active_fading_deck() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let blending = |tracks: Vec<Track>| {
+            let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = tracks;
+                s.index = Some(0);
+                (s.playing, s.loading) = (true, false);
+            }
+            engine.fading_yt = Some((1, youtube::Playback::idle_for_tests()));
+            engine.yt = Some((2, youtube::Playback::idle_for_tests()));
+            engine
+        };
+        let hurried = |engine: &Engine| engine.yt.as_ref().unwrap().1.hurried();
+        let plain = || vec![Track { uri: "t0".into(), duration_ms: 200_000, ..Default::default() }];
+        CROSSFADE_HERE.with(|c| c.set(Some(0)));
+        let mut engine = blending(plain());
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        assert!(hurried(&engine), "the blend plays on with crossfade off");
+        // (Nothing blending: nothing to end.)
+        let mut engine = blending(plain());
+        engine.fading_yt = None;
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        assert!(!hurried(&engine));
+        // Begun, the next song not yet in: it comes in over a tenth of a second.
+        let mut engine = blending(plain());
+        engine.yt = None;
+        engine.crossfade_go = Some((3, crate::output::TransitionSpec::of(TransitionMode::Auto, 12_000).glide(Some(0.95))));
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        let spec = engine.crossfade_go.unwrap().1;
+        assert!(spec.fade_secs <= 0.1 && spec.tempo_glide.is_none(), "{spec:?}");
+        // The room's blend, heard along, is the room's.
+        let mut engine = blending(plain());
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(None));
+        assert!(!hurried(&engine));
+        // A playlist's Mix on: its blends are its own.
+        let list = "mix-tests-blend-off";
+        let id = tr::list_id(crate::Kind::Playlist, list).unwrap();
+        tr::set_ephemeral(&id, Some(tr::PlaylistMix { enabled: true, ..Default::default() }));
+        let mut engine = blending(vec![Track { duration_ms: 200_000, ..from_list("t0", list) }]);
+        rt.block_on(engine.command(Cmd::MixChanged));
+        assert!(!hurried(&engine));
+        tr::set_ephemeral(&id, None);
+        // Crossfade made shorter, not turned off: the blend playing plays out.
+        CROSSFADE_HERE.with(|c| c.set(Some(2)));
+        let mut engine = blending(plain());
+        rt.block_on(engine.command(Cmd::CrossfadeChanged));
+        assert!(!hurried(&engine));
+        CROSSFADE_HERE.with(|c| c.set(None));
     }
 
     /// The crossfade made shorter (or the mix changed) while the next song was got ready
