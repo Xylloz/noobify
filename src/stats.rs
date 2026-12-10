@@ -65,16 +65,31 @@ impl Play {
         heard.min(1.0) * (self.span() as f32 / 240_000.0).clamp(1.0, 3.0)
     }
 
-    /// Where it was played from: 0 Spotify, 1 YouTube, 2 SoundCloud.
+    /// Where it was played from, as `SOURCES` names them: a file of this PC's and a
+    /// record from the catalogue (the open one's, or Discogs') are their own, not
+    /// Spotify's, which is a song of Spotify's and one read from its history.
     fn source(&self) -> usize {
         if self.uri.starts_with("youtube:") {
             1
         } else if self.uri.starts_with("soundcloud:") {
             2
+        } else if crate::local::is_local(&self.uri) {
+            3
+        } else if crate::youtube::is_record(&self.uri) {
+            4
         } else {
             0
         }
     }
+}
+
+/// Where a listen was played from (see `Play::source`), as "Played from" names each.
+const SOURCES: [&str; 5] = ["Spotify", "YouTube", "SoundCloud", "Local", "Catalogue"];
+
+/// Whether "Played from" has a row for source `i`: YouTube and SoundCloud always, the
+/// others once anything was ever played from them (`ever`).
+fn source_shown(i: usize, ever: &[bool; SOURCES.len()]) -> bool {
+    matches!(i, 1 | 2) || ever[i]
 }
 
 fn file() -> std::path::PathBuf {
@@ -1219,9 +1234,9 @@ pub(crate) struct Summary {
     hours: [u32; 24],
     /// Time listened on each day of the week, Monday first, and from each source.
     weekdays: [u64; 7],
-    sources: [u64; 3],
+    sources: [u64; SOURCES.len()],
     /// Whether anything in the whole log came from each source.
-    ever: [bool; 3],
+    ever: [bool; SOURCES.len()],
     streak: u32,
     best_streak: u32,
     /// The day with the most listens: (day, listens, time).
@@ -1357,7 +1372,7 @@ fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
         }
     }
 
-    let (mut hours, mut weekdays, mut sources) = ([0u32; 24], [0u64; 7], [0u64; 3]);
+    let (mut hours, mut weekdays, mut sources) = ([0u32; 24], [0u64; 7], [0u64; SOURCES.len()]);
     for p in &plays {
         hours[hour_of(p.at)] += 1;
         weekdays[weekday(day_of(p.at))] += p.ms as u64;
@@ -1391,7 +1406,7 @@ fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
     let (long, songs): (Vec<&Play>, Vec<&Play>) = plays.iter().copied().partition(|p| p.long());
     let mut mixes = top(&long, 50, |p| Some((p.name.clone(), p.artist.clone())));
     mixes.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.name.cmp(&b.name)));
-    let mut ever = [false; 3];
+    let mut ever = [false; SOURCES.len()];
     all.iter().for_each(|p| ever[p.source()] = true);
 
     // An artist is shown by their portrait; failing that, by a cover of theirs.
@@ -2444,12 +2459,12 @@ impl App {
                                 calendar(ui, &s, todo);
                             }
                             // Where the listening came from. YouTube and SoundCloud always
-                            // have their row; Spotify once anything was played from it.
+                            // have their row; the others once anything was played from them.
                             let total: u64 = s.sources.iter().sum::<u64>().max(1);
                             ui.add_space(14.0);
                             ui.label(RichText::new("Played from").size(11.5).color(p.dim));
                             let most = s.sources.iter().copied().max().unwrap_or(0);
-                            for (i, name) in ["Spotify", "YouTube", "SoundCloud"].iter().enumerate().filter(|(i, _)| *i > 0 || s.ever[*i]) {
+                            for (i, name) in SOURCES.iter().enumerate().filter(|(i, _)| source_shown(*i, &s.ever)) {
                                 let ms = s.sources[i];
                                 share_row(ui, name, &if ms > 0 { length(ms) } else { "Nothing yet".to_owned() }, ms as f32 / total as f32, ms > 0 && ms == most);
                             }
@@ -2842,6 +2857,30 @@ mod tests {
         // The ties go by name, the same every time.
         let tie = vec![heard_at("u:2", "Zed", "Artist A", now), heard_at("u:1", "Abe", "Artist B", now)];
         assert_eq!(top_tracks_in(&tie, now, Window::Weeks4, 5).into_iter().map(|t| t.0.name).collect::<Vec<_>>(), ["Abe", "Zed"]);
+    }
+
+    /// "Played from" says where each listen came from: a file of this PC's and a record
+    /// from the catalogue (the open one's, Discogs') are their own, not Spotify's.
+    #[test]
+    fn played_from_counts_files_and_catalogue_records_as_their_own() {
+        let day = 86_400;
+        let from = |uri: &str| heard_at(uri, "Song", "Artist", 500 * day).source();
+        assert_eq!(SOURCES[from("spotify:track:a")], "Spotify");
+        assert_eq!(SOURCES[from("youtube:abc")], "YouTube");
+        assert_eq!(SOURCES[from("soundcloud:1")], "SoundCloud");
+        assert_eq!(SOURCES[from("local:/music/a.mp3")], "Local");
+        assert_eq!(SOURCES[from("deezer:1")], "Catalogue");
+        assert_eq!(SOURCES[from("discogs:1:2")], "Catalogue");
+        // Summed apart, and Spotify's row not there for them.
+        let plays = vec![heard_at("local:/music/a.mp3", "A", "Artist", 500 * day), heard_at("deezer:1", "B", "Artist", 500 * day), heard_at("discogs:1:2", "C", "Artist", 500 * day)];
+        let s = summarise(&plays, &Looks::default(), 0, 500);
+        assert_eq!(s.sources, [0, 0, 0, 200_000, 400_000]);
+        assert_eq!(s.ever, [false, false, false, true, true]);
+        let shown: Vec<&str> = SOURCES.iter().enumerate().filter(|(i, _)| source_shown(*i, &s.ever)).map(|(_, n)| *n).collect();
+        assert_eq!(shown, ["YouTube", "SoundCloud", "Local", "Catalogue"]);
+        // As before for the rest: YouTube and SoundCloud always, Spotify once played from.
+        assert!(!source_shown(0, &[false; 5]) && source_shown(1, &[false; 5]) && source_shown(2, &[false; 5]) && !source_shown(3, &[false; 5]));
+        assert!(source_shown(0, &[true, false, false, false, false]));
     }
 
     /// An empty log, or a clock before every listen, gives nothing and never panics.
