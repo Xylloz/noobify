@@ -3265,6 +3265,11 @@ impl App {
         }
     }
 
+    /// Carries out what `song_chrome` gave.
+    pub(crate) fn carry_out(&mut self, ctx: &egui::Context, picked: Picked) {
+        self.song_act(ctx, picked.0);
+    }
+
     /// Carries out what was picked for one song (from its menu, wherever it was).
     fn song_act(&mut self, ctx: &egui::Context, act: Act) {
         match act {
@@ -5628,8 +5633,24 @@ impl App {
         let centred = !has_words;
         let layout = if centred { Layout::top_down(Align::Center) } else { Layout::top_down(Align::Min) };
         let mut words_ui = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(layout));
-        let title = words_ui.add(Label::new(RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold())).truncate().sense(Sense::click()));
+        // The song's ⋯ ends the title's line (but in theater, which has the title and
+        // artist only): a title that would run under it ends before it.
+        let title_text = RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold());
+        let natural = egui::WidgetText::from(title_text.clone()).into_galley(&words_ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+        let tight = !theater && natural > text.width() - if centred { 72.0 } else { 36.0 };
+        let title = words_ui.scope(|ui| {
+            if tight {
+                ui.set_max_width(text.width() - 36.0);
+            }
+            ui.add(Label::new(title_text).truncate().sense(Sense::click()))
+        }).inner;
         crate::entity_menu::context(&title, |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
+        if !theater {
+            let more = Rect::from_center_size(pos2(text.right() - 14.0, title.rect.center().y), vec2(28.0, 28.0));
+            if let Some(picked) = song_chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, "now-playing", Chrome { more: Some(snap(&words_ui, more)), always: true, ..Default::default() }) {
+                self.carry_out(&ctx, picked);
+            }
+        }
         if let Some(act) = song_pick.take() {
             self.song_act(&ctx, act);
         }
@@ -6237,7 +6258,9 @@ impl App {
         let mut right_left = full.right() - right_need;
         // Save and download follow the title; download goes when room is very short.
         let actions = if left_w >= 250.0 { 2.0 } else { 1.0 };
-        let name_w = (left_w - art - 18.0 - actions * 32.0).max(40.0);
+        // The song's ⋯ is always there, but for a bar with no room for a title beside it.
+        let more_w = bar_more(left_w);
+        let name_w = (left_w - art - 18.0 - actions * 32.0 - more_w).max(40.0);
         ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.horizontal_centered(|ui| {
             ui.allocate_ui_with_layout(vec2(left_w, row.height()), Layout::left_to_right(Align::Center), |ui| {
                 ui.set_width(left_w);
@@ -6301,10 +6324,21 @@ impl App {
                         let by = ui.scope(|ui| {
                             // The artist keeps at least half the line when there is an album too.
                             // (An error leaves room for its "Report" after it.)
-                            ui.set_max_width(if album.is_some() { whole * 0.55 } else if error.is_some() { (whole - 52.0).max(40.0) } else { whole });
-                            ui.add(Label::new(text).truncate().sense(Sense::click()))
+                            let room = if album.is_some() { whole * 0.55 } else if error.is_some() { (whole - 52.0).max(40.0) } else { whole };
+                            ui.set_max_width(room);
+                            // Several artists, each with a page: each name is its own link.
+                            if error.is_none() && slow.is_none() && each_linked(&t.credits) {
+                                let names = t.credits.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                                let wide = ui.painter().layout_no_wrap(names, FontId::proportional(12.0), p.dim).size().x;
+                                let (line, _) = ui.allocate_exact_size(vec2(wide.min(room), 16.0), Sense::hover());
+                                if let Some(nav) = name_links(ui, line, &t.credits, 12.0, "bar", &t.uploader) {
+                                    open = Some(nav);
+                                }
+                                return None;
+                            }
+                            Some(ui.add(Label::new(text).truncate().sense(Sense::click())))
                         });
-                        if uploaded_by(by.inner, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artists.is_empty() {
+                        if by.inner.is_some_and(|by| uploaded_by(by, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) && !t.artists.is_empty() {
                             open = Some(artist_nav(t));
                         }
                         if let Some(e) = &error {
@@ -6337,6 +6371,13 @@ impl App {
                         Some(crate::songs::HeartDo::Toggle) => song_pick = Some(Act::Like(t.clone(), !liked)),
                         Some(crate::songs::HeartDo::SaveTo) => song_pick = Some(Act::SaveTo(t.clone(), spot)),
                         None => {}
+                    }
+                    // Everything else that can be done with it, a click away: its menu.
+                    if more_w > 0.0 {
+                        let (spot, _) = ui.allocate_exact_size(vec2(more_w, 32.0), Sense::hover());
+                        if let Some(picked) = song_chrome(ui, &Site::on(Surface::MiniPlayer), t, liked, &self.playlists, "bar", Chrome { more: Some(snap(ui, spot)), always: true, ..Default::default() }) {
+                            self.carry_out(&ui.ctx().clone(), picked);
+                        }
                     }
                     if let Some(act) = song_pick.take() {
                         self.song_act(&ui.ctx().clone(), act);
@@ -7598,6 +7639,18 @@ fn artist_link(nav: &Nav, page_link: &str) -> Option<String> {
         Nav::Artist(r) => crate::artists::link(r, page_link),
         _ => None,
     }
+}
+
+/// Whether a song's line of artists is better as a link each (see `name_links`) than as
+/// one link to the first: when more than one of them has a page of their own.
+fn each_linked(credits: &[(String, String)]) -> bool {
+    credits.iter().filter(|(_, id)| !id.is_empty()).count() > 1
+}
+
+/// How wide the ⋯ of the song in the player bar is, in a left block `left_w` wide: none
+/// only where it would leave the title no room.
+fn bar_more(left_w: f32) -> f32 {
+    if left_w >= 200.0 { 32.0 } else { 0.0 }
 }
 
 /// The page of a song's first artist (see `crate::artist_page`).
@@ -9214,6 +9267,31 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// The song playing has its ⋯ in sight, in the player bar and on its page, with the same
+/// menu as a right-click there; and a line of artists who each have a page is a link each.
+#[cfg(test)]
+#[test]
+fn the_song_playing_has_its_more_button_in_sight() {
+    // The bar: there at every width the title still has room beside it.
+    assert_eq!((bar_more(368.0), bar_more(326.0), bar_more(200.0), bar_more(160.0)), (32.0, 32.0, 32.0, 0.0));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    for (surface, id) in [("MiniPlayer", "\"bar\""), ("NowPlaying", "\"now-playing\"")] {
+        let drawn = format!("song_chrome(ui, &Site::on(Surface::{surface}), t, liked, &self.playlists, {id}, Chrome {{ more: Some(");
+        let drawn_own = format!("song_chrome(&words_ui, &Site::on(Surface::{surface}), &t, liked, &self.playlists, {id}, Chrome {{ more: Some(");
+        let at = code.find(&drawn).or_else(|| code.find(&drawn_own)).unwrap_or_else(|| panic!("{surface} has no ⋯"));
+        // In sight without the pointer on it.
+        assert!(code[at..].lines().next().unwrap().contains("always: true"), "{surface}");
+    }
+    // One link per artist only when more than one has a page: else the line is one link.
+    let credit = |name: &str, id: &str| (name.to_owned(), id.to_owned());
+    assert!(each_linked(&[credit("A", "1"), credit("B", "2")]));
+    assert!(!each_linked(&[credit("A", "1"), credit("B", "")]));
+    assert!(!each_linked(&[credit("A", "1")]));
+    assert!(!each_linked(&[]));
+    assert!(code.contains("if error.is_none() && slow.is_none() && each_linked(&t.credits) {"));
 }
 
 /// A chip for what has to be asked of the internet (an artist's radio): offline (see
@@ -13705,6 +13783,43 @@ fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &
             *act = Some(take_out);
         }
     }
+}
+
+/// What a listener picked for a song from its chrome (see `song_chrome`), to be carried
+/// out with `App::carry_out`.
+pub(crate) struct Picked(Act);
+
+/// Where a song's chrome is drawn (see `song_chrome`): the response that takes its
+/// right-click, and the spots of its heart and its ⋯, each only where the row has one.
+#[derive(Default)]
+pub(crate) struct Chrome<'a> {
+    pub on: Option<&'a egui::Response>,
+    pub heart: Option<Rect>,
+    pub more: Option<Rect>,
+    /// The heart's outline and the ⋯ show without the pointer on the row.
+    pub always: bool,
+}
+
+/// A song's chrome, the same wherever the song is drawn: its menu on a right-click, its
+/// heart and its ⋯, with the surface's own menu (see `entity_menu`). Gives what was
+/// picked, if anything.
+pub(crate) fn song_chrome(ui: &Ui, site: &Site, t: &Track, liked: bool, playlists: &[Card], id: impl std::hash::Hash + Copy, at: Chrome) -> Option<Picked> {
+    let mut pick = None;
+    let hot = at.always || at.on.is_some_and(|r| r.hovered() || r.context_menu_opened()) || at.heart.is_some_and(|r| ui.rect_contains_pointer(r)) || at.more.is_some_and(|r| ui.rect_contains_pointer(r));
+    if let Some(more) = at.more {
+        crate::songs::more(ui, more, id, hot, |ui| entity_menu(ui, site, EntityRef::Track(t), liked, playlists, &mut pick));
+    }
+    if let Some(heart) = at.heart {
+        match crate::songs::heart(ui, heart, id, liked, hot, 13.0, None) {
+            Some(crate::songs::HeartDo::Toggle) => pick = Some(Act::Like(t.clone(), !liked)),
+            Some(crate::songs::HeartDo::SaveTo) => pick = Some(Act::SaveTo(t.clone(), heart)),
+            None => {}
+        }
+    }
+    if let Some(on) = at.on {
+        crate::entity_menu::context(on, |ui| entity_menu(ui, site, EntityRef::Track(t), liked, playlists, &mut pick));
+    }
+    pick.map(Picked)
 }
 
 /// The menu of a song or a card at `spot`, on a right-click or its ⋯: the one way to a
