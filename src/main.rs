@@ -2669,6 +2669,16 @@ fn page_key(nav: &Nav) -> Option<String> {
     })
 }
 
+/// A page still loading ahead, as it becomes the page on screen: a Dig's songs so far
+/// without what was turned down since they were picked (`wanted`: `dig::still_wanted`),
+/// as one already made ready is opened; any other page as it is.
+fn ahead_as_opened(key: &str, page: Page, wanted: impl FnOnce(Vec<Track>) -> Vec<Track>) -> Page {
+    if !is_dig(key) {
+        return page;
+    }
+    Page { tracks: wanted(page.tracks.clone()), ..page }
+}
+
 /// What a Dig is kept under: its filter as set, and, when it draws from Discogs, what
 /// that draw is kept to (`discogs::Wanted`), which is no part of the crates' filter.
 fn dig_key(dig: &dig::Filter, discogs: &discogs::Wanted) -> String {
@@ -4108,6 +4118,7 @@ impl App {
         // not been, rather than a second one begun beside it.
         if let Some(ahead) = page_key(&nav).and_then(|key| self.ahead.iter().find(|(_, (k, _))| *k == key).map(|(id, _)| *id)) {
             let (key, page) = self.ahead.remove(&ahead).unwrap();
+            let page = ahead_as_opened(&key, page, dig::still_wanted);
             if let Some(hurry) = self.hurry.remove(&ahead) {
                 if page.tracks.is_empty() && page.sections.is_empty() {
                     *hurry.waited.locked() = Some(jobs::waited());
@@ -8260,6 +8271,26 @@ mod dig_key_tests {
             assert_ne!(dig_key(&crates, &any), dig_key(&discogs_mode, &any));
         }
         assert!(super::is_dig(&dig_key(&discogs_mode, &jazz)));
+    }
+
+    /// A Dig opened while it is still loading ahead shows the songs it has so far
+    /// without what was turned down since, as one made ready does; another page still
+    /// loading ahead (an album) is shown as it is.
+    #[test]
+    fn a_dig_still_loading_ahead_is_opened_without_what_was_turned_down() {
+        use super::{Page, Track, ahead_as_opened};
+        let song = |uri: &str| Track { uri: uri.into(), ..Default::default() };
+        let page = || Page { label: "dig", tracks: vec![song("youtube:AheadKeep001"), song("youtube:AheadGone001")], ..Default::default() };
+        let wanted = |tracks: Vec<Track>| tracks.into_iter().filter(|t| !t.uri.contains("Gone")).collect::<Vec<_>>();
+        let uris = |p: Page| p.tracks.into_iter().map(|t| t.uri).collect::<Vec<_>>();
+        let key = dig_key(&dig::Filter::default(), &discogs::Wanted::default());
+        let opened = ahead_as_opened(&key, page(), wanted);
+        assert_eq!(opened.label, "dig");
+        assert_eq!(uris(opened), ["youtube:AheadKeep001"]);
+        assert_eq!(uris(ahead_as_opened("album-1", page(), |_| panic!("not a Dig: not filtered"))).len(), 2);
+        // (And `go` opens it through this, with the Dig's own filter.)
+        let main = include_str!("main.rs");
+        assert_eq!(main.matches("ahead_as_opened(&key, page, dig::still_wanted)").count(), 2, "its call, and this line");
     }
 }
 
