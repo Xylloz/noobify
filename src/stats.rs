@@ -1516,7 +1516,7 @@ enum Look {
 /// card, an album's id); else a search for it.
 fn page_of(look: Look, found: Option<crate::api::Card>) -> Nav {
     match (look, found) {
-        (Look::Artist(_), Some(card)) => Nav::Artist(card),
+        (Look::Artist(_), Some(card)) => Nav::artist(card),
         (Look::Album(..), Some(card)) => Nav::Album(card.id),
         (Look::Artist(name), None) => Nav::Search(name),
         (Look::Album(artist, album), None) => Nav::Search(format!("{artist} {album}")),

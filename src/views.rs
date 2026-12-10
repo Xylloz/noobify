@@ -7,7 +7,7 @@ use crate::theme::{self, icons, pal};
 use crate::keys::{self, Act as Hot};
 use crate::pinned::{Pin, Shelf, Spot};
 use crate::songs::Place;
-use crate::{App, Edit, Kind, NameDialog, Nav, config, liked_card, nav_for};
+use crate::{App, ArtistRef, Edit, Kind, NameDialog, Nav, config, liked_card, nav_for};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Key, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
 };
@@ -111,6 +111,8 @@ enum Act {
     Party(crate::along::Ask),
     /// Open a web page.
     Link(String),
+    /// Copy an artist's own link (see `artists::link`), and say whose it is.
+    CopyLink(String, String),
 }
 
 /// What can be done to a local song, from its right-click menu.
@@ -1671,8 +1673,9 @@ impl App {
             for (i, (kind, key, c)) in listed.into_iter().enumerate() {
                 let is_pinned = i < pins;
                 let here = match (&self.nav, kind) {
-                    (Some(Nav::Playlist(x)), Kind::Playlist) | (Some(Nav::Artist(x)), Kind::Artist) => x.id == c.id,
-                    (Some(Nav::Channel(x)), Kind::Artist) => self.page.link == c.id || x.id == c.id || (self.page.label == "artist" && self.page.kin.iter().any(|m| m.page == c.id)),
+                    (Some(Nav::Artist(ArtistRef::Channel(x))), Kind::Artist) => self.page.link == c.id || x.id == c.id || (self.page.label == "artist" && self.page.kin.iter().any(|m| m.page == c.id)),
+                    (Some(Nav::Playlist(x)), Kind::Playlist) => x.id == c.id,
+                    (Some(Nav::Artist(x)), Kind::Artist) => x.id == c.id,
                     (Some(Nav::Album(id)), Kind::Album) | (Some(Nav::YouTube(id)), Kind::YtList) => *id == c.id,
                     _ => false,
                 };
@@ -1833,10 +1836,10 @@ impl App {
             // its page was opened from.)
             Nav::Album(_) | Nav::YouTube(_) if self.page.album.as_ref().is_some_and(|a| has(&self.albums, &a.id)) => self.page.album.as_ref().map(|a| Pin::new(Shelf::Album, &a.id)),
             Nav::Album(id) if has(&self.albums, id) => Some(Pin::new(Shelf::Album, id)),
-            Nav::Artist(c) if has(&self.artists, &c.id) => Some(Pin::new(Shelf::Artist, &c.id)),
-            Nav::Channel(_) if has(&self.artists, &self.page.link) => Some(Pin::new(Shelf::Artist, &self.page.link)),
+            Nav::Artist(c) if !c.channel() && has(&self.artists, &c.id) => Some(Pin::new(Shelf::Artist, &c.id)),
+            Nav::Artist(ArtistRef::Channel(_)) if has(&self.artists, &self.page.link) => Some(Pin::new(Shelf::Artist, &self.page.link)),
             // (Followed as the artist it was put together with: see `followed_as`.)
-            Nav::Channel(_) if self.page.label == "artist" => self.page.kin.iter().find(|m| has(&self.artists, &m.page)).map(|m| Pin::new(Shelf::Artist, &m.page)),
+            Nav::Artist(ArtistRef::Channel(_)) if self.page.label == "artist" => self.page.kin.iter().find(|m| has(&self.artists, &m.page)).map(|m| Pin::new(Shelf::Artist, &m.page)),
             _ => None,
         }
     }
@@ -1936,19 +1939,22 @@ impl App {
         let is_home = matches!(self.nav, Some(Nav::Home));
         let is_liked = matches!(self.nav, Some(Nav::Liked));
         let artist = match &self.nav {
-            Some(Nav::Artist(c)) => Some(c.id.clone()),
+            Some(Nav::Artist(c)) if !c.channel() => Some(c.id.clone()),
             // A channel put together with an artist's entry is that artist's page.
-            Some(Nav::Channel(_)) if self.page.label == "artist" => Some(self.page.link.clone()),
+            Some(Nav::Artist(ArtistRef::Channel(_))) if self.page.label == "artist" => Some(self.page.link.clone()),
             _ => None,
         };
         // A channel's page is laid out as an artist's: it is the page of the artist of
         // the uploads it has.
         // (One put together with an artist's entry is headed and listed as that artist's.)
-        let channel = matches!(self.nav, Some(Nav::Channel(_))) && self.page.label != "artist";
+        let channel = matches!(self.nav, Some(Nav::Artist(ArtistRef::Channel(_)))) && self.page.label != "artist";
         let round = artist.is_some() || channel;
         // An artist's page lists the five best known songs until asked for all ten;
         // playing from it plays them all either way. A channel's lists all its uploads.
-        let rows = if artist.is_some() && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
+        // (One put together from this PC's own songs, known by name alone, lists them all:
+        // see `artists::ArtistViewModel`.)
+        let top_five = artist.as_deref().is_some_and(|id| !id.is_empty());
+        let rows = if top_five && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
         // A playlist (or the liked songs) can be played as a mix (see `transitions`): its
         // header has a Mix chip, and while it's on, its seams show between its songs.
         let mix_now = match &self.nav {
@@ -2202,7 +2208,7 @@ impl App {
                                 // (An artist of several accounts is followed when any of them is.)
                                 // (And one followed by the link its page was opened by.)
                                 let opened_by = match &self.nav {
-                                    Some(Nav::Channel(c)) if c.id.starts_with("https://") => Some(c.id.clone()),
+                                    Some(Nav::Artist(ArtistRef::Channel(c))) if c.id.starts_with("https://") => Some(c.id.clone()),
                                     _ => None,
                                 };
                                 let pages: Vec<String> = [id.clone(), own.0.clone()].into_iter().chain(opened_by).chain(self.page.kin.iter().map(|m| m.page.clone())).collect();
@@ -2215,6 +2221,14 @@ impl App {
                                 // (Offline it is greyed, saying why, as a song's radio is.)
                                 if net_chip(ui, "Artist radio").clicked() {
                                     act = Some(Act::Open(Nav::Radio(crate::artist_radio(id, &me.name, me.art))));
+                                }
+                            }
+                            // An artist is shared by their own link where they are (Spotify's
+                            // page of them, a channel's or a profile's own): one known only
+                            // here has none (see `artists::link`).
+                            if let Some(link) = self.nav.as_ref().and_then(|nav| artist_link(nav, &self.page.link)) {
+                                if chip_response(ui, "Share", false).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Copies a link to this artist's page").clicked() {
+                                    act = Some(Act::CopyLink(link, self.page.title.clone()));
                                 }
                             }
                             // An album is saved to the library in one click, and taken out
@@ -2514,7 +2528,7 @@ impl App {
             // A channel whose uploads couldn't be listed says so as an empty or limited
             // page does, not as an error.
             let channel_trouble = match (&self.nav, &self.page_error) {
-                (Some(Nav::Channel(c)), Some(e)) => {
+                (Some(Nav::Artist(ArtistRef::Channel(c))), Some(e)) => {
                     if channel_unlisted(ui, e, &c.id) {
                         act = self.nav.clone().map(Act::Reload);
                     }
@@ -2744,7 +2758,7 @@ impl App {
             // (A search lists its songs in full only on its Songs tab.)
             if !shown.is_empty() && (!searching || self.search_tab.1 == 1) {
                 if round {
-                    ui.label(RichText::new(if channel { "Latest uploads" } else { "Popular" }).size(19.0).strong().family(theme::bold()));
+                    ui.label(RichText::new(if channel { "Latest uploads" } else if top_five { "Popular" } else { "On this PC" }).size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
                 }
                 // A playlist made here, in its own order: its songs can be dragged about.
@@ -2790,7 +2804,7 @@ impl App {
                         });
                     }
                 }
-                if artist.is_some() && shown.len() > 5 {
+                if top_five && shown.len() > 5 {
                     ui.add_space(6.0);
                     let word = if self.popular_all { "Show less" } else { "Show more" };
                     if ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -3256,6 +3270,10 @@ impl App {
             Act::Forget(t) => self.forget_played(&[t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name)),
             Act::Party(ask) => drop(crate::along::ask(ask)),
             Act::Link(url) => crate::remote::open_url(&url),
+            Act::CopyLink(link, name) => {
+                ctx.copy_text(link);
+                self.toast = Some((std::time::Instant::now(), format!("Link to {name} copied. Pasted into noobify's search, it opens their page")));
+            }
             Act::FindAlbum(t) => self.find_album(ctx, t),
             Act::ShareList(expiry) => {
                 let (tx, wake, title, tracks, mix) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned(), self.page.tracks.clone(), self.share_mix());
@@ -7481,7 +7499,7 @@ fn album_by(page: &crate::Page) -> Option<Vec<(String, Option<Nav>)>> {
         let want = crate::lyrics::norm(name);
         let named: Vec<&(String, String)> = credits.iter().filter(|(n, _)| !want.is_empty() && crate::lyrics::norm(n) == want).collect();
         let (n, id) = named.iter().find(|(_, id)| !id.is_empty()).or(named.first())?;
-        Some(Nav::Artist(Card { id: id.clone(), name: n.clone(), sub: "Artist".into(), ..Default::default() }))
+        Some(Nav::artist(Card { id: id.clone(), name: n.clone(), sub: "Artist".into(), ..Default::default() }))
     };
     let words: Vec<&str> = names.split(", ").collect();
     let mut parts = Vec::new();
@@ -7510,7 +7528,7 @@ fn an_albums_artists_are_links_whatever_commas_their_names_have() {
     let song = |artists: &str, credits: &[(&str, &str)]| Track { artists: artists.into(), credits: credits.iter().map(|(n, id)| (n.to_string(), id.to_string())).collect(), ..Default::default() };
     let album = |sub: &str, tracks: Vec<Track>| crate::Page { label: "album", sub: sub.into(), tracks, ..Default::default() };
     let links = |page: &crate::Page| -> Vec<(String, Option<String>)> {
-        album_by(page).unwrap_or_default().into_iter().map(|(text, nav)| (text, nav.map(|n| match n { Nav::Artist(c) => c.id, _ => panic!("an artist's page") }))).collect()
+        album_by(page).unwrap_or_default().into_iter().map(|(text, nav)| (text, nav.map(|n| match n { Nav::Artist(c) => c.into_card().id, _ => panic!("an artist's page") }))).collect()
     };
     let part = |text: &str, id: Option<&str>| (text.to_owned(), id.map(str::to_owned));
     // A comma in a name is not where one artist ends.
@@ -7549,6 +7567,15 @@ fn linked_line(ui: &mut Ui, parts: &[(String, Option<Nav>)], color: Color32) -> 
         }
     });
     open
+}
+
+/// The link an artist's page is shared by, for a page that is an artist's (see
+/// `artists::link`).
+fn artist_link(nav: &Nav, page_link: &str) -> Option<String> {
+    match nav {
+        Nav::Artist(r) => crate::artists::link(r, page_link),
+        _ => None,
+    }
 }
 
 /// The page of a song's first artist (see `crate::artist_page`).
@@ -7638,7 +7665,7 @@ fn name_links(ui: &Ui, rect: Rect, names: &[(String, String)], size: f32, row: i
         x = at.right();
         painter.galley_with_override_text_color(at.min, galley, if resp.hovered() { p.text } else { p.dim });
         if resp.clicked() && !id.is_empty() {
-            open = Some(Nav::Artist(Card { id: id.clone(), name: name.clone(), sub: "Artist".into(), ..Default::default() }));
+            open = Some(Nav::artist(Card { id: id.clone(), name: name.clone(), sub: "Artist".into(), ..Default::default() }));
         }
         if i + 1 < names.len() {
             let comma = painter.layout_no_wrap(", ".to_owned(), FontId::proportional(size), p.dim);
@@ -12621,8 +12648,8 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
 /// tuned in to nobody.
 fn followable(nav: Option<&Nav>, page: &crate::Page) -> Option<(String, &'static str)> {
     match nav? {
-        Nav::Artist(c) if !c.id.is_empty() => Some((c.id.clone(), "Artist")),
-        Nav::Channel(_) if page.link.starts_with("https://") => Some((page.link.clone(), if page.link.contains("//soundcloud.com/") { "SoundCloud" } else { "YouTube channel" })),
+        Nav::Artist(c) if !c.channel() && !c.id.is_empty() => Some((c.id.clone(), "Artist")),
+        Nav::Artist(ArtistRef::Channel(_)) if page.link.starts_with("https://") => Some((page.link.clone(), if page.link.contains("//soundcloud.com/") { "SoundCloud" } else { "YouTube channel" })),
         _ => None,
     }
 }
@@ -12674,12 +12701,12 @@ fn a_channel_put_together_with_an_artist_follows_and_tunes_in_to_the_artist() {
 #[test]
 fn an_artist_with_no_id_yet_has_no_follow_radio_or_split() {
     let page = crate::Page::default();
-    let named = Nav::Artist(Card { name: "Juice WRLD".into(), ..Default::default() });
+    let named = Nav::artist(Card { name: "Juice WRLD".into(), ..Default::default() });
     assert!(followable(Some(&named), &page).is_none());
     let found = Card { id: "abc".into(), name: "Juice WRLD".into(), ..Default::default() };
-    assert_eq!(followable(Some(&Nav::Artist(found)), &page), Some(("abc".into(), "Artist")));
+    assert_eq!(followable(Some(&Nav::artist(found)), &page), Some(("abc".into(), "Artist")));
     // A channel: by its link, once its page has said it.
-    let channel = Nav::Channel(Card { id: "youtube:abcdefghijk".into(), ..Default::default() });
+    let channel = Nav::channel(Card { id: "youtube:abcdefghijk".into(), ..Default::default() });
     assert!(followable(Some(&channel), &page).is_none());
     let page = crate::Page { link: "https://soundcloud.com/flume".into(), ..Default::default() };
     assert_eq!(followable(Some(&channel), &page), Some(("https://soundcloud.com/flume".into(), "SoundCloud")));
@@ -14037,7 +14064,7 @@ impl App {
             Some(Nav::Liked) => "liked",
             Some(Nav::Playlist(_)) => "playlist",
             Some(Nav::Album(_)) => "album",
-            Some(Nav::Artist(_) | Nav::Channel(_)) => "artist",
+            Some(Nav::Artist(_)) => "artist",
             Some(Nav::Search(_)) => "search",
             Some(Nav::Radio(_)) => "radio",
             Some(Nav::NowPlaying) => "now",
@@ -14421,7 +14448,7 @@ fn share_is_on_lists_and_says_what_was_left_out() {
     }
     assert!(shares_as_list(Some(&Nav::YouTube("https://www.youtube.com/playlist?list=PL1".into())), "youtube", true));
     assert!(!shares_as_list(Some(&Nav::YouTube("https://www.youtube.com/watch?v=x".into())), "youtube", false));
-    assert!(!shares_as_list(Some(&Nav::Artist(card.clone())), "", false) && !shares_as_list(Some(&Nav::Home), "", false) && !shares_as_list(None, "", false));
+    assert!(!shares_as_list(Some(&Nav::artist(card.clone())), "", false) && !shares_as_list(Some(&Nav::Home), "", false) && !shares_as_list(None, "", false));
     use crate::share::Shared;
     let l = crate::share::Link { id: "AbCdEfGh_-".into(), url: "L".into(), expires_at: crate::now_secs() + 86_400, delete_token: "t".repeat(32) };
     assert_eq!(share_said("Friday", &Shared::Link(l.clone(), 0)).0.map(|l| l.url).as_deref(), Some("L"));

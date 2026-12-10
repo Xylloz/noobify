@@ -329,7 +329,7 @@ fn rank(ui: &Ui, at: egui::Pos2, i: usize) {
 /// for them; see `crate::promoted`), or a search for the name when nobody is found:
 /// a card names channels, SoundCloud profiles and files' artists too (`crate::OR_SEARCH`).
 pub(crate) fn artist_nav(name: &str) -> Nav {
-    Nav::Artist(crate::api::Card { name: name.to_owned(), sub: crate::OR_SEARCH.into(), ..Default::default() })
+    Nav::Artist(crate::ArtistRef::ByName(crate::api::Card { name: name.to_owned(), sub: crate::OR_SEARCH.into(), ..Default::default() }))
 }
 
 /// A song on a card, to play: the card says only its title, artist and cover, so it is

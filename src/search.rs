@@ -285,7 +285,7 @@ pub fn order(mut known: Vec<Track>, mut uploads: Vec<Track>, lead: usize) -> (Ve
 pub struct Meant {
     /// Their card: `id` is their Spotify or catalogue id (their artist page), or the
     /// link of their YouTube channel or SoundCloud profile when only those know them
-    /// (`main::nav_for` opens `Nav::Channel` for that, which is still their artist
+    /// (`main::nav_for` opens `ArtistRef::Channel` for that, which is still their artist
     /// page when Spotify or the catalogue turn out to know them). `sub` is empty, or
     /// the service they are known on.
     pub card: Card,
