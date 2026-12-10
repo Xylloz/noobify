@@ -7015,7 +7015,7 @@ impl App {
             let party = crate::along::party();
             let steer = party.as_ref().is_some_and(|p| p.open);
             let quick: &[crate::songs::SongAction] = if steer { &[crate::songs::SongAction::RemoveFromQueue] } else { &[] };
-            let mut pick = None;
+            let (mut pick, mut play) = (None, None);
             let playlists = &self.playlists;
             egui::ScrollArea::vertical().id_salt(("room-queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, room.len(), |ui, rows| {
                 for i in rows {
@@ -7027,10 +7027,23 @@ impl App {
                     if let Some(a) = did.act(t, liked, &place) {
                         pick = Some(a);
                     }
+                    if did.play {
+                        play = Some((i, t.clone()));
+                    }
                 }
             });
             if let Some(act) = pick {
                 self.song_act(&ui.ctx().clone(), act);
+            }
+            // Played from here: skipped to, when this listener steers the party (moved
+            // up to next, then on to it, both asked of the host); when only its host
+            // does, picked as any song is, and they're asked about leaving to play it.
+            if let Some((i, t)) = play {
+                if !crate::along::steering() {
+                    player.play_tracks(vec![t], 0);
+                } else if i == 0 || crate::along::ask(crate::along::Ask::Move(t.uri.clone(), i, 0)) {
+                    player.next();
+                }
             }
             return;
         }
@@ -7167,8 +7180,12 @@ impl App {
         };
         self.want_suggestions(&ui.ctx().clone(), &cur);
         let list = self.suggested.as_ref().filter(|(uri, _)| *uri == cur.uri).and_then(|(_, list)| list.clone());
-        // Songs already waiting in the queue are not offered again.
-        let queued: std::collections::HashSet<String> = player.state.locked().queue.iter().map(|t| t.uri.clone()).collect();
+        // Songs already waiting in the queue are not offered again: the party's, listening
+        // along (this PC's own isn't what plays next then).
+        let queued: std::collections::HashSet<String> = match crate::along::room_queue() {
+            Some(room) => room.into_iter().map(|(t, _)| t.uri).collect(),
+            None => player.state.locked().queue.iter().map(|t| t.uri.clone()).collect(),
+        };
         let fresh: Vec<&Track> = list.iter().flatten().filter(|t| !queued.contains(&t.uri) && !crate::dig::unwanted(t)).collect();
         // What these are like, a fresh batch, and one button to queue them all.
         // A row of fixed size: the heading as the other tabs have theirs, the song's
@@ -7229,7 +7246,10 @@ impl App {
                 let liked = self.is_liked(&t.uri);
                 let place = Place::default();
                 let playlists = &self.playlists;
-                let did = song_row(ui, t, liked, &[crate::songs::SongAction::NotInterested], &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
+                // (Not interested only where the song's menu has it: not on a liked song,
+                // nor a file of this PC's.)
+                let quick: &[crate::songs::SongAction] = if for_you_passes(liked, crate::local::is_local(&t.uri)) { &[crate::songs::SongAction::NotInterested] } else { &[] };
+                let did = song_row(ui, t, liked, quick, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
                 if did.play {
                     play = Some(i);
                 }
@@ -7251,11 +7271,24 @@ impl App {
             self.song_act(&ui.ctx().clone(), act);
         }
         if let Some(i) = play {
-            // Plays it next and moves straight to it, keeping the rest of the queue.
-            player.enqueue(fresh[i].clone(), true);
-            player.next();
+            if crate::along::following().is_some() && !crate::along::steering() {
+                // In a party only its host steers, a song picked to play is theirs
+                // alone: they're asked about leaving to play it, as anywhere else (not
+                // added at the end of the party's queue, with a word that they can't skip).
+                player.play_tracks(vec![fresh[i].clone()], 0);
+            } else {
+                // Plays it next and moves straight to it, keeping the rest of the queue.
+                player.enqueue(fresh[i].clone(), true);
+                player.next();
+            }
         }
     }
+}
+
+/// Whether a song For You offers has Not interested a click away on its row: as its
+/// menu does (see `songs::actions`), not a liked song, nor a file of this PC's.
+fn for_you_passes(liked: bool, local: bool) -> bool {
+    !liked && !local
 }
 
 /// Which of Recent's sections a song played at `at` is in.
@@ -13465,6 +13498,30 @@ fn a_song_queued_in_a_party_is_said_as_what_became_of_it() {
     assert_eq!(queued_words(false, false, Some(1)), Some("Added to queue"));
     assert_eq!(queued_words(true, false, Some(0)), None);
     assert_eq!(queued_words(false, false, Some(0)), None);
+}
+
+/// The side panel for a party's guest: a song played from the party's queue or from For
+/// You is asked of the host as the guest may (skipped to, or they're asked about
+/// leaving), For You leaves out what waits in the party's queue, and its Not interested
+/// is only where the song's menu has it.
+#[cfg(test)]
+#[test]
+fn the_side_panel_s_songs_play_for_a_party_s_guest_as_the_host_allows() {
+    assert!(for_you_passes(false, false));
+    assert!(!for_you_passes(true, false) && !for_you_passes(false, true));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    // The party's queue: its cover's play button and a double-click do something.
+    let queue = &code[code.find("id_salt((\"room-queue\"").unwrap()..code.find("Picked for you").unwrap()];
+    assert!(queue.contains("if did.play {\n                        play = Some((i, t.clone()));"));
+    assert!(queue.contains("if !crate::along::steering() {\n                    player.play_tracks(vec![t], 0);"));
+    assert!(queue.contains("crate::along::ask(crate::along::Ask::Move(t.uri.clone(), i, 0))"));
+    // For You.
+    let for_you = &code[code.find("fn suggested_ui").unwrap()..code.find("fn for_you_passes").unwrap()];
+    assert!(for_you.contains("match crate::along::room_queue() {"));
+    assert!(for_you.contains("if crate::along::following().is_some() && !crate::along::steering() {"));
+    assert!(for_you.contains("player.play_tracks(vec![fresh[i].clone()], 0);"));
+    assert!(!for_you.contains("&[crate::songs::SongAction::NotInterested], &mut"));
 }
 
 #[cfg(test)]

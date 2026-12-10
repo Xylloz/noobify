@@ -3621,6 +3621,13 @@ fn room_for(steers: bool, lately: usize, waiting: usize) -> Option<usize> {
     (!steers).then(|| may_add(lately, waiting))
 }
 
+/// Whether a song this listener picks to play is the party's to play: they steer it,
+/// and its host takes asks. Otherwise (and outside a party) not: in a party, they are
+/// asked about leaving it first (see `ask`).
+pub fn steering() -> bool {
+    following().is_some_and(|f| f.ctl.load(Ordering::Relaxed)) && may_steer()
+}
+
 /// The room being followed, while listening along.
 #[derive(Clone)]
 pub struct Follow {
