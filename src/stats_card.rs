@@ -332,7 +332,8 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool, switch: bool) -> Option
     // (The span's heading is there for its switch too, whatever the card shows: an
     // empty month is left for all time by it.)
     if switch || (!empty && (card.hours.is_some() || card.plays.is_some())) {
-        let line = label(ui, card.span.label());
+        // (Beside the switch, a line as tall as it: see `label_in`.)
+        let line = if switch { label_in(ui, card.span.label(), SWITCH_ABOVE, SWITCH_TALL, SWITCH_UNDER) } else { label(ui, card.span.label()) };
         if switch && let Some(span) = span_switch(ui, line, card.span) {
             did = Some(Did::Span(span));
         }
@@ -446,13 +447,30 @@ const FEATURED: f32 = RANK + SONG;
 const LABEL_ABOVE: f32 = 12.0;
 const LABEL_UNDER: f32 = 6.0;
 
+/// How tall the span's switch is (its track: see `span_switch`), and the room over
+/// and under the line it is on, one's own card's first heading: 8 points clear over
+/// it, from the hairline under the name's part of the card (2 points over the line's
+/// room), and 8 under it before the figures' tiles (a heading's room and 2 more). No
+/// more over it than that: a card with all it can hold is whole in a window 720 high.
+const SWITCH_TALL: f32 = 22.0;
+const SWITCH_ABOVE: f32 = 6.0;
+const SWITCH_UNDER: f32 = LABEL_UNDER + 2.0;
+
 /// A small heading over a part of the card, with room above it and under it. Where its
 /// line is.
 fn label(ui: &mut Ui, text: &str) -> Rect {
+    label_in(ui, text, LABEL_ABOVE, 0.0, LABEL_UNDER)
+}
+
+/// `label`, with `above` over its line, the line `least` high at least and `under`
+/// kept clear under it: the figures' heading on one's own card, whose line is as tall
+/// as the span's switch beside it (taller than its words: centred on a line only as
+/// tall as them, the switch hung under it, 3 points off the tiles).
+fn label_in(ui: &mut Ui, text: &str, above: f32, least: f32, under: f32) -> Rect {
     let font = FontId::new(12.0, theme::bold());
-    let tall = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), pal().dim).size().y;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), LABEL_ABOVE + tall + LABEL_UNDER), Sense::hover());
-    let line = Rect::from_min_max(pos2(rect.left(), rect.top() + LABEL_ABOVE), pos2(rect.right(), rect.bottom() - LABEL_UNDER));
+    let tall = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), pal().dim).size().y.max(least);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), above + tall + under), Sense::hover());
+    let line = Rect::from_min_max(pos2(rect.left(), rect.top() + above), pos2(rect.right(), rect.bottom() - under));
     font_in(ui, line, text, font, pal().dim);
     line
 }
@@ -463,7 +481,8 @@ fn label(ui: &mut Ui, text: &str) -> Rect {
 fn span_switch(ui: &mut Ui, line: Rect, span: Span) -> Option<Span> {
     let p = pal();
     let font = FontId::proportional(11.0);
-    let (tall, inset) = (18.0, 2.0);
+    let inset = 2.0;
+    let tall = SWITCH_TALL - 2.0 * inset;
     let spans = [Span::Month, Span::AllTime];
     let wide = spans.map(|s| ui.painter().layout_no_wrap(s.short().to_owned(), font.clone(), p.text).size().x + 16.0);
     let track = Rect::from_min_max(pos2(line.right() - wide.iter().sum::<f32>() - 2.0 * inset, line.center().y - tall / 2.0 - inset), pos2(line.right(), line.center().y + tall / 2.0 + inset));
@@ -996,6 +1015,48 @@ mod tests {
                 // (What starts under its line: not what is beside it.)
                 let under = bounds.iter().filter(|r| r.top() >= at.bottom() - 4.0).map(|r| r.top()).fold(f32::INFINITY, f32::min);
                 assert!(under - at.bottom() >= 5.0, "{width}: {heading} ends at {}, what is under it starts at {under}", at.bottom());
+            }
+        }
+    }
+
+    /// On one's own card the span's switch (30d | All-Time) keeps clear of the figures
+    /// under it: 8 points at least between its track and the tiles (there were about
+    /// 2: the track, taller than the heading's line, hung under it onto "Streak"), as
+    /// "Top artists" and "Top songs" have under theirs. And it stays on the heading's line.
+    #[test]
+    fn the_span_switch_keeps_clear_of_the_figures_under_it() {
+        for width in [330.0, 340.0] {
+            for span in [Span::Month, Span::AllTime] {
+                let card = Card { span, ..probe::full_card(23) };
+                let shapes = probe::shapes(vec2(width, 2000.0), |ui| {
+                    ui.set_width(width);
+                    show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true });
+                });
+                let texts = probe::texts(&shapes);
+                // (The rightmost so worded: "All-Time" is the heading too, of that span.)
+                let at = |words: &str| texts.iter().filter(|t| t.text == words).max_by(|a, b| a.rect.left().total_cmp(&b.rect.left())).unwrap_or_else(|| panic!("{width}: {words:?} isn't written")).rect;
+                // (A filled shape around `inside`, the smallest: the switch's track around
+                // both its words, a figure's tile around its name.)
+                let around = |inside: &[Rect]| {
+                    probe::leaves(&shapes)
+                        .into_iter()
+                        .filter_map(|(s, _)| match s {
+                            egui::Shape::Rect(r) if inside.iter().all(|i| r.rect.contains_rect(*i)) && r.rect.width() < width - 40.0 => Some(r.rect),
+                            _ => None,
+                        })
+                        .min_by(|a, b| a.area().total_cmp(&b.area()))
+                        .unwrap_or_else(|| panic!("{width}: nothing drawn around {inside:?}"))
+                };
+                let track = around(&[at("30d"), at("All-Time")]);
+                assert!((track.height() - SWITCH_TALL).abs() <= 0.01, "{width} {span:?}: the track {track:?}");
+                for name in ["Listened", "Plays", "Streak"] {
+                    let tile = around(&[at(name)]);
+                    assert!(track.bottom() + 8.0 <= tile.top() + 0.01, "{width} {span:?}: the switch ends at {}, {name}'s tile starts at {}", track.bottom(), tile.top());
+                    assert!(tile.top() - track.bottom() <= 10.0, "{width} {span:?}: {} points under the switch", tile.top() - track.bottom());
+                }
+                // The heading is in the middle of the track's height, beside it.
+                let heading = texts.iter().find(|t| t.text == span.label()).unwrap().rect;
+                assert!((heading.center().y - track.center().y).abs() <= 2.0 && heading.right() < track.left(), "{width} {span:?}: {heading:?} by {track:?}");
             }
         }
     }
