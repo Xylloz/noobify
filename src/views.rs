@@ -13997,11 +13997,6 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         // Left of the duration, only ever the heart: filled on a liked song, an outline
         // on the others while the row is pointed at.
         let heart = Rect::from_center_size(pos2(cell(rect, 4).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
-        match crate::songs::heart(ui, heart, ("row", index), liked, hot, 13.0, None) {
-            Some(crate::songs::HeartDo::Toggle) => *act = Some(Act::Like(t.clone(), !liked)),
-            Some(crate::songs::HeartDo::SaveTo) => *act = Some(Act::SaveTo(t.clone(), heart)),
-            None => {}
-        }
         // On songs picked for the listener (Dig, a radio, a crate), Not interested a click
         // away beside the heart, as For You's rows have it.
         if info.picked && hot && crate::entity_menu::quick_allowed(crate::songs::SongAction::NotInterested, liked, crate::local::is_local(&t.uri)) {
@@ -14040,11 +14035,14 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         mono_in(ui, cell(rect, 5), &length, 12.0, p.dim);
         let spot = Site::in_playlist(info.surface, info.playlist_id);
         let more = Rect::from_center_size(pos2(cell(rect, 6).center().x - 4.0, rect.center().y), vec2(26.0, 26.0));
-        crate::songs::more(ui, more, ("row", index), hot, |ui| entity_menu(ui, &spot, EntityRef::Track(t), liked, info.playlists, act));
         if resp.double_clicked() {
             *act = Some(Act::Play(index));
         }
-        crate::entity_menu::context(&resp, |ui| entity_menu(ui, &spot, EntityRef::Track(t), liked, info.playlists, act));
+        // The heart left of the duration, the ⋯ at the row's end and the menu on a
+        // right-click: the song's chrome, as everywhere (see `song_chrome`).
+        if let Some(a) = chrome(ui, &spot, t, liked, info.playlists, ("row", index), Chrome { on: Some(&resp), heart: Some(heart), more: Some(more), hot: Some(hot), ..Default::default() }) {
+            *act = Some(a);
+        }
     }
     // A song being dragged: where it would land is marked by a line, and let go
     // there it is moved. (Asked of the pointer, not the row: the row may have been
