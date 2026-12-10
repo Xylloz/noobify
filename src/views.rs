@@ -10677,7 +10677,9 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool, is_liked: &dy
     }
     // A song has its menu, as every song's row has it (see `top_song_rows` beside it).
     if let Some(t) = &h.track {
-        crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Track(t), is_liked(&t.uri), playlists, &mut act));
+        if let Some(a) = chrome(ui, &Site::on(Surface::Search), t, is_liked(&t.uri), playlists, ("top-result", &t.uri), Chrome { on: Some(&resp), ..Default::default() }) {
+            act = Some(a);
+        }
     } else {
         let radio = crate::cards::menu(h.kind, &crate::cards::Place { bare, ..Default::default() });
         if !radio.is_empty() {
@@ -10770,16 +10772,14 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         }
         let liked = is_liked(&t.uri);
         let heart = l.heart;
-        let hearted = crate::songs::heart(ui, heart, ("top-song", &t.uri), liked, hot, 13.0, None);
-        crate::songs::more(ui, l.more, ("top-song", &t.uri), hot, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Track(t), liked, playlists, &mut act));
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        match hearted {
-            Some(crate::songs::HeartDo::Toggle) => act = Some(Act::Like(t.clone(), !liked)),
-            Some(crate::songs::HeartDo::SaveTo) => act = Some(Act::SaveTo(t.clone(), heart)),
+        // Its heart, its ⋯ and its menu (see `song_chrome`); a click anywhere else on
+        // the row plays it.
+        match chrome(ui, &Site::on(Surface::Search), t, liked, playlists, ("top-song", &t.uri), Chrome { on: Some(&resp), heart: Some(heart), more: Some(l.more), hot: Some(hot), ..Default::default() }) {
+            Some(a) => act = Some(a),
             None if resp.clicked() => act = Some(Act::PlaySongs(vec![t.clone()], 0)),
             None => {}
         }
-        crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Track(t), liked, playlists, &mut act));
     }
     act
 }
@@ -10992,7 +10992,9 @@ fn song_tiles(ui: &mut Ui, surface: Surface, songs: &[Track], card_w: f32, singl
                 _ => {}
             }
             let liked = is_liked(&t.uri);
-            crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(surface), EntityRef::Track(t), liked, playlists, &mut act));
+            if let Some(a) = chrome(ui, &Site::on(surface), t, liked, playlists, ("tile", i), Chrome { on: Some(&resp), ..Default::default() }) {
+                act = Some(a);
+            }
         }
     });
     ui.add_space(6.0);
