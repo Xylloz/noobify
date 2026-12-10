@@ -2206,7 +2206,8 @@ impl App {
                                     let followed = self.artists.iter().find(|a| following && pages.contains(&a.id)).cloned();
                                     act = Some(Act::Follow(followed.unwrap_or_else(|| me.clone()), !following));
                                 }
-                                if chip(ui, "Artist radio", false) {
+                                // (Offline it is greyed, saying why, as a song's radio is.)
+                                if net_chip(ui, "Artist radio").clicked() {
                                     act = Some(Act::Open(Nav::Radio(crate::artist_radio(id, &me.name, me.art))));
                                 }
                             }
@@ -8561,6 +8562,47 @@ fn chip_enabled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Resp
     let resp = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend));
     ui.spacing_mut().button_padding = padding;
     resp
+}
+
+/// A chip for what has to be asked of the internet (an artist's radio): offline (see
+/// `net`), greyed and saying so when pointed at, as a song's menu has its radio
+/// (`songs::item`). Online, a chip like any other.
+pub(crate) fn net_chip(ui: &mut Ui, label: &str) -> egui::Response {
+    if crate::net::up() {
+        return chip_response(ui, label, false);
+    }
+    let p = pal();
+    let text = RichText::new(label).size(12.0).monospace().color(p.text);
+    // (Its padding set and put back, not in a scope: see `chip_response`.)
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, vec2(9.0, 4.0));
+    let resp = ui.add_enabled(false, egui::Button::new(text).fill(p.hover).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend)).on_disabled_hover_text(crate::net::NEEDS);
+    ui.spacing_mut().button_padding = padding;
+    resp
+}
+
+/// Offline, the Artist radio chip is greyed (it opened a station nothing could be
+/// found for); online it is the chip it was, the same size either way.
+#[cfg(test)]
+#[test]
+fn the_artist_radio_chip_is_greyed_while_offline() {
+    let shown = || {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut got = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let resp = net_chip(ui, "Artist radio");
+            got = Some((resp.enabled(), resp.rect.size()));
+        });
+        out.textures_delta.clear();
+        got.unwrap()
+    };
+    let (on, size) = shown();
+    assert!(on);
+    // (On this test's thread only.)
+    crate::net::offline_here();
+    assert_eq!(shown(), (false, size));
+    let src = include_str!("views.rs");
+    assert!(src[..src.find("#[cfg(test)]").unwrap()].contains("if net_chip(ui, \"Artist radio\").clicked() {"));
 }
 
 /// The row of chips that keeps a list to some of its songs: where they're from (the

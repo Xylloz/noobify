@@ -113,12 +113,22 @@ pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
     out
 }
 
+/// Whether a line of a card's menu has to ask the internet: its radio.
+pub fn needs_net(a: CardAction) -> bool {
+    matches!(a, Radio(_))
+}
+
 /// One line of a card's menu: its icon, then its words.
 pub fn item(ui: &mut Ui, a: CardAction) -> egui::Response {
     // Deleting a playlist of one's own can't be taken back but by its Undo: in the
     // colour that says so.
     let (ink, words) = if a == Delete { (crate::theme::danger(), RichText::new(a.label()).color(crate::theme::danger())) } else { (pal().dim, RichText::new(a.label())) };
     let icon = RichText::new(a.icon()).size(13.0).color(ink).atom_size(vec2(18.0, 14.0));
+    // Offline (see `net`), a radio, whose songs have to come from the internet, is
+    // shown greyed, saying so: as a song's is (`songs::item`).
+    if needs_net(a) && !crate::net::up() {
+        return ui.add_enabled(false, egui::Button::new((icon, words))).on_disabled_hover_text(crate::net::NEEDS);
+    }
     let resp = ui.add(egui::Button::new((icon, words)));
     if a.hint().is_empty() { resp } else { resp.on_hover_text(a.hint()) }
 }
@@ -145,6 +155,32 @@ mod tests {
         assert!(menu(Kind::Liked, &Place { bare: true, ..Default::default() }).is_empty());
         // A video's card and a radio's own have no radio of their own.
         assert!(menu(Kind::YtVideo, &Place::default()).is_empty() && menu(Kind::Radio, &Place::default()).is_empty());
+    }
+
+    /// Offline, a card's radio is greyed and says why, as a song's is: it was offered,
+    /// and opened a station nothing could be found for. What needs no internet (a pin,
+    /// a new name) is as it was.
+    #[test]
+    fn a_cards_radio_is_greyed_while_offline() {
+        let enabled = |a: CardAction| {
+            let ctx = egui::Context::default();
+            let mut on = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| on = Some(item(ui, a).enabled()));
+            out.textures_delta.clear();
+            on.unwrap()
+        };
+        for of in [RadioOf::Playlist, RadioOf::Album, RadioOf::Artist] {
+            assert!(needs_net(Radio(of)));
+            assert!(enabled(Radio(of)));
+        }
+        // (On this test's thread only.)
+        crate::net::offline_here();
+        for of in [RadioOf::Playlist, RadioOf::Album, RadioOf::Artist] {
+            assert!(!enabled(Radio(of)), "{:?}", Radio(of));
+        }
+        for a in [Rename, ChangeCover, Pin, Unpin, Delete, RemoveFromLibrary] {
+            assert!(!needs_net(a) && enabled(a), "{a:?}");
+        }
     }
 
     /// Card actions are drawn only from here: none of their words is written out
