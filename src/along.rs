@@ -1309,7 +1309,10 @@ fn now_due(sent: Option<&Value>, now: &Value, since: Duration, again: bool) -> b
     fn song(v: &Value) -> Option<Vec<(&String, &Value)>> {
         v.as_object().map(|o| o.iter().filter(|(k, _)| *k != "party").collect())
     }
-    again || since >= Duration::from_secs(10) || song(sent) != song(now) || (sent != now && since >= Duration::from_secs(2))
+    // (Who steers the party is said at once too: a listener who still thinks they do
+    // plays a song the host only queues.)
+    let steers = sent["party"]["open"] != now["party"]["open"];
+    again || steers || since >= Duration::from_secs(10) || song(sent) != song(now) || (sent != now && since >= Duration::from_secs(2))
 }
 
 /// The song as one message to the room, its time (`at`) with it, within `MOST_SENT`:
@@ -2358,6 +2361,8 @@ pub fn party_open() -> bool {
 /// Lets everyone in this noobify's own party steer it, or only its host.
 pub fn set_party_open(open: bool) {
     OPEN.store(open, Ordering::Relaxed);
+    // (Said to the room at once: see `now_due`.)
+    WAKE.notify_one();
     crate::remote::repaint();
 }
 
@@ -4259,7 +4264,8 @@ impl Listening {
         // (the newest asked), still on its way to it (an earlier one asked, or the
         // room's song before), or gone on to another (followed: it was turned down, or
         // someone else's came after).
-        match cued_heard(&self.cued, self.before.as_ref().map(|b| b.track.uri.as_str()), &track.uri) {
+        // (Not waited for once the host says only they steer: it was queued, or not done.)
+        match cued_heard(&self.cued, self.before.as_ref().map(|b| b.track.uri.as_str()), &track.uri, may_steer()) {
             Cued::None => {}
             Cued::Taken => (self.cued, self.cued_at, self.before) = (Vec::new(), None, None),
             Cued::Coming => {
@@ -4462,14 +4468,16 @@ enum Cued {
     /// The room is still on its way to it: on an earlier one asked for, or its song
     /// from before.
     Coming,
-    /// The room went on to another: someone else's came after, or it was turned down.
+    /// The room went on to another: someone else's came after, or it was turned down
+    /// (only the host steers now: `open` false).
     Passed,
 }
 
-fn cued_heard(cued: &[String], before: Option<&str>, uri: &str) -> Cued {
+fn cued_heard(cued: &[String], before: Option<&str>, uri: &str, open: bool) -> Cued {
     match cued.last() {
         None => Cued::None,
         Some(newest) if newest == uri => Cued::Taken,
+        _ if !open => Cued::Passed,
         _ if cued.iter().any(|u| u == uri) || before == Some(uri) => Cued::Coming,
         _ => Cued::Passed,
     }
@@ -4917,13 +4925,20 @@ mod tests {
     fn a_song_a_listener_asked_for_is_kept_until_the_room_plays_it_or_another() {
         use super::{Cued, cued_heard};
         let cued = ["youtube:a".to_owned(), "youtube:b".to_owned()];
-        assert_eq!(cued_heard(&[], Some("youtube:old"), "youtube:x"), Cued::None);
-        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:b"), Cued::Taken);
+        assert_eq!(cued_heard(&[], Some("youtube:old"), "youtube:x", true), Cued::None);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:b", true), Cued::Taken);
         // The room's song from before, and an earlier one asked for: on its way still.
-        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:old"), Cued::Coming);
-        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:a"), Cued::Coming);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:old", true), Cued::Coming);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:a", true), Cued::Coming);
         // Another: turned down, or someone else's came after.
-        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:x"), Cued::Passed);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:x", true), Cued::Passed);
+        // Only the host steers now (they turned that off as it was asked): the host
+        // queued it or didn't do it, so it isn't waited for, and the room's song is back.
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:old", false), Cued::Passed);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:a", false), Cued::Passed);
+        // (One the room took up before that still is.)
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:b", false), Cued::Taken);
+        assert_eq!(cued_heard(&[], Some("youtube:old"), "youtube:x", false), Cued::None);
     }
 
     #[test]
@@ -5594,6 +5609,15 @@ mod tests {
         // A friend just in, or the relay slowed this host; and every 10 s regardless.
         assert!(super::now_due(Some(&sent), &sent, soon, true));
         assert!(super::now_due(Some(&sent), &sent, Duration::from_secs(10), false));
+        // Who steers the party, turned off or on: at once, as the song is.
+        let steered = |open: bool| {
+            let mut v = sent.clone();
+            v["party"]["open"] = json!(open);
+            v
+        };
+        assert!(super::now_due(Some(&steered(true)), &steered(false), soon, false));
+        assert!(super::now_due(Some(&steered(false)), &steered(true), soon, false));
+        assert!(!super::now_due(Some(&steered(false)), &steered(false), soon, false));
     }
 
     #[test]
