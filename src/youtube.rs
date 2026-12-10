@@ -3190,6 +3190,14 @@ pub(crate) fn checks_used() -> usize {
     CHECKS.with(|checks, _| checks.count())
 }
 
+/// The hour's checks as an e2e test sees them (`status`, in `yt`): how many are taken,
+/// and how many may still be asked for what is only listed, past the ones kept for the
+/// songs played. Read only: nothing is taken, and nothing of the allowance is changed.
+#[cfg(feature = "e2e")]
+pub fn e2e_checks() -> (usize, usize) {
+    (CHECKS.with(|checks, _| checks.count()), checks_left(CHECKS_KEPT_FOR_SONGS))
+}
+
 fn checks_refused() {
     CHECKS.with(|checks, now| {
         if checks.hold <= now {

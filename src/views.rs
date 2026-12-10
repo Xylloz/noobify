@@ -2320,11 +2320,25 @@ impl App {
                                         } else {
                                             format!("Resume exporting to {} ({}) \u{2014} existing files will be skipped", pending.target_dir.display(), pending.format.label())
                                         };
+                                        // (What it says on hover, for an e2e test; and its click.)
+                                        #[cfg(feature = "e2e")]
+                                        {
+                                            crate::e2e::shown("continue", &tip);
+                                            if crate::e2e::asked("continue").is_some() {
+                                                act = Some(Act::ContinueExport);
+                                            }
+                                        }
                                         let resume_btn = chip_response(ui, "Continue export", true).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
                                         if resume_btn.clicked() {
                                             act = Some(Act::ContinueExport);
                                         }
+                                    } else {
+                                        #[cfg(feature = "e2e")]
+                                        crate::e2e::shown("continue", "");
                                     }
+                                } else {
+                                    #[cfg(feature = "e2e")]
+                                    crate::e2e::shown("continue", "");
                                 }
                                 let export_btn = chip_response(ui, "Export folder", false)
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)

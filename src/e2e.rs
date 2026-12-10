@@ -79,6 +79,29 @@
 //! PC's own loopback, said as `fetching`, then `fetched <url> <bytes> <ms>`, and played
 //! as a file of this PC's, `picked`, then `plays`). `status` says the video's pictures in
 //! `video`.
+//!
+//! For what 0.5.1 to 0.5.4-beta.5 brought (scripts/features-e2e.mjs):
+//! - a playlist exported as a folder: `listadd <list>|<uri>|<artist>|<title>|<secs>` (a
+//!   song added to a playlist of the listener's own, made when not there; `rl-bank` puts
+//!   its audio in the bank); `click export <mp3|original|wav> <folder>` (the open page's
+//!   "Export folder…", that format chosen, and `<folder>` picked in the folder dialog,
+//!   which an off-screen run never opens: see `picks_folder`); `click export-cancel` (the
+//!   progress strip's Cancel); `click continue` (the page's "Continue export", only where
+//!   it is shown: what it says on hover is `shown.continue`). `shown.export` says the
+//!   export as the window holds it (the job's progress, what waits to be continued, the
+//!   notice of the last one), as JSON.
+//! - the song bank moved: `bankmove <folder>|default` (Settings' "Move…" with that folder
+//!   picked, or "Reset to default"; said as `bank moved <what it says>` or `bank stayed
+//!   <why>`). `status` says where the bank is and whether it can be written to, in `bank`.
+//! - words in time with the song, beside a music video: `click now` (Now Playing opened);
+//!   `lyrics <ms> <words>|...` (the song playing given these timed words, as if they had
+//!   come); `shown.lyric` says the line lit (`<place> <words>`, `-` before the first).
+//!   `revoice video|song` asks the player to switch the song to its video's sound, or
+//!   back, from where it is, as the window does (`status` counts the switches let go or
+//!   made in `revoices`).
+//! - what a start asks of YouTube: `status` says, in `yt`, how many requests passed (or,
+//!   sealed, would have passed) its gate, how many of the hour's checks are taken, and
+//!   how many are left for what is only listed (see `youtube::CHECKS_KEPT_FOR_SONGS`).
 
 use crate::api::Track;
 use std::io::{Read, Seek, Write};
@@ -190,6 +213,8 @@ enum Window {
     Look(u8),
     /// The window's inner size, in points.
     Size(u32, u32),
+    /// Timed words for the song playing (`lyrics`).
+    Lyrics(Vec<crate::lyrics::Line>),
 }
 
 static WINDOW: Mutex<Vec<Window>> = Mutex::new(Vec::new());
@@ -223,10 +248,109 @@ pub fn window(app: &mut crate::App, ctx: &eframe::egui::Context) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 said(&format!("resized {} {}", size.x, size.y));
             }
+            // As `Msg::Lyrics` leaves them once they came for the song shown.
+            Window::Lyrics(lines) => match app.player.as_ref().and_then(|p| crate::lock(&p.state).current().map(|t| t.uri.clone())) {
+                Some(uri) => {
+                    said(&format!("lyrics {} lines", lines.len()));
+                    app.lyric_heard.clear();
+                    app.lyrics = Some((uri, Some(lines)));
+                    app.lyric_at = usize::MAX;
+                    WORDS.store(true, Ordering::Relaxed);
+                }
+                None => said("! nothing plays"),
+            },
         }
         ctx.request_repaint();
     }
+    clicks(app, ctx);
     show_video(ctx);
+}
+
+/// Whether a test gave the song words (`lyrics`): the window then says the line lit.
+static WORDS: AtomicBool = AtomicBool::new(false);
+
+/// The folder a test picks in the next folder dialog (`click export`).
+static FOLDER: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// What a folder dialog answers in a test run, where none is ever opened (a dialog on
+/// the desktop, waiting for a click nobody makes): the folder the test said, once
+/// (`Some(None)`: none said, as a dialog closed without picking). `None` outside a test
+/// run: the dialog is the listener's.
+pub fn picks_folder() -> Option<Option<PathBuf>> {
+    crate::offscreen().then(|| FOLDER.lock().unwrap_or_else(|e| e.into_inner()).take())
+}
+
+/// `<mp3|original|wav> <folder>`, of `click export`.
+fn export_of(which: &str) -> Result<(crate::export::Format, PathBuf), String> {
+    use crate::export::Format;
+    let (format, folder) = which.split_once(' ').unwrap_or((which, ""));
+    let format = match format {
+        "mp3" => Format::Mp3,
+        "original" => Format::Original,
+        "wav" => Format::Wav,
+        _ => return Err("click export <mp3|original|wav> <folder>".to_owned()),
+    };
+    if folder.trim().is_empty() { Err("click export <mp3|original|wav> <folder>".to_owned()) } else { Ok((format, PathBuf::from(folder.trim()))) }
+}
+
+/// The clicks of a test's that the window takes here, in its own frame, and what it
+/// shows of an export and of the song's words.
+fn clicks(app: &mut crate::App, ctx: &eframe::egui::Context) {
+    // "Export folder…" on the page open: its dialog's format, then the folder picked.
+    if let Some(which) = asked("export") {
+        match export_of(&which) {
+            Ok((format, folder)) => {
+                *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(folder);
+                let title = app.page.title.trim_matches('"').trim().to_owned();
+                let key = crate::export_page_key(app.nav.as_ref(), &title);
+                let tracks = app.page.tracks.clone();
+                app.start_export_folder(ctx, key, title, tracks, format);
+            }
+            Err(why) => said(&format!("! {why}")),
+        }
+    }
+    // The progress strip's Cancel.
+    if asked("export-cancel").is_some() {
+        match &app.export_job {
+            Some(job) => job.cancel.store(true, Ordering::Relaxed),
+            None => said("! nothing is being exported"),
+        }
+    }
+    if asked("now").is_some() {
+        app.open(ctx, crate::Nav::NowPlaying);
+    }
+    let job = app.export_job.as_ref().map(|job| {
+        let p = job.progress.lock().map(|p| p.clone()).unwrap_or_default();
+        serde_json::json!({ "title": job.title, "current": p.current, "total": p.total, "exported": p.exported, "skipped": p.skipped, "failed": p.failed, "status": p.status, "cancelling": job.cancel.load(Ordering::Relaxed) })
+    });
+    let pending = app.pending_export.as_ref().map(|p| serde_json::json!({ "key": p.playlist_key, "name": p.playlist_name, "dir": p.target_dir, "format": p.format }));
+    let notice = app.export_notice.as_ref().map(|n| serde_json::json!({ "dir": n.target_dir, "ffmpeg_missing": n.ffmpeg_missing, "title": n.title }));
+    shown("export", &serde_json::json!({ "picking": app.export_picking, "job": job, "pending": pending, "notice": notice, "toast": app.toast.as_ref().map(|t| t.1.clone()) }).to_string());
+    if job.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    if WORDS.load(Ordering::Relaxed) {
+        let lit = app.lyrics.as_ref().and_then(|(_, lines)| lines.as_ref()).and_then(|lines| lines.get(app.lyric_at).map(|l| format!("{} {}", app.lyric_at, l.1)));
+        shown("lyric", lit.as_deref().unwrap_or("-"));
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+/// `lyrics <ms> <words>|...`: timed words, in order.
+fn lyric_lines(rest: &str) -> Result<Vec<crate::lyrics::Line>, String> {
+    let lines: Option<Vec<crate::lyrics::Line>> = rest.split('|').map(|l| l.trim().split_once(' ').and_then(|(ms, words)| Some((Some(ms.parse::<u32>().ok()?), words.trim().to_owned())))).collect();
+    lines.filter(|l| !l.is_empty() && l.windows(2).all(|w| w[0].0 <= w[1].0)).ok_or_else(|| "lyrics <ms> <words>|... (in order)".to_owned())
+}
+
+/// `<list>|<uri>|<artist>|<title>|<secs>`, of `listadd`: the list's name, and the song.
+fn list_song(rest: &str) -> Result<(&str, Track), String> {
+    match rest.split('|').collect::<Vec<_>>()[..] {
+        [list, uri, artist, title, secs] if !list.trim().is_empty() && !uri.is_empty() => Ok((
+            list.trim(),
+            Track { uri: uri.to_owned(), name: title.to_owned(), artists: artist.to_owned(), credits: vec![(artist.to_owned(), String::new())], album: "e2e".into(), album_id: "e2e".into(), duration_ms: secs.parse::<u32>().unwrap_or(0) * 1000, ..Default::default() },
+        )),
+        _ => Err("listadd <list>|<uri>|<artist>|<title>|<secs>".to_owned()),
+    }
 }
 
 /// A music video a test plays (`playvideo`): decoded by the player's own decoder
@@ -537,6 +661,8 @@ fn run() {
         let mut last_room = None;
         loop {
             std::thread::sleep(Duration::from_millis(150));
+            #[cfg(not(windows))]
+            crate::remote::draw_unseen();
             if let Some(f) = crate::along::following() {
                 last_room = Some(f.room);
             }
@@ -885,6 +1011,41 @@ fn run() {
                     }
                     "playurl" => play_url(rest, &player),
                     "playvideo" => play_video(rest),
+                    // The song switched to its video's sound, or back, from where it is,
+                    // as the window asks it of the player (see `App::revoice`).
+                    "revoice" => {
+                        let to_video = match rest {
+                            "video" => Some(true),
+                            "song" => Some(false),
+                            _ => None,
+                        };
+                        // (The lock let go of before the player is asked.)
+                        let now = {
+                            let s = crate::lock(&player.state);
+                            s.current().map(|t| (t.uri.clone(), s.position_ms()))
+                        };
+                        match (to_video, now) {
+                            (None, _) => Err("revoice <video|song>".to_owned()),
+                            (_, None) => Err("nothing plays".to_owned()),
+                            (Some(to_video), Some((uri, at))) => {
+                                player.revoice(&uri, to_video, at);
+                                said(&format!("revoice asked {rest} {at}"));
+                                Ok(())
+                            }
+                        }
+                    }
+                    // A song added to a playlist of the listener's own, as "Add to
+                    // playlist" adds it (the playlist made first when it isn't there).
+                    "listadd" => list_song(rest).map(|(list, song)| {
+                        let id = crate::library::playlists(&[]).into_iter().find(|c| crate::library::is_own(&c.id) && c.name == list).map_or_else(|| crate::library::create(list).id, |c| c.id);
+                        crate::youtube::edit_extras(&id, |songs| {
+                            if songs.iter().all(|t| t.uri != song.uri) {
+                                songs.push(song);
+                            }
+                        });
+                        said(&format!("listed {list} {}", crate::youtube::extras(&id).len()));
+                        crate::remote::repaint();
+                    }),
                     "video" if rest == "off" => {
                         let was = VIDEO.lock().unwrap_or_else(|e| e.into_inner()).take();
                         let frames = was.as_ref().map_or(0, |v| v.frames);
@@ -936,6 +1097,23 @@ fn windowed(what: &str, rest: &str, player: Option<&crate::player::PlayerHandle>
             crate::output::fault::wedge(on);
             said(&format!("device wedged {}", if on { "on" } else { "off" }));
         }).ok_or_else(|| "device-wedge <on|off>".to_owned()),
+        // Settings' "Move…" on Offline & cache storage with `rest` picked (nested as a
+        // folder picked is), or its "Reset to default": on the pool, as Settings runs it.
+        "bankmove" => {
+            if rest.trim().is_empty() {
+                return Some(Err("bankmove <folder>|default".to_owned()));
+            }
+            let to = if rest == "default" { crate::bank_place::default_dir() } else { crate::bank_place::nest(Path::new(rest)) };
+            crate::pool::spawn(move || {
+                match crate::bank_place::move_to(&to) {
+                    Ok(words) => said(&format!("bank moved {words}")),
+                    Err(why) => said(&format!("bank stayed {why}")),
+                }
+                crate::remote::repaint();
+            });
+            Ok(())
+        }
+        "lyrics" => lyric_lines(rest).map(|lines| ask_window(Window::Lyrics(lines))),
         // Settings' "Work offline".
         "workoffline" => {
             crate::settings::set_work_offline(rest == "on");
@@ -1153,6 +1331,14 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
         "shown": SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     });
     all["video"] = video.into();
+    // Where the song bank is, whether it can be written to, and the songs in it.
+    let bank = crate::bank_place::current();
+    let songs = std::fs::read_dir(&bank).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "audio")).count();
+    all["bank"] = serde_json::json!({ "dir": bank, "custom": crate::bank_place::custom(), "ready": crate::bank_place::ready(), "moving": crate::bank_place::moving(), "said": crate::bank_place::said(), "trouble": crate::bank_place::trouble(), "songs": songs, "left_in": crate::config::load().bank_from });
+    // What was asked of YouTube (or, sealed, would have been), and the hour's checks.
+    let (used, listed_left) = crate::youtube::e2e_checks();
+    all["yt"] = serde_json::json!({ "attempts": crate::limits::e2e_counts::attempts("YouTube"), "checks_used": used, "listed_left": listed_left, "limited": crate::youtube::refused() });
+    all["revoices"] = player.map(|p| crate::lock(&p.state).revoices()).into();
     all
 }
 

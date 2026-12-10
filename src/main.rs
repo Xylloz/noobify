@@ -6125,10 +6125,17 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
             let start = export::default_export_dir();
-            let picked = rfd::FileDialog::new()
-                .set_title(format!("Choose where to export \"{title}\""))
-                .set_directory(start.ancestors().find(|d| d.exists()).unwrap_or(std::path::Path::new(".")))
-                .pick_folder();
+            let dialog = || {
+                rfd::FileDialog::new()
+                    .set_title(format!("Choose where to export \"{title}\""))
+                    .set_directory(start.ancestors().find(|d| d.exists()).unwrap_or(std::path::Path::new(".")))
+                    .pick_folder()
+            };
+            // (A test run opens no dialog: the folder is the one its test said.)
+            #[cfg(feature = "e2e")]
+            let picked = crate::e2e::picks_folder().unwrap_or_else(dialog);
+            #[cfg(not(feature = "e2e"))]
+            let picked = dialog();
             let Some(chosen) = picked else {
                 let _ = tx.send(Msg::ExportPickCancelled(format!("Export of \"{title}\" cancelled")));
                 ctx.request_repaint();

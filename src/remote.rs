@@ -43,6 +43,18 @@ pub fn repaint() {
     }
 }
 
+/// A test's window draws though it can't be seen. Off the screen's edge, X says the
+/// window is covered and the frames stop (Windows never says so): the clicks, the
+/// dropped files and what a test reads from the screen are all taken in a frame.
+/// Good for one frame, so it is asked again and again (see `e2e::run`).
+#[cfg(all(feature = "e2e", not(windows)))]
+pub fn draw_unseen() {
+    if let Some(ctx) = APP_WINDOW.get() {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint();
+    }
+}
+
 /// Closes the window, as its close button does (a test's `quit`, see `e2e`).
 #[cfg(feature = "e2e")]
 pub fn close() {
