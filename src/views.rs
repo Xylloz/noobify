@@ -7121,13 +7121,13 @@ impl App {
                             Row::Song(t) => {
                                 let (liked, place) = (self.is_liked(&t.uri), Site::recent());
                                 let playlists = &self.playlists;
-                                let did = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], &mut |ui| entity_menu(ui, &place, EntityRef::Track(t), liked, playlists, &mut pick))
+                                let mut did = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], &place, playlists)
                                 }).inner;
                                 if did.play {
                                     play = Some((*t).clone());
                                 }
-                                if let Some(a) = did.act(t, liked, &place.place()) {
+                                if let Some(a) = did.act(t, &place.place()) {
                                     pick = Some(a);
                                 }
                             }
@@ -7195,19 +7195,16 @@ impl App {
         let liked = self.is_liked(&cur.uri);
         let hot = ui.rect_contains_pointer(row) || row_resp.context_menu_opened() || crate::songs::more_open(ui, "queue-now");
         let [more, heart] = now_row_spots(row);
-        crate::songs::more(ui, more, "queue-now", hot, |ui| entity_menu(ui, &Site::on(Surface::Queue), EntityRef::Track(&cur), liked, &self.playlists, &mut pick));
-        match crate::songs::heart(ui, heart, "queue-now", liked, hot, 13.0, None) {
-            Some(crate::songs::HeartDo::Toggle) => pick = Some(Act::Like(cur.clone(), !liked)),
-            Some(crate::songs::HeartDo::SaveTo) => pick = Some(Act::SaveTo(cur.clone(), heart)),
-            None => {}
-        }
         // A click on the row opens the song's page, as the bar's cover and title do
         // (it took the click and did nothing).
         let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open the song's page: cover, lyrics and video");
         if row_resp.clicked() && !matches!(self.nav, Some(Nav::NowPlaying)) {
             self.open(&ui.ctx().clone(), Nav::NowPlaying);
         }
-        crate::entity_menu::context(&row_resp, |ui| entity_menu(ui, &Site::on(Surface::Queue), EntityRef::Track(&cur), liked, &self.playlists, &mut pick));
+        // Its heart, its ⋯ and its menu, as every song has them (see `song_chrome`).
+        if let Some(a) = chrome(ui, &Site::on(Surface::Queue), &cur, liked, &self.playlists, "queue-now", Chrome { on: Some(&row_resp), heart: Some(heart), more: Some(more), hot: Some(hot), ..Default::default() }) {
+            pick = Some(a);
+        }
         if let Some(act) = pick.take() {
             self.song_act(&ui.ctx().clone(), act);
         }
@@ -7264,8 +7261,8 @@ impl App {
                     let liked = self.is_liked(&t.uri);
                     let place = if steer { Site::queued(i, true) } else { Site::on(Surface::Queue) };
                     let picked = party.as_ref().map(|party| picker(by, party));
-                    let did = song_row_picked(ui, t, liked, quick, &mut |ui| entity_menu(ui, &place, EntityRef::Track(t), liked, playlists, &mut pick), picked.as_ref());
-                    if let Some(a) = did.act(t, liked, &place.place()) {
+                    let mut did = song_row_picked(ui, t, liked, quick, &place, playlists, picked.as_ref());
+                    if let Some(a) = did.act(t, &place.place()) {
                         pick = Some(a);
                     }
                     if did.play {
@@ -7343,14 +7340,14 @@ impl App {
                 let liked = liked_of(&t.uri);
                 let place = Site::queued(i, false);
                 let picked = party.as_ref().map(|party| picker(&crate::along::added_by(&t.uri), party));
-                let did = song_row_picked(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| entity_menu(ui, &place, EntityRef::Track(&t), liked, playlists, &mut pick), picked.as_ref());
+                let mut did = song_row_picked(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &place, playlists, picked.as_ref());
                 let row = did.resp.clone();
                 rects.push((r, row.rect));
                 if suggested {
                     // (`song_row`'s cover.)
                     suggested_mark(ui, Rect::from_min_size(row.rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0)));
                 }
-                if let Some(a) = did.act(&t, liked, &place.place()) {
+                if let Some(a) = did.act(&t, &place.place()) {
                     pick = Some(a);
                 }
                 if grip.drag_started() {
@@ -7490,11 +7487,11 @@ impl App {
                 // (Not interested only where the song's menu has it: not on a liked song,
                 // nor a file of this PC's.)
                 let quick: &[crate::songs::SongAction] = if for_you_passes(liked, crate::local::is_local(&t.uri)) { &[crate::songs::SongAction::NotInterested] } else { &[] };
-                let did = song_row(ui, t, liked, quick, &mut |ui| entity_menu(ui, &place, EntityRef::Track(t), liked, playlists, &mut pick));
+                let mut did = song_row(ui, t, liked, quick, &place, playlists);
                 if did.play {
                     play = Some(i);
                 }
-                if let Some(a) = did.act(t, liked, &place.place()) {
+                if let Some(a) = did.act(t, &place.place()) {
                     pick = Some(a);
                 }
             }
@@ -10207,7 +10204,8 @@ struct RowDid {
     play: bool,
     /// One of the row's own buttons.
     quick: Option<crate::songs::SongAction>,
-    heart: Option<crate::songs::HeartDo>,
+    /// What was picked from its heart, its ⋯ or its menu (see `song_chrome`).
+    picked: Option<Act>,
     resp: egui::Response,
 }
 
@@ -10215,13 +10213,13 @@ struct RowDid {
 /// have them. The cover shows a play button while the row is hovered. At its right end,
 /// as in every song list: the row's own buttons (`quick`, while hovered), the heart and
 /// the ⋯ of the song's menu, which a right-click opens too.
-fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], menu: &mut dyn FnMut(&mut Ui)) -> RowDid {
-    song_row_picked(ui, t, liked, quick, menu, None)
+fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], site: &Site, playlists: &[Card]) -> RowDid {
+    song_row_picked(ui, t, liked, quick, site, playlists, None)
 }
 
 /// `song_row`, in a party's queue: who picked it (`picked`, see `Picker`) on a pill at the
 /// end of its second line.
-fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], menu: &mut dyn FnMut(&mut Ui), picked: Option<&Picker>) -> RowDid {
+fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], site: &Site, playlists: &[Card], picked: Option<&Picker>) -> RowDid {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
     let rect = snap(ui, rect);
@@ -10245,8 +10243,6 @@ fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::S
     }
     // From the right end: the ⋯, the heart, then the row's own.
     let spot = |i: usize| Rect::from_center_size(pos2(rect.right() - 17.0 - 26.0 * i as f32, rect.center().y), vec2(26.0, 26.0));
-    crate::songs::more(ui, spot(0), id, hot, &mut *menu);
-    let heart = crate::songs::heart(ui, spot(1), id, liked, hot, 13.0, None);
     let mut pressed = None;
     if hot {
         for (i, a) in quick.iter().enumerate() {
@@ -10266,19 +10262,14 @@ fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::S
         bottom.max.x = pill.left() - 6.0;
     }
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
-    crate::entity_menu::context(&resp, |ui| menu(ui));
-    RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, resp }
+    let did = chrome(ui, site, t, liked, playlists, id, Chrome { on: Some(&resp), heart: Some(spot(1)), more: Some(spot(0)), hot: Some(hot), ..Default::default() });
+    RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, picked: did, resp }
 }
 
 impl RowDid {
     /// What its heart or its own buttons come to (playing it is the list's own to say).
-    fn act(&self, t: &Track, liked: bool, place: &Place) -> Option<Act> {
-        match (self.heart, self.quick) {
-            (Some(crate::songs::HeartDo::Toggle), _) => Some(Act::Like(t.clone(), !liked)),
-            (Some(crate::songs::HeartDo::SaveTo), _) => Some(Act::SaveTo(t.clone(), self.resp.rect)),
-            (None, Some(a)) => song_do(a, t, place),
-            (None, None) => None,
-        }
+    fn act(&mut self, t: &Track, place: &Place) -> Option<Act> {
+        self.picked.take().or_else(|| self.quick.and_then(|a| song_do(a, t, place)))
     }
 }
 
@@ -10940,7 +10931,7 @@ fn a_top_songs_row_and_the_queues_now_playing_row_have_their_buttons() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let now = &code[code.find("ui.label(RichText::new(\"Now playing\").strong().family(theme::bold()));").unwrap()..];
     let now = &now[..now.find("// A video with chapters lists them here").unwrap()];
-    for part in ["crate::songs::more(ui, more, \"queue-now\", hot,", "match crate::songs::heart(ui, heart, \"queue-now\", liked, hot, 13.0, None) {", "self.open(&ui.ctx().clone(), Nav::NowPlaying);"] {
+    for part in ["let [more, heart] = now_row_spots(row);", "chrome(ui, &Site::on(Surface::Queue), &cur, liked, &self.playlists, \"queue-now\", Chrome { on: Some(&row_resp), heart: Some(heart), more: Some(more), hot: Some(hot), ..Default::default() })", "self.open(&ui.ctx().clone(), Nav::NowPlaying);"] {
         assert!(now.contains(part), "{part}");
     }
 }
