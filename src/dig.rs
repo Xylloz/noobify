@@ -1184,8 +1184,29 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
 /// crate as the Dig names them (see `from_crates`): what is learned from a song played
 /// or skipped there is learned of its crate too (`taste::crate_of`), and its album
 /// column says where it was dug from.
-pub fn crate_songs(cr: &Crate, max: usize) -> Vec<Track> {
-    gems(cr, max).into_iter().map(|t| of_crate(cr, t)).collect()
+/// Nothing more is asked once `alive` no longer holds (the page was left).
+pub fn crate_songs(cr: &Crate, max: usize, alive: Alive) -> Vec<Track> {
+    gems_while(cr, max, 0, u64::MAX, false, alive).into_iter().map(|t| of_crate(cr, t)).collect()
+}
+
+/// Whether what is being made is still wanted: the page it is for is still the one
+/// open. Asked before each round of questions, so a page left stops asking.
+pub type Alive<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// The rows under a crate's songs, each handed over as it is found: playlists from its
+/// scene, then long sets. Neither is asked for once the page was left (`alive`).
+pub fn crate_rows(cr: &Crate, alive: Alive, each: &mut dyn FnMut(&'static str, crate::Kind, Vec<Card>)) {
+    use crate::Kind;
+    let rows: [(&'static str, Kind, fn(&str) -> Vec<Card>); 2] = [("Playlists from this crate", Kind::YtList, crate::youtube::playlists), ("Long sets and albums", Kind::YtVideo, crate::youtube::long_mixes)];
+    for (title, kind, find) in rows {
+        if !alive() {
+            return;
+        }
+        let cards = find(cr.query);
+        if !cards.is_empty() && alive() {
+            each(title, kind, cards);
+        }
+    }
 }
 
 /// A song as one dug from this crate: its album names the crate and its place.
@@ -1200,10 +1221,19 @@ fn of_crate(cr: &Crate, t: Track) -> Track {
 /// songs lead firmly (a scene of today's too, which otherwise goes by YouTube's order),
 /// and a scene of today is also asked for its underground every other day.
 pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -> Vec<Track> {
-    crate::limits::labelled("gems", || gems_now(cr, max, salt, most_plays, digging))
+    gems_while(cr, max, salt, most_plays, digging, &|| true)
 }
 
-fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -> Vec<Track> {
+/// `gems_at`, for as long as it is still wanted (see `Alive`): nothing more is asked,
+/// and nothing given, once it isn't.
+pub fn gems_while(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, alive: Alive) -> Vec<Track> {
+    crate::limits::labelled("gems", || gems_now(cr, max, salt, most_plays, digging, alive))
+}
+
+fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, alive: Alive) -> Vec<Track> {
+    if !alive() {
+        return Vec::new();
+    }
     use crate::limits::part;
     let day = || day() + salt;
     // Different corners of the crate on different days.
@@ -1218,6 +1248,11 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -
     // Two places to look: playlists that people who know the scene put together (the
     // main source; which two of them changes by the day), and plain searches.
     let lists = part("lists", || crate::youtube::playlists(cr.query));
+    // (Left meanwhile: its searches and browses, and the music checks of what they
+    // would find, are not spent on a page nobody is looking at.)
+    if !alive() {
+        return Vec::new();
+    }
     let chosen: Vec<&Card> = (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).collect();
     let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = crate::pool::scope(|s| {
         let sounds = s.spawn(|| part("sound", || crate::youtube::sound_search(cr.query, 20)));
@@ -1228,6 +1263,9 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -
     });
     let found: Vec<(Track, u64)> = found.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
     let sounds: Vec<(Track, u64)> = sounds.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
+    if !alive() {
+        return Vec::new();
+    }
     let lean = match (digging, cr.now) {
         (true, false) => 1.2,
         (true, true) => 0.9,
@@ -1740,6 +1778,11 @@ pub fn stream(filter: &Filter, have: &[String]) -> Vec<Track> {
 /// The same, handed over in parts as they are found, so the first songs can show
 /// while the slowest crates are still being asked.
 pub fn stream_each(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>)) {
+    stream_each_while(filter, have, &|| true, each)
+}
+
+/// `stream_each`, for as long as it is still wanted (see `Alive`).
+pub fn stream_each_while(filter: &Filter, have: &[String], alive: Alive, each: &mut dyn FnMut(Vec<Track>)) {
     let mut found: Vec<String> = Vec::new();
     let mut pass = |some: Vec<Track>| {
         if !some.is_empty() {
@@ -1750,7 +1793,7 @@ pub fn stream_each(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Tr
     if filter.mode == 4 {
         pass(crate::discogs::dig(have));
     } else {
-        from_crates(filter, have, &mut pass);
+        from_crates(filter, have, alive, &mut pass);
     }
     if found.is_empty() {
         return;
@@ -1765,7 +1808,10 @@ pub fn stream_each(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Tr
 /// takes, each named for its crate, and none of `have`. "For You" keeps to the
 /// listener's own kinds of music and those next door to them, their own three times
 /// as often; a crate whose songs keep being skipped is left out (see `skipped_crate`).
-fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>)) {
+fn from_crates(filter: &Filter, have: &[String], alive: Alive, each: &mut dyn FnMut(Vec<Track>)) {
+    if !alive() {
+        return;
+    }
     let mut pool = filter.crates();
     let kept: Vec<&'static Crate> = pool.iter().copied().filter(|c| !skipped_crate(c.name)).collect();
     if !kept.is_empty() {
@@ -1815,7 +1861,7 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
         for cr in &drawn {
             let tx = tx.clone();
             s.spawn(move || {
-                let songs = gems_at(cr, 6, chance() % 365, most, true).into_iter().map(|t| of_crate(cr, t)).collect::<Vec<_>>();
+                let songs = gems_while(cr, 6, chance() % 365, most, true, alive).into_iter().map(|t| of_crate(cr, t)).collect::<Vec<_>>();
                 let _ = tx.send(songs);
             });
         }
@@ -2025,7 +2071,7 @@ mod tests {
     fn dig_live() {
         let sounds = std::env::var("NOOB_DIG").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let filter = super::Filter { mode: 1, sounds, ..Default::default() };
-        super::from_crates(&filter, &[], &mut |songs| {
+        super::from_crates(&filter, &[], &|| true, &mut |songs| {
             for t in songs {
                 println!("{} | {} | {}", t.album, t.artists, t.name);
             }
@@ -2445,7 +2491,7 @@ pub(crate) mod counts {
             let below = new_run();
             let (unscrolled, _) = counted(below, "home", || home_opens_with(1));
             let (scrolled, _) = counted(below, "home", || home_opens_with(2));
-            let (dig, _) = counted(new_run(), "dig.ahead", || from_crates(&Filter::default(), &[], &mut |_| {}));
+            let (dig, _) = counted(new_run(), "dig.ahead", || from_crates(&Filter::default(), &[], &|| true, &mut |_| {}));
             // An hour of songs, Home not showing, its rows made again for every song if
             // they were allowed to (they are not, see the test after).
             let (hour, _) = counted(run, "home", || (0..15).for_each(|_| home_opens()));
@@ -2528,6 +2574,37 @@ pub(crate) mod counts {
         assert!(rest.contains("dig::warms_ahead("), "{rest}");
     }
 
+    /// A crate's page, or a Dig, left while it loads asks YouTube nothing more: not its
+    /// songs, not the playlists and long sets under them (which were asked for, and their
+    /// music checks spent, before looking whether the page was still open).
+    #[test]
+    fn a_page_of_digging_left_asks_nothing_more() {
+        with_fixtures(|| {
+            let cr = by_name("Afrobeat").unwrap();
+            let (asked, songs) = counted(new_run(), "crates", || crate_songs(cr, 40, &|| false));
+            assert_eq!((total(&asked), songs.len()), (0, 0), "{asked:?}");
+            let (asked, ()) = counted(new_run(), "crates", || crate_rows(cr, &|| false, &mut |title, _, _| panic!("{title} given to a page left")));
+            assert_eq!(total(&asked), 0, "{asked:?}");
+            let mut given = 0;
+            let (asked, ()) = counted(new_run(), "dig", || from_crates(&Filter { mode: 0, ..Default::default() }, &[], &|| false, &mut |some| given += some.len()));
+            assert_eq!((total(&asked), given), (0, 0), "{asked:?}");
+            // Left once the crate's playlists were listed: none is browsed, nothing searched.
+            let listed = std::sync::atomic::AtomicUsize::new(0);
+            let until_listed = || listed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            let (asked, songs) = counted(new_run(), "crates", || crate_songs(cr, 40, &until_listed));
+            assert!(songs.is_empty() && asked.iter().all(|(what, _)| !what.ends_with(".search")), "{asked:?}");
+            // A page still open is given all of it.
+            let mut rows: Vec<(&str, usize)> = Vec::new();
+            let (_, songs) = counted(new_run(), "crates", || {
+                let songs = crate_songs(cr, 40, &|| true);
+                crate_rows(cr, &|| true, &mut |title, _, cards| rows.push((title, cards.len())));
+                songs
+            });
+            assert!(!songs.is_empty());
+            assert!(matches!(rows.first(), Some(("Playlists from this crate", n)) if *n > 0), "{rows:?}");
+        });
+    }
+
     /// A crate's own page and its card's play button hand over songs that carry their
     /// crate, as the Dig's do: taste learns the crate from them, and the album column
     /// names it.
@@ -2535,7 +2612,7 @@ pub(crate) mod counts {
     fn a_crate_s_own_songs_carry_their_crate() {
         with_fixtures(|| {
             let cr = by_name("Afrobeat").unwrap();
-            let (_, songs) = counted(new_run(), "crates", || crate_songs(cr, 40));
+            let (_, songs) = counted(new_run(), "crates", || crate_songs(cr, 40, &|| true));
             assert!(!songs.is_empty());
             for t in &songs {
                 assert_eq!(t.album, "Afrobeat · Nigeria, 1970s", "{}", t.name);
@@ -2649,7 +2726,7 @@ pub(crate) mod counts {
                 home_opens();
                 crate::youtube::home_shelves(&seeds);
             });
-            counted(run, "dig.ahead", || from_crates(&Filter::default(), &[], &mut |_| {}));
+            counted(run, "dig.ahead", || from_crates(&Filter::default(), &[], &|| true, &mut |_| {}));
             let after_home = checks_used();
             assert!(after_home <= HOUR - CHECKS_KEPT_FOR_SONGS, "Home and the Dig took {after_home}");
             // A radio's worth of songs never asked about: more than the checks left.

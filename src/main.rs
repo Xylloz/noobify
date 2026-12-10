@@ -2277,7 +2277,7 @@ fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: 
         }
         Kind::Playlist if library::is_own(&c.id) => Ok(youtube::extras(&c.id)),
         Kind::YtList => Ok(match c.id.strip_prefix("crate:").and_then(dig::by_name) {
-            Some(cr) => dig::crate_songs(cr, 40),
+            Some(cr) => dig::crate_songs(cr, 40, &|| true),
             None => youtube::music_only(youtube::playlist_counted(&c.id).into_iter().map(|(t, _)| t).collect()),
         }),
         Kind::Album if catalog::is_found(&c.id) => catalog::album(&c.id).map(|a| a.1).ok_or("That album could not be found".to_owned()),
@@ -4486,7 +4486,7 @@ impl App {
                             let dug = dig::dug();
                             send(Msg::Tracks(id, youtube::saved().into_iter().rev().filter(|t| dug.contains(&t.uri)).collect()));
                         } else {
-                            dig::stream_each(&filter, &[], &mut |some| send(Msg::Tracks(id, some)));
+                            dig::stream_each_while(&filter, &[], &alive, &mut |some| send(Msg::Tracks(id, some)));
                         }
                         Ok(())
                     }
@@ -4543,14 +4543,10 @@ impl App {
                         // A crate to dig through: its little-heard songs, then playlists
                         // and long sets from the same scene.
                         let cr = dig::by_name(&url[6..]).ok_or("That crate is not here any more")?;
-                        let songs = dig::crate_songs(cr, 40);
+                        let songs = dig::crate_songs(cr, 40, &alive);
                         let page = Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), art: songs.first().and_then(|t| t.art.clone()), tracks: songs, ..Default::default() };
                         send(Msg::Page(id, page));
-                        for (title, kind, cards) in [("Playlists from this crate", Kind::YtList, youtube::playlists(cr.query)), ("Long sets and albums", Kind::YtVideo, youtube::long_mixes(cr.query))] {
-                            if !cards.is_empty() && alive() {
-                                send(Msg::Section(id, shelf(title, kind, cards)));
-                            }
-                        }
+                        dig::crate_rows(cr, &alive, &mut |title, kind, cards| send(Msg::Section(id, shelf(title, kind, cards))));
                         Ok(())
                     }
                     Nav::YouTube(url) if url.starts_with(SHARED_LIST) => {
