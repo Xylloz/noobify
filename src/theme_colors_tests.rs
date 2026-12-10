@@ -388,3 +388,22 @@ fn settings_has_the_row_under_theme_with_its_three_ways() {
         assert!(settings.contains(words), "{words}");
     }
 }
+
+/// Dragging a colour asks for the theme again each frame, each reckoned on a thread of
+/// its own: one asked for earlier that ends later is dropped, not shown over the newer.
+#[test]
+fn colours_asked_for_earlier_never_land_over_newer_ones() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let asked = AtomicU64::new(1);
+    // Still the newest when it ends: shown.
+    assert_eq!(crate::views::if_newest(&asked, 1, || 7), Some(7));
+    // Asked for again while it was being made: dropped once made.
+    assert_eq!(crate::views::if_newest(&asked, 1, || asked.fetch_add(1, Ordering::Relaxed)), None);
+    // Already stale before it starts: not made at all.
+    assert_eq!(crate::views::if_newest(&asked, 1, || -> u8 { panic!("made a stale one") }), None);
+    assert_eq!(crate::views::if_newest(&asked, 2, || 9), Some(9));
+    // And the window's own asking goes through it.
+    let views = include_str!("views.rs");
+    let show = &views[views.find("fn show_theme_colors(").unwrap()..];
+    assert!(show[..900].contains("if_newest(&ASKED, mine, || theme::compute_with(&colors))"));
+}

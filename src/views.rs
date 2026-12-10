@@ -6467,11 +6467,10 @@ impl App {
         self.art_for.clear(); // the cover backdrop is mixed with the theme's colours
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
-            if ASKED.load(std::sync::atomic::Ordering::Relaxed) != mine {
-                return;
+            if let Some(rice) = if_newest(&ASKED, mine, || theme::compute_with(&colors)) {
+                let _ = tx.send(crate::Msg::Rice(rice));
+                ctx.request_repaint();
             }
-            let _ = tx.send(crate::Msg::Rice(theme::compute_with(&colors)));
-            ctx.request_repaint();
         });
     }
 
@@ -8512,6 +8511,18 @@ fn discogs_filters(ui: &mut Ui, right: f32) -> bool {
 
 pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
     chip_response(ui, label, on).clicked()
+}
+
+/// What `make` makes, if `mine` is still the newest asked for both before it is made and
+/// once it is: a slower making of something asked for earlier (a drag's earlier frame)
+/// is dropped when it ends, not sent over the newer one.
+pub(crate) fn if_newest<T>(asked: &std::sync::atomic::AtomicU64, mine: u64, make: impl FnOnce() -> T) -> Option<T> {
+    let newest = || asked.load(std::sync::atomic::Ordering::Relaxed) == mine;
+    if !newest() {
+        return None;
+    }
+    let made = make();
+    newest().then_some(made)
 }
 
 pub(crate) fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
