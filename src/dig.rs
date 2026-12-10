@@ -1819,6 +1819,14 @@ pub fn keeps_digging(label: &str, loading: bool, endless: bool, songs: usize) ->
     label == "dig" && !loading && endless && songs > 0
 }
 
+/// Whether asking for the Dig (the pill in the top bar, its shortcut) opens it from
+/// the page at `url` (a `Nav::YouTube`'s; None for any other page): from everywhere
+/// but the Dig itself. From a crate or the crates' own pages too, which are lit as
+/// digging but are not the Dig.
+pub fn dig_opens_from(url: Option<&str>) -> bool {
+    url != Some("crates:dig")
+}
+
 /// A number that is another one every time it is asked for.
 pub(crate) fn chance() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2821,6 +2829,16 @@ pub(crate) mod counts {
             let (said, why, _) = nothing_dug("dig", mode, true).unwrap();
             assert_eq!((said, why), ("Nothing came up this time.", "The crates did not answer, or nothing fits these filters."), "mode {mode}");
         }
+    }
+
+    /// The Dig pill in the top bar opens the Dig from a crate and from Your crates, as
+    /// from any page: it did nothing there. Only on the Dig itself is there nowhere to go.
+    #[test]
+    fn the_dig_pill_opens_the_dig_from_a_crate_and_the_crates() {
+        for from in [None, Some("crate:Afrobeat"), Some("crates:"), Some("crates:now"), Some("crates:sound"), Some("crates:place"), Some("https://www.youtube.com/playlist?list=PLx")] {
+            assert!(dig_opens_from(from), "{from:?}");
+        }
+        assert!(!dig_opens_from(Some("crates:dig")));
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

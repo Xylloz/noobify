@@ -1313,16 +1313,21 @@ impl App {
 
             // Back and forward, then the two places to start from.
             let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
+            // (Lit on every page of digging; it opens the Dig from all but the Dig itself.)
+            let opens = crate::dig::dig_opens_from(match &self.nav {
+                Some(Nav::YouTube(u)) => Some(u.as_str()),
+                _ => None,
+            });
             let at = if matches!(self.nav, Some(Nav::Home)) { Some(0) } else if digging { Some(3) } else { None };
             let (picked, to_dig) = nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty(), full.width() >= 1000.0);
-            if to_dig && !digging {
+            if to_dig && opens {
                 self.rest_on_dig(&ctx);
             }
             match picked {
                 Some(0) if at != Some(0) => self.open(&ctx, Nav::Home),
                 Some(1) => self.go_back(&ctx),
                 Some(2) => self.go_forward(&ctx),
-                Some(3) if !digging => self.open(&ctx, Nav::YouTube("crates:dig".into())),
+                Some(3) if opens => self.open(&ctx, Nav::YouTube("crates:dig".into())),
                 _ => {}
             }
 
@@ -3527,11 +3532,14 @@ impl App {
         if self.any_overlay_open(ctx) {
             return;
         }
-        let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
+        let to_dig = crate::dig::dig_opens_from(match &self.nav {
+            Some(Nav::YouTube(u)) => Some(u.as_str()),
+            _ => None,
+        });
         for act in &acts {
             match act {
                 Hot::Home if !matches!(self.nav, Some(Nav::Home)) => self.open(ctx, Nav::Home),
-                Hot::Dig if !digging => self.open(ctx, Nav::YouTube("crates:dig".into())),
+                Hot::Dig if to_dig => self.open(ctx, Nav::YouTube("crates:dig".into())),
                 Hot::NowPlaying if matches!(self.nav, Some(Nav::NowPlaying)) => self.go_back(ctx),
                 Hot::NowPlaying => self.open(ctx, Nav::NowPlaying),
                 _ => {}
