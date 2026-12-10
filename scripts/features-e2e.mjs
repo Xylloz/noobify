@@ -660,8 +660,9 @@ part("export", async () => {
   check(second > first && second < SONGS && !!kept(), `cut off part way through continuing (${second} of ${SONGS}), what is left is still kept`);
   await eve.start();
   eve.say("click open Roadtrip");
-  s = await eve.until((s) => / (\d+) of 24 already exported/.test(s.shown.continue || ""), "offers Continue export after a restart", 30_000);
-  const said = Number(s.shown.continue.match(/ (\d+) of 24 already exported/)[1]);
+  const already = new RegExp(` (\\d+) of ${SONGS} already exported`);
+  s = await eve.until((s) => already.test(s.shown.continue || ""), "offers Continue export after a restart", 30_000);
+  const said = Number(s.shown.continue.match(already)[1]);
   check(said >= second && said < SONGS, `after a restart Continue export is still offered, with what is there counted (${said} of ${SONGS})`);
   eve.say("click continue");
   x = await exporting((x) => !x.job && x.notice && !x.pending, "finishes the export", 120_000);
