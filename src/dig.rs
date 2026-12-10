@@ -1675,6 +1675,26 @@ impl Filter {
     }
 }
 
+/// Whether what is behind a card comes from the internet alone, so offline (see `net`)
+/// it is greyed and opens nothing: the crates' pages, and a crate.
+pub fn card_needs_net(id: &str) -> bool {
+    id.starts_with("crates:") || id.starts_with("crate:")
+}
+
+/// What a page of digging with no songs says once it is done loading: what happened,
+/// why, and what its button to ask again is called (none where asking again changes
+/// nothing). `label` is the page's ("dig", "crate"), `mode` the Dig's (`Filter::mode`),
+/// `online` whether the internet may be asked (`net::up`). None for a page that isn't
+/// one of digging.
+pub fn nothing_dug(label: &str, mode: u8, online: bool) -> Option<(&'static str, &'static str, Option<&'static str>)> {
+    match label {
+        "dig" if mode != 3 => Some(("Nothing came up this time.", "The crates did not answer, or nothing fits these filters.", Some("Dig again"))),
+        "crate" if !online => Some((crate::net::OFFLINE, "A crate's songs come from the internet. They are dug up once it is back online.", Some("Try again"))),
+        "crate" => Some(("Nothing came up from this crate.", "Nowhere answered with its songs just now. Try again in a moment.", Some("Try again"))),
+        _ => None,
+    }
+}
+
 /// A number that is another one every time it is asked for.
 pub(crate) fn chance() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2446,6 +2466,27 @@ pub(crate) mod counts {
             assert_eq!(total(&crates), 24, "{crates:?}");
             assert_eq!(total(&crates_again), 0, "{crates_again:?}");
         });
+    }
+
+    /// Offline, one crate's card is greyed as the crates' own are: its songs come from
+    /// the internet as theirs do. And a crate opened with no songs says why, with a way
+    /// to ask again, rather than a page of nothing under its name.
+    #[test]
+    fn a_crate_offline_is_greyed_and_says_so_when_opened() {
+        assert!(card_needs_net("crates:") && card_needs_net("crates:dig") && card_needs_net("crates:now"));
+        assert!(card_needs_net("crate:Afrobeat"));
+        assert!(!card_needs_net("PLabc") && !card_needs_net("https://www.youtube.com/playlist?list=PLcrate:"));
+        let (said, why, again) = nothing_dug("crate", 1, false).expect("an offline crate says so");
+        assert_eq!(said, crate::net::OFFLINE);
+        assert!(why.contains("back online"), "{why}");
+        assert_eq!(again, Some("Try again"));
+        let (said, _, again) = nothing_dug("crate", 1, true).expect("an empty crate says so");
+        assert_ne!(said, crate::net::OFFLINE);
+        assert_eq!(again, Some("Try again"));
+        // (Whatever the Dig's mode: a crate is no part of it.)
+        assert_eq!(nothing_dug("crate", 3, true), nothing_dug("crate", 1, true));
+        assert_eq!(nothing_dug("playlist", 1, true), None);
+        assert_eq!(nothing_dug("crates", 1, false), None);
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

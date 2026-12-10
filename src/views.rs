@@ -2541,14 +2541,16 @@ impl App {
                 if let Some(empty) = empty {
                     ui.label(RichText::new(empty).color(p.dim));
                 }
-                // A dig that brought nothing up can be drawn again.
-                if self.page.label == "dig" && crate::dig::endless() {
+                // A dig or a crate that brought nothing up says why, and can be drawn again.
+                if let Some((said, why, again)) = crate::dig::nothing_dug(self.page.label, config::load().dig.mode, crate::net::up()) {
                     ui.add_space(14.0);
-                    ui.label(RichText::new("Nothing came up this time.").size(15.0));
-                    ui.label(RichText::new("The crates did not answer, or nothing fits these filters.").color(p.dim));
-                    ui.add_space(6.0);
-                    if ui.button("Dig again").clicked() {
-                        act = self.nav.clone().map(Act::Reload);
+                    ui.label(RichText::new(said).size(15.0));
+                    ui.label(RichText::new(why).color(p.dim));
+                    if let Some(again) = again {
+                        ui.add_space(6.0);
+                        if ui.button(again).clicked() {
+                            act = self.nav.clone().map(Act::Reload);
+                        }
                     }
                 }
             }
@@ -9473,7 +9475,7 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
     }
     // The round play button, as on every card (see `card`), for what has songs to play.
     let playable = h.track.is_some() || (!matches!(h.kind, Kind::Liked | Kind::Radio) && !h.card.id.starts_with("crates:"));
-    let offline = (h.kind == Kind::Radio || h.card.id.starts_with("crates:")) && !crate::net::up();
+    let offline = (h.kind == Kind::Radio || crate::dig::card_needs_net(&h.card.id)) && !crate::net::up();
     let mut act = None;
     if playable && !offline {
         let over = ui.rect_contains_pointer(l.play);
@@ -12867,7 +12869,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     // while the pointer is on the card, and a click on it does not open the page.
     let playable = !matches!(kind, Kind::Liked | Kind::Radio) && !c.id.starts_with("crates:");
     // Offline (see `net`), a radio or a crate is greyed: its songs come from the internet.
-    if (kind == Kind::Radio || c.id.starts_with("crates:")) && !crate::net::up() {
+    if (kind == Kind::Radio || crate::dig::card_needs_net(&c.id)) && !crate::net::up() {
         ui.painter().rect_filled(art, round, p.bg.gamma_multiply(0.6));
         let resp = resp.on_hover_text(crate::net::NEEDS);
         return (None, resp, None);
