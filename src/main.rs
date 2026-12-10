@@ -2659,11 +2659,22 @@ fn page_key(nav: &Nav) -> Option<String> {
         }
         // A shuffle through the crates as the filter is now set.
         Nav::YouTube(url) if url == "crates:dig" => {
-            let hash = crate::hash::fnv1a64(serde_json::to_string(&config::load().dig).unwrap_or_default().bytes());
-            format!("dig-{hash:016x}")
+            let cfg = config::load();
+            dig_key(&cfg.dig, &cfg.discogs)
         }
         _ => return None,
     })
+}
+
+/// What a Dig is kept under: its filter as set, and, when it draws from Discogs, what
+/// that draw is kept to (`discogs::Wanted`), which is no part of the crates' filter.
+fn dig_key(dig: &dig::Filter, discogs: &discogs::Wanted) -> String {
+    let mut said = serde_json::to_string(dig).unwrap_or_default();
+    if dig.mode == 4 {
+        said.push_str(&serde_json::to_string(discogs).unwrap_or_default());
+    }
+    let hash = crate::hash::fnv1a64(said.bytes());
+    format!("dig-{hash:016x}")
 }
 
 /// Stable key identifying an exportable list page for persisted export resume.
@@ -8212,6 +8223,32 @@ mod soundcloud_late_tests {
         assert!(views_code.contains("Refreshing lyrics\\u{2026}"), "Refreshing lyrics toast must stay intact");
     }
 }
+#[cfg(test)]
+mod dig_key_tests {
+    use super::{dig, dig_key, discogs};
+
+    /// A Dig through Discogs made ready ahead (in memory, or in dig-next.json) is one
+    /// for the Discogs filters it was drawn under: another genre, country, years or
+    /// rarity is another Dig. The crates' own shuffles do not go by them.
+    #[test]
+    fn a_discogs_dig_is_kept_under_its_discogs_filters() {
+        let discogs_mode = dig::Filter { mode: 4, ..Default::default() };
+        let any = discogs::Wanted::default();
+        let jazz = discogs::Wanted { genre: "Jazz".into(), ..Default::default() };
+        assert_ne!(dig_key(&discogs_mode, &any), dig_key(&discogs_mode, &jazz));
+        assert_ne!(dig_key(&discogs_mode, &jazz), dig_key(&discogs_mode, &discogs::Wanted { country: "Japan".into(), ..jazz.clone() }));
+        assert_ne!(dig_key(&discogs_mode, &jazz), dig_key(&discogs_mode, &discogs::Wanted { eras: 2, ..jazz.clone() }));
+        assert_ne!(dig_key(&discogs_mode, &jazz), dig_key(&discogs_mode, &discogs::Wanted { rarity: 1, ..jazz.clone() }));
+        assert_eq!(dig_key(&discogs_mode, &jazz), dig_key(&discogs_mode, &jazz.clone()));
+        for mode in 0..4 {
+            let crates = dig::Filter { mode, ..Default::default() };
+            assert_eq!(dig_key(&crates, &any), dig_key(&crates, &jazz), "mode {mode}");
+            assert_ne!(dig_key(&crates, &any), dig_key(&discogs_mode, &any));
+        }
+        assert!(super::is_dig(&dig_key(&discogs_mode, &jazz)));
+    }
+}
+
 #[cfg(test)]
 mod shared_list_play_tests {
     use super::*;
