@@ -717,6 +717,31 @@ check(!("song" in (await room.look())), "look: between songs, no song");
 const kb = kept.size;
 await room.look();
 check(kept.size === kb && kept.get("owner") === KEY, "look: changes nothing");
+// The party's own name: what it plays says it, handed on and shown cleaned (one line,
+// 48 characters at most, nothing invisible); the host's own word on it comes first.
+await say(ph, { now: { track: null, playing: false, party: { host: { name: "Kay" }, title: "  Friday\u202e mix\n" + "x".repeat(80) } } });
+const titled = "Friday mix " + "x".repeat(37);
+check((await room.look()).title === titled, "title: what it plays names the party, cleaned and held to 48 characters");
+check(last(pl, "now").now.party.title === titled, "title: and its listeners hear it cleaned");
+await say(ph, { now: { track: null, playing: false, party: { host: { name: "Kay" }, title: "\u200b \u0007" } } });
+check(!("title" in (await room.look())) && !("title" in last(pl, "now").now.party), "title: one of nothing but what isn't drawn is none at all");
+await say(ph, { title: "  Late\u0007 night\r\n" });
+check((await room.look()).title === "Late night", "title: the host names its party, cleaned");
+check(!JSON.stringify(last(pl, "now")).includes("Late"), "title: a name alone is handed to nobody: it is for the party's page");
+await say(ph, { title: 7 });
+check((await room.look()).title === "Late night", "title: what isn't a name changes nothing");
+await say(ph, { title: "" });
+check(!("title" in (await room.look())), "title: and blank takes it away");
+await say(ph, { now: { track: null, playing: false, party: { host: { name: "Kay" }, title: "Friday mix" } } });
+check((await room.look()).title === "Friday mix", "title: named again in what it plays");
+await say(ph, { title: "" });
+check(!("title" in (await room.look())), "title: blank takes it away even when what it played last still names it");
+await say(ph, { title: "Late night" });
+await say(ph, { now: { track: null, playing: false, party: { host: { name: "Kay" }, title: "Sunday" } } });
+check((await room.look()).title === "Sunday", "title: and what it plays next names it over a name said before");
+await say(ph, { now: { track: null, playing: false, party: { host: { name: "Kay" } } } });
+check((await room.look()).title === "Sunday", "title: an older noobify's now, without one, leaves it as it was");
+check(kept.size === kb, "title: kept in no storage");
 await drop(ph);
 check(JSON.stringify(await room.look()) === JSON.stringify({ party: true, here: false }), "look: its host away for a moment");
 // A full room is full, pass or not: the host's yes gives a token, which can't get in.

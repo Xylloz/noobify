@@ -34,11 +34,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// The reactions: the word the room knows each by, and what it is called on hover.
-pub const KINDS: [(&str, &str); 8] = [("heart", "Love it"), ("fire", "Fire"), ("laugh", "Haha"), ("wow", "Wow"), ("cry", "Crying"), ("hands", "Yes!"), ("skull", "Dead"), ("notes", "Tune")];
+/// The reactions: the word the room knows each by, and what it is called on hover. The
+/// first eight are an older noobify's too (it sent them all); the last three are new,
+/// and an older noobify passes them over, as any kind it doesn't know. (Words of
+/// letters alone: the relay hands on no other, see relay/src/index.js.)
+pub const KINDS: [(&str, &str); 11] = [
+    ("heart", "Love it"),
+    ("fire", "Fire"),
+    ("laugh", "Haha"),
+    ("wow", "Wow"),
+    ("cry", "Crying"),
+    ("hands", "Yes!"),
+    ("skull", "Dead"),
+    ("notes", "Tune"),
+    ("hundred", "100"),
+    ("headphones", "Vibing"),
+    ("mindblown", "Mind blown"),
+];
 
-/// Each one's picture, in the order of `KINDS`: ❤️ 🔥 😂 😮 😭 🙌 💀 🎶.
-const PICTURES: [&[u8]; 8] = [
+/// The reactions the picker offers, by their place in `KINDS`: 🔥 ❤️ 💀 💯 🎧 🤯. The
+/// others are an older noobify's, still drawn (and kept for the recap) when one sends
+/// them.
+pub const OFFERED: [usize; 6] = [1, 0, 6, 8, 9, 10];
+
+/// Each one's picture, in the order of `KINDS`: ❤️ 🔥 😂 😮 😭 🙌 💀 🎶 💯 🎧 🤯. Pictures,
+/// not a font's emoji: egui's fonts draw none in colour, and a system's own may not
+/// have them at all (a box on many a Linux desktop).
+const PICTURES: [&[u8]; 11] = [
     include_bytes!("../assets/twemoji/2764.png"),
     include_bytes!("../assets/twemoji/1f525.png"),
     include_bytes!("../assets/twemoji/1f602.png"),
@@ -47,6 +69,9 @@ const PICTURES: [&[u8]; 8] = [
     include_bytes!("../assets/twemoji/1f64c.png"),
     include_bytes!("../assets/twemoji/1f480.png"),
     include_bytes!("../assets/twemoji/1f3b6.png"),
+    include_bytes!("../assets/twemoji/1f4af.png"),
+    include_bytes!("../assets/twemoji/1f3a7.png"),
+    include_bytes!("../assets/twemoji/1f92f.png"),
 ];
 
 fn kind_of(word: &str) -> Option<usize> {
@@ -607,7 +632,7 @@ pub fn picker(button: &egui::Response) {
         let p = crate::theme::pal();
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.horizontal(|ui| {
-            for kind in 0..KINDS.len() {
+            for kind in OFFERED {
                 pick(ui, kind);
             }
         });
@@ -668,6 +693,46 @@ fn pick(ui: &mut egui::Ui, kind: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn six_are_offered_each_with_a_picture_and_a_word_the_relay_hands_on() {
+        let offered: Vec<&str> = OFFERED.iter().map(|&k| KINDS[k].0).collect();
+        assert_eq!(offered, ["fire", "heart", "skull", "hundred", "headphones", "mindblown"]);
+        assert_eq!(PICTURES.len(), KINDS.len());
+        for (word, called) in KINDS {
+            // (relay/src/index.js: `REACT_WORD`.)
+            assert!((1..=12).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase()), "{word}");
+            assert!(!called.is_empty());
+        }
+        for (i, png) in PICTURES.iter().enumerate() {
+            let pic = image::load_from_memory(png).unwrap_or_else(|e| panic!("{}: {e}", KINDS[i].0));
+            assert_eq!((pic.width(), pic.height()), (72, 72), "{}", KINDS[i].0);
+            // Drawn, not blank: a picture with something opaque in it.
+            assert!(pic.to_rgba8().pixels().filter(|p| p[3] > 200).count() > 400, "{}", KINDS[i].0);
+        }
+    }
+
+    #[test]
+    fn the_new_ones_go_and_come_as_words_and_an_older_one_s_still_count() {
+        let t0 = Instant::now();
+        let mut o = Outbox::default();
+        for k in OFFERED {
+            o.add(k, Some("youtube:a1".into()), t0);
+        }
+        o.add(9, Some("youtube:a1".into()), t0);
+        let sent = o.take(t0);
+        assert_eq!(sent, [json!({"react": {"e": {"fire": 1, "heart": 1, "skull": 1, "hundred": 1, "headphones": 2, "mindblown": 1}, "song": "youtube:a1"}})]);
+        let mut heard = sent[0].clone();
+        heard["react"]["from"] = json!("a1b2c3d4e5f6");
+        let mut counts = parse(&heard).unwrap().counts;
+        counts.sort();
+        assert_eq!(counts, [(0, 1), (1, 1), (6, 1), (8, 1), (9, 2), (10, 1)]);
+        // An older noobify's kinds, though no longer offered, are read and drawn.
+        let old = parse(&json!({"react": {"from": "a1b2c3d4e5f6", "e": {"laugh": 2, "notes": 1}}})).unwrap();
+        assert_eq!(old.counts.len(), 2);
+        assert_eq!(called("hundred"), "100");
+        assert_eq!(called("sparkles"), "");
+    }
 
     #[test]
     fn a_sender_gets_eight_a_second_and_twenty_in_five() {

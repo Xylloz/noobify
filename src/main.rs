@@ -108,6 +108,7 @@ mod settings;
 mod lastfm;
 mod stats;
 mod party_log;
+mod poster;
 mod recap;
 mod stats_card;
 mod member_stats;
@@ -7360,6 +7361,12 @@ impl App {
             if has("mix") && let Some(r) = crate::party_log::past().first() {
                 self.open(ctx, Nav::YouTube(crate::recap::mix_link(r.id())));
             }
+        }
+        // `--poster <recap|stats> <variant>`: a card's picture, saved, then the run
+        // closes (see `poster::golden_start`).
+        if crate::args::all().any(|a| a == "--poster") {
+            let songs = self.player.as_ref().map(|p| p.state.locked().queue.clone()).unwrap_or_default();
+            crate::poster::golden_start(&songs);
         }
         // `--fake-ask <name>` (any number of times): someone asking to listen along.
         let args: Vec<String> = crate::args::all().collect();

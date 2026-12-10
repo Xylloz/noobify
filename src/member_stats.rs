@@ -16,7 +16,7 @@
 //! relay, which pays the ask no mind).
 
 use crate::stats::Play;
-use crate::stats_card::{Body, Card, Did, Pick, Who};
+use crate::stats_card::{Body, Card, Did, Pick, Span, Who};
 use eframe::egui::{self, Rect, Ui, pos2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -83,20 +83,27 @@ fn pick(name_of: &str, by: &str, art: Option<&str>) -> Pick {
     Pick { name: name(name_of), by: name(by), art: art_to_share(art) }
 }
 
-/// The card of the listens in `plays` (in the order they were played), `today` being
-/// a local day as `stats::day_of` counts them: only what `shown` says of `ITEMS`, and
-/// the playlist showcased.
-fn summary(plays: &[Play], today: i64, shown: impl Fn(&str) -> bool, showcase: Option<&Showcase>) -> Card {
+/// The card of the listens in `plays` (in the order they were played) over `span` (the
+/// last 30 days, today among them, or all of them), `today` being a local day as
+/// `stats::day_of` counts them: only what `shown` says of `ITEMS`, and the playlist
+/// showcased. (The streak and the first listen are the same in either.)
+fn summary(plays: &[Play], today: i64, shown: impl Fn(&str) -> bool, showcase: Option<&Showcase>, span: Span) -> Card {
     let f = crate::discord_link::figures(plays, &[], today);
-    let recent: Vec<&Play> = plays.iter().filter(|p| (today - 29..=today).contains(&crate::stats::day_of(p.at))).collect();
-    let [artists, songs, _] = crate::stats::tops(&recent, 3);
+    let picked: Vec<&Play> = match span {
+        Span::Month => plays.iter().filter(|p| (today - 29..=today).contains(&crate::stats::day_of(p.at))).collect(),
+        Span::AllTime => plays.iter().filter(|p| crate::stats::day_of(p.at) <= today).collect(),
+    };
+    let [artists, songs, _] = crate::stats::tops(&picked, 3);
+    let [_, _, album] = crate::stats::favourites(&picked);
+    let ms: u64 = picked.iter().map(|p| p.ms as u64).sum();
     let has = |item: &str| shown(item).then_some(());
     Card {
+        span,
         artists: if shown("top_artist") { artists.iter().map(|(n, _, art)| pick(n, "", art.as_deref())).collect() } else { Vec::new() },
         songs: if shown("top_song") { songs.iter().map(|(n, by, art)| pick(n, by, art.as_deref())).collect() } else { Vec::new() },
-        album: has("top_album").and(f.top_album.as_ref()).map(|(n, by, art)| pick(n, by, art.as_deref())),
-        hours: has("hours_month").map(|_| f.hours_month),
-        plays: has("songs_month").map(|_| f.songs_month),
+        album: has("top_album").and(album.as_ref()).map(|(n, by, art)| pick(n, by, art.as_deref())),
+        hours: has("hours_month").map(|_| (ms as f64 / 360_000.0).floor() / 10.0),
+        plays: has("songs_month").map(|_| picked.len() as u64),
         streak: has("streak_days").map(|_| f.streak_days),
         since: has("listening_since").and(f.listening_since),
         list: showcase.filter(|s| !s.name.trim().is_empty()).map(|s| pick(&s.name, "", s.art.as_deref())),
@@ -144,6 +151,7 @@ fn parse(v: &Value) -> Option<Heard> {
             let clean = |p: &Pick| pick(&p.name, &p.by, p.art.as_deref());
             let named = |p: &Pick| !name(&p.name).is_empty();
             Some(Heard::Answer(Some(Card {
+                span: Span::Month,
                 artists: card.artists.iter().filter(|p| named(p)).take(3).map(clean).collect(),
                 songs: card.songs.iter().filter(|p| named(p)).take(3).map(clean).collect(),
                 album: card.album.as_ref().filter(|p| named(p)).map(clean),
@@ -322,26 +330,24 @@ fn answer() -> Value {
     if !cfg.party_stats.on {
         return json!({"do": ANSWER, "shared": false});
     }
-    fit(own_card(&cfg))
+    fit(own_card(&cfg, Span::Month))
 }
 
-/// What this listener shows of their stats, as a friend would see it.
-fn own_card(cfg: &crate::config::Config) -> Card {
+/// What this listener shows of their stats over `span`, as a friend would see it (the
+/// last 30 days': all-time is for their own card and its picture alone, never sent).
+fn own_card(cfg: &crate::config::Config, span: Span) -> Card {
     // (Read again at most once a minute, however many ask.)
-    static MADE: Mutex<Option<(Instant, Vec<String>, Option<Showcase>, Card)>> = Mutex::new(None);
+    static MADE: Mutex<Vec<(Instant, Vec<String>, Option<Showcase>, Card)>> = Mutex::new(Vec::new());
     let (hidden, showcase) = (cfg.discord_link.hidden.clone(), cfg.party_stats.showcase.clone());
     let mut made = MADE.lock().unwrap();
-    if let Some((at, h, s, card)) = made.as_ref()
-        && at.elapsed() < Duration::from_secs(60)
-        && *h == hidden
-        && *s == showcase
-    {
+    made.retain(|(at, h, s, _)| at.elapsed() < Duration::from_secs(60) && *h == hidden && *s == showcase);
+    if let Some((.., card)) = made.iter().find(|(.., c)| c.span == span) {
         return card.clone();
     }
     let plays = if crate::along::demo() { crate::stats::demo() } else { crate::stats::load() };
     let today = crate::stats::day_of(crate::now_secs());
-    let card = summary(&plays, today, |item| !hidden.iter().any(|h| h == item), showcase.as_ref());
-    *made = Some((Instant::now(), hidden, showcase, card.clone()));
+    let card = summary(&plays, today, |item| !hidden.iter().any(|h| h == item), showcase.as_ref(), span);
+    made.push((Instant::now(), hidden, showcase, card.clone()));
     card
 }
 
@@ -389,7 +395,7 @@ fn demo_answer() -> Option<Got> {
         Some("unreached" | "asking") => None,
         _ => {
             let plays = demo_friend_plays();
-            let mut card = summary(&plays, crate::stats::day_of(crate::now_secs()), |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }));
+            let mut card = summary(&plays, crate::stats::day_of(crate::now_secs()), |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }), Span::Month);
             dress_demo(&mut card, &plays);
             Some(Got::Card(card))
         }
@@ -550,7 +556,11 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::N
     let pic = crate::along::face(&m.id);
     let who = Who { name: &m.name, pic: pic.as_ref() };
     let (title, sub);
+    // One's own card: over the span they pick, with its picture to copy or save.
+    let span = own_span(ctx);
+    let mine = (you && matches!(view, View::Card(_))).then(|| own(span));
     let body = match &view {
+        View::Card(_) if mine.is_some() => Body::Card(mine.as_ref().unwrap()),
         View::Card(c) => Body::Card(c),
         View::Asking => Body::Asking,
         View::NotShared if you => Body::Note { icon: "\u{f023}", title: "You don't share your stats", sub: "Settings, Share my stats in parties", button: None },
@@ -571,12 +581,14 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::N
         let back = ui.painter().add(egui::Shape::Noop);
         let did = crate::stats_card::show(ui, &who, &body);
         ui.painter().set(back, shadow.as_shape(ui.min_rect(), egui::CornerRadius::same(12)));
-        did
+        let own = mine.is_some().then(|| own_controls(ui, span)).flatten();
+        own.or(did)
     });
     let mut went = None;
     match area.inner {
         Some(Did::Button) => with(|a| a.again(&m.id)),
         Some(Did::Go(nav)) => went = Some(nav),
+        Some(did) => own_did(ctx, did, &m.name, pic.clone(), mine.as_ref()),
         None => {}
     }
     // (Not the click that opened it: on its menu, a frame or two before.)
@@ -584,6 +596,104 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::N
     let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if went.is_some() || esc || (elsewhere && ctx.cumulative_frame_nr() > open.since + 1) {
         close();
+    }
+    went
+}
+
+// ---- One's own card ----
+
+/// What one's own card's picture is called (see `poster`).
+const PICTURE: &str = "Stats card";
+
+fn span_id() -> egui::Id {
+    egui::Id::unique("own-stats-card-span")
+}
+
+/// The span one's own card covers, as last picked (the last 30 days at first).
+fn own_span(ctx: &egui::Context) -> Span {
+    ctx.data(|d| d.get_temp::<Span>(span_id())).unwrap_or_default()
+}
+
+/// One's own card over `span`, as their Settings say what they show (`ITEMS`), and
+/// whether or not they share it in parties: it goes nowhere but as a picture they copy
+/// or save. (Read again every few seconds at most, while it is shown.)
+fn own(span: Span) -> Card {
+    static SEEN: Mutex<Option<(Instant, Span, Card)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap();
+    if let Some((at, s, card)) = seen.as_ref()
+        && *s == span
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return card.clone();
+    }
+    let card = own_card(&crate::config::load(), span);
+    *seen = Some((Instant::now(), span, card.clone()));
+    card
+}
+
+/// Under one's own card: its span and its picture (see `stats_card::controls`).
+fn own_controls(ui: &mut Ui, span: Span) -> Option<Did> {
+    let copied = crate::poster::copied_ago(PICTURE).is_some_and(|ago| ago.as_secs_f32() < 2.0);
+    if copied {
+        ui.ctx().request_repaint_after(Duration::from_millis(400));
+    }
+    crate::stats_card::controls(ui, span, crate::poster::making(PICTURE), copied)
+}
+
+/// Does what was pressed under one's own card (`card`, as it shows).
+fn own_did(ctx: &egui::Context, did: Did, name: &str, pic: Option<std::sync::Arc<Vec<u8>>>, card: Option<&Card>) {
+    match did {
+        Did::Span(span) => ctx.data_mut(|d| {
+            d.insert_temp(span_id(), span);
+        }),
+        Did::Picture(want) => {
+            if let Some(card) = card {
+                crate::poster::ask(PICTURE, "My stats card.png", want, crate::stats_card::picture(name.to_owned(), pic, card.clone()));
+                ctx.request_repaint();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn own_open_id() -> egui::Id {
+    egui::Id::unique("own-stats-card-open")
+}
+
+/// Opens one's own card over the Stats page (see `own_ui`).
+pub fn open_own(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(own_open_id(), true));
+}
+
+/// One's own card over the window, while it is open: as friends in a party see it
+/// (only what Settings say they show), over the span they pick, with its picture to
+/// copy or save. Where it led, if anywhere.
+pub fn own_ui(ctx: &egui::Context) -> Option<crate::Nav> {
+    let open = ctx.data(|d| d.get_temp::<bool>(own_open_id())).unwrap_or(false);
+    if !open {
+        return None;
+    }
+    let span = own_span(ctx);
+    let card = own(span);
+    let name = crate::along::my_name();
+    let pic = crate::profile::picture();
+    let who = Who { name: &name, pic: pic.as_ref() };
+    let frame = egui::Frame::new().fill(crate::theme::pal().bg.to_opaque()).corner_radius(14.0).inner_margin(12.0);
+    let modal = egui::Modal::new(own_open_id().with("modal")).frame(frame).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        let did = crate::stats_card::show(ui, &who, &Body::Card(&card));
+        own_controls(ui, span).or(did)
+    });
+    let closing = modal.should_close();
+    let mut went = None;
+    match modal.inner {
+        Some(Did::Go(nav)) => went = Some(nav),
+        Some(did) => own_did(ctx, did, &name, pic.clone(), Some(&card)),
+        None => {}
+    }
+    if went.is_some() || (closing && crate::poster::making(PICTURE).is_none()) {
+        ctx.data_mut(|d| d.insert_temp(own_open_id(), false));
     }
     went
 }
@@ -633,7 +743,7 @@ mod tests {
         let today = crate::stats::day_of(crate::now_secs());
         let now = (today * 86_400 - crate::stats::offset() + 43_200) as u64;
         let list = Showcase { id: "own:1".into(), name: "Late night".into(), art: Some("file:///C:/covers/late.jpg".into()) };
-        let card = summary(&plays(now), today, |_| true, Some(&list));
+        let card = summary(&plays(now), today, |_| true, Some(&list), Span::Month);
         assert_eq!(card.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Ana", "Bo", "Cy"]);
         assert_eq!(card.songs.len(), 3);
         assert_eq!(card.songs[0].by, "Ana");
@@ -646,12 +756,46 @@ mod tests {
         assert_eq!(card.list, Some(Pick { name: "Late night".into(), by: String::new(), art: None }));
 
         let hidden = ["top_artist", "hours_month", "listening_since"];
-        let card = summary(&plays(now), today, |item| !hidden.contains(&item), None);
+        let card = summary(&plays(now), today, |item| !hidden.contains(&item), None, Span::Month);
         assert!(card.artists.is_empty() && card.hours.is_none() && card.since.is_none() && card.list.is_none());
         assert!(!card.songs.is_empty() && card.plays.is_some() && card.streak.is_some() && card.album.is_some());
-        assert!(summary(&plays(now), today, |_| false, None).is_empty());
+        assert!(summary(&plays(now), today, |_| false, None, Span::Month).is_empty());
         // (The top playlist is the Discord widget's alone: the card shows the one showcased.)
-        assert!(summary(&plays(now), today, |item| item == "top_playlist", None).is_empty());
+        assert!(summary(&plays(now), today, |item| item == "top_playlist", None, Span::Month).is_empty());
+    }
+
+    #[test]
+    fn this_month_is_the_last_30_days_and_all_time_is_all_and_neither_shows_more_than_settings_say() {
+        let today = crate::stats::day_of(crate::now_secs());
+        let now = (today * 86_400 - crate::stats::offset() + 43_200) as u64;
+        // Lately: the five of `plays` (40 plays). Long ago (100 days back), 60 of Zed,
+        // who tops all time but not the month; 31 days back, a play just out of it.
+        let mut all = plays(now);
+        for k in 0..60 {
+            all.push(play(now - 100 * 86_400 + k * 60, "Zed song", "Zed", Some("https://i.scdn.co/image/Zed")));
+        }
+        all.push(play(now - 31 * 86_400, "Ana song", "Ana", None));
+        all.sort_by_key(|p| p.at);
+        let month = summary(&all, today, |_| true, None, Span::Month);
+        let ever = summary(&all, today, |_| true, None, Span::AllTime);
+        assert_eq!((month.span, ever.span), (Span::Month, Span::AllTime));
+        assert_eq!(month.plays, Some(40));
+        assert_eq!(ever.plays, Some(101));
+        assert_eq!(month.hours, Some((40.0f64 * 200_000.0 / 360_000.0).floor() / 10.0));
+        assert_eq!(ever.hours, Some((101.0f64 * 200_000.0 / 360_000.0).floor() / 10.0));
+        assert_eq!(month.artists[0].name, "Ana");
+        assert_eq!(ever.artists[0].name, "Zed");
+        assert_eq!(ever.album.as_ref().map(|a| a.name.as_str()), Some("Zed LP"));
+        assert_eq!(month.album.as_ref().map(|a| a.name.as_str()), Some("Ana LP"));
+        // The streak and the first listen are the same in either.
+        assert_eq!((month.streak, month.since), (ever.streak, ever.since));
+        // What Settings hide stays hidden all time too.
+        let hidden = ["top_artist", "hours_month", "songs_month", "top_album"];
+        let ever = summary(&all, today, |item| !hidden.contains(&item), None, Span::AllTime);
+        assert!(ever.artists.is_empty() && ever.hours.is_none() && ever.plays.is_none() && ever.album.is_none());
+        assert!(!ever.songs.is_empty());
+        // And nothing of the span goes to a friend: what is sent is the month's.
+        assert!(fit(ever)["card"].get("span").is_none());
     }
 
     #[test]
@@ -659,7 +803,7 @@ mod tests {
         let long = |c: char| c.to_string().repeat(80);
         let art = format!("https://i.scdn.co/image/{}", "a".repeat(270));
         let p = || Pick { name: long('n'), by: long('b'), art: Some(art.clone()) };
-        let card = Card { artists: vec![p(), p(), p()], songs: vec![p(), p(), p()], album: Some(p()), list: Some(p()), hours: Some(12.5), plays: Some(300), streak: Some(4), since: Some(19_800) };
+        let card = Card { artists: vec![p(), p(), p()], songs: vec![p(), p(), p()], album: Some(p()), list: Some(p()), hours: Some(12.5), plays: Some(300), streak: Some(4), since: Some(19_800), span: Span::Month };
         let v = fit(card.clone());
         assert!(v.to_string().len() <= MOST_BYTES);
         let back: Card = serde_json::from_value(v["card"].clone()).unwrap();

@@ -302,7 +302,12 @@ fn the_pages_draw_those_through_the_theme() {
     assert_eq!(lyrics.matches("theme::quiet(0.7)").count(), 4);
     assert!(!lyrics.contains("dim.gamma_multiply"));
     assert!(views.contains("theme::quiet(0.6), \"Download this song as a file\""));
-    assert!(recap.contains("theme::quiet(0.8)") && recap.contains("theme::mark(theme::GOLD)"));
+    // (A recap's foot, its picture's too, is the poster's `footer_mark`: words in the
+    // poster's inks, held 4.5:1 on the card's own background, see `poster::inks`.)
+    let poster = include_str!("poster.rs");
+    assert!(recap.contains("crate::poster::footer_mark(ui, foot, &what)") && recap.contains("theme::mark(theme::GOLD)"));
+    assert!(poster.contains("crate::views::text_in(ui, room, what, 11.0, inks()[1]);"));
+    assert!(!recap.contains("dim.gamma_multiply(0.8)"));
     assert!(settings.contains("theme::mark(theme::COST_HIGH)") && settings.contains("theme::mark(theme::COST_MEDIUM)"));
     assert!(views.contains("\"Fixed\" => theme::ink(theme::FIXED)"));
     let avatar = &views[views.find("fn avatar(").unwrap()..];

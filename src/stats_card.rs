@@ -15,14 +15,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Card {
-    /// The last 30 days' top artists and songs, three at most, the first first.
+    /// The span it covers (the last 30 days, or all time). Never sent: a friend's card
+    /// is always the last 30 days' (see `member_stats`).
+    #[serde(skip)]
+    pub span: Span,
+    /// The span's top artists and songs, three at most, the first first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub artists: Vec<Pick>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub songs: Vec<Pick>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<Pick>,
-    /// This calendar month's listening: hours, and songs played.
+    /// The span's listening: hours, and songs played.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hours: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -50,10 +54,29 @@ pub struct Pick {
     pub art: Option<String>,
 }
 
+/// The listening a card covers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Span {
+    /// The last 30 days, today among them.
+    #[default]
+    Month,
+    AllTime,
+}
+
+impl Span {
+    /// As the card's heading over its figures says it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Span::Month => "This month (30d)",
+            Span::AllTime => "All-Time",
+        }
+    }
+}
+
 impl Card {
     /// Whether there is nothing on it: they show nothing, or have listened to nothing.
     pub fn is_empty(&self) -> bool {
-        *self == Card::default()
+        *self == Card { span: self.span, ..Card::default() }
     }
 }
 
@@ -79,6 +102,10 @@ pub enum Did {
     Go(Nav),
     /// Its note's button.
     Button,
+    /// On one's own card (see `controls`): the span it covers picked.
+    Span(Span),
+    /// On one's own card: its picture, copied or saved (see `poster`).
+    Picture(crate::poster::Want),
 }
 
 /// The month a day (since 1970) is in, in words: "March 2024".
@@ -196,8 +223,9 @@ fn note(ui: &mut Ui, icon: &str, title: &str, sub: &str, button: Option<&str>) -
 /// The month's figures in a row of tiles, then the tops. What was clicked, if anything.
 fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
     let p = pal();
-    if card.is_empty() || *card == (Card { since: card.since, ..Default::default() }) {
-        note(ui, "\u{f001}", "Nothing to show yet", "No listening they share this month", None);
+    if card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() }) {
+        let sub = if card.span == Span::AllTime { "No listening they share yet" } else { "No listening they share this month" };
+        note(ui, "\u{f001}", "Nothing to show yet", sub, None);
         return None;
     }
     let mut figures: Vec<(&str, &str, String)> = Vec::new();
@@ -208,7 +236,7 @@ fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
         figures.push(("\u{f001}", "Songs", n.to_string()));
     }
     if card.hours.is_some() || card.plays.is_some() {
-        label(ui, "This month");
+        label(ui, card.span.label());
     }
     if let Some(n) = card.streak {
         figures.push(("\u{f06d}", "Streak", if n == 1 { "1 day".to_owned() } else { format!("{n} days") }));
@@ -329,4 +357,243 @@ fn line(ui: &mut Ui, pick: &Pick, rank: Option<usize>, kind: Kind, side: f32) ->
         text_in(ui, words.with_min_y(words.center().y + 1.0), &pick.by, 11.5, p.dim);
     }
     resp.clicked()
+}
+
+// ---- One's own card: its span, and its picture ----
+
+/// Under one's own card: the span it covers ("This month (30d)" or "All-Time"), and its
+/// picture copied or saved (`making`: one being made; `copied`: one just was). What was
+/// pressed, if anything.
+pub fn controls(ui: &mut Ui, span: Span, making: Option<crate::poster::Want>, copied: bool) -> Option<Did> {
+    use crate::poster::Want;
+    let mut did = None;
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for s in [Span::Month, Span::AllTime] {
+            if crate::views::chip(ui, s.label(), span == s) && span != s {
+                did = Some(Did::Span(s));
+            }
+        }
+    });
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let busy = making.is_some();
+        let copy = match (making, copied) {
+            (Some(Want::Copy), _) => "Copying\u{2026}",
+            (_, true) => "Copied!",
+            _ => "Copy PNG",
+        };
+        let save = if making == Some(Want::Save) { "Saving\u{2026}" } else { "Save PNG" };
+        if crate::views::pill_enabled(ui, copy, true, !busy, "Copy your stats card as a picture, to paste to friends", "Making the picture\u{2026}").clicked() {
+            did = Some(Did::Picture(Want::Copy));
+        }
+        if crate::views::pill_enabled(ui, save, false, !busy, "Save your stats card as a PNG file", "Making the picture\u{2026}").clicked() {
+            did = Some(Did::Picture(Want::Save));
+        }
+    });
+    did
+}
+
+/// The card as a picture (see `poster`), `poster::CARD` points wide: the same card,
+/// laid out for a picture passed around. Its owner's face large over a wash of their
+/// covers, the span's figures large with their digits lined up, their top artist in
+/// the spotlight beside the songs and the album, and the noobify.xyz at its foot.
+pub fn picture(name: String, pic: Option<std::sync::Arc<Vec<u8>>>, card: Card) -> crate::poster::Draw {
+    Box::new(move |ui: &mut Ui| poster(ui, &name, pic.as_ref(), &card))
+}
+
+fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: &Card) {
+    use crate::poster::{figure, inks};
+    use crate::views::line_in;
+    let p = pal();
+    let [ink, quiet] = inks();
+    let accent = crate::poster::readable(p.accent, p.bg.to_opaque(), crate::poster::MIN_CONTRAST);
+    let width = ui.available_width();
+    let pad = 32.0;
+    let back = ui.painter().add(egui::Shape::Noop);
+    let top = ui.cursor().min;
+    let at = |ui: &mut Ui, tall: f32| {
+        let (row, _) = ui.allocate_exact_size(vec2(width, tall), Sense::hover());
+        Rect::from_min_max(pos2(row.left() + pad, row.top()), pos2(row.right() - pad, row.bottom()))
+    };
+    at(ui, pad);
+
+    // Whose card, and its span.
+    let head = at(ui, 76.0);
+    let mark = Rect::from_center_size(pos2(head.left() + 38.0, head.center().y), vec2(72.0, 72.0));
+    ui.painter().circle_stroke(mark.center(), 38.5, Stroke::new(2.0, accent));
+    face(ui, mark, name, pic);
+    let span = card.span.label();
+    let span_w = ui.painter().layout_no_wrap(span.to_owned(), FontId::new(13.0, theme::bold()), accent).size().x + 24.0;
+    let tag = Rect::from_center_size(pos2(head.right() - span_w / 2.0, head.center().y - 14.0), vec2(span_w, 26.0));
+    ui.painter().rect_stroke(tag, 13.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
+    ui.painter().text(tag.center(), Align2::CENTER_CENTER, span, FontId::new(13.0, theme::bold()), accent);
+    let words = Rect::from_min_max(pos2(mark.right() + 18.0, head.top()), pos2(tag.left() - 12.0, head.bottom()));
+    line_in(ui, words.with_max_y(head.center().y + 4.0), name, FontId::new(30.0, theme::bold()), ink);
+    let since = card.since.map(|d| format!("Listening since {}", month_name(d))).unwrap_or_else(|| "Listening stats".to_owned());
+    line_in(ui, words.with_min_y(head.center().y + 6.0), &since, FontId::proportional(15.0), quiet);
+    at(ui, 22.0);
+
+    let empty = card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() });
+    if empty {
+        let well = at(ui, 120.0);
+        ui.painter().rect_filled(well, 14.0, p.hover.gamma_multiply(0.55));
+        let sub = if card.span == Span::AllTime { "No listening shared yet" } else { "No listening shared this month" };
+        ui.painter().text(well.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Nothing to show yet", FontId::new(20.0, theme::bold()), ink);
+        ui.painter().text(well.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, sub, FontId::proportional(14.0), quiet);
+        at(ui, 24.0);
+    }
+
+    // The figures, large.
+    let mut figures: Vec<(&str, String, &str)> = Vec::new();
+    if let Some(h) = card.hours {
+        let (n, unit) = if h < 10.0 { (format!("{h:.1}"), "hours listened") } else { (thousands(h.round() as u64), "hours listened") };
+        figures.push(("\u{f017}", n, unit));
+    }
+    if let Some(n) = card.plays {
+        figures.push(("\u{f001}", thousands(n), if n == 1 { "song played" } else { "songs played" }));
+    }
+    if let Some(n) = card.streak {
+        figures.push(("\u{f06d}", thousands(n as u64), if n == 1 { "day streak" } else { "days streak" }));
+    }
+    if !figures.is_empty() {
+        let row = at(ui, 96.0);
+        let gap = 12.0;
+        let w = (row.width() - gap * (figures.len() - 1) as f32) / figures.len() as f32;
+        for (i, (icon, value, unit)) in figures.iter().enumerate() {
+            let tile = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
+            ui.painter().rect_filled(tile, 14.0, p.hover.gamma_multiply(0.55));
+            let inside = tile.shrink2(vec2(16.0, 14.0));
+            icon_at(ui, pos2(inside.left() + 7.0, inside.top() + 8.0), icon, 14.0, accent);
+            figure(ui, pos2(inside.left(), inside.top() + 20.0), Align2::LEFT_TOP, value, FontId::new(36.0, theme::bold()), ink);
+            line_in(ui, Rect::from_min_max(pos2(inside.left() + 20.0, inside.top()), pos2(inside.right(), inside.top() + 16.0)), unit, FontId::proportional(13.0), quiet);
+        }
+        at(ui, 24.0);
+    }
+
+    // The spotlight: the top artist large, the next two beside; then the songs and
+    // the album.
+    let heading = |ui: &mut Ui, text: &str| {
+        let r = at(ui, 28.0);
+        line_in(ui, r.with_max_y(r.top() + 18.0), text, FontId::new(14.0, theme::bold()), quiet);
+    };
+    if !card.artists.is_empty() {
+        heading(ui, "Top artists");
+        let row = at(ui, 200.0);
+        let big = 168.0;
+        let first = &card.artists[0];
+        let spot = Rect::from_min_size(row.min, vec2(big, big));
+        ui.painter().circle_filled(spot.center(), big / 2.0 + 5.0, accent.gamma_multiply(0.35));
+        cover(ui, spot, first.art.as_deref(), big / 2.0, &first.name, Kind::Artist);
+        rank(ui, spot.left_top() + vec2(big * 0.15, big * 0.15), 0);
+        line_in(ui, Rect::from_min_size(pos2(row.left(), spot.bottom() + 8.0), vec2(big, 24.0)), &first.name, FontId::new(17.0, theme::bold()), ink);
+        let small: f32 = 96.0;
+        let left = row.left() + big + 28.0;
+        let room = row.right() - left;
+        for (i, a) in card.artists.iter().enumerate().skip(1).take(2) {
+            let x = left + (i - 1) as f32 * (small + 20.0).min(room / 2.0);
+            let art = Rect::from_min_size(pos2(x, row.top() + 30.0), vec2(small, small));
+            cover(ui, art, a.art.as_deref(), small / 2.0, &a.name, Kind::Artist);
+            rank(ui, art.left_top() + vec2(small * 0.15, small * 0.15), i);
+            line_in(ui, Rect::from_min_size(pos2(x, art.bottom() + 8.0), vec2(small + 8.0, 20.0)), &a.name, FontId::proportional(14.0), ink);
+        }
+        at(ui, 12.0);
+    }
+    if !card.songs.is_empty() {
+        heading(ui, "Top songs");
+        for (i, s) in card.songs.iter().take(3).enumerate() {
+            let row = at(ui, 62.0);
+            figure(ui, pos2(row.left() + 8.0, row.center().y), Align2::CENTER_CENTER, &(i + 1).to_string(), FontId::new(16.0, theme::bold()), quiet);
+            let art = Rect::from_min_size(pos2(row.left() + 26.0, row.center().y - 26.0), vec2(52.0, 52.0));
+            cover(ui, art, s.art.as_deref(), 8.0, &s.name, Kind::Album);
+            let words = Rect::from_min_max(pos2(art.right() + 14.0, art.top() + 2.0), pos2(row.right(), art.bottom() - 2.0));
+            line_in(ui, words.with_max_y(words.center().y + 2.0), &s.name, FontId::new(17.0, theme::bold()), ink);
+            line_in(ui, words.with_min_y(words.center().y + 4.0), &s.by, FontId::proportional(14.0), quiet);
+        }
+        at(ui, 12.0);
+    }
+    let row_of = |ui: &mut Ui, title: &str, pick: &Pick, by: &str, kind: Kind| {
+        heading(ui, title);
+        let row = at(ui, 76.0);
+        let art = Rect::from_min_size(pos2(row.left(), row.center().y - 34.0), vec2(68.0, 68.0));
+        cover(ui, art, pick.art.as_deref(), 10.0, &pick.name, kind);
+        let words = Rect::from_min_max(pos2(art.right() + 16.0, art.top() + 6.0), pos2(row.right(), art.bottom() - 6.0));
+        line_in(ui, words.with_max_y(words.center().y + 2.0), &pick.name, FontId::new(18.0, theme::bold()), ink);
+        line_in(ui, words.with_min_y(words.center().y + 4.0), by, FontId::proportional(14.0), quiet);
+        at(ui, 12.0);
+    };
+    if let Some(album) = &card.album {
+        row_of(ui, "Top album", album, &album.by, Kind::Album);
+    }
+    if let Some(list) = &card.list {
+        let by = if list.by.is_empty() { "Playlist" } else { list.by.as_str() };
+        row_of(ui, "Showcased playlist", list, by, Kind::Playlist);
+    }
+
+    // Whose it is, for a picture passed around.
+    at(ui, 6.0);
+    let foot = at(ui, 18.0);
+    ui.painter().hline(foot.x_range(), foot.top() - 10.0, Stroke::new(1.0, p.border));
+    crate::poster::footer_mark(ui, foot.translate(vec2(0.0, 4.0)), &format!("{name}'s listening \u{b7} {span}"));
+    at(ui, pad - 6.0);
+
+    let rect = Rect::from_min_max(top, pos2(top.x + width, ui.cursor().min.y));
+    // The wash: their covers, blurred, fading down the top of the card; or the
+    // accent's while they are read, or if there are none.
+    let covers: Vec<String> = card.artists.iter().chain(&card.songs).chain(&card.album).filter_map(|a| a.art.clone()).collect();
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ("stats-card", name, &covers).hash(&mut h);
+        h.finish()
+    };
+    let wash = crate::poster::ambient_texture(ui.ctx(), key, || covers.clone());
+    let hero = Rect::from_min_size(rect.min, vec2(rect.width(), 320.0f32.min(rect.height()))).shrink(1.0);
+    ui.painter().set(
+        back,
+        egui::Shape::Vec(vec![
+            egui::epaint::RectShape::new(rect, CornerRadius::same(16), p.bg.to_opaque(), Stroke::new(1.0, p.border), egui::StrokeKind::Inside).into(),
+            crate::recap::wash(hero, 15.0, wash.as_ref().map(|t| t.id()), p.accent2.gamma_multiply(0.2)),
+        ]),
+    );
+}
+
+/// A count as the card's picture says it: "1,284".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_are_said_in_thousands() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_284), "1,284");
+        assert_eq!(thousands(12_345_678), "12,345,678");
+    }
+
+    #[test]
+    fn a_span_is_never_sent_and_an_empty_card_is_empty_in_either() {
+        let card = Card { span: Span::AllTime, plays: Some(3), ..Default::default() };
+        let sent = serde_json::to_value(&card).unwrap();
+        assert!(sent.get("span").is_none(), "{sent}");
+        let back: Card = serde_json::from_value(sent).unwrap();
+        assert_eq!(back.span, Span::Month);
+        assert!(Card { span: Span::AllTime, ..Default::default() }.is_empty());
+        assert_eq!(Span::Month.label(), "This month (30d)");
+        assert_eq!(Span::AllTime.label(), "All-Time");
+    }
 }

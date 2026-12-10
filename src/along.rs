@@ -76,10 +76,45 @@ pub fn party_id(room: &str) -> String {
     format!("noobify-{}", hash[..9].iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-/// The party's own name, where the Discord status would say it in place of "listening
-/// party" ("In Friday mix (3/10)"). Rooms have no names yet: always `None`.
+/// The party's own name, where the Discord status says it in place of "a listening
+/// party" ("In Friday mix (3/10)"), the party's view heads it, and its recap is called:
+/// as its host named it (see `set_party_title`), heard from the host listening along.
+/// `None` for a party with no name (and outside one).
 pub fn room_name() -> Option<String> {
-    None
+    party().and_then(|p| p.title)
+}
+
+/// The most a party's name holds, in characters (the relay holds it to the same: see
+/// relay/src/index.js).
+pub const MOST_TITLE: usize = 48;
+
+/// A party's name as it may be: one line, trimmed, `MOST_TITLE` characters at most,
+/// with nothing invisible or out of place in it (see `clean`); `None` when nothing is
+/// left of it (a blank name is "Listening party").
+pub fn clean_title(s: &str) -> Option<String> {
+    let title = clean(s, MOST_TITLE);
+    (!title.is_empty()).then_some(title)
+}
+
+/// The name this noobify's own party goes by, as its host gave it, cleaned; empty for
+/// none. Gone with the party (see `party_over`).
+static TITLE: Mutex<String> = Mutex::new(String::new());
+
+/// The name of this noobify's own party (`None`: it has none).
+pub fn party_title() -> Option<String> {
+    clean_title(&TITLE.lock().unwrap())
+}
+
+/// Names this noobify's own party (blank: no name). The room hears it with the next
+/// song it is told of, and the relay at once (see `Hosting::run`), for the party's page.
+pub fn set_party_title(title: &str) {
+    let title = clean_title(title).unwrap_or_default();
+    let mut was = TITLE.lock().unwrap();
+    if *was != title {
+        *was = title;
+        drop(was);
+        crate::remote::repaint();
+    }
 }
 
 /// What listening along does, for the log; and on the console of a test run that
@@ -1400,6 +1435,8 @@ struct Hosting {
     seqs: std::collections::HashMap<String, u64>,
     /// Who is next in line, as last told the relay on this connection (see `heirs`).
     heirs_told: Option<Vec<String>>,
+    /// The party's name, as last told the relay on this connection (see `TITLE`).
+    title_told: Option<String>,
     pace: Pace,
     live: Live,
     /// The relay said the room's own host is back (see `Hosted::Back`).
@@ -1409,7 +1446,7 @@ struct Hosting {
 impl Hosting {
     fn new() -> Hosting {
         let now = Instant::now();
-        Hosting { sent: None, sent_at: now, again: false, seqs: Default::default(), heirs_told: None, pace: Pace::default(), live: Live::new(now), back: false }
+        Hosting { sent: None, sent_at: now, again: false, seqs: Default::default(), heirs_told: None, title_told: None, pace: Pace::default(), live: Live::new(now), back: false }
     }
 
     async fn run(mut self, mut ws: Ws) -> Hosted {
@@ -1457,6 +1494,7 @@ impl Hosting {
             note("the relay is slowing this host down: saying it all again in a moment");
             self.again = true;
             self.heirs_told = None;
+            self.title_told = None;
             self.pace.slowed(Instant::now());
         }
         if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
@@ -1594,6 +1632,17 @@ impl Hosting {
             }
             self.pace.sent(now);
             self.heirs_told = Some(line);
+        }
+        // The party's name, for its page (`{"title": ""}`: it has none now). Said once it
+        // has one, and again whenever it changes.
+        let title = party_title().unwrap_or_default();
+        // (Blank said too, after a reconnect: the relay may still hold a name from before.)
+        if self.title_told.as_deref() != Some(title.as_str()) && self.pace.may(now) {
+            if !put(ws, Message::text(json!({"title": title}).to_string())).await {
+                return Some(Hosted::Lost);
+            }
+            self.pace.sent(now);
+            self.title_told = Some(title);
         }
         share_playing();
         let shared = SHARED.lock().unwrap().clone();
@@ -2120,6 +2169,8 @@ pub struct Party {
     pub open: bool,
     /// This noobify's own id in it.
     pub me: String,
+    /// Its own name, if its host gave it one (see `room_name`).
+    pub title: Option<String>,
 }
 
 /// The host's own id in its party.
@@ -2482,13 +2533,21 @@ fn own_party() -> Party {
     let members: Vec<Member> = ROSTER.lock().unwrap().iter().map(|(_, m)| m.clone()).collect();
     let unnamed = LISTENERS.load(Ordering::Relaxed).saturating_sub(members.len());
     let who = public_id(&who_secret(&own_room().0.door));
-    Party { host: Member { id: HOST.into(), name: my_name(), status: own_status(), lead: true, who }, members, unnamed, open: party_open(), me: HOST.into() }
+    Party { host: Member { id: HOST.into(), name: my_name(), status: own_status(), lead: true, who }, members, unnamed, open: party_open(), me: HOST.into(), title: party_title() }
 }
 
 /// The party as the room is told it with each song.
+/// (`title`: its name, only when it has one: an older noobify pays it no mind.)
 fn party_shared() -> Value {
-    let p = own_party();
-    json!({"host": p.host, "members": p.members, "open": p.open})
+    party_json(&own_party())
+}
+
+fn party_json(p: &Party) -> Value {
+    let mut shared = json!({"host": p.host, "members": p.members, "open": p.open});
+    if let Some(title) = &p.title {
+        shared["title"] = json!(title);
+    }
+    shared
 }
 
 /// The party as a listener reads it from its host's word (`None`: an older host).
@@ -2502,7 +2561,8 @@ fn party_heard(v: &Value, listeners: usize, me: &str) -> Option<Party> {
     }
     let host = Member { id: HOST.into(), name: clean_name(&host.name), status: clean(&host.status, 60), lead: false, who: clean_who(&host.who) };
     let unnamed = listeners.saturating_sub(members.len());
-    Some(Party { host, members, unnamed, open: v["open"].as_bool().unwrap_or(true), me: me.to_owned() })
+    let title = v["title"].as_str().and_then(clean_title);
+    Some(Party { host, members, unnamed, open: v["open"].as_bool().unwrap_or(true), me: me.to_owned(), title })
 }
 
 /// Discord's parties, and the relay's rooms, hold ten: the host and nine.
@@ -2687,7 +2747,8 @@ fn demo_member(friends: Vec<(String, String, &'static str, Option<Vec<u8>>)>) {
     let host = named.pop().unwrap_or_default();
     members.insert(0, me.clone());
     let listeners = Arc::new(AtomicUsize::new(members.len()));
-    *ROOM_PARTY.lock().unwrap() = Some(Party { host, members, unnamed: 0, open: false, me: me.id });
+    let title = crate::args::all().skip_while(|a| a != "--party-title").nth(1).and_then(|t| clean_title(&t));
+    *ROOM_PARTY.lock().unwrap() = Some(Party { host, members, unnamed: 0, open: false, me: me.id, title });
     let room = Room { door: "demodoor0000000000".into(), token: "demotoken000000000".into() };
     let follow = Follow { room, listeners, stop: Default::default(), ctl: Arc::new(AtomicBool::new(true)), playing: Default::default(), song: Default::default(), by, asks: tokio::sync::mpsc::unbounded_channel().0, rejoin: false };
     *FOLLOWING.lock().unwrap() = Some(follow);
@@ -2771,6 +2832,7 @@ fn party_over() {
     SYNCED.lock().unwrap().clear();
     STARTED.store(false, Ordering::Relaxed);
     OPEN.store(true, Ordering::Relaxed);
+    TITLE.lock().unwrap().clear();
     // (The pass goes with the party: a new room has a new one.)
     *PASS.lock().unwrap() = None;
     STRAIGHT_IN.store(true, Ordering::Relaxed);
@@ -4447,8 +4509,9 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     let party = ROOM_PARTY.lock().unwrap().take();
     // Who the host that went is in the party (an older one says nothing of it).
     let was_host = party.as_ref().map(|p| p.host.who.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| WAS_HOST.to_owned());
-    // (Steered as it was: an older host's lets everyone.)
+    // (Steered as it was: an older host's lets everyone. And named as it was.)
     OPEN.store(party.as_ref().is_none_or(|p| p.open), Ordering::Relaxed);
+    *TITLE.lock().unwrap() = party.as_ref().and_then(|p| p.title.clone()).unwrap_or_default();
     // A song held here for the room to start goes on now: this noobify starts them.
     let_go_any();
     let mut queue = ROOM_QUEUE.lock().unwrap().take().unwrap_or_default();
@@ -5365,6 +5428,51 @@ mod tests {
         assert!(!party(Some(json!(false))));
         assert!(party(Some(serde_json::Value::Null)));
         assert!(party(Some(json!("no"))));
+    }
+
+    #[test]
+    fn a_party_s_name_is_one_clean_line_of_48_characters_at_most() {
+        use super::{MOST_TITLE, clean_title};
+        assert_eq!(clean_title("  Friday mix  "), Some("Friday mix".into()));
+        // Blank, or nothing but what isn't drawn: no name ("Listening party").
+        for blank in ["", "   ", "\n\t", "\u{200b}\u{202e}", "\u{7}\u{1b}"] {
+            assert_eq!(clean_title(blank), None, "{blank:?}");
+        }
+        // Control characters and line breaks go; what is around them stays, one line.
+        assert_eq!(clean_title("Late\u{7}\nnight\r\u{1b}[31m vibes").as_deref(), Some("Late night [31m vibes"));
+        // Right-to-left overrides and zero-width spaces, which hide what is around them.
+        assert_eq!(clean_title("a\u{202e}b\u{200b}c").as_deref(), Some("abc"));
+        // Held to 48 characters (as people see them counted: not bytes), then trimmed.
+        let long = "\u{1f525}".repeat(60);
+        assert_eq!(clean_title(&long).unwrap().chars().count(), MOST_TITLE);
+        let spaced = format!("{} tail", "x".repeat(47));
+        assert_eq!(clean_title(&spaced).unwrap(), "x".repeat(47), "no space left at the end");
+        // Emoji joined into one keep their joiner.
+        assert_eq!(clean_title("\u{1f469}\u{200d}\u{1f3a4} night").as_deref(), Some("\u{1f469}\u{200d}\u{1f3a4} night"));
+    }
+
+    #[test]
+    fn a_party_s_name_goes_to_its_listeners_and_comes_back_clean() {
+        use super::{HOST, Member, Party, party_heard, party_json};
+        let host = Member { id: HOST.into(), name: "Kim".into(), ..Default::default() };
+        let party = |title: Option<&str>| Party { host: host.clone(), members: Vec::new(), unnamed: 0, open: true, me: HOST.into(), title: title.map(str::to_owned) };
+        // Said as it is, and read back the same.
+        let said = party_json(&party(Some("Friday mix \u{1f319}")));
+        assert_eq!(said["title"], "Friday mix \u{1f319}");
+        assert_eq!(party_heard(&said, 0, "abc").unwrap().title.as_deref(), Some("Friday mix \u{1f319}"));
+        // None: nothing said of it, and none heard (an older host says none either).
+        let said = party_json(&party(None));
+        assert!(said.get("title").is_none());
+        assert_eq!(party_heard(&said, 0, "abc").unwrap().title, None);
+        // A host that says more than it may, or what isn't a line, is held to one.
+        let mut said = party_json(&party(None));
+        said["title"] = serde_json::json!(format!("  Bad\u{202e}\n{}", "y".repeat(100)));
+        let heard = party_heard(&said, 0, "abc").unwrap().title.unwrap();
+        assert!(heard.starts_with("Bad y") && heard.chars().count() == super::MOST_TITLE);
+        for odd in [serde_json::json!(7), serde_json::json!(""), serde_json::json!(" \u{200b} "), serde_json::Value::Null] {
+            said["title"] = odd;
+            assert_eq!(party_heard(&said, 0, "abc").unwrap().title, None);
+        }
     }
 
     #[test]
