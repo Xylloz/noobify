@@ -1174,6 +1174,22 @@ impl State {
         keep
     }
 
+    /// The song the one playing hands over to at its end, for a blend into it: itself
+    /// under Repeat one; else the next to come (`coming`); or, under Repeat: all with
+    /// nothing else to come round to (a queue of one song, or the list's one song among
+    /// songs that play once), itself again, as `step` has it. (A shuffled round's end
+    /// deals the next round only as it is come to: nothing is known to hand over to
+    /// before then, and the next round starts as usual.)
+    fn hands_to(&self) -> Option<Track> {
+        if self.repeat == Repeat::Track {
+            return self.current().cloned();
+        }
+        self.coming(1).into_iter().next().or_else(|| {
+            let itself = self.repeat == Repeat::All && (self.queue.len() == 1 || (!self.shuffle && self.linear_next() == self.index));
+            self.current().filter(|_| itself).cloned()
+        })
+    }
+
     /// The next `count` tracks in the order they will play.
     pub fn coming(&self, count: usize) -> Vec<Track> {
         let Some(cur) = self.index else { return Vec::new() };
@@ -4363,7 +4379,7 @@ impl Engine {
         // for the blend into the one before is let go of.
         let next = {
             let s = self.state.locked();
-            if s.repeat == Repeat::Track { s.current().map(|t| t.uri.clone()) } else { s.coming(1).into_iter().next().map(|t| t.uri) }
+            s.hands_to().map(|t| t.uri)
         };
         if self.crossfade_staged.as_ref().is_some_and(|st| next.as_deref() != Some(st.uri.as_str())) {
             crate::trace("audio: the next song changed; the one got ready to blend in is let go of");
@@ -4456,20 +4472,23 @@ impl Engine {
             playing.probe();
             return self.crossfade_after(500);
         }
-        let (cur, next, pos, voiced, shuffle, repeat, slot, suggested) = {
+        let (cur, next, pos, voiced, shuffle, repeat, slot, suggested, repeat_one) = {
             let s = self.state.locked();
             // (Paused: looked at again as it plays on.)
             if !s.playing || s.loading {
                 return;
             }
             let Some(cur) = s.current().cloned() else { return };
-            let next = if s.repeat == Repeat::Track { Some(cur.clone()) } else { s.coming(1).into_iter().next() };
+            let next = s.hands_to();
             // (Not `position_ms`, which stops at the catalogue's length.)
             let pos = s.pos_ms.saturating_add(s.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32);
             let slot = s.index.and_then(|i| list_slot(&s.queue, i));
             let smart = |t: &Track| s.smart() && s.suggested(&t.uri);
             let suggested = (smart(&cur), next.as_ref().is_some_and(smart));
-            (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat, slot, suggested)
+            // (Round again to itself, the queue's one song under Repeat: all: the song
+            // again, as under Repeat one.)
+            let itself = s.repeat == Repeat::Track || (next.is_some() && s.coming(1).is_empty());
+            (cur, next, pos, s.voiced().is_some(), s.shuffle(), s.repeat, slot, suggested, itself)
         };
         // Listening along, the room's host blends, and this player with it (see
         // `party_mix`). Hosting a party, the blend is planned that much sooner, for the
@@ -4501,7 +4520,6 @@ impl Engine {
             }
         };
         let Some(next) = next else { return again(self) };
-        let repeat_one = repeat == Repeat::Track;
         let source = self.source_now(&next);
         let bars = CrossfadeBars {
             party,
@@ -4748,7 +4766,7 @@ impl Engine {
     fn crossfade_begin(&mut self, spec: crate::output::TransitionSpec, from: &str, to: &str) {
         {
             let mut s = self.state.locked();
-            let next = if s.repeat == Repeat::Track { s.current().cloned() } else { s.coming(1).into_iter().next() };
+            let next = s.hands_to();
             let planned = !s.loading && s.current().is_some_and(|t| t.uri == from) && next.is_some_and(|t| t.uri == to);
             if !planned || moved_on(self.started.as_ref(), self.loads.load(Ordering::SeqCst), s.current()) || !s.advance(true) {
                 return;
@@ -11110,6 +11128,80 @@ mod mix_tests {
         assert!(paused(&mut lanes));
         engine.preview_stop(None);
         assert_eq!(preview_state().stage, PreviewStage::Idle);
+    }
+
+    /// What the song playing hands over to is what plays after it: under Repeat: all, a
+    /// queue of one song comes round to itself (so it blends into itself, as under
+    /// Repeat one), shuffled or not, and so does a list's one song among songs that play
+    /// once. What is shown to come is as it was, and a shuffled round's end, whose next
+    /// round isn't dealt yet, hands over to nothing known.
+    #[test]
+    fn repeat_all_single_track_hands_over_to_itself() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let song = |uri: &str| Track { uri: uri.into(), duration_ms: 200_000, ..Default::default() };
+        let queued = |uris: &[&str], at: usize, repeat: Repeat, shuffle: bool| {
+            let (engine, _tx, _lanes, state) = super::tests::test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = uris.iter().map(|u| song(u)).collect();
+                s.fresh_run();
+                s.index = Some(at);
+                s.repeat = repeat;
+                if shuffle {
+                    s.set_shuffle(true);
+                }
+                (s.playing, s.loading) = (true, false);
+            }
+            (engine, state)
+        };
+        let to = |s: &State| s.hands_to().map(|t| t.uri);
+        for shuffle in [false, true] {
+            let (mut engine, state) = queued(&["only"], 0, Repeat::All, shuffle);
+            assert_eq!(to(&state.locked()).as_deref(), Some("only"), "shuffled: {shuffle}");
+            assert!(state.locked().coming(1).is_empty(), "what is shown to come changed");
+            // The blend into itself is begun, and the queue comes round to the song.
+            engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+            engine.crossfade_begin(crate::output::TransitionSpec::crossfade(6_000), "only", "only");
+            assert!(engine.fading_yt.is_some() && engine.crossfade_go.is_some(), "shuffled: {shuffle}");
+            assert_eq!(state.locked().current().map(|t| t.uri.as_str()), Some("only"));
+            // (What plays after it, by the queue's own step, is that song too.)
+            let (_engine, state) = queued(&["only"], 0, Repeat::All, shuffle);
+            let mut s = state.locked();
+            assert!(s.advance(true));
+            assert_eq!(s.current().map(|t| t.uri.as_str()), Some("only"));
+        }
+        // Not repeating: nothing.
+        assert_eq!(to(&queued(&["only"], 0, Repeat::Off, false).1.locked()), None);
+        // The list round again: its first song, as ever; mid-list, the next.
+        assert_eq!(to(&queued(&["a", "b", "c"], 2, Repeat::All, false).1.locked()).as_deref(), Some("a"));
+        assert_eq!(to(&queued(&["a", "b", "c"], 0, Repeat::All, false).1.locked()).as_deref(), Some("b"));
+        assert_eq!(to(&queued(&["a", "b", "c"], 2, Repeat::Off, false).1.locked()), None);
+        assert_eq!(to(&queued(&["a", "b", "c"], 1, Repeat::Track, false).1.locked()).as_deref(), Some("b"));
+        // The list's one song, the others playing once: round to itself, as `step` goes.
+        let (_engine, st) = queued(&["a", "x", "y"], 0, Repeat::All, false);
+        {
+            let mut s = st.locked();
+            s.once.extend(["x".to_owned(), "y".to_owned()]);
+            s.index = Some(2);
+            assert_eq!(s.coming(1).len(), 1, "the list's song, shown to come");
+            assert_eq!(to(&s).as_deref(), Some("a"));
+        }
+        let (_engine, st) = queued(&["x", "a"], 1, Repeat::All, false);
+        {
+            let mut s = st.locked();
+            s.once.insert("x".to_owned());
+            assert!(s.coming(1).is_empty());
+            assert_eq!((to(&s).as_deref(), s.linear_next()), (Some("a"), Some(1)));
+        }
+        // A shuffled round's last song: the next round isn't dealt until it is come to.
+        let (_engine, st) = queued(&["a", "b", "c"], 0, Repeat::All, true);
+        let mut s = st.locked();
+        while !s.upcoming().is_empty() {
+            assert_eq!(to(&s), s.coming(1).pop().map(|t| t.uri));
+            assert!(s.advance(false));
+        }
+        assert_eq!(to(&s), None);
     }
 
     /// A jump to the song's last half second, where no blend fits any more (under
