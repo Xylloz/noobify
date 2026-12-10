@@ -9307,6 +9307,20 @@ fn a_liked_song_s_card_does_not_offer_to_turn_its_artist_down() {
     assert!(code[..line].ends_with("if pass && !c.sub.is_empty() && crate::entity_menu::quick_allowed(NotInterested, liked, crate::local::is_local(&t.uri)) {\n                                    ui.separator();\n                                    "));
 }
 
+/// While a song's ⋯ has its menu open the row is still its row: the heart's outline
+/// stays beside it though the pointer is in the menu.
+#[cfg(test)]
+#[test]
+fn a_song_s_heart_stays_while_its_more_menu_is_open() {
+    let src = include_str!("views.rs");
+    let at = src.find("\npub(crate) fn song_chrome(").unwrap() + 1;
+    let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+    let hot = body.lines().find(|l| l.trim_start().starts_with("let hot = ")).unwrap();
+    assert!(hot.contains("|| (at.more.is_some() && crate::songs::more_open(ui, id))"), "{hot}");
+    // Both the ⋯ and the heart are drawn by it.
+    assert!(body.contains("crate::songs::more(ui, more, id, hot,") && body.contains("crate::songs::heart(ui, heart, id, liked, hot, 13.0, None)"));
+}
+
 /// An artist's page that fell back to this PC's songs (offline, their own could not
 /// load) is headed "On this PC" and lists them all, though the artist is known by id.
 #[cfg(test)]
@@ -13879,7 +13893,8 @@ pub(crate) struct Chrome<'a> {
 pub(crate) fn song_chrome(ui: &Ui, site: &Site, t: &Track, liked: bool, playlists: &[Card], id: impl std::hash::Hash + Copy, at: Chrome) -> Option<Picked> {
     let mut pick = None;
     // (By where the pointer is, not what it hovers: on the row's heart it is still on the row.)
-    let hot = at.always || at.on.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.context_menu_opened());
+    // (And while its ⋯ has its menu open, the heart's outline stays beside it.)
+    let hot = at.always || at.on.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.context_menu_opened()) || (at.more.is_some() && crate::songs::more_open(ui, id));
     if let Some(more) = at.more {
         crate::songs::more(ui, more, id, hot, |ui| entity_menu(ui, site, EntityRef::Track(t), liked, playlists, &mut pick));
     }
