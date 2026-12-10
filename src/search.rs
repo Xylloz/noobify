@@ -953,6 +953,104 @@ pub fn candidates(top: &[(bool, Card)], artist: Option<&Meant>, songs: &[Track],
     out
 }
 
+/// How many searches are remembered (see `remembered`).
+pub const RECENT: usize = 8;
+
+/// The searches remembered, newest first, after `q` was searched for: it goes to the
+/// top, once (whatever its capitals were before), and only the newest `RECENT` are
+/// kept. Nothing is remembered of an empty search, nor of a link (which opens a page,
+/// and may be a party's invite: see `crate::pasted`, `along::party_link`).
+pub fn remembered(list: &[String], q: &str) -> Vec<String> {
+    let q = q.trim();
+    if q.is_empty() || q.contains("://") {
+        return list.to_vec();
+    }
+    let mut out = vec![q.to_owned()];
+    out.extend(forgotten(list, q));
+    out.truncate(RECENT);
+    out
+}
+
+/// The searches remembered without `q` (cleared from the list by its ×).
+pub fn forgotten(list: &[String], q: &str) -> Vec<String> {
+    let q = q.trim().to_lowercase();
+    list.iter().filter(|was| was.trim().to_lowercase() != q).cloned().collect()
+}
+
+/// What a click in the list of recent searches asks for.
+#[derive(Clone, PartialEq, Debug)]
+pub enum RecentDo {
+    /// Search for it again.
+    Search(String),
+    /// Forget this one.
+    Forget(String),
+    /// Forget them all.
+    ForgetAll,
+}
+
+/// The list as it is after `what` (a search run again goes to the top).
+pub fn recent_after(list: &[String], what: &RecentDo) -> Vec<String> {
+    match what {
+        RecentDo::Search(q) => remembered(list, q),
+        RecentDo::Forget(q) => forgotten(list, q),
+        RecentDo::ForgetAll => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    /// Recent searches: newest first, each once, the newest eight, with one cleared or
+    /// all of them; kept with the settings on this PC and sent nowhere.
+    #[test]
+    fn recent_searches_are_kept_here_capped_and_cleared() {
+        let list = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let mut kept = Vec::new();
+        for q in ["burial", "  four tet ", "Burial", "", "   "] {
+            kept = remembered(&kept, q);
+        }
+        assert_eq!(kept, list(&["Burial", "four tet"]));
+        // A link is opened, not searched for: an invite or a private list is not kept.
+        assert_eq!(remembered(&kept, "https://open.spotify.com/playlist/abc"), kept);
+        assert_eq!(remembered(&kept, "noobify://party/abc"), kept);
+        // Only the newest eight.
+        for i in 0..20 {
+            kept = remembered(&kept, &format!("search {i}"));
+        }
+        assert_eq!(kept.len(), RECENT);
+        assert_eq!((kept[0].as_str(), kept[RECENT - 1].as_str()), ("search 19", "search 12"));
+        // One cleared, whatever its capitals; then all.
+        assert_eq!(recent_after(&kept, &RecentDo::Forget("SEARCH 15".into())).len(), RECENT - 1);
+        assert!(!recent_after(&kept, &RecentDo::Forget("search 15".into())).contains(&"search 15".to_owned()));
+        assert_eq!(recent_after(&kept, &RecentDo::Search("search 12".into()))[0], "search 12");
+        assert_eq!(recent_after(&kept, &RecentDo::Search("search 12".into())).len(), RECENT);
+        assert!(recent_after(&kept, &RecentDo::ForgetAll).is_empty());
+        // Kept in the settings file (a field of `Config`, empty to begin with) and read
+        // back from it: an older file without the field reads as none.
+        assert!(crate::config::Config::default().recent_searches.is_empty());
+        let saved = serde_json::to_string(&crate::config::Config { recent_searches: list(&["burial"]), ..Default::default() }).unwrap();
+        assert_eq!(serde_json::from_str::<crate::config::Config>(&saved).unwrap().recent_searches, list(&["burial"]));
+        assert!(serde_json::from_str::<crate::config::Config>("{}").unwrap().recent_searches.is_empty());
+        // Nothing but the settings and the search box ever reads them: none goes to a
+        // request, a log or the party.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || ["config.rs", "search.rs", "views.rs"].contains(&name.as_str()) {
+                continue;
+            }
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("recent_searches"), "{name}");
+        }
+        let views = include_str!("views.rs");
+        // Read for the list; written after a search and after a click in the list.
+        assert_eq!(views.matches("config::load().recent_searches").count(), 1);
+        assert_eq!(views.matches("config::update(|c| c.recent_searches = crate::search::").count(), 2);
+        assert_eq!(views.matches(".recent_searches").count(), 5);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

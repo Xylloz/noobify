@@ -1405,7 +1405,19 @@ impl App {
                 if crate::along::join_link(&q) {
                     self.search.clear();
                 } else {
+                    // What was searched for is remembered, here only (see `search::remembered`).
+                    if crate::pasted(&q).is_none() {
+                        config::update(|c| c.recent_searches = crate::search::remembered(&c.recent_searches, &q));
+                    }
                     self.open(&ctx, crate::pasted(&q).unwrap_or(Nav::Search(q)));
+                }
+            }
+            // The empty box, while typed in, lists what was searched for last.
+            if let Some(what) = recent_searches(ui, &search, self.search.is_empty()) {
+                config::update(|c| c.recent_searches = crate::search::recent_after(&c.recent_searches, &what));
+                if let crate::search::RecentDo::Search(q) = what {
+                    self.search = q.clone();
+                    self.open(&ctx, Nav::Search(q));
                 }
             }
 
@@ -7713,6 +7725,60 @@ fn card_act(a: crate::cards::CardAction, kind: Kind, c: &Card) -> Option<Act> {
         Do::Radio(_) => crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r))),
         _ => None,
     }
+}
+
+/// The searches made last, in a list under the search box while it is typed in and
+/// empty: a click searches for one again, its × forgets it, and the last line forgets
+/// them all. Stays open while it is being clicked in; gone once anything is typed or
+/// on a click elsewhere. Gives what was asked for.
+fn recent_searches(ui: &Ui, search: &egui::Response, empty: bool) -> Option<crate::search::RecentDo> {
+    use crate::search::RecentDo;
+    let open_id = search.id.with("recent-open");
+    let mut open: bool = ui.ctx().data(|d| d.get_temp(open_id)).unwrap_or(false);
+    if !empty {
+        open = false;
+    } else if search.has_focus() {
+        open = true;
+    }
+    let list = if open { config::load().recent_searches } else { Vec::new() };
+    let mut asked = None;
+    if open && !list.is_empty() {
+        let p = pal();
+        egui::Popup::from_response(search)
+            .open_bool(&mut open)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::BOTTOM_START)
+            .gap(6.0)
+            .frame(popover_frame())
+            .width(search.rect.width())
+            .show(|ui| {
+                ui.set_min_width(search.rect.width() - 16.0);
+                ui.label(RichText::new("Recent searches").size(11.5).color(p.dim));
+                for (i, q) in list.iter().enumerate() {
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(row, 4.0, p.hover);
+                    }
+                    let clear = Rect::from_center_size(pos2(row.right() - 14.0, row.center().y), vec2(22.0, 22.0));
+                    text_in(ui, Rect::from_min_max(row.min + vec2(8.0, 0.0), pos2(clear.left() - 4.0, row.bottom())), q, 13.5, p.text);
+                    if ctl_at(ui, clear, &format!("recent-clear-{i}"), "\u{f00d}", 10.0, p.dim, "Forget this search").clicked() {
+                        asked = Some(RecentDo::Forget(q.clone()));
+                    } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        asked = Some(RecentDo::Search(q.clone()));
+                    }
+                }
+                ui.separator();
+                if ui.link(RichText::new("Clear recent searches").size(12.0)).clicked() {
+                    asked = Some(RecentDo::ForgetAll);
+                }
+            });
+    }
+    // (Searched again or all forgotten: the list has done its work.)
+    if matches!(asked, Some(RecentDo::Search(_) | RecentDo::ForgetAll)) {
+        open = false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
+    asked
 }
 
 /// A radio's line under its name ("Songs like Burial") with what it is of a link to
