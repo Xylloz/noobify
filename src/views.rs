@@ -10336,8 +10336,8 @@ impl crate::App {
                 }
                 let radio = crate::cards::menu(*kind, &crate::cards::Place { bare: self.radio_bare(*kind, c), ..Default::default() });
                 // A song's card has the song's menu (a search's Videos and the like).
-                if crate::entity_menu::song_of_card(*kind, c).is_some() {
-                    let liked = crate::entity_menu::song_of_card(*kind, c).is_some_and(|t| self.is_liked(&t.uri));
+                if let Some(t) = crate::entity_menu::song_of_card(*kind, c) {
+                    let liked = self.is_liked(&t.uri);
                     crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Card(*kind, c), liked, &self.playlists, &mut act));
                 } else if !radio.is_empty() {
                     crate::entity_menu::context(&resp, |ui| {
