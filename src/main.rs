@@ -6140,12 +6140,16 @@ impl App {
                         let (tx, wake, id, said) = (self.tx.clone(), ctx.clone(), card.id.clone(), said.clone());
                         crate::pool::spawn(move || {
                             let done = art::picture(&cover).and_then(|bytes| image::load_from_memory(&bytes).map_err(|e| e.to_string())).and_then(|picture| library::set_cover_picture(&id, &picture));
-                            if let Err(why) = &done {
-                                trace(&format!("kept playlist's cover: {why}"));
+                            // Only a cover that was kept is shown (and said, as the
+                            // playlist was): one that couldn't be read changes nothing
+                            // on screen, so nothing is said over what is there by now.
+                            match done {
+                                Ok(_) => {
+                                    let _ = tx.send(Msg::Covered(id, Ok(said)));
+                                    wake.request_repaint();
+                                }
+                                Err(why) => trace(&format!("kept playlist's cover: {why}")),
                             }
-                            // (Said as it was either way: the playlist is made.)
-                            let _ = tx.send(Msg::Covered(id, Ok(said)));
-                            wake.request_repaint();
                         });
                     }
                     kept = Some(card.id);
@@ -8550,6 +8554,11 @@ mod playlist_page_tests {
         assert!(keep.contains("if let Some(id) = library::kept_as(&source) {"));
         assert!(keep.contains("let cover = cover_to_keep(art.as_deref(), &songs);") && keep.contains("library::set_cover_picture(&id, &picture)"));
         assert!(keep.contains("library::keep_from(&source, &card.id);") && keep.contains("kept = Some(card.id);"));
+        // A cover that couldn't be read is only noted: nothing is sent to the page (it
+        // said "Created" again over a newer message, and made Home's lists anew).
+        let sent = keep.find("let _ = tx.send(Msg::Covered(id, Ok(said)));").unwrap();
+        assert_eq!(keep.matches("Msg::Covered").count(), 1);
+        assert!(keep[..sent].ends_with("Ok(_) => {\n                                    ") && keep.contains("Err(why) => trace(&format!(\"kept playlist's cover: {why}\")),"));
         let after = &main_src[main_src.find("            Edit::Delete(id) => {").unwrap()..main_src.find("    fn lists_changed(&mut self) {").unwrap()];
         assert!(after.contains("if let Some(card) = kept.and_then(|id| self.playlists.iter().find(|c| c.id == id).cloned()) {\n            self.open(ctx, Nav::Playlist(card));"));
     }
