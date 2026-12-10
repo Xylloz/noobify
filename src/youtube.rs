@@ -2408,22 +2408,31 @@ pub fn playlists_listed(topic: &str) -> Vec<Card> {
 
 /// Playlists matching `topic`.
 pub fn playlists(topic: &str) -> Vec<Card> {
-    let found = direct_playlists(topic);
-    if !found.is_empty() {
-        return music_lists(found);
+    playlists_from(direct_playlists(topic), || {
+        // (Counted by `dump`, once it is really asked: not here as well, nor when it isn't.)
+        // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
+        let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
+        let Ok(v) = dump("search", &["--playlist-end", "12"], &url) else { return Vec::new() };
+        entries(&v)
+            .filter_map(|e| {
+                let url = e["url"].as_str().filter(|u| u.contains("list="))?;
+                let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
+                let by = channel(e);
+                Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0, explicit: false })
+            })
+            .collect()
+    })
+}
+
+/// The playlists a search `found`, or, when it found none, those yt-dlp lists for it
+/// (`fallback`, asked only then): either way only the ones that are music
+/// (`music_lists`).
+fn playlists_from(found: Vec<Card>, fallback: impl FnOnce() -> Vec<Card>) -> Vec<Card> {
+    let found = if found.is_empty() { fallback() } else { found };
+    if found.is_empty() {
+        return found;
     }
-    // (Counted by `dump`, once it is really asked: not here as well, nor when it isn't.)
-    // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
-    let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
-    let Ok(v) = dump("search", &["--playlist-end", "12"], &url) else { return Vec::new() };
-    entries(&v)
-        .filter_map(|e| {
-            let url = e["url"].as_str().filter(|u| u.contains("list="))?;
-            let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
-            let by = channel(e);
-            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0, explicit: false })
-        })
-        .collect()
+    music_lists(found)
 }
 
 // ---- Saved videos: kept next to the rest of Noobify's settings.
@@ -8515,6 +8524,30 @@ pub(crate) mod gate_tests {
         assert_eq!(checks_left_at(&checks, start + 3600 + 599), 0);
         assert_eq!(checks_left_at(&checks, start + 3600 + 600), CHECKS_AN_HOUR);
         assert!(CHECKS_AN_HOUR * 2 < 300, "the checks alone must stay far under what YouTube lets a guest have");
+    }
+}
+
+#[cfg(test)]
+mod playlists_fallback_tests {
+    use super::*;
+
+    /// The playlists yt-dlp lists when the search itself found none are checked for
+    /// being music as the search's own are: a list whose cover is a video that is not
+    /// music is left out of "Playlists from this crate", by either way.
+    #[test]
+    fn playlists_listed_by_yt_dlp_are_checked_for_music_too() {
+        crate::dig::counts::with_fixtures(|| {
+            // (The fixtures' player: a video whose id ends in d, e or f is not music.)
+            let list = |n: usize, video: &str| Card { id: format!("https://www.youtube.com/playlist?list=PLfallback{n}"), name: format!("List {n}"), art: Some(format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg")), ..Default::default() };
+            let lists = || vec![list(0, "fallbackaa0"), list(1, "fallbackaad"), list(2, "fallbackaa1"), list(3, "fallbackaaf")];
+            let names = |cards: Vec<Card>| cards.into_iter().map(|c| c.name).collect::<Vec<_>>();
+            let (_, direct) = crate::dig::counts::counted(crate::dig::counts::new_run(), "crates", || playlists_from(lists(), || panic!("found: yt-dlp is not asked")));
+            assert_eq!(names(direct), ["List 0", "List 2"]);
+            let (_, fallen_back) = crate::dig::counts::counted(crate::dig::counts::new_run(), "crates", || playlists_from(Vec::new(), lists));
+            assert_eq!(names(fallen_back), ["List 0", "List 2"]);
+            // (Neither found any: nothing, and nothing checked.)
+            assert!(playlists_from(Vec::new(), Vec::new).is_empty());
+        });
     }
 }
 
