@@ -586,7 +586,10 @@ fn theme_row(ui: &mut Ui, hint: &str, now: usize) -> Option<usize> {
 /// The Theme row's chips under its words, as a grid: every chip as wide as the others
 /// (as many to a row as fit, in rows as full as each other, across all the room), each
 /// with its theme's three colours as dots before its name (`theme::Theme::swatch`:
-/// its background and its two accents). The place of the one clicked, if another.
+/// its background and its two accents). Each is a button as any chip is: Tab goes to
+/// it, Enter or Space picks it, it is ringed while the keys are on it, and it tells a
+/// screen reader its theme's name and whether it is the one picked. The place of the
+/// one clicked, if another.
 fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
     let p = theme::pal();
     let names = theme::LISTED.map(|t| theme::theme(t).name);
@@ -604,8 +607,16 @@ fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<
         let cell = egui::Rect::from_min_size(area.min + vec2((at % per) as f32 * (wide + gap.x), (at / per) as f32 * (CONTROL_HEIGHT + gap.y)), vec2(wide, CONTROL_HEIGHT));
         let resp = ui.interact(cell, ui.scope_id().with(("theme chip", at)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip(at));
         let on = at == now;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, *name));
         let fill = if on { p.accent } else if resp.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover };
         ui.painter().rect(cell, CONTROL_RADIUS, fill, egui::Stroke::new(1.0, if on { fill } else { p.border }), egui::StrokeKind::Inside);
+        // The keys on it: its edge and a soft band outside it, as a box typed in has
+        // (`focus_ring`), in the accent, or on the chip lit in the accent, in its ink.
+        if resp.has_focus() {
+            let ring = if on { p.on_accent() } else { p.accent };
+            ui.painter().rect_stroke(cell, CONTROL_RADIUS, egui::Stroke::new(1.0, ring), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(cell, f32::from(CONTROL_RADIUS) + 2.0, egui::Stroke::new(2.0, p.accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+        }
         let ink = if on { p.on_accent() } else { p.text };
         let mut x = cell.left() + 10.0 + dot / 2.0;
         for colour in theme::theme(theme::LISTED[at]).swatch {
@@ -4497,6 +4508,51 @@ mod tests {
                     assert_eq!(*chips, seen[0].1, "{what}: moved at frame {frame}");
                 }
             }
+        }
+    }
+
+    /// The Theme row's chips are buttons to the keys as to the pointer: Tab goes to one
+    /// (and says its theme's name, and whether it is picked, to a screen reader),
+    /// it is ringed while the keys are on it, and Enter or Space picks it. (Painted by
+    /// Settings itself, they had no ring and said nothing of themselves.)
+    #[test]
+    fn a_theme_chip_is_gone_to_with_tab_and_picked_with_enter_or_space() {
+        let names = theme::LISTED.map(|t| theme::theme(t).name);
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let ctx = egui::Context::default();
+            let accent = theme::pal().accent;
+            let (mut said, mut picked, mut ringed) = (None::<egui::WidgetInfo>, None, 0);
+            for frame in 0..8 {
+                // Tab until a chip has the keys, then the key that picks.
+                let press = if said.is_some() { key } else { egui::Key::Tab };
+                let events = if frame == 0 { vec![] } else { vec![egui::Event::Key { key: press, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }, egui::Event::Key { key: press, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() }] };
+                let input = egui::RawInput { events, focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 300.0))), time: Some(frame as f64 * 0.1), ..Default::default() };
+                let mut now_picked = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(648.0);
+                        now_picked = theme_row(ui, "Pick one.", 3);
+                    });
+                });
+                out.textures_delta.clear();
+                if said.is_some() {
+                    picked = picked.or(now_picked);
+                    ringed = ringed.max(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.height() - CONTROL_HEIGHT).abs() <= 0.6 && r.fill == egui::Color32::TRANSPARENT && (r.stroke.color == accent || r.stroke.color == theme::pal().on_accent() || r.stroke.color == accent.gamma_multiply(0.35)))).count());
+                    if picked.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                said = out.platform_output.events.iter().find_map(|e| match e {
+                    egui::output::OutputEvent::FocusGained(info) => Some(info.clone()),
+                    _ => None,
+                });
+            }
+            let said = said.unwrap_or_else(|| panic!("{key:?}: Tab went to no chip that says what it is"));
+            let at = names.iter().position(|n| Some(*n) == said.label.as_deref()).unwrap_or_else(|| panic!("{key:?}: the keys are on {said:?}, no theme's chip"));
+            assert_eq!((said.role, said.enabled, said.selected), (egui::Role::Button, true, Some(at == 3)), "{key:?}: {said:?}");
+            assert_eq!(ringed, 2, "{key:?}: the chip the keys are on isn't ringed (its edge, and a band outside it)");
+            assert!(at != 3 && picked == Some(at), "{key:?} on {:?} picks {picked:?}", names[at]);
         }
     }
 }
