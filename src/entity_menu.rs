@@ -7,7 +7,9 @@
 
 use crate::Kind;
 use crate::api::{Card, Track};
-use crate::songs::{Entry, Place, Song, SongAction};
+use crate::songs::{Place, SongAction};
+#[cfg(test)]
+use crate::songs::{Entry, Song};
 use eframe::egui;
 
 /// Where a song or a card is shown.
@@ -32,6 +34,7 @@ pub enum Surface {
 }
 
 impl Surface {
+    #[cfg(test)]
     pub const ALL: [Surface; 12] = [
         Surface::Home,
         Surface::Search,
@@ -130,11 +133,13 @@ pub fn song_of_card(kind: Kind, c: &Card) -> Option<Track> {
 }
 
 /// A song's menu at `spot`, in `songs::menu`'s one order.
+#[cfg(test)]
 pub fn song_entries(spot: &Site, t: &Track, liked: bool) -> Vec<Entry> {
     crate::songs::menu(&Song::of(t, liked), &spot.place())
 }
 
 /// The actions of `song_entries`, without the lines between.
+#[cfg(test)]
 pub fn song_actions(spot: &Site, t: &Track, liked: bool) -> Vec<SongAction> {
     song_entries(spot, t, liked).into_iter().filter_map(|e| if let Entry::Do(a) = e { Some(a) } else { None }).collect()
 }

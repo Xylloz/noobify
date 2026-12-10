@@ -1625,7 +1625,6 @@ struct Rows<'a> {
 /// What a ranking's rows are, which says what each one's menu has.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Ranked {
-    Songs,
     Artists,
     Albums,
 }
@@ -1650,7 +1649,6 @@ fn has_chrome(play: &Play) -> bool {
 fn thing_lines(of: Ranked, item: &Top) -> Vec<(crate::songs::SongAction, Todo)> {
     use crate::songs::SongAction as A;
     match of {
-        Ranked::Songs => Vec::new(),
         Ranked::Artists => vec![(A::GoToArtist, artist_todo(item))],
         Ranked::Albums => {
             let mut lines = vec![(A::GoToAlbum, album_todo(item))];
@@ -1685,7 +1683,6 @@ impl Rows<'_> {
     /// An artist's or an album's short menu, on a right-click and on its ⋯ at `more`
     /// (there while the pointer is on it).
     fn thing(&mut self, ui: &Ui, of: Ranked, item: &Top, id: (u32, usize), resp: &egui::Response, more: Rect) {
-        let lines = thing_lines(of, item);
         let menu = |ui: &mut Ui, go: &mut Option<Todo>| {
             for (a, todo) in thing_lines(of, item) {
                 if crate::songs::item(ui, a).clicked() {
@@ -1694,9 +1691,6 @@ impl Rows<'_> {
                 }
             }
         };
-        if lines.is_empty() {
-            return;
-        }
         let hot = ui.rect_contains_pointer(resp.rect) || resp.context_menu_opened();
         crate::songs::more_of(ui, more, id, hot, "More", |ui| menu(ui, &mut self.go));
         crate::entity_menu::context(resp, |ui| menu(ui, &mut self.go));
@@ -2768,7 +2762,6 @@ mod tests {
         assert_eq!(said(Ranked::Artists, &top("Burial", "")), [format!("{}: artist Burial", A::GoToArtist.label())]);
         assert_eq!(said(Ranked::Albums, &top("Untrue", "Burial")), [format!("{}: album Untrue by Burial", A::GoToAlbum.label()), format!("{}: artist Burial", A::GoToArtist.label())]);
         assert_eq!(said(Ranked::Albums, &top("Untrue", "")).len(), 1);
-        assert!(thing_lines(Ranked::Songs, &top("Song", "Artist")).is_empty());
         // Every list of songs on the page is drawn with a song's chrome, on the Stats
         // surface, and what is picked is carried out.
         let src = include_str!("stats.rs");
