@@ -7568,6 +7568,44 @@ pub(crate) fn text_top(ui: &Ui, font: &FontId, y: f32) -> f32 {
     if ink.is_finite() && ink.height() > 0.0 { y - ink.center().y } else { y - caps.size().y / 2.0 }
 }
 
+/// What a cover with a picture to show paints, for how that picture stands.
+#[derive(Debug, PartialEq)]
+enum CoverShows {
+    /// The picture: it is here.
+    Picture,
+    /// The card's own colour while the picture comes: not a spinning ring.
+    Tint,
+    /// The placeholder of a cover with no picture: this one could not be had.
+    Placeholder,
+}
+
+fn cover_shows(picture: &Result<egui::load::TexturePoll, egui::load::LoadError>) -> CoverShows {
+    match picture {
+        Ok(egui::load::TexturePoll::Ready { .. }) => CoverShows::Picture,
+        Ok(egui::load::TexturePoll::Pending { .. }) => CoverShows::Tint,
+        Err(_) => CoverShows::Placeholder,
+    }
+}
+
+/// A picture that could not be had (a link gone, a file that is no image) is shown as
+/// a cover without one is, never as egui's red warning triangle; one still on its way,
+/// as the card's own colour.
+#[cfg(test)]
+#[test]
+fn a_cover_whose_picture_failed_shows_the_placeholder() {
+    use egui::load::{LoadError, SizedTexture, TexturePoll};
+    assert_eq!(cover_shows(&Ok(TexturePoll::Ready { texture: SizedTexture::new(egui::TextureId::default(), vec2(1.0, 1.0)) })), CoverShows::Picture);
+    assert_eq!(cover_shows(&Ok(TexturePoll::Pending { size: None })), CoverShows::Tint);
+    assert_eq!(cover_shows(&Err(LoadError::Loading("404".into()))), CoverShows::Placeholder);
+    assert_eq!(cover_shows(&Err(LoadError::NotSupported)), CoverShows::Placeholder);
+    // (And `cover` paints a picture only when it is there.)
+    let src = include_str!("views.rs");
+    let cover = &src[src.find("\npub(crate) fn cover(").unwrap()..];
+    let cover = &cover[..cover.find("\n}\n").unwrap()];
+    assert_eq!(cover.matches("paint_at(").count(), 1, "{cover}");
+    assert!(cover.contains("CoverShows::Picture, image)), _) => image.paint_at(ui, rect)"), "{cover}");
+}
+
 /// Artwork, or a coloured placeholder with an icon when there is none.
 pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &str, kind: Kind) {
     if !ui.is_rect_visible(rect) {
@@ -7579,25 +7617,24 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
     let edge = |ui: &Ui| {
         ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
     };
-    match (art, kind) {
-        (Some(url), _) => {
-            // While the picture comes: the card's own colour, not a spinning ring.
-            let image = art_image(ui, url, rect).corner_radius(radius).show_loading_spinner(false);
-            let poll = image.load_for_size(ui.ctx(), rect.size());
-            if !matches!(poll, Ok(egui::load::TexturePoll::Ready { .. })) {
-                ui.painter().rect_filled(rect, radius, theme::tint(seed).gamma_multiply(0.7));
-            }
-            if matches!(poll, Ok(egui::load::TexturePoll::Pending { .. })) {
-                // (A card's picture waits for it, see `poster::wait`.)
-                crate::poster::wait();
-            }
-            image.paint_at(ui, rect)
+    // (A picture that failed is no picture: the placeholder, not egui's red triangle.)
+    let picture = art.map(|url| {
+        let image = art_image(ui, url, rect).corner_radius(radius).show_loading_spinner(false);
+        (cover_shows(&image.load_for_size(ui.ctx(), rect.size())), image)
+    });
+    match (picture, kind) {
+        (Some((CoverShows::Picture, image)), _) => image.paint_at(ui, rect),
+        // While the picture comes: the card's own colour, not a spinning ring.
+        (Some((CoverShows::Tint, _)), _) => {
+            ui.painter().rect_filled(rect, radius, theme::tint(seed).gamma_multiply(0.7));
+            // (A card's picture waits for it, see `poster::wait`.)
+            crate::poster::wait();
         }
-        (None, Kind::Liked) => {
+        (_, Kind::Liked) => {
             ui.painter().rect_filled(rect, radius, p.accent.gamma_multiply(0.85));
             icon_at(ui, rect.center(), crate::songs::HEART, rect.height() * 0.38, p.bg);
         }
-        (None, _) => {
+        _ => {
             let icon = if kind == Kind::Artist { icons().user } else { icons().album };
             ui.painter().rect_filled(rect, radius, theme::tint(seed));
             icon_at(ui, rect.center(), icon, rect.height() * 0.34, p.text.gamma_multiply(0.55));
