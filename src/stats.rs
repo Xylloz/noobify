@@ -1809,8 +1809,26 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
         caption.set_right(caption_end(at, chart, caption.right()));
         ui.painter().galley(at.min, words, p.accent2);
     }
-    let said = said.unwrap_or_else(|| format!("Listening time per {}{}", s.unit, if s.unit == "day" { "  ·  click a day to see what you played" } else { "" }));
+    // (Its hint only where all of it fits in the caption's room, which ends short of
+    // the "Average …" label when that is beside it: see `chart_caption`.)
+    let said = said.unwrap_or_else(|| chart_caption(s.unit, |words| ui.painter().layout_no_wrap(words.to_owned(), FontId::proportional(11.5), p.dim).size().x <= caption.width()));
     ui.painter().with_clip_rect(caption).text(area.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
+}
+
+/// Whether the page's title has its link beside it, at the row's right end: when both
+/// fit in the page's `width` with a gap between. Else the link has a row of its own.
+fn header_beside(width: f32, title: f32, link: f32) -> bool {
+    title + 16.0 + link <= width
+}
+
+/// What the chart says above itself while no bar is pointed at: what its bars are,
+/// and for days the hint that one can be clicked, where all of it `fits`. Without the
+/// room the hint goes, whole: it was cut off mid-word ("click a") right against the
+/// "Average …" label, the two reading as one line.
+fn chart_caption(unit: &str, fits: impl Fn(&str) -> bool) -> String {
+    let what = format!("Listening time per {unit}");
+    let hinted = format!("{what}  ·  click a day to see what you played");
+    if unit == "day" && fits(&hinted) { hinted } else { what }
 }
 
 /// Where the chart's caption ends, the "Average …" label written at `at`: short of
@@ -2181,12 +2199,18 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     ui.add_space(6.0);
+                    let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
+                    const IMPORT: &str = "Import Spotify history…";
+                    // In a narrow pane (the library and the queue both open in a small
+                    // window) the link goes on a row of its own under the title: at the
+                    // row's right end it was written over the title's last letters.
+                    let wide = |words: &str, font: FontId| ui.painter().layout_no_wrap(words.to_owned(), font, p.text).size().x;
+                    let beside = header_beside(width, wide(&name, FontId::new(26.0, theme::bold())), wide(IMPORT, FontId::proportional(12.5)));
                     ui.horizontal(|ui| {
-                        let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
                         ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
                         // (The same picker as Settings' Import: Spotify's export, its .zip or
                         // its listening history files, among what it takes.)
-                        if link(ui, "Import Spotify history…") {
+                        if beside && link(ui, IMPORT) {
                             import = Some(());
                         }
                         // Their stats card, to copy or save as a picture.
@@ -2194,6 +2218,9 @@ impl App {
                             crate::member_stats::open_own(ui.ctx());
                         }
                     });
+                    if !beside && ui.horizontal(|ui| link(ui, IMPORT)).inner {
+                        import = Some(());
+                    }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
@@ -2592,6 +2619,29 @@ mod tests {
         assert_eq!((sum.from, sum.to, sum.today, sum.time), (was.from, was.to, was.today, was.time));
         // (The demo's made-up log is shown as it is.)
         assert!(read_for(log, &looks, false, 0, today).0.iter().all(|p| p.artist == "artist"));
+    }
+
+    /// In a narrow pane (1024 by 680 with the library and the queue open) the page's
+    /// title and its link don't share a row, and the chart's caption drops its hint
+    /// rather than being cut against the "Average …" label.
+    #[test]
+    fn a_narrow_stats_page_stacks_its_header_and_shortens_the_charts_caption() {
+        // "Your listening" at 26 is about 180 wide, the link about 150.
+        assert!(header_beside(980.0, 180.0, 150.0));
+        assert!(header_beside(346.0, 180.0, 150.0));
+        assert!(!header_beside(345.0, 180.0, 150.0), "no room for the gap between them");
+        assert!(!header_beside(300.0, 180.0, 150.0));
+        // The caption: whole where it fits, else without its hint, never part of it.
+        let chars = |room: usize| move |words: &str| words.chars().count() <= room;
+        assert_eq!(chart_caption("day", chars(100)), "Listening time per day  ·  click a day to see what you played");
+        assert_eq!(chart_caption("day", chars(40)), "Listening time per day");
+        assert_eq!(chart_caption("day", chars(0)), "Listening time per day");
+        // (Weeks and months have no day to click.)
+        assert_eq!(chart_caption("week", chars(100)), "Listening time per week");
+        let src = include_str!("stats.rs");
+        let code = &src[..src.find("fn a_narrow_stats_page_stacks_its_header_and_shortens_the_charts_caption()").unwrap()];
+        assert!(code.contains("if beside && link(ui, IMPORT) {") && code.contains("if !beside && ui.horizontal(|ui| link(ui, IMPORT)).inner {"));
+        assert!(code.contains("<= caption.width()));"));
     }
 
     #[test]
