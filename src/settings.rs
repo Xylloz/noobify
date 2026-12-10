@@ -2689,7 +2689,7 @@ impl App {
     /// The phone: linked by a QR code (or a code to type) that carries the key the
     /// library is encrypted with, then kept in step in the background (see `sync`).
     fn phone_rows(&mut self, ui: &mut Ui, cfg: &config::Config) {
-        let pairing = crate::sync::pairing();
+        let mut pairing = crate::sync::pairing();
         let status = crate::sync::status();
         let about = match (&pairing, &status.trouble) {
             (None, _) => entry(Row::Phone).about.to_owned(),
@@ -2711,6 +2711,9 @@ impl App {
         if link {
             crate::sync::link();
             (self.settings.phone_qr, self.settings.phone_unlink) = (true, false);
+            // (The key just made, shown this frame.)
+            pairing = crate::sync::pairing();
+            ui.ctx().request_repaint();
         }
         if show {
             self.settings.phone_qr = !self.settings.phone_qr;
@@ -2737,6 +2740,9 @@ impl App {
             if rotate || drop {
                 crate::sync::unlink(rotate);
                 (self.settings.phone_qr, self.settings.phone_unlink) = (rotate, false);
+                // (Never the key just let go of: the new one, or none.)
+                pairing = crate::sync::pairing();
+                ui.ctx().request_repaint();
             } else if keep {
                 self.settings.phone_unlink = false;
             }

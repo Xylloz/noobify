@@ -155,6 +155,12 @@ Rollback protection: a reader SHOULD remember the highest `rev` it has opened an
 reject a blob whose payload `rev` is lower, even when its ETag is newer. The relay
 cannot forge a payload, but it could replay an older one.
 
+Expiry resets the revision. A library that nobody writes for 30 days is deleted. The
+next write is a first write again, so it gets revision 1. If a reader enforces rollback
+protection, it MUST treat a 404 as "nothing kept". After a 404 it forgets the highest
+`rev` it remembered, so the library that comes back at revision 1 is accepted. Rotating
+the key also starts again from revision 1, under a new id.
+
 ### Size and sharding
 
 The wire body MUST be 1 MiB (1 048 576 bytes) or less. A typical track is about 100 to

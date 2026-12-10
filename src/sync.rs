@@ -27,7 +27,7 @@ use crate::api::Track;
 use ring::{aead, hkdf};
 use serde_json::{Value, json};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The protocol's version, in the payload and the AAD.
 pub const VERSION: u64 = 2;
@@ -56,11 +56,18 @@ const SETTLE_SECS: u64 = 8;
 const RETRY_SECS: u64 = 120;
 
 /// What is worked out from the pairing key.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq)]
 pub struct Keys {
     pub id: String,
     pub write_token: String,
     pub aes_key: [u8; ENC_LEN],
+}
+
+// (Never the token or the key, wherever it is printed.)
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keys").field("id", &self.id).field("write_token", &"<hidden>").field("aes_key", &"<hidden>").finish()
+    }
 }
 
 struct Len(usize);
@@ -142,7 +149,7 @@ pub fn qr_text(key: &[u8; 16]) -> String {
 /// spaces and dashes anywhere ignored. None unless exactly 32 hex digits are left.
 pub fn parse(text: &str) -> Option<[u8; 16]> {
     let text = text.trim();
-    let text = if text.len() >= QR_PREFIX.len() && text[..QR_PREFIX.len()].eq_ignore_ascii_case(QR_PREFIX) { &text[QR_PREFIX.len()..] } else { text };
+    let text = if text.get(..QR_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(QR_PREFIX)) { &text[QR_PREFIX.len()..] } else { text };
     let digits: Vec<u8> = text.bytes().filter(|b| !matches!(b, b' ' | b'-')).collect();
     if digits.len() != 32 || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
@@ -163,6 +170,16 @@ fn kept_key() -> Option<[u8; 16]> {
 pub fn linked() -> bool {
     kept_key().is_some()
 }
+
+/// Bumped by every link, unlink and rotation: a send begun under another key gives up
+/// rather than write for it, or write over what the new one keeps.
+static KEY_TURN: AtomicU64 = AtomicU64::new(0);
+/// Held for the whole of a send, so the old library's delete waits for one in flight
+/// (which would otherwise put it back at the relay just after it was deleted).
+static SENDING: Mutex<()> = Mutex::new(());
+/// Whether a phone is linked, as the background turn reads it without loading the
+/// settings every two seconds (see `start`).
+static LINKED: AtomicBool = AtomicBool::new(false);
 
 /// The pairing code and QR text of the linked phone's key, for Settings to show.
 pub fn pairing() -> Option<(String, String)> {
@@ -294,7 +311,7 @@ pub fn payload(lib: &Library, rev: u64, now: u64) -> Value {
         "lists": lists,
         "liked": liked,
         "follows": follows,
-        "crates": { "dig": { "mode": d.mode, "sounds": d.sounds, "places": d.places, "eras": d.eras, "depth": d.depth }, "saved": lib.dug },
+        "crates": { "dig": { "mode": d.mode, "sounds": d.sounds, "places": d.places, "eras": d.eras, "depth": d.depth }, "saved": lib.dug.iter().filter(|u| crate::link::linkable(u)).collect::<Vec<_>>() },
         "lyrics_offsets": offsets,
     })
 }
@@ -382,12 +399,18 @@ fn refused(status: u16) -> String {
 /// a stale one (another device wrote since, or it expired) is read again and written
 /// over once. Blocks: call from a worker thread.
 pub fn push() -> Result<u64, String> {
+    let _sending = crate::lock(&SENDING);
+    let turn = KEY_TURN.load(Ordering::SeqCst);
     let key = kept_key().ok_or("No phone is linked")?;
     let keys = derive(&key);
     let site = crate::along::site();
     let lib = Library::now();
     let mut over = crate::config::load().sync_rev;
+    let moved_on = || KEY_TURN.load(Ordering::SeqCst) != turn;
     for _ in 0..2 {
+        if moved_on() {
+            return Err(STALE.to_owned());
+        }
         let body = serde_json::to_vec(&payload(&lib, over + 1, crate::now_secs())).map_err(|e| e.to_string())?;
         let wire = seal(&keys, &body);
         if wire.len() > MOST_BYTES {
@@ -401,7 +424,12 @@ pub fn push() -> Result<u64, String> {
         match answer.status().as_u16() {
             200 | 201 => {
                 let rev = etag_of(&answer).unwrap_or(over + 1);
-                crate::config::update(|c| (c.sync_rev, c.sync_at) = (rev, crate::now_secs()));
+                // (Only for the key it was sent under: never onto a new one.)
+                crate::config::update(|c| {
+                    if parse(&c.sync_key) == Some(key) {
+                        (c.sync_rev, c.sync_at) = (rev, crate::now_secs());
+                    }
+                });
                 return Ok(rev);
             }
             409 | 428 => over = current(&site, &keys)?,
@@ -411,8 +439,13 @@ pub fn push() -> Result<u64, String> {
     Err("Your phone's library kept changing while this PC synced. Trying again shortly".to_owned())
 }
 
-/// Forgets the library at the relay (with its write token). Blocks.
+/// What a send begun under a key since let go of ends with.
+const STALE: &str = "The key changed while syncing";
+
+/// Forgets the library at the relay (with its write token), once any send in flight
+/// is over. Blocks.
 fn delete_remote(key: &[u8; 16]) -> Result<(), String> {
+    let _sending = crate::lock(&SENDING);
     let keys = derive(key);
     let answer = crate::http::delete(&format!("{}/api/sync/{}", crate::along::site(), keys.id)).config().http_status_as_error(false).build().header("X-Sync-Write-Token", &keys.write_token).call().map_err(|e| unanswered(&e))?;
     match answer.status().as_u16() {
@@ -430,7 +463,10 @@ fn new_key() -> [u8; 16] {
 /// Links a phone: a new pairing key, kept sealed, and the library sent at once.
 pub fn link() {
     let key = new_key();
+    KEY_TURN.fetch_add(1, Ordering::SeqCst);
     crate::config::update(|c| (c.sync_key, c.sync_rev, c.sync_at) = (hex(&key), 0, 0));
+    LINKED.store(true, Ordering::Relaxed);
+    *crate::lock(&STATUS) = Status::default();
     sync_now();
 }
 
@@ -439,7 +475,9 @@ pub fn link() {
 pub fn unlink(rotate: bool) {
     let old = kept_key();
     let next = rotate.then(new_key);
+    KEY_TURN.fetch_add(1, Ordering::SeqCst);
     crate::config::update(|c| (c.sync_key, c.sync_rev, c.sync_at) = (next.map(|k| hex(&k)).unwrap_or_default(), 0, 0));
+    LINKED.store(rotate, Ordering::Relaxed);
     *crate::lock(&STATUS) = Status::default();
     crate::pool::spawn(move || {
         if let Some(old) = old
@@ -462,6 +500,7 @@ pub fn sync_now() {
 /// settled for `SETTLE_SECS`, a failed send tried again after `RETRY_SECS`, and Sync
 /// now at once. Nothing at all happens until Link Phone is clicked.
 pub fn start() {
+    LINKED.store(linked(), Ordering::Relaxed);
     crate::pool::spawn(|| {
         let mut seen = crate::store::library_edits();
         // (Once linked, the first turn sends what changed while noobify was closed.)
@@ -475,13 +514,19 @@ pub fn start() {
                 due = Some(now + SETTLE_SECS);
             }
             let asked = NOW.swap(false, Ordering::Relaxed);
-            if !linked() || !(asked || due.is_some_and(|at| now >= at)) {
+            if !LINKED.load(Ordering::Relaxed) || !(asked || due.is_some_and(|at| now >= at)) {
                 continue;
             }
+            let turn = KEY_TURN.load(Ordering::SeqCst);
             crate::lock(&STATUS).busy = true;
             let result = push();
             let mut status = crate::lock(&STATUS);
             status.busy = false;
+            // (Linked, unlinked or rotated meanwhile: what it came to was for another
+            // key, and the new one is sent on its own, asked for by `sync_now`.)
+            if KEY_TURN.load(Ordering::SeqCst) != turn {
+                continue;
+            }
             match result {
                 Ok(_) => {
                     status.trouble = None;
@@ -569,7 +614,7 @@ mod tests {
         for typed in [c.clone(), c.to_lowercase(), c.replace('-', " "), c.replace('-', ""), qr_text(&key), qr_text(&key).to_lowercase()] {
             assert_eq!(parse(&typed), Some(key), "{typed}");
         }
-        for bad in ["", "0011", &c[1..], &format!("{c}0"), &c.replace('A', "G"), "NOOBIFY:SYNC2:"] {
+        for bad in ["", "0011", &c[1..], &format!("{c}0"), &c.replace('A', "G"), "NOOBIFY:SYNC2:", "a\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", "NOOBIFY:SYNC\u{e9}0001", "\u{1f3b5}\u{1f3b5}\u{1f3b5}\u{1f3b5}"] {
             assert_eq!(parse(bad), None, "{bad}");
         }
         assert!(crate::qr::Qr::encode(&qr_text(&key)).is_some_and(|q| q.size == 29));
@@ -587,7 +632,7 @@ mod tests {
             artists: vec![crate::api::Card { id: "spotify:artist:1".into(), name: "One".into(), ..Default::default() }, crate::api::Card { id: "local:/home/me".into(), name: "Me".into(), ..Default::default() }],
             albums: vec![crate::api::Card { id: "spotify:album:2".into(), name: "Two".into(), ..Default::default() }],
             dig: Default::default(),
-            dug: vec!["spotify:track:4uLU6hMCjMI75M1A2tKUQC".into()],
+            dug: vec!["spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), "local:/home/me/c.mp3".into()],
             offsets: vec![("youtube:dQw4w9WgXcQ".into(), "dQw4w9WgXcQ".into(), -400), ("local:/x.mp3".into(), "-".into(), 300)],
         };
         let p = payload(&lib, 3, 1_767_225_600);
@@ -609,6 +654,13 @@ mod tests {
         // Only the keys the protocol names.
         let keys: Vec<&String> = p.as_object().unwrap().keys().collect();
         assert_eq!(keys.len(), 9, "{keys:?}");
+    }
+
+    #[test]
+    fn keys_never_print_their_token_or_key() {
+        let keys = derive(&[3; 16]);
+        let shown = format!("{keys:?}");
+        assert!(shown.contains(&keys.id) && !shown.contains(&keys.write_token) && !shown.contains(&hex(&keys.aes_key)), "{shown}");
     }
 
     #[test]
