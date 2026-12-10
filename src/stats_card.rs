@@ -26,7 +26,8 @@ pub struct Card {
     pub songs: Vec<Pick>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub album: Option<Pick>,
-    /// The span's listening: hours, and songs played.
+    /// The span's listening: hours, and plays (every listen, a song heard twice twice:
+    /// "Plays", as the Stats page counts them, never "Songs", which it counts apart).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hours: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,10 +81,12 @@ impl Card {
     }
 }
 
-/// Whose card it is: their name and picture, as the party knows them.
+/// Whose card it is: their name and picture, as the party knows them; and whether it is
+/// the listener's own (which says "you", never "they").
 pub struct Who<'a> {
     pub name: &'a str,
     pub pic: Option<&'a std::sync::Arc<Vec<u8>>>,
+    pub own: bool,
 }
 
 /// What the card holds below its owner's name.
@@ -146,7 +149,7 @@ pub fn show(ui: &mut Ui, who: &Who, body: &Body) -> Option<Did> {
                 ui.set_width(width - 2.0 * pad);
                 header(ui, who, body);
                 match body {
-                    Body::Card(card) => did = figures_and_tops(ui, card),
+                    Body::Card(card) => did = figures_and_tops(ui, card, who.own),
                     Body::Asking => {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
                         egui::Spinner::new().size(20.0).color(p.dim).paint_at(ui, Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(20.0, 20.0)));
@@ -225,38 +228,59 @@ fn note(ui: &mut Ui, icon: &str, title: &str, sub: &str, button: Option<&str>) -
     pressed
 }
 
-/// The month's figures in a row of tiles, then the tops. What was clicked, if anything.
-fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
+/// What an empty card says under "Nothing to show yet": of one's `own`, to them;
+/// of a friend's, of them.
+pub(crate) fn empty_note(span: Span, own: bool) -> &'static str {
+    match (own, span) {
+        (true, Span::AllTime) => "Play some music and your stats show up here",
+        (true, Span::Month) => "Nothing played in the last 30 days yet",
+        (false, Span::AllTime) => "No listening they share yet",
+        (false, Span::Month) => "No listening they share this month",
+    }
+}
+
+/// A streak as it is said in a sentence: "12-day streak".
+pub(crate) fn streak_said(n: u32) -> String {
+    format!("{}-day streak", thousands(n as u64))
+}
+
+/// The month's figures in a row of tiles, then the tops (`own`: one's own card). What
+/// was clicked, if anything.
+fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool) -> Option<Did> {
     let p = pal();
     if card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() }) {
-        let sub = if card.span == Span::AllTime { "No listening they share yet" } else { "No listening they share this month" };
-        note(ui, "\u{f001}", "Nothing to show yet", sub, None);
+        note(ui, "\u{f001}", "Nothing to show yet", empty_note(card.span, own), None);
         return None;
     }
-    let mut figures: Vec<(&str, &str, String)> = Vec::new();
+    // (Each with what it says in words, on hover: "1,101-day streak".)
+    let mut figures: Vec<(&str, &str, String, String)> = Vec::new();
     if let Some(h) = card.hours {
-        figures.push(("\u{f017}", "Listened", hours(h)));
+        figures.push(("\u{f017}", "Listened", hours(h), format!("{} listened", hours(h))));
     }
     if let Some(n) = card.plays {
-        figures.push(("\u{f001}", "Songs", n.to_string()));
+        figures.push(("\u{f001}", if n == 1 { "Play" } else { "Plays" }, thousands(n), if n == 1 { "1 play".to_owned() } else { format!("{} plays", thousands(n)) }));
     }
     if card.hours.is_some() || card.plays.is_some() {
         label(ui, card.span.label());
     }
+    // (The days as the figure, under "Day streak": "1101 days" was cut to "1101 d…".)
     if let Some(n) = card.streak {
-        figures.push(("\u{f06d}", "Streak", if n == 1 { "1 day".to_owned() } else { format!("{n} days") }));
+        figures.push(("\u{f06d}", "Day streak", thousands(n as u64), streak_said(n)));
     }
     if !figures.is_empty() {
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         let gap = 8.0;
         let w = (row.width() - gap * (figures.len() - 1) as f32) / figures.len() as f32;
-        for (i, (icon, label, value)) in figures.iter().enumerate() {
+        for (i, (icon, label, value, said)) in figures.iter().enumerate() {
             let tile = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
+            ui.interact(tile, ui.scope_id().with(("card-figure", i)), Sense::hover()).on_hover_text(said);
             ui.painter().rect_filled(tile, 10.0, p.hover.gamma_multiply(0.55));
             let inner = tile.shrink2(vec2(10.0, 9.0));
             icon_at(ui, pos2(inner.left() + 5.0, inner.top() + 6.0), icon, 10.5, p.accent);
             text_in(ui, Rect::from_min_max(pos2(inner.left() + 15.0, inner.top() - 1.0), pos2(inner.right(), inner.top() + 13.0)), label, 11.0, p.dim);
-            font_in(ui, Rect::from_min_max(pos2(inner.left(), inner.top() + 16.0), inner.max), value, FontId::new(16.0, theme::bold()), p.text);
+            // (Smaller as it takes to be whole: a figure is never cut.)
+            let value_at = Rect::from_min_max(pos2(inner.left(), inner.top() + 16.0), inner.max);
+            font_in(ui, value_at, value, FontId::new(fit_size(ui, value, 16.0, 11.0, value_at.width()), theme::bold()), p.text);
         }
         ui.add_space(4.0);
     }
@@ -310,6 +334,16 @@ fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
         }
     }
     did
+}
+
+/// The size, from `size` down to `least`, that `text` in the bold face fits `room` at.
+fn fit_size(ui: &Ui, text: &str, size: f32, least: f32, room: f32) -> f32 {
+    let wide = |size: f32| ui.painter().layout_no_wrap(text.to_owned(), FontId::new(size, theme::bold()), pal().text).size().x;
+    let mut at = size;
+    while at > least && wide(at) > room {
+        at -= 0.5;
+    }
+    at
 }
 
 /// A small heading over a part of the card.
@@ -435,7 +469,8 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     use crate::views::line_in;
     let p = pal();
     let [ink, quiet] = inks();
-    let accent = crate::poster::readable(p.accent, p.bg.to_opaque(), crate::poster::MIN_CONTRAST);
+    // (Held readable over the wash too: see `poster::wash_inks`.)
+    let accent = crate::poster::accent_ink();
     let width = ui.available_width();
     let pad = 32.0;
     let back = ui.painter().add(egui::Shape::Noop);
@@ -456,17 +491,19 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     let tag = Rect::from_center_size(pos2(head.right() - span_w / 2.0, head.center().y - 14.0), vec2(span_w, 26.0));
     ui.painter().rect_stroke(tag, 13.0, Stroke::new(1.5, accent), egui::StrokeKind::Inside);
     ui.painter().text(tag.center(), Align2::CENTER_CENTER, span, FontId::new(13.0, theme::bold()), accent);
+    // The name short of the span's tag, beside it; the line under it all the way across.
     let words = Rect::from_min_max(pos2(mark.right() + 18.0, head.top()), pos2(tag.left() - 12.0, head.bottom()));
     line_in(ui, words.with_max_y(head.center().y + 4.0), name, FontId::new(30.0, theme::bold()), ink);
     let since = card.since.map(|d| format!("Listening since {}", month_name(d))).unwrap_or_else(|| "Listening stats".to_owned());
-    line_in(ui, words.with_min_y(head.center().y + 6.0), &since, FontId::proportional(15.0), quiet);
+    line_in(ui, words.with_max_x(head.right()).with_min_y(head.center().y + 6.0), &since, FontId::proportional(15.0), quiet);
     at(ui, 22.0);
 
     let empty = card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() });
     if empty {
         let well = at(ui, 120.0);
         ui.painter().rect_filled(well, 14.0, p.hover.gamma_multiply(0.55));
-        let sub = if card.span == Span::AllTime { "No listening shared yet" } else { "No listening shared this month" };
+        // (One's own card's picture: said to them.)
+        let sub = empty_note(card.span, true);
         ui.painter().text(well.center() - vec2(0.0, 12.0), Align2::CENTER_CENTER, "Nothing to show yet", FontId::new(20.0, theme::bold()), ink);
         ui.painter().text(well.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, sub, FontId::proportional(14.0), quiet);
         at(ui, 24.0);
@@ -479,10 +516,11 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
         figures.push(("\u{f017}", n, unit));
     }
     if let Some(n) = card.plays {
-        figures.push(("\u{f001}", thousands(n), if n == 1 { "song played" } else { "songs played" }));
+        figures.push(("\u{f001}", thousands(n), if n == 1 { "play" } else { "plays" }));
     }
     if let Some(n) = card.streak {
-        figures.push(("\u{f06d}", thousands(n as u64), if n == 1 { "day streak" } else { "days streak" }));
+        // (Read as "12-day streak": see `streak_said`.)
+        figures.push(("\u{f06d}", thousands(n as u64), "day streak"));
     }
     if !figures.is_empty() {
         let row = at(ui, 96.0);
@@ -493,7 +531,7 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
             ui.painter().rect_filled(tile, 14.0, p.hover.gamma_multiply(0.55));
             let inside = tile.shrink2(vec2(16.0, 14.0));
             icon_at(ui, pos2(inside.left() + 7.0, inside.top() + 8.0), icon, 14.0, accent);
-            figure(ui, pos2(inside.left(), inside.top() + 20.0), Align2::LEFT_TOP, value, FontId::new(36.0, theme::bold()), ink);
+            crate::poster::figure_in(ui, pos2(inside.left(), inside.top() + 20.0), Align2::LEFT_TOP, value, FontId::new(36.0, theme::bold()), ink, inside.width());
             line_in(ui, Rect::from_min_max(pos2(inside.left() + 20.0, inside.top()), pos2(inside.right(), inside.top() + 16.0)), unit, FontId::proportional(13.0), quiet);
         }
         at(ui, 24.0);
@@ -508,22 +546,28 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     if !card.artists.is_empty() {
         heading(ui, "Top artists");
         let row = at(ui, 200.0);
+        // The top artist large and the next two beside, the three spread over the whole
+        // row (they kept to its left, with 128 points of nothing at its right), each
+        // name centred under its picture.
         let big = 168.0;
-        let first = &card.artists[0];
-        let spot = Rect::from_min_size(row.min, vec2(big, big));
-        ui.painter().circle_filled(spot.center(), big / 2.0 + 5.0, accent.gamma_multiply(0.35));
-        cover(ui, spot, first.art.as_deref(), big / 2.0, &first.name, Kind::Artist);
-        rank(ui, spot.left_top() + vec2(big * 0.15, big * 0.15), 0);
-        line_in(ui, Rect::from_min_size(pos2(row.left(), spot.bottom() + 8.0), vec2(big, 24.0)), &first.name, FontId::new(17.0, theme::bold()), ink);
-        let small: f32 = 96.0;
-        let left = row.left() + big + 28.0;
-        let room = row.right() - left;
-        for (i, a) in card.artists.iter().enumerate().skip(1).take(2) {
-            let x = left + (i - 1) as f32 * (small + 20.0).min(room / 2.0);
-            let art = Rect::from_min_size(pos2(x, row.top() + 30.0), vec2(small, small));
-            cover(ui, art, a.art.as_deref(), small / 2.0, &a.name, Kind::Artist);
-            rank(ui, art.left_top() + vec2(small * 0.15, small * 0.15), i);
-            line_in(ui, Rect::from_min_size(pos2(x, art.bottom() + 8.0), vec2(small + 8.0, 20.0)), &a.name, FontId::proportional(14.0), ink);
+        let small: f32 = 120.0;
+        let shown = card.artists.len().min(3);
+        let slots = spotlight_slots(row.width(), big, small, shown);
+        for (i, a) in card.artists.iter().take(shown).enumerate() {
+            let (x, side) = (row.left() + slots[i], if i == 0 { big } else { small });
+            let art = Rect::from_min_size(pos2(x, row.top() + if i == 0 { 0.0 } else { (big - small) / 2.0 }), vec2(side, side));
+            if i == 0 {
+                ui.painter().circle_filled(art.center(), big / 2.0 + 5.0, accent.gamma_multiply(0.35));
+            }
+            cover(ui, art, a.art.as_deref(), side / 2.0, &a.name, Kind::Artist);
+            rank(ui, art.left_top() + vec2(side * 0.15, side * 0.15), i);
+            let font = if i == 0 { FontId::new(17.0, theme::bold()) } else { FontId::proportional(14.0) };
+            let room = (side + 16.0).min(row.width() / shown as f32);
+            let name_at = Rect::from_center_size(pos2(art.center().x, row.top() + big + 8.0 + 12.0), vec2(room, 24.0));
+            // (Kept on the card: the first's and the last's would reach past its edges.)
+            let name_at = name_at.translate(vec2((row.left() - name_at.left()).max(0.0) + (row.right() - name_at.right()).min(0.0), 0.0));
+            let wide = ui.painter().layout_no_wrap(a.name.clone(), font.clone(), ink).size().x;
+            line_in(ui, if wide <= room { Rect::from_center_size(name_at.center(), vec2(wide, 24.0)) } else { name_at }, &a.name, font, ink);
         }
         at(ui, 12.0);
     }
@@ -586,17 +630,20 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     );
 }
 
-/// A count as the card's picture says it: "1,284".
-fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
+/// Where the spotlight's pictures start along a row `width` wide: the first `big`, the
+/// others `small`, `shown` in all; spread evenly from one end of the row to the other
+/// (one alone, centred).
+fn spotlight_slots(width: f32, big: f32, small: f32, shown: usize) -> Vec<f32> {
+    if shown <= 1 {
+        return vec![((width - big) / 2.0).max(0.0)];
     }
-    out
+    let gap = ((width - big - small * (shown - 1) as f32) / (shown - 1) as f32).max(0.0);
+    (0..shown).map(|i| if i == 0 { 0.0 } else { big + gap + (i - 1) as f32 * (small + gap) }).collect()
+}
+
+/// A count as the card and its picture say it: "1,284" (as the Stats page does).
+fn thousands(n: u64) -> String {
+    crate::catalog::grouped(n)
 }
 
 #[cfg(test)]
@@ -621,5 +668,84 @@ mod tests {
         assert!(Card { span: Span::AllTime, ..Default::default() }.is_empty());
         assert_eq!(Span::Month.label(), "This month (30d)");
         assert_eq!(Span::AllTime.label(), "All-Time");
+    }
+
+    fn pick(name: &str, by: &str) -> Pick {
+        Pick { name: name.into(), by: by.into(), art: None }
+    }
+
+    /// A heavy listener's card with long names: six figures of plays, a streak of 1101.
+    fn long_card(span: Span) -> Card {
+        let artist = "Los Ángeles Azules & Natalia Lafourcade";
+        Card {
+            span,
+            artists: vec![pick(artist, ""), pick("Сергей Прокофьев и Симфонический оркестр", ""), pick("宇多田ヒカル", "")],
+            songs: vec![pick("Nunca Es Suficiente (En Vivo Desde El Auditorio Nacional)", artist), pick("Ünïcødé — a song title far longer than any card has room for", "Ólafur Arnalds & Nils Frahm"), pick("花に亡霊", "ヨルシカ")],
+            album: Some(pick("Ἀγαπητέ — an album with a name of a hundred letters and more, to see how it is cut", "Ελένη Καραΐνδρου")),
+            hours: Some(1874.0),
+            plays: Some(142_819),
+            streak: Some(1101),
+            since: Some(19_500),
+            list: Some(pick("Late night drives — a playlist with an extremely long name that has to be cut", "")),
+        }
+    }
+
+    /// The card at 330 points (as beside the party's list), a friend's and one's own
+    /// with its span and picture under it, and its picture (600): no two texts written
+    /// over each other, and its figures whole: "1,101" days, never "1101 d…".
+    #[test]
+    fn a_stats_card_with_long_counts_and_streaks_writes_nothing_over_anything() {
+        for span in [Span::Month, Span::AllTime] {
+            let card = long_card(span);
+            for own in [false, true] {
+                let texts = crate::poster::guard::drawn_whole(330.0, |ui| {
+                    ui.set_width(330.0);
+                    let who = Who { name: "Nguyễn Thị Minh Anh \u{2661} 東京の夜 and Many More Words", pic: None, own };
+                    show(ui, &who, &Body::Card(&card));
+                    if own {
+                        controls(ui, span, None, false);
+                    }
+                });
+                let over = crate::poster::guard::overlaps(&texts);
+                assert!(over.is_empty(), "{span:?} own {own}: {over:#?}");
+                for whole in ["142,819", "1,101", "Plays", "Day streak"] {
+                    assert!(texts.iter().any(|t| t.text == whole), "{span:?}: {whole} not written whole: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+                }
+                assert!(!texts.iter().any(|t| t.text.contains("Songs") || t.text.contains("songs played") || t.text.contains("days streak")));
+            }
+            let texts = crate::poster::guard::drawn_whole(crate::poster::CARD, |ui| {
+                ui.set_width(crate::poster::CARD);
+                poster(ui, "Nguyễn Thị Minh Anh \u{2661} 東京の夜 and Many More Words", None, &card);
+            });
+            let over = crate::poster::guard::overlaps(&texts);
+            assert!(over.is_empty(), "{span:?} picture: {over:#?}");
+        }
+    }
+
+    /// One's own empty card speaks to them, never of "they": a friend's says "they".
+    #[test]
+    fn an_empty_card_of_ones_own_is_said_to_them() {
+        for span in [Span::Month, Span::AllTime] {
+            assert!(!empty_note(span, true).contains("they"), "{span:?}");
+            assert!(empty_note(span, false).contains("they"));
+            let texts = crate::poster::guard::drawn_whole(330.0, |ui| {
+                ui.set_width(330.0);
+                show(ui, &Who { name: "Kay", pic: None, own: true }, &Body::Card(&Card { span, ..Default::default() }));
+            });
+            assert!(texts.iter().all(|t| !t.text.contains("they share")), "{:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+        }
+        assert_eq!(streak_said(12), "12-day streak");
+        assert_eq!(streak_said(1101), "1,101-day streak");
+    }
+
+    /// The picture's spotlight spreads its three over the whole row (128 points were
+    /// left empty at its right), one alone in the middle.
+    #[test]
+    fn the_pictures_spotlight_is_spread_over_its_row() {
+        let slots = spotlight_slots(536.0, 168.0, 120.0, 3);
+        assert_eq!(slots[0], 0.0);
+        assert!((slots[2] + 120.0 - 536.0).abs() < 0.01, "{slots:?}");
+        assert!(((slots[1] - 168.0) - (slots[2] - slots[1] - 120.0)).abs() < 0.01, "even gaps: {slots:?}");
+        assert!((spotlight_slots(536.0, 168.0, 120.0, 1)[0] - 184.0).abs() < 0.01);
     }
 }
