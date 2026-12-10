@@ -1776,6 +1776,13 @@ pub fn warms_ahead(mode: u8, online: bool, came_up: bool) -> bool {
     online && came_up && !matches!(mode, 3 | 4)
 }
 
+/// Whether a Dig's page ends in its button to go on ("Keep digging"): one that goes on
+/// (`endless`), done loading, with songs to go on from (`songs`). An empty one has its
+/// own "Dig again" where its songs would be (`nothing_dug`), and no second one under it.
+pub fn keeps_digging(label: &str, loading: bool, endless: bool, songs: usize) -> bool {
+    label == "dig" && !loading && endless && songs > 0
+}
+
 /// A number that is another one every time it is asked for.
 pub(crate) fn chance() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2688,6 +2695,19 @@ pub(crate) mod counts {
         // (A Dig through Discogs names a record as its album, no crate.)
         let record = Track { uri: "discogs:1:1".into(), name: "A".into(), artists: "B".into(), album: "Highlife Hits".into(), ..Default::default() };
         assert_eq!(wanted_of(&highlife, vec![record]).len(), 1);
+    }
+
+    /// An empty Dig has one button to dig again, where its songs would be: not a second
+    /// "Dig again" under it, where a Dig with songs has "Keep digging".
+    #[test]
+    fn an_empty_dig_has_one_button_to_dig_again() {
+        assert!(nothing_dug("dig", 1, true).is_some_and(|(_, _, again)| again == Some("Dig again")));
+        assert!(!keeps_digging("dig", false, true, 0));
+        assert!(keeps_digging("dig", false, true, 12));
+        // (As before: not while it loads, not for the saved songs, not on another page.)
+        assert!(!keeps_digging("dig", true, true, 12) && !keeps_digging("dig", false, false, 12) && !keeps_digging("crate", false, true, 12));
+        let views = include_str!("views.rs");
+        assert_eq!(views.matches("\"Dig again\"").count(), 0, "the one Dig again is `nothing_dug`'s");
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

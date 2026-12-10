@@ -2760,7 +2760,7 @@ impl App {
                 }
                 ui.add_space(22.0);
             }
-            if self.page.label == "dig" && !self.loading && crate::dig::endless() {
+            if crate::dig::keeps_digging(self.page.label, self.loading, crate::dig::endless(), self.page.tracks.len()) {
                 // The dig goes on: by itself once the song playing is among its last
                 // three, and when asked to.
                 let near_end = playing_uri.as_ref().is_some_and(|uri| self.page.tracks.iter().rev().take(3).any(|t| t.uri == *uri));
@@ -2771,7 +2771,7 @@ impl App {
                             ui.label(RichText::new("Digging further…").color(p.dim));
                             false
                         } else {
-                            ui.button(if self.page.tracks.is_empty() { "Dig again" } else { "Keep digging" }).clicked()
+                            ui.button("Keep digging").clicked()
                         }
                     })
                     .inner;
