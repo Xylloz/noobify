@@ -6,6 +6,7 @@ use crate::player::Repeat;
 use crate::theme::{self, icons, pal};
 use crate::keys::{self, Act as Hot};
 use crate::pinned::{Pin, Shelf, Spot};
+use crate::entity_menu::{EntityRef, Site, Surface};
 use crate::songs::Place;
 use crate::{App, ArtistRef, Edit, Kind, NameDialog, Nav, config, liked_card, nav_for};
 use eframe::egui::{
@@ -150,6 +151,8 @@ struct RowInfo<'a> {
     drag: Option<&'a std::cell::Cell<Option<usize>>>,
     /// An album's own page: no Album column (every row would name the page's album).
     one_album: bool,
+    /// The page the rows are on (see `Surface::of_page`).
+    surface: Surface,
 }
 
 /// Whether a list's songs can be dragged into a new order: a playlist made here,
@@ -1660,12 +1663,9 @@ impl App {
                 // (Its only line is its radio: nothing liked yet, no menu.)
                 let menu = crate::cards::menu(Kind::Liked, &crate::cards::Place { bare: crate::radio_bare(Kind::Liked, &liked_card(), demo, no_spotify), ..Default::default() });
                 if !menu.is_empty() {
-                    liked.context_menu(|ui| {
-                        for a in menu {
-                            if crate::cards::item(ui, a).clicked() {
-                                open = crate::list_radio(Kind::Liked, &liked_card(), None).map(Nav::Radio);
-                                ui.close();
-                            }
+                    crate::entity_menu::context(&liked, |ui| {
+                        if crate::cards::pick(ui, &menu).is_some() {
+                            open = crate::list_radio(Kind::Liked, &liked_card(), None).map(Nav::Radio);
                         }
                     });
                 }
@@ -1695,19 +1695,18 @@ impl App {
                 if row.hovered() && matches!(kind, Kind::Album | Kind::Artist) {
                     warm = Some(nav_for(kind, c));
                 }
-                row.context_menu(|ui| {
-                    // A playlist made here can be renamed and given a cover from here too;
-                    // one made here is deleted, one of Spotify's only leaves this list.
+                crate::entity_menu::context(&row, |ui| {
+                    // A playlist can be renamed and given a cover from here too (one of
+                    // Spotify's as well: its name and cover here are noobify's own, as on
+                    // its page); one made here is deleted, one of Spotify's only leaves
+                    // this list.
                     use crate::cards::CardAction as Do;
-                    let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned), bare: crate::radio_bare(kind, c, demo, no_spotify) };
+                    let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned), bare: crate::radio_bare(kind, c, demo, no_spotify), list: kind == Kind::Playlist };
                     // (An artist, channel or profile followed here and not on Spotify
                     // is no longer followed: its line says that, not what hiding does.
                     // By any of their accounts: see `followed_here_only`.)
                     let here_only = kind == Kind::Artist && followed_here_only(crate::library::follows(&c.id), &crate::kinship::pages_of(&c.id), spotify_follows);
-                    for a in crate::cards::menu_here(kind, &place, here_only) {
-                        if !crate::cards::item(ui, a).clicked() {
-                            continue;
-                        }
+                    if let Some(a) = crate::cards::pick(ui, &crate::cards::menu_here(kind, &place, here_only)) {
                         match a {
                             Do::Radio(_) => open = crate::list_radio(kind, c, None).map(Nav::Radio),
                             Do::Rename => rename = Some(c.clone()),
@@ -1715,7 +1714,6 @@ impl App {
                             Do::Pin | Do::Unpin => pin = Some((key.clone(), !is_pinned)),
                             Do::Delete | Do::RemoveFromLibrary | Do::Unfollow => hide = Some(c.clone()),
                         }
-                        ui.close();
                     }
                 });
             }
@@ -2401,55 +2399,61 @@ impl App {
                             let kin_menu = !self.page.kin.is_empty() || !apart.is_empty();
                             if list.is_some() || pin.is_some() || radio.is_some() || kin_menu {
                                 let more = round_more(ui, "page-more", "More: radio, rename, cover, pin");
+                                // Its lines are its row's in the library, by the same
+                                // words and in the same order (see `cards::page_menu`).
+                                use crate::cards::CardAction as Do;
+                                let kind = match (&list, &radio, &pin) {
+                                    (Some(_), _, _) => Kind::Playlist,
+                                    (None, Some((kind, _)), _) => *kind,
+                                    (None, None, Some(pin)) => match pin.kind {
+                                        Shelf::Album => Kind::Album,
+                                        Shelf::Artist => Kind::Artist,
+                                        Shelf::Playlist => Kind::YtList,
+                                    },
+                                    (None, None, None) => Kind::Artist,
+                                };
+                                let pinned = pin.as_ref().map(|pin| crate::pinned::all().contains(pin));
+                                let place = crate::cards::Place { own: list.as_deref().is_some_and(crate::library::is_own), pinned, bare: radio.is_none(), list: list.is_some() };
+                                let lines = crate::cards::page_menu(kind, &place, list.is_some());
                                 egui::Popup::menu(&more).gap(6.0).frame(popover_frame()).show(|ui| {
-                                    if let Some((kind, card)) = &radio {
-                                        let of = crate::cards::RadioOf::of(*kind).unwrap_or(crate::cards::RadioOf::Playlist);
-                                        if crate::cards::item(ui, crate::cards::CardAction::Radio(of)).clicked() {
-                                            // Found around the songs as the page has them, once
-                                            // all are in: else fetched whole as it opens.
-                                            if !self.loading {
-                                                crate::radio::keep_list(card, self.page.tracks.clone());
-                                            }
-                                            act = Some(Act::Open(Nav::Radio(card.clone())));
-                                            ui.close();
-                                        }
-                                        if list.is_some() || pin.is_some() {
+                                    for (i, a) in lines.iter().enumerate() {
+                                        // (Its radio set apart from the rest, as it was.)
+                                        if i > 0 && matches!(lines[i - 1], Do::Radio(_)) {
                                             ui.separator();
                                         }
-                                    }
-                                    if let Some(id) = &list {
-                                        if ui.button("Rename playlist").clicked() {
-                                            act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new(), mix: None, just_opened: true }));
-                                            ui.close();
-                                        }
-                                        if ui.button("Change cover…").clicked() {
-                                            act = Some(Act::Edit(Edit::Cover(id.clone(), true)));
-                                            ui.close();
-                                        }
-                                        // One of its own songs' covers: kept as a copy, so it stays
-                                        // when the song is taken out.
-                                        if crate::library::is_own(id) && has_songs {
-                                            if let Some(Some(t)) = ui.menu_button("Use a song's cover\u{2026}", |ui| song_cover_choices(ui, &self.page.tracks)).inner {
-                                                act = Some(Act::Edit(Edit::SongCover(id.clone(), t)));
+                                        if let Some(a) = crate::cards::pick(ui, std::slice::from_ref(a)) {
+                                            match (a, &list, &pin) {
+                                                (Do::Radio(_), _, _) => {
+                                                    if let Some((_, card)) = &radio {
+                                                        // Found around the songs as the page has them, once
+                                                        // all are in: else fetched whole as it opens.
+                                                        if !self.loading {
+                                                            crate::radio::keep_list(card, self.page.tracks.clone());
+                                                        }
+                                                        act = Some(Act::Open(Nav::Radio(card.clone())));
+                                                    }
+                                                }
+                                                (Do::Rename, Some(id), _) => act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new(), mix: None, just_opened: true })),
+                                                (Do::ChangeCover, Some(id), _) => act = Some(Act::Edit(Edit::Cover(id.clone(), true))),
+                                                (Do::Pin | Do::Unpin, _, Some(pin)) => crate::pinned::set(pin, a == Do::Pin),
+                                                (Do::Delete | Do::RemoveFromLibrary | Do::Unfollow, Some(id), _) => act = Some(Act::Edit(Edit::Delete(id.clone()))),
+                                                _ => {}
                                             }
                                         }
-                                        if crate::library::has_cover(id) && ui.button(if crate::library::is_own(id) { "Use the first song's cover" } else { "Use Spotify's cover" }).clicked() {
-                                            act = Some(Act::Edit(Edit::Cover(id.clone(), false)));
-                                            ui.close();
-                                        }
-                                    }
-                                    if let Some(pin) = &pin {
-                                        let on = crate::pinned::all().contains(pin);
-                                        if ui.button(if on { "Unpin from your library" } else { "Pin in your library" }).clicked() {
-                                            crate::pinned::set(pin, !on);
-                                            ui.close();
-                                        }
-                                    }
-                                    if let Some(id) = &list {
-                                        let gone = if crate::library::is_own(id) { danger_button(ui, "Delete playlist") } else { ui.button("Remove from your library") };
-                                        if gone.clicked() {
-                                            act = Some(Act::Edit(Edit::Delete(id.clone())));
-                                            ui.close();
+                                        // After its cover, what only its page offers: one
+                                        // of its own songs' covers (kept as a copy, so it
+                                        // stays when the song is taken out), or the cover
+                                        // it had.
+                                        if let (Do::ChangeCover, Some(id)) = (a, &list) {
+                                            if crate::library::is_own(id) && has_songs {
+                                                if let Some(Some(t)) = ui.menu_button("Use a song's cover\u{2026}", |ui| song_cover_choices(ui, &self.page.tracks)).inner {
+                                                    act = Some(Act::Edit(Edit::SongCover(id.clone(), t)));
+                                                }
+                                            }
+                                            if crate::library::has_cover(id) && ui.button(if crate::library::is_own(id) { "Use the first song's cover" } else { "Use Spotify's cover" }).clicked() {
+                                                act = Some(Act::Edit(Edit::Cover(id.clone(), false)));
+                                                ui.close();
+                                            }
                                         }
                                     }
                                     if kin_menu {
@@ -2771,7 +2775,7 @@ impl App {
                 let kept = self.nav.as_ref().and_then(crate::page_key).is_some_and(|k| config::load().kept_pages.contains(&k));
                 // (An album's page, Spotify's or the catalogue's: its songs are all its own.)
                 let one_album = matches!(self.nav, Some(Nav::Album(_))) || self.page.label == "album";
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag), one_album };
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag), one_album, surface: Surface::of_page(app.page.label, matches!(app.nav, Some(Nav::Liked)), is_home) };
                 // A playlist played as a mix shows its seams (see `transitions`).
                 let mut mix = mix_on.as_ref().map(|(list, m)| MixRows::new(ui, list, m, &self.page.tracks, rows, self.player.as_ref()));
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, mix.as_mut());
@@ -2911,6 +2915,8 @@ impl App {
                 ui.add_space(22.0);
             }
             let crates_page = self.page.label == "crates";
+            // (The surface the page's cards are on: see `Surface::of_page`.)
+            let surface = Surface::of_page(self.page.label, matches!(self.nav, Some(Nav::Liked)), is_home);
             let passed = if is_home || crates_page { crate::dig::passed() } else { Vec::new() };
             // Home's rows still to load, and crates' covers still to find, that are within
             // a screen of the view (see `want_row` and `want_covers`).
@@ -2926,7 +2932,7 @@ impl App {
                         shown = without_passed(s, &passed);
                         &shown
                     };
-                    if let Some(a) = song_shelf(ui, s, false, s.row == crate::HOME_ROW_REPEAT, &|u: &str| self.is_liked(u), &self.playlists) {
+                    if let Some(a) = song_shelf(ui, surface, s, false, s.row == crate::HOME_ROW_REPEAT, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
                     continue;
@@ -3006,15 +3012,32 @@ impl App {
                         let own = kind == Kind::Liked || kind == Kind::Playlist && s.kind != Kind::Playlist;
                         // (On the crates' own tabs, a crate can be turned down too.)
                         let pass = (is_home || crates_page && crate_name.is_some()) && s.kind != Kind::Liked && !own && kind != Kind::Radio;
+                        // A song's card (Home's shelves, an artist's Videos and On
+                        // SoundCloud, a crate's Long sets) is a song: it has the song's
+                        // whole menu, and where its card could be turned down (Home),
+                        // its artist can be too.
+                        if let Some(t) = crate::entity_menu::song_of_card(kind, c) {
+                            let liked = self.is_liked(&t.uri);
+                            let spot = Site::on(surface);
+                            crate::entity_menu::context(&resp, |ui| {
+                                entity_menu(ui, &spot, EntityRef::Card(kind, c), liked, &self.playlists, &mut act);
+                                use crate::songs::{SongAction::NotInterested, item_for};
+                                if pass && !c.sub.is_empty() {
+                                    ui.separator();
+                                    if item_for(ui, NotInterested, &format!("Not interested in {}", c.sub), "Stops suggesting anything from them").clicked() {
+                                        act = Some(Act::Pass(vec![(1, c.sub.clone(), c.sub.clone())]));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            continue;
+                        }
                         if c.id.starts_with("crates:") || (radio.is_empty() && !pass && crate_name.is_none()) {
                             continue;
                         }
-                        resp.context_menu(|ui| {
-                            for a in &radio {
-                                if crate::cards::item(ui, *a).clicked() {
-                                    act = crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
-                                    ui.close();
-                                }
+                        crate::entity_menu::context(&resp, |ui| {
+                            if crate::cards::pick(ui, &radio).is_some() {
+                                act = crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
                             }
                             if let Some(name) = crate_name {
                                 if !radio.is_empty() {
@@ -5575,7 +5598,7 @@ impl App {
             if pic.clicked() {
                 player.toggle();
             }
-            pic.context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
+            crate::entity_menu::context(&pic, |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
             // Full screen: a button in the corner, there only while the pointer is on the
             // picture; a double-click does the same.
             // (`--video-strip` shows them without the pointer, for a look at them.)
@@ -5600,14 +5623,13 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album);
-            ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
+            crate::entity_menu::context(&ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()), |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
         }
         let centred = !has_words;
         let layout = if centred { Layout::top_down(Align::Center) } else { Layout::top_down(Align::Min) };
         let mut words_ui = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(layout));
-        words_ui
-            .add(Label::new(RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold())).truncate().sense(Sense::click()))
-            .context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
+        let title = words_ui.add(Label::new(RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold())).truncate().sense(Sense::click()));
+        crate::entity_menu::context(&title, |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
         if let Some(act) = song_pick.take() {
             self.song_act(&ctx, act);
         }
@@ -6245,7 +6267,7 @@ impl App {
                 let mut song_pick = None;
                 let cover_resp = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
                 to_page = cover_resp.clicked();
-                cover_resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
+                crate::entity_menu::context(&cover_resp, |ui| entity_menu(ui, &Site::on(Surface::MiniPlayer), EntityRef::Track(t), liked, &self.playlists, &mut song_pick));
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(name_w);
@@ -6263,7 +6285,7 @@ impl App {
                     }
                     let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
                     to_page |= title.clicked();
-                    title.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
+                    crate::entity_menu::context(&title, |ui| entity_menu(ui, &Site::on(Surface::MiniPlayer), EntityRef::Track(t), liked, &self.playlists, &mut song_pick));
                     // A song taking long to start says so, and why, until it starts or is
                     // given up on (see `player::Cmd::Overdue`).
                     let text = match (&error, &slow) {
@@ -7018,15 +7040,15 @@ impl App {
                                 }
                             }
                             Row::Song(t) => {
-                                let (liked, place) = (self.is_liked(&t.uri), Place { recent: true, ..Default::default() });
+                                let (liked, place) = (self.is_liked(&t.uri), Site::recent());
                                 let playlists = &self.playlists;
                                 let did = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick))
+                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], &mut |ui| entity_menu(ui, &place, EntityRef::Track(t), liked, playlists, &mut pick))
                                 }).inner;
                                 if did.play {
                                     play = Some((*t).clone());
                                 }
-                                if let Some(a) = did.act(t, liked, &place) {
+                                if let Some(a) = did.act(t, liked, &place.place()) {
                                     pick = Some(a);
                                 }
                             }
@@ -7094,7 +7116,7 @@ impl App {
         let liked = self.is_liked(&cur.uri);
         let hot = ui.rect_contains_pointer(row) || row_resp.context_menu_opened() || crate::songs::more_open(ui, "queue-now");
         let [more, heart] = now_row_spots(row);
-        crate::songs::more(ui, more, "queue-now", hot, |ui| song_menu(ui, &cur, liked, &Place::default(), &self.playlists, &mut pick));
+        crate::songs::more(ui, more, "queue-now", hot, |ui| entity_menu(ui, &Site::on(Surface::Queue), EntityRef::Track(&cur), liked, &self.playlists, &mut pick));
         match crate::songs::heart(ui, heart, "queue-now", liked, hot, 13.0, None) {
             Some(crate::songs::HeartDo::Toggle) => pick = Some(Act::Like(cur.clone(), !liked)),
             Some(crate::songs::HeartDo::SaveTo) => pick = Some(Act::SaveTo(cur.clone(), heart)),
@@ -7106,7 +7128,7 @@ impl App {
         if row_resp.clicked() && !matches!(self.nav, Some(Nav::NowPlaying)) {
             self.open(&ui.ctx().clone(), Nav::NowPlaying);
         }
-        row_resp.context_menu(|ui| song_menu(ui, &cur, liked, &Place::default(), &self.playlists, &mut pick));
+        crate::entity_menu::context(&row_resp, |ui| entity_menu(ui, &Site::on(Surface::Queue), EntityRef::Track(&cur), liked, &self.playlists, &mut pick));
         if let Some(act) = pick.take() {
             self.song_act(&ui.ctx().clone(), act);
         }
@@ -7161,10 +7183,10 @@ impl App {
                 for i in rows {
                     let (t, by) = &room[i];
                     let liked = self.is_liked(&t.uri);
-                    let place = Place { queued: steer.then_some(i), party: true, ..Default::default() };
+                    let place = if steer { Site::queued(i, true) } else { Site::on(Surface::Queue) };
                     let picked = party.as_ref().map(|party| picker(by, party));
-                    let did = song_row_picked(ui, t, liked, quick, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick), picked.as_ref());
-                    if let Some(a) = did.act(t, liked, &place) {
+                    let did = song_row_picked(ui, t, liked, quick, &mut |ui| entity_menu(ui, &place, EntityRef::Track(t), liked, playlists, &mut pick), picked.as_ref());
+                    if let Some(a) = did.act(t, liked, &place.place()) {
                         pick = Some(a);
                     }
                     if did.play {
@@ -7240,16 +7262,16 @@ impl App {
                 let slot = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 50.0));
                 let grip = ui.interact(slot, ui.scope_id().with(("queue-grip", r)), Sense::click_and_drag());
                 let liked = liked_of(&t.uri);
-                let place = Place { queued: Some(i), ..Default::default() };
+                let place = Site::queued(i, false);
                 let picked = party.as_ref().map(|party| picker(&crate::along::added_by(&t.uri), party));
-                let did = song_row_picked(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick), picked.as_ref());
+                let did = song_row_picked(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| entity_menu(ui, &place, EntityRef::Track(&t), liked, playlists, &mut pick), picked.as_ref());
                 let row = did.resp.clone();
                 rects.push((r, row.rect));
                 if suggested {
                     // (`song_row`'s cover.)
                     suggested_mark(ui, Rect::from_min_size(row.rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0)));
                 }
-                if let Some(a) = did.act(&t, liked, &place) {
+                if let Some(a) = did.act(&t, liked, &place.place()) {
                     pick = Some(a);
                 }
                 if grip.drag_started() {
@@ -7384,16 +7406,16 @@ impl App {
                 }
                 let t = fresh[i];
                 let liked = self.is_liked(&t.uri);
-                let place = Place::default();
+                let place = Site::on(Surface::ForYou);
                 let playlists = &self.playlists;
                 // (Not interested only where the song's menu has it: not on a liked song,
                 // nor a file of this PC's.)
                 let quick: &[crate::songs::SongAction] = if for_you_passes(liked, crate::local::is_local(&t.uri)) { &[crate::songs::SongAction::NotInterested] } else { &[] };
-                let did = song_row(ui, t, liked, quick, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
+                let did = song_row(ui, t, liked, quick, &mut |ui| entity_menu(ui, &place, EntityRef::Track(t), liked, playlists, &mut pick));
                 if did.play {
                     play = Some(i);
                 }
-                if let Some(a) = did.act(t, liked, &place) {
+                if let Some(a) = did.act(t, liked, &place.place()) {
                     pick = Some(a);
                 }
             }
@@ -7428,7 +7450,7 @@ impl App {
 /// Whether a song For You offers has Not interested a click away on its row: as its
 /// menu does (see `songs::actions`), not a liked song, nor a file of this PC's.
 fn for_you_passes(liked: bool, local: bool) -> bool {
-    !liked && !local
+    crate::entity_menu::quick_allowed(crate::songs::SongAction::NotInterested, liked, local)
 }
 
 /// Which of Recent's sections a song played at `at` is in.
@@ -9838,6 +9860,10 @@ fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::S
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
     let rect = snap(ui, rect);
     let id = resp.id;
+    // Whatever the list asks for, a row's own button is only what the song's menu has
+    // (see `entity_menu::quick_allowed`): no Not interested on a liked song or a file.
+    let local = crate::local::is_local(&t.uri);
+    let quick: Vec<crate::songs::SongAction> = quick.iter().copied().filter(|a| crate::entity_menu::quick_allowed(*a, liked, local)).collect();
     let hot = ui.rect_contains_pointer(rect) || crate::songs::more_open(ui, id) || resp.context_menu_opened();
     if hot {
         ui.painter().rect_filled(rect, 4.0, p.hover);
@@ -9874,7 +9900,7 @@ fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::S
         bottom.max.x = pill.left() - 6.0;
     }
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
-    resp.context_menu(|ui| menu(ui));
+    crate::entity_menu::context(&resp, |ui| menu(ui));
     RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, resp }
 }
 
@@ -10073,7 +10099,7 @@ impl crate::App {
                     if let Some(a) = self.shelf_cards(ui, &cards[..cards.len().min(fit)], card_w) {
                         act = Some(a);
                     }
-                    if let Some(a) = song_tiles(ui, &songs[..songs.len().min(fit)], card_w, true, &|u: &str| self.is_liked(u), &self.playlists) {
+                    if let Some(a) = song_tiles(ui, Surface::Search, &songs[..songs.len().min(fit)], card_w, true, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
                     ui.add_space(24.0);
@@ -10114,7 +10140,7 @@ impl crate::App {
                 if !songs.is_empty() {
                     ui.label(RichText::new("Songs").size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
-                    if let Some(a) = song_tiles(ui, &songs, card_w, true, &|u: &str| self.is_liked(u), &self.playlists) {
+                    if let Some(a) = song_tiles(ui, Surface::Search, &songs, card_w, true, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
                 }
@@ -10144,13 +10170,14 @@ impl crate::App {
                     act = Some(Act::Warm(nav_for(*kind, c)));
                 }
                 let radio = crate::cards::menu(*kind, &crate::cards::Place { bare: self.radio_bare(*kind, c), ..Default::default() });
-                if !radio.is_empty() {
-                    resp.context_menu(|ui| {
-                        for a in &radio {
-                            if crate::cards::item(ui, *a).clicked() {
-                                act = crate::list_radio(*kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
-                                ui.close();
-                            }
+                // A song's card has the song's menu (a search's Videos and the like).
+                if crate::entity_menu::song_of_card(*kind, c).is_some() {
+                    let liked = crate::entity_menu::song_of_card(*kind, c).is_some_and(|t| self.is_liked(&t.uri));
+                    crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Card(*kind, c), liked, &self.playlists, &mut act));
+                } else if !radio.is_empty() {
+                    crate::entity_menu::context(&resp, |ui| {
+                        if crate::cards::pick(ui, &radio).is_some() {
+                            act = crate::list_radio(*kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
                         }
                     });
                 }
@@ -10293,16 +10320,13 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool, is_liked: &dy
     }
     // A song has its menu, as every song's row has it (see `top_song_rows` beside it).
     if let Some(t) = &h.track {
-        resp.context_menu(|ui| song_menu(ui, t, is_liked(&t.uri), &Place::default(), playlists, &mut act));
+        crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Track(t), is_liked(&t.uri), playlists, &mut act));
     } else {
         let radio = crate::cards::menu(h.kind, &crate::cards::Place { bare, ..Default::default() });
         if !radio.is_empty() {
-            resp.context_menu(|ui| {
-                for a in &radio {
-                    if crate::cards::item(ui, *a).clicked() {
-                        act = crate::list_radio(h.kind, &h.card, None).map(|r| Act::Open(Nav::Radio(r)));
-                        ui.close();
-                    }
+            crate::entity_menu::context(&resp, |ui| {
+                if crate::cards::pick(ui, &radio).is_some() {
+                    act = crate::list_radio(h.kind, &h.card, None).map(|r| Act::Open(Nav::Radio(r)));
                 }
             });
         }
@@ -10390,7 +10414,7 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         let liked = is_liked(&t.uri);
         let heart = l.heart;
         let hearted = crate::songs::heart(ui, heart, ("top-song", &t.uri), liked, hot, 13.0, None);
-        crate::songs::more(ui, l.more, ("top-song", &t.uri), hot, |ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
+        crate::songs::more(ui, l.more, ("top-song", &t.uri), hot, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Track(t), liked, playlists, &mut act));
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         match hearted {
             Some(crate::songs::HeartDo::Toggle) => act = Some(Act::Like(t.clone(), !liked)),
@@ -10398,7 +10422,7 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
             None if resp.clicked() => act = Some(Act::PlaySongs(vec![t.clone()], 0)),
             None => {}
         }
-        resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
+        crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Track(t), liked, playlists, &mut act));
     }
     act
 }
@@ -10591,7 +10615,7 @@ fn a_top_songs_artist_is_a_link_and_the_rest_of_its_row_plays_it() {
 /// Songs as cards, a row (or rows) of them, each saying where it is from. A click plays
 /// it: alone (`single`, a search's: what comes next is songs like it), else the row from it.
 /// A right-click opens the song's menu, as on its row.
-fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
+fn song_tiles(ui: &mut Ui, surface: Surface, songs: &[Track], card_w: f32, single: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
     if songs.is_empty() {
         return None;
     }
@@ -10611,7 +10635,7 @@ fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool, is_liked:
                 _ => {}
             }
             let liked = is_liked(&t.uri);
-            resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
+            crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(surface), EntityRef::Track(t), liked, playlists, &mut act));
         }
     });
     ui.add_space(6.0);
@@ -10626,7 +10650,7 @@ fn without_passed(s: &crate::Section, passed: &[(u8, String, String)]) -> crate:
 
 /// A row of songs on Home (`Section::tracks`), one line of tiles; "On repeat" (`pills`)
 /// with its stretches to pick from and where its songs are from under its title.
-fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
+fn song_shelf(ui: &mut Ui, surface: Surface, s: &crate::Section, single: bool, pills: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
     let p = pal();
     let mut act = None;
     ui.horizontal(|ui| {
@@ -10659,7 +10683,7 @@ fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool, is_lik
     let width = ui.available_width();
     let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
     let card_w = ((width - (fit - 1) as f32 * CARD_GAP) / fit as f32).floor();
-    if let Some(a) = song_tiles(ui, &s.tracks[..s.tracks.len().min(fit)], card_w, single, is_liked, playlists) {
+    if let Some(a) = song_tiles(ui, surface, &s.tracks[..s.tracks.len().min(fit)], card_w, single, is_liked, playlists) {
         act = Some(a);
     }
     ui.add_space(18.0);
@@ -10866,7 +10890,7 @@ fn a_cut_titles_menu_and_full_name_both_fit_at_the_bottom() {
         let mut out = ctx.run_ui(input, |ui| {
             let resp = ui.interact(title, egui::Id::NULL.with("title"), Sense::click());
             full_soon(ui, &resp, true, "A song title far too long for the bar");
-            menu = resp.context_menu(|ui| (0..10).for_each(|i| drop(ui.button(format!("Item {i}"))))).map(|m| m.response.rect);
+            menu = crate::entity_menu::context(&resp, |ui| (0..10).for_each(|i| drop(ui.button(format!("Item {i}"))))).map(|m| m.response.rect);
             id = resp.id;
         });
         out.textures_delta.clear();
@@ -12416,7 +12440,7 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
         let button = ctl_at(ui, more, &format!("member-more-{}", m.id), crate::songs::MORE, 13.0, p.dim, "Their listening stats, or remove them from the party");
         right_popover(&button).show(menu);
     }
-    resp.context_menu(menu);
+    crate::entity_menu::context(&resp, menu);
     let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
     let pic = ui.interact(mark, ui.scope_id().with(("member-face", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     if pic.clicked() {
@@ -13572,7 +13596,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         // On songs picked for the listener (Dig, a radio, a crate), Not interested a click
         // away beside the heart, as For You's rows have it.
-        if info.picked && hot && !liked && !crate::local::is_local(&t.uri) {
+        if info.picked && hot && crate::entity_menu::quick_allowed(crate::songs::SongAction::NotInterested, liked, crate::local::is_local(&t.uri)) {
             let pass = heart.translate(vec2(-26.0, 0.0));
             if crate::songs::quick(ui, pass, ("row-pass", index), crate::songs::SongAction::NotInterested).clicked() {
                 *act = song_do(crate::songs::SongAction::NotInterested, t, &Place::default());
@@ -13606,13 +13630,13 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         let length = if t.duration_ms == 0 { "–".to_owned() } else { time(t.duration_ms) };
         mono_in(ui, cell(rect, 5), &length, 12.0, p.dim);
-        let place = Place { playlist: info.playlist_id, ..Default::default() };
+        let spot = Site::in_playlist(info.surface, info.playlist_id);
         let more = Rect::from_center_size(pos2(cell(rect, 6).center().x - 4.0, rect.center().y), vec2(26.0, 26.0));
-        crate::songs::more(ui, more, ("row", index), hot, |ui| song_menu(ui, t, liked, &place, info.playlists, act));
+        crate::songs::more(ui, more, ("row", index), hot, |ui| entity_menu(ui, &spot, EntityRef::Track(t), liked, info.playlists, act));
         if resp.double_clicked() {
             *act = Some(Act::Play(index));
         }
-        resp.context_menu(|ui| song_menu(ui, t, liked, &place, info.playlists, act));
+        crate::entity_menu::context(&resp, |ui| entity_menu(ui, &spot, EntityRef::Track(t), liked, info.playlists, act));
     }
     // A song being dragged: where it would land is marked by a line, and let go
     // there it is moved. (Asked of the pointer, not the row: the row may have been
@@ -13679,6 +13703,34 @@ fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &
     if let Some(take_out) = take_out.filter(|_| hot) {
         if ctl_at(ui, out, &format!("out{index}"), crate::songs::SongAction::RemoveFromPlaylist.icon(), 13.0, p.dim, "Take it out of this list").clicked() {
             *act = Some(take_out);
+        }
+    }
+}
+
+/// The menu of a song or a card at `spot`, on a right-click or its ⋯: the one way to a
+/// song's menu from any surface (see `entity_menu`). A card's lines are picked with
+/// `card_menu`, whose pick each place carries out its own way; here a card that is a
+/// song (`entity_menu::song_of_card`) has the song's.
+fn entity_menu(ui: &mut Ui, spot: &Site, entity: EntityRef, liked: bool, playlists: &[Card], act: &mut Option<Act>) {
+    match entity {
+        EntityRef::Track(t) => song_menu(ui, t, liked, &spot.place(), playlists, act),
+        EntityRef::Card(kind, c) => {
+            if let Some(t) = crate::entity_menu::song_of_card(kind, c) {
+                let mut picked = None;
+                song_menu(ui, &t, liked, &spot.place(), playlists, &mut picked);
+                // Turned down from its card: the card goes too, by its own id (see
+                // `dig::card_passes`), with the song by its artist and title.
+                if let Some(Act::Pass(passes)) = &mut picked {
+                    for pass in crate::dig::card_passes(c) {
+                        if !passes.contains(&pass) {
+                            passes.push(pass);
+                        }
+                    }
+                }
+                if picked.is_some() {
+                    *act = picked;
+                }
+            }
         }
     }
 }
@@ -15282,7 +15334,7 @@ mod playlist_header_tests {
             let (mut moved, mut picked_up) = (None, false);
             for events in frames {
                 let liked = |_: &str| false;
-                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held), one_album: false };
+                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held), one_album: false, surface: Surface::Playlist };
                 let mut act = None;
                 let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), ..Default::default() }, |ui| {
                     track_rows(ui, &tracks, &shown, None, false, false, &info, &mut act, None);

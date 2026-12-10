@@ -256,7 +256,7 @@ pub fn button(ui: &Ui, rect: egui::Rect, mini: bool) {
     if resp.clicked() {
         set(!pin);
     }
-    resp.context_menu(|ui| {
+    crate::entity_menu::context(&resp, |ui| {
         let (mut top, mut lock) = (top, lock);
         ui.label(egui::RichText::new("When pinned").size(11.5).color(p.dim));
         // (One of them stays on, or pinning would do nothing.)

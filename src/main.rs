@@ -9,6 +9,7 @@ mod config;
 mod vibe;
 mod discord;
 mod discord_link;
+mod entity_menu;
 mod along;
 mod attention;
 mod autoplay;
@@ -67,6 +68,8 @@ mod scale;
 mod speed;
 mod search;
 mod versions;
+#[cfg(test)]
+mod parity_matrix_tests;
 mod pinned;
 mod lists;
 mod saveto;

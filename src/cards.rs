@@ -97,13 +97,16 @@ pub struct Place {
     /// Known to hold no song a radio could start from (see `App::radio_bare`): no
     /// radio is offered, as a song's menu leaves out what doesn't apply.
     pub bare: bool,
+    /// A playlist of the library's, whoever made it: one of Spotify's too is given a
+    /// name and a cover of noobify's own (Spotify's are as they were).
+    pub list: bool,
 }
 
 /// A card's menu, in its one order: its radio, then what makes it one's own (its
 /// name, its cover), then its place in the library.
 pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
     let mut out: Vec<CardAction> = RadioOf::of(kind).filter(|_| !place.bare).map(Radio).into_iter().collect();
-    if place.own {
+    if place.own || place.list {
         out.extend([Rename, ChangeCover]);
     }
     if let Some(pinned) = place.pinned {
@@ -123,6 +126,31 @@ pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
 /// Spotify and that it comes back from the account menu, neither of which is so.
 pub fn menu_here(kind: Kind, place: &Place, here_only: bool) -> Vec<CardAction> {
     menu(kind, place).into_iter().map(|a| if here_only && a == RemoveFromLibrary { Unfollow } else { a }).collect()
+}
+
+/// A list page's ⋯ menu: the lines its row in the library has, in the same order and
+/// words, from the page. `list`: the page is a playlist of the library's, which is
+/// deleted or taken out from here even when it isn't listed to pin; an album's or an
+/// artist's page has Save and Follow beside the menu for that, so their line isn't here.
+pub fn page_menu(kind: Kind, place: &Place, list: bool) -> Vec<CardAction> {
+    let mut out: Vec<CardAction> = menu(kind, place).into_iter().filter(|a| list || !matches!(a, RemoveFromLibrary | Unfollow | Delete)).collect();
+    if list && place.pinned.is_none() {
+        out.push(if place.own { Delete } else { RemoveFromLibrary });
+    }
+    out
+}
+
+/// A card's lines, drawn: the one picked, its menu closed. Every card's menu and a
+/// list page's are drawn by this, whatever each place then does about the pick.
+pub fn pick(ui: &mut Ui, lines: &[CardAction]) -> Option<CardAction> {
+    let mut picked = None;
+    for a in lines {
+        if item(ui, *a).clicked() {
+            picked = Some(*a);
+            ui.close();
+        }
+    }
+    picked
 }
 
 /// Whether a line of a card's menu has to ask the internet: its radio.
@@ -159,14 +187,44 @@ mod tests {
         assert_eq!(menu(Kind::YtList, &Place::default()), [Radio(RadioOf::Playlist)]);
         assert_eq!(menu(Kind::Liked, &Place { pinned: Some(false), ..Default::default() }), [Radio(RadioOf::Playlist), Pin]);
         // In the library: one made here, and one of Spotify's.
-        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
-        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false }), [Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
-        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false), bare: false }), [Radio(RadioOf::Playlist), Pin]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: false }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false, list: false }), [Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
+        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false), bare: false, list: false }), [Radio(RadioOf::Playlist), Pin]);
         // A list known to have nothing a radio could start from offers none.
-        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(false), bare: true }), [Rename, ChangeCover, Pin, Delete]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(false), bare: true, list: false }), [Rename, ChangeCover, Pin, Delete]);
         assert!(menu(Kind::Liked, &Place { bare: true, ..Default::default() }).is_empty());
+        // A playlist of Spotify's in the library is renamed and given a cover here too,
+        // as its page lets it be; it still only leaves the library.
+        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false, list: true }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Pin, RemoveFromLibrary]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: true }), menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: false }));
         // A video's card and a radio's own have no radio of their own.
         assert!(menu(Kind::YtVideo, &Place::default()).is_empty() && menu(Kind::Radio, &Place::default()).is_empty());
+    }
+
+    /// A list page's ⋯ menu is its row's in the library, line for line: a playlist's
+    /// (one made here, one of Spotify's), an album's, an artist's and the liked songs'.
+    /// Only the page's own way of leaving the library differs for an album and an artist.
+    #[test]
+    fn a_pages_menu_is_its_library_rows() {
+        for (own, pinned) in [(true, true), (true, false), (false, true), (false, false)] {
+            let place = Place { own, pinned: Some(pinned), bare: false, list: true };
+            assert_eq!(page_menu(Kind::Playlist, &place, true), menu(Kind::Playlist, &place), "own {own} pinned {pinned}");
+        }
+        // Not listed to pin (opened by a link): renamed, covered and taken out all the same.
+        assert_eq!(page_menu(Kind::Playlist, &Place { own: true, pinned: None, bare: false, list: true }, true), [Radio(RadioOf::Playlist), Rename, ChangeCover, Delete]);
+        assert_eq!(page_menu(Kind::Playlist, &Place { own: false, pinned: None, bare: true, list: true }, true), [Rename, ChangeCover, RemoveFromLibrary]);
+        // An album's and an artist's: their radio and their pin (Save and Follow are beside it).
+        let lib = Place { own: false, pinned: Some(false), bare: false, list: false };
+        assert_eq!(page_menu(Kind::Album, &lib, false), [Radio(RadioOf::Album), Pin]);
+        assert_eq!(page_menu(Kind::Artist, &Place { bare: true, pinned: Some(true), ..Default::default() }, false), [Unpin]);
+        assert_eq!(page_menu(Kind::Liked, &Place::default(), false), [Radio(RadioOf::Playlist)]);
+        assert_eq!(page_menu(Kind::YtList, &lib, false), [Radio(RadioOf::Playlist), Pin]);
+        // No line of a page's menu is written out on the page.
+        let views = include_str!("views.rs");
+        for words in ["\"Rename playlist\").clicked()", "\"Pin in your library\"", "\"Unpin from your library\"", "\"Remove from your library\"", "ui.button(\"Change cover"] {
+            assert!(!views.contains(words), "{words}");
+        }
+        assert!(views.contains("crate::cards::page_menu(kind, &place, list.is_some())"));
     }
 
     /// Offline, a card's radio is greyed and says why, as a song's is: it was offered,
@@ -200,7 +258,7 @@ mod tests {
     /// which has only what was hidden. Spotify's own keep the line they had.
     #[test]
     fn removing_an_artist_followed_here_only_says_nothing_of_spotify() {
-        let place = Place { own: false, pinned: Some(false), bare: false };
+        let place = Place { own: false, pinned: Some(false), bare: false, list: false };
         assert_eq!(menu_here(Kind::Artist, &place, true), [Radio(RadioOf::Artist), Pin, Unfollow]);
         assert_eq!(menu_here(Kind::Artist, &place, false), menu(Kind::Artist, &place));
         assert_eq!(menu(Kind::Artist, &place), [Radio(RadioOf::Artist), Pin, RemoveFromLibrary]);
@@ -210,7 +268,7 @@ mod tests {
         assert!(Unfollow.hint().contains("followed in noobify only"));
         assert!(RemoveFromLibrary.hint().contains("Nothing changes on Spotify"));
         // (Anything else of the library's is as it was, whatever is said of follows.)
-        let own = Place { own: true, pinned: Some(true), bare: false };
+        let own = Place { own: true, pinned: Some(true), bare: false, list: false };
         for kind in [Kind::Playlist, Kind::Album, Kind::YtList, Kind::Liked, Kind::Artist] {
             assert_eq!(menu_here(kind, &own, false), menu(kind, &own));
             assert_eq!(menu_here(kind, &Place::default(), true), menu(kind, &Place::default()));
@@ -218,7 +276,7 @@ mod tests {
         let views = include_str!("views.rs");
         let code = &views[..views.find("#[cfg(test)]").unwrap()];
         assert!(code.contains("let here_only = kind == Kind::Artist && followed_here_only(crate::library::follows(&c.id), &crate::kinship::pages_of(&c.id), spotify_follows);"));
-        assert!(code.contains("for a in crate::cards::menu_here(kind, &place, here_only) {"));
+        assert!(code.contains("if let Some(a) = crate::cards::pick(ui, &crate::cards::menu_here(kind, &place, here_only)) {"));
     }
 
     /// Card actions are drawn only from here: none of their words is written out
