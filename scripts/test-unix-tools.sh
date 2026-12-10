@@ -98,13 +98,14 @@ publish "$work/site"
 
 # The builds of ffmpeg are named in the script itself, each with its hash: no "latest",
 # and nothing asked of the site about which build or which hash.
-pins="$(sed -n 's/^\(ffmpeg_linux\|ffmpeg_macos\|ffprobe_macos\)_\(url\|sha256\)=//p' scripts/unix-tools.sh)"
+# (-E and a plain "|": a Mac's sed has no "\|", and found none of them.)
+pins="$(sed -En 's/^(ffmpeg_linux|ffmpeg_macos|ffprobe_macos)_(url|sha256)=//p' scripts/unix-tools.sh)"
 check "the script names five things: two addresses, three hashes" test "$(wc -l <<< "$pins" | tr -d ' ')" = 5
 check "each hash is a SHA-256 written out" test "$(grep -Ec '^[0-9a-f]{64}$' <<< "$pins")" = 3
 check "each address is one build's own" test "$(grep -Ec '^https://(github\.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-[0-9-]+/ffmpeg-N-[0-9]+-g[0-9a-f]+-linux64-gpl\.tar\.xz|ffmpeg\.martin-riedl\.de/download/macos/arm64/[0-9]+_[0-9.]+)$' <<< "$pins")" = 2
 check "no ffmpeg is fetched as \"latest\"" not grep -Eiq 'ffmpeg.*latest/|latest.*ffmpeg|redirect' <(grep -v '^ *#' scripts/unix-tools.sh)
 check "yt-dlp and Deno are still checked by what their makers publish" \
-    test "$(grep -c 'is not the one \(yt-dlp\|Deno\) published' scripts/unix-tools.sh)" = 2
+    test "$(grep -Ec 'is not the one (yt-dlp|Deno) published' scripts/unix-tools.sh)" = 2
 
 # Linux: ffmpeg is the build named, by its hash, and ffprobe comes with it.
 check "linux: the tools are fetched, ffprobe among them" \
