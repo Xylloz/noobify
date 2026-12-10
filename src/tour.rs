@@ -349,7 +349,7 @@ impl App {
                 say(ui, "Lyrics opens Now Playing: the cover, lyrics, music video and the visualiser. How the visualiser looks, and everything else, is in Settings, under your name.");
             }
             3 => {
-                say(ui, "Dig is an endless shuffle through crates of lesser-known music, for finds you won't hear anywhere else.");
+                say(ui, "Crates are scenes of lesser-known music to dig through, one at a time or in an endless shuffle of them all, for finds you won't hear anywhere else.");
                 say(ui, "For popular picks near what you play, open For You beside the queue. And when the queue runs out, songs like the last one carry on by themselves.");
             }
             RADIO => {

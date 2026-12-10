@@ -343,16 +343,10 @@ fn kinds_filed(filed: &str) -> Option<[f32; 7]> {
 }
 
 /// What working out the listener's taste (`listened`) learned of each artist on its
-/// way, the playlists they are filed in (`lists`: lower case, joined; one for each of
-/// `artists`), is remembered as `artist_families` remembers it: what is turned down or
-/// skipped of theirs then holds their families back (`artist_families_known`) without
-/// another question to YouTube. One already known stays as it was looked up.
-fn note_heard(artists: &[String], lists: &[String]) {
-    note_kinds(artists.iter().zip(lists).filter_map(|(artist, filed)| Some((crate::lyrics::norm(artist), kinds_filed(filed)?))).collect());
-}
-
-/// `note_heard`, of what was learned already: each artist (boiled down) with their
-/// families of sound.
+/// way (`learned`: each artist, boiled down, with their families of sound) is
+/// remembered as `artist_families` remembers it: what is turned down or skipped of
+/// theirs then holds their families back (`artist_families_known`) without a question
+/// to YouTube. One already known stays as it was looked up.
 fn note_kinds(learned: Vec<(String, [f32; 7])>) {
     if learned.is_empty() {
         return;
@@ -1212,6 +1206,20 @@ pub fn piles() -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>
     (lane, door, rest)
 }
 
+/// What the place is called wherever the listener reads its name: "Crates". It was
+/// "Dig" on the top bar and on its first tab, "Crates" on Home and "Your crates"
+/// inside it, so nobody could tell whether the crates were in the Dig or the Dig in
+/// the crates. The crates are the place; going through them without end is its
+/// shuffle (`SHUFFLE`, its first tab). To dig is still what one does there.
+/// (What it is called inside noobify stays: `crates:dig`, `Act::Dig`, `Config::dig`.)
+pub const PLACE: &str = "Crates";
+/// What the top bar's pill says of it under the pointer.
+pub const PLACE_HINT: &str = "Crates: scenes to dig through, and an endless shuffle of them";
+/// The endless shuffle through the crates: its page's name.
+pub const SHUFFLE: &str = "Crate shuffle";
+/// Its tab's: (name, short name, what it says of itself).
+pub const SHUFFLE_TAB: (&str, &str, &str) = ("Shuffle", "Shuffle", "Endless, through the crates");
+
 /// Ten ways in, for a listener of whom nothing is known yet: crates that have brought
 /// many people to digging, from eight parts of the world and every family of sound.
 pub const STARTERS: [&str; 10] = ["Afrobeat", "City pop", "Ethio-jazz", "Roots reggae", "Samba soul & MPB", "Italo disco", "Spiritual jazz", "Anatolian rock", "Boom bap deep cuts", "Amapiano"];
@@ -1278,113 +1286,97 @@ fn profile_file(name: &str) -> std::path::PathBuf {
     crate::config::dir().join(name)
 }
 
-/// Where the covers found for crates are remembered.
-fn covers_file() -> std::path::PathBuf {
-    // (A test's own run keeps its covers apart from every other's.)
-    #[cfg(test)]
-    if crate::limits::tag().run != 0 {
-        return crate::config::dir().join(format!("crate-covers-{}.json", crate::limits::tag().run));
+/// Where the four covers each crate's collage is made of are remembered (a test's own
+/// run keeps its own, apart from every other's).
+fn collages_file() -> std::path::PathBuf {
+    profile_file("crate-collages.json")
+}
+
+/// The collages as kept, read once (and again when the file is another: a test's).
+static COLLAGES: std::sync::Mutex<Option<(std::path::PathBuf, std::collections::HashMap<String, Vec<String>>)>> = std::sync::Mutex::new(None);
+
+fn collages<R>(f: impl FnOnce(&mut std::collections::HashMap<String, Vec<String>>) -> R) -> R {
+    let file = collages_file();
+    let mut kept = COLLAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_none_or(|(at, _)| *at != file) {
+        let read = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        *kept = Some((file, read));
     }
-    crate::config::dir().join("crate-covers.json")
+    f(&mut kept.as_mut().expect("read").1)
 }
 
-/// One part of the world's crates as cards. A crate's cover is that of a playlist from
-/// its scene, looked up once and remembered.
-/// A sharp, lasting cover from any YouTube picture address. The ones that come with
-/// search results are small and signed to expire, which left crates blurred or blank.
-fn sharp(url: &str) -> Option<String> {
-    let id = url.split("/vi/").nth(1)?.split('/').next().filter(|id| id.len() == 11)?;
-    Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+/// How many covers a crate's collage is made of: two by two.
+pub const COLLAGE: usize = 4;
+
+/// The four covers a crate's card shows two by two, once the crate has been opened:
+/// those of four of its songs (`note_collage`). None for a crate not opened yet, whose
+/// card is its sleeve, drawn (`views::crate_cover`).
+/// Never asks anything: a crate's cover was a playlist search on YouTube for each
+/// crate shown (20 for a page of them, up to all of them scrolled through), for a
+/// still frame of somebody's video. The pictures are the songs' own covers, which the
+/// crate's page fetched to show its songs and the art cache keeps.
+pub fn collage(name: &str) -> Option<[String; COLLAGE]> {
+    collages(|all| all.get(name).cloned()).and_then(|covers| covers.try_into().ok())
 }
 
-/// Where crates whose playlists had no picture for a cover are remembered, with when:
-/// each is asked again only after `MISS_KEPT`, not on every Home and Crates page.
-fn misses_file() -> std::path::PathBuf {
-    covers_file().with_file_name(covers_file().file_name().unwrap_or_default().to_string_lossy().replace("crate-covers", "crate-covers-missed"))
+/// A crate's songs have been dug up: the covers of the first four that have one, each
+/// a different picture, are its collage from now on (kept in the profile). With fewer
+/// than four the collage it had stands, or its sleeve. Says whether it changed.
+pub fn note_collage(cr: &Crate, songs: &[Track]) -> bool {
+    let mut covers: Vec<String> = Vec::new();
+    for art in songs.iter().filter_map(|t| t.art.as_deref()).filter(|a| !a.is_empty()) {
+        if covers.len() < COLLAGE && !covers.iter().any(|c| c == art) {
+            covers.push(art.to_owned());
+        }
+    }
+    if covers.len() < COLLAGE {
+        return false;
+    }
+    let json = collages(|all| {
+        if all.get(cr.name) == Some(&covers) {
+            return None;
+        }
+        all.insert(cr.name.to_owned(), covers);
+        serde_json::to_vec(all).ok()
+    });
+    let Some(json) = json else { return false };
+    let _ = crate::config::save(collages_file(), json);
+    true
 }
 
-/// How long a crate found without a cover goes without being asked again: a week.
-const MISS_KEPT: u64 = 7 * 86_400;
-
-fn misses() -> std::collections::HashMap<String, u64> {
-    std::fs::read(misses_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// When a crate is from, as its sleeve stamps it: "70s", "60s–70s" for one that spans
+/// decades (its first and its last), "Now" for a scene of today.
+pub fn era_stamp(cr: &Crate) -> String {
+    const SHORT: [&str; 6] = ["60s", "70s", "80s", "90s", "00s", "10s"];
+    if cr.now || cr.eras & NOW != 0 {
+        return "Now".to_owned();
+    }
+    let of: Vec<&str> = SHORT.iter().enumerate().filter(|(e, _)| cr.eras & (1 << e) != 0).map(|(_, s)| *s).collect();
+    match of.as_slice() {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [first, .., last] => format!("{first}\u{2013}{last}"),
+    }
 }
 
-/// Whether a crate was found without a cover in the last week.
-fn missed(misses: &std::collections::HashMap<String, u64>, cr: &Crate, now: u64) -> bool {
-    misses.get(cr.name).is_some_and(|at| now < at + MISS_KEPT)
-}
-
-/// These crates as cards straight away, with the covers already found before: no
-/// network, so a page of crates can show at once. Also the crates still without one
-/// that are worth asking for (not found without one in the last week).
+/// These crates as cards straight away: no network, so a page of crates shows at
+/// once. One opened before carries the first cover of its collage (for where a card's
+/// picture is shown small; its card shows the collage whole, see `collage`). Also the
+/// crates with no collage yet.
 pub fn cards_now(crates: &[&'static Crate]) -> (Vec<Card>, Vec<&'static Crate>) {
-    let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let (misses, now) = (misses(), crate::now_secs());
-    let cover = |cr: &Crate| known.get(cr.name).and_then(|url| sharp(url));
+    let cover = |cr: &Crate| collage(cr.name).map(|[first, ..]| first);
     let cards = crates.iter().map(|cr| card(cr, cover(cr))).collect();
-    (cards, crates.iter().filter(|cr| cover(cr).is_none() && !missed(&misses, cr, now)).copied().collect())
+    (cards, crates.iter().filter(|cr| cover(cr).is_none()).copied().collect())
 }
 
-/// These crates as cards, each with its cover, looking up the ones not found before
-/// (and not found without one in the last week).
+/// These crates as cards, each with what is kept of its collage now. Nothing is asked
+/// of anyone (it was: a playlist search on YouTube for each crate without a cover).
 pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
-    crate::limits::labelled("cover", || covered_now(crates))
+    cards_now(&crates).0
 }
 
-fn covered_now(crates: Vec<&'static Crate>) -> Vec<Card> {
-    let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let (was_missed, now) = (misses(), crate::now_secs());
-    // A few at a time: asking for a hundred at once gets some of them refused.
-    // Each: its cover, and whether it was looked for and YouTube listed playlists with
-    // no picture to take (a miss; a refusal or no answer at all is none).
-    let mut covers: Vec<(Option<String>, bool)> = Vec::new();
-    for some in crates.chunks(6) {
-        covers.extend(crate::pool::scope(|s| {
-            let jobs: Vec<_> = some
-                .iter()
-                .map(|cr| (known.get(cr.name).and_then(|url| sharp(url)), cr))
-                .map(|(have, cr)| {
-                    let skip = have.is_some() || missed(&was_missed, cr, now);
-                    s.spawn(move || {
-                        if skip {
-                            return (have, false);
-                        }
-                        let lists = crate::youtube::playlists_listed(cr.query);
-                        let found = lists.iter().find_map(|p| sharp(p.art.as_deref()?));
-                        let miss = found.is_none() && !lists.is_empty();
-                        (found, miss)
-                    })
-                })
-                .collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or((None, false))).collect::<Vec<_>>()
-        }));
-    }
-    // Read again before writing: other regions are being looked up at the same time.
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if crates.iter().zip(&covers).any(|(cr, (cover, _))| cover.is_some() && known.get(cr.name) != cover.as_ref()) {
-        let _one = WRITING.lock();
-        let mut all: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        all.extend(crates.iter().zip(&covers).filter_map(|(cr, (cover, _))| Some((cr.name.to_owned(), cover.clone()?))));
-        if let Ok(json) = serde_json::to_vec(&all) {
-            let _ = crate::config::save(covers_file(), json);
-        }
-    }
-    if covers.iter().any(|(_, miss)| *miss) {
-        let _one = WRITING.lock();
-        let mut all = misses();
-        all.retain(|_, at| now < *at + MISS_KEPT);
-        all.extend(crates.iter().zip(&covers).filter(|(_, (_, miss))| *miss).map(|(cr, _)| (cr.name.to_owned(), now)));
-        if let Ok(json) = serde_json::to_vec(&all) {
-            let _ = crate::config::save(misses_file(), json);
-        }
-    }
-    crates.into_iter().zip(covers).map(|(cr, (cover, _))| card(cr, cover)).collect()
-}
-
-/// Of these crates just looked up (`covered`), the ones whose lookup failed: still
-/// without a cover, and not for YouTube having no picture for them (a miss, kept a
-/// week). Those are worth asking for again on a later visit.
+/// Of these crates, the ones still without a collage: none has been made of their songs
+/// yet. Worth looking at again on a later visit, when the crate may have been opened.
 pub fn covers_failed(crates: &[&'static Crate]) -> Vec<String> {
     cards_now(crates).1.into_iter().map(|cr| cr.name.to_owned()).collect()
 }
@@ -1654,6 +1646,8 @@ pub fn crate_songs(cr: &Crate, max: usize, alive: Alive) -> Vec<Track> {
     if !songs.is_empty() || !waiting.is_empty() {
         keep_opening(cr, Opening { cut, made: now, left: purse.left(), songs: songs.clone(), waiting, ..Default::default() });
     }
+    // Its card shows four of these songs' covers from now on.
+    note_collage(cr, &songs);
     songs
 }
 
@@ -2371,6 +2365,59 @@ impl Filter {
     }
 }
 
+/// Those of `names` whose bit is on in `bits`, said in a few words: `all` when none
+/// is chosen, one or two by name, more as the first two and how many besides.
+fn some_of(names: &[&str], bits: u32, all: &str) -> String {
+    let on: Vec<&str> = names.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, n)| *n).collect();
+    match on.len() {
+        0 => all.to_owned(),
+        1 | 2 => on.join(", "),
+        n => format!("{}, {} +{}", on[0], on[1], n - 2),
+    }
+}
+
+/// What a dig is kept to, said in one line: its mode, then each of the rows of its
+/// filters as it stands ("For You · Jazz · Everywhere · 1970s, 1980s · Anything"). It
+/// is what the filters' bar shows while they are folded away (`views::filter_drawer`),
+/// so what is being dug through can be read without them taking half the window.
+/// (`discogs`: what a dig through Discogs is kept to, said when that is the mode.)
+pub fn filter_said(f: &Filter, discogs: &crate::discogs::Wanted) -> String {
+    let mode = MODES.get(f.mode as usize).copied().unwrap_or(MODES[0]);
+    let parts: Vec<String> = match f.mode {
+        3 => vec!["What you saved while digging".to_owned()],
+        4 => {
+            let kind = match (discogs.genre.as_str(), discogs.style.as_str()) {
+                ("", _) => "Any genre".to_owned(),
+                (genre, "") => genre.to_owned(),
+                (genre, style) => format!("{genre}: {style}"),
+            };
+            let country = if discogs.country.trim().is_empty() { "Any country".to_owned() } else { discogs.country.trim().to_owned() };
+            let rarity = crate::discogs::RARITIES.get(discogs.rarity as usize).map_or("Anything", |r| r.0);
+            vec![kind, country, some_of(&ERAS, discogs.eras as u32, "Any years"), rarity.to_owned()]
+        }
+        mode => {
+            let mut parts = vec![some_of(&FAMILIES, f.sounds as u32, "All sounds"), some_of(&REGIONS, f.places as u32, "Everywhere")];
+            // ("Trending" is the scenes of today, whatever the time asked for.)
+            if mode != 2 {
+                parts.push(some_of(&ERAS, f.eras as u32, "Any time"));
+            }
+            parts.push(DEPTHS.get(f.depth as usize).map_or(DEPTHS[0].0, |d| d.0).to_owned());
+            parts
+        }
+    };
+    std::iter::once(mode.to_owned()).chain(parts).collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+/// How many of a dig's rows of filters are set to something (the mode is not one):
+/// said on the filters' bar, so a dig kept to something says so while they are folded.
+pub fn filters_on(f: &Filter, discogs: &crate::discogs::Wanted) -> usize {
+    match f.mode {
+        3 => 0,
+        4 => [!discogs.genre.is_empty(), !discogs.style.is_empty(), !discogs.country.trim().is_empty(), discogs.eras != 0, discogs.rarity != 0].into_iter().filter(|on| *on).count(),
+        mode => [f.sounds != 0, f.places != 0, mode != 2 && f.eras != 0, f.depth != 0].into_iter().filter(|on| *on).count(),
+    }
+}
+
 /// Whether what is behind a card comes from the internet alone, so offline (see `net`)
 /// it is greyed and opens nothing: the crates' pages, and a crate.
 pub fn card_needs_net(id: &str) -> bool {
@@ -2385,7 +2432,7 @@ pub fn card_needs_net(id: &str) -> bool {
 pub fn nothing_dug(label: &str, mode: u8, online: bool) -> Option<(&'static str, &'static str, Option<&'static str>)> {
     match label {
         "dig" if mode == 3 => Some(("Nothing saved while digging yet.", "Liking a song found while digging collects it here.", None)),
-        "dig" if !online => Some((crate::net::OFFLINE, "The Dig's songs come from the internet. They are dug up once it is back online.", Some("Dig again"))),
+        "dig" if !online => Some((crate::net::OFFLINE, "The shuffle's songs come from the internet. They are dug up once it is back online.", Some("Dig again"))),
         "dig" => Some(("Nothing came up this time.", "The crates did not answer, or nothing fits these filters.", Some("Dig again"))),
         "crate" if !online => Some((crate::net::OFFLINE, "A crate's songs come from the internet. They are dug up once it is back online.", Some("Try again"))),
         "crate" => Some(("Nothing came up from this crate.", "Nowhere answered with its songs just now. Try again in a moment.", Some("Try again"))),
@@ -3021,19 +3068,21 @@ mod tests {
         assert!(!asks_places(None, 100, false) && !asks_places(Some(99), 100, false));
     }
 
-    /// What the day's taste learns of each artist heard (the playlists they are filed in)
-    /// is kept in artist-kinds.json, where turning them down looks for it: it was asked
-    /// for and thrown away, so only a song playing ever filled that file. One with no
-    /// playlist listed teaches nothing, and one known already stays as it was.
+    /// What the taste learns of each artist heard (their families of sound, as the
+    /// words filed under them name them) is kept in artist-kinds.json, where turning
+    /// them down looks for it: it was worked out and thrown away, so only a song playing
+    /// ever filled that file. One nothing is filed under teaches nothing, and one known
+    /// already stays as it was.
     #[test]
     fn what_the_taste_learns_of_an_artist_is_remembered() {
         let (quartet, nobody) = ("Kinds Test Quartet 835".to_owned(), "Kinds Test Nobody 835".to_owned());
-        note_heard(&[quartet.clone(), nobody.clone()], &["jazz essentials | bebop and swing".to_owned(), String::new()]);
+        let learned = |artist: &String, filed: &str| Some((crate::lyrics::norm(artist), kinds_filed(filed)?));
+        note_kinds([learned(&quartet, "jazz essentials | bebop and swing"), learned(&nobody, "")].into_iter().flatten().collect());
         let kinds = artist_families_known(&quartet).expect("remembered");
         assert_eq!(kinds, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         assert_eq!(artist_families_known(&nobody), None);
         assert_eq!(read_kinds().get(&crate::lyrics::norm(&quartet)), Some(&kinds), "kept on disk");
-        note_heard(std::slice::from_ref(&quartet), &["hip hop | rap".to_owned()]);
+        note_kinds(learned(&quartet, "hip hop | rap").into_iter().collect());
         assert_eq!(artist_families_known(&quartet), Some(kinds));
         // (Read as `artist_families` reads them.)
         assert_eq!(kinds_filed("soul classics | funk | jazz"), Some([2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
@@ -3237,14 +3286,18 @@ pub(crate) mod counts {
     /// a cover of its own for its first video: 7 of a topic's 14, or all 14 of a topic
     /// with no video's picture (one in five, see `fixture`); and the two lists chosen
     /// for their songs are browsed if they weren't yet (all were, of such a topic).
-    /// (The crate's playlist search is its cover's, asked once.)
+    /// And the search for its playlists, which is the row's own now: it was the search
+    /// for the crate's cover, counted with Home's sixteen of those (`HOME_ASKS_FIRST`),
+    /// which are gone. (So Home's ceiling went from 19 and two rows to 3 and two rows,
+    /// each row one more.)
     fn row_asks_at_most(cr: &Crate) -> usize {
-        2 + if hash(cr.query) % 5 == 0 { 14 } else { 7 + 2 }
+        1 + 2 + if hash(cr.query) % 5 == 0 { 14 } else { 7 + 2 }
     }
 
-    /// What Home asks at most before its rows of songs: a cover for each of 8 crates
-    /// and 8 scenes, and 3 searches for what is popular.
-    const HOME_ASKS_FIRST: usize = 8 + 8 + 3;
+    /// What Home asks at most before its rows of songs: 3 searches for what is popular.
+    /// (And a cover for each of its 8 crates and 8 scenes, before a crate's card was
+    /// its sleeve or its songs' covers: 19.)
+    const HOME_ASKS_FIRST: usize = 3;
 
     /// What the rows of songs of run `run`'s Home can ask at most, the scene's then the
     /// crate's: which scene and crate lead Home changes with the day (and the taste),
@@ -3300,9 +3353,11 @@ pub(crate) mod counts {
             // What was asked is kept a day: nothing is asked again.
             assert_eq!(total(&again), 0, "{again:?}");
             assert_eq!(total(&hour), 0, "{hour:?}");
-            // A page of crates' covers: one search each, then none (found, or missed).
-            assert_eq!(total(&crates), 24, "{crates:?}");
+            // A page of crates' covers: nothing (it was a search each, 24 here: a
+            // crate's card is its sleeve, or its own songs' covers once it was opened).
+            assert_eq!(total(&crates), 0, "{crates:?}");
             assert_eq!(total(&crates_again), 0, "{crates_again:?}");
+            assert!(!fresh.iter().chain(&unscrolled).any(|(k, _)| k.ends_with(".cover")), "{fresh:?} {unscrolled:?}");
         });
     }
 
@@ -3388,8 +3443,8 @@ pub(crate) mod counts {
         });
     }
 
-    /// Going Back to a page of crates asks again for no cover it asked for already this
-    /// session, only for those whose lookup failed (refused, or no answer).
+    /// Going Back to a page of crates looks again for no crate's collage it looked for
+    /// already this session, only for those that had none.
     #[test]
     fn a_cover_asked_for_is_asked_again_only_if_it_failed() {
         let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<std::collections::HashSet<String>>();
@@ -3400,19 +3455,68 @@ pub(crate) mod counts {
         // (Left again with nothing new failed: as it was.)
         covers_asked_on_leaving(&mut asked, &mut failed);
         assert_eq!(asked, set(&["Afrobeat", "Zamrock"]));
-        // Which failed: a crate looked up and found is none of them, nor one YouTube
-        // had no picture for (asked again in a week); one never answered is.
+        // Which are looked at again: a crate with no collage yet (it has not been
+        // opened; it may be by the next visit), not one that has its own. Looking asks
+        // nobody anything.
         with_fixtures(|| {
             let run = new_run();
             let crates: Vec<&'static Crate> = CRATES.iter().take(12).collect();
-            let (_, failed) = counted(run, "crates", || {
+            let song = |n: usize| Track { uri: format!("youtube:CollageAsk{n:02}"), art: Some(format!("https://i.ytimg.com/vi/CollageAsk{n:02}/hqdefault.jpg")), ..Default::default() };
+            let (asked, without) = counted(run, "crates", || {
+                assert!(note_collage(crates[0], &(0..4).map(song).collect::<Vec<_>>()));
                 covered(crates.clone());
                 covers_failed(&crates)
             });
-            assert_eq!(failed, Vec::<String>::new());
-            let (_, never_asked) = counted(new_run(), "crates", || covers_failed(&crates[..2]));
-            assert_eq!(never_asked, vec![crates[0].name.to_owned(), crates[1].name.to_owned()]);
+            assert_eq!(total(&asked), 0, "{asked:?}");
+            assert_eq!(without, crates[1..].iter().map(|c| c.name.to_owned()).collect::<Vec<_>>());
+            let (_, never_opened) = counted(new_run(), "crates", || covers_failed(&crates[..2]));
+            assert_eq!(never_opened, vec![crates[0].name.to_owned(), crates[1].name.to_owned()]);
         });
+    }
+
+    /// A crate's card is its sleeve until the crate is opened, then four of its songs'
+    /// covers two by two: the first four that have one, each a different picture, kept
+    /// in the profile. Fewer than four make no collage (and leave the one it had). And
+    /// a crate opened leaves its collage behind without asking for one.
+    #[test]
+    fn a_crate_opened_leaves_its_songs_covers_for_its_card() {
+        with_fixtures(|| {
+            let run = new_run();
+            let cr = Crate { name: "Collage Crate 840", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "collage crate 840", now: false };
+            let song = |n: usize, art: Option<&str>| Track { uri: format!("youtube:CollageSng{n:01}"), art: art.map(str::to_owned), ..Default::default() };
+            counted(run, "crates", || {
+                assert_eq!(collage(cr.name), None);
+                // Three pictures (one twice, one song without, one empty): no collage.
+                assert!(!note_collage(&cr, &[song(0, Some("a")), song(1, Some("a")), song(2, None), song(3, Some("")), song(4, Some("b")), song(5, Some("c"))]));
+                assert_eq!(collage(cr.name), None);
+                let songs = [song(0, Some("a")), song(1, Some("a")), song(2, None), song(3, Some("b")), song(4, Some("c")), song(5, Some("d")), song(6, Some("e"))];
+                assert!(note_collage(&cr, &songs));
+                assert_eq!(collage(cr.name), Some(["a", "b", "c", "d"].map(str::to_owned)));
+                // The same again changes nothing; too few leave it as it is.
+                assert!(!note_collage(&cr, &songs) && !note_collage(&cr, &songs[..3]));
+                assert_eq!(collage(cr.name).map(|c| c[3].clone()), Some("d".to_owned()));
+                // Kept in the profile: read again from the file, it is there.
+                let kept: std::collections::HashMap<String, Vec<String>> = serde_json::from_slice(&std::fs::read(collages_file()).unwrap()).unwrap();
+                assert_eq!(kept[cr.name].len(), COLLAGE);
+                // Its card carries the first of them; one of a crate not opened, none.
+                assert_eq!(card(&cr, collage(cr.name).map(|[first, ..]| first)).art.as_deref(), Some("a"));
+            });
+            // Opened for real: its songs' covers, with no search for a cover.
+            let dug = Crate { name: "Collage Dug 840", query: "collage dug 840 crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "", now: false } };
+            let (asked, (songs, four)) = counted(new_run(), "crates", || (crate_songs(&dug, 40, &|| true), collage(dug.name)));
+            assert!(!asked.iter().any(|(k, _)| k.ends_with(".cover")), "{asked:?}");
+            let with_art: Vec<&str> = songs.iter().filter_map(|t| t.art.as_deref()).collect();
+            if with_art.len() >= COLLAGE {
+                let four = four.expect("a collage of its songs' covers");
+                assert!(four.iter().all(|c| with_art.contains(&c.as_str())), "{four:?}");
+            } else {
+                assert_eq!(four, None, "{with_art:?}");
+            }
+        });
+        // What a sleeve stamps: when the crate is from.
+        let stamp = |name: &str| era_stamp(by_name(name).unwrap());
+        assert_eq!([stamp("Afrobeat"), stamp("Highlife"), stamp("Gnawa"), stamp("Grime & UK rap"), stamp("Vaporwave"), stamp("Amapiano")], ["70s", "60s\u{2013}70s", "70s\u{2013}90s", "00s", "10s", "Now"]);
+        assert!(CRATES.iter().all(|c| !era_stamp(c).is_empty()));
     }
 
     /// A Dig made ready before the listener said "Not interested" is shown without what
@@ -3502,9 +3606,6 @@ pub(crate) mod counts {
         assert!(tabs.contains("\"Your crates\", \"Yours\"") && tabs.contains("crate::dig::tab_name("), "{tabs}");
     }
 
-    /// The music checks asked for under the fixtures' YouTube so far in this run
-    /// (`limits::wanted`'s "(check)" labels): asked for, whether or not the hour's
-    /// allowance had one to give.
     /// What opening one crate spends of the hour's music checks (YouTube's player, one
     /// video each), measured both ways on two crates of their own (so no other test's
     /// checks are already kept for their videos): as it was opened before (the music
@@ -3824,6 +3925,61 @@ pub(crate) mod counts {
             // as far as anyone can tell (their artists differ): both stay.
             assert_eq!(keys[3] == keys[4], !(ids.contains(&"TwiceUp0004") && ids.contains(&"TwiceUp0005")), "{ids:?} {keys:?}");
         });
+    }
+
+    /// The filters folded away say in a line what the dig is kept to, each row as it
+    /// stands, and how many of them are set: the mode alone when none is.
+    #[test]
+    fn a_dig_s_filters_are_said_in_a_line() {
+        let none = crate::discogs::Wanted::default();
+        let f = Filter::default();
+        assert_eq!(filter_said(&f, &none), "For You \u{b7} All sounds \u{b7} Everywhere \u{b7} Any time \u{b7} Anything");
+        assert_eq!(filters_on(&f, &none), 0);
+        let kept = Filter { mode: 0, sounds: 1 << 1, places: 1 << 5 | 1 << 8, eras: E70 | E80 | E90, depth: 1 };
+        assert_eq!(filter_said(&kept, &none), "Shuffle \u{b7} Jazz \u{b7} Europe, North America \u{b7} 1970s, 1980s +1 \u{b7} Under 250K plays");
+        assert_eq!(filters_on(&kept, &none), 4);
+        // Trending is of today whatever time is chosen: it is neither said nor counted.
+        let trending = Filter { mode: 2, eras: E70, ..kept };
+        assert_eq!(filter_said(&trending, &none), "Trending \u{b7} Jazz \u{b7} Europe, North America \u{b7} Under 250K plays");
+        assert_eq!(filters_on(&trending, &none), 3);
+        let saved = Filter { mode: 3, ..kept };
+        assert_eq!((filter_said(&saved, &none).as_str(), filters_on(&saved, &none)), ("Favourites \u{b7} What you saved while digging", 0));
+        // Discogs has rows of its own.
+        let discogs = Filter { mode: 4, ..kept };
+        assert_eq!(filter_said(&discogs, &none), "Discogs \u{b7} Any genre \u{b7} Any country \u{b7} Any years \u{b7} Anything");
+        let wanted = crate::discogs::Wanted { genre: "Jazz".into(), style: "Hard Bop".into(), country: " Japan ".into(), eras: E60, rarity: 2 };
+        assert_eq!(filter_said(&discogs, &wanted), "Discogs \u{b7} Jazz: Hard Bop \u{b7} Japan \u{b7} Before 1970 \u{b7} Under 50 owners");
+        assert_eq!((filters_on(&discogs, &none), filters_on(&discogs, &wanted)), (0, 5));
+    }
+
+    /// The place is called "Crates" wherever the listener reads its name: the top
+    /// bar's pill, its shortcut, the tour. Its endless shuffle is the "Crate shuffle",
+    /// on the tab "Shuffle". Nowhere is it "Dig" or "the Dig" any more (to dig is still
+    /// what one does: "Dig again", "Keep digging", "Start digging").
+    /// What it is called inside stays: the page `crates:dig`, the label "dig".
+    #[test]
+    fn the_place_is_called_crates_wherever_it_is_read() {
+        assert_eq!((PLACE, SHUFFLE, SHUFFLE_TAB.0), ("Crates", "Crate shuffle", "Shuffle"));
+        assert!(PLACE_HINT.starts_with("Crates: ") && all_card().name == PLACE);
+        let views = include_str!("views.rs");
+        let (main, keys, tour) = (include_str!("main.rs"), include_str!("keys.rs"), include_str!("tour.rs"));
+        assert!(views.contains("(3, crate::dig::PLACE, crate::dig::PLACE_HINT)"), "the top bar's pill");
+        assert!(views.contains("\"dig\" => crate::dig::PLACE.to_owned(),"), "the line over the shuffle's title");
+        assert!(views.contains("crate::dig::SHUFFLE_TAB.0, crate::dig::SHUFFLE_TAB.1, crate::dig::SHUFFLE_TAB.2, \"crates:dig\""), "the first tab");
+        assert_eq!(main.matches("label: \"dig\", title: dig::SHUFFLE.into()").count(), 3, "the shuffle's page, each way it is made");
+        assert!(keys.contains("s(Act::Dig, Key::D, Held::Nothing, \"D\", crate::dig::PLACE,"));
+        assert!(tour.contains("\"Crates are scenes of lesser-known music"));
+        // No name of it as "Dig" is left in what is shown. (Built here so that this
+        // test's own words are not what it finds.)
+        for (name, src) in [("views.rs", views), ("main.rs", main), ("keys.rs", keys), ("tour.rs", tour), ("settings.rs", include_str!("settings.rs")), ("dig.rs", &include_str!("dig.rs")[..include_str!("dig.rs").find("\n#[cfg(test)]").unwrap()])] {
+            for said in [format!("\"{}\"", "Dig"), format!("\"{}:", "Dig"), format!("\"{} is", "Dig"), format!("{} Dig's", "The"), format!("title: \"{}\"", "Dig")] {
+                assert!(!src.contains(&said), "{name} still says {said}");
+            }
+        }
+        for (label, online) in [("dig", true), ("dig", false), ("crate", true), ("crate", false)] {
+            let (head, line, _) = nothing_dug(label, 0, online).unwrap();
+            assert!(!head.contains("Dig") && !line.contains("Dig"), "{head} {line}");
+        }
     }
 
     /// Every crate and scene has a name of its own: a crate is found by its name

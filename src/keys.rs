@@ -127,7 +127,7 @@ pub const ALL: [Shortcut; 27] = [
     s(Act::Repeat, Key::R, Held::Ctrl, ctrl!("R"), "Repeat: off, all, this song", PLAYBACK, false),
     s(Act::Like, Key::L, Held::Nothing, "L", "Save the song, or unsave it", PLAYBACK, false),
     s(Act::Home, Key::H, Held::Nothing, "H", "Home", GOING, false),
-    s(Act::Dig, Key::D, Held::Nothing, "D", "Dig", GOING, false),
+    s(Act::Dig, Key::D, Held::Nothing, "D", crate::dig::PLACE, GOING, false),
     s(Act::NowPlaying, Key::N, Held::Nothing, "N", "Now Playing, and back", GOING, false),
     s(Act::Search, Key::Slash, Held::Nothing, "/", "Search", GOING, false),
     s(Act::Search, Key::K, Held::Ctrl, ctrl!("K"), "Search", GOING, true),

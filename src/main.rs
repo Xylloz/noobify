@@ -758,6 +758,9 @@ struct App {
     /// itself (its end scrolled to): not again until that brought more (see
     /// `dig::looks_further`).
     crate_looked: Option<usize>,
+    /// Whether the filters of the crate shuffle are unfolded (see `views::filter_drawer`):
+    /// folded as noobify starts, so its songs are what the page opens on.
+    dig_filters_open: bool,
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
@@ -2631,7 +2634,7 @@ fn seed_page(nav: &Nav, album: Option<Card>) -> Page {
         }
         // (Titled as its answers will be: see `search_page`.)
         Nav::Search(q) => Page { label: "search", title: format!("\"{q}\""), ..Default::default() },
-        Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), ..Default::default() },
+        Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: dig::SHUFFLE.into(), ..Default::default() },
         Nav::YouTube(url) => match url.strip_prefix("crate:").and_then(dig::by_name) {
             Some(cr) => Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), ..Default::default() },
             None => Page::default(),
@@ -3494,6 +3497,8 @@ impl App {
             hurry: std::collections::HashMap::new(),
             following: None,
             crate_looked: None,
+            // (`--dig-filters`: unfolded from the start, for a picture of them.)
+            dig_filters_open: crate::args::all().any(|a| a == "--dig-filters"),
             hovering: None,
             dig_rest: None,
             rows_loading: Vec::new(),
@@ -4607,7 +4612,7 @@ impl App {
                             _ if among == 0 => "No crate fits all of that. Take a filter off.".to_owned(),
                             _ => format!("An endless shuffle through {among} crate{}. It keeps going as you listen.", if among == 1 { "" } else { "s" }),
                         };
-                        send(Msg::Page(id, Page { label: "dig", title: "Dig".into(), sub, ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "dig", title: dig::SHUFFLE.into(), sub, ..Default::default() }));
                         if filter.mode == 3 {
                             let dug = dig::dug();
                             send(Msg::Tracks(id, youtube::saved().into_iter().rev().filter(|t| dug.contains(&t.uri)).collect()));
@@ -7354,7 +7359,7 @@ impl App {
                     ..Default::default()
                 }
             }
-            Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
+            Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: dig::SHUFFLE.into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             // (For the site's clips: every crate by sound or by place, as their pages list
             // them, with the demo's covers and nothing looked up.)
             #[cfg(feature = "dev")]
@@ -7368,6 +7373,32 @@ impl App {
                     ..Default::default()
                 }
             }
+            // (For pictures of them: the listener's crates and the scenes of today as
+            // their pages lay them out, and one crate opened, its songs the demo's.
+            // Nothing is looked up: a crate's card is its sleeve, or its collage.)
+            #[cfg(feature = "dev")]
+            Nav::YouTube(url) if url == "crates:" || url == "crates:now" => {
+                let grid = |title: &str, crates: Vec<&'static dig::Crate>| Section { title: title.into(), kind: Kind::YtList, cards: dig::cards_now(&crates).0, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new(), repeat: None };
+                if url == "crates:now" {
+                    let sections = dig::FAMILIES.iter().enumerate().map(|(f, name)| grid(name, dig::CRATES.iter().filter(|c| c.now && c.family as usize == f).collect())).collect();
+                    return Page { label: "crates", title: "Right now".into(), sub: "What is being made now, your own kinds of music first".into(), sections, ..Default::default() };
+                }
+                let liked = dig::liked_crates();
+                let front = dig::storefront(&liked);
+                let saved: Vec<&'static dig::Crate> = liked.iter().filter_map(|n| dig::by_name(n)).collect();
+                let mut sections: Vec<Section> = if saved.is_empty() { Vec::new() } else { vec![grid(SAVED_CRATES, saved)] };
+                sections.extend(front.shelves.into_iter().map(|(title, pile)| grid(title, pile)));
+                Page { label: "crates", title: "Your crates".into(), sub: if front.cold { dig::START_SUB } else { "Picked from what you play here, then further and further out" }.into(), sections, ..Default::default() }
+            }
+            #[cfg(feature = "dev")]
+            Nav::YouTube(url) if url.starts_with("crate:") => match dig::by_name(&url[6..]) {
+                Some(cr) => {
+                    let tracks: Vec<Track> = tracks.into_iter().map(|t| Track { album: format!("{} \u{b7} {}", cr.name, cr.place), ..t }).collect();
+                    dig::note_collage(cr, &tracks);
+                    Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), art: tracks.first().and_then(|t| t.art.clone()), tracks, ..Default::default() }
+                }
+                None => Page::default(),
+            },
             _ => Page::default(),
         }
     }
@@ -7482,6 +7513,16 @@ impl App {
             Some("channel") => self.open(ctx, Nav::Channel(Card { id: "https://www.youtube.com/channel/UCdemochannel".into(), name: "Low Tide Tapes".into(), sub: "Channel".into(), ..Default::default() })),
             Some("liked") => self.open(ctx, Nav::Liked),
             Some("dig") => self.open(ctx, Nav::YouTube("crates:dig".into())),
+            // The crates' own pages, and one crate opened (`--page crate "City pop"`,
+            // Afrobeat without a name).
+            Some("crates") => self.open(ctx, Nav::YouTube("crates:".into())),
+            Some("crates-now") => self.open(ctx, Nav::YouTube("crates:now".into())),
+            Some("crates-sound") => self.open(ctx, Nav::YouTube("crates:sound".into())),
+            Some("crates-place") => self.open(ctx, Nav::YouTube("crates:place".into())),
+            Some("crate") => {
+                let name = crate::args::all().skip_while(|a| a != "--page").nth(2).filter(|a| !a.starts_with("--")).unwrap_or("Afrobeat".into());
+                self.open(ctx, Nav::YouTube(format!("crate:{name}")));
+            }
             Some("playlist") => {
                 if let Some(c) = self.playlists.first().cloned() {
                     self.open(ctx, Nav::Playlist(c));

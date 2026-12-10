@@ -2001,6 +2001,9 @@ impl App {
                     let art = self.page.art.as_deref().or_else(|| if list.is_some() { first() } else { None });
                     match (round, art) {
                         (true, Some(url)) => portrait(ui, rect, url),
+                        // (A crate's page has its crate's cover: its songs' covers two by
+                        // two, or its sleeve. See `crate_cover`.)
+                        (false, _) if self.page.label == "crate" && self.crate_open().is_some() => crate_cover(ui, rect, self.crate_open().expect("a crate"), 4.0),
                         (_, art) => cover(ui, rect, art, if round { side / 2.0 } else { 4.0 }, &self.page.title, kind),
                     }
                     if let Some(id) = list {
@@ -2110,13 +2113,8 @@ impl App {
                         }
                         rest_dig |= to_dig && here != "crates:dig";
                         if self.page.label == "dig" {
-                            // The filters sit in a panel of their own under the tabs.
-                            let filters = Frame::new().fill(p.hover.gamma_multiply(0.35)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 8 });
-                            let changed = filters.show(ui, |ui| {
-                                ui.set_width(page_right - ui.cursor().left() - 10.0);
-                                dig_filters(ui, page_right - 10.0)
-                            });
-                            if let Some(filter) = changed.inner {
+                            // The filters under the tabs, folded into a line until asked for.
+                            if let Some(filter) = filter_drawer(ui, page_right, &mut self.dig_filters_open) {
                                 config::update(|c| c.dig = filter);
                                 act = Some(Act::Open(Nav::YouTube("crates:dig".into())));
                             }
@@ -2127,8 +2125,10 @@ impl App {
                             Some(Nav::YouTube(u)) => u.strip_prefix("crate:").map(str::to_owned),
                             _ => None,
                         };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 14.0;
+                        // (Wrapped: beside the cover in a narrow window the three do not
+                        // fit on a line, and the last was cut at the page's edge.)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(14.0, 4.0);
                             if ui.link(RichText::new("All crates").size(12.0)).clicked() {
                                 act = Some(Act::Open(Nav::YouTube("crates:".into())));
                             }
@@ -7889,6 +7889,167 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
     edge(ui);
 }
 
+/// A card's cover: a crate's is its own (`crate_cover`), any other card's its picture.
+fn card_cover(ui: &Ui, rect: Rect, c: &Card, radius: f32, kind: Kind) {
+    match c.id.strip_prefix("crate:").and_then(crate::dig::by_name) {
+        Some(cr) => crate_cover(ui, rect, cr, radius),
+        None => cover(ui, rect, c.art.as_deref(), radius, &c.name, kind),
+    }
+}
+
+/// A crate's cover. Once the crate has been opened: the covers of four of its songs,
+/// two by two (`dig::collage`; the pictures its page fetched for its songs, which the
+/// art cache keeps). Until then, and while those four are on their way: its sleeve
+/// (`sleeve`), drawn here. Never a picture asked of YouTube for the crate itself: that
+/// was a playlist search for every crate shown, for a still of somebody's video.
+fn crate_cover(ui: &Ui, rect: Rect, cr: &crate::dig::Crate, radius: f32) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let rect = snap(ui, rect);
+    if let Some(four) = crate::dig::collage(cr.name) {
+        let (r, c) = (radius.round() as u8, rect.center());
+        let quarters = [
+            (Rect::from_min_max(rect.min, c), egui::CornerRadius { nw: r, ne: 0, sw: 0, se: 0 }),
+            (Rect::from_min_max(pos2(c.x, rect.top()), pos2(rect.right(), c.y)), egui::CornerRadius { nw: 0, ne: r, sw: 0, se: 0 }),
+            (Rect::from_min_max(pos2(rect.left(), c.y), pos2(c.x, rect.bottom())), egui::CornerRadius { nw: 0, ne: 0, sw: r, se: 0 }),
+            (Rect::from_min_max(c, rect.max), egui::CornerRadius { nw: 0, ne: 0, sw: 0, se: r }),
+        ];
+        let pictures: Vec<(CoverShows, egui::Image<'static>, Rect)> = four
+            .iter()
+            .zip(quarters)
+            .map(|(url, (quarter, corners))| {
+                let image = art_image(ui, url, quarter).corner_radius(corners).show_loading_spinner(false);
+                (cover_shows(&image.load_for_size(ui.ctx(), quarter.size())), image, quarter)
+            })
+            .collect();
+        // All four or none: a collage with a hole in it is no cover.
+        if pictures.iter().all(|(shows, ..)| *shows == CoverShows::Picture) {
+            for (_, image, quarter) in &pictures {
+                image.paint_at(ui, *quarter);
+            }
+            let p = pal();
+            let seam = Stroke::new(1.0, p.bg.gamma_multiply(0.55));
+            ui.painter().hline(rect.x_range(), c.y, seam);
+            ui.painter().vline(c.x, rect.y_range(), seam);
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
+            return;
+        }
+        if pictures.iter().any(|(shows, ..)| *shows == CoverShows::Tint) {
+            // (A card's picture waits for them, see `poster::wait`.)
+            crate::poster::wait();
+        }
+    }
+    sleeve(ui, rect, cr, radius);
+}
+
+/// What is written on a sleeve of colour `fill`: the theme's text colour where it
+/// reads there, else whichever of white and black does, or reads best.
+fn sleeve_ink(fill: Color32, text: Color32) -> Color32 {
+    let inks = [text, Color32::WHITE, Color32::BLACK];
+    let best = inks.into_iter().max_by(|a, b| theme::contrast(*a, fill).total_cmp(&theme::contrast(*b, fill))).unwrap_or(text);
+    inks.into_iter().find(|c| theme::contrast(*c, fill) >= theme::TEXT_CONTRAST).unwrap_or(best)
+}
+
+/// A crate's sleeve, drawn rather than fetched: the colour of its part of the world
+/// (`theme::tint`, so it sits with the theme), a record's grooves coming out of one
+/// corner, when it is from stamped on the accent (`dig::era_stamp`), its family of
+/// sound, and its name and place in the theme's own faces. A small one (a tile's, the
+/// rail's) is its colour, its grooves and its stamp.
+fn sleeve(ui: &Ui, rect: Rect, cr: &crate::dig::Crate, radius: f32) {
+    let p = pal();
+    let tint = theme::tint(crate::dig::REGIONS[cr.region as usize % crate::dig::REGIONS.len()]);
+    let fill = Color32::from_rgb(tint.r(), tint.g(), tint.b());
+    let ink = sleeve_ink(fill, p.text);
+    let w = rect.width().min(rect.height());
+    ui.painter().rect_filled(rect, radius, fill);
+    let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
+    // The record, most of it off the sleeve: its grooves, and the edge of its label.
+    let centre = rect.right_bottom() + vec2(w * 0.06, w * 0.06);
+    let step = (w * 0.05).max(3.0);
+    let mut groove = w * 0.34;
+    while groove < w * 1.2 {
+        painter.circle_stroke(centre, groove, Stroke::new(1.0, ink.gamma_multiply(0.07)));
+        groove += step;
+    }
+    painter.circle_filled(centre, w * 0.24, mix(fill, p.accent, 0.45));
+    painter.circle_filled(centre, w * 0.035, fill);
+    let stamp = crate::dig::era_stamp(cr);
+    if w < 90.0 {
+        painter.text(rect.center() - vec2(w * 0.06, w * 0.06), egui::Align2::CENTER_CENTER, stamp, FontId::new((w * 0.24).clamp(9.0, 15.0), theme::bold()), ink);
+    } else {
+        let pad = (w * 0.08).clamp(7.0, 14.0);
+        // When it is from, on the accent, as a price sticker sits on a sleeve.
+        let words = painter.layout_no_wrap(stamp, FontId::new((w * 0.075).clamp(10.0, 12.5), theme::bold()), p.on_accent());
+        let sticker = Rect::from_min_size(rect.min + vec2(pad, pad), words.size() + vec2(12.0, 6.0));
+        painter.rect_filled(sticker, sticker.height() / 2.0, p.accent);
+        painter.galley(sticker.min + vec2(6.0, 3.0), words, p.on_accent());
+        if w >= 130.0 {
+            let family = crate::dig::FAMILIES[cr.family as usize % crate::dig::FAMILIES.len()];
+            painter.text(pos2(rect.right() - pad, sticker.center().y), egui::Align2::RIGHT_CENTER, family, FontId::proportional((w * 0.065).clamp(9.5, 11.5)), ink.gamma_multiply(0.72));
+        }
+        // Its name, as large as fits in the lower half, over its place.
+        let room = w - 2.0 * pad;
+        let place = painter.layout(cr.place.to_owned(), FontId::proportional((w * 0.07).clamp(9.5, 12.5)), ink.gamma_multiply(0.78), room);
+        let mut size = (w * 0.115).clamp(12.0, 22.0);
+        let mut name = painter.layout(cr.name.to_owned(), FontId::new(size, theme::bold()), ink, room);
+        while size > 10.0 && name.size().y + place.size().y > w * 0.56 {
+            size -= 1.0;
+            name = painter.layout(cr.name.to_owned(), FontId::new(size, theme::bold()), ink, room);
+        }
+        let place_at = pos2(rect.left() + pad, rect.bottom() - pad - place.size().y);
+        painter.galley(pos2(rect.left() + pad, place_at.y - 2.0 - name.size().y), name, ink);
+        painter.galley(place_at, place, ink);
+    }
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
+}
+
+/// Every crate's sleeve is drawn, at a card's size and at a tile's, from what noobify
+/// has: no picture is asked for (a crate not opened has no collage, so `crate_cover`
+/// draws its sleeve), and what is written on it reads on its colour. A crate's card
+/// draws its cover through `card_cover`, wherever cards are drawn.
+#[cfg(test)]
+#[test]
+fn every_crate_has_a_sleeve_drawn_in_code() {
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    let mut drawn = 0;
+    for _ in 0..2 {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            for (i, cr) in crate::dig::CRATES.iter().enumerate() {
+                for (side, y) in [(180.0, 0.0), (120.0, 200.0), (44.0, 340.0)] {
+                    let rect = Rect::from_min_size(pos2((i % 6) as f32 * 190.0, y), vec2(side, side));
+                    let before = ui.painter().add(egui::Shape::Noop);
+                    sleeve(ui, rect, cr, 4.0);
+                    crate_cover(ui, rect, cr, 4.0);
+                    card_cover(ui, rect, &crate::dig::card(cr, None), 4.0, Kind::YtList);
+                    let after = ui.painter().add(egui::Shape::Noop);
+                    assert!(after.0 > before.0 + 6, "{} at {side}: nothing drawn", cr.name);
+                    drawn += 1;
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(drawn, crate::dig::CRATES.len() * 3 * 2);
+    // What is written reads on every colour a sleeve can be: the deep tints of the
+    // dark themes and the pastels of the light one, with either theme's text.
+    for (fill, text) in [(Color32::from_rgb(45, 66, 88), Color32::from_rgb(236, 236, 241)), (Color32::from_rgb(88, 58, 45), Color32::from_rgb(236, 236, 241)), (Color32::from_rgb(224, 185, 185), Color32::from_rgb(24, 24, 28)), (Color32::from_rgb(185, 224, 200), Color32::from_rgb(24, 24, 28)), (Color32::from_rgb(128, 128, 128), Color32::from_rgb(120, 120, 120))] {
+        let ink = sleeve_ink(fill, text);
+        assert!(theme::contrast(ink, fill) >= theme::TEXT_CONTRAST, "{ink:?} on {fill:?}: {}", theme::contrast(ink, fill));
+    }
+    // Drawn with what is here: no picture file, no new face.
+    let src = include_str!("views.rs");
+    let from = src.find("\nfn sleeve(").unwrap();
+    let body = &src[from..from + src[from..].find("\n}\n").unwrap()];
+    for none in ["include_bytes", "art_image", "Image::", ".png", ".jpg", "FontFamily::Name"] {
+        assert!(!body.contains(none), "a sleeve uses {none}");
+    }
+    assert!(body.contains("theme::tint(") && body.contains("p.on_accent()") && body.contains("theme::bold()"));
+    assert!(src.matches(&format!("{}(ui, ", "card_cover")).count() >= 5, "cards draw their cover through it");
+}
+
 /// Bytes as people read them: "640 MB", "1.7 GB".
 fn gb(bytes: u64) -> String {
     if bytes < 1_000_000_000 { format!("{} MB", (bytes / 1_000_000).max(1)) } else { format!("{:.1} GB", bytes as f64 / 1e9) }
@@ -8682,7 +8843,7 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool) {
     // (Each with a short name, for a tab too narrow for its own: see `dig::tab_name`.)
     const TABS: [(&str, &str, &str, &str, &str); 5] = [
-        ("\u{f074}", "Dig", "Dig", "Endless shuffle", "crates:dig"),
+        ("\u{f074}", crate::dig::SHUFFLE_TAB.0, crate::dig::SHUFFLE_TAB.1, crate::dig::SHUFFLE_TAB.2, "crates:dig"),
         ("\u{f005}", "Your crates", "Yours", "Picked for you", "crates:"),
         ("\u{f0e7}", "Right now", "Now", "New music now", "crates:now"),
         ("\u{f001}", "By sound", "Sound", "Crates by genre", "crates:sound"),
@@ -8746,6 +8907,104 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool)
     }
     ui.add_space(6.0);
     (picked, to_dig)
+}
+
+/// How tall the filters' bar is: one line.
+pub(crate) const FILTER_BAR_H: f32 = 32.0;
+
+/// The filters of the crate shuffle (and of a dig through Discogs), folded into one
+/// line: what the dig is kept to, said (`dig::filter_said`), and "Filters" with how
+/// many are set. A click anywhere on it unfolds them under it, and folds them again.
+/// Says whether it was clicked.
+/// (They were always open: five rows of chips, nine for Discogs, between the tabs and
+/// the songs, so in a window 680 high the page opened on its filters and the songs
+/// began under the fold.)
+fn filter_bar(ui: &mut Ui, right: f32, said: &str, on: usize, open: bool) -> bool {
+    let p = pal();
+    let width = (right - ui.cursor().left()).max(200.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, FILTER_BAR_H), Sense::click());
+    let rect = snap(ui, rect);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Fold the filters away" } else { "Show the filters" });
+    ui.painter().rect(rect, 8.0, p.hover.gamma_multiply(if resp.hovered() { 0.7 } else { 0.35 }), Stroke::new(1.0, p.border.gamma_multiply(if open { 1.0 } else { 0.6 })), egui::StrokeKind::Inside);
+    let y = rect.center().y;
+    // Right: "Filters", how many are set, and which way it goes.
+    let label = if on > 0 { format!("Filters \u{b7} {on}") } else { "Filters".to_owned() };
+    let ink = if on > 0 { mix(p.text, p.accent, 0.5) } else { p.text };
+    ui.painter().text(pos2(rect.right() - 12.0, y), egui::Align2::RIGHT_CENTER, if open { "\u{f077}" } else { "\u{f078}" }, FontId::proportional(10.0), p.dim);
+    let named = ui.painter().text(pos2(rect.right() - 28.0, y), egui::Align2::RIGHT_CENTER, label, FontId::new(12.5, theme::bold()), ink);
+    // Left: what the dig is kept to, cut where "Filters" begins.
+    ui.painter().text(pos2(rect.left() + 18.0, y), egui::Align2::CENTER_CENTER, "\u{f0b0}", FontId::proportional(11.0), if on > 0 { p.accent } else { p.dim });
+    let room = Rect::from_min_max(pos2(rect.left() + 32.0, rect.top()), pos2(named.left() - 14.0, rect.bottom()));
+    ui.painter().with_clip_rect(room).text(pos2(room.left(), y), egui::Align2::LEFT_CENTER, said, FontId::proportional(12.5), p.dim);
+    resp.clicked()
+}
+
+/// The filters' bar (`filter_bar`) and, while `open`, the filters themselves in their
+/// panel under it. Gives the filter when one of its rows was changed.
+/// Folded, what Discogs said went wrong is still said under the bar: it is why a dig
+/// through it brought nothing.
+fn filter_drawer(ui: &mut Ui, right: f32, open: &mut bool) -> Option<crate::dig::Filter> {
+    let cfg = config::load();
+    if filter_bar(ui, right, &crate::dig::filter_said(&cfg.dig, &cfg.discogs), crate::dig::filters_on(&cfg.dig, &cfg.discogs), *open) {
+        *open = !*open;
+    }
+    if !*open {
+        if cfg.dig.mode == 4
+            && let Some(why) = crate::discogs::trouble()
+        {
+            ui.colored_label(theme::danger(), crate::said::short(&why, "Discogs"));
+        }
+        return None;
+    }
+    ui.add_space(4.0);
+    let filters = Frame::new().fill(pal().hover.gamma_multiply(0.35)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 8 });
+    filters
+        .show(ui, |ui| {
+            ui.set_width(right - ui.cursor().left() - 10.0);
+            dig_filters(ui, right - 10.0)
+        })
+        .inner
+}
+
+/// The filters fold into one line and unfold at a click: folded they take the bar's
+/// height and no more, whatever the mode (Discogs has the most rows), and say what the
+/// dig is kept to; unfolded, the rows of chips are under the bar as they were.
+#[cfg(test)]
+#[test]
+fn the_filters_fold_into_a_line_and_unfold_at_a_click() {
+    let _lock = crate::limits::tests::lock();
+    let drawn = |open: bool, click: bool| {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let (mut open, mut height, mut top) = (open, 0.0, pos2(0.0, 0.0));
+        for frame in 0..5 {
+            let at = top + vec2(300.0, FILTER_BAR_H / 2.0);
+            let events = match frame {
+                1 if click => vec![egui::Event::PointerMoved(at)],
+                2 | 3 if click => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: frame == 2, modifiers: Default::default() }],
+                _ => vec![],
+            };
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.0, 680.0))), time: Some(frame as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                top = ui.cursor().min;
+                let _ = filter_drawer(ui, 1000.0, &mut open);
+                height = ui.min_rect().bottom() - top.y;
+            });
+            out.textures_delta.clear();
+        }
+        (open, height)
+    };
+    let (still_folded, folded) = drawn(false, false);
+    assert!(!still_folded && folded <= FILTER_BAR_H + 2.0, "folded, the filters take {folded}");
+    let (still_open, unfolded) = drawn(true, false);
+    assert!(still_open && unfolded >= FILTER_BAR_H + 100.0, "unfolded, they take {unfolded}");
+    assert!(drawn(false, true).0, "a click unfolds them");
+    assert!(!drawn(true, true).0, "and another folds them");
+    // (The page draws them through the drawer, and nowhere straight.)
+    let src = include_str!("views.rs");
+    // (Each named in two halves, so that these lines are not what is counted.)
+    assert_eq!(src.matches(&format!("{}(ui, page_right, &mut self.dig_filters_open)", "filter_drawer")).count(), 1);
+    assert_eq!(src.matches(&format!("{}(ui, ", "dig_filters")).count(), 1, "only the drawer draws the rows");
 }
 
 fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
@@ -9395,7 +9654,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
 
     // Each tab is as wide as its name, with its little picture before it.
     let font = FontId::new(13.5, theme::bold());
-    let tabs = [(0, "Home", "Home"), (3, "Dig", "Dig: an endless shuffle through the crates")];
+    let tabs = [(0, "Home", "Home"), (3, crate::dig::PLACE, crate::dig::PLACE_HINT)];
     let widths: Vec<f32> = tabs.iter().map(|(_, name, _)| ui.painter().layout_no_wrap((*name).to_owned(), font.clone(), p.text).size().x + 50.0).map(|w| if named { w } else { 42.0 }).collect();
     let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, H), Sense::hover());
     let rect = snap(ui, rect);
@@ -9490,7 +9749,7 @@ fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool, pinned: Option<bool
             }
             let art = Rect::from_center_size(rect.center(), vec2(44.0, 44.0));
             let round = if kind == Kind::Artist { 22.0 } else { 5.0 };
-            cover(ui, art, c.art.as_deref(), round, &c.name, kind);
+            card_cover(ui, art, c, round, kind);
             if here {
                 // The one open: ringed in the accent.
                 ui.painter().rect_stroke(art.expand(2.5), round + 2.5, Stroke::new(1.5, p.accent), egui::StrokeKind::Middle);
@@ -9511,7 +9770,7 @@ fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool, pinned: Option<bool
         ui.painter().rect_filled(rect, 4.0, p.hover);
     }
     let art = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(42.0, 42.0));
-    cover(ui, art, c.art.as_deref(), if kind == Kind::Artist { 21.0 } else { 3.0 }, &c.name, kind);
+    card_cover(ui, art, c, if kind == Kind::Artist { 21.0 } else { 3.0 }, kind);
     let text = Rect::from_min_max(pos2(art.right() + 10.0, rect.top() + 7.0), pos2(rect.right() - 6.0, rect.bottom() - 7.0));
     let (top, mut bottom) = text.split_top_bottom_at_fraction(0.54);
     text_in(ui, top, &c.name, 14.0, if here { p.accent } else { p.text });
@@ -9923,7 +10182,7 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool, is_liked: &dy
     let round = if h.kind == Kind::Artist { HERO_ART / 2.0 } else { 6.0 };
     match (&h.card.art, h.kind) {
         (None, Kind::Artist) => initial_disc(ui, l.art, &h.card.name),
-        (url, kind) => cover(ui, l.art, url.as_deref(), round, &h.card.name, kind),
+        (_, kind) => card_cover(ui, l.art, &h.card, round, kind),
     }
     if hovered {
         painter.rect_filled(l.art, round, p.lift());
@@ -10405,6 +10664,7 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
             // else their initial on a disc of their name's colour.
             (Some(url), Kind::Artist) => cover(ui, art.shrink(7.0), Some(url), (h - 14.0) / 2.0, &c.name, *kind),
             (None, Kind::Artist) => initial_disc(ui, art.shrink(7.0), &c.name),
+            (_, _) if c.id.starts_with("crate:") => card_cover(ui, art, c, 5.0, *kind),
             (Some(url), _) => art_image(ui, url, art).corner_radius(corners).paint_at(ui, art),
             (None, _) => cover(ui, art, None, 5.0, &c.name, *kind),
         }
@@ -10889,6 +11149,8 @@ fn caption(label: &str, nav: Option<&Nav>) -> String {
     match label {
         "youtube" if matches!(nav, Some(Nav::YouTube(url)) if crate::youtube::is_sound_link(url)) => "SoundCloud".to_owned(),
         "youtube" => "YouTube".to_owned(),
+        // (The crate shuffle is of the Crates: its page's label, "dig", is not shown.)
+        "dig" => crate::dig::PLACE.to_owned(),
         _ => {
             let mut chars = label.chars();
             chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
@@ -13580,7 +13842,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     }
     let art = Rect::from_min_size(rect.min, vec2(width, width));
     let round = if kind == Kind::Artist { width / 2.0 } else { 4.0 };
-    cover(ui, art, c.art.as_deref(), round, &c.name, kind);
+    card_cover(ui, art, c, round, kind);
     // The cover lightens a touch under the pointer, so the card plainly answers it.
     if hovered {
         ui.painter().rect_filled(art, round, p.lift());
