@@ -705,7 +705,7 @@ fn the_ink_on_any_fill_reads_whatever_the_fill() {
     // What is lit in the accent draws its words through it, not in the background
     // colour whatever the accent.
     let (views, settings, sync, saveto) = (include_str!("views.rs"), include_str!("settings.rs"), include_str!("sync_ui.rs"), include_str!("saveto.rs"));
-    let chip = &views[views.find("fn chip_enabled(").unwrap()..];
+    let chip = &views[views.find("fn chip_drawn(").unwrap()..];
     assert!(chip[..300].contains("if on { p.on_accent() } else { p.text }"));
     let play = &views[views.find("fn paint_play(").unwrap()..views.find("fn play_button(").unwrap()];
     assert_eq!(play.matches("p.on_accent()").count(), 3);

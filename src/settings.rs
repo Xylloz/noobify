@@ -1,7 +1,7 @@
 //! The settings page: every choice one line, in cards under six chapters on one page
 //! that scrolls, a rail to jump between them, and a search over all of them.
 
-use crate::views::{chip, chip_response};
+use crate::views::{CONTROL_HEIGHT, CONTROL_RADIUS, chip as small_chip, chip_response as small_chip_response, control_chip as chip_response, control_chip_w};
 use crate::{App, config, dig, keys, theme, update, youtube};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, pos2, vec2};
 use std::sync::atomic::Ordering;
@@ -27,10 +27,11 @@ const ROW_PAD: f32 = 8.0;
 
 /// A group of rows that belong together, on a card of its own: a hairline edge, and
 /// a faint line between its rows, so each row's words and its control read as one.
-fn card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+/// The room the card took, edge and all.
+fn card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) -> egui::Rect {
     let p = theme::pal();
     let was = CARD.with(|c| c.replace(Some(0)));
-    egui::Frame::new()
+    let drawn = egui::Frame::new()
         .fill(p.hover.gamma_multiply(0.35))
         .stroke(egui::Stroke::new(1.0, p.border))
         .corner_radius(12)
@@ -38,9 +39,12 @@ fn card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             rows(ui);
-        });
+        })
+        .response
+        .rect;
     CARD.with(|c| c.set(was));
     ui.add_space(10.0);
+    drawn
 }
 
 /// Where a row starts: in a card, under a faint line after the first, with room
@@ -227,21 +231,64 @@ fn stacks(available: f32, control: f32) -> bool {
     available < 600.0 || available - control - 16.0 < WORDS_AT_LEAST
 }
 
-/// A one-line text box for a saved setting. What is typed is held until Enter or
-/// until the box is left; then it is given back, if it differs from what was saved.
+/// A chip of Settings: `CONTROL_HEIGHT` tall with a hairline edge, as its text boxes
+/// are (see `text_box`), so the two side by side are one line. True when clicked.
+fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
+    chip_response(ui, label, on).clicked()
+}
+
+/// A one-line text box as Settings draws them, `width` wide and `height` tall: the
+/// chips' fill, corners and hairline edge (see `views::control_chip`), its words in
+/// the middle of its height.
+fn text_box(text: &mut String, width: f32, height: f32) -> egui::TextEdit<'_> {
+    let p = theme::pal();
+    let frame = egui::Frame::new().fill(p.hover).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(CONTROL_RADIUS).inner_margin(egui::Margin::symmetric(8, 0));
+    egui::TextEdit::singleline(text).desired_width(width).min_size(vec2(width, height)).align(egui::Align2::LEFT_CENTER).frame(frame)
+}
+
+/// The ring around a text box while it is typed in: its edge in the accent, and a
+/// soft band of it outside, so the box being typed in is never in doubt. On whole
+/// pixels, as the box is.
+fn focus_ring(ui: &Ui, resp: &egui::Response) {
+    use egui::emath::GuiRounding as _;
+    if !resp.has_focus() {
+        return;
+    }
+    let accent = theme::pal().accent;
+    let rect = resp.rect.round_to_pixels(ui.pixels_per_point());
+    let r = f32::from(CONTROL_RADIUS);
+    ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, r + 2.0, egui::Stroke::new(2.0, accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+}
+
+/// A one-line text box for a saved setting, as tall as a chip (`CONTROL_HEIGHT`).
+/// What is typed is held until Enter or until the box is left; then it is given back,
+/// if it differs from what was saved.
 pub(crate) fn field(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool) -> Option<String> {
+    field_of(ui, id, saved, hint, secret, CONTROL_HEIGHT).0
+}
+
+/// `field`, `height` tall (among chips of another height, on another page), with the
+/// box as it was drawn. As wide as the room left, between 90 and 220.
+pub(crate) fn field_of(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool, height: f32) -> (Option<String>, egui::Response) {
+    let width = (ui.available_width() - 8.0).clamp(90.0, 220.0);
+    field_wide(ui, id, saved, hint, secret, vec2(width, height))
+}
+
+/// `field`, of a size given.
+fn field_wide(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool, size: egui::Vec2) -> (Option<String>, egui::Response) {
     let id = egui::Id::NULL.with(("setting", id));
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| saved.to_owned());
-    let width = (ui.available_width() - 8.0).clamp(90.0, 220.0);
-    let resp = ui.add(egui::TextEdit::singleline(&mut text).hint_text(hint).password(secret).desired_width(width).background_color(theme::pal().hover));
+    let resp = ui.add(text_box(&mut text, size.x, size.y).hint_text(hint).password(secret));
+    focus_ring(ui, &resp);
     if resp.lost_focus() {
         ui.data_mut(|d| d.remove::<String>(id));
-        return (text.trim() != saved).then(|| text.trim().to_owned());
+        return ((text.trim() != saved).then(|| text.trim().to_owned()), resp);
     }
     if resp.has_focus() {
         ui.data_mut(|d| d.insert_temp(id, text));
     }
-    None
+    (None, resp)
 }
 
 /// An on/off switch. True when it was clicked.
@@ -414,7 +461,8 @@ fn accent_swatches(ui: &mut Ui, o: &mut theme::ThemeOverrides) {
         if let Some(typed) = hex_field(ui, "accent", own) {
             set(typed);
         }
-        if picked != (None, None) && chip_response(ui, "Reset", false).on_hover_text("Back to the theme's own accent.").clicked() {
+        // (A small chip: this row is as tall as its swatches.)
+        if picked != (None, None) && small_chip_response(ui, "Reset", false).on_hover_text("Back to the theme's own accent.").clicked() {
             o.set(Slot::Accent, None);
             o.set(Slot::Secondary, None);
         }
@@ -542,7 +590,10 @@ impl Tab {
             Tab::Playback => "Playback",
             Tab::Appearance => "Appearance",
             Tab::Library => "Library",
-            Tab::Connections => "Connections",
+            // (Shown as "Account": the listener's own name and picture lead it, then
+            // what is connected to it. Should the profile get a tab of its own, this
+            // is "Connections" again and the new tab takes the name.)
+            Tab::Connections => "Account",
             Tab::Shortcuts => "Shortcuts",
             Tab::Updates => "Updates",
         }
@@ -663,18 +714,18 @@ static ROWS: [Entry; 56] = [
     e(Row::SongCache, Tab::Library, "Offline & cache storage", "Where downloaded, saved and liked songs are kept, to play instantly and offline.", "bank song cache disk drive storage space size gb limit move folder location offline"),
     e(Row::CacheFull, Tab::Library, "When the cache is full", "Make room drops the songs unplayed longest. Keep only saved keeps saved and liked.", "bank policy evict storage disk"),
     e(Row::ClearCache, Tab::Library, "Clear cached data", "Cached songs, or saved covers, lyrics and pages. Saved and liked songs stay.", "cache delete free space disk storage bank reset"),
-    e(Row::Name, Tab::Connections, "Your name", "Shown in the corner, and to friends in a listening party.", "profile display nickname username"),
-    e(Row::Picture, Tab::Connections, "Your picture", "Shown beside your name, here and in listening parties.", "avatar photo profile image pfp"),
+    e(Row::Name, Tab::Connections, "Your name", "Shown in the corner, and to friends in a listening party.", "profile display nickname username account"),
+    e(Row::Picture, Tab::Connections, "Your picture", "Shown beside your name, here and in listening parties.", "avatar photo profile image pfp account"),
     e(Row::ShareStats, Tab::Connections, "Share stats", "Friends in a party can right-click you to see your stats card.", "parties privacy listening"),
     e(Row::Showcase, Tab::Connections, "Showcased playlist", "One of your playlists, on your stats card for friends to see.", "party featured"),
     e(Row::Reactions, Tab::Connections, "Show reactions in parties", "Hearts and emoji from friends float up on your screen.", "party floating"),
     e(Row::StatsFields, Tab::Connections, "Stats fields", "What friends in a party see on your stats card.", "what your stats show discord widget top artists songs"),
-    e(Row::Spotify, Tab::Connections, "Spotify", "Adds your playlists, liked songs and Spotify's own mixes.", "account sign in login connect out"),
-    e(Row::SpotifyDevices, Tab::Connections, "Include plays from other Spotify devices", "Adds recent listens from your phone or other Spotify apps to your stats.", "recently played history"),
-    e(Row::Discord, Tab::Connections, "Discord", "Shows what you're playing on your Discord profile. Never what you look at.", "rpc rich presence status activity browsing"),
-    e(Row::DiscordWidget, Tab::Connections, "Discord profile widget", "Show your listening stats on your Discord profile.", "connect"),
-    e(Row::SoundCloud, Tab::Connections, "SoundCloud", "Adds your SoundCloud likes and playlists. Type your profile name or paste its link.", "sc account private token oauth"),
-    e(Row::LastFm, Tab::Connections, "Last.fm", "Sends the songs you play to your Last.fm profile.", "lastfm scrobble scrobbling api key keys shared secret"),
+    e(Row::Spotify, Tab::Connections, "Spotify", "Adds your playlists, liked songs and Spotify's own mixes.", "account connections sign in login connect out"),
+    e(Row::SpotifyDevices, Tab::Connections, "Include plays from other Spotify devices", "Adds recent listens from your phone or other Spotify apps to your stats.", "recently played history account connections"),
+    e(Row::Discord, Tab::Connections, "Discord", "Shows what you're playing on your Discord profile. Never what you look at.", "rpc rich presence status activity browsing account connections"),
+    e(Row::DiscordWidget, Tab::Connections, "Discord profile widget", "Show your listening stats on your Discord profile.", "connect account connections"),
+    e(Row::SoundCloud, Tab::Connections, "SoundCloud", "Adds your SoundCloud likes and playlists. Type your profile name or paste its link.", "sc account connections private token oauth"),
+    e(Row::LastFm, Tab::Connections, "Last.fm", "Sends the songs you play to your Last.fm profile.", "lastfm scrobble scrobbling api key keys shared secret account connections"),
     e(Row::MediaKeys, Tab::Shortcuts, "Hardware media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", "pause next previous"),
     e(Row::Global, Tab::Shortcuts, "Global shortcuts", "Play, skip and set the volume from any app or game.", "hotkey hotkeys keybind keybinds keybinding rebind keys work from anywhere customize customise"),
     e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", concat!("Every key noobify knows. ", keys::ctrl!("/"), " from anywhere."), "keyboard hotkey cheat sheet help list"),
@@ -1104,6 +1155,11 @@ pub(crate) struct Page {
     colors: Option<theme::ThemeOverrides>,
     /// What is in Custom's box for a theme code to paste.
     theme_code: String,
+    /// A row asked for from elsewhere (see `App::open_settings_at`), with its chapter:
+    /// kept through the page's opening, and gone to on the next frame drawn.
+    aim: Option<(Tab, Row)>,
+    /// The row to bring into view and type in, once it is next drawn.
+    focus: Option<Row>,
 }
 
 impl Page {
@@ -1136,6 +1192,18 @@ impl Page {
         self.clearing = None;
     }
 
+    /// Goes to the row asked for from elsewhere, if one was (`aim`): its chapter lit
+    /// as if picked on the rail, the search over so the row is there, and the row
+    /// itself brought into view and typed in where it is drawn (`focus`), rather than
+    /// its chapter's name scrolled to the top.
+    fn arrive(&mut self) {
+        if let Some((tab, row)) = self.aim.take() {
+            self.pick(tab);
+            self.jump = None;
+            self.focus = Some(row);
+        }
+    }
+
     /// A clear waiting to be confirmed waits only while its row is there: hidden by a
     /// search, it is forgotten, so "Confirm clear?" is never met again already armed.
     fn keep_to(&mut self, filter: &Filter) {
@@ -1162,6 +1230,94 @@ const RAIL_FROM: f32 = 780.0;
 /// Whether the chapters are a rail on the left (or pills across the top).
 fn railed(width: f32) -> bool {
     width >= RAIL_FROM
+}
+
+/// How large the listener's picture is on their profile card.
+const PROFILE_FACE: f32 = 52.0;
+
+/// The room around what is on the profile card: the same above it, under it and to
+/// its left (the card's own inset at the sides, see `card`).
+const PROFILE_PAD: f32 = 16.0;
+
+/// The least width the name's box keeps beside the picture's chips; with less, the
+/// chips go under it.
+const NAME_AT_LEAST: f32 = 120.0;
+
+/// The profile card as it was drawn.
+struct ProfileCard {
+    /// The room its content took, inside the card's padding.
+    area: egui::Rect,
+    /// The picture: a click changes it.
+    avatar: egui::Response,
+    /// The name's box, and a new name once one was typed.
+    field: egui::Response,
+    named: Option<String>,
+    /// "Change" (or "Pick a picture" without one), and "Remove" with one.
+    change: egui::Response,
+    remove: Option<egui::Response>,
+}
+
+/// The listener's name and picture, as a card's one row. On the left the picture as
+/// it is shown, round, in the middle of the card's height (a click changes it: a
+/// veil and a pencil say so, see `views::face_button`), then what the row is, and
+/// under that the name to type (`saved`; empty, `shown` is its hint). The picture's
+/// chips are on the same line as the name's box, at the card's right edge, where
+/// every row below has its control; where that would leave the box less than
+/// `NAME_AT_LEAST`, they go under it, together. The same room above, under and left
+/// of it all.
+fn profile_card(ui: &mut Ui, shown: &str, saved: &str, picture: Option<&std::sync::Arc<Vec<u8>>>) -> ProfileCard {
+    use egui::emath::GuiRounding as _;
+    let p = theme::pal();
+    let px = ui.pixels_per_point();
+    let carded = row_start(ui);
+    ui.add_space(PROFILE_PAD - ROW_PAD);
+    let origin = ui.cursor().min.round_to_pixels(px);
+    let right = origin.x + ui.available_width();
+    let child = |ui: &mut Ui, salt: &str, rect: egui::Rect, layout: Layout| ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(layout));
+
+    // What the row is, beside the picture.
+    let left = origin.x + PROFILE_FACE + 14.0;
+    let mut words = child(ui, "profile words", egui::Rect::from_min_max(pos2(left, origin.y), pos2(right, origin.y + 400.0)), Layout::top_down(Align::Min));
+    words.spacing_mut().item_spacing.y = 1.0;
+    name_line(&mut words, "Your name and picture", None);
+    words.label(RichText::new(keep_last_words(entry(Row::Name).about)).size(11.5).color(p.dim));
+
+    // The name's box and the picture's chips: one line, the chips at the right edge.
+    let y = (words.min_rect().bottom() + 6.0).round_to_pixels(px);
+    let line = egui::Rect::from_min_max(pos2(left, y), pos2(right, y + CONTROL_HEIGHT));
+    let pick = if picture.is_some() { "Change" } else { "Pick a picture" };
+    let chips = control_chip_w(ui, pick) + if picture.is_some() { 6.0 + control_chip_w(ui, "Remove") } else { 0.0 };
+    let room = line.width() - chips - 16.0;
+    let (named, field, change, remove, bottom);
+    if room >= NAME_AT_LEAST {
+        // (From the right edge: the last added is leftmost.)
+        let mut at = child(ui, "profile chips", line, Layout::right_to_left(Align::Center));
+        at.spacing_mut().item_spacing.x = 6.0;
+        remove = picture.is_some().then(|| chip_response(&mut at, "Remove", false));
+        change = chip_response(&mut at, pick, picture.is_none());
+        let mut at = child(ui, "profile name", line, Layout::left_to_right(Align::Center));
+        (named, field) = field_wide(&mut at, "profile-name", saved, shown, false, vec2(room.min(220.0), CONTROL_HEIGHT));
+        bottom = line.bottom();
+    } else {
+        let mut at = child(ui, "profile name", line, Layout::left_to_right(Align::Center));
+        (named, field) = field_wide(&mut at, "profile-name", saved, shown, false, vec2(line.width().clamp(90.0, 220.0), CONTROL_HEIGHT));
+        let under = line.translate(vec2(0.0, CONTROL_HEIGHT + 6.0));
+        let mut at = child(ui, "profile chips", under, Layout::left_to_right(Align::Center));
+        at.spacing_mut().item_spacing.x = 6.0;
+        change = chip_response(&mut at, pick, picture.is_none());
+        remove = picture.is_some().then(|| chip_response(&mut at, "Remove", false));
+        bottom = under.bottom();
+    }
+
+    // The picture, in the middle of it all.
+    let area = egui::Rect::from_min_max(origin, pos2(right, bottom.max(origin.y + PROFILE_FACE)));
+    let face = egui::Rect::from_center_size(pos2(origin.x + PROFILE_FACE / 2.0, area.center().y), vec2(PROFILE_FACE, PROFILE_FACE));
+    let avatar = crate::views::face_button(ui, face, "profile avatar", shown, picture);
+    ui.allocate_rect(area, Sense::hover());
+    // (Less the room egui leaves after what was last drawn, so under is as above.)
+    ui.add_space(PROFILE_PAD - ROW_PAD - ui.spacing().item_spacing.y);
+    row_end(ui, carded);
+    ProfileCard { area, avatar, field, named, change, remove }
 }
 
 impl App {
@@ -1339,6 +1495,7 @@ impl App {
         if self.settings.visit != Some(self.visit) {
             self.settings.opened(self.visit);
         }
+        self.settings.arrive();
         // Read once per frame drawn: other threads change it too (the folder picker).
         let cfg = config::load();
 
@@ -1450,7 +1607,19 @@ impl App {
                 ctx.request_repaint();
             }
         }
+        // (A row asked for that wasn't drawn is not waited for.)
+        self.settings.focus = None;
         ui.advance_cursor_after_rect(rest);
+    }
+
+    /// Opens Settings at one row, from elsewhere (the account menu's "Edit profile"):
+    /// its chapter, with nothing searched for, the row in view and its box typed in.
+    pub(crate) fn open_settings_at(&mut self, ctx: &egui::Context, tab: Tab, row: Row) {
+        self.settings.aim = Some((tab, row));
+        if !matches!(self.nav, Some(crate::Nav::Settings)) {
+            self.open(ctx, crate::Nav::Settings);
+        }
+        ctx.request_repaint();
     }
 
     /// What decides which of the rows that aren't always there are there now.
@@ -1878,7 +2047,8 @@ impl App {
                     self.toast = Some((std::time::Instant::now(), "Theme code copied".into()));
                 }
                 // Pasted into its own box (Ctrl+V), and read as soon as it is whole.
-                let resp = ui.add(egui::TextEdit::singleline(&mut self.settings.theme_code).hint_text("Paste a theme code").char_limit(200).desired_width(176.0).background_color(p.hover));
+                let resp = ui.add(text_box(&mut self.settings.theme_code, 176.0, CONTROL_HEIGHT).hint_text("Paste a theme code").char_limit(200));
+                focus_ring(ui, &resp);
                 let typed = self.settings.theme_code.trim().to_owned();
                 if !typed.is_empty() && (resp.changed() || resp.lost_focus()) {
                     match theme::ThemeOverrides::from_code(&typed) {
@@ -2040,10 +2210,11 @@ impl App {
                 };
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)), |ui| {
-                    if chip(ui, "Remove", false) {
+                    // (Small chips: a folder's line is 24 tall.)
+                    if small_chip(ui, "Remove", false) {
                         remove = Some(folder.clone());
                     }
-                    if there && chip(ui, "Open", false) {
+                    if there && small_chip(ui, "Open", false) {
                         open = Some(folder.clone());
                     }
                     if there {
@@ -2330,42 +2501,26 @@ impl App {
         }
     }
 
-    /// Your name and picture on one row: the picture as it is shown, round, beside
-    /// the name to type and the buttons to change or remove the picture. (Empty, the
+    /// Your name and picture, on a card of their own (see `profile_card`). (Empty, the
     /// name is Spotify's, or the Windows account's without it.)
     fn profile_row(&mut self, ui: &mut Ui, cfg: &config::Config) {
-        let p = theme::pal();
         let picture = crate::profile::picture();
         let shown = self.profile_name();
-        let (mut named, mut pick) = (None, None);
-        let carded = row_start(ui);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            let (face, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
-            crate::views::face(ui, face, &shown, picture.as_ref());
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                name_line(ui, "Your name and picture", None);
-                ui.label(RichText::new(keep_last_words(entry(Row::Name).about)).size(11.5).color(p.dim));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    named = field(ui, "profile-name", &cfg.profile_name, &shown, false);
-                    if chip(ui, if picture.is_some() { "Change" } else { "Pick a picture" }, picture.is_none()) {
-                        pick = Some(true);
-                    }
-                    if picture.is_some() && chip(ui, "Remove", false) {
-                        pick = Some(false);
-                    }
-                });
-            });
-        });
-        row_end(ui, carded);
-        if let Some(name) = named {
+        let asked = self.settings.focus == Some(Row::Name);
+        let drawn = profile_card(ui, &shown, &cfg.profile_name, picture.as_ref());
+        // Asked for from the account menu: in view, and its name ready to type.
+        if asked {
+            self.settings.focus = None;
+            ui.scroll_to_rect(drawn.area.expand(48.0), Some(Align::Center));
+            drawn.field.request_focus();
+        }
+        if let Some(name) = drawn.named {
             config::update(|c| c.profile_name = name);
         }
-        if let Some(pick) = pick {
-            self.pick_picture(ui.ctx(), pick);
+        if drawn.avatar.clicked() || drawn.change.clicked() {
+            self.pick_picture(ui.ctx(), true);
+        } else if drawn.remove.is_some_and(|r| r.clicked()) {
+            self.pick_picture(ui.ctx(), false);
         }
     }
 
@@ -3014,7 +3169,7 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
             Older::Failed(why) => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::said::short(&why, update::host())).size(12.0).color(p.dim));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| again = chip(ui, "Try again", false));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| again = small_chip(ui, "Try again", false));
                 });
             }
             Older::Found(past) => {
@@ -3098,7 +3253,7 @@ fn taken_back(ui: &mut Ui, id: &str, items: &[(String, String)], word: &str) -> 
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name.chars().take(60).collect::<String>()).size(12.5).color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if chip(ui, word, false) {
+                        if small_chip(ui, word, false) {
                             back = Some(Some(key.clone()));
                         }
                     });
@@ -3148,7 +3303,7 @@ mod tests {
         for tab in Tab::ALL {
             assert!(ROWS.iter().any(|e| e.tab == tab), "{tab:?}");
         }
-        assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library", "Connections", "Shortcuts", "Updates"]);
+        assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library", "Account", "Shortcuts", "Updates"]);
         // One word each, so the rail never cuts one off.
         assert!(Tab::ALL.iter().all(|t| !t.name().contains(' ')));
     }
@@ -3672,6 +3827,265 @@ mod tests {
         assert!(matching("system").contains(&Row::Font) && matching("segoe").contains(&Row::Font));
         for mood in ["dusk", "sakura", "moss", "nord"] {
             assert!(matching(mood).contains(&Row::Theme), "{mood}");
+        }
+    }
+
+    // ---- The profile card, measured as it is drawn.
+
+    /// The profile card and the card under it, as they were drawn.
+    struct Drawn {
+        card: egui::Rect,
+        area: egui::Rect,
+        avatar: egui::Rect,
+        field: egui::Rect,
+        change: egui::Rect,
+        remove: Option<egui::Rect>,
+        /// The right edge of the switch on the card under it.
+        rail: f32,
+    }
+
+    /// The Settings column at the window sizes the page is looked at in, as the app
+    /// itself measured it in a test run (its library and queue beside the page):
+    /// 1024x680, 1280x800, and the widest it gets.
+    const AT_1024: f32 = 391.59375;
+    const AT_1280: f32 = 647.59375;
+    const WIDEST: f32 = WIDTH;
+
+    /// The profile card in a column `column` wide at `px` pixels a point, with a
+    /// picture or without, over a card whose row has a switch (as "Listening parties"
+    /// has under it).
+    fn profile_drawn(column: f32, px: f32, picture: bool) -> Drawn {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(px);
+        let pic = picture.then(|| std::sync::Arc::new(vec![0u8; 16]));
+        let mut drawn = None;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(column);
+                    let mut profile = None;
+                    let card_rect = card(ui, |ui| profile = Some(profile_card(ui, "demo", "", pic.as_ref())));
+                    let mut rail = 0.0;
+                    card(ui, |ui| {
+                        row(ui, "Share stats", "Friends in a party can right-click you to see your stats card.", |ui| {
+                            switch(ui, true);
+                            rail = ui.min_rect().right();
+                        })
+                    });
+                    let profile = profile.unwrap();
+                    drawn = Some(Drawn { card: card_rect, area: profile.area, avatar: profile.avatar.rect, field: profile.field.rect, change: profile.change.rect, remove: profile.remove.map(|r| r.rect), rail });
+                });
+            });
+            out.textures_delta.clear();
+        }
+        drawn.unwrap()
+    }
+
+    /// Every size, scale and picture state the card is held to.
+    fn every_profile() -> Vec<(String, Drawn)> {
+        let mut all = Vec::new();
+        for column in [AT_1024, AT_1280, WIDEST] {
+            for px in [1.0, 1.25, 1.5] {
+                for picture in [true, false] {
+                    all.push((format!("{column} wide at {px}x, picture {picture}"), profile_drawn(column, px, picture)));
+                }
+            }
+        }
+        all
+    }
+
+    /// The name's box and the picture's chips are one control height on one line:
+    /// before, the box was 21 tall beside chips of 24, a step between them.
+    #[test]
+    fn the_profile_cards_box_and_chips_are_one_height_on_one_line() {
+        for (what, d) in every_profile() {
+            for chip in [Some(d.change), d.remove].into_iter().flatten() {
+                assert!((d.field.height() - chip.height()).abs() <= 0.5, "{what}: box {} tall, chip {}", d.field.height(), chip.height());
+                assert!((d.field.center().y - chip.center().y).abs() <= 0.5, "{what}: box at {}, chip at {}", d.field.center().y, chip.center().y);
+            }
+            assert!((d.field.height() - CONTROL_HEIGHT).abs() <= 0.5, "{what}: {}", d.field.height());
+        }
+    }
+
+    /// The picture is in the middle of the card's height, and the card's content has
+    /// the same room above it, under it and to its left: before, the picture hung
+    /// from the top (8 to 30 from the middle) with 9 above the content and 12 under.
+    #[test]
+    fn the_profile_cards_picture_is_centred_and_its_padding_even() {
+        for (what, d) in every_profile() {
+            assert!((d.avatar.center().y - d.card.center().y).abs() <= 1.0, "{what}: picture at {}, card's middle {}", d.avatar.center().y, d.card.center().y);
+            assert!((d.avatar.width() - 52.0).abs() <= 0.5 && (d.avatar.height() - 52.0).abs() <= 0.5, "{what}: {:?}", d.avatar.size());
+            let content = d.area.union(d.avatar).union(d.field).union(d.change);
+            let (above, under, left) = (content.top() - d.card.top(), d.card.bottom() - content.bottom(), content.left() - d.card.left());
+            assert!((above - under).abs() <= 1.0, "{what}: {above} above, {under} under");
+            assert!((above - left).abs() <= 1.0, "{what}: {above} above, {left} to the left");
+        }
+    }
+
+    /// The picture's chips end at the card's right edge where the switch of the card
+    /// under it ends, as every Settings row's control does: before, they trailed the
+    /// name's box, 10 to 235 short of it.
+    #[test]
+    fn the_profile_cards_chips_end_where_the_controls_below_do() {
+        for (what, d) in every_profile() {
+            let right = d.remove.unwrap_or(d.change).right().max(d.change.right());
+            assert!((right - d.rail).abs() <= 1.0, "{what}: chips end at {right}, the switch below at {}", d.rail);
+            assert!(d.field.right() <= d.change.left() - 6.0, "{what}: the box {:?} runs into the chips {:?}", d.field, d.change);
+        }
+    }
+
+    /// At 1024x680 (and at every size held to) Change and Remove are side by side:
+    /// before, Remove went to a line of its own there.
+    #[test]
+    fn change_and_remove_are_never_split_across_lines() {
+        for (what, d) in every_profile() {
+            if let Some(remove) = d.remove {
+                assert!((remove.top() - d.change.top()).abs() <= 0.5, "{what}: Change at {}, Remove at {}", d.change.top(), remove.top());
+                assert!(remove.left() >= d.change.right(), "{what}: {:?} {remove:?}", d.change);
+            }
+        }
+        // In a column too narrow for the box beside them, they go under it together,
+        // from where the box starts.
+        for px in [1.0, 1.5] {
+            let d = profile_drawn(300.0, px, true);
+            let remove = d.remove.unwrap();
+            assert!(d.change.top() >= d.field.bottom(), "{px}: {:?} {:?}", d.field, d.change);
+            assert!((remove.top() - d.change.top()).abs() <= 0.5 && (d.change.left() - d.field.left()).abs() <= 0.5, "{px}: {:?} {remove:?} {:?}", d.change, d.field);
+            assert!((d.avatar.center().y - d.card.center().y).abs() <= 1.0, "{px}");
+            assert!(remove.right() <= d.rail + 0.5, "{px}: {remove:?} runs past {}", d.rail);
+        }
+    }
+
+    /// The card is laid out by how wide its chips will be before they are drawn: that
+    /// is how wide they then are.
+    #[test]
+    fn a_control_chip_is_as_wide_as_it_is_reckoned() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for label in ["Change", "Remove", "Pick a picture"] {
+                let reckoned = control_chip_w(ui, label);
+                let drawn = chip_response(ui, label, false).rect;
+                assert!((drawn.width() - reckoned).abs() <= 0.5, "{label}: {} drawn, {reckoned} reckoned", drawn.width());
+                assert!((drawn.height() - CONTROL_HEIGHT).abs() <= 0.5, "{label}: {}", drawn.height());
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A text box and a chip in a row of Settings are one height, whichever comes
+    /// first, in a row with words under its name and in one without.
+    #[test]
+    fn a_rows_box_and_chip_are_one_height() {
+        let ctx = egui::Context::default();
+        for about in ["", "Adds your SoundCloud likes and playlists."] {
+            let (mut boxed, mut chipped) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(600.0);
+                    row(ui, "SoundCloud", about, |ui| {
+                        boxed = field_of(ui, "test-row-box", "", "profile name or link", false, CONTROL_HEIGHT).1.rect;
+                        chipped = chip_response(ui, "Private token\u{2026}", false).rect;
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            assert!((boxed.height() - chipped.height()).abs() <= 0.5 && (boxed.center().y - chipped.center().y).abs() <= 0.5, "{about:?}: {boxed:?} {chipped:?}");
+        }
+    }
+
+    /// A box being typed in is ringed in the accent, its edge and a soft band outside
+    /// it; one that isn't has only its hairline edge.
+    #[test]
+    fn a_box_being_typed_in_is_ringed_in_the_accent() {
+        let ctx = egui::Context::default();
+        let accent = theme::pal().accent;
+        let (mut boxed, mut focused) = (egui::Rect::NOTHING, false);
+        // The accent's strokes around the box, by width.
+        let mut rings = Vec::new();
+        for frame in 0..6 {
+            let at = if boxed.is_finite() { boxed.center() } else { pos2(5.0, 5.0) };
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            if let Some(pressed) = match frame {
+                3 => Some(true),
+                4 => Some(false),
+                _ => None,
+            } {
+                events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            }
+            let input = egui::RawInput { events, focused: true, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 200.0))), time: Some(frame as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.add_space(20.0);
+                let resp = field_of(ui, "test-ring", "", "a name", false, CONTROL_HEIGHT).1;
+                (boxed, focused) = (resp.rect, resp.has_focus());
+            });
+            out.textures_delta.clear();
+            rings = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.stroke.color == accent || r.stroke.color == accent.gamma_multiply(0.35) => Some((r.rect, r.stroke.width, r.stroke.color)),
+                    _ => None,
+                })
+                .collect();
+            if frame == 2 {
+                assert!(!focused && rings.is_empty(), "ringed before it is typed in: {rings:?}");
+                assert!((boxed.height() - CONTROL_HEIGHT).abs() <= 0.5, "{boxed:?}");
+            }
+        }
+        assert!(focused, "a click in the box doesn't start typing in it");
+        assert_eq!(rings.len(), 2, "{rings:?}");
+        assert!(rings.iter().any(|(rect, width, colour)| *width == 1.0 && *colour == accent && (rect.width() - boxed.width()).abs() <= 1.0), "{rings:?}");
+        assert!(rings.iter().any(|(_, width, colour)| *width == 2.0 && *colour == accent.gamma_multiply(0.35)), "{rings:?}");
+    }
+
+    /// "Edit profile" in the account menu: the Account chapter lit, no search left
+    /// over the page, and the name's row the one to bring into view and type in,
+    /// through the page's opening (which forgets everything else).
+    #[test]
+    fn a_row_asked_for_from_elsewhere_is_gone_to_when_the_page_opens() {
+        let mut page = Page { query: "cache".into(), ..Default::default() };
+        page.aim = Some((Tab::Connections, Row::Name));
+        page.opened(3);
+        assert_eq!(page.aim, Some((Tab::Connections, Row::Name)), "kept through the opening");
+        page.arrive();
+        assert_eq!((page.tab, page.query.as_str(), page.focus, page.aim), (Tab::Connections, "", Some(Row::Name), None));
+        // (The row is scrolled to where it is drawn, not its chapter's name to the top.)
+        assert_eq!(page.jump, None);
+        assert!(page.hold.is_some_and(|h| h.tab == Tab::Connections), "the chapter stays lit while the page goes there");
+        // With nothing asked for, nothing changes.
+        let mut page = Page { query: "cache".into(), tab: Tab::Library, ..Default::default() };
+        page.arrive();
+        assert_eq!((page.tab, page.query.as_str(), page.focus), (Tab::Library, "cache", None));
+        // The search over, the profile's rows are there to go to.
+        let found = Filter::new("", &all());
+        assert!(found.shows(Row::Name) && found.shows(Row::Picture));
+    }
+
+    /// The chapter is shown as "Account"; what it was called, and what people call
+    /// what is on it, still find its rows.
+    #[test]
+    fn the_account_chapter_is_found_by_its_old_name_and_its_rows_words() {
+        assert_eq!(Tab::Connections.name(), "Account");
+        let finds = |query: &str, rows: &[Row]| {
+            let found = Filter::new(query, &all());
+            assert!(found.searching && found.in_tab(Tab::Connections), "{query:?} finds nothing on Account");
+            for row in rows {
+                assert!(found.shows(*row), "{query:?} doesn't find {row:?}: {:?}", matching(query));
+            }
+        };
+        let services = [Row::Spotify, Row::SpotifyDevices, Row::Discord, Row::DiscordWidget, Row::SoundCloud, Row::LastFm];
+        finds("connections", &services);
+        finds("Connections", &services);
+        finds("account", &services);
+        finds("account", &[Row::Name, Row::Picture]);
+        finds("profile", &[Row::Name, Row::Picture]);
+        finds("avatar", &[Row::Picture]);
+        finds("pfp", &[Row::Picture]);
+        finds("spotify", &[Row::Spotify, Row::SpotifyDevices]);
+        // (The profile card is one row for both: a search for either shows it.)
+        for query in ["avatar", "pfp", "nickname"] {
+            assert!(Filter::new(query, &all()).any(&[Row::Name, Row::Picture]), "{query}");
         }
     }
 }

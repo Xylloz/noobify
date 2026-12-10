@@ -1445,20 +1445,23 @@ impl App {
                 }
                 let mut to_settings = keys::hit(ui.ctx(), Hot::Settings);
                 let mut to_stats = false;
+                let mut to_profile = false;
                 let chip = profile_chip(ui, &name);
                 crate::tour::mark(ui, "account", chip.rect);
                 let mut sign = false;
                 right_popover(&chip).show(|ui| {
                     ui.set_width(236.0);
-                    ui.horizontal(|ui| {
-                        let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                        face(ui, mark, &name, crate::profile::picture().as_ref());
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(&name).strong().color(p.text));
-                            let (dot, words) = if self.no_spotify { (p.dim, "Spotify not connected") } else { (theme::place_colour("Spotify"), "Spotify connected") };
-                            ui.label(RichText::new(format!("\u{25cf} {words}")).size(11.5).color(dot));
-                        });
-                    });
+                    // The head: the mark changes the picture, the name beside it opens
+                    // the profile in Settings. Either closes the menu first, so it is
+                    // never left open behind the file dialog or over the page.
+                    let head = account_head(ui, &name, crate::profile::picture().as_ref(), !self.no_spotify);
+                    if head.avatar.clicked() {
+                        ui.close();
+                        self.pick_picture(ui.ctx(), true);
+                    } else if head.profile.clicked() {
+                        ui.close();
+                        to_profile = true;
+                    }
                     ui.separator();
                     let item = |ui: &mut Ui, icon: &str, text: &str, keys: &str| {
                         let words = format!("{icon}{}{text}", theme::gap());
@@ -1495,7 +1498,9 @@ impl App {
                 if sign {
                     self.sign_out();
                 }
-                if to_settings && !matches!(self.nav, Some(Nav::Settings)) {
+                if to_profile {
+                    self.open_settings_at(&ctx, crate::settings::Tab::Connections, crate::settings::Row::Name);
+                } else if to_settings && !matches!(self.nav, Some(Nav::Settings)) {
                     self.open(&ctx, Nav::Settings);
                 }
                 if to_stats && !matches!(self.nav, Some(Nav::Stats)) {
@@ -9636,7 +9641,7 @@ fn discogs_filters(ui: &mut Ui, right: f32) -> bool {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_sized(vec2(52.0, 22.0), Label::new(""));
         let typed = if COUNTRIES.contains(&now.country.as_str()) { "" } else { now.country.as_str() };
-        if let Some(country) = crate::settings::field(ui, "discogs-country", typed, "or another country", false) {
+        if let Some(country) = crate::settings::field_of(ui, "discogs-country", typed, "or another country", false, 22.0).0 {
             now.country = country;
         }
     });
@@ -9675,16 +9680,48 @@ pub(crate) fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Respons
     chip_enabled(ui, label, on, true)
 }
 
+/// How tall a control of Settings is, its text boxes and its chips alike, so a box
+/// and a chip side by side are one line (28 pt is whole pixels at every display scale
+/// Windows offers up to 175%).
+pub(crate) const CONTROL_HEIGHT: f32 = 28.0;
+
+/// How round a control's corners are.
+pub(crate) const CONTROL_RADIUS: u8 = 6;
+
+/// A chip as Settings draws its own: `CONTROL_HEIGHT` tall, with a hairline edge, as
+/// its text boxes are (see `settings::field`). (The chips of the other pages keep
+/// their own, lower height: see `chip`.)
+pub(crate) fn control_chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
+    chip_drawn(ui, label, on, true, true)
+}
+
+/// How wide `control_chip` comes out for `label`: its words, its padding and its edge.
+pub(crate) fn control_chip_w(ui: &Ui, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.0), Color32::PLACEHOLDER).size().x + 2.0 * CHIP_PADDING.x + 2.0
+}
+
+/// The room between a chip's words and its edge.
+const CHIP_PADDING: egui::Vec2 = vec2(9.0, 4.0);
+
 /// A chip that can't be clicked for now (`enabled` false): greyed, as egui greys it.
 fn chip_enabled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Response {
+    chip_drawn(ui, label, on, enabled, false)
+}
+
+/// A chip; `control`: one of Settings' own (see `control_chip`).
+fn chip_drawn(ui: &mut Ui, label: &str, on: bool, enabled: bool, control: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.on_accent() } else { p.text });
     let fill = if on { p.accent } else { p.hover };
     // Its own padding, set and put back rather than in a scope: a scope takes all the
     // room left in the row, so a row of chips that wraps never wrapped (the last one
     // ran off the page instead, widening it for the list below).
-    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, vec2(9.0, 4.0));
-    let resp = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend));
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, CHIP_PADDING);
+    let mut button = egui::Button::new(text).fill(fill).corner_radius(CONTROL_RADIUS).wrap_mode(egui::TextWrapMode::Extend);
+    if control {
+        button = button.min_size(vec2(0.0, CONTROL_HEIGHT)).stroke(Stroke::new(1.0, if on { fill } else { p.border }));
+    }
+    let resp = ui.add_enabled(enabled, button);
     ui.spacing_mut().button_padding = padding;
     resp
 }
@@ -13420,6 +13457,165 @@ pub(crate) fn face(ui: &Ui, rect: Rect, name: &str, pic: Option<&std::sync::Arc<
     avatar(ui, rect, name);
     if let Some(pic) = pic {
         egui::Image::new(picture_uri(ui.ctx(), pic)).corner_radius((rect.width() / 2.0) as u8).paint_at(ui, rect);
+    }
+}
+
+/// How dark the veil over a picture that can be changed is, while it is pointed at:
+/// dark enough for the white pencil to read on any picture.
+pub(crate) const FACE_VEIL: u8 = 150;
+
+/// The listener's own mark as a button that changes their picture: `face`, and while
+/// it is pointed at a round dark veil with a pencil in its middle, and what a click
+/// does said beside it. (The veil is drawn inside `rect` only.)
+pub(crate) fn face_button(ui: &Ui, rect: Rect, salt: &str, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>) -> egui::Response {
+    let rect = snap(ui, rect);
+    let resp = ui.interact(rect, ui.scope_id().with(salt), Sense::click());
+    face(ui, rect, name, pic);
+    if resp.hovered() {
+        ui.painter_at(rect).circle_filled(rect.center(), rect.width() / 2.0, Color32::from_black_alpha(FACE_VEIL));
+        icon_at(ui, rect.center(), "\u{f040}", (rect.width() * 0.36).clamp(12.0, 18.0), Color32::WHITE);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change picture")
+}
+
+/// The head of the account menu, as two buttons that never overlap.
+pub(crate) struct AccountHead {
+    /// The listener's mark: a click changes their picture.
+    pub(crate) avatar: egui::Response,
+    /// Their name and Spotify's state beside it: a click opens their profile in Settings.
+    pub(crate) profile: egui::Response,
+}
+
+/// How large the mark at the head of the account menu is.
+const HEAD_FACE: f32 = 34.0;
+
+/// The head of the account menu: the listener's mark (a click changes the picture),
+/// and beside it, a button of its own, their name over whether Spotify is connected
+/// (a click opens their profile in Settings; a small arrow says so while it is
+/// pointed at). The two take separate room, a gap between them, so a click is only
+/// ever one of them.
+pub(crate) fn account_head(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, spotify: bool) -> AccountHead {
+    let p = pal();
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEAD_FACE + 6.0), Sense::hover());
+    let row = snap(ui, row);
+    let mark = Rect::from_center_size(pos2(row.left() + HEAD_FACE / 2.0, row.center().y), vec2(HEAD_FACE, HEAD_FACE));
+    let rest = Rect::from_min_max(pos2(mark.right() + 4.0, row.top()), row.max);
+    let profile = ui.interact(rest, ui.scope_id().with("account profile"), Sense::click());
+    if profile.hovered() {
+        ui.painter().rect_filled(rest, 8.0, p.hover);
+        icon_at(ui, pos2(rest.right() - 11.0, rest.center().y), "\u{f105}", 13.0, p.dim);
+    }
+    // (Painted, not labels: a label's words can be picked out with the pointer, and
+    // would take the click.)
+    let words = Rect::from_min_max(pos2(rest.left() + 6.0, rest.top() + 3.0), pos2(rest.right() - 22.0, rest.bottom() - 3.0));
+    let (upper, lower) = words.split_top_bottom_at_fraction(0.54);
+    line_in(ui, upper, name, egui::TextStyle::Body.resolve(ui.style()), p.text);
+    let (dot, said) = if spotify { (theme::place_colour("Spotify"), "Spotify connected") } else { (p.dim, "Spotify not connected") };
+    line_in(ui, lower, &format!("\u{25cf} {said}"), FontId::proportional(11.5), dot);
+    let profile = profile.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Edit profile");
+    let avatar = face_button(ui, mark, "account avatar", name, pic);
+    AccountHead { avatar, profile }
+}
+
+/// The account menu's head is two buttons side by side that share no room: a click on
+/// the mark is the picture's alone, a click on the name beside it the profile's
+/// alone, and pointing at one never lights the other.
+#[cfg(test)]
+#[test]
+fn the_account_menus_head_is_two_buttons_that_never_overlap() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+    // A frame with the pointer at `at`, pressed or let go there when asked: what was
+    // clicked and what was pointed at, (the mark, the name), and where they were.
+    let mut frame_nr = 0;
+    let mut frame = |at: egui::Pos2, button: Option<bool>| {
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        if let Some(pressed) = button {
+            events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        }
+        frame_nr += 1;
+        let input = egui::RawInput { events, screen_rect: Some(screen), time: Some(frame_nr as f64 * 0.05), ..Default::default() };
+        let mut seen = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.set_width(236.0);
+            let head = account_head(ui, "A listener with quite a long name to show", None, true);
+            seen = Some(((head.avatar.clicked(), head.profile.clicked()), (head.avatar.hovered(), head.profile.hovered()), (head.avatar.rect, head.profile.rect)));
+        });
+        out.textures_delta.clear();
+        seen.unwrap()
+    };
+    let (_, _, (mark, name)) = frame(pos2(390.0, 290.0), None);
+    assert!(!mark.intersects(name), "the mark {mark:?} and the name {name:?} share room");
+    assert!(name.left() > mark.right(), "{mark:?} {name:?}");
+    assert!((mark.width() - 34.0).abs() <= 0.5 && (mark.height() - 34.0).abs() <= 0.5, "{mark:?}");
+    assert!((mark.center().y - name.center().y).abs() <= 0.5, "{mark:?} {name:?}");
+    // On the mark, its middle and just inside each edge: the picture's.
+    for at in [mark.center(), mark.right_center() - vec2(1.0, 0.0), mark.left_center() + vec2(1.0, 0.0)] {
+        frame(at, None);
+        assert_eq!(frame(at, None).1, (true, false), "pointing at {at:?}");
+        frame(at, Some(true));
+        assert_eq!(frame(at, Some(false)).0, (true, false), "a click at {at:?}");
+    }
+    // On the name, its middle and just inside each edge: the profile's.
+    for at in [name.center(), name.left_center() + vec2(1.0, 0.0), name.right_center() - vec2(1.0, 0.0)] {
+        frame(at, None);
+        assert_eq!(frame(at, None).1, (false, true), "pointing at {at:?}");
+        frame(at, Some(true));
+        assert_eq!(frame(at, Some(false)).0, (false, true), "a click at {at:?}");
+    }
+    // In the gap between the two (egui gives a click just off a button to the nearest
+    // one): never both. Off the head: neither's.
+    let gap = pos2((mark.right() + name.left()) / 2.0, mark.center().y);
+    frame(gap, None);
+    let pointed = frame(gap, None).1;
+    assert!(!(pointed.0 && pointed.1), "pointing at the gap lights both");
+    frame(gap, Some(true));
+    let clicked = frame(gap, Some(false)).0;
+    assert!(!(clicked.0 && clicked.1), "a click in the gap is both's");
+    let off = pos2(390.0, 290.0);
+    frame(off, None);
+    assert_eq!(frame(off, None).1, (false, false), "pointing off the head");
+    frame(off, Some(true));
+    assert_eq!(frame(off, Some(false)).0, (false, false), "a click off the head");
+    // Pressed on one and let go on the other is no click of either.
+    frame(mark.center(), Some(true));
+    assert_eq!(frame(name.center(), Some(false)).0, (false, false));
+}
+
+/// The veil over a picture that can be changed is dark enough for its white pencil,
+/// and is drawn inside the picture's own room: on the profile card's and the account
+/// menu's alike, as both are `face_button`.
+#[cfg(test)]
+#[test]
+fn a_picture_that_can_be_changed_is_veiled_while_pointed_at() {
+    const { assert!(FACE_VEIL >= 145) };
+    let ctx = egui::Context::default();
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(52.0, 52.0));
+    let mut time = 0.0;
+    for (at, veiled) in [(rect.center(), true), (pos2(200.0, 200.0), false)] {
+        let mut shapes = Vec::new();
+        for n in 0..3 {
+            time += 0.05;
+            let input = egui::RawInput { events: vec![egui::Event::PointerMoved(at)], screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))), time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                assert_eq!(face_button(ui, rect, "face", "Kim", None).hovered(), n > 0 && veiled);
+            });
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        // The veil: a black circle over the whole picture, clipped to it.
+        let veil = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Circle(c) if c.fill == Color32::from_black_alpha(FACE_VEIL) => Some((c.center, c.radius, s.clip_rect)),
+            _ => None,
+        });
+        match veil {
+            Some((center, radius, clip)) => {
+                assert!(veiled, "veiled though not pointed at");
+                assert!((center - rect.center()).length() <= 0.5 && (radius - 26.0).abs() <= 0.5, "{center:?} {radius}");
+                assert!(rect.expand(0.5).contains_rect(clip), "the veil is clipped to {clip:?}, past {rect:?}");
+            }
+            None => assert!(!veiled, "pointed at, and not veiled"),
+        }
     }
 }
 
