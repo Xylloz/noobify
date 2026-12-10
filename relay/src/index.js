@@ -649,7 +649,8 @@ export class Room {
     // connection, as long as it is open, and nowhere else. Blank: it has none now.
     if (said && typeof said.title === "string") {
       const title = TITLE(said.title);
-      ws.serializeAttachment({ ...seen, sent, title: title || undefined });
+      // (Blank kept as blank, not dropped: it outweighs a name in a `now` heard before.)
+      ws.serializeAttachment({ ...seen, sent, title });
       return;
     }
     // The host leaves: the party carries on without them, with the next in line as its
@@ -689,9 +690,12 @@ export class Room {
     if (!said || typeof said.now !== "object") {
       return;
     }
-    // (Its name handed on cleaned, or not at all.)
+    // (Its name handed on cleaned, or not at all; and what the host's socket holds of
+    // it is the same from now on, so a name it said before doesn't outlast this one.)
+    let nowTitle;
     if (isObject(said.now) && isObject(said.now.party) && "title" in said.now.party) {
       const title = TITLE(said.now.party.title);
+      nowTitle = title;
       if (title) {
         said.now.party.title = title;
       } else {
@@ -705,7 +709,7 @@ export class Room {
     // host has been gone a while, nor past the party's end.)
     const { now: _, ...kept } = seen;
     try {
-      ws.serializeAttachment({ ...kept, role: "host", sent, now: said.now });
+      ws.serializeAttachment({ ...kept, ...(nowTitle !== undefined ? { title: nowTitle } : {}), role: "host", sent, now: said.now });
       if (this.stored) {
         this.stored = false;
         this.state.storage.delete("now");

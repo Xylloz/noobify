@@ -1636,7 +1636,8 @@ impl Hosting {
         // The party's name, for its page (`{"title": ""}`: it has none now). Said once it
         // has one, and again whenever it changes.
         let title = party_title().unwrap_or_default();
-        if self.title_told.as_deref().unwrap_or_default() != title && self.pace.may(now) {
+        // (Blank said too, after a reconnect: the relay may still hold a name from before.)
+        if self.title_told.as_deref() != Some(title.as_str()) && self.pace.may(now) {
             if !put(ws, Message::text(json!({"title": title}).to_string())).await {
                 return Some(Hosted::Lost);
             }

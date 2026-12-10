@@ -69,9 +69,19 @@ pub fn readable(ink: Color32, bg: Color32, min: f32) -> Color32 {
 /// or as well as it reads on `base` itself where that is less. Bright art on a dark
 /// card is darkened, dark art on a light one lightened; art that already reads is left
 /// as it is.
+/// (The wash reckons its inks' wants once for all its pixels, see `held_to`.)
+#[cfg(test)]
 pub fn clamp_backdrop(px: Color32, base: Color32, inks: &[Color32], min: f32) -> Color32 {
-    let base = base.to_opaque();
-    let wants: Vec<(Color32, f32)> = inks.iter().map(|ink| (ink.to_opaque(), min.min(contrast(ink.to_opaque(), base)))).collect();
+    held_to(px, base.to_opaque(), &wants(base, inks, min))
+}
+
+/// Each ink, and the contrast it is held to over a card on `base` (see `clamp_backdrop`).
+fn wants(base: Color32, inks: &[Color32], min: f32) -> Vec<(Color32, f32)> {
+    inks.iter().map(|ink| (ink.to_opaque(), min.min(contrast(ink.to_opaque(), base.to_opaque())))).collect()
+}
+
+/// `clamp_backdrop`, its inks' wants reckoned once (`wants`) for all a picture's pixels.
+fn held_to(px: Color32, base: Color32, wants: &[(Color32, f32)]) -> Color32 {
     let reads = |c: Color32| wants.iter().all(|(ink, want)| contrast(*ink, c) >= *want);
     (0..=20).map(|k| px.to_opaque().lerp_to_gamma(base, k as f32 / 20.0)).find(|c| reads(*c)).unwrap_or(base)
 }
@@ -106,10 +116,11 @@ pub fn ambient(covers: &[String], bg: Color32, light: bool, inks: &[Color32]) ->
 fn wash_of(blurred: &image::RgbImage, bg: Color32, light: bool, inks: &[Color32]) -> egui::ColorImage {
     let keep = if light { 0.42 } else { 0.55 };
     let base = bg.to_array();
+    let wants = wants(bg, inks, MIN_CONTRAST);
     let mut pixels = blurred.as_raw().clone();
     for px in pixels.chunks_exact_mut(3) {
-        let mixed: Vec<u8> = px.iter().zip(base).map(|(c, b)| (*c as f32 * keep + b as f32 * (1.0 - keep)) as u8).collect();
-        let held = clamp_backdrop(Color32::from_rgb(mixed[0], mixed[1], mixed[2]), bg, inks, MIN_CONTRAST);
+        let mix = |k: usize| (px[k] as f32 * keep + base[k] as f32 * (1.0 - keep)) as u8;
+        let held = held_to(Color32::from_rgb(mix(0), mix(1), mix(2)), bg.to_opaque(), &wants);
         px.copy_from_slice(&[held.r(), held.g(), held.b()]);
     }
     egui::ColorImage::from_rgb([blurred.width() as usize, blurred.height() as usize], &pixels)
@@ -339,7 +350,15 @@ pub(crate) fn lay_out(ctx: &egui::Context, draw: &Draw) -> (Job, usize) {
     let layer = egui::LayerId::new(egui::Order::Background, id);
     // Laid out at the picture's own pixels to a point: its words shaped, and their
     // glyphs drawn, at that size (see the top). Only for as long as it is laid out.
-    let window_ppp = ctx.pixels_per_point();
+    // (Given back however this ends, a card's drawing panicking among the ways.)
+    struct GiveBack(egui::Context, f32);
+    impl Drop for GiveBack {
+        fn drop(&mut self) {
+            let ppp = self.1;
+            self.0.input_mut(|i| i.pixels_per_point = ppp);
+        }
+    }
+    let _give_back = GiveBack(ctx.clone(), ctx.pixels_per_point());
     ctx.input_mut(|i| i.pixels_per_point = SCALE);
     WAITING.store(0, Ordering::Relaxed);
     let room = Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 1.0e6));
@@ -366,7 +385,6 @@ pub(crate) fn lay_out(ctx: &egui::Context, draw: &Draw) -> (Job, usize) {
         .collect();
     let size = [WIDTH_PX, (whole.bottom() * SCALE).round() as u32];
     let primitives = ctx.tessellate(shapes, SCALE);
-    ctx.input_mut(|i| i.pixels_per_point = window_ppp);
     (Job { primitives, size, pixels_per_point: SCALE }, waiting)
 }
 
