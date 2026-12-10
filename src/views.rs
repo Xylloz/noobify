@@ -333,6 +333,9 @@ impl eframe::App for App {
             let playing = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
             panel.sync(playing_now.as_ref(), playing, at);
         }
+        // No shortcut acts under a window open over the app, wherever it is read (the
+        // bars, the theme's switch, `keys`): said here, before any of them.
+        keys::hold(&ctx, shortcuts_held(self.overlay_flags()));
         // (Before the sign-in page too: it is drawn at the size picked.)
         crate::scale::keep(&ctx, self.mini);
         // What the Discord status may say of browsing: only whether this is Dig or a
@@ -3517,7 +3520,9 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         let other_over = self.any_overlay_open_except_shortcuts(ctx);
         let typing = ctx.egui_wants_keyboard_input();
-        let acts = keys::pressed(ctx);
+        // (Every key, a window open or not: the sheet's own shortcut closes it. The
+        // rest is left alone under one, just below.)
+        let acts = keys::pressed_anywhere(ctx);
         let (back, forward, escape) = ctx.input(|i| {
             (
                 i.pointer.button_pressed(egui::PointerButton::Extra1) || acts.contains(&Hot::PageBack),
@@ -7908,6 +7913,13 @@ fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
 /// over it, and no text box wants the key.
 fn drawer_takes_escape(open: bool, f: OverlayFlags, ctx: &egui::Context) -> bool {
     open && !overlay_is_open_above_drawer(f, ctx) && !ctx.egui_wants_keyboard_input()
+/// Whether a window is open over the app that keeps the keyboard to itself: a dialog
+/// or a sheet (see `keys::hold`). Not a menu, the queue's drawer, a floating card or
+/// the video filling the screen: Space still pauses under those, as it did.
+fn shortcuts_held(f: OverlayFlags) -> bool {
+    f.shortcuts || f.dialog || f.end_party_ask || f.local_edit || f.versions || f.news || f.feedback || f.save_to || f.download_ask || f.export_ask || f.download_fails || crate::party_log::showing().is_some()
+}
+
 }
 
 /// For how long full screen video's controls stay after the pointer last moved (s).
@@ -13965,6 +13977,46 @@ mod popups_part2_review_tests {
         let ctx = egui::Context::default();
         let none = OverlayFlags::default();
         assert!(drawer_takes_escape(true, none, &ctx));
+    /// Every dialog and sheet keeps the shortcuts from what is under it (`keys::hold`,
+    /// said once a frame in `App::ui` and read by every `keys::pressed` and `keys::hit`);
+    /// a menu, the video filling the screen and nothing at all don't.
+    #[test]
+    fn every_dialog_holds_the_shortcuts_and_a_menu_does_not() {
+        let none = OverlayFlags::default();
+        assert!(!shortcuts_held(none));
+        let windows: [(&str, OverlayFlags); 11] = [
+            ("dialog", OverlayFlags { dialog: true, ..none }),
+            ("shortcuts", OverlayFlags { shortcuts: true, ..none }),
+            ("end_party_ask", OverlayFlags { end_party_ask: true, ..none }),
+            ("local_edit", OverlayFlags { local_edit: true, ..none }),
+            ("versions", OverlayFlags { versions: true, ..none }),
+            ("news", OverlayFlags { news: true, ..none }),
+            ("feedback", OverlayFlags { feedback: true, ..none }),
+            ("save_to", OverlayFlags { save_to: true, ..none }),
+            ("download_ask", OverlayFlags { download_ask: true, ..none }),
+            ("export_ask", OverlayFlags { export_ask: true, ..none }),
+            ("download_fails", OverlayFlags { download_fails: true, ..none }),
+        ];
+        for (name, f) in windows {
+            assert!(shortcuts_held(f), "shortcuts reached under {name}");
+        }
+        assert!(!shortcuts_held(OverlayFlags { popup_was_open: true, ..none }));
+        assert!(!shortcuts_held(OverlayFlags { video_full: true, ..none }));
+        // One place says it, before anything reads a key; and only `keys` (which
+        // closes the sheet by its own shortcut) reads past it.
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        let said = code.find("keys::hold(&ctx, shortcuts_held(self.overlay_flags()));").expect("said each frame");
+        for read in ["crate::scale::keep(&ctx, self.mini);", "self.top_bar(ui)", "self.player_bar(ui)", "self.keys(&ctx);"] {
+            assert!(code.find(read).unwrap() > said, "{read} reads the keys before the hold is said");
+        }
+        let past = concat!("keys::pressed_", "anywhere(");
+        assert_eq!(code.matches(past).count(), 1, "only `App::keys` reads past the hold");
+        for other in [include_str!("main.rs"), include_str!("settings.rs"), include_str!("scale.rs"), include_str!("stats.rs")] {
+            assert!(!other.contains(past));
+        }
+    }
+
         assert!(!drawer_takes_escape(false, none, &ctx));
         let over: [(&str, OverlayFlags); 12] = [
             ("popup_was_open", OverlayFlags { popup_was_open: true, ..none }),

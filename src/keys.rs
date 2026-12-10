@@ -452,9 +452,41 @@ pub fn hit(ctx: &egui::Context, act: Act) -> bool {
     pressed(ctx).contains(&act)
 }
 
+/// Where `hold` keeps this frame's word.
+fn held_id() -> egui::Id {
+    egui::Id::unique("keys-held-under-a-window")
+}
+
+/// Said once a frame, before anything reads a shortcut: whether a window is open over
+/// the app (a dialog, the shortcuts sheet: see `views::shortcuts_held`). While one is,
+/// `pressed` and `hit` give nothing that acts on what is under it, wherever they are
+/// read: the one guard for every shortcut.
+pub fn hold(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(held_id(), on));
+}
+
+/// Whether `act` still works under a window: the interface's size alone, which is the
+/// window's too (and changes nothing behind it).
+fn over_all(act: Act) -> bool {
+    matches!(act, Act::Bigger | Act::Smaller | Act::NormalSize)
+}
+
 /// The shortcuts pressed this frame. While a text box has the focus, only those that
 /// open a place (Ctrl+K, Ctrl+, …) count, so typing never plays, skips or mutes.
+/// While a window is open over the app (see `hold`), only the size's: Q, M or L never
+/// reach the queue, the volume or the song behind a dialog, and Ctrl+K never takes
+/// the focus from a dialog's own text box.
 pub fn pressed(ctx: &egui::Context) -> Vec<Act> {
+    let mut acts = pressed_anywhere(ctx);
+    if ctx.data(|d| d.get_temp::<bool>(held_id())).unwrap_or(false) {
+        acts.retain(|a| over_all(*a));
+    }
+    acts
+}
+
+/// `pressed`, whatever is open over the app. Only for what handles those windows
+/// itself (`App::keys`: the shortcuts sheet is closed by its own shortcut).
+pub fn pressed_anywhere(ctx: &egui::Context) -> Vec<Act> {
     let typing = ctx.egui_wants_keyboard_input();
     ctx.input(|i| {
         let m = i.modifiers;
@@ -498,6 +530,51 @@ mod tests {
         // (No painter here to take the font pictures: let go of them on purpose.)
         out.textures_delta.clear();
         acts
+    }
+
+    /// What `pressed` and `pressed_anywhere` make of one key pressed with `modifiers`
+    /// while a window is open over the app (see `hold`).
+    fn press_under(key: Key, modifiers: egui::Modifiers) -> (Vec<Act>, Vec<Act>) {
+        let ctx = egui::Context::default();
+        let mut acts = (Vec::new(), Vec::new());
+        let input = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            hold(ui.ctx(), true);
+            acts = (pressed(ui.ctx()), pressed_anywhere(ui.ctx()));
+            // (And `hit`, which the top bar and the theme's switch read.)
+            for act in &acts.1 {
+                assert_eq!(hit(ui.ctx(), *act), acts.0.contains(act), "{act:?}");
+            }
+            // Let go of, they work again.
+            hold(ui.ctx(), false);
+            assert_eq!(pressed(ui.ctx()), acts.1);
+        });
+        out.textures_delta.clear();
+        acts
+    }
+
+    /// With a window open over the app no shortcut acts on what is behind it, read
+    /// from anywhere: Q, M and L opened the queue, muted and liked the song under the
+    /// shortcuts sheet, and Ctrl+K took the focus from a dialog's text box to the search
+    /// box behind it. The size's still work (they are the window's too), and whoever
+    /// handles the windows still sees every key.
+    #[test]
+    fn no_shortcut_reaches_under_a_window() {
+        for s in &ALL {
+            let modifiers = match s.held {
+                Held::Nothing => egui::Modifiers::NONE,
+                Held::Ctrl => egui::Modifiers::COMMAND,
+                Held::Alt => egui::Modifiers::ALT,
+                Held::Shift => egui::Modifiers::SHIFT,
+            };
+            let (under, anywhere) = press_under(s.key, modifiers);
+            assert_eq!(anywhere, [s.act], "{}", s.keys);
+            assert_eq!(under.contains(&s.act), s.group == SIZE, "{}", s.keys);
+        }
+        assert!(press_under(Key::Q, egui::Modifiers::NONE).0.is_empty());
+        assert!(press_under(Key::K, egui::Modifiers::COMMAND).0.is_empty());
+        // (With none open, as ever.)
+        assert_eq!(press(Key::Q, egui::Modifiers::NONE), [Act::Queue]);
     }
 
     #[test]
