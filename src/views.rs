@@ -3002,16 +3002,11 @@ impl App {
                 }
                 let cards = if s.shelf { &wanted[..fit.min(wanted.len())] } else { &wanted[..] };
                 if !s.title.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            // (Or more than it holds: releases still known only by id.)
-                            let more = s.shelf && (wanted.len() > cards.len() || !s.more.is_empty());
-                            if more && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).clicked() {
-                                act = Some(Act::Open(Nav::Shelf(s.clone())));
-                            }
-                        });
-                    });
+                    // (Or more than it holds: releases still known only by id.)
+                    let more = s.shelf && (wanted.len() > cards.len() || !s.more.is_empty());
+                    if shelf_heading(ui, &s.title, more).1.is_some_and(|all| all.clicked()) {
+                        act = Some(Act::Open(Nav::Shelf(s.clone())));
+                    }
                     ui.add_space(6.0);
                 }
                 if s.waiting && near(ui, ui.cursor().top()) {
@@ -10588,14 +10583,9 @@ impl crate::App {
                         crate::SLOT_YOUTUBE => ((1, 2), by_source[2] > songs.len().min(fit)),
                         _ => ((1, 3), by_source[3] > songs.len().min(fit)),
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if (cards.len() + songs.len() > fit || more) && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                act = Some(if uploads { Act::SearchView(to.0, to.1) } else { Act::SearchKind(to.0) });
-                            }
-                        });
-                    });
+                    if shelf_heading(ui, &s.title, cards.len() + songs.len() > fit || more).1.is_some_and(|all| all.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) {
+                        act = Some(if uploads { Act::SearchView(to.0, to.1) } else { Act::SearchKind(to.0) });
+                    }
                     ui.add_space(6.0);
                     if let Some(a) = self.shelf_cards(ui, &cards[..cards.len().min(fit)], card_w) {
                         act = Some(a);
@@ -11143,6 +11133,81 @@ fn song_tiles(ui: &mut Ui, surface: Surface, songs: &[Track], card_w: f32, singl
     });
     ui.add_space(6.0);
     act
+}
+
+/// The gap kept between a shelf's title and its "Show all".
+const SHELF_TITLE_GAP: f32 = 12.0;
+
+/// How wide a shelf's title may be written in a row `width` wide: all of the row, less
+/// its "Show all" (`link` wide, when it has one) and the gap before it.
+fn shelf_title_room(width: f32, link: Option<f32>) -> f32 {
+    (width - link.map_or(0.0, |link| link + SHELF_TITLE_GAP)).max(0.0)
+}
+
+/// A shelf's heading: its title, and "Show all" at the row's right end when there is
+/// `more`. A title longer than the room left of the link ends in "…" (all of it is
+/// said when pointed at): written out whole, Home's "Popular this month around what
+/// you play" ran under "Show all" in a narrow pane and made the page wider than it.
+/// Gives the title's response and the link's.
+fn shelf_heading(ui: &mut Ui, title: &str, more: bool) -> (egui::Response, Option<egui::Response>) {
+    let p = pal();
+    let link = more.then(|| ui.painter().layout_no_wrap("Show all".to_owned(), FontId::monospace(12.0), p.dim).size().x);
+    let room = shelf_title_room(ui.available_width(), link);
+    ui.horizontal(|ui| {
+        let title = ui
+            .scope(|ui| {
+                ui.set_max_width(room);
+                ui.add(Label::new(RichText::new(title).size(19.0).strong().family(theme::bold())).truncate())
+            })
+            .inner;
+        let all = more.then(|| ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click()))).inner);
+        (title, all)
+    })
+    .inner
+}
+
+/// A shelf's title and its "Show all" each keep their own room, however long the
+/// title and however narrow the pane; a title that fits is written whole, as before.
+#[cfg(test)]
+#[test]
+fn a_shelfs_long_title_is_cut_short_of_show_all() {
+    assert_eq!(shelf_title_room(400.0, None), 400.0);
+    assert_eq!(shelf_title_room(400.0, Some(58.0)), 400.0 - 58.0 - SHELF_TITLE_GAP);
+    assert_eq!(shelf_title_room(40.0, Some(58.0)), 0.0);
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    const LONG: &str = "Popular this month around what you play";
+    let lay = |title: &str, width: f32, more: bool| {
+        let mut seen = None;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                let row = ui.max_rect();
+                let (title, all) = shelf_heading(ui, title, more);
+                seen = Some((row, title.rect, all.map(|a| a.rect), ui.min_rect()));
+            });
+        });
+        out.textures_delta.clear();
+        seen.unwrap()
+    };
+    // The pane of a 1024 by 680 window with the library and the queue open is about 400.
+    let whole = lay(LONG, 2000.0, true).1.width();
+    assert!(whole > 400.0, "{whole}: the title is wider than a narrow pane");
+    for width in [400.0f32, 250.0] {
+        let (row, title, all, used) = lay(LONG, width, true);
+        let all = all.expect("Show all is there");
+        assert!(title.right() + SHELF_TITLE_GAP <= all.left() + 0.5, "{width}: {title:?} under {all:?}");
+        assert!((all.right() - row.right()).abs() < 0.5 && used.right() <= row.right() + 0.5, "{width}: the row keeps to the pane, {used:?} in {row:?}");
+        assert!(title.width() > width / 2.0, "{width}: as much of the title as there is room for");
+    }
+    // With nothing more to show, the title has the whole row, and still keeps to it.
+    let (row, title, all, used) = lay(LONG, 400.0, false);
+    assert!(all.is_none() && title.right() <= row.right() + 0.5 && used.right() <= row.right() + 0.5, "{title:?} and {used:?} in {row:?}");
+    assert!(title.width() > 300.0, "{title:?}");
+    // A title that fits is whole, where it always was.
+    let (row, title, all, _) = lay("Recently played", 400.0, true);
+    assert!((title.width() - lay("Recently played", 2000.0, true).1.width()).abs() < 0.5 && title.left() == row.left() && all.is_some());
 }
 
 /// A row of songs (`Section::tracks`) less those the listener turned down (`passed`, see

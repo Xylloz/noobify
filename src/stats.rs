@@ -1588,6 +1588,23 @@ fn link(ui: &mut Ui, text: &str) -> bool {
     clicked
 }
 
+/// The gap kept between the page's title and a link beside it, and between two links.
+const HEADER_GAP: f32 = 16.0;
+
+/// The page's own links, together at the right end of a row in the order given (the
+/// last one outermost), a gap between them; where the row is too narrow for both, one
+/// goes under the other. They are laid out as one run: each asked for the row's right
+/// end on its own (`link`, twice in one row), the second was written over the first.
+fn header_links(ui: &mut Ui, texts: [&str; 2]) -> [egui::Response; 2] {
+    ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing.x = HEADER_GAP;
+        let mut one = |text: &str| ui.add(Label::new(RichText::new(text).size(12.5).color(theme::pal().accent)).selectable(false).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand);
+        let last = one(texts[1]);
+        [one(texts[0]), last]
+    })
+    .inner
+}
+
 /// A section's title, with a link at its right end when there is more to show.
 /// True when the link was clicked.
 fn title(ui: &mut Ui, text: &str, more: Option<&str>) -> bool {
@@ -1950,10 +1967,11 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
     ui.painter().with_clip_rect(caption).text(area.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
 }
 
-/// Whether the page's title has its link beside it, at the row's right end: when both
-/// fit in the page's `width` with a gap between. Else the link has a row of its own.
-fn header_beside(width: f32, title: f32, link: f32) -> bool {
-    title + 16.0 + link <= width
+/// Whether the page's title has its links beside it, at the row's right end: when all
+/// fit in the page's `width` with a gap before each. Else the links have a row of
+/// their own.
+fn header_beside(width: f32, title: f32, links: &[f32]) -> bool {
+    title + links.iter().map(|link| HEADER_GAP + link).sum::<f32>() <= width
 }
 
 /// What the chart says above itself while no bar is pointed at: what its bars are,
@@ -2365,26 +2383,28 @@ impl App {
                     ui.set_width(width);
                     ui.add_space(6.0);
                     let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
-                    const IMPORT: &str = "Import Spotify history…";
+                    // (Import: the same picker as Settings' Import, Spotify's export, its
+                    // .zip or its listening history files, among what it takes. Share:
+                    // their stats card, to copy or save as a picture.)
+                    const LINKS: [&str; 2] = ["Import Spotify history…", "Share my stats card"];
                     // In a narrow pane (the library and the queue both open in a small
-                    // window) the link goes on a row of its own under the title: at the
-                    // row's right end it was written over the title's last letters.
+                    // window) the links go on a row of their own under the title: at the
+                    // row's right end they were written over the title's last letters.
                     let wide = |words: &str, font: FontId| ui.painter().layout_no_wrap(words.to_owned(), font, p.text).size().x;
-                    let beside = header_beside(width, wide(&name, FontId::new(26.0, theme::bold())), wide(IMPORT, FontId::proportional(12.5)));
+                    let beside = header_beside(width, wide(&name, FontId::new(26.0, theme::bold())), &LINKS.map(|l| wide(l, FontId::proportional(12.5))));
+                    let mut links = None;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
-                        // (The same picker as Settings' Import: Spotify's export, its .zip or
-                        // its listening history files, among what it takes.)
-                        if beside && link(ui, IMPORT) {
-                            import = Some(());
-                        }
-                        // Their stats card, to copy or save as a picture.
-                        if link(ui, "Share my stats card") {
-                            crate::member_stats::open_own(ui.ctx());
+                        if beside {
+                            links = Some(header_links(ui, LINKS));
                         }
                     });
-                    if !beside && ui.horizontal(|ui| link(ui, IMPORT)).inner {
+                    let [wants_import, wants_share] = links.unwrap_or_else(|| ui.horizontal(|ui| header_links(ui, LINKS)).inner);
+                    if wants_import.clicked() {
                         import = Some(());
+                    }
+                    if wants_share.clicked() {
+                        crate::member_stats::open_own(ui.ctx());
                     }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -2831,16 +2851,55 @@ mod tests {
         assert!(read_for(log, &looks, false, 0, today).0.iter().all(|p| p.artist == "artist"));
     }
 
+    /// The page's two links ("Import Spotify history…", "Share my stats card") each
+    /// have a place of their own: side by side at the row's right end in the order
+    /// given, one under the other where the row is too narrow for both. (Each asked for
+    /// the row's right end by itself, and one was written over the other.)
+    #[test]
+    fn the_stats_headers_two_links_are_never_written_over_each_other() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        const LINKS: [&str; 2] = ["Import Spotify history…", "Share my stats card"];
+        for width in [980.0f32, 400.0, 200.0] {
+            let mut seen = None;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    let row = ui.max_rect();
+                    let [import, share] = ui.horizontal(|ui| header_links(ui, LINKS)).inner;
+                    seen = Some((row, import.rect, share.rect));
+                });
+            });
+            out.textures_delta.clear();
+            let (row, import, share) = seen.unwrap();
+            assert!(import.width() > 40.0 && share.width() > 40.0, "{width}: both are written");
+            assert!(!import.intersects(share), "{width}: {import:?} over {share:?}");
+            for at in [import, share] {
+                assert!(at.left() >= row.left() - 0.5 && at.right() <= row.right() + 0.5, "{width}: {at:?} outside {row:?}");
+            }
+            assert!((share.right() - row.right()).abs() < 0.5, "{width}: the last one is at the row's right end");
+            if width >= 400.0 {
+                assert!((import.right() + HEADER_GAP - share.left()).abs() < 0.5 && (import.center().y - share.center().y).abs() < 0.5, "{width}: side by side, a gap between");
+            } else {
+                assert!(import.top() >= share.bottom() - 0.5, "{width}: one under the other");
+            }
+        }
+    }
+
     /// In a narrow pane (1024 by 680 with the library and the queue open) the page's
     /// title and its link don't share a row, and the chart's caption drops its hint
     /// rather than being cut against the "Average …" label.
     #[test]
     fn a_narrow_stats_page_stacks_its_header_and_shortens_the_charts_caption() {
         // "Your listening" at 26 is about 180 wide, the link about 150.
-        assert!(header_beside(980.0, 180.0, 150.0));
-        assert!(header_beside(346.0, 180.0, 150.0));
-        assert!(!header_beside(345.0, 180.0, 150.0), "no room for the gap between them");
-        assert!(!header_beside(300.0, 180.0, 150.0));
+        assert!(header_beside(980.0, 180.0, &[150.0]));
+        assert!(header_beside(346.0, 180.0, &[150.0]));
+        assert!(!header_beside(345.0, 180.0, &[150.0]), "no room for the gap between them");
+        assert!(!header_beside(300.0, 180.0, &[150.0]));
+        // Both links count, each with its gap: the second is about 125 wide.
+        assert!(header_beside(487.0, 180.0, &[150.0, 125.0]));
+        assert!(!header_beside(486.0, 180.0, &[150.0, 125.0]), "room for one link is not room for two");
         // The caption: whole where it fits, else without its hint, never part of it.
         let chars = |room: usize| move |words: &str| words.chars().count() <= room;
         assert_eq!(chart_caption("day", chars(100)), "Listening time per day  ·  click a day to see what you played");
@@ -2850,7 +2909,7 @@ mod tests {
         assert_eq!(chart_caption("week", chars(100)), "Listening time per week");
         let src = include_str!("stats.rs");
         let code = &src[..src.find("fn a_narrow_stats_page_stacks_its_header_and_shortens_the_charts_caption()").unwrap()];
-        assert!(code.contains("if beside && link(ui, IMPORT) {") && code.contains("if !beside && ui.horizontal(|ui| link(ui, IMPORT)).inner {"));
+        assert!(code.contains("if beside {\n                            links = Some(header_links(ui, LINKS));") && code.contains("links.unwrap_or_else(|| ui.horizontal(|ui| header_links(ui, LINKS)).inner);"));
         assert!(code.contains("<= caption.width()));"));
     }
 
