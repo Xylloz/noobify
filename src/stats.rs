@@ -1674,7 +1674,7 @@ impl Rows<'_> {
         }
         let t = play.track();
         let [more, heart] = chrome_spots(resp.rect);
-        let at = crate::views::Chrome { on: Some(resp), heart: Some(heart), more: Some(more), always: false };
+        let at = crate::views::Chrome { on: Some(resp), heart: Some(heart), more: Some(more), ..Default::default() };
         if let Some(picked) = crate::views::song_chrome(ui, &crate::entity_menu::Site::on(crate::entity_menu::Surface::Stats), &t, (self.liked)(&t.uri), self.playlists, id, at) {
             self.picked = Some(picked);
         }

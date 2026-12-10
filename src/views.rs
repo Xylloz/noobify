@@ -5631,7 +5631,9 @@ impl App {
             if pic.clicked() {
                 player.toggle();
             }
-            crate::entity_menu::context(&pic, |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
+            if let Some(a) = chrome(ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, "now-playing-video", Chrome { on: Some(&pic), ..Default::default() }) {
+                song_pick = Some(a);
+            }
             // Full screen: a button in the corner, there only while the pointer is on the
             // picture; a double-click does the same.
             // (`--video-strip` shows them without the pointer, for a look at them.)
@@ -5656,7 +5658,10 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album);
-            crate::entity_menu::context(&ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()), |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
+            let cover_resp = ui.interact(art, ui.scope_id().with("song-cover"), Sense::click());
+            if let Some(a) = chrome(ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, "now-playing-cover", Chrome { on: Some(&cover_resp), ..Default::default() }) {
+                song_pick = Some(a);
+            }
         }
         let centred = !has_words;
         let layout = if centred { Layout::top_down(Align::Center) } else { Layout::top_down(Align::Min) };
@@ -5672,7 +5677,9 @@ impl App {
             }
             ui.add(Label::new(title_text).truncate().sense(Sense::click()))
         }).inner;
-        crate::entity_menu::context(&title, |ui| entity_menu(ui, &Site::on(Surface::NowPlaying), EntityRef::Track(&t), liked, &self.playlists, &mut song_pick));
+        if let Some(a) = chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, "now-playing-title", Chrome { on: Some(&title), ..Default::default() }) {
+            song_pick = Some(a);
+        }
         if !theater {
             let more = Rect::from_center_size(pos2(text.right() - 14.0, title.rect.center().y), vec2(28.0, 28.0));
             if let Some(picked) = song_chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, "now-playing", Chrome { more: Some(snap(&words_ui, more)), always: true, ..Default::default() }) {
@@ -6318,7 +6325,9 @@ impl App {
                 let mut song_pick = None;
                 let cover_resp = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
                 to_page = cover_resp.clicked();
-                crate::entity_menu::context(&cover_resp, |ui| entity_menu(ui, &Site::on(Surface::MiniPlayer), EntityRef::Track(t), liked, &self.playlists, &mut song_pick));
+                if let Some(a) = chrome(ui, &Site::on(Surface::MiniPlayer), t, liked, &self.playlists, "bar-cover", Chrome { on: Some(&cover_resp), ..Default::default() }) {
+                    song_pick = Some(a);
+                }
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(name_w);
@@ -6336,7 +6345,9 @@ impl App {
                     }
                     let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
                     to_page |= title.clicked();
-                    crate::entity_menu::context(&title, |ui| entity_menu(ui, &Site::on(Surface::MiniPlayer), EntityRef::Track(t), liked, &self.playlists, &mut song_pick));
+                    if let Some(a) = chrome(ui, &Site::on(Surface::MiniPlayer), t, liked, &self.playlists, "bar-title", Chrome { on: Some(&title), ..Default::default() }) {
+                        song_pick = Some(a);
+                    }
                     // A song taking long to start says so, and why, until it starts or is
                     // given up on (see `player::Cmd::Overdue`).
                     let text = match (&error, &slow) {
@@ -6395,10 +6406,9 @@ impl App {
                 {
                     let (spot, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
                     let spot = snap(ui, spot);
-                    match crate::songs::heart(ui, spot, "bar", liked, true, 15.0, Some(Hot::Like)) {
-                        Some(crate::songs::HeartDo::Toggle) => song_pick = Some(Act::Like(t.clone(), !liked)),
-                        Some(crate::songs::HeartDo::SaveTo) => song_pick = Some(Act::SaveTo(t.clone(), spot)),
-                        None => {}
+                    // (Always there, larger than a row's, and saying its shortcut.)
+                    if let Some(a) = chrome(ui, &Site::on(Surface::MiniPlayer), t, liked, &self.playlists, "bar", Chrome { heart: Some(spot), always: true, heart_size: Some(15.0), keys: Some(Hot::Like), ..Default::default() }) {
+                        song_pick = Some(a);
                     }
                     // Everything else that can be done with it, a click away: its menu.
                     if more_w > 0.0 {
@@ -9509,7 +9519,7 @@ fn a_song_s_heart_stays_while_its_more_menu_is_open() {
     let hot = body.lines().find(|l| l.trim_start().starts_with("let hot = ")).unwrap();
     assert!(hot.contains("|| (at.more.is_some() && crate::songs::more_open(ui, id))"), "{hot}");
     // Both the ⋯ and the heart are drawn by it.
-    assert!(body.contains("crate::songs::more(ui, more, id, hot,") && body.contains("crate::songs::heart(ui, heart, id, liked, hot, 13.0, None)"));
+    assert!(body.contains("crate::songs::more(ui, more, id, hot,") && body.contains("crate::songs::heart(ui, heart, id, liked, hot, at.heart_size.unwrap_or(13.0), at.keys)"));
 }
 
 /// An artist's page that fell back to this PC's songs (offline, their own could not
@@ -14125,6 +14135,18 @@ pub(crate) struct Chrome<'a> {
     pub more: Option<Rect>,
     /// The heart's outline and the ⋯ show without the pointer on the row.
     pub always: bool,
+    /// Whether the row is pointed at, where the row says so itself (a row with more
+    /// to it than `on`'s rect); else by the pointer on `on`.
+    pub hot: Option<bool>,
+    /// The heart's size where it is not a row's (the player bar's), and the shortcut
+    /// its hint names there.
+    pub heart_size: Option<f32>,
+    pub keys: Option<crate::keys::Act>,
+}
+
+/// `song_chrome` for the pages here, which carry out what was picked themselves.
+fn chrome(ui: &Ui, site: &Site, t: &Track, liked: bool, playlists: &[Card], id: impl std::hash::Hash + Copy, at: Chrome) -> Option<Act> {
+    song_chrome(ui, site, t, liked, playlists, id, at).map(|picked| picked.0)
 }
 
 /// A song's chrome, the same wherever the song is drawn: its menu on a right-click, its
@@ -14134,12 +14156,12 @@ pub(crate) fn song_chrome(ui: &Ui, site: &Site, t: &Track, liked: bool, playlist
     let mut pick = None;
     // (By where the pointer is, not what it hovers: on the row's heart it is still on the row.)
     // (And while its ⋯ has its menu open, the heart's outline stays beside it.)
-    let hot = at.always || at.on.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.context_menu_opened()) || (at.more.is_some() && crate::songs::more_open(ui, id));
+    let hot = at.always || at.hot.unwrap_or(false) || at.on.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.context_menu_opened()) || (at.more.is_some() && crate::songs::more_open(ui, id));
     if let Some(more) = at.more {
         crate::songs::more(ui, more, id, hot, |ui| entity_menu(ui, site, EntityRef::Track(t), liked, playlists, &mut pick));
     }
     if let Some(heart) = at.heart {
-        match crate::songs::heart(ui, heart, id, liked, hot, 13.0, None) {
+        match crate::songs::heart(ui, heart, id, liked, hot, at.heart_size.unwrap_or(13.0), at.keys) {
             Some(crate::songs::HeartDo::Toggle) => pick = Some(Act::Like(t.clone(), !liked)),
             Some(crate::songs::HeartDo::SaveTo) => pick = Some(Act::SaveTo(t.clone(), heart)),
             None => {}
