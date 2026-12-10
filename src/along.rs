@@ -997,6 +997,17 @@ fn fired_into(uri: &str) -> bool {
     into
 }
 
+/// Listening along: whether this player has blended out of the room's song `uri` into
+/// another by the room's word (see `Listening::room_song`). Let go of, if so.
+fn fired_from(uri: &str) -> bool {
+    let mut fired = FIRED.lock().unwrap();
+    let from = fired.as_ref().is_some_and(|f| f.cue.from_uri == uri && f.cue.to_uri != uri);
+    if from {
+        *fired = None;
+    }
+    from
+}
+
 /// Listening along: whether what plays here (`current`) is the song blended into from
 /// the room's song `from` (by the room's word), still waiting at `now` for the room to
 /// say it plays it too. Waited for too long, it is let go of.
@@ -4418,6 +4429,18 @@ impl Listening {
             let from_here = self.along.as_ref().is_some_and(|a| a.track.uri == c.from_uri);
             playing && c.to_uri == track.uri && c.from_uri != c.to_uri && from_here && now <= at + MIX_GRACE_MS && at - now <= MIX_EARLY_MS
         });
+        // This player blended into the next song by the room's word, a moment before the
+        // room would have, and the room is still on the song before with no blend to
+        // come: paused, or the blend called off (or never made there). Back with the
+        // room at once, not after `FIRED_WAIT_MS` of the next song played here alone.
+        // (A jump of the room's in it is placed already: see `along_heard`.)
+        let stays = self.along.as_ref().is_some_and(|a| a.track.uri == track.uri);
+        if stays && (!playing || mix.as_ref().is_none_or(|m| m.from_uri != track.uri)) && fired_from(&track.uri) {
+            note("the room isn't blending after all: back to its song");
+            if let Some(a) = self.along.as_mut() {
+                (a.asked, a.placed, a.made) = (None, false, None);
+            }
+        }
         // (Made already: the room's word of it, as ever.)
         let early = due.map(|(_, at)| *at).filter(|_| !waited && !FIRED.lock().unwrap().as_ref().is_some_and(|f| f.cue.to_uri == track.uri));
         along_heard(&mut self.along, track, start, playing, cue);
@@ -6377,6 +6400,61 @@ mod tests {
         mix_fired(&PartyMixGo { cue: cue.clone(), from: a.clone(), to: b.clone(), local_at: cue.at_ms });
         room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, cue.at_ms + 100);
         assert!(room.mix_early.is_none() && room.mix_told.is_none() && waits(&room) && FIRED.lock().unwrap().is_none());
+        *ROOM_QUEUE.lock().unwrap() = None;
+    }
+
+    /// A listener that blended a moment before the room would have, the room then not
+    /// blending after all: paused on the song before, or its blend called off (the word
+    /// of that song with no blend named). It goes back to the room's song at once (the
+    /// song is asked for again, and placed), not after waiting out the next song for the
+    /// room's word. While the room still names the blend, playing, it waits as ever.
+    #[test]
+    fn early_fired_guest_reverts_immediately_when_host_pauses_or_clears_mix() {
+        use super::*;
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (mix_song("youtube:mixYYYYYYYY"), mix_song("youtube:mixZZZZZZZZ"));
+        *ROOM_QUEUE.lock().unwrap() = Some(vec![(b.clone(), HOST.to_owned())]);
+        let f = || Follow { room: Room { door: "d".repeat(22), token: "t".repeat(22) }, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: String::new(), asks: tokio::sync::mpsc::unbounded_channel().0, rejoin: false };
+        // Blended into B here at `cue.at_ms`, 300 ms ago; the room's last word, A.
+        let blended = || {
+            let mut room = Listening::new(f());
+            let here = now_ms();
+            room.clock.heard(here, here, Instant::now());
+            let mut along = Along::new(a.clone(), here - 190_000, true, false);
+            (along.asked, along.placed, along.made) = (Some(Instant::now()), true, Some(true));
+            room.along = Some(along);
+            let cue = mix_cue(&a.uri, &b.uri, here - 300);
+            room.mix_told = Some((cue.clone(), cue.at_ms));
+            mix_fired(&PartyMixGo { cue: cue.clone(), from: a.clone(), to: b.clone(), local_at: cue.at_ms });
+            (room, cue, here)
+        };
+        let back = |room: &Listening| room.along.as_ref().is_some_and(|n| n.track.uri == a.uri && n.asked.is_none() && !n.placed);
+        // (Waited for meanwhile, as `carry_out` asks: the next song plays here.)
+        let (_room, cue, here) = blended();
+        assert!(fired_onto(&a.uri, Some(&b.uri), here));
+        // The room still names the blend, playing: waited for as ever.
+        let (mut room, cue2, here) = blended();
+        room.room_song(a.clone(), here - 190_000, true, false, Some(cue2.clone()), here);
+        assert!(!back(&room) && FIRED.lock().unwrap().is_some(), "let go of while the room still blends");
+        // The host paused on A (no blend is named while paused).
+        let (mut room, _, here) = blended();
+        room.room_song(a.clone(), here - 190_000, false, false, None, here);
+        assert!(back(&room), "the next song plays on here while the room is paused on the one before");
+        assert!(FIRED.lock().unwrap().is_none() && !fired_onto(&a.uri, Some(&b.uri), here));
+        assert!(room.along.as_ref().is_some_and(|n| !n.playing));
+        // The host's blend called off: A plays on there, no blend named.
+        let (mut room, _, here) = blended();
+        room.room_song(a.clone(), here - 190_000, true, false, None, here);
+        assert!(back(&room) && FIRED.lock().unwrap().is_none(), "the next song plays on here while the room plays the one before");
+        // The host jumped in A: placed again, and the blend let go of (see `along_heard`).
+        let (mut room, _, here) = blended();
+        room.room_song(a.clone(), here - 60_000, true, false, Some(cue.clone()), here);
+        assert!(room.along.as_ref().is_some_and(|n| !n.placed) && FIRED.lock().unwrap().is_none());
+        // Not blended: the room's word of its song changes nothing here.
+        let (mut room, _, here) = blended();
+        *FIRED.lock().unwrap() = None;
+        room.room_song(a.clone(), here - 190_000, false, false, None, here);
+        assert!(room.along.as_ref().is_some_and(|n| n.asked.is_some() && n.placed));
         *ROOM_QUEUE.lock().unwrap() = None;
     }
 
