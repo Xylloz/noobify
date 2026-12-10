@@ -5,8 +5,11 @@
 //!
 //! Each step is a small card over the real window, beside the part it talks about,
 //! which is lit while the rest is dimmed. The window can be used as usual all along:
-//! the dim takes no clicks, only the card does. Where the part isn't on screen (a
-//! window too narrow for the queue, say) the card stands in the middle instead.
+//! the dim takes no clicks, only the card does. Where the part isn't on screen (the
+//! queue closed or the window too narrow for it, the library put away) the button
+//! that brings it back is lit in its place and the words say so; with neither on
+//! screen nothing is lit, the card stands in the middle, and the words point at
+//! nothing (see `lit`).
 //!
 //! Views say where those parts are each frame (`mark`), so nothing here knows where
 //! anything is drawn.
@@ -17,17 +20,25 @@ use eframe::egui::{self, Color32, Id, Key, LayerId, Order, Pos2, Rect, RichText,
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The steps in order: each one's name, and the parts of the window it lights (by the
-/// names views `mark` them with). The card goes beside the first that is on screen.
-const STEPS: [(&str, &[&str]); 9] = [
-    ("You", &["account"]),
-    ("Your music", &["library"]),
-    ("Make it yours", &["theme", "now-playing"]),
-    ("Finding music", &["dig", "for-you"]),
+/// names views `mark` them with). Each part is given with what stands in for it when
+/// it isn't on screen, best first: the first of them that is there is lit, and none
+/// if none is (see `lit`). The card goes beside the first part lit.
+const STEPS: [(&str, &[&[&str]]); 11] = [
+    ("You", &[&["account"]]),
+    // (Put away, the library's button in the top bar brings it back.)
+    ("Your music", &[&["library", "library-button"]]),
+    ("Save and keep", &[]),
+    // For You is a tab of the side panel, there only while the queue is open beside
+    // the page: closed, or on a window too narrow for it, the Queue button opens it.
+    ("Finding music", &[&["dig"], &["for-you", "queue-button"]]),
     // Next to finding music, as the other way to it: from something of one's own.
-    // Liked Songs is at the top of the library.
-    ("Radio", &["library"]),
-    ("Together", &["party"]),
-    ("Stats", &["account"]),
+    // Liked Songs is at the top of the library. (The fifth step, as a test asks for it:
+    // `--tour 5`, see scripts/features-e2e.mjs.)
+    ("Radio", &[&["library", "library-button"]]),
+    ("Make it yours", &[&["theme"], &["now-playing"]]),
+    ("Sound", &[&["audio"]]),
+    ("Together", &[&["party"]]),
+    ("Stats", &[&["account"]]),
     ("Good to know", &[]),
     ("Ready", &[]),
 ];
@@ -68,6 +79,62 @@ fn marked(ctx: &egui::Context, name: &str) -> Option<Rect> {
     ctx.data(|d| d.get_temp::<(Rect, u64)>(Id::unique(("tour-mark", name)))).filter(|(_, at)| *at == pass).map(|(r, _)| r)
 }
 
+/// What a step lights: of each part it wants, the first of its stand-ins that `seen`
+/// finds on screen, by name and where it is. A part with none of them there is left
+/// out, so the light never falls on nothing; the words ask which were lit (`Tour::lit`).
+fn lit(wants: &[&[&'static str]], seen: impl Fn(&str) -> Option<Rect>) -> Vec<(&'static str, Rect)> {
+    wants.iter().filter_map(|among| among.iter().find_map(|name| seen(name).map(|at| (*name, at)))).collect()
+}
+
+/// Where For You is, for the step that tells of it: lit beside the queue; behind the
+/// Queue button, lit in its place; or behind a key (`queue_key`), with neither there.
+fn for_you_words(lit: &[&str], queue_key: &str) -> String {
+    let way = if lit.contains(&"for-you") {
+        "open For You beside the queue".to_owned()
+    } else if lit.contains(&"queue-button") {
+        "open the queue with the lit button and choose For You".to_owned()
+    } else {
+        format!("press {queue_key} for the queue and choose For You")
+    };
+    format!("For popular picks near what you play, {way}. And when the queue runs out, songs like the last one carry on by themselves.")
+}
+
+/// The themes, as the step tells of them. Only Windows' Desktop takes its colors from
+/// the wallpaper (see `theme::Ground::Wallpaper`): a Mac or Linux isn't promised it.
+fn theme_words(os: crate::os::Os) -> String {
+    let desktop = if os == crate::os::Os::Windows { " Desktop takes its colors from your wallpaper." } else { "" };
+    format!("Pick a theme up here: Dusk, Sakura, Moss and Nord are moods, each with colors of its own.{desktop}")
+}
+
+/// The way into Now Playing: its button in the player bar (a note, with "Lyrics"
+/// beside it where there is room), lit when it is on screen, and its key always.
+fn now_playing_words(lit: &[&str], key: &str) -> String {
+    let way = if lit.contains(&"now-playing") { format!("The lit button in the player bar, or {key},") } else { format!("{key}, or the note button in the player bar,") };
+    format!("{way} opens Now Playing: the cover, lyrics, music video and the visualizer.")
+}
+
+/// The Audio popover's place: lit beside the volume, or said to be there.
+fn audio_words(lit: &[&str]) -> &'static str {
+    if lit.contains(&"audio") {
+        "The lit button beside the volume is Audio: the equalizer, the device noobify plays through, and its delay."
+    } else {
+        "Audio, beside the volume in the player bar, has the equalizer, the device noobify plays through, and its delay."
+    }
+}
+
+/// The keys that work from any app, as the tour tells of them: only where they do.
+/// Switched off, that is said; where they can't work, or only partly (`why_not`, see
+/// `player::anywhere_note`: a Wayland session, a Mac that won't pass keys on), the
+/// reason is given in its own words and no keys are promised. `keys`: play or pause,
+/// back, on, quieter, louder, as they are set now.
+fn anywhere_words(on: bool, why_not: Option<&str>, keys: &[String; 5]) -> String {
+    match (on, why_not) {
+        (false, _) => "Keys that work from any app are off. Turn them on in Settings, under Shortcuts.".to_owned(),
+        (true, Some(why)) => format!("Keys that work from any app are in Settings, under Shortcuts. {why}"),
+        (true, None) => format!("From any app: {} plays or pauses, {} and {} skip back and on, {} and {} turn noobify down and up. Change them in Settings, under Shortcuts.", keys[0], keys[1], keys[2], keys[3], keys[4]),
+    }
+}
+
 /// Where the tour is.
 pub struct Tour {
     at: usize,
@@ -78,6 +145,8 @@ pub struct Tour {
     /// Liked Songs' radio was opened from the radio step, which is still showing: the
     /// window is left undimmed, for the radio coming in behind.
     tried: bool,
+    /// The parts lit this frame, by name (see `lit`), for the words to go by.
+    lit: Vec<&'static str>,
 }
 
 /// What a step's buttons asked for.
@@ -98,7 +167,7 @@ impl Tour {
             None if !seen && !test_run => 0,
             None => return None,
         };
-        Some(Tour { at, name: None, card: vec2(WIDTH, 220.0), tried: false })
+        Some(Tour { at, name: None, card: vec2(WIDTH, 220.0), tried: false, lit: Vec::new() })
     }
 
     /// On to the next step. False when that was the last, and the tour is done.
@@ -236,7 +305,9 @@ impl App {
         #[cfg(feature = "e2e")]
         crate::e2e::shown("tour", &format!("step {}", STEPS[tour.at].0));
         let room = ctx.content_rect();
-        let holes: Vec<Rect> = STEPS[tour.at].1.iter().filter_map(|name| marked(ctx, name)).map(|r| r.expand(HOLE)).collect();
+        let lit = lit(STEPS[tour.at].1, |name| marked(ctx, name));
+        tour.lit = lit.iter().map(|(name, _)| *name).collect();
+        let holes: Vec<Rect> = lit.iter().map(|(_, r)| r.expand(HOLE)).collect();
         if !tour.tried {
             dim(ctx, room, &holes);
         }
@@ -268,6 +339,15 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.tour = Some(tour);
+    }
+
+    /// The library put away, its button lit in its place: said, so the light is on
+    /// something the words tell of.
+    fn library_away(&self, ui: &mut egui::Ui, tour: &Tour) {
+        if tour.lit.contains(&"library-button") {
+            ui.add(egui::Label::new(RichText::new("Your library is put away: the lit button shows it again.").size(12.0).color(pal().dim)).wrap());
+            ui.add_space(6.0);
+        }
     }
 
     /// One step's card: its words, anything to set right there, and the way on.
@@ -321,7 +401,7 @@ impl App {
                     aside(ui, "Meanwhile, your Spotify library is coming in.", p.dim);
                 }
             }
-            // Offline, nothing here needs the internet: the music on this PC.
+            // Offline, nothing here needs the internet: the music on this computer.
             1 if !spotify && config::load().work_offline => {
                 say(ui, &format!(concat!("Working offline, your library is the music on ", crate::os::this_pc!(), ". The folders you picked come into \u{201c}{}\u{201d}, and stay in step as files are added, changed or deleted."), crate::library::CATCH_ALL));
                 say(ui, "Add or remove folders in Settings, or drop one on the window. Playlists you make here can hold any of it.");
@@ -329,6 +409,7 @@ impl App {
                 if reading.busy && reading.to_read > 0 {
                     aside(ui, &format!("Reading your music: {} of {} songs", crate::catalog::grouped(reading.read as u64), crate::catalog::grouped(reading.to_read as u64)), p.accent2);
                 }
+                self.library_away(ui, tour);
             }
             1 => {
                 if spotify {
@@ -336,21 +417,22 @@ impl App {
                 } else {
                     say(ui, "Without Spotify, your library is what you save and make here. Connect Spotify any time from the account menu to bring in your liked songs and playlists, in Spotify's order.");
                 }
-                say(ui, concat!("Playlists you make here mix songs from anywhere: YouTube, SoundCloud, Spotify, and files on ", crate::os::your_pc!(), "."));
+                say(ui, concat!("Playlists you make here mix songs from anywhere: YouTube, SoundCloud, Spotify, and files on ", crate::os::your_pc!(), ". Bring others in from Apple Music, CSV or M3U in Settings, under Library, or drop the file on the window."));
                 match coming {
                     Coming::Songs(done, total) => aside(ui, &format!("Bringing in your library: {} of {} songs", crate::catalog::grouped(done as u64), crate::catalog::grouped(total as u64)), p.accent2),
                     Coming::Started => aside(ui, "Bringing in your library…", p.accent2),
                     Coming::Here if spotify => aside(ui, "Your library is in.", p.accent2),
                     Coming::Here => {}
                 }
+                self.library_away(ui, tour);
             }
             2 => {
-                say(ui, "Pick a theme up here. Desktop takes its colors from your wallpaper.");
-                say(ui, "Lyrics opens Now Playing: the cover, lyrics, music video and the visualizer. How the visualizer looks, and everything else, is in Settings, under your name.");
+                say(ui, "A song's heart saves it to Liked Songs. Right-click the heart for Save to, and tick every playlist it should be in. Right-click anything else, or use its ··· button, for all it can do.");
+                say(ui, concat!("Download, on a playlist's page, keeps its songs on ", crate::os::this_pc!(), ": they play at once, and offline. Songs you like or save are kept the same way."));
             }
             3 => {
                 say(ui, "Crates are scenes of lesser-known music to dig through, one at a time or in an endless shuffle of them all, for finds you won't hear anywhere else.");
-                say(ui, "For popular picks near what you play, open For You beside the queue. And when the queue runs out, songs like the last one carry on by themselves.");
+                say(ui, &for_you_words(&tour.lit, crate::keys::keys(crate::keys::Act::Queue)));
             }
             RADIO => {
                 say(ui, "Start a radio from anything: a song, an artist, an album, any playlist, or Liked Songs. It plays music like it, and keeps going as long as you listen.");
@@ -382,9 +464,20 @@ impl App {
                     Liked::Coming => aside(ui, "Your liked songs are still coming in. Once they're here, right-click Liked Songs for a radio made from them.", p.dim),
                     Liked::None => aside(ui, "Like a few songs first (click the heart next to one), and you can start a radio from your Liked Songs too.", p.dim),
                 }
+                self.library_away(ui, tour);
             }
             5 => {
-                say(ui, "Listen along with friends, in time, and share one queue: the party button starts a listening party or joins a friend's. No accounts needed.");
+                say(ui, &theme_words(crate::os::HERE));
+                say(ui, "Any theme can be made yours in Settings, under Theme colors: your own accent, or every color picked.");
+                say(ui, &now_playing_words(&tour.lit, crate::keys::keys(crate::keys::Act::NowPlaying)));
+            }
+            6 => {
+                say(ui, audio_words(&tour.lit));
+                say(ui, "Crossfade blends each song into the next. Its Auto (DJ) style matches the beat and picks each blend itself, and Flow shuffle then orders a shuffle by tempo and key. Both are in Settings, under Playback; a playlist's Mix button sets its own.");
+            }
+            7 => {
+                say(ui, "Listen along with friends, in time, and share one queue: the party button in the player bar starts a listening party or joins a friend's. No accounts needed.");
+                say(ui, "Reactions float up for everyone as you listen, and leaving a party shows its recap: who came, what played, and what was loved.");
                 if crate::discord::available() {
                     let on = config::load().discord;
                     ui.horizontal(|ui| {
@@ -397,21 +490,19 @@ impl App {
                     ui.add_space(6.0);
                 }
             }
-            6 => {
+            8 => {
                 say(ui, concat!("Your listening stats are under your name: what you play most, and when. They're worked out here and stay on ", crate::os::this_pc!(), "."));
+                say(ui, "Share my stats card, on that page, makes a picture of them to send to friends.");
             }
-            7 => {
+            9 => {
                 // The keys as they are now: the listener's own, if they picked any.
                 let cfg = config::load();
-                let key = |act| cfg.anywhere_keys.combo(act).name();
                 use crate::keys::Anywhere::{Louder, Next, PlayPause, Prev, Quieter};
+                let keys = [PlayPause, Prev, Next, Quieter, Louder].map(|act| cfg.anywhere_keys.combo(act).name());
                 say(ui, "Wrong song, or a live or sped-up upload? Right-click it and choose \"Wrong version? Choose another\".");
                 say(ui, "\"Not interested\", in the same menu, keeps a song, an artist or a crate out of what's suggested to you.");
-                if !cfg.global_keys {
-                    say(ui, "Keys that work from any app are off. Turn them on in Settings, under Shortcuts.");
-                } else {
-                    say(ui, &format!("From any app: {} plays or pauses, {} and {} skip back and on, {} and {} turn noobify down and up. Change them in Settings, under Shortcuts.", key(PlayPause), key(Prev), key(Next), key(Quieter), key(Louder)));
-                }
+                // (Only where they work: see `anywhere_words`.)
+                say(ui, &anywhere_words(cfg.global_keys, if cfg.global_keys { crate::player::anywhere_note() } else { None }, &keys));
                 say(ui, concat!(crate::keys::ctrl!("S"), " twice turns on smart shuffle: your list shuffled, with songs like it mixed in. ", crate::keys::ctrl!("/"), " shows every shortcut."));
             }
             _ => {
@@ -548,6 +639,141 @@ mod tests {
         t.tried = true;
         assert!(t.take(Move::Next));
         assert!(!t.tried);
+    }
+
+    /// A step lights only what is on screen: each part, or the button that stands in
+    /// for it, or nothing. Never a part that isn't there.
+    #[test]
+    fn a_step_lights_what_is_on_screen_or_its_stand_in_or_nothing() {
+        let at = |x: f32| Rect::from_min_size(pos2(x, 10.0), vec2(30.0, 30.0));
+        let on_screen = |there: &'static [&'static str]| move |name: &str| there.iter().position(|n| *n == name).map(|i| at(100.0 * i as f32));
+        let step = |name: &str| STEPS.iter().find(|s| s.0 == name).unwrap().1;
+        let names = |lit: Vec<(&'static str, Rect)>| lit.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        // A wide window with the queue open: Crates' tab and For You's.
+        assert_eq!(names(lit(step("Finding music"), on_screen(&["dig", "for-you", "queue-button"]))), ["dig", "for-you"]);
+        // The queue closed, or the window under 1000 wide (the panel is then a drawer,
+        // shut): no For You tab, so the Queue button that opens it is lit instead.
+        assert_eq!(names(lit(step("Finding music"), on_screen(&["dig", "queue-button"]))), ["dig", "queue-button"]);
+        // Neither (nothing playing, no bar): Crates alone, and the words give the key.
+        assert_eq!(names(lit(step("Finding music"), on_screen(&["dig"]))), ["dig"]);
+        // The library shown, folded or open; put away, its button; neither, nothing.
+        for name in ["Your music", "Radio"] {
+            assert_eq!(names(lit(step(name), on_screen(&["library", "library-button"]))), ["library"]);
+            assert_eq!(names(lit(step(name), on_screen(&["library-button"]))), ["library-button"]);
+            assert!(lit(step(name), on_screen(&[])).is_empty());
+        }
+        // Where each is, is where it was marked.
+        let found = lit(step("Make it yours"), on_screen(&["now-playing", "theme"]));
+        assert_eq!(found, [("theme", at(100.0)), ("now-playing", at(0.0))]);
+        // Nothing on screen: nothing lit on any step, and the card goes to the middle.
+        for (name, wants) in STEPS {
+            assert!(lit(wants, |_| None).is_empty(), "{name}");
+        }
+        let room = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 680.0));
+        assert_eq!(place(vec2(360.0, 220.0), room, lit(step("Radio"), |_| None).first().map(|l| l.1)), pos2(332.0, 230.0));
+        // Every part a step names is one the views mark, and every stand-in follows
+        // the part it stands in for.
+        let views = include_str!("views.rs").replace("\r\n", "\n");
+        for (name, wants) in STEPS {
+            for among in wants {
+                assert!(!among.is_empty(), "{name}");
+                for part in *among {
+                    assert!(views.contains(&format!("crate::tour::mark(ui, \"{part}\", ")), "{name}: nothing marks \u{201c}{part}\u{201d}");
+                }
+            }
+        }
+        assert_eq!(step("Finding music")[1], ["for-you", "queue-button"]);
+        assert_eq!(step("Your music")[0], ["library", "library-button"]);
+    }
+
+    /// The words go by what is lit, and promise only what this system does.
+    #[test]
+    fn the_words_point_at_what_is_lit_and_promise_only_what_is_so() {
+        use crate::os::Os;
+        // For You: beside the queue, behind the lit Queue button, or behind its key.
+        assert!(for_you_words(&["dig", "for-you"], "Q").contains("open For You beside the queue"));
+        let closed = for_you_words(&["dig", "queue-button"], "Q");
+        assert!(closed.contains("open the queue with the lit button and choose For You") && !closed.contains("beside the queue"), "{closed}");
+        let neither = for_you_words(&["dig"], "Q");
+        assert!(neither.contains("press Q for the queue and choose For You") && !neither.contains("lit"), "{neither}");
+        // Only Windows' Desktop follows the wallpaper.
+        assert!(theme_words(Os::Windows).contains("Desktop takes its colors from your wallpaper."));
+        for os in [Os::Mac, Os::Linux] {
+            let said = theme_words(os);
+            assert!(!said.contains("wallpaper") && !said.contains("Desktop") && said.contains("Dusk, Sakura, Moss and Nord are moods"), "{said}");
+        }
+        // Now Playing: its button where it is lit, its key either way; never "Lyrics
+        // opens", which names a label a narrow bar doesn't show.
+        let lit_up = now_playing_words(&["theme", "now-playing"], "N");
+        assert!(lit_up.starts_with("The lit button in the player bar, or N, opens Now Playing"), "{lit_up}");
+        let unlit = now_playing_words(&["theme"], "N");
+        assert!(unlit.starts_with("N, or the note button in the player bar, opens Now Playing") && !unlit.contains("lit"), "{unlit}");
+        assert_eq!(crate::keys::keys(crate::keys::Act::NowPlaying), "N");
+        assert_eq!(crate::keys::keys(crate::keys::Act::Queue), "Q");
+        assert!(audio_words(&["audio"]).starts_with("The lit button beside the volume is Audio"));
+        assert!(!audio_words(&[]).contains("lit"));
+        // Keys that work from any app: told only where they work.
+        let keys = ["Ctrl+Alt+Space", "Ctrl+Alt+←", "Ctrl+Alt+→", "Ctrl+Alt+↓", "Ctrl+Alt+↑"].map(String::from);
+        let works = anywhere_words(true, None, &keys);
+        assert!(works.starts_with("From any app: Ctrl+Alt+Space plays or pauses"), "{works}");
+        let wayland = "On Wayland these only work while an X11 app is in front. The media keys work everywhere.";
+        let partly = anywhere_words(true, Some(wayland), &keys);
+        assert!(partly.ends_with(wayland) && !partly.contains("From any app:") && !partly.contains("Ctrl+Alt+Space"), "{partly}");
+        let off = anywhere_words(false, Some(wayland), &keys);
+        assert!(off.starts_with("Keys that work from any app are off") && !off.contains("Wayland"), "{off}");
+        // The card asks whether they work here before telling of them.
+        let code = include_str!("tour.rs").replace("\r\n", "\n");
+        let code = &code[..code.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("anywhere_words(cfg.global_keys, if cfg.global_keys { crate::player::anywhere_note() } else { None }, &keys)"));
+        assert!(code.contains("theme_words(crate::os::HERE)"));
+        assert!(!code.contains("Lyrics opens Now Playing"));
+    }
+
+    /// The tour tells of what 0.5.5 ships, in the words the window uses for it.
+    #[test]
+    fn the_tour_covers_what_ships() {
+        let names: Vec<&str> = STEPS.iter().map(|s| s.0).collect();
+        assert_eq!(names, ["You", "Your music", "Save and keep", "Finding music", "Radio", "Make it yours", "Sound", "Together", "Stats", "Good to know", "Ready"]);
+        // (A test run asks for the radio step as the fifth.)
+        assert_eq!(STEPS[RADIO].0, "Radio");
+        assert_eq!(RADIO + 1, 5);
+        let code = include_str!("tour.rs").replace("\r\n", "\n");
+        let code = &code[..code.find("#[cfg(test)]").unwrap()];
+        for told in [
+            "Crates are scenes",
+            "Auto (DJ)",
+            "Crossfade blends",
+            "Flow shuffle",
+            "Right-click the heart for Save to",
+            "its ··· button",
+            "Download, on a playlist's page",
+            "Apple Music, CSV or M3U",
+            "the equalizer",
+            "opens Now Playing",
+            "under Theme colors",
+            "are moods",
+            "Share my stats card",
+            "Reactions float up",
+            "its recap",
+        ] {
+            assert!(code.contains(told), "the tour no longer tells of \u{201c}{told}\u{201d}");
+        }
+        // Where it sends people is where those things are.
+        assert_eq!(crate::dig::PLACE, "Crates");
+        let settings = include_str!("settings.rs").replace("\r\n", "\n");
+        for row in ["e(Row::Import, Tab::Library, \"Import\"", "e(Row::ThemeColors, Tab::Appearance, \"Theme colors\"", "e(Row::Crossfade, Tab::Playback, \"Crossfade\"", "e(Row::FlowShuffle, Tab::Playback, \"Flow shuffle\""] {
+            assert!(settings.contains(row), "{row}");
+        }
+        let views = include_str!("views.rs").replace("\r\n", "\n");
+        for there in ["\"Take the tour\"", "\"Connect Spotify\"", "\"Audio: equalizer, output device and delay\""] {
+            assert!(views.contains(there), "{there}");
+        }
+        // The machine is called what this system calls it.
+        // (Windows' words for it, which only Windows is to read.)
+        let pc = crate::os::words(crate::os::Os::Windows);
+        for outright in [pc.this, pc.your, pc.this_cap] {
+            assert!(!code.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(outright)), "{outright}");
+        }
     }
 
     #[test]
