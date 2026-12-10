@@ -672,6 +672,8 @@ mod link_tests {
             read += 1;
             assert!(!text.contains(toolkits) && !text.contains(concat!(".open", "_url(")), "{} opens a link itself: use remote::open_url", file.display());
             assert!(!text.contains(another) && !text.contains(handler), "{name} has an opener of its own: use remote::open_url");
+            // (egui's own links open through the toolkit, which does nothing here.)
+            assert!(!text.contains(concat!("hyperlink", "_to(")) && !text.contains(concat!(".hyper", "link(")) && !text.contains(concat!("Hyper", "link::")), "{name} has a toolkit link: use ui.link and remote::open_url");
             for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 let at = format!("{name}:{}", n + 1);
                 assert!(!line.contains(shell) || name == "remote.rs", "{at} hands something to Windows to open: use remote::open_url");

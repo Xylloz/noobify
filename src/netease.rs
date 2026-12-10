@@ -59,6 +59,10 @@ pub(crate) fn lrc(text: &str) -> Vec<Line> {
         while let Some((stamp, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) {
             let Some((min, sec)) = stamp.split_once(':') else { break };
             let (Ok(min), Ok(sec)) = (min.trim().parse::<u32>(), sec.trim().parse::<f32>()) else { break };
+            // (A stamp no song has, as [999999:00] or [00:-1], ends the stamps.)
+            if !(sec.is_finite() && (0.0..3600.0).contains(&sec)) || min >= 600 {
+                break;
+            }
             stamps.push(min * 60_000 + (sec * 1000.0).round() as u32);
             rest = after;
         }
@@ -139,6 +143,13 @@ mod tests {
             (Some(30_500), "二人だけの空が広がる夜に".to_owned()),
             (Some(80_000), "沈むように溶けてゆくように".to_owned()),
         ]);
+    }
+
+    /// Stamps no song has end a line's stamps rather than overflow.
+    #[test]
+    fn stamps_out_of_reach_are_not_read() {
+        let lines = lrc("[999999:00]too far\n[00:-1]before\n[00:NaN]nothing\n[00:inf]never\n[01:02.50]here");
+        assert_eq!(lines, vec![(Some(62_500), "here".to_owned())]);
     }
 
     #[test]

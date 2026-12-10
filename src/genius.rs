@@ -48,7 +48,9 @@ const REST: Duration = Duration::from_secs(10 * 60);
 /// One answer of Genius's: Err when it couldn't be asked, refused (429 and the like:
 /// it is then left be a while) or didn't answer in JSON.
 fn ask(url: &str) -> Result<Value, ()> {
-    if cfg!(test) || crate::lock(&HELD).is_some_and(|until| Instant::now() < until) {
+    // (Offline, or the network kept out: not asked, and not held off for it either,
+    // so notes come as soon as it's back.)
+    if cfg!(test) || !crate::net::up() || crate::net::sealed() || crate::lock(&HELD).is_some_and(|until| Instant::now() < until) {
         return Err(());
     }
     crate::trace(&format!("genius: {url}"));
@@ -196,10 +198,16 @@ pub(crate) fn notes_of(v: &Value) -> Vec<Note> {
             let note = r["annotations"].as_array()?.first()?;
             let body = note["body"]["plain"].as_str()?.trim().to_owned();
             let fragment = r["fragment"].as_str()?.trim().to_owned();
-            let url = note["share_url"].as_str().or(r["url"].as_str()).unwrap_or("https://genius.com").to_owned();
+            let url = genius_link(note["share_url"].as_str().or(r["url"].as_str()));
             (!body.is_empty() && !fragment.is_empty()).then_some(Note { fragment, body, url })
         })
         .collect()
+}
+
+/// A note's link, when it is Genius's own; Genius's home page otherwise (it is shown
+/// and opened as Genius's).
+fn genius_link(url: Option<&str>) -> String {
+    url.filter(|u| u.starts_with("https://genius.com/") && !u.chars().any(char::is_whitespace)).unwrap_or("https://genius.com").to_owned()
 }
 
 /// Where `artist`'s `title`'s notes are kept.
@@ -252,6 +260,18 @@ pub fn on_lines(lines: &[Line], notes: &[Note]) -> Vec<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A note's link is Genius's own or Genius's home page: never another site's, nor
+    /// a scheme of its own.
+    #[test]
+    fn a_note_links_only_to_genius() {
+        assert_eq!(genius_link(Some("https://genius.com/12345/Artist-song/Line")), "https://genius.com/12345/Artist-song/Line");
+        for odd in [Some("https://evil.example/genius.com/"), Some("javascript:alert(1)"), Some("file:///c:/x"), Some("https://genius.com.evil.example/"), Some("https://genius.com/a b"), None] {
+            assert_eq!(genius_link(odd), "https://genius.com", "{odd:?}");
+        }
+        let v = serde_json::json!({"response": {"referents": [{"fragment": "a line long enough", "url": "https://elsewhere.example/", "annotations": [{"body": {"plain": "A note."}}]}]}});
+        assert_eq!(notes_of(&v)[0].url, "https://genius.com");
+    }
 
     #[test]
     fn a_song_page_s_words_come_without_headings_or_the_page_s_own_text() {

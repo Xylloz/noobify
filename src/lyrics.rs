@@ -216,10 +216,14 @@ fn rank(v: &Value, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Opt
     // A title within another counts when both are long enough to say so (in letters:
     // "アイドル" is four, not twelve bytes); a short one ("Idol") only as the other's
     // first words ("Idol (English Version)" is, "Idolize" isn't).
+    // (In Chinese or Japanese a word's end can't be seen: a title of those letters leads
+    // only when what follows it isn't more of them, so "夜" doesn't lead "夜に駆ける".)
     let mut joined = String::new();
-    let leads = crate::fold::tokens(&unbracketed(v["trackName"].as_str()?)).iter().any(|w| {
+    let words = crate::fold::tokens(&unbracketed(v["trackName"].as_str()?));
+    let unspaced = |w: &String| w.chars().all(crate::fold::unspaced);
+    let leads = words.iter().enumerate().any(|(i, w)| {
         joined.push_str(w);
-        joined == nt
+        joined == nt && !(unspaced(w) && words.get(i + 1).is_some_and(unspaced))
     });
     let close_title = same_title || leads || (ct.chars().count().min(nt.chars().count()) >= 5 && (ct.contains(nt) || nt.contains(&ct)));
     let same_artist = !ca.is_empty() && !na.is_empty() && (ca.contains(na) || na.contains(&ca));
@@ -640,6 +644,17 @@ pub fn at_offset(pos: u32, offset: i32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    /// A one-letter Chinese or Japanese title leads another only where its word plainly
+    /// ends there: "夜" is not "夜に駆ける", though it is "夜 (English ver.)".
+    #[test]
+    fn a_short_title_in_chinese_or_japanese_leads_only_where_its_word_ends() {
+        let entry = |title: &str| serde_json::json!({"trackName": title, "artistName": "YOASOBI", "duration": 200.0});
+        let nt = super::norm("夜");
+        assert!(super::rank(&entry("夜に駆ける"), "yoasobi", &nt, true, 200.0, 0.0).is_none());
+        assert!(super::rank(&entry("夜 (English ver.)"), "yoasobi", &nt, true, 200.0, 0.0).is_some());
+        assert!(super::rank(&entry("Idol (English Version)"), "yoasobi", &super::norm("Idol"), true, 200.0, 0.0).is_some());
+    }
+
     #[test]
     fn synced_words_without_any_stamp_or_an_unknown_length_are_never_timed() {
         let mut bad = entry(324.0, true);

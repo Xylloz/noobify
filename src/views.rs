@@ -5306,7 +5306,8 @@ impl App {
         }
         // One pill for the video, clicked through Off, Video and Theater (see `VideoMode`).
         let mode = VideoMode::of(self.video_on, self.theater, wide);
-        let hint = if wide { "Click to cycle: Video -> Theater -> Off" } else { "Click to show or hide the music video" };
+        // (Off, the cycle is told whatever the window: `wide` is false with no video showing.)
+        let hint = if wide || mode == VideoMode::Off { "Click to cycle: Video -> Theater -> Off" } else { "Click to show or hide the music video" };
         if has_video && switch(&mut corner, mode.label(), mode != VideoMode::Off, hint) {
             let next = mode.next(wide);
             (self.video_on, self.theater) = (next != VideoMode::Off, next == VideoMode::Theater);
@@ -8300,7 +8301,9 @@ fn lyric_note(ui: &Ui, line: &egui::Response, note: &crate::genius::Note, ink: C
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Genius").size(11.0).strong().color(Color32::from_rgb(255, 255, 100)));
-                    ui.hyperlink_to(RichText::new("Open the note").size(11.0).color(Color32::from_gray(190)), &note.url);
+                    if ui.link(RichText::new("Open the note").size(11.0).color(Color32::from_gray(190))).on_hover_text(&note.url).clicked() {
+                        crate::remote::open_url(&note.url);
+                    }
                 });
             });
     });
@@ -8407,7 +8410,8 @@ const NOW_LYRICS_MOST: f32 = 840.0;
 static INFO_PINNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// What Now Playing's video pill shows, clicked through in turn: Off, Video, Theater,
-/// and Off again. Theater wants a wide window: in a narrow one it is Off and Video.
+/// and Off again. Theater wants the video shown in full (`wide`, from `video::gate`:
+/// it is shown, and the window allows it); without that it is Off and Video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VideoMode {
     Off,
