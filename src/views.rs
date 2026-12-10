@@ -6876,8 +6876,9 @@ impl App {
 
     /// The side panel as the listening party: who is in it (the host first, then the
     /// others in the order they came), inviting someone and those asking to join; its
-    /// menu (⋯) has its settings, for its host, and leaving or ending it. Outside a
-    /// party, starting one.
+    /// menu (⋯) has what is beside the point (its settings, for its host, and leaving
+    /// it to an heir), and its foot, always in sight under the list, ending it (its
+    /// host's) or leaving it (a listener's). Outside a party, starting one.
     fn party_ui(&mut self, ui: &mut Ui) {
         use crate::stats_card::Did;
         let p = pal();
@@ -6912,41 +6913,32 @@ impl App {
         }
         // Headed by the party's own name, when it has one (see `along::room_name`).
         let heading = party.as_ref().and_then(|p| p.title.clone()).unwrap_or_else(|| "Listening party".to_owned());
-        let room = Rect::from_min_max(row.min, pos2(close.left() - if in_party { 32.0 } else { 6.0 }, row.max.y));
-        let (drawn, _) = line_in(ui, room, &heading, FontId::new(15.0, theme::bold()), p.text);
-        let words = drawn;
         if in_party {
-            let n = crate::along::party_size().min(10);
+            // Its menu only when there is anything in it: a listener's has nothing.
+            let items = party_menu(hosting, crate::along::heir().map(|h| h.name).as_deref());
             let more = Rect::from_center_size(pos2(close.left() - 15.0, row.center().y), vec2(22.0, 22.0));
-            // The count only where it fits between the heading and the menu.
-            let count = ui.painter().layout_no_wrap(format!("{n}/10"), FontId::monospace(12.0), p.dim);
-            if party_count_fits(words.right(), count.size().x, more.left()) {
-                ui.painter().galley(pos2(words.right() + 10.0, row.center().y - count.size().y / 2.0), count, p.dim);
-            }
-            let menu = ctl_at(ui, more, "party-menu", crate::songs::MORE, 14.0, p.dim, "Party settings, leaving the party");
-            if party_shows("menu") {
-                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&menu));
-            }
-            let mut picked = None;
-            egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-                ui.set_width(180.0);
-                for item in party_menu(hosting, crate::along::heir().map(|h| h.name).as_deref()) {
-                    if party_menu_item(ui, &item) {
-                        picked = Some(item.does);
-                        ui.close();
-                    }
+            party_heading(ui, row, &heading, crate::along::party_size().min(10), if items.is_empty() { close.left() } else { more.left() });
+            if !items.is_empty() {
+                let menu = ctl_at(ui, more, "party-menu", crate::songs::MORE, 14.0, p.dim, if items.len() > 1 { "Party settings, leaving the party" } else { "Party settings" });
+                if party_shows("menu") {
+                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&menu));
                 }
-            });
-            match picked {
-                Some(PartyDoes::Settings) => self.party_settings = true,
-                Some(PartyDoes::HandOver) => crate::along::hand_over(),
-                Some(PartyDoes::Leave) => crate::along::leave(),
-                // With others in it, asked first: it ends their listening too. Alone,
-                // at once.
-                Some(PartyDoes::End) if crate::along::party_size() > 1 => self.end_party_ask = true,
-                Some(PartyDoes::End) => crate::along::end_party(),
-                None => {}
+                let mut picked = None;
+                egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                    ui.set_width(180.0);
+                    for item in &items {
+                        if party_menu_item(ui, item) {
+                            picked = Some(item.does);
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(does) = picked {
+                    self.party_does(does);
+                }
             }
+        } else {
+            line_in(ui, Rect::from_min_max(row.min, pos2(close.left() - 6.0, row.max.y)), &heading, FontId::new(15.0, theme::bold()), p.text);
         }
         ui.add_space(12.0);
         let mut said = None;
@@ -6963,15 +6955,9 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new("Friends you invite hear what you play, in time with you, and add songs to the queue. They need noobify; the invite offers it to them.").size(13.0).color(p.dim));
             ui.add_space(10.0);
-            // A name for it, if they like: none needed to start one.
-            party_title_field(ui, "Name it (optional)");
-            ui.add_space(10.0);
-            // Offline (see `net`), no party starts: it needs the internet.
-            let online = crate::net::up();
-            let asked = ui.add_enabled_ui(online, |ui| invite_row(ui, "Invite someone"));
-            if !online {
-                asked.response.on_hover_text(crate::net::NEEDS);
-            } else if asked.inner {
+            // A name for it, if they like (none needed to start one), and the button
+            // that starts it. Offline (see `net`), no party starts: it needs the internet.
+            if party_start_ui(ui, crate::net::up()) {
                 said = Some(invite(ui.ctx(), true));
             }
             self.past_parties_ui(ui);
@@ -6979,7 +6965,9 @@ impl App {
             // (An older host doesn't say who is in its party: only how many.)
             let named = party.is_some();
             let party = party.unwrap_or_else(|| crate::along::Party { host: crate::along::Member { id: crate::along::HOST.into(), name: "Your friend".into(), ..Default::default() }, unnamed: crate::along::party_size().saturating_sub(1), ..Default::default() });
-            egui::ScrollArea::vertical().id_salt(("party", self.side_visit)).auto_shrink([false, true]).show(ui, |ui| {
+            // Its foot stays in sight, at the view's own foot: the list scrolls over it.
+            let foot = party_foot(hosting);
+            let foot_clicked = party_list_over_foot(ui, ("party", self.side_visit), &foot, |ui| {
                 member_row(ui, &party.host, true, party.me == party.host.id, false);
                 for m in &party.members {
                     member_row(ui, m, false, party.me == m.id, hosting);
@@ -7034,6 +7022,9 @@ impl App {
                     ui.label(RichText::new("Everyone can add songs; the host skips, pauses and changes the order.").size(12.0).color(p.dim));
                 }
             });
+            if foot_clicked {
+                self.party_does(foot.does);
+            }
             // A member's stats card, if one is open, beside their row.
             match crate::member_stats::show(ui.ctx(), &party) {
                 Some(Did::Go(nav)) => {
@@ -7048,6 +7039,19 @@ impl App {
         }
         if let Some(text) = said {
             self.toast = Some((std::time::Instant::now(), text));
+        }
+    }
+
+    /// Does what a line of the party view's menu, or its foot, was clicked for.
+    fn party_does(&mut self, does: PartyDoes) {
+        match does {
+            PartyDoes::Settings => self.party_settings = true,
+            PartyDoes::HandOver => crate::along::hand_over(),
+            PartyDoes::Leave => crate::along::leave(),
+            // With others in it, asked first: it ends their listening too. Alone,
+            // at once.
+            PartyDoes::End if end_asks_first(crate::along::party_size()) => self.end_party_ask = true,
+            PartyDoes::End => crate::along::end_party(),
         }
     }
 
@@ -8995,6 +8999,27 @@ fn now_ink() -> theme::VizInk {
 /// ending at `words_right`, clears the menu button starting at `more_left`.
 fn party_count_fits(words_right: f32, count_w: f32, more_left: f32) -> bool {
     words_right + 10.0 + count_w <= more_left - 6.0
+}
+
+/// How far in the party's heading starts, while in one: where its people's pictures
+/// do, under it (see `member_row`: a picture 32 wide, its middle 21 in).
+const PARTY_RAIL: f32 = 5.0;
+
+/// A party's heading, in the `row` at the top of its view: its name on the rail its
+/// people's pictures are on, in the bold face at 17 points, and after it how many of
+/// the 10 it holds are in it (`n`), on a quiet capsule, where that fits before `ends`
+/// (the menu button, or the close button when there is no menu).
+fn party_heading(ui: &Ui, row: Rect, heading: &str, n: usize, ends: f32) {
+    let p = pal();
+    let room = Rect::from_min_max(pos2(row.left() + PARTY_RAIL, row.top()), pos2(ends - 6.0, row.bottom()));
+    let (words, _) = line_in(ui, room, heading, FontId::new(17.0, theme::bold()), p.text);
+    let font = FontId::monospace(11.5);
+    let count = ui.painter().layout_no_wrap(format!("{n}/10"), font.clone(), p.dim);
+    let badge = Rect::from_min_size(pos2(words.right() + 10.0, row.center().y - 9.0), vec2(count.size().x + 14.0, 18.0));
+    if party_count_fits(words.right(), badge.width(), ends) {
+        ui.painter().rect_filled(badge, 9.0, p.hover.gamma_multiply(0.55));
+        ui.painter().galley(pos2(badge.center().x - count.size().x / 2.0, text_top(ui, &font, badge.center().y)), count, p.dim);
+    }
 }
 
 /// Where Now Playing lays itself out in `room`, the room inside the page's tile.
@@ -12108,18 +12133,252 @@ fn every_song_offers_its_radio_in_the_same_place() {
     }
 }
 
+/// The party view's menu (⋯) has what is beside the point only: its host's settings,
+/// and leaving it to an heir when there is one. Ending the party, and a listener's
+/// leaving it, are in the view's foot (see `party_foot`): a listener has no menu at all.
 #[cfg(test)]
 #[test]
-fn the_party_menu_has_the_hosts_settings_and_ending_last_and_a_listener_only_leaving() {
+fn the_party_menu_has_the_hosts_settings_and_handing_over_and_never_ending_or_a_listeners_leaving() {
     let does = |items: Vec<PartyItem>| items.into_iter().map(|i| i.does).collect::<Vec<_>>();
-    assert_eq!(does(party_menu(true, Some("Ana"))), [PartyDoes::Settings, PartyDoes::HandOver, PartyDoes::End]);
-    // With nobody to carry it on, the host can only end it (as before, when the footer had it).
-    assert_eq!(does(party_menu(true, None)), [PartyDoes::Settings, PartyDoes::End]);
-    assert_eq!(does(party_menu(false, None)), [PartyDoes::Leave]);
-    assert_eq!(does(party_menu(false, Some("Ana"))), [PartyDoes::Leave], "a listener has no heir to hand to, nor settings");
+    assert_eq!(does(party_menu(true, Some("Ana"))), [PartyDoes::Settings, PartyDoes::HandOver]);
+    // With nobody to carry it on, the host can only end it: from the foot.
+    assert_eq!(does(party_menu(true, None)), [PartyDoes::Settings]);
+    assert_eq!(does(party_menu(false, None)), []);
+    assert_eq!(does(party_menu(false, Some("Ana"))), [], "a listener has no heir to hand to, nor settings");
     let host = party_menu(true, Some("Ana"));
     assert!(host[1].hint.contains("Ana as its host"), "{}", host[1].hint);
-    assert_eq!(host.iter().map(|i| i.words).collect::<Vec<_>>(), ["Party settings", "Leave party", "End party"]);
+    assert_eq!(host.iter().map(|i| i.words).collect::<Vec<_>>(), ["Party settings", "Leave party"]);
+    for (hosting, heir) in [(true, Some("Ana")), (true, None), (false, Some("Ana")), (false, None)] {
+        assert!(party_menu(hosting, heir).iter().all(|i| !matches!(i.does, PartyDoes::End | PartyDoes::Leave)), "{hosting} {heir:?}");
+    }
+}
+
+/// What `add` draws and gives over a few frames, for the party view's tests: `events`
+/// says what is done on each frame (by its number, and what was drawn on the frame
+/// before). Whether `add` was ever true, and every frame's texts with where each is.
+#[cfg(test)]
+fn party_frames(frames: usize, mut events: impl FnMut(usize, &[(String, Rect)]) -> Vec<egui::Event>, mut add: impl FnMut(&mut Ui) -> bool) -> (bool, Vec<Vec<(String, Rect)>>) {
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    let (mut did, mut seen): (bool, Vec<Vec<(String, Rect)>>) = (false, Vec::new());
+    for frame in 0..frames {
+        let events = events(frame, seen.last().map_or(&[][..], |t| &t[..]));
+        let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 480.0))), time: Some(frame as f64 * 0.25), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| did |= add(ui));
+        out.textures_delta.clear();
+        seen.push(crate::stats_card::probe::texts(&out.shapes).into_iter().map(|t| (t.text, t.rect)).collect());
+    }
+    (did, seen)
+}
+
+/// A click at `at`, over frames 1 to 3 (there, pressed, let go).
+#[cfg(test)]
+fn party_click(frame: usize, at: egui::Pos2) -> Vec<egui::Event> {
+    match frame {
+        1 => vec![egui::Event::PointerMoved(at)],
+        2 | 3 => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: frame == 2, modifiers: Default::default() }],
+        _ => vec![],
+    }
+}
+
+/// Before a party, under its name's field: one button in the accent that starts it,
+/// saying under it what it does, where a muted "Invite someone" row was the only way
+/// to start one. Enter in the name's field starts it too. Offline, neither does: the
+/// button is off, and says what it needs.
+#[cfg(test)]
+#[test]
+fn a_party_is_started_by_its_button_or_by_enter_in_its_name_and_by_neither_offline() {
+    let middle = |texts: &[(String, Rect)], words: &str| texts.iter().find(|(t, _)| t == words).unwrap_or_else(|| panic!("{words:?} isn't written: {texts:?}")).1.center();
+    for online in [true, false] {
+        // As it is drawn: the field, the button, its line; no row inviting someone.
+        let (started, seen) = party_frames(3, |_, _| vec![], |ui| party_start_ui(ui, online));
+        let texts = seen.last().unwrap();
+        assert!(!started, "online {online}: started by nothing");
+        let (field, button, says) = (middle(texts, "Name it (optional)"), middle(texts, "Start party"), middle(texts, "Starts the room and copies an invite link"));
+        assert!(field.y < button.y && button.y < says.y && says.y - button.y < 40.0, "online {online}: {field:?} {button:?} {says:?}");
+        assert!(!texts.iter().any(|(t, _)| t.contains("Invite someone")), "online {online}: {texts:?}");
+
+        // A click on the button.
+        let (started, _) = party_frames(6, |frame, _| party_click(frame, button), |ui| party_start_ui(ui, online));
+        assert_eq!(started, online, "online {online}: a click on Start party");
+
+        // Enter in the name's field (clicked into first).
+        let (started, _) = party_frames(
+            8,
+            |frame, _| match frame {
+                1..=3 => party_click(frame, field),
+                5 | 6 => vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: frame == 5, repeat: false, modifiers: Default::default() }],
+                _ => vec![],
+            },
+            |ui| party_start_ui(ui, online),
+        );
+        assert_eq!(started, online, "online {online}: Enter in the name's field");
+        // (Enter with the field not in focus starts nothing.)
+        let (started, _) = party_frames(4, |frame, _| if frame == 2 { vec![egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }] } else { vec![] }, |ui| party_start_ui(ui, online));
+        assert!(!started, "online {online}: Enter outside the field");
+    }
+
+    // The button: in the accent online; off offline, where pointing at it says what it needs.
+    let accent = |online: bool| {
+        let shapes = crate::stats_card::probe::shapes(vec2(320.0, 480.0), |ui| {
+            party_start_ui(ui, online);
+        });
+        let at = crate::stats_card::probe::texts(&shapes).into_iter().find(|t| t.text == "Start party").unwrap().rect;
+        crate::stats_card::probe::leaves(&shapes).into_iter().any(|(s, _)| matches!(s, egui::Shape::Rect(r) if r.fill == pal().accent && r.rect.contains_rect(at)))
+    };
+    assert!(accent(true) && !accent(false));
+    let (_, seen) = party_frames(8, |frame, drawn| if frame == 1 { vec![egui::Event::PointerMoved(middle(drawn, "Start party"))] } else { vec![] }, |ui| party_start_ui(ui, false));
+    assert!(seen.iter().any(|texts| texts.iter().any(|(t, _)| t == crate::net::NEEDS)), "offline, the button doesn't say what it needs: {:?}", seen.last());
+
+    // In the party's view it is how a party is started, online or not: by `invite`,
+    // as its host (which starts the room, then copies its link).
+    let src = include_str!("views.rs").replace("\r\n", "\n");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    assert!(code.contains("if party_start_ui(ui, crate::net::up()) {\n                said = Some(invite(ui.ctx(), true));"));
+    assert_eq!(code.matches("invite_row(ui, ").count(), 1, "the row inviting someone is the party's own list's alone");
+}
+
+/// The party view's foot: ending the party for its host, quietly in the colour of
+/// what can't be undone; leaving it for a listener; under a hairline, and a click on
+/// it is taken. (Both were lines of the ⋯ menu.)
+#[cfg(test)]
+#[test]
+fn the_party_views_foot_ends_the_party_for_its_host_and_leaves_it_for_a_listener() {
+    use crate::stats_card::probe;
+    assert_eq!((party_foot(true).does, party_foot(true).words), (PartyDoes::End, "End party"));
+    assert_eq!((party_foot(false).does, party_foot(false).words), (PartyDoes::Leave, "Leave party"));
+    for hosting in [true, false] {
+        let item = party_foot(hosting);
+        let shapes = probe::shapes(vec2(320.0, 480.0), |ui| {
+            party_foot_ui(ui, &item);
+        });
+        let texts = probe::texts(&shapes);
+        let words = texts.iter().find(|t| t.text == item.words).unwrap_or_else(|| panic!("{hosting}: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>()));
+        assert!(words.whole && !texts.iter().any(|t| t.text == party_foot(!hosting).words), "{hosting}");
+        // Under a hairline across the view; its ground the danger's, faintly, only to end.
+        let ruled = probe::leaves(&shapes).into_iter().any(|(s, _)| matches!(s, egui::Shape::LineSegment { points, stroke } if stroke.color == pal().border && points[0].y == points[1].y && points[0].y < words.rect.top() && (points[1].x - points[0].x).abs() >= 280.0));
+        assert!(ruled, "{hosting}: no hairline over the foot");
+        let ground = probe::leaves(&shapes).into_iter().find_map(|(s, _)| match s {
+            egui::Shape::Rect(r) if r.rect.contains_rect(words.rect) && r.rect.height() <= 30.5 => Some(r.fill),
+            _ => None,
+        });
+        let danger = theme::danger();
+        assert_eq!(ground == Some(danger.gamma_multiply(0.08)), hosting, "{hosting}: {ground:?}");
+        // Its whole height is the foot's, so the list over it is sized by it.
+        let (mut top, mut end) = (0.0, 0.0);
+        probe::shapes(vec2(320.0, 480.0), |ui| {
+            top = ui.cursor().top();
+            party_foot_ui(ui, &item);
+            end = ui.min_rect().bottom();
+        });
+        assert!((end - top - PARTY_FOOT).abs() <= 0.01, "{hosting}: {top} to {end}");
+        // A click on it.
+        let at = words.rect.center();
+        let (clicked, _) = party_frames(6, |frame, _| party_click(frame, at), |ui| party_foot_ui(ui, &item));
+        assert!(clicked, "{hosting}: a click on {:?}", item.words);
+    }
+    // Under the party's list it is at the view's own foot, whole and in sight, however
+    // long the list: a party of two, or more people than the view has room for (the
+    // list scrolls over it, and nothing of the list is drawn on it).
+    let item = party_foot(true);
+    for people in [2, 40] {
+        let mut view = Rect::NOTHING;
+        let shapes = probe::shapes(vec2(320.0, 480.0), |ui| {
+            view = ui.max_rect();
+            party_list_over_foot(ui, "party", &item, |ui| {
+                for i in 0..people {
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, format!("Listener {i}"), FontId::proportional(14.0), pal().text);
+                }
+            });
+        });
+        let texts = probe::texts(&shapes);
+        let words = texts.iter().find(|t| t.text == "End party").unwrap_or_else(|| panic!("{people} people: no foot"));
+        assert!(words.whole && words.rect.bottom() <= view.bottom() && words.rect.center().y >= view.bottom() - 30.0, "{people} people: {:?} in {view:?}", words.rect);
+        let rule = view.bottom() - PARTY_FOOT + 8.0;
+        for t in texts.iter().filter(|t| t.text.starts_with("Listener")) {
+            assert!(t.rect.bottom() <= rule + 0.5, "{people} people: {:?} at {:?} is on the foot (from {rule})", t.text, t.rect);
+        }
+        assert!(texts.iter().any(|t| t.text == "Listener 0" && t.whole));
+        assert_eq!(texts.iter().any(|t| t.text == "Listener 39"), false, "{people} people: the last of the list isn't in sight before it is scrolled to");
+    }
+    // In the view the list is drawn so, and what the foot does is done as the menu's
+    // lines are.
+    let src = include_str!("views.rs").replace("\r\n", "\n");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    let view = &code[code.find("    fn party_ui(&mut self, ui: &mut Ui) {").unwrap()..code.find("    fn party_does(&mut self, does: PartyDoes) {").unwrap()];
+    assert!(view.contains("let foot = party_foot(hosting);\n            let foot_clicked = party_list_over_foot(ui, (\"party\", self.side_visit), &foot, |ui| {\n"));
+    assert!(view.contains("            if foot_clicked {\n                self.party_does(foot.does);\n            }\n"));
+    assert!(!view.contains("ScrollArea"), "the party's list scrolls in `party_list_over_foot` alone");
+}
+
+/// A host alone ends their party at once; with anyone else in it they are asked
+/// first ("End the party for everyone?"), from the foot as from the menu before. And
+/// nothing else in the views ends one, or asks.
+#[cfg(test)]
+#[test]
+fn ending_a_party_with_others_in_it_is_asked_about_first() {
+    assert!(!end_asks_first(0) && !end_asks_first(1));
+    assert!(end_asks_first(2) && end_asks_first(10));
+    let src = include_str!("views.rs").replace("\r\n", "\n");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    let does = &code[code.find("    fn party_does(&mut self, does: PartyDoes) {").unwrap()..];
+    let does = &does[..does.find("\n    }\n").unwrap()];
+    let (asks, ends) = (does.find("PartyDoes::End if end_asks_first(crate::along::party_size()) => self.end_party_ask = true,").expect("asked first"), does.find("PartyDoes::End => crate::along::end_party(),").expect("ended"));
+    assert!(asks < ends, "the guard is tried first");
+    assert_eq!(code.matches("self.end_party_ask = true").count(), 1);
+    // Ended by `party_does` alone, or by the window that asks (`end_party_ui`).
+    assert_eq!(code.matches("crate::along::end_party()").count(), 2);
+    let ask = &code[code.find("    fn end_party_ui(&mut self, ctx: &egui::Context) {").unwrap()..];
+    assert!(ask[..ask.find("\n    }\n").unwrap()].contains("crate::along::end_party();"));
+}
+
+/// In a party its heading starts on the rail its people's pictures are on, 5 points
+/// in, in the bold face at 17 points; and its head count is on a capsule after it,
+/// left out where it would run into what the heading's row ends in.
+#[cfg(test)]
+#[test]
+fn a_partys_heading_is_on_its_peoples_rail_with_its_head_count_on_a_capsule() {
+    use crate::stats_card::probe;
+    // (A member's picture: 32 wide, its middle 21 in. See `member_row`.)
+    assert_eq!(PARTY_RAIL, 21.0 - 32.0 / 2.0);
+    let drawn = |heading: &'static str, ends: f32| {
+        probe::shapes(vec2(320.0, 480.0), |ui| {
+            let (row, _) = ui.allocate_exact_size(vec2(300.0, 24.0), Sense::hover());
+            party_heading(ui, row, heading, 3, row.left() + ends);
+        })
+    };
+    let shapes = drawn("Friday night", 250.0);
+    let texts = probe::texts(&shapes);
+    let (name, count) = (texts.iter().find(|t| t.text == "Friday night").unwrap(), texts.iter().find(|t| t.text == "3/10").unwrap());
+    let left = texts.iter().map(|t| t.rect.left()).fold(f32::INFINITY, f32::min);
+    assert!((name.rect.left() - left).abs() <= 0.01 && name.whole && count.whole);
+    // (The row starts where the view does: a first frame's cursor.)
+    let mut row_left = 0.0;
+    probe::shapes(vec2(320.0, 480.0), |ui| row_left = ui.cursor().left());
+    assert!((name.rect.left() - (row_left + PARTY_RAIL)).abs() <= 0.5, "{:?} from {row_left}", name.rect);
+    let plain = {
+        let shapes = probe::shapes(vec2(320.0, 480.0), |ui| {
+            ui.painter().text(ui.cursor().min, Align2::LEFT_TOP, "Friday night", FontId::new(17.0, theme::bold()), pal().text);
+        });
+        probe::texts(&shapes)[0].clone()
+    };
+    assert!((name.wide - plain.wide).abs() <= 0.01 && (name.tall - plain.tall).abs() <= 0.01, "17 points, bold: {name:?} {plain:?}");
+    // Its count: on a capsule of its own, after the name, on its line.
+    let capsule = probe::leaves(&shapes)
+        .into_iter()
+        .find_map(|(s, _)| match s {
+            egui::Shape::Rect(r) if r.rect.contains_rect(count.rect) && r.rect.height() <= 18.5 => Some(r.rect),
+            _ => None,
+        })
+        .expect("a capsule around the count");
+    assert!(capsule.left() >= name.rect.right() + 8.0 && capsule.left() <= name.rect.right() + 12.0 && capsule.width() >= count.rect.width() + 12.0, "{capsule:?} after {:?}", name.rect);
+    assert!((capsule.center().y - name.rect.center().y).abs() <= 2.0 && capsule.right() <= row_left + 250.0 - 6.0);
+    // No room for it before what the row ends in: the name alone, cut short of that.
+    let texts = probe::texts(&drawn("A party with a long name of its own", 200.0));
+    assert!(!texts.iter().any(|t| t.text == "3/10"));
+    let name = texts.iter().find(|t| t.text.starts_with("A party")).unwrap();
+    assert!(name.rect.right() <= row_left + 200.0 - 6.0 + 0.5, "{:?}", name.rect);
 }
 
 #[cfg(test)]
@@ -12914,20 +13173,86 @@ struct PartyItem {
     does: PartyDoes,
 }
 
-/// The party view's menu: for its host, its settings, leaving it (only with someone
-/// in it to carry it on: `heir`, by name; see `along::heir`) and ending it, last; for
-/// a listener, leaving it.
+/// The party view's menu (⋯), which has only what is beside the point: for its host,
+/// its settings, and leaving it (only with someone in it to carry it on: `heir`, by
+/// name; see `along::heir`). A listener has none: nothing is in it. (Ending the
+/// party, and a listener's leaving it, are in the view's foot: see `party_foot`.)
 fn party_menu(hosting: bool, heir: Option<&str>) -> Vec<PartyItem> {
     let item = |icon, words, hint: &str, does| PartyItem { icon, words, hint: hint.to_owned(), does };
     if !hosting {
-        return vec![item("\u{f08b}", "Leave party", "The song playing carries on as your own", PartyDoes::Leave)];
+        return Vec::new();
     }
     let mut items = vec![item("\u{f013}", "Party settings", "Who can control the party, and who your invite link lets in", PartyDoes::Settings)];
     if let Some(heir) = heir {
         items.push(item("\u{f08b}", "Leave party", &format!("The party carries on without you, with {heir} as its host. The song playing carries on as your own"), PartyDoes::HandOver));
     }
-    items.push(item("\u{f011}", "End party", "Ends the party for everyone: they go back to their own music", PartyDoes::End));
     items
+}
+
+/// What the party view's foot does: its host ends the party, a listener leaves it.
+fn party_foot(hosting: bool) -> PartyItem {
+    if hosting {
+        PartyItem { icon: "\u{f011}", words: "End party", hint: "Ends the party for everyone: they go back to their own music".to_owned(), does: PartyDoes::End }
+    } else {
+        PartyItem { icon: "\u{f08b}", words: "Leave party", hint: "The song playing carries on as your own".to_owned(), does: PartyDoes::Leave }
+    }
+}
+
+/// Whether ending a party of `party_size` is asked about first (see `end_party_ui`):
+/// with anyone else in it, as it ends their listening too. Alone, it ends at once.
+fn end_asks_first(party_size: usize) -> bool {
+    party_size > 1
+}
+
+/// How tall the party view's foot is (see `party_foot_ui`): the room over its
+/// hairline, the hairline, the room under it and its button.
+const PARTY_FOOT: f32 = 8.0 + 1.0 + 8.0 + 30.0;
+
+/// The party view's foot, under a hairline across the view: one calm button as wide
+/// as it, ending the party (quietly in the colour of things that can't be undone) or
+/// leaving it. True when clicked.
+fn party_foot_ui(ui: &mut Ui, item: &PartyItem) -> bool {
+    let p = pal();
+    let (foot, _) = ui.allocate_exact_size(vec2(ui.available_width(), PARTY_FOOT), Sense::hover());
+    ui.painter().hline(foot.x_range(), foot.top() + 8.5, Stroke::new(1.0, p.border));
+    let button = Rect::from_min_max(pos2(foot.left(), foot.bottom() - 30.0), foot.max);
+    let resp = ui.interact(button, ui.scope_id().with("party-foot"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), 0.12);
+    let (fill, ink, icon_ink) = if item.does == PartyDoes::End {
+        let danger = theme::danger();
+        (danger.gamma_multiply(0.08 + 0.1 * lit), danger, danger)
+    } else {
+        (p.hover.gamma_multiply(0.55 + 0.45 * lit), p.text, p.dim)
+    };
+    ui.painter().rect_filled(button, 8.0, fill);
+    // Its icon and its words, together in its middle.
+    let words = ui.painter().layout_no_wrap(item.words.to_owned(), FontId::proportional(13.0), ink);
+    let left = button.center().x - (20.0 + words.size().x) / 2.0;
+    icon_at(ui, pos2(left + 7.0, button.center().y), item.icon, 13.0, icon_ink);
+    ui.painter().galley(pos2(left + 20.0, button.center().y - words.size().y / 2.0), words, ink);
+    resp.on_hover_text(&item.hint).clicked()
+}
+
+/// A party's `list` over the view's foot: the list scrolls in all the room the view
+/// has left but the foot's, so the foot (see `party_foot_ui`) is at the view's own
+/// foot and in sight however many are in the party. True when the foot was clicked.
+fn party_list_over_foot(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, foot: &PartyItem, list: impl FnOnce(&mut Ui)) -> bool {
+    let over_foot = (ui.available_height() - PARTY_FOOT - ui.spacing().item_spacing.y).max(0.0);
+    egui::ScrollArea::vertical().id_salt(salt).max_height(over_foot).auto_shrink([false, false]).show(ui, list);
+    party_foot_ui(ui, foot)
+}
+
+/// Starting a party, in the party's view before there is one: a name for it, if they
+/// like (Enter in it starts the party), and under it the button that starts it, with
+/// a line under that saying what it does. `online`: offline no party starts, by the
+/// button (which says what it needs) or by Enter. True when one is to be started.
+fn party_start_ui(ui: &mut Ui, online: bool) -> bool {
+    let entered = party_title_field(ui, "Name it (optional)");
+    ui.add_space(10.0);
+    let pressed = pill_enabled(ui, "Start party", true, online, "Copies a link to send a friend (on Discord, or anywhere): it shows what the party plays now, and opens noobify to join it", crate::net::NEEDS).clicked();
+    ui.add_space(6.0);
+    ui.label(RichText::new("Starts the room and copies an invite link").size(12.0).color(pal().dim));
+    online && (entered || pressed)
 }
 
 /// One line of the party view's menu, its icon in a column as a song's menu has them;
@@ -12980,8 +13305,8 @@ fn party_settings_ui(ui: &mut Ui) -> Option<String> {
 /// The party's name, for its host to give or change: one line, 48 characters at most,
 /// taken as it is typed (see `along::set_party_title`, which cleans it). While it is
 /// being typed in, what was typed stays as it is (a space at its end, say); otherwise
-/// it shows the name as it is now.
-fn party_title_field(ui: &mut Ui, hint: &str) {
+/// it shows the name as it is now. True when Enter was pressed in it.
+fn party_title_field(ui: &mut Ui, hint: &str) -> bool {
     let id = egui::Id::unique("party-title-draft");
     let mut draft: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| crate::along::party_title().unwrap_or_default());
     let edit = egui::TextEdit::singleline(&mut draft).hint_text(hint).char_limit(crate::along::MOST_TITLE).desired_width(ui.available_width().min(320.0)).margin(vec2(8.0, 5.0));
@@ -12994,6 +13319,7 @@ fn party_title_field(ui: &mut Ui, hint: &str) {
     } else {
         ui.data_mut(|d| d.remove::<String>(id));
     }
+    resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
 /// Who the party's invite link lets in, as its settings word it: straight in (the
