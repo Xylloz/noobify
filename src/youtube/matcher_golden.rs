@@ -185,7 +185,6 @@ fn names_match_with_their_accents_or_without() {
 /// and an accent written as a letter and a mark of its own (as macOS and some uploads
 /// write it) all name the song.
 #[test]
-#[ignore = "real bug, reported not fixed (QA wave 3): fit_of compares titles with lyrics::norm, which keeps accents (and drops a combining mark while keeping the letter under it), though artists are compared accent-blind; a title whose accents the upload writes differently fits nothing, so the song is a blind guess at YouTube's first result (here a chart video), never kept, searched for again on every play"]
 fn titles_match_with_their_accents_or_without() {
     none_wrong(vec![
         spelt("title plainly", "Beyoncé - Déjà Vu", 240, "4:00", "Beyonce - Deja Vu (Official Audio)", "Beyonce"),
