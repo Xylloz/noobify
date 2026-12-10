@@ -2,7 +2,10 @@
 //! a spectrum of noobify's own sound, and play/pause/next/previous/seek/volume.
 //!
 //! Lines of JSON over TCP on 127.0.0.1 only, so nothing off this computer can reach it.
-//!   out: {"t":"s", ...}             the track and playback state, when it changes and once a second
+//!   out: {"t":"s", ...}             the track and playback state, when it changes and once a second;
+//!                                   "caps":["play-file"] says what more this feed takes, and a song
+//!                                   from a file has its "file": the file:// address it plays from
+//!        {"t":"e","cmd":"play","error":".."}   a "play" that was refused, and why
 //!        {"t":"f","b":[..],"k":n}   spectrum bars (0-255, bass first) and the beat accent (0-255)
 //!        {"t":"v","song":uri,"name":"velvet","colors":[[r,g,b],..],"energy":0..1,"valence":0..1,
 //!         "bpm":n|null,"section":"intro|verse|chorus|drop|outro","lift":0..1,"pos":seconds}
@@ -14,6 +17,7 @@
 //!   in:  {"cmd":"toggle"|"next"|"prev"}   {"cmd":"seek","ms":12345}
 //!        {"cmd":"volume","v":0.7}   between 0 and 1
 //!        {"cmd":"show"}             bring the window forward (a second noobify sends this)
+//!        {"cmd":"play","file":"/music/a.flac"}   play a music file of this PC's (see `play_file`)
 
 use crate::Locked;
 use crate::player::PlayerHandle;
@@ -404,9 +408,61 @@ fn read(stream: TcpStream) {
                     }
                 }
             }
+            Some("play") => {
+                let played = play_file(msg["file"].as_str()).and_then(|path| {
+                    // (Listening along, the room's host picks the songs: nothing is asked of it.)
+                    if crate::along::following().is_some() {
+                        return Err("not while listening along");
+                    }
+                    let songs = crate::local::import(&[path]);
+                    if songs.is_empty() {
+                        return Err("that file couldn't be read");
+                    }
+                    player.play_tracks(songs, 0);
+                    Ok(())
+                });
+                // One write, so it can't land inside a line the feed is sending.
+                if let (Err(error), Some(out)) = (played, reply.as_mut()) {
+                    let _ = out.write_all(format!("{}\n", json!({"t": "e", "cmd": "play", "error": error})).as_bytes());
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// What more than the first commands this feed takes, said in every state line.
+const CAPS: [&str; 1] = ["play-file"];
+
+/// The music file a "play" asks for, or why it is refused. Only a file of this PC's,
+/// named whole: an absolute path with no ".." in it, to a regular file (followed
+/// through any link, and the link's own name too) of a kind the player takes
+/// (`local::KINDS`). Never an address (https, file://, anything with a scheme) nor a
+/// network path (`\\server\share`, `//server/share`): nothing is looked up, and nothing
+/// off this PC is asked for.
+fn play_file(file: Option<&str>) -> Result<std::path::PathBuf, &'static str> {
+    let file = file.ok_or("play takes a file: the absolute path of a music file")?;
+    if file.contains("://") || file.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
+        return Err("an address is not played, only a file's absolute path");
+    }
+    if file.starts_with("\\\\") || file.starts_with("//") {
+        return Err("a network path is not played");
+    }
+    let path = std::path::Path::new(file);
+    if !path.is_absolute() {
+        return Err("not an absolute path");
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("a path with .. in it is not played");
+    }
+    let real = path.canonicalize().map_err(|_| "no such file")?;
+    if !real.is_file() {
+        return Err("not a regular file");
+    }
+    if !crate::local::takes(path) || !crate::local::takes(&real) {
+        return Err("not a music file noobify plays");
+    }
+    Ok(path.to_owned())
 }
 
 /// Whether a line is an HTTP request's first ("POST / HTTP/1.1"), or plainly a
@@ -426,7 +482,7 @@ fn a_browsers_request_is_told_from_ours() {
 }
 
 pub(crate) fn state() -> Value {
-    let Some(player) = player() else { return json!({"t": "s", "track": null, "playing": false}) };
+    let Some(player) = player() else { return json!({"t": "s", "track": null, "playing": false, "caps": CAPS}) };
     let s = player.state.locked();
     let track = s.current().map(|t| {
         json!({
@@ -436,6 +492,8 @@ pub(crate) fn state() -> Value {
             "album": t.album,
             "art": t.art_big.as_ref().or(t.art.as_ref()),
             "duration_ms": t.duration_ms,
+            // A song from a file: where it plays from.
+            "file": crate::local::entry(&t.uri).map(|e| crate::local::file_url(std::path::Path::new(&e.path))),
         })
     });
     json!({
@@ -447,6 +505,7 @@ pub(crate) fn state() -> Value {
         "ended": s.ended,
         "position_ms": s.position_ms(),
         "volume": player.volume(),
+        "caps": CAPS,
     })
 }
 
@@ -630,6 +689,69 @@ mod line_tests {
         let mut from = BufReader::new(Endless(0));
         assert!(line(&mut from).is_err());
         assert!(from.get_ref().0 <= LINE_MOST + 1 + from.capacity(), "read {} bytes of a line without end", from.get_ref().0);
+    }
+}
+
+#[cfg(test)]
+mod play_tests {
+    use super::{play_file, state};
+
+    /// Only a music file of this PC's, named by its whole path, is played.
+    #[test]
+    fn play_takes_only_a_music_file_by_its_absolute_path() {
+        let dir = std::env::temp_dir().join(format!("nb-remote-play-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("album.mp3")).unwrap();
+        let (song, notes) = (dir.join("song.wav"), dir.join("notes.txt"));
+        std::fs::write(&song, b"RIFF").unwrap();
+        std::fs::write(&notes, b"words").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert_eq!(play_file(Some(&text(&song))), Ok(song.clone()));
+        std::fs::write(dir.join("LOUD.FLAC"), b"fLaC").unwrap();
+        assert!(play_file(Some(&text(&dir.join("LOUD.FLAC")))).is_ok());
+        let refused = [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_owned(), "an address is not played, only a file's absolute path"),
+            ("http://127.0.0.1/song.wav".to_owned(), "an address is not played, only a file's absolute path"),
+            (format!("file://{}", text(&song)), "an address is not played, only a file's absolute path"),
+            (format!("FILE:{}", text(&song)), "an address is not played, only a file's absolute path"),
+            ("//server/share/song.wav".to_owned(), "a network path is not played"),
+            ("\\\\server\\share\\song.wav".to_owned(), "a network path is not played"),
+            ("song.wav".to_owned(), "not an absolute path"),
+            ("./song.wav".to_owned(), "not an absolute path"),
+            ("../song.wav".to_owned(), "not an absolute path"),
+            (String::new(), "not an absolute path"),
+            (text(&dir.join("album.mp3").join("..").join("song.wav")), "a path with .. in it is not played"),
+            (text(&dir.join("gone.wav")), "no such file"),
+            (text(&dir.join("album.mp3")), "not a regular file"),
+            (text(&dir), "not a regular file"),
+            (text(&notes), "not a music file noobify plays"),
+        ];
+        for (file, why) in &refused {
+            assert_eq!(play_file(Some(file)), Err(*why), "{file}");
+        }
+        assert!(play_file(None).is_err());
+        // A link is followed: it is played only when it and what it leads to are both music.
+        #[cfg(unix)]
+        {
+            let link = |name: &str, to: &std::path::Path| {
+                let at = dir.join(name);
+                let _ = std::fs::remove_file(&at);
+                std::os::unix::fs::symlink(to, &at).unwrap();
+                text(&at)
+            };
+            assert!(play_file(Some(&link("linked.wav", &song))).is_ok());
+            assert_eq!(play_file(Some(&link("words.wav", &notes))), Err("not a music file noobify plays"));
+            assert_eq!(play_file(Some(&link("plain", &song))), Err("not a music file noobify plays"));
+            assert_eq!(play_file(Some(&link("folder.wav", &dir))), Err("not a regular file"));
+            assert_eq!(play_file(Some(&link("nowhere.wav", &dir.join("gone.wav")))), Err("no such file"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every state line says the feed plays files.
+    #[test]
+    fn the_state_says_it_plays_files() {
+        assert_eq!(state()["caps"], serde_json::json!(["play-file"]));
+        assert!(state().to_string().contains(r#""caps":["play-file"]"#));
     }
 }
 

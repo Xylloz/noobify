@@ -265,7 +265,7 @@ fn follow_folder(was: &Path, now: &Path) {
     }
 }
 
-fn file_url(path: &Path) -> String {
+pub(crate) fn file_url(path: &Path) -> String {
     format!("file://{}", path.to_string_lossy().replace('\\', "/"))
 }
 
