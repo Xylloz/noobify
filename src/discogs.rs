@@ -606,6 +606,10 @@ fn look_inside(hits: &[Hit], rare: bool, have: &[String], alive: crate::dig::Ali
         // Each release with whether it names a video for one of its songs.
         let looked: Vec<(bool, Vec<Track>)> = crate::pool::scope(|s| {
             let look = |hit: &Hit| {
+                // (Left while the others of this round were asked for: this one isn't.)
+                if !alive() {
+                    return None;
+                }
                 let r = inside(hit)?;
                 seed_videos(hit.id, &r);
                 let sure = sure(hit.id, &r);
@@ -818,8 +822,16 @@ mod tests {
         assert_eq!((rounds.len(), asked), (1, LOOKS_AT_ONCE), "{rounds:?}");
         // Left before anything.
         assert_eq!(looked(crate::dig::counts::new_run(), 1..=12, &[1], false, |_, _| false), (Vec::new(), 0));
-        // Left while the first round was being asked for.
-        assert_eq!(looked(crate::dig::counts::new_run(), 1..=12, &[1], false, |asked, _| asked == 0), (Vec::new(), LOOKS_AT_ONCE));
+        // Left while the first round was being asked for: the releases of that round
+        // not asked for yet are not asked for either. (Each asks whether it is still
+        // wanted first: once as the round starts, then once a release, so with the
+        // second answer the last yes only one release is asked for, whichever it is.)
+        let answers = std::sync::atomic::AtomicUsize::new(0);
+        let twice = |_: usize, _: usize| answers.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2;
+        assert_eq!(looked(crate::dig::counts::new_run(), 1..=12, &[1], false, twice), (Vec::new(), 1));
+        // (Left once all of a round were being asked for: none of it is handed over.)
+        let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=12, &[1], false, |asked, _| asked == 0);
+        assert!(rounds.is_empty() && (1..=LOOKS_AT_ONCE).contains(&asked), "{rounds:?} {asked}");
         // The same of a dig among rare records, whose held-back releases come last.
         let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=12, &[1], true, |_, handed| handed == 0);
         assert_eq!((rounds.len(), asked), (1, LOOKS_AT_ONCE), "{rounds:?}");
