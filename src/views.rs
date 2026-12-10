@@ -9341,7 +9341,7 @@ impl crate::App {
                                 // (Headed as the songs beside it are, so the two line up.)
                                 ui.label(RichText::new("Top result").size(19.0).strong().family(theme::bold()));
                                 ui.add_space(4.0);
-                                if let Some(a) = hero_card(ui, h, hero_w, bare) {
+                                if let Some(a) = hero_card(ui, h, hero_w, bare, &|u: &str| self.is_liked(u), &self.playlists) {
                                     act = Some(a);
                                 }
                             });
@@ -9353,7 +9353,7 @@ impl crate::App {
                     if let Some(h) = &hero {
                         ui.label(RichText::new("Top result").size(19.0).strong().family(theme::bold()));
                         ui.add_space(4.0);
-                        if let Some(a) = hero_card(ui, h, hero_w, bare) {
+                        if let Some(a) = hero_card(ui, h, hero_w, bare, &|u: &str| self.is_liked(u), &self.playlists) {
                             act = Some(a);
                         }
                         ui.add_space(16.0);
@@ -9520,7 +9520,7 @@ fn hero_layout(rect: Rect) -> HeroLayout {
 /// and where it is from, and a round play button. A click on the button plays it; a
 /// click anywhere else opens its page (a song plays). Right-click: its radio.
 /// `bare`: the radio isn't offered for it (see `App::radio_bare`).
-fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act> {
+fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(width, HERO_HEIGHT), Sense::click());
     let rect = snap(ui, rect);
@@ -9615,7 +9615,10 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
     if act.is_none() && hovered && matches!(h.kind, Kind::Album | Kind::Artist) && h.track.is_none() {
         act = Some(Act::Warm(nav_for(h.kind, &h.card)));
     }
-    if h.track.is_none() {
+    // A song has its menu, as every song's row has it (see `top_song_rows` beside it).
+    if let Some(t) = &h.track {
+        resp.context_menu(|ui| song_menu(ui, t, is_liked(&t.uri), &Place::default(), playlists, &mut act));
+    } else {
         let radio = crate::cards::menu(h.kind, &crate::cards::Place { bare, ..Default::default() });
         if !radio.is_empty() {
             resp.context_menu(|ui| {
@@ -9629,6 +9632,40 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
         }
     }
     act
+}
+
+/// A search's top result that is a song has the song's menu on a right-click, as the
+/// rows beside it have (it had none: only an artist's, album's or playlist's card had
+/// one, their radio).
+#[cfg(test)]
+#[test]
+fn a_top_result_that_is_a_song_has_the_songs_menu() {
+    let song = Track { uri: "spotify:track:x".into(), name: "Passionfruit".into(), artists: "Drake".into(), ..Default::default() };
+    let right_clicked = |h: &crate::Hero| {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut top = pos2(0.0, 0.0);
+        for frame in 0..5 {
+            // (On the card's title, clear of its play button.)
+            let at = top + vec2(40.0, 30.0);
+            let events = match frame {
+                1 => vec![egui::Event::PointerMoved(at)],
+                2 | 3 => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: frame == 2, modifiers: Default::default() }],
+                _ => vec![],
+            };
+            let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(frame as f64 * 0.05), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                top = ui.cursor().min;
+                assert!(hero_card(ui, h, 380.0, true, &|_| false, &[]).is_none(), "a right-click plays nothing");
+            });
+            out.textures_delta.clear();
+        }
+        egui::Popup::is_any_open(&ctx)
+    };
+    let card = Card { id: "x".into(), name: "Passionfruit".into(), ..Default::default() };
+    assert!(right_clicked(&crate::Hero { kind: Kind::YtVideo, card: card.clone(), track: Some(song), place: "Spotify".into() }), "the song's menu opens");
+    // (A card with no menu of its own, a list no radio starts from, still has none.)
+    assert!(!right_clicked(&crate::Hero { kind: Kind::Playlist, card, track: None, place: String::new() }));
 }
 
 /// The few songs beside a search's top result: each with its cover, title, artist,
