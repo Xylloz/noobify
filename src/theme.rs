@@ -748,6 +748,13 @@ pub fn on_fill(fill: Color32) -> Color32 {
     if contrast(DARK, fill) > contrast(Color32::WHITE, fill) { DARK } else { Color32::WHITE }
 }
 
+/// `colour` made to read on the one solid `ground` at `least` contrast: its hue kept and
+/// its lightness moved, as little as will do (as `Palette::reads` does over the window's
+/// surfaces). For what is drawn on a ground of its own, such as a card's picture.
+pub fn reads_on(colour: Color32, ground: Color32, least: f32) -> Color32 {
+    apart(colour, ground, least, 0.0, 1.0)
+}
+
 /// `top` (premultiplied, as egui keeps it) laid over the solid `under`, as egui draws it.
 pub fn over(top: Color32, under: Color32) -> Color32 {
     let k = 1.0 - top.a() as f32 / 255.0;

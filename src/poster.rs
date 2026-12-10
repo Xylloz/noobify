@@ -31,37 +31,22 @@ pub const FRAME: f32 = 20.0;
 pub const CARD: f32 = WIDTH - 2.0 * FRAME;
 
 /// The least contrast between words and what is behind them (WCAG 2's AA, for text of
-/// a normal size).
-pub const MIN_CONTRAST: f32 = 4.5;
+/// a normal size), as the window keeps it too.
+pub const MIN_CONTRAST: f32 = crate::theme::TEXT_CONTRAST;
 
 // ---- Contrast ----
+// (WCAG's luminance and contrast are the theme's own, as everything else drawn reckons
+// them; `readable` is the theme's `reads_on`.)
 
-/// A colour's relative luminance, as WCAG 2 reckons it from its sRGB: 0 (black) to 1.
-pub fn luminance(c: Color32) -> f32 {
-    let lin = |v: u8| {
-        let v = v as f32 / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-}
+use crate::theme::contrast;
+#[cfg(test)]
+use crate::theme::luminance;
 
-/// The contrast between two colours, as WCAG 2 reckons it: 1 (the same) to 21 (black and
-/// white).
-pub fn contrast(a: Color32, b: Color32) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-/// `ink`, as little changed as it takes to read on `bg` at `min` contrast: drawn towards
-/// black or white (whichever stands out more there), all the way if need be. (One of the
-/// two always stands out 4.58:1 or more, whatever `bg`.)
+/// `ink`, as little changed as it takes to read on `bg` at `min` contrast: its hue kept and
+/// its lightness moved towards black or white (whichever stands out more there), all the
+/// way if need be (see `theme::reads_on`).
 pub fn readable(ink: Color32, bg: Color32, min: f32) -> Color32 {
-    let ink = ink.to_opaque();
-    if contrast(ink, bg) >= min {
-        return ink;
-    }
-    let to = if contrast(Color32::BLACK, bg) >= contrast(Color32::WHITE, bg) { Color32::BLACK } else { Color32::WHITE };
-    (1..=20).map(|k| ink.lerp_to_gamma(to, k as f32 / 20.0)).find(|c| contrast(*c, bg) >= min).unwrap_or(to)
+    crate::theme::reads_on(ink, bg.to_opaque(), min)
 }
 
 /// A pixel of cover art behind words in `inks`, drawn towards `base` (the card's own
