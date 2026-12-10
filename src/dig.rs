@@ -1794,7 +1794,8 @@ pub fn card_needs_net(id: &str) -> bool {
 /// one of digging.
 pub fn nothing_dug(label: &str, mode: u8, online: bool) -> Option<(&'static str, &'static str, Option<&'static str>)> {
     match label {
-        "dig" if mode != 3 => Some(("Nothing came up this time.", "The crates did not answer, or nothing fits these filters.", Some("Dig again"))),
+        "dig" if mode == 3 => Some(("Nothing saved while digging yet.", "Liking a song found while digging collects it here.", None)),
+        "dig" => Some(("Nothing came up this time.", "The crates did not answer, or nothing fits these filters.", Some("Dig again"))),
         "crate" if !online => Some((crate::net::OFFLINE, "A crate's songs come from the internet. They are dug up once it is back online.", Some("Try again"))),
         "crate" => Some(("Nothing came up from this crate.", "Nowhere answered with its songs just now. Try again in a moment.", Some("Try again"))),
         _ => None,
@@ -2793,6 +2794,18 @@ pub(crate) mod counts {
         assert!(!keeps_digging("dig", true, true, 12) && !keeps_digging("dig", false, false, 12) && !keeps_digging("crate", false, true, 12));
         let views = include_str!("views.rs");
         assert_eq!(views.matches("\"Dig again\"").count(), 0, "the one Dig again is `nothing_dug`'s");
+    }
+
+    /// Favourites with nothing saved while digging says how songs get there, as an empty
+    /// Liked Songs does: not a page of nothing under the filters. (Nothing to ask again:
+    /// it is a list read from this PC.)
+    #[test]
+    fn favourites_with_nothing_saved_says_how_songs_get_there() {
+        for online in [true, false] {
+            let (said, why, again) = nothing_dug("dig", 3, online).expect("an empty Favourites says so");
+            assert!(said.contains("saved") && why.to_lowercase().contains("lik"), "{said} {why}");
+            assert_eq!(again, None);
+        }
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their
