@@ -2173,7 +2173,10 @@ impl App {
                             if has_songs && icon_button(ui, icons().shuffle, 17.0, p.dim, "Shuffle play") {
                                 act = Some(Act::Shuffle);
                             }
-                            if has_songs && self.download_button(ui) {
+                            // (Not on a search's All tab, which lists none of its songs in
+                            // full: there is no list there to keep on this PC, nor to sort.)
+                            let search_all = search_all_tab(searching, self.search_tab.1);
+                            if has_songs && !search_all && self.download_button(ui) {
                                 act = Some(Act::Download);
                             }
                             if let Some((list, m)) = mix_now.as_ref().filter(|_| has_songs) {
@@ -2450,7 +2453,7 @@ impl App {
                                 let room = ui.available_width();
                                 let words = room >= sort_control_w(ui, &view, true) + 10.0 + 24.0 + 10.0 + if n > 15 { 150.0 } else { 0.0 };
                                 let sort_w = sort_control_w(ui, &view, words) + 10.0 + 24.0;
-                                let sorts = n > 1 && room >= sort_w;
+                                let sorts = n > 1 && !search_all && room >= sort_w;
                                 // (The filter box is no use narrower than its word.)
                                 let filter_w = (room - if sorts { sort_w + 10.0 } else { 0.0 }).min(200.0);
                                 if n > 15 && filter_w >= 150.0 {
@@ -6912,7 +6915,8 @@ impl App {
         if picked {
             suggested_mark(ui, art);
         }
-        let text = Rect::from_min_max(pos2(art.right() + 10.0, row.top() + 10.0), pos2(row.right(), row.bottom() - 10.0));
+        // (Clear of the heart and the ⋯ at its right end, as each row below has them.)
+        let text = Rect::from_min_max(pos2(art.right() + 10.0, row.top() + 10.0), pos2(row.right() - NOW_ROW_BUTTONS, row.bottom() - 10.0));
         let (top, mut bottom) = text.split_top_bottom_at_fraction(0.52);
         title_in(ui, top, &cur.name, FontId::proportional(15.0), p.accent);
         // In a party, a song a guest queued says who (the host's own say nothing).
@@ -6925,7 +6929,22 @@ impl App {
             self.open(&ui.ctx().clone(), nav);
         }
         let mut pick = None;
-        row_resp.context_menu(|ui| song_menu(ui, &cur, self.is_liked(&cur.uri), &Place::default(), &self.playlists, &mut pick));
+        let liked = self.is_liked(&cur.uri);
+        let hot = ui.rect_contains_pointer(row) || row_resp.context_menu_opened() || crate::songs::more_open(ui, "queue-now");
+        let [more, heart] = now_row_spots(row);
+        crate::songs::more(ui, more, "queue-now", hot, |ui| song_menu(ui, &cur, liked, &Place::default(), &self.playlists, &mut pick));
+        match crate::songs::heart(ui, heart, "queue-now", liked, hot, 13.0, None) {
+            Some(crate::songs::HeartDo::Toggle) => pick = Some(Act::Like(cur.clone(), !liked)),
+            Some(crate::songs::HeartDo::SaveTo) => pick = Some(Act::SaveTo(cur.clone(), heart)),
+            None => {}
+        }
+        // A click on the row opens the song's page, as the bar's cover and title do
+        // (it took the click and did nothing).
+        let row_resp = row_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open the song's page: cover, lyrics and video");
+        if row_resp.clicked() && !matches!(self.nav, Some(Nav::NowPlaying)) {
+            self.open(&ui.ctx().clone(), Nav::NowPlaying);
+        }
+        row_resp.context_menu(|ui| song_menu(ui, &cur, liked, &Place::default(), &self.playlists, &mut pick));
         if let Some(act) = pick.take() {
             self.song_act(&ui.ctx().clone(), act);
         }
@@ -9760,7 +9779,7 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
             continue;
         }
         // (Pointed at, the heart over the row takes the hover from it: still the row's.)
-        let hot = ui.rect_contains_pointer(rect) || resp.context_menu_opened();
+        let hot = ui.rect_contains_pointer(rect) || resp.context_menu_opened() || crate::songs::more_open(ui, ("top-song", &t.uri));
         if hot {
             ui.painter().rect_filled(rect, 4.0, p.hover);
         }
@@ -9768,8 +9787,11 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         cover(ui, art, t.art.as_deref(), 3.0, &t.name, Kind::Album);
         let (place, colour) = source_of(t);
         let place = if place == "Release" { "Catalogue" } else { place };
+        // The ⋯ at the row's end, as every song's row has it (see `track_rows`), there
+        // while the row is pointed at; the rest sits left of its room.
+        let l = top_song_spots(rect);
         // (Room for the heart left of where it is from, kept whether shown or not.)
-        let right = 160.0;
+        let right = l.text_right;
         let left = art.right() + 10.0;
         let current = playing == Some(t.uri.as_str());
         let mid = rect.center().y;
@@ -9779,14 +9801,15 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         if let Some(nav) = credit_links(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2((rect.right() - right).max(left), rect.bottom() - 4.0)), t, 12.0, usize::MAX / 2 + i) {
             act = Some(Act::Open(nav));
         }
-        ui.painter().text(pos2(rect.right() - 56.0, mid), Align2::RIGHT_CENTER, place, FontId::proportional(11.0), colour);
+        ui.painter().text(pos2(l.place_right, mid), Align2::RIGHT_CENTER, place, FontId::proportional(11.0), colour);
         if t.duration_ms > 0 {
             let secs = t.duration_ms / 1000;
-            ui.painter().text(pos2(rect.right() - 6.0, mid), Align2::RIGHT_CENTER, format!("{}:{:02}", secs / 60, secs % 60), FontId::monospace(11.0), p.dim);
+            ui.painter().text(pos2(l.time_right, mid), Align2::RIGHT_CENTER, format!("{}:{:02}", secs / 60, secs % 60), FontId::monospace(11.0), p.dim);
         }
         let liked = is_liked(&t.uri);
-        let heart = Rect::from_center_size(pos2(rect.right() - 144.0, mid), vec2(26.0, 26.0));
+        let heart = l.heart;
         let hearted = crate::songs::heart(ui, heart, ("top-song", &t.uri), liked, hot, 13.0, None);
+        crate::songs::more(ui, l.more, ("top-song", &t.uri), hot, |ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         match hearted {
             Some(crate::songs::HeartDo::Toggle) => act = Some(Act::Like(t.clone(), !liked)),
@@ -9797,6 +9820,114 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
     }
     act
+}
+
+/// Whether the page is a search on its All tab (the first), which shows the best of
+/// each kind and no list of songs: Download and the sort ("Custom order") are left
+/// out of its row of buttons, as they have nothing there to act on.
+fn search_all_tab(searching: bool, tab: u8) -> bool {
+    searching && tab == 0
+}
+
+#[cfg(test)]
+#[test]
+fn a_searchs_all_tab_has_no_download_and_no_sort() {
+    assert!(search_all_tab(true, 0));
+    // Its Songs tab lists them, and any other page is not a search.
+    assert!(!search_all_tab(true, 1) && !search_all_tab(false, 0) && !search_all_tab(false, 1));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    assert!(code.contains("let search_all = search_all_tab(searching, self.search_tab.1);"));
+    assert!(code.contains("if has_songs && !search_all && self.download_button(ui) {"));
+    assert!(code.contains("let sorts = n > 1 && !search_all && room >= sort_w;"));
+    // (The sort and the filter's chips are drawn only under `sorts`.)
+    let tools = &code[code.find("let sorts = n > 1 && !search_all && room >= sort_w;").unwrap()..];
+    assert!(tools.find("if sorts {").unwrap() < tools.find("sort_control(ui, &view, words)").unwrap());
+}
+
+/// Where a top song's row has what is at its right end: the heart, where the song is
+/// from and its length (each written up to its right edge), then the ⋯; and how much
+/// of the row's right the title and the artists keep clear of.
+struct TopSongSpots {
+    text_right: f32,
+    heart: Rect,
+    place_right: f32,
+    time_right: f32,
+    more: Rect,
+}
+
+/// The ⋯'s room at the end of a top song's row.
+const TOP_SONG_MORE: f32 = 26.0;
+
+fn top_song_spots(row: Rect) -> TopSongSpots {
+    let (end, mid) = (row.right() - TOP_SONG_MORE, row.center().y);
+    TopSongSpots {
+        text_right: 160.0 + TOP_SONG_MORE,
+        heart: Rect::from_center_size(pos2(end - 144.0, mid), vec2(26.0, 26.0)),
+        place_right: end - 56.0,
+        time_right: end - 6.0,
+        more: Rect::from_center_size(pos2(row.right() - 15.0, mid), vec2(26.0, 26.0)),
+    }
+}
+
+/// The room the heart and the ⋯ take at the right end of the queue's Now playing row,
+/// and where they are: the ⋯ last, the heart before it, as on the rows under it.
+const NOW_ROW_BUTTONS: f32 = 60.0;
+
+fn now_row_spots(row: Rect) -> [Rect; 2] {
+    [0.0, 1.0].map(|i| Rect::from_center_size(pos2(row.right() - 17.0 - 26.0 * i, row.center().y), vec2(26.0, 26.0)))
+}
+
+/// A top song's row has the ⋯ of every song's row at its end while pointed at (it had
+/// the menu on a right-click only), and nothing at its right end lies on anything
+/// else. So with the queue's Now playing row, which had neither heart nor ⋯.
+#[cfg(test)]
+#[test]
+fn a_top_songs_row_and_the_queues_now_playing_row_have_their_buttons() {
+    for width in [300.0, 420.0, 800.0] {
+        let row = Rect::from_min_size(pos2(20.0, 100.0), vec2(width, 48.0));
+        let l = top_song_spots(row);
+        // Left to right: the words, the heart, where it is from, its length, the ⋯.
+        assert!(row.right() - l.text_right <= l.heart.left() + 1.0, "{width}");
+        assert!(l.heart.right() < l.place_right && l.place_right < l.time_right, "{width}");
+        // (A length is some 30 wide, written up to its right edge.)
+        assert!(l.time_right <= l.more.left() + 4.0 && l.more.right() <= row.right(), "{width}");
+        assert!(!l.heart.intersects(l.more) && row.contains_rect(l.more) && row.contains_rect(l.heart));
+        let now = Rect::from_min_size(pos2(20.0, 100.0), vec2(width, 60.0));
+        let [more, heart] = now_row_spots(now);
+        assert!(now.contains_rect(more) && now.contains_rect(heart) && !more.intersects(heart.shrink(0.5)));
+        assert!(heart.left() >= now.right() - NOW_ROW_BUTTONS, "the title ends short of the heart");
+    }
+    // The ⋯ shows on a row pointed at, and its menu is the song's.
+    let song = Track { uri: "spotify:track:x".into(), name: "Passionfruit".into(), artists: "Drake".into(), ..Default::default() };
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    let (mut top, mut did) = (pos2(0.0, 0.0), None);
+    for frame in 0..6 {
+        let row = Rect::from_min_size(top, vec2(800.0, 48.0));
+        let at = top_song_spots(row).more.center();
+        let events = match frame {
+            1 | 2 => vec![egui::Event::PointerMoved(at)],
+            3 | 4 => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: frame == 3, modifiers: Default::default() }],
+            _ => vec![],
+        };
+        let input = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(frame as f64 * 0.05), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            top = ui.cursor().min;
+            did = top_song_rows(ui, std::slice::from_ref(&song), None, &|_| false, &[]).or(did.take());
+        });
+        out.textures_delta.clear();
+    }
+    assert!(did.is_none(), "a click on the ⋯ doesn't play the song");
+    assert!(egui::Popup::is_any_open(&ctx), "it opens the song's menu");
+    // The queue's row: its heart, its ⋯, and a click that opens the song's page.
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    let now = &code[code.find("ui.label(RichText::new(\"Now playing\").strong().family(theme::bold()));").unwrap()..];
+    let now = &now[..now.find("// A video with chapters lists them here").unwrap()];
+    for part in ["crate::songs::more(ui, more, \"queue-now\", hot,", "match crate::songs::heart(ui, heart, \"queue-now\", liked, hot, 13.0, None) {", "self.open(&ui.ctx().clone(), Nav::NowPlaying);"] {
+        assert!(now.contains(part), "{part}");
+    }
 }
 
 /// In a search's top songs the artist's name is a link to their page, where it was
@@ -14545,7 +14676,7 @@ mod playlist_header_tests {
         assert!(!code.contains("if !self.page.tracks.is_empty() {\n                        ui.add_space(6.0);\n                        ui.horizontal(|ui| {"), "the row is no longer only for a list with songs");
         assert!(code.contains("actions_row(ui, page_right, if has_songs { 38.0 } else { 28.0 }, |ui| {") && code.contains("list_tools(ui, list_tools_w(n, spotify_list, counted_w), |ui| {"));
         // What plays, keeps or shares the songs is there only with some.
-        for needs_songs in ["if has_songs && self.page.playlist_id.is_none() {", "if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
+        for needs_songs in ["if has_songs && self.page.playlist_id.is_none() {", "if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && !search_all && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
             assert!(code.contains(needs_songs), "{needs_songs}");
         }
     }
