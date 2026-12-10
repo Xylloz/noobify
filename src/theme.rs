@@ -385,6 +385,450 @@ pub fn migrated(old: u8, list: u8) -> u8 {
     }
 }
 
+// ---- The listener's own colours over a theme (Settings, Theme colors).
+
+/// How much of a theme's colours the listener has made their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColorMode {
+    /// The theme as it comes.
+    #[default]
+    Theme,
+    /// The two accents picked, on whichever theme: kept when the theme is changed.
+    Accent,
+    /// Any of its colours picked, over this theme: a change of theme starts again
+    /// from the new one.
+    Custom,
+}
+
+impl ColorMode {
+    pub const ALL: [ColorMode; 3] = [ColorMode::Theme, ColorMode::Accent, ColorMode::Custom];
+
+    /// As it is written in config.json and (its first letter) in a theme code.
+    fn key(self) -> &'static str {
+        match self {
+            ColorMode::Theme => "theme",
+            ColorMode::Accent => "accent",
+            ColorMode::Custom => "custom",
+        }
+    }
+
+    /// Read back; anything this noobify doesn't know is the theme as it comes.
+    fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|m| m.key() == key).unwrap_or_default()
+    }
+}
+
+/// A colour as the listener picks it: red, green and blue, solid.
+pub type Rgb = [u8; 3];
+
+/// The colours of a theme the listener can set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slot {
+    Accent,
+    Secondary,
+    Text,
+    Muted,
+    Background,
+    Tiles,
+    Border,
+}
+
+impl Slot {
+    pub const ALL: [Slot; 7] = [Slot::Accent, Slot::Secondary, Slot::Text, Slot::Muted, Slot::Background, Slot::Tiles, Slot::Border];
+
+    /// As Settings names it.
+    pub fn name(self) -> &'static str {
+        ["Accent", "Secondary", "Text", "Muted text", "Background", "Tiles", "Border"][self as usize]
+    }
+
+    /// As it is written in config.json: the palette's own name for it.
+    fn key(self) -> &'static str {
+        ["accent", "accent2", "text", "dim", "bg", "tile", "border"][self as usize]
+    }
+
+    /// As it is written in a theme code: one letter.
+    fn letter(self) -> &'static str {
+        ["a", "s", "t", "m", "g", "p", "e"][self as usize]
+    }
+
+    /// This colour of `p`, solid.
+    pub fn of(self, p: &Palette) -> Rgb {
+        let c = [p.accent, p.accent2, p.text, p.dim, p.bg, p.tile, p.border][self as usize];
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        [r, g, b]
+    }
+}
+
+/// How see-through the listener can make the tiles, as an alpha out of 255: never
+/// so thin that there is no tile (they are made as solid as their words need over a
+/// bright ground anyway, see `Palette::floor_tile`).
+pub const TILE_ALPHA: std::ops::RangeInclusive<u8> = 60..=255;
+/// How strong the listener can make the glow behind the tiles, as a percentage of
+/// the theme's own (0: none).
+pub const GLOW_MOST: u8 = 200;
+
+/// What the listener changed of a theme's colours: only what was changed is here
+/// (and written to config.json), the rest is the theme's. Read leniently: a colour
+/// that makes no sense is one not set, so settings are never refused for it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ThemeOverrides {
+    pub mode: ColorMode,
+    /// By `Slot`. With `mode` Accent only the two accents count.
+    colors: [Option<Rgb>; 7],
+    /// How solid the tiles are (see `TILE_ALPHA`).
+    pub tile_alpha: Option<u8>,
+    /// The glow behind the tiles, as a percentage of the theme's own (see
+    /// `GLOW_MOST`): 0 for none, and on a theme without one (Dark, Midnight) it adds
+    /// one. Not for a theme with a picture or glass behind it.
+    pub glow: Option<u8>,
+}
+
+/// `#rrggbb`.
+pub fn hex(c: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+/// A colour typed as `#rrggbb` or `rrggbb`: six hex digits exactly, nothing else.
+pub fn parse_hex(text: &str) -> Option<Rgb> {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let at = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
+    Some([at(0)?, at(2)?, at(4)?])
+}
+
+/// The quieter accent that goes with an accent picked alone: its neighbour round
+/// the wheel, paler and softer, as the themes' own second accents are to their first.
+pub fn second_of(accent: Rgb) -> Rgb {
+    let (h, s, l) = to_hsl(Color32::from_rgb(accent[0], accent[1], accent[2]));
+    hsl(h + 32.0, s * 0.8, (l + 0.12).clamp(0.3, 0.86))
+}
+
+/// The accents offered in Settings by name, each with the quieter one that goes
+/// with it.
+pub const ACCENTS: [(&str, Rgb, Rgb); 10] = [
+    ("Crimson", [229, 72, 77], [255, 150, 138]),
+    ("Ember", [255, 138, 64], [255, 202, 122]),
+    ("Amber", [255, 176, 46], [255, 214, 140]),
+    ("Gold", [240, 200, 80], [250, 228, 160]),
+    ("Emerald", [62, 207, 142], [150, 230, 190]),
+    ("Cyan", [64, 200, 224], [160, 226, 240]),
+    ("Indigo", [110, 124, 248], [168, 180, 255]),
+    ("Violet", [168, 120, 255], [212, 180, 255]),
+    ("Rose", [255, 128, 170], [255, 190, 200]),
+    ("Bone", [226, 220, 204], [180, 176, 166]),
+];
+
+/// What a theme code starts with.
+pub const CODE_PREFIX: &str = "noobify-theme:";
+/// The longest a theme code can be (a full one is under 100 characters).
+const CODE_MOST: usize = 160;
+
+impl ThemeOverrides {
+    /// Nothing picked, in `mode`.
+    pub fn none(mode: ColorMode) -> Self {
+        Self { mode, ..Self::default() }
+    }
+
+    pub fn get(&self, slot: Slot) -> Option<Rgb> {
+        self.colors[slot as usize]
+    }
+
+    pub fn set(&mut self, slot: Slot, colour: Option<Rgb>) {
+        self.colors[slot as usize] = colour;
+    }
+
+    /// Nothing set at all: as settings from before there were any, and not written.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Only what counts in its mode: nothing for the theme as it comes, the two
+    /// accents for Accent, everything for Custom.
+    fn counted(&self) -> Self {
+        match self.mode {
+            ColorMode::Theme => Self::default(),
+            ColorMode::Accent => {
+                let mut only = Self { mode: ColorMode::Accent, ..Self::default() };
+                only.set(Slot::Accent, self.get(Slot::Accent));
+                only.set(Slot::Secondary, self.get(Slot::Secondary));
+                only
+            }
+            ColorMode::Custom => *self,
+        }
+    }
+
+    /// Whether it changes anything of the theme it is laid on.
+    pub fn changes(&self) -> bool {
+        self.counted() != Self { mode: self.mode, ..Self::default() }
+    }
+
+    /// As the theme is changed for another: the accents picked in Accent stay, on
+    /// whichever theme; Custom starts again from the new theme's own colours.
+    pub fn on_new_theme(&self) -> Self {
+        match self.mode {
+            ColorMode::Custom => Self { mode: ColorMode::Custom, ..Self::default() },
+            _ => {
+                let mut kept = Self { mode: self.mode, ..Self::default() };
+                kept.set(Slot::Accent, self.get(Slot::Accent));
+                kept.set(Slot::Secondary, self.get(Slot::Secondary));
+                kept
+            }
+        }
+    }
+
+    /// `own` (a theme's colours) with what was picked laid over it, as picked: see
+    /// `dressed` for it made readable.
+    pub fn laid_on(&self, own: Palette) -> Palette {
+        let o = self.counted();
+        let solid = |c: Rgb| Color32::from_rgb(c[0], c[1], c[2]);
+        let mut p = own;
+        if let Some(c) = o.get(Slot::Accent) {
+            p.accent = solid(c);
+        }
+        if let Some(c) = o.get(Slot::Secondary) {
+            p.accent2 = solid(c);
+        }
+        if let Some(c) = o.get(Slot::Text) {
+            p.text = solid(c);
+        }
+        if let Some(c) = o.get(Slot::Muted) {
+            p.dim = solid(c);
+        }
+        if let Some(c) = o.get(Slot::Background) {
+            p.bg = solid(c);
+            // (A theme seen through keeps its tint over the window.)
+            if own.base.a() == 255 {
+                p.base = p.bg;
+            }
+        }
+        if o.get(Slot::Tiles).is_some() || o.tile_alpha.is_some() {
+            let [r, g, b] = o.get(Slot::Tiles).unwrap_or(Slot::Tiles.of(&own));
+            let alpha = o.tile_alpha.map_or(own.tile.a(), |a| a.clamp(*TILE_ALPHA.start(), *TILE_ALPHA.end()));
+            p.tile = Color32::from_rgba_unmultiplied(r, g, b, alpha);
+            // Lit, the same tile, or (Midnight) as see-through as the theme's lit one.
+            p.lit_tile = if own.lit_tile == own.tile { p.tile } else { Color32::from_rgba_unmultiplied(r, g, b, own.lit_tile.a()) };
+        }
+        if let Some([r, g, b]) = o.get(Slot::Border) {
+            p.border = Color32::from_rgba_unmultiplied(r, g, b, own.border.a());
+        }
+        // A pointed-at row goes with the ground it is on: with that changed it is
+        // the tile, a step towards the words on it.
+        if o.get(Slot::Background).is_some() || o.get(Slot::Tiles).is_some() {
+            let [r, g, b] = Slot::Tiles.of(&p);
+            p.hover = Color32::from_rgb(r, g, b).lerp_to_gamma(Color32::from_rgb(p.text.r(), p.text.g(), p.text.b()), 0.14);
+        }
+        p
+    }
+
+    /// How strong the glow behind the tiles of a theme on `ground` is, 1 being the
+    /// theme's own; None for no glow (and for a theme with something else behind it).
+    fn glow_on(&self, ground: Ground) -> Option<f32> {
+        let asked = self.counted().glow.map(|g| g.min(GLOW_MOST) as f32 / 100.0);
+        match ground {
+            Ground::Gradient => Some(asked.unwrap_or(1.0)).filter(|k| *k > 0.0),
+            Ground::Colour => asked.filter(|k| *k > 0.0),
+            _ => None,
+        }
+    }
+
+    /// A theme (its colours and backdrop as `rice`, over `ground`) as the listener's
+    /// own colours leave it: laid over it, its glow in them and as strong as asked,
+    /// and the accents made to read as words on it (see `Palette::settled`).
+    /// Nothing picked, it is `rice` itself, untouched.
+    pub fn dressed(&self, rice: Rice, ground: Ground) -> Rice {
+        if !self.changes() {
+            return rice;
+        }
+        let glows = matches!(ground, Ground::Gradient | Ground::Colour);
+        let mut palette = self.laid_on(rice.palette);
+        let mut backdrop = if glows { self.glow_on(ground).map(|k| glow_at(palette, k)) } else { rice.backdrop };
+        // (Twice: the glow is of the accents, and they are settled over the glow.)
+        for _ in 0..2 {
+            palette = palette.settled(&grounds_under(&palette, backdrop.as_ref()));
+            if glows {
+                backdrop = self.glow_on(ground).map(|k| glow_at(palette, k));
+            }
+        }
+        Rice { palette, backdrop }
+    }
+
+    /// As config.json holds it: only what is set.
+    fn to_json(self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        if self.mode != ColorMode::Theme {
+            map.insert("mode".into(), self.mode.key().into());
+        }
+        for slot in Slot::ALL {
+            if let Some(c) = self.get(slot) {
+                map.insert(slot.key().into(), hex(c).into());
+            }
+        }
+        if let Some(a) = self.tile_alpha {
+            map.insert("tile_alpha".into(), a.into());
+        }
+        if let Some(g) = self.glow {
+            map.insert("glow".into(), g.into());
+        }
+        serde_json::Value::Object(map)
+    }
+
+    /// Read back from config.json, whatever is there: what makes no sense is not set.
+    fn from_json(value: &serde_json::Value) -> Self {
+        let mut o = Self::default();
+        let Some(map) = value.as_object() else { return o };
+        o.mode = map.get("mode").and_then(|m| m.as_str()).map(ColorMode::from_key).unwrap_or_default();
+        for slot in Slot::ALL {
+            o.set(slot, map.get(slot.key()).and_then(|c| c.as_str()).and_then(parse_hex));
+        }
+        let number = |key: &str| map.get(key).and_then(|n| n.as_u64()).map(|n| n.min(255) as u8);
+        o.tile_alpha = number("tile_alpha").map(|a| a.clamp(*TILE_ALPHA.start(), *TILE_ALPHA.end()));
+        o.glow = number("glow").map(|g| g.min(GLOW_MOST));
+        o
+    }
+
+    /// The look as a line of text to pass on: `noobify-theme:1;b=4;k=c;a=ff8a40;…`.
+    /// The theme it is over by its number (`b`), its mode (`k`: t, a or c), then
+    /// what counts of what is set: the colours by `Slot::letter`, six hex digits each,
+    /// the tiles' alpha (`o`) and the glow (`w`).
+    pub fn code(&self, theme: u8) -> String {
+        let o = self.counted();
+        let mut out = format!("{CODE_PREFIX}1;b={theme};k={}", &self.mode.key()[..1]);
+        for slot in Slot::ALL {
+            if let Some(c) = o.get(slot) {
+                out.push_str(&format!(";{}={}", slot.letter(), &hex(c)[1..]));
+            }
+        }
+        if let Some(a) = o.tile_alpha {
+            out.push_str(&format!(";o={a}"));
+        }
+        if let Some(g) = o.glow {
+            out.push_str(&format!(";w={g}"));
+        }
+        out
+    }
+
+    /// A theme code read back: the theme it is over and the colours. Strictly: the
+    /// prefix, version 1, known keys once each, colours as six hex digits, numbers
+    /// as up to three digits (brought into range), and a theme this noobify has.
+    /// Anything else is refused whole, with why.
+    pub fn from_code(text: &str) -> Result<(u8, Self), &'static str> {
+        const NOT_ONE: &str = "That isn't a noobify theme code";
+        const DAMAGED: &str = "That theme code is damaged";
+        let text = text.trim();
+        if text.len() > CODE_MOST || !text.is_ascii() {
+            return Err(NOT_ONE);
+        }
+        let mut parts = text.strip_prefix(CODE_PREFIX).ok_or(NOT_ONE)?.split(';');
+        if parts.next() != Some("1") {
+            return Err("That theme code is from a newer noobify");
+        }
+        let number = |v: &str| (!v.is_empty() && v.len() <= 3 && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse::<u16>().ok()).flatten().map(|n| n.min(255) as u8);
+        let (mut theme, mut mode, mut o) = (None, None, Self::default());
+        for part in parts {
+            let (key, value) = part.split_once('=').ok_or(DAMAGED)?;
+            if let Some(slot) = Slot::ALL.into_iter().find(|s| s.letter() == key) {
+                // (Without the `#`, and never anything but the six digits.)
+                let colour = Some(value).filter(|v| !v.starts_with('#')).and_then(parse_hex).ok_or(DAMAGED)?;
+                if o.get(slot).is_some() {
+                    return Err(DAMAGED);
+                }
+                o.set(slot, Some(colour));
+                continue;
+            }
+            let fresh = match key {
+                "b" => theme.replace(number(value).ok_or(DAMAGED)?).is_none(),
+                "k" => mode.replace(ColorMode::ALL.into_iter().find(|m| &m.key()[..1] == value).ok_or(DAMAGED)?).is_none(),
+                "o" => o.tile_alpha.replace(number(value).ok_or(DAMAGED)?.clamp(*TILE_ALPHA.start(), *TILE_ALPHA.end())).is_none(),
+                "w" => o.glow.replace(number(value).ok_or(DAMAGED)?.min(GLOW_MOST)).is_none(),
+                _ => return Err(DAMAGED),
+            };
+            if !fresh {
+                return Err(DAMAGED);
+            }
+        }
+        let theme = theme.ok_or(DAMAGED)?;
+        if theme as usize >= THEMES.len() {
+            return Err("That theme code is for a theme this noobify doesn't have");
+        }
+        o.mode = mode.ok_or(DAMAGED)?;
+        Ok((theme, o.counted()))
+    }
+}
+
+impl serde::Serialize for ThemeOverrides {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ThemeOverrides {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::from_json(&<serde_json::Value as serde::Deserialize>::deserialize(d)?))
+    }
+}
+
+/// What the tiles of `p` lie over, with `backdrop` behind them: what stands for it
+/// (its average, or the background colour), then its darkest and brightest parts;
+/// for a theme seen through, its solid background and its tint over a black and a
+/// white window (see `floor_grounds`).
+fn grounds_under(p: &Palette, backdrop: Option<&ColorImage>) -> Vec<Color32> {
+    if p.base.a() < 255 {
+        return vec![p.bg, over(p.base, Color32::BLACK), over(p.base, Color32::WHITE)];
+    }
+    match backdrop.and_then(|b| Some((average(b)?, extremes(b)?))) {
+        Some((all, (dark, bright))) => vec![all, dark, bright],
+        None => vec![p.bg],
+    }
+}
+
+/// A little more than `TEXT_CONTRAST`, for an accent picked by the listener: it is
+/// settled over a glow that is then drawn in it, which moves the glow a hair.
+const PICKED_CONTRAST: f32 = TEXT_CONTRAST + 0.1;
+
+impl Palette {
+    /// With accents picked by the listener: each made to read as words (the playing
+    /// song's name, a link) on this theme's tiles, pointed-at rows and popups over
+    /// `grounds` (what stands for the ground first, then its extremes, as
+    /// `grounds_under` gives them): its hue kept, its lightness moved as little as
+    /// will do (see `reads`). One that reads already is left as picked.
+    pub fn settled(self, grounds: &[Color32]) -> Self {
+        let mut p = self;
+        let plain = &grounds[..grounds.len().min(1)];
+        // (The tile is as solid as its words need, the accent among them: see
+        // `floor_tile`. Round again until neither moves the other.)
+        for _ in 0..3 {
+            let on = Palette { tile: p.floor_tile(grounds), ..p };
+            let (accent, accent2) = (on.reads(p.accent, plain, PICKED_CONTRAST), on.reads(p.accent2, plain, PICKED_CONTRAST));
+            if (accent, accent2) == (p.accent, p.accent2) {
+                break;
+            }
+            (p.accent, p.accent2) = (accent, accent2);
+        }
+        p
+    }
+}
+
+/// How strong theme `n`'s own glow is, as `ThemeOverrides::glow` counts it: 100
+/// for one that glows, 0 for a plain one (which can be given one); None for a
+/// theme with a picture or glass behind it, which has no glow to set.
+pub fn own_glow(n: u8) -> Option<u8> {
+    match theme(n).ground {
+        Ground::Gradient => Some(100),
+        Ground::Colour => Some(0),
+        _ => None,
+    }
+}
+
+/// The theme's own colours, before anything the listener picked is laid over them
+/// (see `compute`): what Settings shows for a colour not picked.
+static OWN: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
+
+pub fn own() -> Palette {
+    *OWN.read().unwrap()
+}
+
 const fn c(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
@@ -1009,6 +1453,12 @@ pub fn wallpapered() -> bool {
 /// A quiet backdrop for the plain dark themes: the background colour with two soft
 /// pools of the theme's accents, so the tiles have something to sit on.
 fn glow(p: Palette) -> ColorImage {
+    glow_at(p, 1.0)
+}
+
+/// `glow`, its pools `k` times as strong as the themes' own (never so strong that
+/// a pool is the accent itself).
+fn glow_at(p: Palette, k: f32) -> ColorImage {
     const W: usize = 320;
     const H: usize = 200;
     let rgb = |c: Color32| [c.r() as f32, c.g() as f32, c.b() as f32];
@@ -1018,7 +1468,7 @@ fn glow(p: Palette) -> ColorImage {
         for x in 0..W {
             let (fx, fy) = (x as f32 / W as f32, y as f32 / H as f32);
             let pool = |cx: f32, cy: f32, r: f32| (1.0 - ((fx - cx).powi(2) + ((fy - cy) * 0.7).powi(2)).sqrt() / r).clamp(0.0, 1.0).powi(2);
-            let (ka, kb) = (pool(0.12, 0.05, 0.75) * 0.17, pool(0.95, 1.0, 0.8) * 0.13);
+            let (ka, kb) = ((pool(0.12, 0.05, 0.75) * 0.17 * k).min(0.6), (pool(0.95, 1.0, 0.8) * 0.13 * k).min(0.6));
             for i in 0..3 {
                 pixels.push((bg[i] + (a[i] - bg[i]) * ka + (b[i] - bg[i]) * kb).clamp(0.0, 255.0) as u8);
             }
@@ -1030,8 +1480,28 @@ fn glow(p: Palette) -> ColorImage {
 /// Reads the theme's picture, if it has one, and derives the palette and backdrop.
 /// Slow-ish; run off the UI thread.
 pub fn compute() -> Rice {
+    compute_with(&crate::config::load().theme_colors)
+}
+
+/// `compute` with `colors` for the listener's own (see `ThemeOverrides::dressed`):
+/// the saved ones, or what Settings shows while a colour is being picked.
+pub fn compute_with(colors: &ThemeOverrides) -> Rice {
     // `--theme N` picks a theme for one run without changing the saved choice.
     let theme = crate::args::all().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
+    compute_as(theme, colors)
+}
+
+/// Theme `theme` with `colors` laid over it.
+fn compute_as(theme: u8, colors: &ThemeOverrides) -> Rice {
+    let rice = plain(theme);
+    *OWN.write().unwrap() = rice.palette;
+    // (Clear without its glass is Desktop, as `plain` has it.)
+    let ground = if unavailable(theme).is_some() { Ground::Wallpaper } else { self::theme(theme).ground };
+    colors.dressed(rice, ground)
+}
+
+/// Theme `theme` as it comes: its colours and its backdrop.
+fn plain(theme: u8) -> Rice {
     let fallback = Rice { palette: Palette::neutral(), backdrop: None };
     // Only Desktop has a moving wallpaper, and only for a video one.
     crate::wallpaper::set_source(None);
@@ -1627,6 +2097,10 @@ pub fn icons() -> &'static Icons {
 #[cfg(test)]
 #[path = "theme_contrast_tests.rs"]
 mod contrast_tests;
+
+#[cfg(test)]
+#[path = "theme_colors_tests.rs"]
+mod colors_tests;
 
 #[cfg(test)]
 mod tests {

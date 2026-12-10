@@ -368,6 +368,71 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
     picked
 }
 
+/// How wide one colour of Custom's tray is: its swatch, its hex and its name.
+const TRAY_CELL: f32 = 204.0;
+
+/// The accents by name as pills of their two colours, the one picked ringed, then
+/// one of the listener's own (a swatch that opens a picker, and its hex to type)
+/// and the way back to the theme's. What is picked is set in `o`.
+fn accent_swatches(ui: &mut Ui, o: &mut theme::ThemeOverrides) {
+    use theme::Slot;
+    let p = theme::pal();
+    let picked = (o.get(Slot::Accent), o.get(Slot::Secondary));
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (name, accent, second) in theme::ACCENTS {
+            let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 22.0), Sense::click());
+            let on = picked == (Some(accent), Some(second));
+            let painter = ui.painter_at(rect.expand(3.0));
+            let (r, mid) = (11u8, rect.left() + rect.width() * 0.62);
+            let rgb = |c: theme::Rgb| egui::Color32::from_rgb(c[0], c[1], c[2]);
+            painter.rect_filled(egui::Rect::from_x_y_ranges(rect.left()..=mid, rect.y_range()), egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 }, rgb(accent));
+            painter.rect_filled(egui::Rect::from_x_y_ranges(mid..=rect.right(), rect.y_range()), egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r }, rgb(second));
+            let ring = if on { egui::Stroke::new(2.0, p.text) } else if resp.hovered() { egui::Stroke::new(1.5, p.dim) } else { egui::Stroke::NONE };
+            painter.rect_stroke(rect.expand(2.5), 13.5, ring, egui::StrokeKind::Inside);
+            if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                o.set(Slot::Accent, Some(accent));
+                o.set(Slot::Secondary, Some(second));
+            }
+        }
+        // One of their own: the second accent is made to go with it.
+        let mut own = picked.0.unwrap_or(Slot::Accent.of(&theme::own()));
+        let mut set = |c: theme::Rgb| {
+            o.set(Slot::Accent, Some(c));
+            o.set(Slot::Secondary, Some(theme::second_of(c)));
+        };
+        if egui::color_picker::color_edit_button_srgb(ui, &mut own).on_hover_text("An accent of your own").changed() {
+            set(own);
+        }
+        if let Some(typed) = hex_field(ui, "accent", own) {
+            set(typed);
+        }
+        if picked != (None, None) && chip_response(ui, "Reset", false).on_hover_text("Back to the theme's own accent.").clicked() {
+            o.set(Slot::Accent, None);
+            o.set(Slot::Secondary, None);
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// A colour's hex to type (`#rrggbb`): held while it is typed, and given back once
+/// the box is left or Enter pressed, if it is a colour and another than `now`.
+/// Anything else typed is dropped, and the box shows `now` again.
+fn hex_field(ui: &mut Ui, id: &str, now: theme::Rgb) -> Option<theme::Rgb> {
+    let id = egui::Id::NULL.with(("theme colour hex", id));
+    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| theme::hex(now));
+    let resp = ui.add(egui::TextEdit::singleline(&mut text).char_limit(7).desired_width(66.0).font(egui::FontId::monospace(11.5)).background_color(theme::pal().hover));
+    if resp.lost_focus() {
+        ui.data_mut(|d| d.remove::<String>(id));
+        return theme::parse_hex(text.trim()).filter(|c| *c != now);
+    }
+    if resp.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    }
+    None
+}
+
 /// Chips in reading order whichever way the row is laid out, each lit or not. The one clicked.
 fn chips(ui: &mut Ui, all: &[(&str, bool)]) -> Option<usize> {
     let rtl = ui.layout().prefer_right_to_left();
@@ -493,6 +558,7 @@ pub(crate) enum Row {
     Skips,
     Offline,
     Theme,
+    ThemeColors,
     Wallpaper,
     Font,
     Size,
@@ -559,7 +625,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 54] = [
+static ROWS: [Entry; 55] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
@@ -572,6 +638,7 @@ static ROWS: [Entry; 54] = [
     e(Row::Skips, Tab::Playback, "Learn from skips", "Songs and artists skipped early step back and recover later. Never hides liked songs.", "recommendations suggestions skip memory reset forgive cooled down taste"),
     e(Row::Offline, Tab::Playback, "Work offline", "Keeps noobify off the internet: only local and downloaded songs play.", "network airplane no wifi"),
     e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline dusk sakura moss nord mood"),
+    e(Row::ThemeColors, Tab::Appearance, "Theme colors", "The theme's own, your accent on any theme, or every color picked.", "colours accent custom palette hex tint glow opacity theme code share paste crimson amber gold emerald cyan indigo violet rose bone"),
     e(Row::Wallpaper, Tab::Appearance, "Wallpaper", "Your Wallpaper Engine video behind noobify: still or moving, with or without the beat.", "background pulse music"),
     e(Row::Font, Tab::Appearance, "Font", "", "typeface text segoe system jetbrains cascadia bahnschrift"),
     e(Row::Size, Tab::Appearance, "Interface size", concat!("Text, buttons and covers, larger together. ", keys::ctrl!("="), " and ", keys::ctrl!("-"), " too."), "zoom scale dpi bigger smaller ui"),
@@ -1024,9 +1091,20 @@ pub(crate) struct Page {
     /// Why what was typed for "Own Spotify app" wasn't kept.
     own_app: Option<&'static str>,
     presence: Presence,
+    /// Theme colors as they are being picked, shown already and saved once the
+    /// pointer lets go (see `theme_color_rows`).
+    colors: Option<theme::ThemeOverrides>,
+    /// What is in Custom's box for a theme code to paste.
+    theme_code: String,
 }
 
 impl Page {
+    /// The theme was changed elsewhere (the title bar's switcher, Ctrl+T): colours
+    /// half picked were for the old one.
+    pub(crate) fn theme_changed(&mut self) {
+        self.colors = None;
+    }
+
     /// Settings opened again: nothing searched for, nothing waiting to be confirmed.
     fn opened(&mut self, visit: u64) {
         // (`--releases` is a look at the older versions: their tab, with Advanced open.)
@@ -1606,7 +1684,7 @@ impl App {
     }
 
     fn appearance_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if f.any(&[Row::Theme, Row::Wallpaper, Row::Font, Row::Size]) {
+        if f.any(&[Row::Theme, Row::ThemeColors, Row::Wallpaper, Row::Font, Row::Size]) {
             card(ui, |ui| self.look_rows(ui, ctx, cfg, f));
         }
         // Every visualizer row together: the look, where it shows, and its colors.
@@ -1636,6 +1714,9 @@ impl App {
             if let Some(at) = theme_picked {
                 self.set_theme(ctx, theme::LISTED[at]);
             }
+        }
+        if f.shows(Row::ThemeColors) {
+            self.theme_color_rows(ui, ctx, cfg);
         }
         // (Clear without its glass is Desktop too.)
         if f.shows(Row::Wallpaper) {
@@ -1668,6 +1749,138 @@ impl App {
                 }
             });
         }
+    }
+
+    /// Theme colors: the theme as it comes, the listener's accent on any theme, or
+    /// every colour picked over this one. What is picked shows at once and is saved
+    /// when the pointer lets go (a colour is dragged to, a frame at a time).
+    fn theme_color_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
+        use theme::ColorMode;
+        let e = entry(Row::ThemeColors);
+        let saved = cfg.theme_colors;
+        let was = self.settings.colors.unwrap_or(saved);
+        let mut now = was;
+        let about = match was.mode {
+            ColorMode::Theme => e.about,
+            ColorMode::Accent => "Your accent, on whichever theme: it stays when you change themes.",
+            ColorMode::Custom => "Your colors over this theme. Changing themes starts again from the new one.",
+        };
+        let mut mode = None;
+        row_wide(ui, e.title, about, |ui| mode = choice(ui, &["Theme's", "Accent", "Custom"], was.mode as usize));
+        if let Some(mode) = mode {
+            now.mode = ColorMode::ALL[mode];
+        }
+        let mut pasted = None;
+        match was.mode {
+            ColorMode::Theme => {}
+            ColorMode::Accent => accent_swatches(ui, &mut now),
+            ColorMode::Custom => pasted = self.custom_tray(ui, cfg.theme, &mut now),
+        }
+        // A theme code pasted: its theme and its colours, whole.
+        if let Some((theme, colors)) = pasted {
+            config::update(|c| (c.theme, c.theme_colors) = (theme, colors));
+            self.settings.colors = None;
+            self.retheme(ctx);
+            return;
+        }
+        if now != was {
+            self.settings.colors = Some(now);
+            self.show_theme_colors(ctx, now);
+        }
+        if let Some(picked) = self.settings.colors
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            if picked != saved {
+                config::update(|c| c.theme_colors = picked);
+            }
+            self.settings.colors = None;
+        }
+    }
+
+    /// Custom's tray, inside the card: the seven colours, how solid the tiles are,
+    /// the glow behind them, a theme code to copy or paste, and the way back to the
+    /// theme's own. A theme code pasted is given back (its theme and its colours).
+    fn custom_tray(&mut self, ui: &mut Ui, theme_now: u8, o: &mut theme::ThemeOverrides) -> Option<(u8, theme::ThemeOverrides)> {
+        use theme::Slot;
+        let p = theme::pal();
+        // (Each colour as picked, or the theme's own where none is.)
+        let shown = o.laid_on(theme::own());
+        let mut pasted = None;
+        egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().slider_width = 96.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(14.0, 6.0);
+                for slot in Slot::ALL {
+                    ui.allocate_ui_with_layout(vec2(TRAY_CELL, 24.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_min_width(TRAY_CELL);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut colour = slot.of(&shown);
+                        if egui::color_picker::color_edit_button_srgb(ui, &mut colour).on_hover_text(slot.name()).changed() {
+                            o.set(slot, Some(colour));
+                        }
+                        if let Some(typed) = hex_field(ui, slot.name(), colour) {
+                            o.set(slot, Some(typed));
+                        }
+                        ui.label(RichText::new(slot.name()).size(11.5).color(if o.get(slot).is_some() { p.text } else { p.dim }));
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.label(RichText::new("Tile opacity").size(11.5).color(p.dim));
+                let mut alpha = shown.tile.a().clamp(*theme::TILE_ALPHA.start(), *theme::TILE_ALPHA.end());
+                if ui.add(egui::Slider::new(&mut alpha, theme::TILE_ALPHA).custom_formatter(|v, _| format!("{:.0}%", v / 2.55))).changed() {
+                    o.tile_alpha = Some(alpha);
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("Ambient glow").size(11.5).color(p.dim));
+                match theme::own_glow(theme_now) {
+                    // Its glow: off, or as strong as picked (the theme's own is 100%).
+                    Some(own) => {
+                        let mut glow = o.glow.unwrap_or(own);
+                        if switch(ui, glow > 0) {
+                            o.glow = Some(if glow > 0 { 0 } else { 100 });
+                        }
+                        if glow > 0 && ui.add(egui::Slider::new(&mut glow, 10..=theme::GLOW_MOST).suffix("%")).changed() {
+                            o.glow = Some(glow);
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("This theme has its own backdrop.").size(11.5).color(p.dim));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                if chip_response(ui, "Copy theme code", false).on_hover_text("This look as a line of text, to keep or to pass on.").clicked() {
+                    ui.ctx().copy_text(o.code(theme_now));
+                    self.toast = Some((std::time::Instant::now(), "Theme code copied".into()));
+                }
+                // Pasted into its own box (Ctrl+V), and read as soon as it is whole.
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.settings.theme_code).hint_text("Paste a theme code").char_limit(200).desired_width(176.0).background_color(p.hover));
+                let typed = self.settings.theme_code.trim().to_owned();
+                if !typed.is_empty() && (resp.changed() || resp.lost_focus()) {
+                    match theme::ThemeOverrides::from_code(&typed) {
+                        Ok(read) => {
+                            pasted = Some(read);
+                            self.settings.theme_code.clear();
+                            self.toast = Some((std::time::Instant::now(), "Theme code applied".into()));
+                        }
+                        // (Said once it is left or is long enough to have been one: not at every key.)
+                        Err(why) if resp.lost_focus() || typed.len() >= 24 => self.toast = Some((std::time::Instant::now(), why.into())),
+                        Err(_) => {}
+                    }
+                }
+                if o.changes() && chip_response(ui, "Reset to base", false).on_hover_text("Back to the theme's own colors.").clicked() {
+                    *o = theme::ThemeOverrides::none(o.mode);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        pasted
     }
 
     fn visualizer_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {

@@ -6441,11 +6441,36 @@ impl App {
     /// Right-hand tile: what is playing and what is next, or what was played recently.
     /// Switches the colour theme and redraws everything in it.
     pub(crate) fn set_theme(&mut self, ctx: &egui::Context, theme: u8) {
-        config::update(|c| c.theme = theme);
+        // (The listener's accent goes with them to the new theme; colours picked
+        // over the old one do not: see `ThemeOverrides::on_new_theme`.)
+        config::update(|c| {
+            if c.theme != theme {
+                c.theme_colors = c.theme_colors.on_new_theme();
+            }
+            c.theme = theme;
+        });
+        self.settings.theme_changed();
+        self.retheme(ctx);
+    }
+
+    /// Redraws everything in the theme and colours saved.
+    pub(crate) fn retheme(&mut self, ctx: &egui::Context) {
+        self.show_theme_colors(ctx, config::load().theme_colors);
+    }
+
+    /// Redraws everything in the saved theme with `colors` laid over it: the saved
+    /// ones, or ones being picked in Settings and not saved yet. Asked for again
+    /// before it is worked out (a colour dragged to), only the last is.
+    pub(crate) fn show_theme_colors(&mut self, ctx: &egui::Context, colors: theme::ThemeOverrides) {
+        static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mine = ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         self.art_for.clear(); // the cover backdrop is mixed with the theme's colours
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
-            let _ = tx.send(crate::Msg::Rice(theme::compute()));
+            if ASKED.load(std::sync::atomic::Ordering::Relaxed) != mine {
+                return;
+            }
+            let _ = tx.send(crate::Msg::Rice(theme::compute_with(&colors)));
             ctx.request_repaint();
         });
     }

@@ -85,6 +85,11 @@ pub struct Config {
     pub bar_viz: u8,
     /// Colour theme, its place in `theme::THEMES`: 0 desktop (follows the wallpaper), 1 dark, 2 midnight, 3 light, 4 ember, 5 skyline, 6 clear, 7 dusk, 8 sakura, 9 moss, 10 nord.
     pub theme: u8,
+    /// What the listener changed of the theme's colours (Settings, Theme colors):
+    /// only what was changed, and not written at all until something is, so settings
+    /// without it read as before and an older noobify passes over it.
+    #[serde(default, skip_serializing_if = "crate::theme::ThemeOverrides::is_default")]
+    pub theme_colors: crate::theme::ThemeOverrides,
     /// When the queue is on its last song, add similar songs so the music carries on.
     pub autoplay: bool,
     /// Shuffle as last left: 0 off, 1 shuffle, 2 smart shuffle (see `player::State::modes`).
@@ -274,7 +279,7 @@ fn crossfade_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::trans
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, legacy_spotify_stream: false, output_device: String::new() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true, legacy_spotify_stream: false, output_device: String::new() }
     }
 }
 
@@ -504,6 +509,82 @@ mod tests {
         let set = super::Config { video_audio: MvAudio::Studio, ..Default::default() };
         let back: super::Config = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
         assert_eq!(back.video_audio, MvAudio::Studio);
+    }
+
+    /// Settings as 0.5.0 wrote them (`update::FLOOR`): its own fields, and none of
+    /// what came after.
+    const FROM_0_5_0: &str = r#"{"client_id": "", "seen_version": "0.5.0", "profile_name": "kyl", "tour_seen": true, "secrets_sealed": true, "volume": 0.5, "lyrics": true, "lyric_words": 1, "level_volume": true, "level_loud": false, "bank_gb": 10, "viz_style": 2, "viz_wide": true, "viz_wide_rev": 1, "bar_viz": 1, "theme": 4, "theme_list": 2, "autoplay": true, "shuffle": 1, "repeat": 0, "font": 1, "font_list": 1, "ui_size": 0, "eq_on": false, "eq": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "video": true, "drift": true, "viz_vibe": "", "reach": 1, "discord": true, "update_auto": true, "update_experimental": false, "output_device": ""}"#;
+
+    #[test]
+    fn settings_from_before_theme_colors_read_as_they_were_and_are_written_without_them() {
+        use crate::theme::ThemeOverrides;
+        let old: super::Config = serde_json::from_str(FROM_0_5_0).unwrap();
+        assert_eq!(old.theme, 4);
+        assert!(old.theme_colors.is_default() && !old.theme_colors.changes());
+        // Every field it had comes back as it was, and nothing about colours is
+        // added to the file until one is picked.
+        let again = serde_json::to_value(&old).unwrap();
+        let was: serde_json::Value = serde_json::from_str(FROM_0_5_0).unwrap();
+        for (key, value) in was.as_object().unwrap() {
+            assert_eq!(again.get(key), Some(value), "{key}");
+        }
+        assert!(again.get("theme_colors").is_none());
+        assert!(serde_json::to_value(super::Config::default()).unwrap().get("theme_colors").is_none());
+        assert_eq!(super::Config::default().theme_colors, ThemeOverrides::default());
+        // And 0.5.0 reads a file with them in: it passes over fields it doesn't
+        // know, as this one does (nothing here refuses one).
+        assert!(!include_str!("config.rs").contains(concat!("deny_", "unknown_fields")));
+        let newer = FROM_0_5_0.replacen('{', r##"{"theme_colors": {"mode": "accent", "accent": "#ff80aa"}, "from_a_later_noobify": [1, 2], "##, 1);
+        let read: super::Config = serde_json::from_str(&newer).unwrap();
+        assert_eq!((read.theme, read.volume), (old.theme, old.volume));
+        assert_eq!(crate::update::FLOOR, "0.5.0");
+    }
+
+    #[test]
+    fn theme_colors_are_kept_sparsely_and_come_back_as_saved() {
+        use crate::theme::{ColorMode, Slot, ThemeOverrides};
+        let mut accent = ThemeOverrides::none(ColorMode::Accent);
+        accent.set(Slot::Accent, Some([255, 128, 170]));
+        accent.set(Slot::Secondary, Some([255, 190, 200]));
+        let mut custom = ThemeOverrides::none(ColorMode::Custom);
+        for (i, slot) in Slot::ALL.into_iter().enumerate() {
+            custom.set(slot, Some([i as u8 * 30, 200 - i as u8 * 20, 17]));
+        }
+        (custom.tile_alpha, custom.glow) = (Some(200), Some(150));
+        let mut one = ThemeOverrides::none(ColorMode::Custom);
+        one.set(Slot::Border, Some([1, 2, 3]));
+        for colors in [accent, custom, one, ThemeOverrides::none(ColorMode::Custom), ThemeOverrides::default()] {
+            let set = super::Config { theme: 9, theme_colors: colors, ..Default::default() };
+            let json = serde_json::to_string(&set).unwrap();
+            let back: super::Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.theme_colors, colors, "{json}");
+            assert_eq!(back.theme, 9);
+        }
+        // Only what is set is written, colours as `#rrggbb`.
+        let written = serde_json::to_value(super::Config { theme_colors: accent, ..Default::default() }).unwrap();
+        assert_eq!(written["theme_colors"], serde_json::json!({"mode": "accent", "accent": "#ff80aa", "accent2": "#ffbec8"}));
+        let written = serde_json::to_value(super::Config { theme_colors: one, ..Default::default() }).unwrap();
+        assert_eq!(written["theme_colors"], serde_json::json!({"mode": "custom", "border": "#010203"}));
+    }
+
+    #[test]
+    fn theme_colors_that_make_no_sense_never_cost_the_settings() {
+        use crate::theme::{ColorMode, Slot, TILE_ALPHA, ThemeOverrides};
+        // Whatever is there in their place, the rest of the file is read.
+        for junk in ["5", "null", "\"accent\"", "[1, 2]", "{}", r#"{"mode": 7}"#, r##"{"mode": "sparkly", "accent": "#12"}"##, r##"{"accent": "#ggbbcc", "accent2": 12, "text": null, "dim": "#ffffffff", "bg": "😀😀", "tile": ["#000000"], "border": {}}"##] {
+            let read: super::Config = serde_json::from_str(&format!(r#"{{"theme": 3, "theme_colors": {junk}, "volume": 0.25}}"#)).unwrap_or_else(|e| panic!("{junk}: {e}"));
+            assert_eq!((read.theme, read.volume), (3, 0.25), "{junk}");
+            assert_eq!(read.theme_colors, ThemeOverrides::default(), "{junk}");
+        }
+        // What does make sense in a file that partly doesn't is kept, numbers
+        // brought into range.
+        let read: super::Config = serde_json::from_str(r##"{"theme_colors": {"mode": "custom", "accent": "nope", "text": "#F0E0D0", "tile_alpha": 3, "glow": 99999, "more": true}}"##).unwrap();
+        let o = read.theme_colors;
+        assert_eq!(o.mode, ColorMode::Custom);
+        assert_eq!((o.get(Slot::Accent), o.get(Slot::Text)), (None, Some([240, 224, 208])));
+        assert_eq!((o.tile_alpha, o.glow), (Some(*TILE_ALPHA.start()), Some(crate::theme::GLOW_MOST)));
+        let read: super::Config = serde_json::from_str(r#"{"theme_colors": {"mode": "custom", "tile_alpha": -4, "glow": 1.5}}"#).unwrap();
+        assert_eq!((read.theme_colors.tile_alpha, read.theme_colors.glow), (None, None));
     }
 
     /// Whatever `APPDATA` says, a test's settings folder is the test run's own.
