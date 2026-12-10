@@ -1,0 +1,88 @@
+{
+  "about": "noobify mobile sync v:2 client-parity cases (docs/mobile-sync-v2-protocol.md): what the phone app's own tests hold a reader to (pairing codes, a forged tag, the ETag, the 1 MiB cap), and a library sealed by Node's crypto under a random nonce. Fixed, published test keys: never real ones. Checked by src/sync.rs (cargo test) and relay/test-sync-parity.mjs.",
+  "pairing": {
+    "valid": [
+      {
+        "text": "NOOBIFY:SYNC2:000102030405060708090A0B0C0D0E0F",
+        "key": "000102030405060708090a0b0c0d0e0f",
+        "id": "52631064427e2f8be3847766fe5be3de"
+      },
+      {
+        "text": "0001-0203-0405-0607-0809-0A0B-0C0D-0E0F",
+        "key": "000102030405060708090a0b0c0d0e0f",
+        "id": "52631064427e2f8be3847766fe5be3de"
+      },
+      {
+        "text": "  noobify:sync2:000102030405060708090a0b0c0d0e0f\n",
+        "key": "000102030405060708090a0b0c0d0e0f",
+        "id": "52631064427e2f8be3847766fe5be3de"
+      },
+      {
+        "text": "0001 0203 0405 0607 0809 0a0b 0c0d 0e0f",
+        "key": "000102030405060708090a0b0c0d0e0f",
+        "id": "52631064427e2f8be3847766fe5be3de"
+      },
+      {
+        "text": "ffff-0203-0405-0607-0809-0A0B-0C0D-0E0F",
+        "key": "ffff02030405060708090a0b0c0d0e0f",
+        "id": "b7da7821064c98bed5ecf6e2ec4d2412"
+      }
+    ],
+    "invalid": [
+      "",
+      "0001-0203",
+      "NOOBIFY:SYNC2:",
+      "0001-0203-0405-0607-0809-0A0B-0C0D-0E0G",
+      "0001-0203-0405-0607-0809-0A0B-0C0D-0E0F-00",
+      "NOOBIFY:SYNC1:000102030405060708090A0B0C0D0E0F",
+      "0x000102030405060708090A0B0C0D0E0F"
+    ]
+  },
+  "forged_tag": {
+    "flip": "the wire's last byte XOR 0x80",
+    "opens": false
+  },
+  "etag": [
+    {
+      "header": "\"1\"",
+      "rev": 1
+    },
+    {
+      "header": "W/\"12\"",
+      "rev": 12
+    },
+    {
+      "header": " \"7\" ",
+      "rev": 7
+    },
+    {
+      "header": "12",
+      "rev": null
+    },
+    {
+      "header": "\"-1\"",
+      "rev": null
+    },
+    {
+      "header": "\"\"",
+      "rev": null
+    },
+    {
+      "header": "\"\"7\"\"",
+      "rev": null
+    },
+    {
+      "header": "\"7",
+      "rev": null
+    }
+  ],
+  "max_wire": 1048576,
+  "min_wire": 28,
+  "node_sealed": {
+    "key": "8899aabbccddeeff0011223344556677",
+    "id": "d14d9e391af6aa4f09e2a474df8ae4f1",
+    "write_token": "7433926e3ad18c1b7af2e8535353582e8be07edbfbaa3977f7ae3da1a20b9aa3",
+    "plaintext": "{\"v\":2,\"rev\":4,\"updated_at\":1767312000,\"device\":{\"kind\":\"desktop\",\"os\":\"linux\",\"app\":\"0.5.5\"},\"lists\":[],\"liked\":[{\"t\":\"Café del Mar\",\"u\":\"youtube:dQw4w9WgXcQ\",\"d\":1000}],\"follows\":[],\"crates\":{\"dig\":{\"mode\":0,\"sounds\":0,\"places\":0,\"eras\":0,\"depth\":0},\"saved\":[]},\"lyrics_offsets\":[]}",
+    "wire": "6b8061f0de8a09e88012de770c2dccf725f3527c961803aeec40d606a8b1b44980fb633089309bfc6e391bd88b63eaf8518361ab047bdfdaecba7fee23d98e0151c597d4517b74fe2a14a76ffdeac2e90192c9a6b8b6e8715a73245f52eddffb64e2c9421ce1ae26f8c2f364563d66b549891b63e195b90e51593339db08d9c44bbd7333c95b35cfee1f3fcbd3330777576db44e45a7cc4717b933dee8226cd192526ac41748ae0ecf717cc1ee191434b8a6fc8e6c8bfb6e9659648fd2a8b613a01a02aeeca07d51d0eb6574f53623ecea5916ee584cd59db30da439f8a32128542f92b0316772f6c2b00af1f780096c06e0fea260eb1677cdc860312929d92410b6c2e1b094f5e31d7b993b5668d3d937e8bcfaba8f9609bf713e270636ce99adc1089e77a75093a0b06eb4b305f807e9fe9046eea48239ab"
+  }
+}

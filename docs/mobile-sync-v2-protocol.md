@@ -325,3 +325,22 @@ A conforming implementation:
 2. seals the plaintext under the fixed nonce and AAD and gets `wire` exactly;
 3. opens `wire` back to the plaintext, and fails to open it with any other id in the AAD;
 4. formats and parses the pairing code and QR text as above.
+
+### Reader parity cases
+
+[`mobile-sync-v2-parity.json`](mobile-sync-v2-parity.json) holds what a reader is
+checked against beyond the vectors, the same cases the phone app's own tests use:
+
+- pairing texts that MUST parse (with the key and id each gives) and ones that MUST NOT;
+- the vector's wire with its last byte XOR `0x80`, which MUST NOT open;
+- ETag headers and the revision each names. A reader takes an optional `W/`, then
+  exactly one pair of double quotes around decimal digits; anything else names no
+  revision (an unquoted `12`, `"-1"`, `""`);
+- the wire's bounds: at most 1 048 576 bytes, and at least 28 (nonce and tag). A
+  reader refuses a longer wire unopened;
+- `node_sealed`: a library sealed by a second implementation under a random nonce and
+  another test key, which every implementation MUST open to its `plaintext`.
+
+src/sync.rs (cargo test) and relay/test-sync-parity.mjs (Node) check every case, and
+src/sync.rs also seals a library under a fresh key for Node to open
+(relay/sync-peer.mjs) and opens one Node seals, on every test run.

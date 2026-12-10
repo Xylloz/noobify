@@ -122,9 +122,10 @@ pub fn seal(keys: &Keys, plain: &[u8]) -> Vec<u8> {
     seal_with(keys, nonce, plain)
 }
 
-/// What a sealed library holds, or None when it isn't one sealed by these keys.
+/// What a sealed library holds, or None when it isn't one sealed by these keys (or is
+/// longer than any relay keeps, which a phone refuses unopened too).
 pub fn open(keys: &Keys, wire: &[u8]) -> Option<Vec<u8>> {
-    if wire.len() < NONCE_LEN + TAG_LEN {
+    if wire.len() < NONCE_LEN + TAG_LEN || wire.len() > MOST_BYTES {
         return None;
     }
     let (nonce, sealed) = wire.split_at(NONCE_LEN);
@@ -345,9 +346,16 @@ pub fn status() -> Status {
     crate::lock(&STATUS).clone()
 }
 
-/// The revision an ETag names (`"7"`, or `W/"7"`), if it names one.
+/// The revision an ETag names (`"7"`, or `W/"7"`), if it names one: quoted once, and
+/// nothing but decimal digits inside, as the phones read it too.
 fn revision(etag: &str) -> Option<u64> {
-    etag.trim().trim_start_matches("W/").trim_matches('"').parse().ok()
+    let tag = etag.trim();
+    let tag = tag.strip_prefix("W/").unwrap_or(tag);
+    let digits = tag.strip_prefix('"')?.strip_suffix('"')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn etag_of(answer: &ureq::http::Response<ureq::Body>) -> Option<u64> {
@@ -668,5 +676,102 @@ mod tests {
         assert_eq!(revision("\"7\""), Some(7));
         assert_eq!(revision("W/\"12\""), Some(12));
         assert_eq!(revision("nope"), None);
+    }
+
+    /// What the phone app's own tests hold a reader to (docs/mobile-sync-v2-parity.json),
+    /// held here too, so the desktop and the phones read a code, a tag and an ETag alike.
+    fn parity() -> Value {
+        serde_json::from_str(include_str!("../docs/mobile-sync-v2-parity.json")).unwrap()
+    }
+
+    #[test]
+    fn pairing_codes_read_as_the_phones_read_them() {
+        let p = parity();
+        for case in p["pairing"]["valid"].as_array().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let key = parse(text).unwrap_or_else(|| panic!("{text:?} should pair"));
+            assert_eq!(hex(&key), case["key"].as_str().unwrap(), "{text:?}");
+            assert_eq!(derive(&key).id, case["id"].as_str().unwrap(), "{text:?}");
+        }
+        for bad in p["pairing"]["invalid"].as_array().unwrap() {
+            assert_eq!(parse(bad.as_str().unwrap()), None, "{bad}");
+        }
+        // And what this PC shows reads back as the phones read it.
+        let key = unhex(p["pairing"]["valid"][0]["key"].as_str().unwrap()).try_into().unwrap();
+        assert_eq!(parse(&code(&key)), Some(key));
+        assert_eq!(parse(&qr_text(&key)), Some(key));
+    }
+
+    #[test]
+    fn a_forged_tag_an_etag_and_the_size_caps_are_read_as_the_phones_read_them() {
+        let (p, v) = (parity(), vectors());
+        let keys = derive(&unhex(v["key"].as_str().unwrap()).try_into().unwrap());
+        let mut wire = unhex(v["wire"].as_str().unwrap());
+        assert!(open(&keys, &wire).is_some());
+        *wire.last_mut().unwrap() ^= 0x80;
+        assert_eq!(open(&keys, &wire).is_some(), p["forged_tag"]["opens"].as_bool().unwrap());
+        for case in p["etag"].as_array().unwrap() {
+            let header = case["header"].as_str().unwrap();
+            assert_eq!(revision(header), case["rev"].as_u64(), "{header:?}");
+        }
+        assert_eq!(p["max_wire"].as_u64(), Some(MOST_BYTES as u64));
+        assert_eq!(p["min_wire"].as_u64(), Some((NONCE_LEN + TAG_LEN) as u64));
+        // Past the cap, nothing is opened, even sealed by these keys.
+        let big = seal(&keys, &vec![b' '; MOST_BYTES - NONCE_LEN - TAG_LEN + 1]);
+        assert_eq!(big.len(), MOST_BYTES + 1);
+        assert!(open(&keys, &big).is_none());
+        let edge = seal(&keys, &vec![b' '; MOST_BYTES - NONCE_LEN - TAG_LEN]);
+        assert_eq!(open(&keys, &edge).map(|b| b.len()), Some(MOST_BYTES - NONCE_LEN - TAG_LEN), "exactly 1 MiB opens");
+        // The vector's payload names the revision its ETag will: rev 1, the first write.
+        assert_eq!(written_rev(&keys, &unhex(v["wire"].as_str().unwrap())), revision("\"1\""));
+    }
+
+    #[test]
+    fn a_library_node_sealed_opens_here() {
+        let n = &parity()["node_sealed"];
+        let keys = derive(&unhex(n["key"].as_str().unwrap()).try_into().unwrap());
+        assert_eq!(keys.id, n["id"].as_str().unwrap());
+        assert_eq!(keys.write_token, n["write_token"].as_str().unwrap());
+        let plain = open(&keys, &unhex(n["wire"].as_str().unwrap())).expect("Node's seal opens with ring");
+        assert_eq!(std::str::from_utf8(&plain).unwrap(), n["plaintext"].as_str().unwrap());
+        assert_eq!(written_rev(&keys, &unhex(n["wire"].as_str().unwrap())), Some(4));
+    }
+
+    /// Rust and Node, live: a fresh random key, a library sealed here under a random nonce
+    /// opened by Node's crypto (relay/sync-peer.mjs), and one Node sealed opened here.
+    #[test]
+    fn rust_and_node_open_each_others_libraries() {
+        use std::io::Write;
+        let key = new_key();
+        let keys = derive(&key);
+        let lib = Library { lists: vec![("own:1".into(), "Fr\u{e9}d\u{e9}ric's \u{1f3b5}".into(), vec![track("youtube:dQw4w9WgXcQ", "Never")])], liked: vec![], artists: vec![], albums: vec![], dig: Default::default(), dug: vec![], offsets: vec![] };
+        let plain = payload(&lib, 1, 1_767_225_600).to_string();
+        let wire = seal(&keys, plain.as_bytes());
+        let peer = concat!(env!("CARGO_MANIFEST_DIR"), "/relay/sync-peer.mjs");
+        let mut node = std::process::Command::new("node");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            node.creation_flags(0x0800_0000);
+        }
+        let child = node.arg(peer).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn();
+        // (Without node on this machine there is no other side to check against.)
+        let mut child = match child {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return eprintln!("skipped: no node"),
+            child => child.expect("node, to check the round trip"),
+        };
+        let ask = json!({ "key": hex(&key), "wire": hex(&wire), "plaintext": plain });
+        child.stdin.take().unwrap().write_all(ask.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let got: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(got["id"].as_str(), Some(keys.id.as_str()));
+        assert_eq!(got["write_token"].as_str(), Some(keys.write_token.as_str()));
+        assert_eq!(got["aes_key"].as_str(), Some(hex(&keys.aes_key).as_str()));
+        assert_eq!(got["opened"].as_str(), Some(plain.as_str()), "Node opens what Rust sealed");
+        let back = unhex(got["wire"].as_str().unwrap());
+        assert_ne!(back[..NONCE_LEN], wire[..NONCE_LEN], "a fresh nonce on each side");
+        assert_eq!(open(&keys, &back).as_deref(), Some(plain.as_bytes()), "Rust opens what Node sealed");
+        assert!(open(&derive(&[9; 16]), &back).is_none());
     }
 }
