@@ -1529,6 +1529,12 @@ pub(crate) fn still_wanted(nav: Option<&Nav>, now_visit: u64, now_find: u64, vis
     matches!(nav, Some(Nav::Stats)) && visit == now_visit && find == now_find
 }
 
+/// What plays for a song known by its name (`named`): the catalogue's record of it
+/// (`found`), or the song by its name (see `App::play_named`).
+fn named_play(named: Track, found: Option<Track>) -> crate::Msg {
+    crate::Msg::PlayAll(vec![found.unwrap_or(named)])
+}
+
 /// Runs a ranked artist/album lookup for `(visit, find)` and sends the resulting
 /// `Msg::StatsGo` navigation message without emitting any toast.
 fn send_stats_find(visit: u64, find: u64, look: Look, lookup: impl FnOnce(&Look) -> Option<crate::api::Card>, tx: &std::sync::mpsc::Sender<crate::Msg>) {
@@ -2091,6 +2097,34 @@ impl App {
                 },
                 &tx,
             );
+            ctx.request_repaint();
+        });
+    }
+
+    /// Opens the page of the album a friend's stats card names (see `stats_card::Did`),
+    /// looked up by name in the background as a ranked album's is here (`stats_find`);
+    /// from whatever page is on screen, if the listener went nowhere since (`Msg::Open`).
+    pub(crate) fn open_album_named(&mut self, ctx: &egui::Context, artist: String, album: String) {
+        let Some(api) = self.api.clone() else {
+            self.open(ctx, page_of(Look::Album(artist, album), None));
+            return;
+        };
+        let (visit, tx, ctx, spotify) = (self.visit, self.tx.clone(), ctx.clone(), !self.no_spotify);
+        crate::pool::spawn(move || {
+            let found = album_named(&api, spotify, &artist, &album);
+            let _ = tx.send(crate::Msg::Open(visit, page_of(Look::Album(artist, album), found)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Plays a song a friend's stats card names (`song`, known by its name alone: see
+    /// `stats_card::song_of`): the catalogue's record of it when it has one (a song any
+    /// noobify can find, so one a listening party can play), else by its name.
+    pub(crate) fn play_named(&mut self, ctx: &egui::Context, song: Track) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let found = crate::catalog::find(&song.artists, &song.name);
+            let _ = tx.send(named_play(song, found));
             ctx.request_repaint();
         });
     }
@@ -2825,6 +2859,16 @@ mod tests {
         assert!(matches!(&msgs[1], crate::Msg::StatsGo(3, 2, Nav::Search(q)) if q == "Unknown Artist"));
         assert!(matches!(&msgs[2], crate::Msg::StatsGo(3, 3, Nav::Album(id)) if id == "al-grad"));
         assert!(matches!(&msgs[3], crate::Msg::StatsGo(3, 4, Nav::Search(q)) if q == "Ye Missing Album"));
+    }
+
+    /// A song clicked on a friend's stats card plays the catalogue's record of it when
+    /// there is one, else the song by its name: never a search.
+    #[test]
+    fn a_named_song_plays_the_catalogues_record_or_by_its_name() {
+        let named = Track { uri: crate::resolve::named_uri("Ye", "Stronger"), name: "Stronger".into(), artists: "Ye".into(), ..Default::default() };
+        let record = Track { uri: "deezer:1".into(), name: "Stronger".into(), artists: "Ye".into(), ..Default::default() };
+        assert!(matches!(named_play(named.clone(), Some(record)), crate::Msg::PlayAll(t) if t.len() == 1 && t[0].uri == "deezer:1"));
+        assert!(matches!(named_play(named.clone(), None), crate::Msg::PlayAll(t) if t.len() == 1 && t[0].uri == named.uri));
     }
 
     /// Home's "On repeat" from this PC's log: four weeks, six months and all time each

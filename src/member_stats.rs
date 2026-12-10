@@ -555,8 +555,9 @@ pub fn row_drawn(ctx: &egui::Context, id: &str, row: Rect) {
 
 /// The card open beside the party's list, if one is: to the left of its member's row.
 /// Called each frame the list is drawn, after it. Gone with a click elsewhere, Escape,
-/// or its member leaving the party. Where it led, if anywhere.
-pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::Nav> {
+/// or its member leaving the party. What was clicked on it that leads somewhere (a
+/// page, a song to play, an album to open: never `Did::Button`), if anything.
+pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<Did> {
     open_at_start(ctx, party);
     let open = open_now(ctx)?;
     let frame = ctx.cumulative_frame_nr();
@@ -614,7 +615,9 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::N
     let mut went = None;
     match area.inner {
         Some(Did::Button) => with(|a| a.again(&m.id)),
-        Some(Did::Go(nav)) => went = Some(nav),
+        // (Where it leads is the app's to do: a page, a song played, an album opened.)
+        Some(did @ (Did::Go(_) | Did::Play(_) | Did::Album(_, _))) => went = Some(did),
+        // (The rest is the card's own: its span, its picture copied or saved.)
         Some(did) => own_did(ctx, did, &m.name, pic.clone(), mine.as_ref()),
         None => {}
     }
@@ -694,8 +697,9 @@ pub fn open_own(ctx: &egui::Context) {
 
 /// One's own card over the window, while it is open: as friends in a party see it
 /// (only what Settings say they show), over the span they pick, with its picture to
-/// copy or save. Where it led, if anywhere.
-pub fn own_ui(ctx: &egui::Context) -> Option<crate::Nav> {
+/// copy or save. What was clicked on it that leads somewhere, as `show` gives it, if
+/// anything.
+pub fn own_ui(ctx: &egui::Context) -> Option<Did> {
     let open = ctx.data(|d| d.get_temp::<bool>(own_open_id())).unwrap_or(false);
     if !open {
         return None;
@@ -715,7 +719,7 @@ pub fn own_ui(ctx: &egui::Context) -> Option<crate::Nav> {
     let closing = modal.should_close();
     let mut went = None;
     match modal.inner {
-        Some(Did::Go(nav)) => went = Some(nav),
+        Some(did @ (Did::Go(_) | Did::Play(_) | Did::Album(_, _))) => went = Some(did),
         Some(did) => own_did(ctx, did, &name, pic.clone(), Some(&card)),
         None => {}
     }

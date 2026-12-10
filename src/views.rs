@@ -574,8 +574,12 @@ impl eframe::App for App {
         self.dialog_ui(&ctx);
         self.end_party_ui(&ctx);
         self.recap_ui(&ctx);
-        if let Some(nav) = crate::member_stats::own_ui(&ctx) {
-            self.open(&ctx, nav);
+        // (Where one's own card led: a page, a song of theirs played, their album opened.)
+        match crate::member_stats::own_ui(&ctx) {
+            Some(crate::stats_card::Did::Go(nav)) => self.open(&ctx, nav),
+            Some(crate::stats_card::Did::Play(song)) => self.play_named(&ctx, song),
+            Some(crate::stats_card::Did::Album(artist, album)) => self.open_album_named(&ctx, artist, album),
+            _ => {}
         }
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
@@ -6593,6 +6597,7 @@ impl App {
     /// menu (⋯) has its settings, for its host, and leaving or ending it. Outside a
     /// party, starting one.
     fn party_ui(&mut self, ui: &mut Ui) {
+        use crate::stats_card::Did;
         let p = pal();
         crate::reactions::panel(ui.ctx(), ui.max_rect().intersect(ui.clip_rect()));
         let following = crate::along::following().is_some();
@@ -6748,8 +6753,15 @@ impl App {
                 }
             });
             // A member's stats card, if one is open, beside their row.
-            if let Some(nav) = crate::member_stats::show(ui.ctx(), &party) {
-                self.open(ui.ctx(), nav);
+            match crate::member_stats::show(ui.ctx(), &party) {
+                Some(Did::Go(nav)) => {
+                    self.open(ui.ctx(), nav);
+                }
+                // A song of theirs played, their album opened: as on the Stats page.
+                Some(Did::Play(song)) => self.play_named(ui.ctx(), song),
+                Some(Did::Album(artist, album)) => self.open_album_named(ui.ctx(), artist, album),
+                // (The rest is the card's own, done there: see `member_stats::show`.)
+                Some(_) | None => {}
             }
         }
         if let Some(text) = said {

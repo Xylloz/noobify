@@ -98,8 +98,13 @@ pub enum Body<'a> {
 
 /// What was done on the card.
 pub enum Did {
-    /// One of its artists, songs or albums was clicked: where it leads.
+    /// One of its artists or its playlist was clicked: where it leads.
     Go(Nav),
+    /// One of its songs: played, as a song clicked on the Stats page is (see `song_of`).
+    Play(crate::api::Track),
+    /// Its album, by its artist and title: its page, as an album clicked on the Stats
+    /// page (found by name: see `App::open_album_named`).
+    Album(String, String),
     /// Its note's button.
     Button,
     /// On one's own card (see `controls`): the span it covers picked.
@@ -285,7 +290,7 @@ fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
         label(ui, "Top songs");
         for (i, s) in card.songs.iter().take(3).enumerate() {
             if line(ui, s, Some(i), Kind::Album, 36.0) {
-                did = Some(Did::Go(Nav::Search(format!("{} {}", s.name, s.by))));
+                did = Some(Did::Play(song_of(s)));
             }
         }
         ui.add_space(4.0);
@@ -293,7 +298,7 @@ fn figures_and_tops(ui: &mut Ui, card: &Card) -> Option<Did> {
     if let Some(album) = &card.album {
         label(ui, "Top album");
         if line(ui, album, None, Kind::Album, 44.0) {
-            did = Some(Did::Go(Nav::Search(format!("{} {}", album.name, album.by))));
+            did = Some(Did::Album(album.by.clone(), album.name.clone()));
         }
         ui.add_space(4.0);
     }
@@ -325,6 +330,27 @@ fn rank(ui: &Ui, at: egui::Pos2, i: usize) {
 /// a card names channels, SoundCloud profiles and files' artists too (`crate::OR_SEARCH`).
 pub(crate) fn artist_nav(name: &str) -> Nav {
     Nav::Artist(crate::api::Card { name: name.to_owned(), sub: crate::OR_SEARCH.into(), ..Default::default() })
+}
+
+/// A song on a card, to play: the card says only its title, artist and cover, so it is
+/// a song known by its name (see `resolve::named_uri`), matched as it plays.
+pub(crate) fn song_of(pick: &Pick) -> crate::api::Track {
+    crate::api::Track { uri: crate::resolve::named_uri(&pick.by, &pick.name), name: pick.name.clone(), artists: pick.by.clone(), art: pick.art.clone(), art_big: pick.art.clone(), ..Default::default() }
+}
+
+/// A click on a card's song plays it and one on its album opens the album, as on the
+/// Stats page: neither is a search for its name.
+#[cfg(test)]
+#[test]
+fn a_song_on_a_stats_card_plays_and_its_album_opens() {
+    let pick = Pick { name: "One More Time".into(), by: "Daft Punk".into(), art: Some("https://i.scdn.co/image/x".into()) };
+    let t = song_of(&pick);
+    assert!(crate::resolve::is_named(&t.uri) && t.uri == crate::resolve::named_uri("Daft Punk", "One More Time"));
+    assert!(t.name == "One More Time" && t.artists == "Daft Punk" && t.art == pick.art && !t.unloaded());
+    let src = include_str!("stats_card.rs");
+    let code = &src[..src.find("pub(crate) fn artist_nav").unwrap()];
+    assert!(code.contains("did = Some(Did::Play(song_of(s)));") && code.contains("did = Some(Did::Album(album.by.clone(), album.name.clone()));"));
+    assert_eq!(code.matches("Nav::Search(").count(), 1, "only the showcased playlist is searched for");
 }
 
 #[cfg(test)]
