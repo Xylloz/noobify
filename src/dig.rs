@@ -1410,7 +1410,14 @@ pub fn prefill_query(cr: &Crate) -> String {
 
 /// Words that name no scene by themselves: a playlist is not taken for a crate's
 /// because its name says "pop".
-const PREFILL_PLAIN: [&str; 26] = ["pop", "rock", "folk", "jazz", "rap", "soul", "funk", "music", "deep", "cuts", "new", "early", "tapes", "and", "the", "of", "club", "beat", "scene", "beats", "old", "antigo", "modern", "revival", "hip", "hop"];
+/// Also the kinds of music many scenes share ("house" of Acid house, Witch house,
+/// Afro house): the scene's own word is the other one. Not a kind that is all a
+/// crate's name has to tell it by ("drill" of UK drill, "garage" of UK garage, "techno"
+/// of Hard techno).
+const PREFILL_PLAIN: [&str; 36] = [
+    "pop", "rock", "folk", "jazz", "rap", "soul", "funk", "music", "deep", "cuts", "new", "early", "tapes", "and", "the", "of", "club", "beat", "scene", "beats", "old", "antigo", "modern", "revival", "hip", "hop",
+    "house", "disco", "trap", "wave", "sound", "guitar", "digital", "underground", "drum", "bass",
+];
 
 /// A name as its words, folded (see `fold`): lower case, no accents, letters and
 /// digits only.
@@ -3806,6 +3813,18 @@ pub(crate) mod counts {
             assert_eq!((prefill_query(&cr).as_str(), prefill_word(&cr).as_deref()), (query, Some(word)), "{name}");
         }
         assert_eq!(prefill_word(&named("Funk & pop")), None);
+        // A kind of music many scenes share is not the scene's word: the other one is.
+        for (name, word) in [("Acid house", Some("acid")), ("Witch house", Some("witch")), ("Afro house & 3-step", Some("afro")), ("Mande guitar", Some("mande")), ("Cumbia digital", Some("cumbia")), ("Italo disco", Some("italo")), ("Trap latino", Some("latino")), ("Detroit techno & house", Some("detroit")), ("Underground rap", None), ("Drum & bass", None)] {
+            assert_eq!(prefill_word(&named(name)).as_deref(), word, "{name}");
+        }
+        // A kind that is all a crate's name tells it by stays its word.
+        for (name, word) in [("UK drill", "drill"), ("UK garage & jungle", "garage"), ("Hard techno", "techno")] {
+            assert_eq!(prefill_word(&named(name)).as_deref(), Some(word), "{name}");
+        }
+        // And of the crates there are, none is told by a word on the list.
+        for cr in CRATES {
+            assert!(prefill_word(cr).is_none_or(|w| !PREFILL_PLAIN.contains(&w.as_str())), "{}", cr.name);
+        }
         // Every crate there is has something to be searched by.
         assert!(CRATES.iter().all(|cr| !prefill_query(cr).trim().is_empty()));
         let list = |name: &str, cover: &str| (name.to_owned(), cover.to_owned());
