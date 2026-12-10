@@ -687,7 +687,9 @@ export class Room {
       this.passFaces(said.faces, said.to);
       return;
     }
-    if (!said || typeof said.now !== "object") {
+    // (Only a song as a host says it: `null` and a list are "object"s too, and would be
+    // kept as the room's song, and told to everyone in it and coming in.)
+    if (!said || !isObject(said.now)) {
       return;
     }
     // (Its name handed on cleaned, or not at all; and what the host's socket holds of

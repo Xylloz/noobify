@@ -148,6 +148,12 @@ check(last(host, "pass").pass.card?.hours === 2 && host.got.filter((m) => "pass"
 const next = Array.from({ length: 15 }, (_, i) => ({ uri: `youtube:${i}`, name: "N".repeat(150), artists: "A".repeat(100) }));
 await say(host, { now: { track: { uri: "youtube:abc", name: "One" }, start: 1, playing: true, next } });
 check(last(a, "now")?.now?.next?.length === 15, "a song with a long queue reaches the room");
+// A "now" that is no song (null, a list, a word, a number) is not the room's song:
+// the one it has is kept, and nobody is told anything.
+const toldBefore = a.got.filter((m) => "now" in m).length;
+for (const no of [null, [], [{ track: { uri: "youtube:zzz" } }], "song", 7, true]) await say(host, { now: no });
+check(room.now?.track?.uri === "youtube:abc" && room.now.next.length === 15, "a now that is null or a list isn't kept as the room's song");
+check(a.got.filter((m) => "now" in m).length === toldBefore, "nor told to the room");
 room.now = null; // as after the room slept
 const c = await open("as=listener&token=tok0123456789abcdefgh");
 check(c.got[0]?.now?.next?.length === 15, "and a listener coming in after the room slept is told it");
