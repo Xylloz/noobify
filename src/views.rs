@@ -7764,6 +7764,9 @@ fn portrait(ui: &Ui, rect: Rect, url: &str) {
 /// The artists of a song, each one a link to that artist's page.
 fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option<Nav> {
     let p = pal();
+    // A song its catalogue marks explicit says so before its artists, wherever its
+    // line of them is: a row, the queue, the song's page.
+    let rect = explicit_badge(ui, rect, t.explicit, size, row);
     if t.credits.iter().all(|(_, id)| id.is_empty()) {
         // No credits to split up: the whole line is the first artist's link (by name,
         // when the song does not know their page: see `artist_named`).
@@ -7785,6 +7788,29 @@ fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option
         return resp.clicked().then(|| artist_nav(t));
     }
     name_links(ui, rect, &t.credits, size, row, &t.uploader)
+}
+
+/// How much of a line of artists the Explicit badge takes at its start, with the gap
+/// after it: nothing for a song not marked explicit.
+fn explicit_room(explicit: bool, size: f32) -> f32 {
+    if explicit { size + 1.0 + 5.0 } else { 0.0 }
+}
+
+/// The Explicit badge at the start of `rect` (a small square E, saying "Explicit"
+/// when pointed at), for a song marked so by its catalogue (`Track::explicit`). Gives
+/// what is left of `rect` for the artists.
+fn explicit_badge(ui: &Ui, rect: Rect, explicit: bool, size: f32, row: usize) -> Rect {
+    let room = explicit_room(explicit, size);
+    if room == 0.0 || rect.width() < room * 2.0 {
+        return rect;
+    }
+    let p = pal();
+    let side = size + 1.0;
+    let badge = snap(ui, Rect::from_min_size(pos2(rect.left(), rect.center().y - side / 2.0), vec2(side, side)));
+    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).rect_filled(badge, 2.0, p.dim);
+    ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).text(badge.center(), egui::Align2::CENTER_CENTER, "E", FontId::new(size - 3.0, theme::bold()), p.bg);
+    ui.interact(badge.intersect(rect), ui.scope_id().with(("explicit", row)), Sense::hover()).on_hover_text("Explicit");
+    rect.with_min_x(rect.left() + room)
 }
 
 /// Artists' names in a line, `names` as (name, id), each with a page a link to it.
@@ -9338,6 +9364,38 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// A song marked explicit by its catalogue says so with a badge before its artists,
+/// in every row that lists them (`credit_links`); one not marked has none, and its
+/// artists start where they did.
+#[cfg(test)]
+#[test]
+fn an_explicit_song_says_so_before_its_artists() {
+    assert_eq!(explicit_room(false, 12.0), 0.0);
+    assert_eq!(explicit_room(true, 12.0), 18.0);
+    let drawn = |explicit: bool, width: f32| {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let line = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 16.0));
+        let mut left = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| left = Some(explicit_badge(ui, line, explicit, 12.0, 0)));
+        out.textures_delta.clear();
+        (left.unwrap(), line)
+    };
+    let (left, line) = drawn(true, 200.0);
+    assert_eq!((left.left(), left.right()), (line.left() + 18.0, line.right()));
+    let (left, line) = drawn(false, 200.0);
+    assert_eq!(left, line);
+    // (No room for both: the artists keep the line.)
+    let (left, line) = drawn(true, 30.0);
+    assert_eq!(left, line);
+    let src = include_str!("views.rs");
+    let at = src.find("\nfn credit_links(").unwrap();
+    assert!(src[at..at + 600].contains("let rect = explicit_badge(ui, rect, t.explicit, size, row);"));
+    // The rows, the queue's song and the song's page all list their artists by it.
+    // (Four of them, and these words once more.)
+    assert!(src.matches("if let Some(nav) = credit_links(").count() >= 5);
 }
 
 /// Home's quick tiles do what a card does: a play button while pointed at, which plays
