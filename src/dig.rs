@@ -275,17 +275,9 @@ pub fn artist_families(artist: &str) -> [f32; 7] {
     }
     let _asked = Asked(key.clone());
     let filed: String = crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | ");
-    if filed.is_empty() {
+    let Some(found) = kinds_filed(&filed) else {
         return [0.0; 7]; // not found, or not reachable now: asked again next time
-    }
-    let mut found = [0.0f32; 7];
-    for (f, words) in found.iter_mut().zip(SIGNS) {
-        *f = words.iter().map(|w| said(&filed, w)).sum::<usize>() as f32;
-    }
-    let total: f32 = found.iter().sum();
-    if total > 0.0 {
-        found.iter_mut().for_each(|f| *f /= total);
-    }
+    };
     let mut known = KNOWN.lock().unwrap();
     let all = known.get_or_insert_with(read);
     all.insert(key, found);
@@ -293,6 +285,47 @@ pub fn artist_families(artist: &str) -> [f32; 7] {
         let _ = crate::config::save(artist_kinds_file(), json);
     }
     found
+}
+
+/// An artist's families of sound from the names of the playlists people file them in
+/// (`filed`: lower case, joined), summing to 1, or all 0 when none names a family.
+/// None when no playlist was listed at all: nothing was learned.
+fn kinds_filed(filed: &str) -> Option<[f32; 7]> {
+    if filed.is_empty() {
+        return None;
+    }
+    let mut found = [0.0f32; 7];
+    for (f, words) in found.iter_mut().zip(SIGNS) {
+        *f = words.iter().map(|w| said(filed, w)).sum::<usize>() as f32;
+    }
+    let total: f32 = found.iter().sum();
+    if total > 0.0 {
+        found.iter_mut().for_each(|f| *f /= total);
+    }
+    Some(found)
+}
+
+/// What working out the listener's taste (`listened`) learned of each artist on its
+/// way, the playlists they are filed in (`lists`: lower case, joined; one for each of
+/// `artists`), is remembered as `artist_families` remembers it: what is turned down or
+/// skipped of theirs then holds their families back (`artist_families_known`) without
+/// another question to YouTube. One already known stays as it was looked up.
+fn note_heard(artists: &[String], lists: &[String]) {
+    let learned: Vec<(String, [f32; 7])> = artists.iter().zip(lists).filter_map(|(artist, filed)| Some((crate::lyrics::norm(artist), kinds_filed(filed)?))).collect();
+    if learned.is_empty() {
+        return;
+    }
+    let mut known = KNOWN_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = known.get_or_insert_with(read_kinds);
+    let before = all.len();
+    for (key, kinds) in learned {
+        all.entry(key).or_insert(kinds);
+    }
+    if all.len() > before
+        && let Ok(json) = serde_json::to_vec(&*all)
+    {
+        let _ = crate::config::save(artist_kinds_file(), json);
+    }
 }
 
 /// What a played song says about the listener: its artist, or, for an upload named by
@@ -897,9 +930,12 @@ fn listened(may_ask: bool) -> [f32; 7] {
     // Titles that name a kind of music: of songs heard for a minute or more lately.
     let titles: Vec<String> = crate::stats::shared().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
     let filed: Vec<String> = crate::pool::scope(|s| {
-        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
+        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | "))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     });
+    note_heard(&artists, &filed);
+    // (Each artist's own name has a say beside their playlists'.)
+    let filed: Vec<String> = filed.into_iter().zip(&artists).map(|(lists, artist)| if lists.is_empty() { artist.to_lowercase() } else { format!("{lists} | {}", artist.to_lowercase()) }).collect();
     let mut weights = [0.0f32; 7];
     // Each artist has the say of how much they are listened to, however many playlists
     // they are in; and each song heard lately a quarter, when its title names a kind.
@@ -2399,6 +2435,26 @@ mod tests {
         assert!(asks_places(None, 100, true) && asks_places(Some(99), 100, true));
         assert!(!asks_places(Some(100), 100, true));
         assert!(!asks_places(None, 100, false) && !asks_places(Some(99), 100, false));
+    }
+
+    /// What the day's taste learns of each artist heard (the playlists they are filed in)
+    /// is kept in artist-kinds.json, where turning them down looks for it: it was asked
+    /// for and thrown away, so only a song playing ever filled that file. One with no
+    /// playlist listed teaches nothing, and one known already stays as it was.
+    #[test]
+    fn what_the_taste_learns_of_an_artist_is_remembered() {
+        let (quartet, nobody) = ("Kinds Test Quartet 835".to_owned(), "Kinds Test Nobody 835".to_owned());
+        note_heard(&[quartet.clone(), nobody.clone()], &["jazz essentials | bebop and swing".to_owned(), String::new()]);
+        let kinds = artist_families_known(&quartet).expect("remembered");
+        assert_eq!(kinds, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(artist_families_known(&nobody), None);
+        assert_eq!(read_kinds().get(&crate::lyrics::norm(&quartet)), Some(&kinds), "kept on disk");
+        note_heard(std::slice::from_ref(&quartet), &["hip hop | rap".to_owned()]);
+        assert_eq!(artist_families_known(&quartet), Some(kinds));
+        // (Read as `artist_families` reads them.)
+        assert_eq!(kinds_filed("soul classics | funk | jazz"), Some([2.0 / 3.0, 1.0 / 3.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(kinds_filed("best of 1999"), Some([0.0; 7]));
+        assert_eq!(kinds_filed(""), None);
     }
 
     /// Years of an imported Spotify export fill in the taste Dig and the radios go by
