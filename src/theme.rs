@@ -239,7 +239,7 @@ impl Palette {
     }
 
     /// Part way from `self` to `to`, every token alike.
-    fn lerp(&self, to: &Self, k: f32) -> Self {
+    pub(crate) fn lerp(&self, to: &Self, k: f32) -> Self {
         let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
         Self { bg: mix(self.bg, to.bg), base: mix(self.base, to.base), tile: mix(self.tile, to.tile), lit_tile: mix(self.lit_tile, to.lit_tile), border: mix(self.border, to.border), hover: mix(self.hover, to.hover), text: mix(self.text, to.text), dim: mix(self.dim, to.dim), accent: mix(self.accent, to.accent), accent2: mix(self.accent2, to.accent2) }
     }
@@ -1686,6 +1686,14 @@ pub fn tick(ctx: &egui::Context) {
 
 fn paint(ctx: &egui::Context, palette: Palette) {
     *PALETTE.write().unwrap() = palette;
+    style(ctx, palette);
+}
+
+/// The room a list that scrolls keeps for its scrollbar, beside what it lists.
+pub(crate) const SCROLL_GUTTER: f32 = 12.0;
+
+/// egui's own widgets and lists as `palette` has them (see `paint`).
+pub(crate) fn style(ctx: &egui::Context, palette: Palette) {
     // (Over the tile as it is filled without the visualiser, see `floor_tile_now`.)
     let v = visuals(Palette { tile: floor_tile_now(&palette), ..palette }, &grounds_now(&palette));
     ctx.set_visuals(v);
@@ -1694,7 +1702,7 @@ fn paint(ctx: &egui::Context, palette: Palette) {
         // Words here are for clicking, not for selecting: left selectable, every
         // clickable title showed the text cursor instead of a hand.
         s.interaction.selectable_labels = false;
-        s.spacing.scroll.floating_allocated_width = 12.0;
+        s.spacing.scroll.floating_allocated_width = SCROLL_GUTTER;
         // Lists sit on see-through tiles over a picture, so there is no single colour
         // for their ends to fade into; a fade would show as a band.
         s.spacing.scroll.fade.strength = 0.0;

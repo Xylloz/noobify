@@ -96,12 +96,40 @@ pub(crate) fn eq_named(on: bool, gains: &[f32; 10]) -> &'static str {
 /// One setting: its name and a few words about it on the left, its control on the
 /// right. Controls are laid out from the right edge, so the last one added is leftmost.
 pub(crate) fn row(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, false, name, None, about, control);
+    line(ui, false, name, None, about, None, control);
 }
 
 /// The same for a control that needs more room: a row of choices.
 pub(crate) fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, true, name, None, about, control);
+    line(ui, true, name, None, about, None, control);
+}
+
+/// The same for a row of chips, one for each of `names` (as `choice` draws them): how
+/// wide they will be is reckoned before they are drawn, so the row is beside its words
+/// or under them from the first frame it is drawn, with nothing remembered from the
+/// frame before (the Theme row was drawn once on one line, 100 points past its card).
+pub(crate) fn row_chips(ui: &mut Ui, name: &str, about: &str, names: &[&str], control: impl FnOnce(&mut Ui)) {
+    let known = chips_wide(ui, names);
+    line(ui, true, name, None, about, Some(known), control);
+}
+
+/// How wide `names`' chips come out side by side from a row's right edge, as `line`
+/// measures a control there: each chip, and the room after it.
+fn chips_wide(ui: &Ui, names: &[&str]) -> f32 {
+    names.iter().map(|n| control_chip_w(ui, n) + ui.spacing().item_spacing.x).sum()
+}
+
+/// The room between chips that wrap under a row's words, across and down.
+const CHIP_GAP: egui::Vec2 = vec2(6.0, 6.0);
+
+/// What a control's width was measured under: the scale and the fonts. Another, and
+/// the width is measured again, not trusted.
+fn measured_under(ui: &Ui) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let wide = |font: egui::FontId| ui.painter().layout_no_wrap("Mm 0".to_owned(), font, egui::Color32::PLACEHOLDER).size().x.to_bits();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (ui.pixels_per_point().to_bits(), wide(egui::FontId::monospace(12.0)), wide(egui::FontId::proportional(13.5))).hash(&mut h);
+    h.finish()
 }
 
 /// What a setting costs the computer, said beside its name. Only the ones that cost
@@ -120,7 +148,7 @@ enum Cost {
 
 /// A row of choices whose setting costs the computer something, with a tag saying how much.
 fn row_cost(ui: &mut Ui, name: &str, cost: Cost, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, true, name, Some(cost), about, control);
+    line(ui, true, name, Some(cost), about, None, control);
 }
 
 /// The tag beside a setting's name: a dot and a word or two in a soft pill, like the
@@ -167,25 +195,34 @@ fn name_line(ui: &mut Ui, name: &str, cost: Option<Cost>) {
 }
 
 /// Keep a description to two lines, three at most in a narrow window: say what it does
-/// and what it costs, not how it works.
-fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, control: impl FnOnce(&mut Ui)) {
+/// and what it costs, not how it works. (`known`: how wide the control is, where that
+/// is reckoned before it is drawn: see `row_chips`.)
+fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, known: Option<f32>, control: impl FnOnce(&mut Ui)) {
     let p = theme::pal();
     let carded = row_start(ui);
     let about = keep_last_words(about);
     let about = about.as_ref();
     // A row of choices with too little room beside its words goes under them, so
     // neither is cut off: in a narrow window, or when its choices (as wide as they
-    // were last drawn) would leave the words less than `WORDS_AT_LEAST`.
+    // are reckoned to be, or else as they were last drawn at this scale and in these
+    // fonts) would leave the words less than `WORDS_AT_LEAST`.
     let measured = egui::Id::NULL.with(("setting control width", name));
-    let control_was: f32 = ui.ctx().data(|d| d.get_temp(measured)).unwrap_or(0.0);
+    let under = measured_under(ui);
+    let control_was = known.unwrap_or_else(|| ui.ctx().data(|d| d.get_temp::<(f32, u64)>(measured)).filter(|(_, was)| *was == under).map_or(0.0, |(width, _)| width));
     if wide && stacks(ui.available_width(), control_was) {
-        ui.spacing_mut().item_spacing.y = 1.0;
+        // (The words a point apart, and only they: left on the card, the rows of
+        // chips under them and every row after were a point apart too.)
+        let apart = std::mem::replace(&mut ui.spacing_mut().item_spacing.y, 1.0);
         name_line(ui, name, cost);
         if !about.is_empty() {
             ui.label(RichText::new(about).size(11.5).color(p.dim));
         }
+        ui.spacing_mut().item_spacing.y = apart;
         ui.add_space(4.0);
-        ui.horizontal_wrapped(control);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = CHIP_GAP;
+            control(ui);
+        });
         ui.add_space(4.0);
         row_end(ui, carded);
         return;
@@ -197,10 +234,10 @@ fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, co
     ui.allocate_ui_with_layout(vec2(ui.available_width(), height), Layout::right_to_left(Align::Center), |ui| {
         ui.set_min_height(height);
         control(ui);
-        if wide {
+        if wide && known.is_none() {
             // How wide its choices came out, for the next frame to place them by.
             let width = started - ui.available_width();
-            ui.ctx().data_mut(|d| d.insert_temp(measured, width));
+            ui.ctx().data_mut(|d| d.insert_temp(measured, (width, under)));
             if stacks(started, width) {
                 ui.ctx().request_repaint();
             }
@@ -502,14 +539,47 @@ fn chips(ui: &mut Ui, all: &[(&str, bool)]) -> Option<usize> {
 
 /// `choice`, each chip with words of its own on hover.
 fn choice_tips(ui: &mut Ui, names: &[&str], now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
-    let rtl = ui.layout().prefer_right_to_left();
     let mut picked = None;
-    for i in 0..names.len() {
-        let at = if rtl { names.len() - 1 - i } else { i };
+    let mut one = |ui: &mut Ui, at: usize| {
         if chip_response(ui, names[at], at == now).on_hover_text(tip(at)).clicked() && at != now {
             picked = Some(at);
         }
+    };
+    if ui.layout().prefer_right_to_left() {
+        (0..names.len()).rev().for_each(|at| one(ui, at));
+        return picked;
     }
+    // Under the row's words: in rows as full as each other (the eleven themes six and
+    // five, not nine and the last two alone), each row's chips reckoned before they
+    // are drawn, so which row a chip is on depends on the room alone: not on the
+    // theme, nor on its letters' hinting (a point or two decided it before, and Nord
+    // and Skyline went from row to row as themes changed).
+    let widths: Vec<f32> = names.iter().map(|n| control_chip_w(ui, n)).collect();
+    let per = per_row(&widths, ui.spacing().item_spacing.x, ui.available_width());
+    let places: Vec<usize> = (0..names.len()).collect();
+    ui.vertical(|ui| {
+        for row in places.chunks(per) {
+            ui.horizontal(|ui| row.iter().for_each(|at| one(ui, *at)));
+        }
+    });
+    picked
+}
+
+/// How many chips go on a row for chips `widths` wide, `gap` apart, to fit `room` in
+/// the fewest rows, each as full as the others (the last may be short).
+fn per_row(widths: &[f32], gap: f32, room: f32) -> usize {
+    let fits = |per: &usize| widths.chunks(*per).all(|row| row.iter().sum::<f32>() + gap * (row.len() - 1) as f32 <= room);
+    (1..=widths.len()).map(|rows| widths.len().div_ceil(rows)).find(fits).unwrap_or(1)
+}
+
+/// The Theme row: a chip for each theme, in the pickers' order (`theme::LISTED`), the
+/// one at `now` lit. The place of the one clicked, if another.
+fn theme_row(ui: &mut Ui, hint: &str, now: usize) -> Option<usize> {
+    let names = theme::LISTED.map(|t| theme::theme(t).name);
+    // (The shortcut, and whose city Skyline's is, are said on hover.)
+    let tip = |at: usize| if names[at] == "Skyline" { concat!("Skyline's city is by catzz.work. ", keys::ctrl!("T"), " for the next theme.").to_owned() } else { concat!(keys::ctrl!("T"), " for the next theme.").to_owned() };
+    let mut picked = None;
+    row_chips(ui, entry(Row::Theme).title, hint, &names, |ui| picked = choice_tips(ui, &names, now, tip));
     picked
 }
 
@@ -538,6 +608,51 @@ fn rail_width(widest: f32) -> f32 {
 
 /// The gutter between the rail and the page, with a hairline down its middle.
 const GUTTER: f32 = 32.0;
+
+/// How wide the rail is: as its widest name, measured as it is drawn (lit, in bold).
+fn rail_wide(ui: &Ui) -> f32 {
+    let widest = Tab::ALL.iter().map(|t| ui.painter().layout_no_wrap(t.name().to_owned(), egui::FontId::new(13.0, theme::bold()), theme::pal().text).size().x).fold(0.0, f32::max);
+    rail_width(widest)
+}
+
+/// Where the page's parts go across the tile: whether it has its rail, the room the
+/// rail takes with its gutter, how wide the page's column is, and where the two start.
+#[derive(Clone, Copy)]
+struct Columns {
+    railed: bool,
+    rail: f32,
+    column: f32,
+    left: f32,
+}
+
+/// The page's parts across `rest`, the rail `rail_w` wide: in the middle of it, the
+/// column `WIDTH` wide at most, and never so wide that the page's scrollbar, when it
+/// has one, takes room from it (it left 10 points at its right for a bar 12 wide: the
+/// last chips of a row were cut as the bar came and went with the page's height).
+fn columns(rest: egui::Rect, rail_w: f32) -> Columns {
+    let railed = railed(rest.width());
+    let rail = if railed { rail_w + GUTTER } else { 0.0 };
+    let column = WIDTH.min(rest.width() - rail - 2.0 * theme::SCROLL_GUTTER).max(120.0);
+    let left = rest.left() + ((rest.width() - rail - column) / 2.0).max(0.0);
+    Columns { railed, rail, column, left }
+}
+
+/// The page under its name, from `y` down `rest`, scrolling in `area`: what `add`
+/// draws in its column (given where the page starts).
+fn page_scroll<R>(ui: &mut Ui, rest: egui::Rect, at: &Columns, y: f32, area: egui::ScrollArea, add: impl FnOnce(&mut Ui, f32) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let body = egui::Rect::from_min_max(pos2(at.left + at.rail, y), rest.max);
+    let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings page").max_rect(body));
+    area.show(&mut page, |ui| {
+        let top = ui.cursor().top();
+        ui.vertical(|ui| {
+            ui.set_width(at.column);
+            let r = add(ui, top);
+            ui.add_space(24.0);
+            r
+        })
+        .inner
+    })
+}
 
 /// One chapter on the left rail: a link to it, lit while it is the one being read.
 /// True when it was clicked.
@@ -891,6 +1006,9 @@ fn discord_from(chip: usize, browsing: bool) -> (bool, bool) {
 /// The wallpaper's chips: its video moving or not, and brightening on the beat or not.
 /// (Four, as the beat works on a still picture too: nothing that could be set is lost.)
 const WALLPAPER: [&str; 4] = ["Still", "Moving", "Still + beat", "Moving + beat"];
+
+/// The Theme colors row's three ways, as its chips name them.
+const COLOR_MODES: [&str; 3] = ["Theme's", "Accent", "Custom"];
 
 fn wallpaper_chip(moving: bool, beat: bool) -> usize {
     moving as usize + 2 * beat as usize
@@ -1510,13 +1628,9 @@ impl App {
         }
 
         let rest = ui.available_rect_before_wrap();
-        // The rail as wide as its widest name, measured as it is drawn (lit, in bold).
-        let widest = Tab::ALL.iter().map(|t| ui.painter().layout_no_wrap(t.name().to_owned(), egui::FontId::new(13.0, theme::bold()), p.text).size().x).fold(0.0, f32::max);
-        let rail_w = rail_width(widest);
-        let railed = railed(rest.width());
-        let rail = if railed { rail_w + GUTTER } else { 0.0 };
-        let column = WIDTH.min(rest.width() - rail - 20.0).max(120.0);
-        let left = rest.left() + ((rest.width() - rail - column) / 2.0).max(0.0);
+        let across = columns(rest, rail_wide(ui));
+        let Columns { railed, rail, column, left } = across;
+        let rail_w = rail - if railed { GUTTER } else { 0.0 };
         let right = left + rail + column;
 
         // The name and the search box: over the page, not scrolled with it, and held to
@@ -1581,16 +1695,7 @@ impl App {
         if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);
         }
-        let body = egui::Rect::from_min_max(pos2(left + rail, y), rest.max);
-        let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings page").max_rect(body));
-        let shown = area.show(&mut page, |ui| {
-            let top = ui.cursor().top();
-            ui.vertical(|ui| {
-                ui.set_width(column);
-                self.settings_body(ui, &ctx, &cfg, filter, top);
-                ui.add_space(24.0);
-            });
-        });
+        let shown = page_scroll(ui, rest, &across, y, area, |ui, top| self.settings_body(ui, &ctx, &cfg, filter, top));
         // The rail lights the chapter being read, or the one jumped to while the page
         // goes there.
         if !filter.searching {
@@ -1879,18 +1984,12 @@ impl App {
     /// The theme, the wallpaper behind it, the font and the size.
     fn look_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
         if f.shows(Row::Theme) {
-            let mut theme_picked = None;
             // Clear's glass needs Windows 11; elsewhere the hint says what it shows instead.
             let hint = match theme::LISTED.into_iter().find_map(theme::unavailable) {
                 Some(why) => format!("Desktop follows your wallpaper. {why}"),
                 None => entry(Row::Theme).about.to_owned(),
             };
-            let names = theme::LISTED.map(|t| theme::theme(t).name);
-            let now = theme::LISTED.iter().position(|t| *t == cfg.theme).unwrap_or(0);
-            // (The shortcut, and whose city Skyline's is, are said on hover.)
-            let tip = |at: usize| if names[at] == "Skyline" { concat!("Skyline's city is by catzz.work. ", keys::ctrl!("T"), " for the next theme.").to_owned() } else { concat!(keys::ctrl!("T"), " for the next theme.").to_owned() };
-            row_wide(ui, entry(Row::Theme).title, &hint, |ui| theme_picked = choice_tips(ui, &names, now, tip));
-            if let Some(at) = theme_picked {
+            if let Some(at) = theme_row(ui, &hint, theme::LISTED.iter().position(|t| *t == cfg.theme).unwrap_or(0)) {
                 self.set_theme(ctx, theme::LISTED[at]);
             }
         }
@@ -1902,7 +2001,7 @@ impl App {
             let e = entry(Row::Wallpaper);
             let mut pick = None;
             ui.indent("wallpaper", |ui| {
-                row_wide(ui, e.title, e.about, |ui| pick = choice(ui, &WALLPAPER, wallpaper_chip(cfg.moving_wallpaper, cfg.wallpaper_beat)));
+                row_chips(ui, e.title, e.about, &WALLPAPER, |ui| pick = choice(ui, &WALLPAPER, wallpaper_chip(cfg.moving_wallpaper, cfg.wallpaper_beat)));
             });
             if let Some(chip) = pick {
                 let (moving, beat) = wallpaper_from(chip);
@@ -1912,7 +2011,7 @@ impl App {
             }
         }
         if f.shows(Row::Font) {
-            row_wide(ui, entry(Row::Font).title, "", |ui| {
+            row_chips(ui, entry(Row::Font).title, "", &font_names(cfg!(windows)), |ui| {
                 if let Some(font) = choice(ui, &font_names(cfg!(windows)), cfg.font.min(3) as usize) {
                     config::update(|c| c.font = font as u8);
                     theme::install_fonts(ctx);
@@ -1922,7 +2021,7 @@ impl App {
         // Applied at once: this page is its own preview.
         if f.shows(Row::Size) {
             let e = entry(Row::Size);
-            row_wide(ui, e.title, e.about, |ui| {
+            row_chips(ui, e.title, e.about, &crate::scale::NAMES, |ui| {
                 if let Some(size) = choice(ui, &crate::scale::NAMES, crate::scale::size() as usize) {
                     crate::scale::set(ctx, size as u8);
                 }
@@ -1945,7 +2044,7 @@ impl App {
             ColorMode::Custom => "Your colors over this theme. Changing themes starts again from the new one.",
         };
         let mut mode = None;
-        row_wide(ui, e.title, about, |ui| mode = choice(ui, &["Theme's", "Accent", "Custom"], was.mode as usize));
+        row_chips(ui, e.title, about, &COLOR_MODES, |ui| mode = choice(ui, &["Theme's", "Accent", "Custom"], was.mode as usize));
         if let Some(mode) = mode {
             now.mode = ColorMode::ALL[mode];
         }
@@ -1953,7 +2052,7 @@ impl App {
         match was.mode {
             ColorMode::Theme => {}
             ColorMode::Accent => accent_swatches(ui, &mut now),
-            ColorMode::Custom => pasted = self.custom_tray(ui, cfg.theme, &mut now),
+            ColorMode::Custom => pasted = Self::custom_tray(ui, cfg.theme, &mut now, &mut self.settings.theme_code, &mut self.toast),
         }
         // A theme code pasted: its theme and its colours, whole.
         if let Some((theme, colors)) = pasted {
@@ -1979,7 +2078,7 @@ impl App {
     /// Custom's tray, inside the card: the seven colours, how solid the tiles are,
     /// the glow behind them, a theme code to copy or paste, and the way back to the
     /// theme's own. A theme code pasted is given back (its theme and its colours).
-    fn custom_tray(&mut self, ui: &mut Ui, theme_now: u8, o: &mut theme::ThemeOverrides) -> Option<(u8, theme::ThemeOverrides)> {
+    fn custom_tray(ui: &mut Ui, theme_now: u8, o: &mut theme::ThemeOverrides, code: &mut String, toast: &mut Option<(std::time::Instant, String)>) -> Option<(u8, theme::ThemeOverrides)> {
         use theme::Slot;
         let p = theme::pal();
         // (Each colour as picked, or the theme's own where none is.)
@@ -2036,21 +2135,21 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 if chip_response(ui, "Copy theme code", false).on_hover_text("This look as a line of text, to keep or to pass on.").clicked() {
                     ui.ctx().copy_text(o.code(theme_now));
-                    self.toast = Some((std::time::Instant::now(), "Theme code copied".into()));
+                    *toast = Some((std::time::Instant::now(), "Theme code copied".into()));
                 }
                 // Pasted into its own box (Ctrl+V), and read as soon as it is whole.
-                let resp = ui.add(text_box(&mut self.settings.theme_code, 176.0, CONTROL_HEIGHT).hint_text("Paste a theme code").char_limit(200));
+                let resp = ui.add(text_box(code, 176.0, CONTROL_HEIGHT).hint_text("Paste a theme code").char_limit(200));
                 focus_ring(ui, &resp);
-                let typed = self.settings.theme_code.trim().to_owned();
+                let typed = code.trim().to_owned();
                 if !typed.is_empty() && (resp.changed() || resp.lost_focus()) {
                     match theme::ThemeOverrides::from_code(&typed) {
                         Ok(read) => {
                             pasted = Some(read);
-                            self.settings.theme_code.clear();
-                            self.toast = Some((std::time::Instant::now(), "Theme code applied".into()));
+                            code.clear();
+                            *toast = Some((std::time::Instant::now(), "Theme code applied".into()));
                         }
                         // (Said once it is left or is long enough to have been one: not at every key.)
-                        Err(why) if resp.lost_focus() || typed.len() >= 24 => self.toast = Some((std::time::Instant::now(), why.into())),
+                        Err(why) if resp.lost_focus() || typed.len() >= 24 => *toast = Some((std::time::Instant::now(), why.into())),
                         Err(_) => {}
                     }
                 }
@@ -2092,7 +2191,7 @@ impl App {
             let look = self.viz_style != OFF;
             let about = if look { entry(Row::VizAcross).about } else { "Pick a look above to draw it behind every page too." };
             let mut flip = false;
-            line(ui, false, entry(Row::VizAcross).title, Some(Cost::Low), about, |ui| {
+            line(ui, false, entry(Row::VizAcross).title, Some(Cost::Low), about, None, |ui| {
                 ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));
             });
             if flip {
@@ -2985,7 +3084,7 @@ impl App {
         if f.shows(Row::VizUnfocused) {
             let e = entry(Row::VizUnfocused);
             let mut flip = false;
-            line(ui, false, e.title, Some(Cost::Small), e.about, |ui| flip = switch(ui, self.calm));
+            line(ui, false, e.title, Some(Cost::Small), e.about, None, |ui| flip = switch(ui, self.calm));
             if flip {
                 self.calm = !self.calm;
                 let on = self.calm;
@@ -4081,6 +4180,242 @@ mod tests {
         // (The profile card is one row for both: a search for either shows it.)
         for query in ["avatar", "pfp", "nickname"] {
             assert!(Filter::new(query, &all()).any(&[Row::Name, Row::Picture]), "{query}");
+        }
+    }
+
+    // ---- The look's card: its chips, in every theme, colour mode, window and scale ----
+
+    /// A chip (or a box as tall) as drawn: what it says, where, and its clip.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Pill {
+        says: String,
+        rect: egui::Rect,
+        clip: egui::Rect,
+    }
+
+    /// One frame of the look's card on its page, as `settings_ui` lays the page out
+    /// (`columns`, `page_scroll`), the tile `rest`: the theme at `now` lit, the Theme
+    /// colors row on `mode`. Its chips, and the room inside the card they are held to.
+    fn look_frame(ctx: &egui::Context, screen: egui::Vec2, rest: egui::Rect, time: f64, now: usize, mode: usize) -> (Vec<Pill>, egui::Rangef) {
+        use crate::stats_card::probe;
+        let mut inside = egui::Rangef::NOTHING;
+        let (mut code, mut toast) = (String::new(), None);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), time: Some(time), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let across = columns(rest, rail_wide(ui));
+            let area = egui::ScrollArea::vertical().id_salt("look test").auto_shrink([false, false]);
+            page_scroll(ui, rest, &across, rest.top() + 56.0, area, |ui, _| {
+                card(ui, |ui| {
+                    inside = ui.max_rect().x_range();
+                    theme_row(ui, entry(Row::Theme).about, now);
+                    row_chips(ui, entry(Row::ThemeColors).title, entry(Row::ThemeColors).about, &COLOR_MODES, |ui| {
+                        choice(ui, &COLOR_MODES, mode);
+                    });
+                    let mut colors = theme::ThemeOverrides::none(theme::ColorMode::ALL[mode]);
+                    match mode {
+                        1 => accent_swatches(ui, &mut colors),
+                        2 => {
+                            App::custom_tray(ui, theme::LISTED[now], &mut colors, &mut code, &mut toast);
+                        }
+                        _ => {}
+                    }
+                    ui.indent("wallpaper", |ui| {
+                        row_chips(ui, entry(Row::Wallpaper).title, entry(Row::Wallpaper).about, &WALLPAPER, |ui| {
+                            choice(ui, &WALLPAPER, 0);
+                        });
+                    });
+                    row_chips(ui, entry(Row::Font).title, "", &font_names(true), |ui| {
+                        choice(ui, &font_names(true), 0);
+                    });
+                    row_chips(ui, entry(Row::Size).title, entry(Row::Size).about, &crate::scale::NAMES, |ui| {
+                        choice(ui, &crate::scale::NAMES, 0);
+                    });
+                });
+            });
+        });
+        out.textures_delta.clear();
+        let texts = probe::texts(&out.shapes);
+        let pills = probe::leaves(&out.shapes)
+            .into_iter()
+            .filter_map(|(s, clip)| match s {
+                egui::Shape::Rect(r) if r.corner_radius == egui::CornerRadius::same(CONTROL_RADIUS) && (r.rect.height() - CONTROL_HEIGHT).abs() <= 0.6 => {
+                    let says = texts.iter().find(|t| r.rect.contains(t.rect.center())).map(|t| t.text.clone()).unwrap_or_default();
+                    Some(Pill { says, rect: r.rect, clip })
+                }
+                _ => None,
+            })
+            .collect();
+        (pills, inside)
+    }
+
+    /// The colours of the theme saved as `n`: its own, or for one that takes them from
+    /// a picture, Dark's (what is laid out depends on no colour but light or dark).
+    fn palette_of(n: u8) -> theme::Palette {
+        theme::theme(n).palette.unwrap_or_else(|| theme::theme(1).palette.unwrap())
+    }
+
+    /// Every window the look's card is held to: its size in pixels, its scale, and the
+    /// tile the page is in (the whole window, or what a library beside it leaves).
+    fn look_windows() -> Vec<(String, f32, egui::Vec2, egui::Rect)> {
+        let mut all = Vec::new();
+        for (w, h) in [(860.0, 600.0), (1024.0, 680.0), (1280.0, 800.0), (1920.0, 1080.0)] {
+            for px in [1.0, 1.5] {
+                let screen = vec2(w / px, h / px);
+                for beside in [0.0, 264.0] {
+                    let rest = egui::Rect::from_min_max(pos2(8.0 + beside, 44.0), pos2(screen.x - 8.0, screen.y - 8.0));
+                    if rest.width() >= 280.0 {
+                        all.push((format!("{w}x{h} at {px}x, {beside} beside"), px, screen, rest));
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    /// What goes wrong with the look's card's chips across every theme (settled, with
+    /// its letters hinted and not, and half-way through its fade), colour mode, window
+    /// and scale, `fonts` in or egui's own: from the first frame drawn.
+    fn look_faults(fonts: bool) -> Vec<String> {
+        let mut faults = Vec::new();
+        for (what, px, screen, rest) in look_windows() {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(px);
+            if fonts {
+                theme::install_fonts(&ctx);
+            }
+            let mut time = 0.0;
+            // The Theme row's chips as first drawn, and every other chip's sides by mode.
+            let mut theme_was: Option<Vec<Pill>> = None;
+            let mut sides_was: std::collections::HashMap<(usize, String), (f32, f32)> = Default::default();
+            let mut frames = 0;
+            for mode in 0..3 {
+                for (now, n) in theme::LISTED.into_iter().enumerate() {
+                    let before = palette_of(theme::LISTED[(now + theme::LISTED.len() - 1) % theme::LISTED.len()]);
+                    let looks = [(palette_of(n), None), (palette_of(n), Some(palette_of(n).light())), (before.lerp(&palette_of(n), 0.5), None)];
+                    for (palette, hinted) in looks {
+                        theme::style(&ctx, palette);
+                        if let Some(hinted) = hinted {
+                            ctx.all_styles_mut(|s| s.visuals.text_options.font_hinting = hinted);
+                        }
+                        for _ in 0..2 {
+                            let (pills, inside) = look_frame(&ctx, screen, rest, time, now, mode);
+                            time += 0.25;
+                            let at = format!("{what}, {} mode {mode}, frame {frames}", theme::theme(n).name);
+                            frames += 1;
+                            let names = theme::LISTED.map(|t| theme::theme(t).name);
+                            let of_theme: Vec<Pill> = pills.iter().filter(|p| names.contains(&p.says.as_str())).cloned().collect();
+                            if of_theme.len() != names.len() {
+                                faults.push(format!("{at}: {} theme chips", of_theme.len()));
+                            }
+                            // None past the card's inside, or cut by what it scrolls in.
+                            for p in &pills {
+                                if p.rect.right() > inside.max + 0.5 || p.rect.left() < inside.min - 0.5 {
+                                    faults.push(format!("{at}: {:?} {:?} is outside the card's {inside:?}", p.says, p.rect.x_range()));
+                                }
+                                if p.rect.right() > p.clip.right() + 0.5 {
+                                    faults.push(format!("{at}: {:?} ends at {}, cut at {}", p.says, p.rect.right(), p.clip.right()));
+                                }
+                            }
+                            // Rows of chips one under another: 5.5 points apart at least.
+                            for a in &pills {
+                                for b in &pills {
+                                    let gap = b.rect.top() - a.rect.bottom();
+                                    if b.rect.top() > a.rect.top() + 1.0 && gap < 5.5 && gap > -CONTROL_HEIGHT && a.rect.x_range().intersects(b.rect.x_range()) {
+                                        faults.push(format!("{at}: {:?} is {gap} under {:?}", b.says, a.says));
+                                    }
+                                }
+                            }
+                            // The Theme row's rows are as full as each other, one chip apart at most.
+                            let mut rows: Vec<(f32, usize)> = Vec::new();
+                            for p in &of_theme {
+                                match rows.iter_mut().find(|(top, _)| (*top - p.rect.top()).abs() <= 1.0) {
+                                    Some(row) => row.1 += 1,
+                                    None => rows.push((p.rect.top(), 1)),
+                                }
+                            }
+                            let (most, least) = (rows.iter().map(|r| r.1).max().unwrap_or(0), rows.iter().map(|r| r.1).min().unwrap_or(0));
+                            if most - least > 1 {
+                                faults.push(format!("{at}: the Theme row's rows hold {:?}", rows.iter().map(|r| r.1).collect::<Vec<_>>()));
+                            }
+                            // Nothing moves as the theme or the colour mode changes: the
+                            // Theme row not at all, the chips under it not sideways.
+                            match &theme_was {
+                                None => theme_was = Some(of_theme.clone()),
+                                Some(was) => {
+                                    for (a, b) in was.iter().zip(&of_theme) {
+                                        if a.rect != b.rect || a.says != b.says {
+                                            faults.push(format!("{at}: {:?} moved from {:?} to {:?}", a.says, a.rect, b.rect));
+                                        }
+                                    }
+                                }
+                            }
+                            // (Those in sight: one scrolled out of it isn't drawn.)
+                            for p in pills.iter().filter(|p| !p.says.is_empty() && !names.contains(&p.says.as_str())) {
+                                let sides = (p.rect.left(), p.rect.right());
+                                let was = *sides_was.entry((mode, p.says.clone())).or_insert(sides);
+                                if was != sides {
+                                    faults.push(format!("{at}: {:?} moved sideways from {was:?} to {sides:?}", p.says));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        faults
+    }
+
+    /// The look's card's chips are whole and still: none past the card's right edge or
+    /// cut by the page's scrollbar (Nord and Skyline were), from the first frame drawn
+    /// (the Theme row was drawn once on one line, 100 points past the card); their rows
+    /// apart as its chips are (they were a point apart); the Theme row's rows as full
+    /// as each other; and no chip moving as the theme, its fade, its letters' hinting
+    /// or the colour mode changes.
+    #[test]
+    fn the_looks_chips_are_whole_and_still_in_every_theme_colour_mode_window_and_scale() {
+        for fonts in [true, false] {
+            let faults = look_faults(fonts);
+            assert!(faults.is_empty(), "fonts {fonts}: {} faults, the first of them:\n{}", faults.len(), faults.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
+        }
+    }
+
+    /// A row of chips is placed by how wide its chips will be, before they are drawn:
+    /// beside its words or under them from the first frame, with nothing remembered
+    /// from the frame before (so nothing to go stale as the font or the scale changes).
+    #[test]
+    fn a_row_of_chips_is_placed_from_its_first_frame() {
+        for (width, names, under) in [(648.0, &["One", "Two", "Three"][..], false), (648.0, &["A long choice", "Another long choice", "A third long choice", "And a fourth one"][..], true), (500.0, &["One", "Two"][..], true)] {
+            for px in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(px);
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    let (mut words, mut chips) = (egui::Rect::NOTHING, Vec::new());
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 400.0))), ..Default::default() }, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(width);
+                            let from = ui.cursor().top();
+                            row_chips(ui, "A setting", "What it does, in a few words.", names, |ui| {
+                                // (As `choice` orders them: backwards from the right edge.)
+                                let (beside, room) = (ui.layout().prefer_right_to_left(), ui.available_width());
+                                let order: Vec<&str> = if beside { names.iter().rev().copied().collect() } else { names.to_vec() };
+                                chips = order.into_iter().map(|n| chip_response(ui, n, false).rect).collect();
+                                // (Beside its words, it takes the room it was reckoned to.)
+                                assert!(!beside || (room - ui.available_width() - chips_wide(ui, names)).abs() <= 0.5, "{names:?}: {} reckoned, {} taken", chips_wide(ui, names), room - ui.available_width());
+                            });
+                            words = egui::Rect::from_min_max(pos2(0.0, from), pos2(width, from + 30.0));
+                        });
+                    });
+                    out.textures_delta.clear();
+                    seen.push((words, chips));
+                }
+                let what = format!("{names:?} in {width} at {px}x");
+                for (frame, (words, chips)) in seen.iter().enumerate() {
+                    assert_eq!(chips.iter().all(|c| c.top() >= words.bottom() - 2.0), under, "{what}, frame {frame}: {chips:?}");
+                    assert!(chips.iter().all(|c| c.left() >= -0.5 && c.right() <= width + 0.5), "{what}, frame {frame}: {chips:?}");
+                    assert_eq!(*chips, seen[0].1, "{what}: moved at frame {frame}");
+                }
+            }
         }
     }
 }
