@@ -1608,16 +1608,112 @@ fn fact(ui: &Ui, rect: Rect, label: &str, value: &str) {
     font_in(ui, Rect::from_min_max(pos2(rect.left(), rect.top() + 17.0), rect.max), value, FontId::new(16.0, theme::bold()), p.text);
 }
 
+/// What the page's rows need to draw a song's heart, ⋯ and menu (`views::song_chrome`:
+/// the same as anywhere a song is listed) and an artist's or an album's short one, and
+/// what was picked from them.
+struct Rows<'a> {
+    liked: &'a dyn Fn(&str) -> bool,
+    playlists: &'a [crate::Card],
+    /// What was picked for a song.
+    picked: Option<crate::views::Picked>,
+    /// A page picked from an artist's or an album's menu.
+    go: Option<Todo>,
+    /// How many lists were drawn before this one: tells one list's rows from another's.
+    list: u32,
+}
+
+/// What a ranking's rows are, which says what each one's menu has.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ranked {
+    Songs,
+    Artists,
+    Albums,
+}
+
+/// The room a song's heart and ⋯ take at the end of its row.
+const CHROME: f32 = 60.0;
+
+/// Where a row's ⋯ and, before it, its heart are: at its right end.
+fn chrome_spots(row: Rect) -> [Rect; 2] {
+    let spot = |back: f32| Rect::from_center_size(pos2(row.right() - back, row.center().y), vec2(28.0, 28.0));
+    [spot(20.0), spot(48.0)]
+}
+
+/// Whether a listen has a song's heart, ⋯ and menu: not one imported without a link to
+/// its song, which nothing can be done with (see `playable`).
+fn has_chrome(play: &Play) -> bool {
+    !play.uri.starts_with("import:")
+}
+
+/// The lines of an artist's or an album's menu on this page, and where each goes. (By
+/// name: the listens know no page's id, see `App::stats_find`.)
+fn thing_lines(of: Ranked, item: &Top) -> Vec<(crate::songs::SongAction, Todo)> {
+    use crate::songs::SongAction as A;
+    match of {
+        Ranked::Songs => Vec::new(),
+        Ranked::Artists => vec![(A::GoToArtist, artist_todo(item))],
+        Ranked::Albums => {
+            let mut lines = vec![(A::GoToAlbum, album_todo(item))];
+            if !item.sub.is_empty() {
+                lines.push((A::GoToArtist, Todo::Artist(item.sub.clone())));
+            }
+            lines
+        }
+    }
+}
+
+impl Rows<'_> {
+    /// The next list's number (see `list`).
+    fn next(&mut self) -> u32 {
+        self.list += 1;
+        self.list
+    }
+
+    /// A listen's heart and ⋯ at the end of its `row`, and its menu on a right-click.
+    fn song(&mut self, ui: &Ui, play: &Play, id: (u32, usize), resp: &egui::Response) {
+        if !has_chrome(play) {
+            return;
+        }
+        let t = play.track();
+        let [more, heart] = chrome_spots(resp.rect);
+        let at = crate::views::Chrome { on: Some(resp), heart: Some(heart), more: Some(more), always: false };
+        if let Some(picked) = crate::views::song_chrome(ui, &crate::entity_menu::Site::on(crate::entity_menu::Surface::Stats), &t, (self.liked)(&t.uri), self.playlists, id, at) {
+            self.picked = Some(picked);
+        }
+    }
+
+    /// An artist's or an album's short menu, on a right-click and on its ⋯ at `more`
+    /// (there while the pointer is on it).
+    fn thing(&mut self, ui: &Ui, of: Ranked, item: &Top, id: (u32, usize), resp: &egui::Response, more: Rect) {
+        let lines = thing_lines(of, item);
+        let menu = |ui: &mut Ui, go: &mut Option<Todo>| {
+            for (a, todo) in thing_lines(of, item) {
+                if crate::songs::item(ui, a).clicked() {
+                    *go = Some(todo);
+                    ui.close();
+                }
+            }
+        };
+        if lines.is_empty() {
+            return;
+        }
+        let hot = ui.rect_contains_pointer(resp.rect) || resp.context_menu_opened();
+        crate::songs::more_of(ui, more, id, hot, "More", |ui| menu(ui, &mut self.go));
+        crate::entity_menu::context(resp, |ui| menu(ui, &mut self.go));
+    }
+}
+
 /// Covers in rows, each with its place, a name and a line under it; as many to a row
 /// as fit, and only one row unless `all`. Gives the one that was clicked.
-fn tiles(ui: &mut Ui, items: &[Top], round: bool, all: bool) -> Option<usize> {
+fn tiles(ui: &mut Ui, items: &[Top], round: bool, all: bool, rows: &mut Rows) -> Option<usize> {
     let p = theme::pal();
+    let (list, of) = (rows.next(), if round { Ranked::Artists } else { Ranked::Albums });
     let (width, gap) = (ui.available_width(), 14.0);
     let per = (((width + gap) / (124.0 + gap)).floor() as usize).max(2);
     let side = ((width - gap * (per - 1) as f32) / per as f32).floor();
     let shown = items.len().min(if all { 48 } else { per });
-    let (tall, rows) = (side + 44.0, shown.div_ceil(per));
-    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * tall + (rows.max(1) - 1) as f32 * gap), Sense::hover());
+    let (tall, deep) = (side + 44.0, shown.div_ceil(per));
+    let (area, _) = ui.allocate_exact_size(vec2(width, deep as f32 * tall + (deep.max(1) - 1) as f32 * gap), Sense::hover());
     let mut clicked = None;
     for (i, item) in items.iter().take(shown).enumerate() {
         let at = area.min + vec2((i % per) as f32 * (side + gap), (i / per) as f32 * (tall + gap));
@@ -1637,7 +1733,13 @@ fn tiles(ui: &mut Ui, items: &[Top], round: bool, all: bool) -> Option<usize> {
         text_in(ui, words.with_max_y(words.top() + 18.0), &item.name, 13.0, p.text);
         let under = if item.sub.is_empty() { count(item.plays, "play") } else { item.sub.clone() };
         text_in(ui, words.with_min_y(words.top() + 19.0), &under, 11.5, p.dim);
-        resp.clone().on_hover_text(format!("{} · {}", count(item.plays, "play"), length(item.ms)));
+        let resp = resp.on_hover_text(format!("{} · {}", count(item.plays, "play"), length(item.ms)));
+        // Its ⋯, on a disc at the cover's other corner.
+        let corner = Rect::from_center_size(pos2(art.right() - inset, art.top() + inset), vec2(24.0, 24.0));
+        if ui.rect_contains_pointer(cell) || crate::songs::more_open(ui, (list, i)) {
+            ui.painter().circle_filled(corner.center(), 12.0, p.bg.gamma_multiply(0.92));
+        }
+        rows.thing(ui, of, item, (list, i), &resp, corner);
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -1648,9 +1750,10 @@ fn tiles(ui: &mut Ui, items: &[Top], round: bool, all: bool) -> Option<usize> {
 /// Ranked rows, `first` being the place of the first one. Each row's tint is as wide
 /// as its share of `most`: of time listened when `by_time`, else of the ranking's
 /// score. `round` is for artists. Gives the place (from 0) clicked.
-fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: bool, round: bool) -> Option<usize> {
+fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: bool, round: bool, rows: &mut Rows) -> Option<usize> {
     let p = theme::pal();
     let mut clicked = None;
+    let list = rows.next();
     for (i, item) in items.iter().enumerate() {
         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
         if !ui.is_rect_visible(row) {
@@ -1665,7 +1768,9 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
         let art = Rect::from_min_size(pos2(inner.left() + 26.0, inner.top()), vec2(inner.height(), inner.height()));
         cover(ui, art, item.art.as_deref(), if round { inner.height() / 2.0 } else { 5.0 }, &item.name, if round { Kind::Artist } else { Kind::Album });
         let room = if row.width() > 330.0 { 150.0 } else { 0.0 };
-        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - room, inner.bottom()));
+        // (A song's heart and ⋯, or an artist's ⋯, end the row: see `Rows`.)
+        let chrome = if round { CHROME / 2.0 } else { CHROME };
+        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - room - chrome, inner.bottom()));
         if item.sub.is_empty() {
             text_in(ui, words.shrink2(vec2(0.0, 9.0)), &item.name, 13.5, p.text);
         } else {
@@ -1673,9 +1778,15 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
             text_in(ui, words.with_min_y(inner.center().y), &item.sub, 11.5, p.dim);
         }
         if room > 0.0 {
-            ui.painter().text(inner.right_center(), Align2::RIGHT_CENTER, format!("{} · {}", count(item.plays, "play"), length(item.ms)), FontId::monospace(11.5), p.dim);
+            ui.painter().text(inner.right_center() - vec2(chrome, 0.0), Align2::RIGHT_CENTER, format!("{} · {}", count(item.plays, "play"), length(item.ms)), FontId::monospace(11.5), p.dim);
         }
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        if round {
+            rows.thing(ui, Ranked::Artists, item, (list, i), &resp, chrome_spots(row)[0]);
+        } else {
+            rows.song(ui, &item.sample, (list, i), &resp);
+        }
+        if resp.clicked() {
             clicked = Some(first + i - 1);
         }
     }
@@ -1683,25 +1794,26 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
 }
 
 /// Ranked rows in two columns when there is room for them.
-fn ranked(ui: &mut Ui, items: &[Top], by_time: bool, round: bool) -> Option<usize> {
+fn ranked(ui: &mut Ui, items: &[Top], by_time: bool, round: bool, rows: &mut Rows) -> Option<usize> {
     let most = items.iter().map(|t| if by_time { t.ms as f32 } else { t.score }).fold(0.0, f32::max);
     if ui.available_width() >= 720.0 && items.len() > 1 {
         let half = items.len().div_ceil(2);
         let mut clicked = None;
         ui.columns(2, |cols| {
-            clicked = ranked_rows(&mut cols[0], &items[..half], 1, most, by_time, round);
-            clicked = clicked.or(ranked_rows(&mut cols[1], &items[half..], half + 1, most, by_time, round));
+            clicked = ranked_rows(&mut cols[0], &items[..half], 1, most, by_time, round, rows);
+            clicked = clicked.or(ranked_rows(&mut cols[1], &items[half..], half + 1, most, by_time, round, rows));
         });
         clicked
     } else {
-        ranked_rows(ui, items, 1, most, by_time, round)
+        ranked_rows(ui, items, 1, most, by_time, round, rows)
     }
 }
 
 /// Listens one to a row: when, the cover, the song, how long it was heard for. With
 /// `dated` the day is named too. Gives the row clicked.
-fn listen_rows(ui: &mut Ui, heard: &[&Play], today: i64, dated: bool) -> Option<usize> {
+fn listen_rows(ui: &mut Ui, heard: &[&Play], today: i64, dated: bool, rows: &mut Rows) -> Option<usize> {
     let p = theme::pal();
+    let list = rows.next();
     let gutter = if dated { 132.0 } else if twelve_hour() { 66.0 } else { 50.0 };
     let mut clicked = None;
     for (i, play) in heard.iter().enumerate() {
@@ -1718,11 +1830,13 @@ fn listen_rows(ui: &mut Ui, heard: &[&Play], today: i64, dated: bool) -> Option<
         ui.painter().text(inner.left_center(), Align2::LEFT_CENTER, when, FontId::monospace(11.5), p.dim);
         let art = Rect::from_min_size(pos2(inner.left() + gutter, inner.top()), vec2(inner.height(), inner.height()));
         cover(ui, art, play.art.as_deref(), 4.0, &play.name, Kind::Album);
-        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - 64.0, inner.bottom()));
+        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - 64.0 - CHROME, inner.bottom()));
         text_in(ui, words.with_max_y(inner.center().y), &play.name, 13.0, p.text);
         text_in(ui, words.with_min_y(inner.center().y), &play.artist, 11.5, p.dim);
-        ui.painter().text(inner.right_center(), Align2::RIGHT_CENTER, length(play.ms as u64), FontId::monospace(11.5), p.dim);
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        ui.painter().text(inner.right_center() - vec2(CHROME, 0.0), Align2::RIGHT_CENTER, length(play.ms as u64), FontId::monospace(11.5), p.dim);
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        rows.song(ui, play, (list, i), &resp);
+        if resp.clicked() {
             clicked = Some(i);
         }
     }
@@ -2235,6 +2349,8 @@ impl App {
         };
         let (open_day, more, opened, jump) = (self.stats_day, self.stats_more, self.stats_open, self.stats_jump);
         let (mut todo, mut pick, mut flip, mut import) = (None, None, None, None);
+        let liked = |uri: &str| self.is_liked(uri);
+        let mut rows = Rows { liked: &liked, playlists: &self.playlists, picked: None, go: None, list: 0 };
         // Every calendar year there is listening from, the newest first.
         let years: Vec<u16> = match (all.first(), all.last()) {
             (Some(a), Some(b)) => (civil(day_of(a.at)).0..=civil(day_of(b.at)).0).rev().take(8).map(|y| y as u16).collect(),
@@ -2373,7 +2489,7 @@ impl App {
                             1 => {
                                 let heard: Vec<&Play> = all.iter().rev().filter(|p| (s.from..=s.to).contains(&day_of(p.at))).take(300).collect();
                                 card(ui, 6, |ui| {
-                                    if let Some(i) = listen_rows(ui, &heard, today, true) {
+                                    if let Some(i) = listen_rows(ui, &heard, today, true, &mut rows) {
                                         todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
                                     }
                                 });
@@ -2382,12 +2498,12 @@ impl App {
                                 }
                             }
                             2 => {
-                                if let Some(i) = ranked(ui, &s.tracks, false, false) {
+                                if let Some(i) = ranked(ui, &s.tracks, false, false, &mut rows) {
                                     todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
                                 }
                             }
                             3 => {
-                                if let Some(i) = ranked(ui, &s.artists, false, true) {
+                                if let Some(i) = ranked(ui, &s.artists, false, true, &mut rows) {
                                     todo = Some(artist_todo(&s.artists[i]));
                                 }
                             }
@@ -2413,7 +2529,7 @@ impl App {
                         }
                         card(ui, 6, |ui| {
                             let shown = &heard[..heard.len().min(200)];
-                            if let Some(i) = listen_rows(ui, shown, today, false) {
+                            if let Some(i) = listen_rows(ui, shown, today, false, &mut rows) {
                                 todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
                             }
                         });
@@ -2426,7 +2542,7 @@ impl App {
                         if title(ui, "Top artists", see(1, s.artists.len() > per)) {
                             flip = Some(1);
                         }
-                        if let Some(i) = tiles(ui, &s.artists, true, more & 1 != 0) {
+                        if let Some(i) = tiles(ui, &s.artists, true, more & 1 != 0, &mut rows) {
                             todo = Some(artist_todo(&s.artists[i]));
                         }
                     }
@@ -2444,7 +2560,7 @@ impl App {
                         });
                         ui.add_space(8.0);
                         let shown = &s.tracks[..s.tracks.len().min(if more & 2 != 0 { 50 } else { few })];
-                        if let Some(i) = ranked(ui, shown, false, false).or(play_all.then_some(0)) {
+                        if let Some(i) = ranked(ui, shown, false, false, &mut rows).or(play_all.then_some(0)) {
                             todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
                         }
                     }
@@ -2454,7 +2570,7 @@ impl App {
                             flip = Some(8);
                         }
                         let shown = &s.mixes[..s.mixes.len().min(if more & 8 != 0 { 50 } else { few })];
-                        if let Some(i) = ranked(ui, shown, true, false) {
+                        if let Some(i) = ranked(ui, shown, true, false, &mut rows) {
                             todo = Some(Todo::Play(s.mixes.iter().map(|t| t.sample.track()).collect(), i));
                         }
                     }
@@ -2462,7 +2578,7 @@ impl App {
                         if title(ui, "Top albums", see(4, s.albums.len() > per)) {
                             flip = Some(4);
                         }
-                        if let Some(i) = tiles(ui, &s.albums, false, more & 4 != 0) {
+                        if let Some(i) = tiles(ui, &s.albums, false, more & 4 != 0, &mut rows) {
                             todo = Some(album_todo(&s.albums[i]));
                         }
                     }
@@ -2549,6 +2665,12 @@ impl App {
             });
         });
 
+        // What was picked from a row's heart, ⋯ or menu.
+        let (picked, go) = (rows.picked, rows.go);
+        if let Some(picked) = picked {
+            self.carry_out(&ui.ctx().clone(), picked);
+        }
+        let todo = go.or(todo);
         if import.is_some() {
             let ctx = ui.ctx().clone();
             self.import_library(&ctx, None);
@@ -2619,6 +2741,46 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every song the page lists has the heart, the ⋯ and the menu a song has anywhere
+    /// (a listen imported without a link to its song has none: nothing can be done
+    /// with it), and an artist or an album a short menu to its pages.
+    #[test]
+    fn the_stats_page_s_rows_have_their_menus() {
+        let play = |uri: &str| Play { uri: uri.into(), name: "Song".into(), artist: "Artist".into(), album: "Album".into(), ..Default::default() };
+        assert!(has_chrome(&play("spotify:track:1")) && has_chrome(&play("yt:abc")) && has_chrome(&play("local:1")));
+        assert!(!has_chrome(&play("import:1")));
+        // The heart before the ⋯, both inside the room kept for them at the row's end.
+        let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(400.0, 50.0));
+        let [more, heart] = chrome_spots(row);
+        assert!(heart.right() <= more.left() && more.right() <= row.right() && heart.left() >= row.right() - CHROME - 8.0);
+        assert!(row.contains_rect(more) && row.contains_rect(heart));
+        // An artist goes to their page; an album to its own and its artist's.
+        let top = |name: &str, sub: &str| Top { name: name.into(), sub: sub.into(), art: None, ms: 0, plays: 0, score: 0.0, sample: play("yt:abc") };
+        let said = |of, item: &Top| -> Vec<String> {
+            thing_lines(of, item).into_iter().map(|(a, todo)| match todo {
+                Todo::Artist(name) => format!("{}: artist {name}", a.label()),
+                Todo::Album(artist, album) => format!("{}: album {album} by {artist}", a.label()),
+                _ => unreachable!(),
+            }).collect()
+        };
+        use crate::songs::SongAction as A;
+        assert_eq!(said(Ranked::Artists, &top("Burial", "")), [format!("{}: artist Burial", A::GoToArtist.label())]);
+        assert_eq!(said(Ranked::Albums, &top("Untrue", "Burial")), [format!("{}: album Untrue by Burial", A::GoToAlbum.label()), format!("{}: artist Burial", A::GoToArtist.label())]);
+        assert_eq!(said(Ranked::Albums, &top("Untrue", "")).len(), 1);
+        assert!(thing_lines(Ranked::Songs, &top("Song", "Artist")).is_empty());
+        // Every list of songs on the page is drawn with a song's chrome, on the Stats
+        // surface, and what is picked is carried out.
+        let src = include_str!("stats.rs");
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(code.matches("rows.song(ui, ").count(), 2, "ranked songs and listens");
+        assert_eq!(code.matches("rows.thing(ui, ").count(), 2, "tiles and ranked artists");
+        assert!(code.contains("crate::views::song_chrome(ui, &crate::entity_menu::Site::on(crate::entity_menu::Surface::Stats), &t, (self.liked)(&t.uri), self.playlists, id, at)"));
+        assert!(code.contains("self.carry_out(&ui.ctx().clone(), picked);"));
+        for list in ["listen_rows(ui, &heard, today, true, &mut rows)", "listen_rows(ui, shown, today, false, &mut rows)", "ranked(ui, &s.tracks, false, false, &mut rows)", "ranked(ui, shown, false, false, &mut rows)", "ranked(ui, shown, true, false, &mut rows)", "tiles(ui, &s.artists, true, more & 1 != 0, &mut rows)", "tiles(ui, &s.albums, false, more & 4 != 0, &mut rows)"] {
+            assert!(code.contains(list), "{list}");
+        }
+    }
 
     /// The stats page's log is read and added up off the window's thread: what was
     /// last added up stays on screen meanwhile, one reading is out at a time, and an

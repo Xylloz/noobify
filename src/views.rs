@@ -13805,7 +13805,8 @@ pub(crate) struct Chrome<'a> {
 /// picked, if anything.
 pub(crate) fn song_chrome(ui: &Ui, site: &Site, t: &Track, liked: bool, playlists: &[Card], id: impl std::hash::Hash + Copy, at: Chrome) -> Option<Picked> {
     let mut pick = None;
-    let hot = at.always || at.on.is_some_and(|r| r.hovered() || r.context_menu_opened()) || at.heart.is_some_and(|r| ui.rect_contains_pointer(r)) || at.more.is_some_and(|r| ui.rect_contains_pointer(r));
+    // (By where the pointer is, not what it hovers: on the row's heart it is still on the row.)
+    let hot = at.always || at.on.is_some_and(|r| ui.rect_contains_pointer(r.rect) || r.context_menu_opened());
     if let Some(more) = at.more {
         crate::songs::more(ui, more, id, hot, |ui| entity_menu(ui, site, EntityRef::Track(t), liked, playlists, &mut pick));
     }

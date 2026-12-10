@@ -297,10 +297,16 @@ pub fn more_open(ui: &Ui, id: impl std::hash::Hash) -> bool {
 /// The ⋯ at the end of a song's row, there while `shown` (the row hovered) or its
 /// menu is open: the song's menu, the same as on a right-click.
 pub fn more(ui: &Ui, rect: Rect, id: impl std::hash::Hash + Copy, shown: bool, menu: impl FnOnce(&mut Ui)) {
+    more_of(ui, rect, id, shown, "More: everything that can be done with this song", menu);
+}
+
+/// The same ⋯ for what isn't a song (an artist or an album listened to), saying
+/// `hint`: its own short menu.
+pub fn more_of(ui: &Ui, rect: Rect, id: impl std::hash::Hash + Copy, shown: bool, hint: &str, menu: impl FnOnce(&mut Ui)) {
     if !shown && !more_open(ui, id) {
         return;
     }
-    let button = crate::views::ctl_at(ui, rect, &key("more", id), MORE, 14.0, pal().dim, "More: everything that can be done with this song");
+    let button = crate::views::ctl_at(ui, rect, &key("more", id), MORE, 14.0, pal().dim, hint);
     egui::Popup::menu(&button).show(menu);
 }
 
