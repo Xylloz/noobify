@@ -2702,6 +2702,15 @@ impl Playback {
         Playback(Arc::new(Ctl::default()))
     }
 
+    /// A playback of a song all here, `length_ms` long as read from its file, for tests
+    /// of what looks ahead in one (with its audio, which it is whole only while held).
+    #[cfg(test)]
+    pub(crate) fn whole_for_tests(length_ms: u32) -> (Self, Arc<Cache>) {
+        let cache = Arc::new(Cache { done: AtomicBool::new(true), whole: AtomicBool::new(true), ..Default::default() });
+        let ctl = Ctl { cache: Mutex::new(Arc::downgrade(&cache)), length_ms: AtomicU32::new(length_ms), ..Default::default() };
+        (Playback(Arc::new(ctl)), cache)
+    }
+
     pub fn pause(&self, paused: bool) {
         self.0.paused.store(paused, Ordering::Relaxed);
     }

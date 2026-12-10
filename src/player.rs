@@ -4457,6 +4457,10 @@ impl Engine {
         let auto = auto_between(seam.as_ref(), cfg);
         let earliest = len.saturating_sub(if auto { AUTO_PREP_MS.max(lead + CROSSFADE_PRIME_MS) } else { lead + CROSSFADE_PRIME_MS } + early);
         if pos < earliest {
+            // (Nothing is got ready this early. A song got ready for a blend that was
+            // nearer before the crossfade or the mix was changed is let go of, its
+            // decoder with it, rather than kept for a blend that isn't that one.)
+            self.crossfade_staged = None;
             return self.crossfade_after(earliest - pos);
         }
         let left = len.saturating_sub(pos);
@@ -4508,6 +4512,8 @@ impl Engine {
         }
         let prime = due.saturating_sub(CROSSFADE_PRIME_MS);
         if pos < prime {
+            // (Nor yet, as planned now: see above.)
+            self.crossfade_staged = None;
             return self.crossfade_after(prime - pos);
         }
         if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == next.uri && st.key == key && st.at == plan.in_ms) {
@@ -11041,6 +11047,61 @@ mod mix_tests {
         assert!(paused(&mut lanes));
         engine.preview_stop(None);
         assert_eq!(preview_state().stage, PreviewStage::Idle);
+    }
+
+    /// The crossfade made shorter (or the mix changed) while the next song was got ready
+    /// for the longer one: where the song is, is now before anything is got ready, and
+    /// the song got ready is let go of, with its decoder, not kept until the song ends.
+    /// So too with the crossfade off in a playlist whose Mix is on with no way of its
+    /// own ("Use global"): nothing blends there, and nothing stays got ready.
+    #[test]
+    fn settings_change_drops_staged_decoder_when_before_new_earliest_or_use_global_zero() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let staged = || CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: "k".into(), at: 0, ready: true };
+        // A song of 200 s, all here, `pos` in; the next got ready.
+        let playing = |tracks: Vec<Track>, pos: u32| {
+            let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = tracks;
+                s.index = Some(0);
+                (s.playing, s.loading, s.pos_ms, s.pos_at) = (true, false, pos, Instant::now());
+            }
+            let (playback, audio) = youtube::Playback::whole_for_tests(200_000);
+            engine.yt = Some((1, playback));
+            engine.crossfade_staged = Some(staged());
+            (engine, state, audio)
+        };
+        let plain = || vec![Track { uri: "t0".into(), duration_ms: 200_000, ..Default::default() }, Track { uri: "t1".into(), duration_ms: 180_000, ..Default::default() }];
+        // 12 s made 2 s, the song 10 s from its end: 6.5 s before the next is got ready.
+        CROSSFADE_HERE.with(|c| c.set(Some(2)));
+        for by_change in [true, false] {
+            let (mut engine, _state, _audio) = playing(plain(), 190_000);
+            assert!(!engine.mixing());
+            if by_change { engine.crossfade_changed() } else { engine.crossfade_check(engine.xf_gen) }
+            assert!(engine.crossfade_staged.is_none(), "kept for a blend 6.5 s off (by the change: {by_change})");
+        }
+        // (A blend begun, or the room's armed, keeps its own: see `blend_held`.)
+        let (mut engine, _state, _audio) = playing(plain(), 190_000);
+        engine.crossfade_go = Some((1, crate::output::TransitionSpec::of(TransitionMode::Fade, 4_000)));
+        engine.crossfade_changed();
+        engine.crossfade_check(engine.xf_gen);
+        assert!(engine.crossfade_staged.is_some());
+        // The crossfade off, in a playlist whose Mix is on with no way of its own.
+        CROSSFADE_HERE.with(|c| c.set(Some(0)));
+        let list = "mix-tests-use-global";
+        let id = tr::list_id(crate::Kind::Playlist, list).unwrap();
+        tr::set_ephemeral(&id, Some(tr::PlaylistMix { enabled: true, ..Default::default() }));
+        let listed = || vec![Track { duration_ms: 200_000, ..from_list("t0", list) }, Track { duration_ms: 180_000, ..from_list("t1", list) }];
+        for (by_change, pos) in [(true, 50_000), (false, 50_000), (true, 199_000), (false, 199_000)] {
+            let (mut engine, _state, _audio) = playing(listed(), pos);
+            assert!(engine.mixing() && crossfade_ms() == 0);
+            if by_change { engine.crossfade_changed() } else { engine.crossfade_check(engine.xf_gen) }
+            assert!(engine.crossfade_staged.is_none(), "kept with nothing to blend by, {pos} ms in (by the change: {by_change})");
+        }
+        tr::set_ephemeral(&id, None);
+        CROSSFADE_HERE.with(|c| c.set(None));
     }
 
     /// Flow shuffle leans a shuffle only with Flow shuffle on and the songs blending by
