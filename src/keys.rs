@@ -147,7 +147,46 @@ pub const ALL: [Shortcut; 27] = [
     s(Act::NormalSize, Key::Num0, Held::Ctrl, ctrl!("0"), "The usual size", SIZE, true),
 ];
 
-pub const ANYWHERE: &str = "Anywhere on your PC";
+/// What is done with a key or the mouse that is no `Shortcut` of the list above
+/// (each is heard where it happens: Settings' search box, the video, the volume
+/// slider, whatever is open), listed in the sheet with them all the same.
+pub struct Also {
+    /// As shown, like a shortcut's keys.
+    pub keys: &'static str,
+    pub what: &'static str,
+    pub group: &'static str,
+}
+
+/// Those, in the order the sheet lists them, after their group's shortcuts. Kept
+/// short: the sheet leaves a row's keys out rather than write over its words.
+pub const ALSO: [Also; 4] = [
+    Also { keys: "Scroll", what: "Volume, over its slider", group: PLAYBACK },
+    Also { keys: "Double-click", what: "Video full screen", group: PLAYBACK },
+    Also { keys: ctrl!("F"), what: "Search in Settings", group: GOING },
+    Also { keys: "Esc", what: "Close what's open", group: GOING },
+];
+
+pub const ANYWHERE: &str = concat!("Anywhere on ", crate::os::your_pc!());
+
+/// The heading over the shortcuts that work anywhere, in the sheet: `ANYWHERE`
+/// where they do. Where they can't, or only partly (`why_not`: a Wayland session,
+/// keys macOS won't pass on; see `player::anywhere_note`), nothing is promised of
+/// the whole computer.
+pub fn anywhere_head(why_not: Option<&str>) -> &'static str {
+    if why_not.is_some() { "From other apps" } else { ANYWHERE }
+}
+
+/// What the sheet says under them, and whether they are shown dimmed: switched off
+/// (`on` false), or not to be counted on here (`why_not`, said in its own words, as
+/// Settings say it). Only where they do work are they said to.
+pub fn anywhere_words(on: bool, why_not: Option<&str>) -> (String, bool) {
+    const INSIDE: &str = "Single keys and arrows above work in noobify whenever you aren't typing.";
+    match (on, why_not) {
+        (false, _) => (format!("Turned off in Settings, under Shortcuts. {INSIDE}"), true),
+        (true, Some(why)) => (format!("{why} {INSIDE}"), true),
+        (true, None) => (format!("These work over other apps and most games, as do your keyboard's media keys. Pick your own keys for them in Settings, under Shortcuts. {INSIDE}"), false),
+    }
+}
 
 /// What a shortcut that works anywhere does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -354,13 +393,13 @@ pub fn refuse(chosen: &Chosen, act: Anywhere, combo: Combo) -> Option<String> {
     } else if ctrl && alt && typed {
         "on many keyboards Ctrl+Alt is AltGr, and with a letter or number it types a character (like @ or €)".to_owned()
     } else if vk == 0x1B || vk == 0x09 || (ctrl && alt && vk == 0x2E) {
-        "Windows keeps it (Task Manager, switching windows, Ctrl+Alt+Del)".to_owned()
+        if cfg!(windows) { "Windows keeps it (Task Manager, switching windows, Ctrl+Alt+Del)" } else { "the system keeps it for itself" }.to_owned()
     } else if ctrl && alt && vk == 0x23 {
         "Remote Desktop keeps it, as its Ctrl+Alt+Del".to_owned()
     } else if vk == 0x7B {
-        "Windows keeps F12 for debuggers".to_owned()
+        if cfg!(windows) { "Windows keeps F12 for debuggers" } else { "F12 is kept for debuggers" }.to_owned()
     } else if vk == 0x2C {
-        "Windows keeps Print Screen for screenshots".to_owned()
+        concat!(crate::os::system!(), " keeps Print Screen for screenshots").to_owned()
     } else if let Some(other) = GLOBAL.iter().find(|g| g.act != act && chosen.combo(g.act) == combo) {
         format!("it's already {}", other.what.to_lowercase())
     } else {
@@ -607,6 +646,65 @@ mod tests {
         assert_eq!(keys(Act::Search), "/");
         assert_eq!(keys(Act::Settings), format!("{CTRL}+,"));
         assert_eq!((alt!("←"), keys(Act::PageBack)), (format!("{ALT}+←").as_str(), format!("{ALT}+←").as_str()));
+    }
+
+    /// The sheet lists what the keys of `ALL` don't cover: Settings' search, Esc,
+    /// the video's double-click and the wheel over the volume, each in a group the
+    /// sheet draws, in words short enough to keep its keys beside them.
+    #[test]
+    fn the_sheet_lists_what_is_done_without_a_shortcut_of_the_list() {
+        let listed: Vec<(&str, &str, &str)> = ALSO.iter().map(|a| (a.keys, a.what, a.group)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Scroll", "Volume, over its slider", PLAYBACK),
+                ("Double-click", "Video full screen", PLAYBACK),
+                (if cfg!(target_os = "macos") { "Cmd+F" } else { "Ctrl+F" }, "Search in Settings", GOING),
+                ("Esc", "Close what's open", GOING),
+            ]
+        );
+        for a in &ALSO {
+            assert!([PLAYBACK, GOING, SIZE].contains(&a.group), "{}: in a group the sheet draws", a.what);
+            assert!(a.what.chars().count() <= 24, "{}: short enough for its keys to fit beside it", a.what);
+            assert!(ALL.iter().all(|s| s.keys != a.keys && s.what != a.what), "{}: not a second line for a shortcut of the list", a.what);
+        }
+        // The sheet draws them, and asks whether the keys that work anywhere do here.
+        let views = include_str!("views.rs").replace("\r\n", "\n");
+        let sheet = &views[views.find("fn shortcuts_ui(").unwrap()..];
+        let sheet = &sheet[..sheet.find("\n    }\n").unwrap()];
+        for needs in ["keys::ALSO.iter().filter(|a| a.group == group)", "crate::player::anywhere_note()", "keys::anywhere_words(cfg.global_keys, why_not)", "keys::anywhere_head(why_not)"] {
+            assert!(sheet.contains(needs), "the sheet no longer has `{needs}`");
+        }
+        // And what it lists is so: Settings' search is on that key, the video goes
+        // full screen on a double-click, the wheel over the volume turns it.
+        let settings = include_str!("settings.rs").replace("\r\n", "\n");
+        assert!(settings.contains("consume_key(egui::Modifiers::COMMAND, egui::Key::F)"));
+        assert!(views.contains("if go.clicked() || pic.double_clicked() {\n                    self.set_video_full(&ctx, true);"));
+        assert!(views.contains("let v = (self.volume + wheel * 0.05).clamp(0.0, 1.0);"));
+    }
+
+    /// The keys that work anywhere are only said to where they do: switched off, or
+    /// on a desktop that can't pass them on (Wayland, a Mac that won't), the sheet
+    /// says that instead, dims them, and promises nothing of the whole computer.
+    #[test]
+    fn keys_that_work_anywhere_are_promised_only_where_they_do() {
+        let (works, dimmed) = anywhere_words(true, None);
+        assert!(works.starts_with("These work over other apps and most games") && !dimmed);
+        assert_eq!(anywhere_head(None), ANYWHERE);
+        assert_eq!(ANYWHERE, format!("Anywhere on {}", crate::os::words(crate::os::HERE).your));
+        let wayland = "On Wayland these only work while an X11 app is in front. The media keys work everywhere.";
+        let (partly, dimmed) = anywhere_words(true, Some(wayland));
+        assert!(partly.starts_with(wayland) && dimmed);
+        assert!(!partly.contains("over other apps and most games"), "{partly}");
+        assert_eq!(anywhere_head(Some(wayland)), "From other apps");
+        assert!(!anywhere_head(Some(wayland)).contains("Anywhere"));
+        let (off, dimmed) = anywhere_words(false, None);
+        assert!(off.starts_with("Turned off in Settings") && dimmed);
+        // Off is off, whatever else is so.
+        assert_eq!(anywhere_words(false, Some(wayland)), anywhere_words(false, None));
+        for (said, _) in [anywhere_words(true, None), anywhere_words(true, Some(wayland)), anywhere_words(false, None)] {
+            assert!(said.ends_with("Single keys and arrows above work in noobify whenever you aren't typing."), "{said}");
+        }
     }
 
     #[test]

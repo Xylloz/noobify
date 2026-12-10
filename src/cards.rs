@@ -89,7 +89,7 @@ impl CardAction {
             Pin => "Keeps it at the top of your library. Pinned ones can be dragged into an order.",
             Unpin => "Takes it off the top of your library.",
             Delete => "Deletes this playlist and what was put in it.",
-            RemoveFromLibrary => "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.",
+            RemoveFromLibrary => "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from Settings.",
             Unfollow => "Stops following them. They are followed in noobify only, so nothing changes anywhere else. You can follow them again from their page.",
             AddToQueue => "Adds all of its songs to the end of the queue",
             PlayNext => "Plays all of its songs after this one",

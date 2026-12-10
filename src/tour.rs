@@ -323,7 +323,7 @@ impl App {
             }
             // Offline, nothing here needs the internet: the music on this PC.
             1 if !spotify && config::load().work_offline => {
-                say(ui, &format!("Working offline, your library is the music on this PC. The folders you picked come into \u{201c}{}\u{201d}, and stay in step as files are added, changed or deleted.", crate::library::CATCH_ALL));
+                say(ui, &format!(concat!("Working offline, your library is the music on ", crate::os::this_pc!(), ". The folders you picked come into \u{201c}{}\u{201d}, and stay in step as files are added, changed or deleted."), crate::library::CATCH_ALL));
                 say(ui, "Add or remove folders in Settings, or drop one on the window. Playlists you make here can hold any of it.");
                 let reading = crate::folders::status();
                 if reading.busy && reading.to_read > 0 {
@@ -332,11 +332,11 @@ impl App {
             }
             1 => {
                 if spotify {
-                    say(ui, "Your liked songs and playlists come in from Spotify, in Spotify's order, and are kept on this PC so they open at once.");
+                    say(ui, concat!("Your liked songs and playlists come in from Spotify, in Spotify's order, and are kept on ", crate::os::this_pc!(), " so they open at once."));
                 } else {
                     say(ui, "Without Spotify, your library is what you save and make here. Connect Spotify any time from the account menu to bring in your liked songs and playlists, in Spotify's order.");
                 }
-                say(ui, "Playlists you make here mix songs from anywhere: YouTube, SoundCloud, Spotify, and files on your PC.");
+                say(ui, concat!("Playlists you make here mix songs from anywhere: YouTube, SoundCloud, Spotify, and files on ", crate::os::your_pc!(), "."));
                 match coming {
                     Coming::Songs(done, total) => aside(ui, &format!("Bringing in your library: {} of {} songs", crate::catalog::grouped(done as u64), crate::catalog::grouped(total as u64)), p.accent2),
                     Coming::Started => aside(ui, "Bringing in your library…", p.accent2),
@@ -345,8 +345,8 @@ impl App {
                 }
             }
             2 => {
-                say(ui, "Pick a theme up here. Desktop takes its colours from your wallpaper.");
-                say(ui, "Lyrics opens Now Playing: the cover, lyrics, music video and the visualiser. How the visualiser looks, and everything else, is in Settings, under your name.");
+                say(ui, "Pick a theme up here. Desktop takes its colors from your wallpaper.");
+                say(ui, "Lyrics opens Now Playing: the cover, lyrics, music video and the visualizer. How the visualizer looks, and everything else, is in Settings, under your name.");
             }
             3 => {
                 say(ui, "Crates are scenes of lesser-known music to dig through, one at a time or in an endless shuffle of them all, for finds you won't hear anywhere else.");
@@ -398,7 +398,7 @@ impl App {
                 }
             }
             6 => {
-                say(ui, "Your listening stats are under your name: what you play most, and when. They're worked out here and stay on this PC.");
+                say(ui, concat!("Your listening stats are under your name: what you play most, and when. They're worked out here and stay on ", crate::os::this_pc!(), "."));
             }
             7 => {
                 // The keys as they are now: the listener's own, if they picked any.

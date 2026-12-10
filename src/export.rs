@@ -386,7 +386,7 @@ impl ExportSummary {
     pub fn toast_message(&self) -> String {
         let name = &self.playlist_name;
         if self.ffmpeg_missing {
-            return format!("Export of \u{201c}{name}\u{201d} needs ffmpeg (not found on this PC). Use Original audio to export without transcoding.");
+            return format!(concat!("Export of \u{201c}{}\u{201d} needs ffmpeg (not found on ", crate::os::this_pc!(), "). Use Original audio to export without transcoding."), name);
         }
         let fail_n = self.failed.len();
         let mut parts = Vec::new();
@@ -1490,7 +1490,7 @@ fn export_playlist_inner(
                     }
                     Err(TranscodeErr::FfmpegMissing) => {
                         summary.ffmpeg_missing = true;
-                        summary.failed.push((label, "ffmpeg was not found on this PC".to_owned()));
+                        summary.failed.push((label, concat!("ffmpeg was not found on ", crate::os::this_pc!()).to_owned()));
                         break;
                     }
                     Err(TranscodeErr::Cancelled) => {

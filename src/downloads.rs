@@ -208,14 +208,21 @@ pub enum Standing {
     Short,
 }
 
+/// How far a page's download has come, in the badge's few words: "495 of 506 on this
+/// PC" (or "this Mac"). Linux's "on this computer" is too long for the header the
+/// badge sits in, so there it is "495 of 506 downloaded".
+fn counted(done: usize, total: usize) -> String {
+    if cfg!(any(windows, target_os = "macos")) { format!(concat!("{} of {} on ", crate::os::this_pc!()), done, total) } else { format!("{done} of {total} downloaded") }
+}
+
 /// What a downloaded page's badge says, short enough to read at a glance ("495 of 506
 /// on this PC"), and how it stands. Why it waits, and which songs couldn't come, are
 /// the Downloads panel's to say.
 pub fn badge(t: Tally, hold: Option<Hold>) -> (String, Standing) {
     if t.done >= t.total {
-        return ("On this PC".to_owned(), Standing::Done);
+        return (concat!("On ", crate::os::this_pc!()).to_owned(), Standing::Done);
     }
-    let count = format!("{} of {} on this PC", t.done, t.total);
+    let count = counted(t.done, t.total);
     if t.waiting() == 0 {
         return (count, Standing::Short);
     }
@@ -262,7 +269,7 @@ pub fn hold_said(hold: Hold, reserve: &str) -> String {
     match hold {
         Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up some space and the rest come in by themselves."),
         Hold::Offline if crate::net::working_offline() => "Paused while working offline. Resumes by itself once you turn Work offline off in Settings.".to_owned(),
-        Hold::Offline => "Waiting for the internet. Resumes by itself once this PC is back online.".to_owned(),
+        Hold::Offline => concat!("Waiting for the internet. Resumes by itself once ", crate::os::this_pc!(), " is back online.").to_owned(),
         Hold::Limited(minutes) => format!("Paused while YouTube is limiting noobify. Resumes by itself in about {}. Nothing is lost.", crate::limits::wait(minutes)),
         Hold::Pacing => "Taking a short breather so YouTube never minds. The next song comes in a moment.".to_owned(),
         Hold::Paused => "Paused by you. The songs here stay; the rest come in when you resume (or when noobify starts again).".to_owned(),
@@ -654,12 +661,12 @@ mod tests {
     #[test]
     fn the_badge_says_how_far_it_has_come_in_a_few_words() {
         let t = |done, failed, total| Tally { done, failed, total, ..Default::default() };
-        assert_eq!(badge(t(500, 0, 500), None), ("On this PC".to_owned(), Standing::Done));
+        assert_eq!(badge(t(500, 0, 500), None), (concat!("On ", crate::os::this_pc!()).to_owned(), Standing::Done));
         assert_eq!(badge(t(0, 0, 0), None).1, Standing::Done);
-        assert_eq!(badge(t(458, 3, 500), None), ("458 of 500 on this PC".to_owned(), Standing::Coming));
+        assert_eq!(badge(t(458, 3, 500), None), (counted(458, 500), Standing::Coming));
         assert_eq!(badge(t(458, 0, 500), Some(Hold::Pacing)).1, Standing::Coming);
         for hold in [Hold::Limited(38), Hold::Paused, Hold::Offline, Hold::Full] {
-            assert_eq!(badge(t(495, 2, 506), Some(hold)), ("495 of 506 on this PC".to_owned(), Standing::Held));
+            assert_eq!(badge(t(495, 2, 506), Some(hold)), (counted(495, 506), Standing::Held));
         }
         // Everything that could come has: what's missing is said, not waited on.
         assert_eq!(badge(t(497, 3, 500), Some(Hold::Offline)).1, Standing::Short);
@@ -688,9 +695,9 @@ mod tests {
             let (words, standing) = badge(tally, hold);
             assert_eq!(button(true, tally, hold), Button::Kept(words, standing));
         }
-        assert_eq!(button(true, t(3, 0, 6), None), Button::Kept("3 of 6 on this PC".to_owned(), Standing::Coming));
-        assert_eq!(button(true, t(3, 0, 6), Some(Hold::Limited(38))), Button::Kept("3 of 6 on this PC".to_owned(), Standing::Held));
-        assert_eq!(button(true, t(6, 0, 6), None), Button::Kept("On this PC".to_owned(), Standing::Done));
+        assert_eq!(button(true, t(3, 0, 6), None), Button::Kept(counted(3, 6), Standing::Coming));
+        assert_eq!(button(true, t(3, 0, 6), Some(Hold::Limited(38))), Button::Kept(counted(3, 6), Standing::Held));
+        assert_eq!(button(true, t(6, 0, 6), None), Button::Kept(concat!("On ", crate::os::this_pc!()).to_owned(), Standing::Done));
     }
 
     /// A list of the listener's own music files is on this PC by its nature: it says so
@@ -707,7 +714,7 @@ mod tests {
         assert_eq!(button(false, t(6, 6, 0, 0), None), Button::Plain, "streamed songs all cached");
         assert_eq!(button(false, t(0, 0, 0, 0), None), Button::Plain);
         // A kept list keeps Liked Songs' badge.
-        assert_eq!(button(true, t(8, 8, 8, 0), None), Button::Kept("On this PC".to_owned(), Standing::Done));
+        assert_eq!(button(true, t(8, 8, 8, 0), None), Button::Kept(concat!("On ", crate::os::this_pc!()).to_owned(), Standing::Done));
     }
 
     #[test]

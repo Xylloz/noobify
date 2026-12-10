@@ -726,7 +726,7 @@ static ROWS: [Entry; 56] = [
     e(Row::DiscordWidget, Tab::Connections, "Discord profile widget", "Show your listening stats on your Discord profile.", "connect account connections"),
     e(Row::SoundCloud, Tab::Connections, "SoundCloud", "Adds your SoundCloud likes and playlists. Type your profile name or paste its link.", "sc account connections private token oauth"),
     e(Row::LastFm, Tab::Connections, "Last.fm", "Sends the songs you play to your Last.fm profile.", "lastfm scrobble scrobbling api key keys shared secret account connections"),
-    e(Row::MediaKeys, Tab::Shortcuts, "Hardware media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", "pause next previous"),
+    e(Row::MediaKeys, Tab::Shortcuts, "Hardware media keys", if cfg!(windows) { "Your keyboard's or headset's play and skip keys, and Windows' media panel." } else { "Your keyboard's or headset's play and skip keys, and the system media controls." }, "pause next previous"),
     e(Row::Global, Tab::Shortcuts, "Global shortcuts", "Play, skip and set the volume from any app or game.", "hotkey hotkeys keybind keybinds keybinding rebind keys work from anywhere customize customise"),
     e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", concat!("Every key noobify knows. ", keys::ctrl!("/"), " from anywhere."), "keyboard hotkey cheat sheet help list"),
     e(Row::Version, Tab::Updates, "noobify", "Check for updates, see what's new, or take the tour again.", "version update about changelog release notes whats new replay"),
@@ -2252,11 +2252,11 @@ impl App {
             let found = crate::importers::found_library();
             let mut import = None;
             row(ui, e.title, e.about, |ui| {
-                if chip_response(ui, "Import\u{2026}", false).on_hover_text("Pick the file. It is read here and stays on this PC.").clicked() {
+                if chip_response(ui, "Import\u{2026}", false).on_hover_text(concat!("Pick the file. It is read here and stays on ", crate::os::this_pc!(), ".")).clicked() {
                     import = Some(None);
                 }
                 if let Some(file) = &found {
-                    if chip_response(ui, "Import Apple Music", false).on_hover_text("Your iTunes or Apple Music library was found on this PC.").clicked() {
+                    if chip_response(ui, "Import Apple Music", false).on_hover_text(concat!("Your iTunes or Apple Music library was found on ", crate::os::this_pc!(), ".")).clicked() {
                         import = Some(Some(vec![file.clone()]));
                     }
                 }
@@ -2649,7 +2649,7 @@ impl App {
             let about = match (cfg.discord, linked) {
                 (false, _) => entry(Row::Discord).about,
                 (true, true) => "Connected. Friends can't see it? Discord → Activity Privacy → Share my activity.",
-                (true, false) => "Waiting for Discord to open on this PC.",
+                (true, false) => concat!("Waiting for Discord to open on ", crate::os::this_pc!(), "."),
             };
             let mut pick = None;
             row_wide(ui, entry(Row::Discord).title, about, |ui| pick = segmented(ui, &DISCORD, discord_chip(cfg.discord, cfg.discord_browsing)));

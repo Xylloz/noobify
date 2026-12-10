@@ -418,7 +418,7 @@ fn said(trouble: Trouble, asked: Asked) -> String {
         Trouble::Offline => format!("noobify is offline, {so}"),
         Trouble::Slow => format!("noobify.xyz took too long to answer, {so}. Check your connection and try again"),
         Trouble::Unreachable => format!("Couldn't reach noobify.xyz, {so}. Check your connection or firewall and try again"),
-        Trouble::NotPassedOn => format!("noobify's site isn't passing shared playlists on right now, {so}. That's on noobify's side, not your PC: try again later"),
+        Trouble::NotPassedOn => format!(concat!("noobify's site isn't passing shared playlists on right now, {}. That's on noobify's side, not ", crate::os::your_pc!(), ": try again later"), so),
         Trouble::Down(status) => format!("noobify's share service is having trouble (error {status}), {so}. Try again in a few minutes"),
         Trouble::Refused(status) => format!("noobify.xyz refused the request (error {status}), {so}. Try again later"),
     }
@@ -445,7 +445,7 @@ fn delete_at(site: &str, key: &str) -> Result<(), String> {
             forget(key, now);
             Ok(())
         }
-        (403, true) => Err("The relay didn't take this PC's token for that link, so it wasn't deleted".to_owned()),
+        (403, true) => Err(concat!("The relay didn't take ", crate::os::this_pc!(), "'s token for that link, so it wasn't deleted").to_owned()),
         (status, relays) => Err(said(refusal(status, relays), Asked::Delete)),
     }
 }
@@ -468,7 +468,7 @@ fn send_to(site: &str, body: &serde_json::Value, now: u64, expiry: Expiry) -> Re
         });
     }
     // (A success that isn't the relay's JSON: a sign-in page or a filter answered.)
-    let answered: serde_json::Value = answer.body_mut().read_json().map_err(|_| "Something between this PC and noobify.xyz answered in its place (a sign-in page or a filter?), so the playlist wasn't shared. Try another network".to_owned())?;
+    let answered: serde_json::Value = answer.body_mut().read_json().map_err(|_| concat!("Something between ", crate::os::this_pc!(), " and noobify.xyz answered in its place (a sign-in page or a filter?), so the playlist wasn't shared. Try another network").to_owned())?;
     link_said(&answered, now, expiry).ok_or_else(|| "noobify's share service answered with something this version can't read, so the playlist wasn't shared. Update noobify and try again".to_owned())
 }
 
@@ -750,7 +750,7 @@ mod tests {
         // lists on to the relay (and a 405 from it): on noobify's side.
         for status in [404, 405] {
             let s = said(status, HTML, "<!doctype html><title>Not found</title>");
-            assert!(s.contains("isn't passing shared playlists on") && s.contains("not your PC") && s.contains("try again later"), "{s}");
+            assert!(s.contains("isn't passing shared playlists on") && s.contains(concat!("not ", crate::os::your_pc!())) && s.contains("try again later"), "{s}");
         }
         // The relay failing, or what is in front of it: with its number, and when to try.
         for status in [500, 502, 503] {
@@ -822,7 +822,7 @@ mod tests {
         let s = delete_at(&answering(503, JSON, "{}"), &key).unwrap_err();
         assert!(s.contains("(error 503)") && s.contains("so the link wasn't deleted"), "{s}");
         let s = delete_at(&answering(403, JSON, r#"{"error":"not yours to delete"}"#), &key).unwrap_err();
-        assert!(s.contains("didn't take this PC's token"), "{s}");
+        assert!(s.contains(concat!("didn't take ", crate::os::this_pc!(), "'s token")), "{s}");
         assert!(active(&key, t).is_some());
         // Gone there already, as the relay says: gone here.
         assert_eq!(delete_at(&answering(404, JSON, r#"{"error":"no such list"}"#), &key), Ok(()));

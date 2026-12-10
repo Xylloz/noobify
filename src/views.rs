@@ -1304,6 +1304,8 @@ impl App {
             // A shelf of books: the library itself, shown or put away, set apart from
             // the panel icon in its heading that folds it.
             let hit = ui.interact(at, ui.scope_id().with("library-open"), Sense::click());
+            // (What the tour lights for the library while it is put away.)
+            crate::tour::mark(ui, "library-button", at);
             paint_ctl(ui, at, &hit, "", 16.0, p.dim);
             let lit = ui.ctx().animate_bool_with_time(hit.id.with("lit"), hit.hovered(), 0.12);
             icon_at(ui, at.center(), icons().library, 16.0 * (1.0 - 0.1 * pressed(ui, &hit)), if away { p.dim.lerp_to_gamma(p.text, lit) } else { p.text });
@@ -2809,7 +2811,7 @@ impl App {
             // (A search lists its songs in full only on its Songs tab.)
             if !shown.is_empty() && (!searching || self.search_tab.1 == 1) {
                 if round {
-                    ui.label(RichText::new(if channel { "Latest uploads" } else if top_five { "Popular" } else { "On this PC" }).size(19.0).strong().family(theme::bold()));
+                    ui.label(RichText::new(if channel { "Latest uploads" } else if top_five { "Popular" } else { concat!("On ", crate::os::this_pc!()) }).size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
                 }
                 // A playlist made here, in its own order: its songs can be dragged about.
@@ -3519,7 +3521,7 @@ impl App {
                 let n = counts(&found.versions);
                 let all = n.iter().sum::<usize>();
                 let label = |place: Place| match place {
-                    Place::Local => "This PC",
+                    Place::Local => concat!(crate::os::this_pc_cap!()),
                     Place::Release => "Releases",
                     other => other.name(),
                 };
@@ -3796,17 +3798,23 @@ impl App {
                         let ways: Vec<&str> = keys::ALL.iter().filter(|o| o.act == s.act).map(|o| o.keys).collect();
                         row(ui, s.what, &ways, 1.0);
                     }
+                    // What the mouse and the keys heard elsewhere do, of this group.
+                    for also in keys::ALSO.iter().filter(|a| a.group == group) {
+                        row(ui, also.what, &[also.keys], 1.0);
+                    }
                     ui.add_space(12.0);
                 }
-                group_head(ui, keys::ANYWHERE);
+                // The ones that work anywhere, where they do: a Wayland session, or a
+                // Mac that won't pass keys on, is told so, not promised them.
                 let cfg = config::load();
-                let on = cfg.global_keys;
+                let why_not = if cfg.global_keys { crate::player::anywhere_note() } else { None };
+                let (note, dimmed) = keys::anywhere_words(cfg.global_keys, why_not);
+                group_head(ui, keys::anywhere_head(why_not));
                 for g in &keys::GLOBAL {
                     let combo = cfg.anywhere_keys.combo(g.act).name();
-                    row(ui, g.what, &[combo.as_str()], if on { 1.0 } else { 0.45 });
+                    row(ui, g.what, &[combo.as_str()], if dimmed { 0.45 } else { 1.0 });
                 }
                 ui.add_space(4.0);
-                let note = if on { "These work over other apps and most games, as do your keyboard's media keys. Pick your own keys for them in Settings, under Shortcuts. Single keys and arrows above work in noobify whenever you aren't typing." } else { "Turned off in Settings, under Shortcuts. Single keys and arrows above work in noobify whenever you aren't typing." };
                 ui.add(Label::new(RichText::new(note).size(12.0).color(p.dim)).wrap());
             });
         });
@@ -3947,26 +3955,26 @@ impl App {
         #[cfg(feature = "e2e")]
         crate::e2e::shown("download", &format!("{}: {}", self.page.title, match crate::downloads::button(kept, tally, hold) {
             Button::Plain => "Download".to_owned(),
-            Button::Here => "On this PC".to_owned(),
+            Button::Here => concat!("On ", crate::os::this_pc!()).to_owned(),
             Button::Kept(words, _) => words,
         }));
         match crate::downloads::button(kept, tally, hold) {
             // Lit on hover as the other pills are (a plain button sank in instead).
             Button::Plain => {
                 let hint = if bytes == 0 && tally.total > 0 {
-                    "Keep these songs on this PC so they play instantly, even offline. They're all here for now, so it takes no more space.".to_owned()
+                    concat!("Keep these songs on ", crate::os::this_pc!(), " so they play instantly, even offline. They're all here for now, so it takes no more space.").to_owned()
                 } else {
-                    format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes))
+                    format!(concat!("Keep these songs on ", crate::os::this_pc!(), " so they play instantly, even offline: about {}"), gb(bytes))
                 };
                 outline_pill(ui, "\u{f019}", "Download", p.dim, &hint)
             }
             Button::Here => {
                 let hint = if tally.local >= tally.total {
-                    "These are your own music files, already on this PC: they play instantly, even offline."
+                    concat!("These are your own music files, already on ", crate::os::this_pc!(), ": they play instantly, even offline.")
                 } else {
-                    "Your own music files and songs you've kept, all on this PC: they play instantly, even offline."
+                    concat!("Your own music files and songs you've kept, all on ", crate::os::this_pc!(), ": they play instantly, even offline.")
                 };
-                status_pill(ui, tally, None, "On this PC", hint)
+                status_pill(ui, tally, None, concat!("On ", crate::os::this_pc!()), hint)
             }
             Button::Kept(words, standing) => {
                 if tally.done < tally.total {
@@ -4013,14 +4021,14 @@ impl App {
                 let songs = ask_songs(missing.len(), tracks.len());
                 ui.add(Label::new(RichText::new(format!("{songs}, about {}.", gb(bytes))).size(14.0)).wrap());
                 ui.add_space(4.0);
-                ui.add(Label::new(RichText::new("They stay on this PC and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.").size(12.5).color(p.dim)).wrap());
+                ui.add(Label::new(RichText::new(concat!("They stay on ", crate::os::this_pc!(), " and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.")).size(12.5).color(p.dim)).wrap());
                 if let Some(why) = &unplugged {
                     ui.add_space(4.0);
                     ui.add(Label::new(RichText::new(why).size(12.5).color(theme::danger())).wrap());
                 } else if let (Some(f), Some(a)) = (free, after) {
                     ui.add_space(4.0);
                     let line = if !fits {
-                        format!("Not enough space. {drive} has {} free, and noobify always leaves {} for Windows and your other files. Free up {} to download it all.", gb(f), gb(reserve), gb((bytes + reserve).saturating_sub(f)))
+                        format!("Not enough space. {drive} has {} free, and noobify always leaves {} for {} and your other files. Free up {} to download it all.", gb(f), gb(reserve), crate::os::system!(), gb((bytes + reserve).saturating_sub(f)))
                     } else if low {
                         format!("{drive} is getting full: {} free now, {} left after this.", gb(f), gb(a))
                     } else {
@@ -4037,7 +4045,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let why_not = if unplugged.is_some() { "The drive your songs are kept on isn't connected" } else { "Not enough free space on this drive" };
-                    go = pill_enabled(ui, "Download", true, fits, "Keep these songs on this PC", why_not).clicked() && fits;
+                    go = pill_enabled(ui, "Download", true, fits, concat!("Keep these songs on ", crate::os::this_pc!()), why_not).clicked() && fits;
                     cancel |= pill(ui, "Cancel", false, "Close\tEsc");
                 });
             });
@@ -4058,7 +4066,7 @@ impl App {
             config::update(|c| if !c.kept_pages.contains(&key) { c.kept_pages.push(key) });
             crate::bank::again();
             let n = crate::fetch_missing(&tracks, crate::jobs::Pri::Soon);
-            let text = if n == 0 { "Downloaded: everything here was already on this PC".to_owned() } else { format!("Downloading {n} song{}. They stay on this PC.", if n == 1 { "" } else { "s" }) };
+            let text = if n == 0 { concat!("Downloaded: everything here was already on ", crate::os::this_pc!()).to_owned() } else { format!(concat!("Downloading {} song{}. They stay on ", crate::os::this_pc!(), "."), n, if n == 1 { "" } else { "s" }) };
             self.toast = Some((std::time::Instant::now(), text));
         } else if cancel {
             self.download_ask = None;
@@ -4123,7 +4131,7 @@ impl App {
             let mut blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
             if blocked_ffmpeg {
                 ui.add_space(6.0);
-                ui.add(Label::new(RichText::new("ffmpeg was not found on this PC, so transcoding to MP3/WAV isn't available right now.").size(12.5).color(p.accent)).wrap());
+                ui.add(Label::new(RichText::new(concat!("ffmpeg was not found on ", crate::os::this_pc!(), ", so transcoding to MP3/WAV isn't available right now.")).size(12.5).color(p.accent)).wrap());
                 if ui.link("Switch to Original audio (no ffmpeg needed)").clicked() {
                     ask.format = crate::export::Format::Original;
                     blocked_ffmpeg = false;
@@ -4339,7 +4347,7 @@ impl App {
                     ui.set_max_width((width - 36.0).max(160.0));
                     ui.add(Label::new(RichText::new(&title).size(18.0).family(theme::bold()).color(p.text)).truncate());
                     ui.add_space(2.0);
-                    ui.label(RichText::new("Kept on this PC").size(12.5).color(p.dim));
+                    ui.label(RichText::new(concat!("Kept on ", crate::os::this_pc!())).size(12.5).color(p.dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
                     if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
@@ -4518,7 +4526,7 @@ impl App {
                 // What no longer keeping it does, said before it is done: nothing is
                 // deleted and the list itself is untouched.
                 let here = if tally.done == 1 { "The 1 song already here stays".to_owned() } else { format!("The {} songs already here stay", count(tally.done)) };
-                ui.add(Label::new(RichText::new(format!("Stop keeping {title} on this PC?")).size(14.5).family(theme::bold()).color(p.text)).wrap());
+                ui.add(Label::new(RichText::new(format!(concat!("Stop keeping {} on ", crate::os::this_pc!(), "?"), title)).size(14.5).family(theme::bold()).color(p.text)).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new(RichText::new(format!("{here} until the space is needed. Songs not here yet won't be downloaded. {title} itself isn't changed.")).size(12.5).color(p.dim)).wrap());
                 ui.add_space(12.0);
@@ -5108,7 +5116,7 @@ impl App {
                     if crate::settings::switch(ui, d.include) {
                         d.toggle_include();
                     }
-                    ui.add(Label::new(RichText::new("Include technical details (version, Windows build, recent error)").size(12.5).color(p.text)).wrap());
+                    ui.add(Label::new(RichText::new(if cfg!(windows) { "Include technical details (version, Windows build, recent error)" } else { "Include technical details (version, system version, recent error)" }).size(12.5).color(p.text)).wrap());
                 });
                 if d.include {
                     ui.add_space(6.0);
@@ -5464,8 +5472,8 @@ impl App {
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)));
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};
-        let name = if self.viz_style == OFF { "No visualiser" } else { LOOKS[place(self.viz_style)].1 };
-        if switch(&mut corner, name, self.viz_style != OFF, "Change the visualiser's look") {
+        let name = if self.viz_style == OFF { "No visualizer" } else { LOOKS[place(self.viz_style)].1 };
+        if switch(&mut corner, name, self.viz_style != OFF, "Change the visualizer's look") {
             self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
@@ -6490,7 +6498,10 @@ impl App {
                 // side panel (queue, For You, recent) and Now Playing.
                 let queue_words = queue_words(words);
                 let queue_shown = self.side_open() && !self.side_party;
-                if pill(ui, &queue_words, queue_shown, &keys::hint(if queue_shown { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)) {
+                let queue = ui.scope(|ui| pill(ui, &queue_words, queue_shown, &keys::hint(if queue_shown { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)));
+                // (What the tour lights for For You while the side panel is closed.)
+                crate::tour::mark(ui, "queue-button", queue.response.rect);
+                if queue.inner {
                     self.set_side(!queue_shown);
                     self.side_party = false;
                     self.side_visit += 1;
@@ -6563,6 +6574,7 @@ impl App {
                 {
                     let (rect, audio) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     let rect = snap(ui, rect);
+                    crate::tour::mark(ui, "audio", rect);
                     paint_ctl(ui, rect, &audio, "\u{f1de}", 14.0, if self.eq_on { p.accent2 } else { p.dim });
                     let audio = hover(audio.on_hover_cursor(egui::CursorIcon::PointingHand), "Audio: equalizer, output device and delay");
                     egui::Popup::menu(&audio)
@@ -6625,7 +6637,7 @@ impl App {
                 // one labelled button here, nearest the transport controls.
                 ui.add_space(6.0);
                 let big = matches!(self.nav, Some(Nav::NowPlaying));
-                let now_playing = ui.scope(|ui| pill(ui, &lyrics_words(words), big, &keys::hint("Now playing: cover, lyrics, visualiser and song details", Hot::NowPlaying)));
+                let now_playing = ui.scope(|ui| pill(ui, &lyrics_words(words), big, &keys::hint("Now playing: cover, lyrics, visualizer and song details", Hot::NowPlaying)));
                 crate::tour::mark(ui, "now-playing", now_playing.response.rect);
                 if now_playing.inner {
                     if big { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
@@ -7450,6 +7462,7 @@ impl App {
     }
 
     /// Side panel tab: songs like the one playing, each one click away from the queue.
+    /// (What it says with none to list: see `NoSuggestions`.)
     fn suggested_ui(&mut self, ui: &mut Ui, player: &crate::player::PlayerHandle) {
         let p = pal();
         let cur = player.state.locked().current().cloned();
@@ -7457,7 +7470,13 @@ impl App {
             ui.label(RichText::new("Play a song and suggestions based on it show up here.").color(p.dim));
             return;
         };
-        self.want_suggestions(&ui.ctx().clone(), &cur);
+        // Songs like it are found online: off the internet none are asked for (what
+        // was found before is still shown), and the panel says so rather than search
+        // for ever or call it nothing.
+        let online = crate::net::up();
+        if online {
+            self.want_suggestions(&ui.ctx().clone(), &cur);
+        }
         let list = self.suggested.as_ref().filter(|(uri, _)| *uri == cur.uri).and_then(|(_, list)| list.clone());
         // Songs already waiting in the queue are not offered again: the party's, listening
         // along (this PC's own isn't what plays next then).
@@ -7484,16 +7503,19 @@ impl App {
             ui.add(Label::new(RichText::new(&cur.name).color(p.accent)).truncate());
         });
         ui.add_space(8.0);
-        let Some(list) = &list else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("Finding songs like this…").color(p.dim));
+        let limited = crate::youtube::refused().then(|| crate::limits::words("YouTube", crate::youtube::refused_minutes()));
+        if let Some(none) = NoSuggestions::of(online, crate::net::working_offline(), list.as_ref().map(Vec::len), limited) {
+            let (heading, words) = none.words();
+            if let Some(heading) = heading {
+                ui.label(RichText::new(heading).strong().family(theme::bold()).color(p.text));
+                ui.add_space(2.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if none == NoSuggestions::Finding {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(words).color(p.dim));
             });
-            return;
-        };
-        if list.is_empty() {
-            let why = if crate::youtube::refused() { format!("{}, so there are no suggestions until then.", crate::limits::words("YouTube", crate::youtube::refused_minutes())) } else { "Nothing similar was found for this one.".to_owned() };
-            ui.label(RichText::new(why).color(p.dim));
             return;
         }
         if fresh.is_empty() {
@@ -9948,6 +9970,99 @@ fn a_song_s_heart_stays_while_its_more_menu_is_open() {
 /// An artist's page that fell back to this PC's songs (offline, their own could not
 /// load) is headed "On this PC" and lists them all, though the artist is known by id.
 #[cfg(test)]
+/// For You with nothing to list says why. Off the internet that is the reason, by
+/// chance or by choice, never a search that can't end nor "nothing similar"; what was
+/// found before is still listed.
+#[test]
+fn for_you_offline_says_so_instead_of_nothing_similar() {
+    use NoSuggestions as No;
+    // Songs found: listed, online or off.
+    for online in [true, false] {
+        assert_eq!(No::of(online, false, Some(12), None), None);
+        assert_eq!(No::of(online, true, Some(1), Some("YouTube is limiting noobify".into())), None);
+    }
+    // Offline with none: said, whether none were found or none were asked for.
+    for found in [None, Some(0)] {
+        assert_eq!(No::of(false, false, found, None), Some(No::Offline));
+        assert_eq!(No::of(false, true, found, None), Some(No::WorkingOffline));
+        // (Being offline is the reason even while YouTube is limiting.)
+        assert_eq!(No::of(false, false, found, Some("x".into())), Some(No::Offline));
+    }
+    // Online: looked for, limited, or none found, as before.
+    assert_eq!(No::of(true, false, None, None), Some(No::Finding));
+    assert_eq!(No::of(true, false, Some(0), None), Some(No::None));
+    assert_eq!(No::of(true, false, Some(0), Some("YouTube is limiting noobify for 12 minutes".into())), Some(No::Limited("YouTube is limiting noobify for 12 minutes".into())));
+    let (head, words) = No::Offline.words();
+    assert_eq!(head, Some("You're offline"));
+    assert!(words.contains("found online") && words.contains("once the internet is back"), "{words}");
+    let (head, words) = No::WorkingOffline.words();
+    assert_eq!(head, Some("Working offline"));
+    assert!(words.contains("Turn off Work offline in Settings"), "{words}");
+    for off in [No::Offline, No::WorkingOffline] {
+        let (_, words) = off.words();
+        assert!(!words.contains("Nothing similar") && !words.contains("Finding"), "{words}");
+    }
+    assert_eq!(No::None.words(), (None, "Nothing similar was found for this one.".to_owned()));
+    assert_eq!(No::Finding.words(), (None, "Finding songs like this…".to_owned()));
+    assert_eq!(No::Limited("YouTube said wait".into()).words().1, "YouTube said wait, so there are no suggestions until then.");
+    // The panel asks nothing while offline, and says what `of` gives.
+    let src = include_str!("views.rs").replace("\r\n", "\n");
+    let code = &src[src.find("fn suggested_ui(").unwrap()..];
+    let code = &code[..code.find("\n    }\n").unwrap()];
+    assert!(code.contains("let online = crate::net::up();\n        if online {\n            self.want_suggestions("));
+    assert!(code.contains("NoSuggestions::of(online, crate::net::working_offline(), list.as_ref().map(Vec::len), limited)"));
+}
+
+/// A search with nothing to show: offline it says only the songs here were searched,
+/// and why; online it gives a hint to go on with.
+#[test]
+fn an_empty_search_says_why_offline_and_what_to_try_online() {
+    let here = crate::os::words(crate::os::HERE).this;
+    for by_choice in [false, true] {
+        let (line, hint) = search_empty(false, by_choice, false);
+        assert_eq!(line, format!("Nothing on {here} matches this search."));
+        assert!(hint.contains("only your own files and downloaded songs are searched"), "{hint}");
+        assert!(!line.contains("Nothing from here") && !hint.contains("spelling"));
+        // SoundCloud wasn't asked: it isn't said to have nothing.
+        assert_eq!(search_empty(false, by_choice, true), (line, hint));
+    }
+    assert!(search_empty(false, false, false).1.starts_with("You're offline") && search_empty(false, false, false).1.contains("comes back with the internet"));
+    assert!(search_empty(false, true, false).1.starts_with("Working offline") && search_empty(false, true, false).1.contains("Turn off Work offline in Settings"));
+    assert_eq!(search_empty(true, false, false), ("Nothing from here for this search.", "Try another spelling or fewer words. A pasted link works too."));
+    assert_eq!(search_empty(true, false, true), ("SoundCloud has nothing for this search that plays without a subscription.", "Try All sources above, or another spelling."));
+    // (Working offline is never "up": the first is what counts.)
+    assert_eq!(search_empty(true, true, false), search_empty(true, false, false));
+    // Every kind's empty list says it this way.
+    let code = include_str!("views.rs").replace("\r\n", "\n");
+    assert_eq!(code.matches(concat!("search_empty", "_ui(ui, ")).count(), 3);
+    assert!(!code.contains(concat!("ui.label(RichText::new(", "\"Nothing from here for this search.\")")));
+    assert!(code.contains(concat!("search_empty", "(crate::net::up(), crate::net::working_offline(), soundcloud)")));
+}
+
+/// What shows is spelled the American way: Favorites, colors, visualizer, Maximize.
+/// (Names in the code, settings' hidden search words and saved fields are as they were.)
+#[test]
+fn what_is_shown_is_spelled_the_american_way() {
+    assert_eq!(crate::dig::MODES[3], "Favorites");
+    for (name, src) in [("views.rs", include_str!("views.rs")), ("tour.rs", include_str!("tour.rs")), ("dig.rs", include_str!("dig.rs"))] {
+        let src = src.replace("\r\n", "\n");
+        // (Spelled in halves here, so this list is not itself what it looks for.)
+        let uk: Vec<String> = [("Favo", "urite"), ("favo", "urite"), ("colo", "ur"), ("Colo", "ur"), ("isuali", "ser"), ("aximi", "se"), ("inimi", "se")].iter().map(|(a, b)| format!("{a}{b}")).collect();
+        for (n, line) in src.lines().enumerate() {
+            // Comments aside, and what a test says when it fails, which nobody is shown.
+            if line.trim_start().starts_with("//") || line.contains("assert") || line.contains(".expect(") {
+                continue;
+            }
+            // What is between quotes on the line: the words that show.
+            for said in line.split('"').skip(1).step_by(2) {
+                for uk in &uk {
+                    assert!(!said.contains(uk.as_str()), "{name}:{}: \u{201c}{said}\u{201d} shows \u{201c}{uk}\u{201d}", n + 1);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn an_artist_s_page_from_this_pc_lists_all_that_is_here() {
     assert!(top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), false));
@@ -9961,7 +10076,7 @@ fn an_artist_s_page_from_this_pc_lists_all_that_is_here() {
     let src = include_str!("views.rs");
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     assert!(code.contains("let top_five = top_five(artist.as_deref(), self.page.here);"));
-    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five { \"Popular\" } else { \"On this PC\" }"));
+    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five { \"Popular\" } else { concat!(\"On \", crate::os::this_pc!()) }"));
 }
 
 /// The search shortcut (`/` or Ctrl+K) goes to the search box with what is in it
@@ -10069,7 +10184,7 @@ fn list_chips(ui: &mut Ui, tracks: &[Track], only: &crate::arrange::Only) -> Opt
             ui.add_space(8.0);
         }
         let others: [(&str, bool, &str); 3] = [
-            ("Downloaded", only.downloaded, "Only songs downloaded to this PC: they start at once, and play offline"),
+            ("Downloaded", only.downloaded, concat!("Only songs downloaded to ", crate::os::this_pc!(), ": they start at once, and play offline")),
             ("Has music video", only.video, "Only songs with a music video. Known for songs whose video has been looked up"),
             ("Not played yet", only.unplayed, "Only songs you haven't played in noobify (nor in a Spotify history you brought in)"),
         ];
@@ -10404,7 +10519,7 @@ pub(crate) fn window_buttons(ui: &mut Ui) {
     let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     ui.spacing_mut().item_spacing.x = 2.0;
     let locked = crate::pin::locked();
-    for (kind, tip) in [(2, "Close"), (1, if maxed { "Restore" } else { "Maximise" }), (0, "Minimise")] {
+    for (kind, tip) in [(2, "Close"), (1, if maxed { "Restore" } else { "Maximize" }), (0, "Minimize")] {
         // (A window pinned in place keeps its size.)
         if kind == 1 && locked {
             continue;
@@ -10724,13 +10839,13 @@ impl crate::App {
         let records = if records_from == "Spotify" { "Spotify" } else { "Catalogue" };
         // The kinds, each with how many it has.
         let counts = [0, shown.len(), cards_of(crate::SLOT_ARTISTS, src).len(), cards_of(crate::SLOT_ALBUMS, src).len(), cards_of(crate::SLOT_PLAYLISTS, src).len(), songs_of(crate::SLOT_LIBRARY, src).len() + own_lists(src).len()];
-        let kinds: Vec<(u8, String, &str)> = [(0u8, "All", "Everything found, the best of each kind first"), (1, "Songs", "Every song found, records first, then uploads"), (2, "Artists", "Artists"), (3, "Albums", "Albums and singles"), (4, "Playlists", "Your playlists, then Spotify's"), (5, "Library", "Your own: songs on this PC, liked and kept, and your playlists")]
+        let kinds: Vec<(u8, String, &str)> = [(0u8, "All", "Everything found, the best of each kind first"), (1, "Songs", "Every song found, records first, then uploads"), (2, "Artists", "Artists"), (3, "Albums", "Albums and singles"), (4, "Playlists", "Your playlists, then Spotify's"), (5, "Library", concat!("Your own: songs on ", crate::os::this_pc!(), ", liked and kept, and your playlists"))]
             .into_iter()
             .filter(|(n, _, _)| *n <= 1 || counts[*n as usize] > 0 || ty == *n)
             .map(|(n, label, hint)| (n, if n == 0 { label.to_owned() } else { format!("{label}  {}", counts[n as usize]) }, hint))
             .collect();
         let sc_waiting = self.loading && hits(3) == 0;
-        let sources: Vec<(u8, String, &str)> = [(0u8, "All", "Every source"), (1, records, "Records from Spotify, or the open catalogue without it"), (2, "YouTube", "Uploads on YouTube"), (3, "SoundCloud", "Tracks on SoundCloud that play without a subscription"), (4, "Local", "Yours: files on this PC and your playlists")]
+        let sources: Vec<(u8, String, &str)> = [(0u8, "All", "Every source"), (1, records, "Records from Spotify, or the open catalogue without it"), (2, "YouTube", "Uploads on YouTube"), (3, "SoundCloud", "Tracks on SoundCloud that play without a subscription"), (4, "Local", concat!("Yours: files on ", crate::os::this_pc!(), " and your playlists"))]
             .into_iter()
             .filter(|(n, _, _)| *n == 0 || *n == src || hits(*n) > 0 || (*n == 3 && sc_waiting))
             .map(|(n, label, hint)| (n, if n == 3 && sc_waiting { format!("{label} \u{2026}") } else { label.to_owned() }, hint))
@@ -10800,7 +10915,7 @@ impl crate::App {
                 }
                 let top = self.search_top.1.clone();
                 if hero.is_none() && top.is_empty() && !self.loading && (1..=6).all(|n| cards_of(n, src).is_empty() && songs_of(n, src).is_empty()) {
-                    ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
+                    search_empty_ui(ui, false);
                 }
                 let wide = width >= 720.0;
                 let bare = hero.as_ref().is_some_and(|h| self.radio_bare(h.kind, &h.card));
@@ -10885,7 +11000,7 @@ impl crate::App {
             }
             1 => {
                 if shown.is_empty() && !(self.loading && src == 3) {
-                    ui.label(RichText::new(if src == 3 { "SoundCloud has nothing for this search that plays without a subscription." } else { "Nothing from here for this search." }).size(13.0).color(p.dim));
+                    search_empty_ui(ui, src == 3);
                 }
             }
             2..=4 => {
@@ -10896,7 +11011,7 @@ impl crate::App {
                 };
                 let cards = cards_of(n, src);
                 if cards.is_empty() {
-                    ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
+                    search_empty_ui(ui, false);
                 }
                 if let Some(a) = self.shelf_cards(ui, &cards, card_w) {
                     act = Some(a);
@@ -12542,13 +12657,78 @@ fn song_line(ui: &mut Ui, t: &Track, dot: Color32, hint: Option<&str>) {
     }
 }
 
+/// Why For You has no songs to list, when it has none.
+#[derive(Clone, PartialEq, Debug)]
+enum NoSuggestions {
+    /// Off the internet, where they are found: the PC is offline.
+    Offline,
+    /// Off it by choice ("Work offline").
+    WorkingOffline,
+    /// Being looked for.
+    Finding,
+    /// YouTube is limiting noobify (what it said of the wait).
+    Limited(String),
+    /// Looked for, and none found.
+    None,
+}
+
+impl NoSuggestions {
+    /// `found`: how many songs were found for the one playing (`None`: not looked for
+    /// yet, or still being). Songs found before going offline are still listed; with
+    /// none, being offline is the reason given, never a search that can't end or
+    /// "nothing similar", which nobody was asked.
+    fn of(online: bool, by_choice: bool, found: Option<usize>, limited: Option<String>) -> Option<NoSuggestions> {
+        match found {
+            Some(n) if n > 0 => None,
+            _ if !online && by_choice => Some(NoSuggestions::WorkingOffline),
+            _ if !online => Some(NoSuggestions::Offline),
+            None => Some(NoSuggestions::Finding),
+            Some(_) => Some(limited.map_or(NoSuggestions::None, NoSuggestions::Limited)),
+        }
+    }
+
+    /// A heading, where it is a state of its own, and the line under it.
+    fn words(&self) -> (Option<&'static str>, String) {
+        match self {
+            NoSuggestions::Offline => (Some("You're offline"), "Suggestions are found online, so they'll be here again once the internet is back. Your queue plays on meanwhile.".to_owned()),
+            NoSuggestions::WorkingOffline => (Some("Working offline"), "Suggestions are found online. Turn off Work offline in Settings to get them.".to_owned()),
+            NoSuggestions::Finding => (None, "Finding songs like this…".to_owned()),
+            NoSuggestions::Limited(wait) => (None, format!("{wait}, so there are no suggestions until then.")),
+            NoSuggestions::None => (None, "Nothing similar was found for this one.".to_owned()),
+        }
+    }
+}
+
+/// What a search with nothing to show says, and a hint under it. Off the internet
+/// only the songs here are searched (see `Msg::Page`'s "Offline: showing songs…"),
+/// so that is what came up empty, and why; online, what to try next. `soundcloud`:
+/// the songs asked of SoundCloud alone.
+fn search_empty(online: bool, by_choice: bool, soundcloud: bool) -> (&'static str, &'static str) {
+    const HERE: &str = concat!("Nothing on ", crate::os::this_pc!(), " matches this search.");
+    match (online, by_choice) {
+        (false, true) => (HERE, "Working offline, only your own files and downloaded songs are searched. Turn off Work offline in Settings to search everywhere."),
+        (false, false) => (HERE, "You're offline, so only your own files and downloaded songs are searched. The rest comes back with the internet."),
+        (true, _) if soundcloud => ("SoundCloud has nothing for this search that plays without a subscription.", "Try All sources above, or another spelling."),
+        (true, _) => ("Nothing from here for this search.", "Try another spelling or fewer words. A pasted link works too."),
+    }
+}
+
+fn search_empty_ui(ui: &mut Ui, soundcloud: bool) {
+    let p = pal();
+    let (line, hint) = search_empty(crate::net::up(), crate::net::working_offline(), soundcloud);
+    ui.label(RichText::new(line).size(13.0).color(p.text));
+    ui.add_space(2.0);
+    ui.add(Label::new(RichText::new(hint).size(12.5).color(p.dim)).wrap());
+}
+
 /// What the player bar's "YouTube limited" says when pointed at: what YouTube said and
 /// when, what noobify does meanwhile, and the check the listener can ask for.
 fn youtube_limit_hint() -> String {
     let yt = &crate::limits::YOUTUBE;
     let said = yt.said_words().map(|s| format!("{s}. ")).unwrap_or_default();
     let mut hint = format!(
-        "{said}{}. Nothing in the background is asked of YouTube until then, so the wait doesn't grow, but a song you start yourself still gets a try (one a minute at most). Songs already on this PC play as usual; others play from the very same song on Spotify, SoundCloud or this PC where there is one (marked under the title), and the rest are dimmed and passed over.",
+        concat!("{}{}. Nothing in the background is asked of YouTube until then, so the wait doesn't grow, but a song you start yourself still gets a try (one a minute at most). Songs already on ", crate::os::this_pc!(), " play as usual; others play from the very same song on Spotify, SoundCloud or ", crate::os::this_pc!(), " where there is one (marked under the title), and the rest are dimmed and passed over."),
+        said,
         crate::limits::words("YouTube", crate::youtube::refused_minutes())
     );
     hint.push_str("\n\n");
@@ -13897,7 +14077,7 @@ fn share_popover(ui: &mut Ui, seen: &crate::ShareSeen, expiry: &mut crate::share
     }
     if seen.skipped > 0 {
         let n = seen.skipped;
-        ui.add(Label::new(RichText::new(format!("{n} song{} from your own files {} left out: they never leave your PC.", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" })).size(11.0).color(p.dim)).wrap());
+        ui.add(Label::new(RichText::new(format!(concat!("{} song{} from your own files {} left out: they never leave ", crate::os::your_pc!(), "."), n, if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" })).size(11.0).color(p.dim)).wrap());
     }
     act
 }
@@ -13968,7 +14148,7 @@ fn share_said(title: &str, shared: &crate::share::Shared) -> (Option<crate::shar
     use crate::share::Shared;
     match shared {
         Shared::Link(link, 0) => (Some(link.clone()), format!("Link to {title} copied. Anyone with it can open the playlist in noobify ({})", crate::share::time_left(link, crate::now_secs()))),
-        Shared::Link(link, own) => (Some(link.clone()), format!("Link to {title} copied. {own} song{} from your own files {} left out: they never leave your PC", if *own == 1 { "" } else { "s" }, if *own == 1 { "was" } else { "were" })),
+        Shared::Link(link, own) => (Some(link.clone()), format!(concat!("Link to {} copied. {} song{} from your own files {} left out: they never leave ", crate::os::your_pc!()), title, own, if *own == 1 { "" } else { "s" }, if *own == 1 { "was" } else { "were" })),
         Shared::OnlyOwn => (None, format!("{title} has only your own files, and those aren't uploaded as links. Sharing them as a folder comes next")),
         Shared::Empty => (None, format!("Nothing in {title} to share")),
     }
@@ -14565,9 +14745,9 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         if gone {
             resp.clone().on_hover_text("This file isn't where it was any more, and noobify couldn't find where it went. Right-click it and pick Locate file\u{2026}");
         } else if waits && offline {
-            resp.clone().on_hover_text("Offline. This song isn't on this PC, so it's passed over until you're back online.");
+            resp.clone().on_hover_text(concat!("Offline. This song isn't on ", crate::os::this_pc!(), ", so it's passed over until you're back online."));
         } else if waits {
-            resp.clone().on_hover_text(format!("{}. This song isn't on this PC, and no stand-in that is the very same song was found, so it's passed over until then.", crate::limits::words("YouTube", crate::youtube::refused_minutes())));
+            resp.clone().on_hover_text(format!(concat!("{}. This song isn't on ", crate::os::this_pc!(), ", and no stand-in that is the very same song was found, so it's passed over until then."), crate::limits::words("YouTube", crate::youtube::refused_minutes())));
         }
         // Hovering a row turns its number into a play (or pause) button.
         let number = Rect::from_min_max(rect.left_top(), pos2(rect.left() + 44.0, rect.bottom()));

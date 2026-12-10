@@ -3473,7 +3473,7 @@ pub fn why_slow(source: &Source) -> String {
 /// What's said of a song that can't play while YouTube is limiting noobify. (Kept clear
 /// of the words `said` rewrites, so it's shown as written.)
 fn limited_words() -> String {
-    format!("{}. No other copy of this song was found; songs on this PC and their stand-ins still play", crate::limits::words("YouTube", minutes_left()))
+    format!(concat!("{}. No other copy of this song was found; songs on ", crate::os::this_pc!(), " and their stand-ins still play"), crate::limits::words("YouTube", minutes_left()))
 }
 
 /// Whether this song is playing from another upload on SoundCloud standing in for
@@ -3519,7 +3519,7 @@ fn reason(said: &str) -> String {
     let s = said.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
     if offline_error(said) {
-        "This PC is offline: the song comes once it is back on the internet".into()
+        concat!(crate::os::this_pc_cap!(), " is offline: the song comes once it is back on the internet").into()
     } else if has(&["requested format is not available", "drm protected"]) {
         "This one is for SoundCloud's subscribers only".into()
     // (The status itself: "429" alone is also in a video's or a track's id.)
@@ -5956,7 +5956,7 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
         cmd.args(["-af", &resample]);
     }
     cmd.args(["-vn", "-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "pipe:1"]);
-    cmd.stdout(Stdio::piped()).stderr(debug_output()).spawn().map_err(|_| "Playing a song needs ffmpeg, which was not found on this PC".to_owned())
+    cmd.stdout(Stdio::piped()).stderr(debug_output()).spawn().map_err(|_| concat!("Playing a song needs ffmpeg, which was not found on ", crate::os::this_pc!()).to_owned())
 }
 
 /// `volume` holds the bits of an `f32` between 0 and 1.

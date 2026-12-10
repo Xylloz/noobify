@@ -69,7 +69,7 @@ pub enum Failure {
 }
 
 /// Why something wasn't asked, said the same everywhere.
-pub const OFFLINE: &str = "This PC is offline";
+pub const OFFLINE: &str = concat!(crate::os::this_pc_cap!(), " is offline");
 
 /// What a control that can't work offline says when pointed at.
 pub const NEEDS: &str = "Needs the internet";
@@ -321,9 +321,9 @@ pub fn state() -> State {
 pub fn chip() -> Option<(&'static str, &'static str)> {
     match state() {
         State::Up => None,
-        State::Down => Some(("Offline", "This PC is offline. Songs on this PC and downloaded songs play; the rest are passed over until it's back online.")),
-        State::Captive => Some(("Network sign-in", "This network wants you to sign in (in a browser) before it lets anything through. Songs on this PC and downloaded songs play meanwhile.")),
-        State::WorkingOffline => Some(("Working offline", "Working offline: only songs on this PC and downloaded songs play. Click to change it in Settings.")),
+        State::Down => Some(("Offline", concat!(crate::os::this_pc_cap!(), " is offline. Songs on ", crate::os::this_pc!(), " and downloaded songs play; the rest are passed over until it's back online."))),
+        State::Captive => Some(("Network sign-in", concat!("This network wants you to sign in (in a browser) before it lets anything through. Songs on ", crate::os::this_pc!(), " and downloaded songs play meanwhile."))),
+        State::WorkingOffline => Some(("Working offline", concat!("Working offline: only songs on ", crate::os::this_pc!(), " and downloaded songs play. Click to change it in Settings."))),
     }
 }
 

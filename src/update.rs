@@ -128,9 +128,9 @@ impl State {
             State::Checking => "Looking for updates...".to_owned(),
             State::Current => "Up to date.".to_owned(),
             State::Available(m) if going_back(&m.version) && installed() => format!("Stable noobify {} is out, to go back to from this experimental version.", m.version),
-            State::Available(m) if going_back(&m.version) => format!("Stable noobify {} is out, to go back to. This copy was unzipped, not installed, so it is replaced by hand.", m.version),
+            State::Available(m) if going_back(&m.version) => format!("Stable noobify {} is out, to go back to. {}", m.version, by_hand(crate::os::HERE)),
             State::Available(m) if installed() => format!("noobify {} is out.", label(&m.version)),
-            State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", label(&m.version)),
+            State::Available(m) => format!("noobify {} is out. {}", label(&m.version), by_hand(crate::os::HERE)),
             State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", label(&m.version)),
             State::Ready(m) if going_back(&m.version) => format!("Stable noobify {} is ready. Restarting goes back to it; your library and settings are kept.", m.version),
             State::Ready(m) if older(&m.version) => format!("noobify {} is ready. Restarting goes back to it; your library and settings are kept, and updates wait until you choose to update.", label(&m.version)),
@@ -265,6 +265,18 @@ fn set(state: State) {
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
     if let Some(window) = WINDOW.get() {
         window.request_repaint();
+    }
+}
+
+/// How a copy that can't update itself is told to get a new version, said after the
+/// news of one. On Windows that is a copy unzipped rather than set up; on macOS and
+/// Linux it is every copy (see `installed`), an app or a folder that was never
+/// "unzipped, not installed", so each is told what replacing it means there.
+pub fn by_hand(os: crate::os::Os) -> &'static str {
+    match os {
+        crate::os::Os::Windows => "This copy was unzipped, not installed, so it is replaced by hand.",
+        crate::os::Os::Mac => "On a Mac it is updated by hand: download the new Noobify.app and replace this one with it. Your library and settings are kept.",
+        crate::os::Os::Linux => "On Linux it is updated by hand: download the new version and unpack it in place of this folder. Your library and settings are kept.",
     }
 }
 
@@ -1343,6 +1355,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// A copy that can't update itself is told how it is replaced on its own system:
+    /// only Windows' was "unzipped, not installed".
+    #[test]
+    fn a_copy_replaced_by_hand_is_told_how_on_its_own_system() {
+        use crate::os::Os;
+        assert_eq!(by_hand(Os::Windows), "This copy was unzipped, not installed, so it is replaced by hand.");
+        for (os, means) in [(Os::Mac, "Noobify.app"), (Os::Linux, "unpack")] {
+            let said = by_hand(os);
+            assert!(said.contains(means) && said.contains("by hand") && said.contains("library and settings are kept"), "{said}");
+            assert!(!said.contains("unzipped") && !said.contains("installed") && !said.contains("setup") && !said.contains(".exe"), "{said}");
+        }
+        // The Settings page's sentence ends in this system's, for a copy that isn't set up.
+        let m = Manifest { version: "9.9.9".into(), ..Default::default() };
+        if !installed() {
+            assert_eq!(State::Available(m).words(), format!("noobify 9.9.9 is out. {}", by_hand(crate::os::HERE)));
+        }
+        // Not older than this goes back: the floor is where it was.
+        assert_eq!(FLOOR, "0.5.0");
+    }
 
     #[test]
     fn a_blocked_update_points_at_its_own_release() {

@@ -65,9 +65,9 @@ impl ArtistViewModel {
     pub fn page(self, offline: bool) -> Page {
         let n = self.tracks.len();
         let here = match n {
-            0 => "Nothing of theirs is on this PC".to_owned(),
-            1 => "1 song on this PC".to_owned(),
-            n => format!("{n} songs on this PC"),
+            0 => concat!("Nothing of theirs is on ", crate::os::this_pc!()).to_owned(),
+            1 => concat!("1 song on ", crate::os::this_pc!()).to_owned(),
+            n => format!(concat!("{} songs on ", crate::os::this_pc!()), n),
         };
         let why = if offline { "the rest of their page loads once you are back online" } else { "nobody of this name was found to look up" };
         Page { label: "artist", title: self.name, sub: format!("{here} \u{b7} {why}"), art: self.art, tracks: self.tracks, here: true, ..Default::default() }
@@ -238,7 +238,7 @@ mod tests {
         // Nothing of theirs here: offline the page says so; online, that nobody was found.
         let nobody = ArtistRef::Local(named("Nobody Known"));
         let Unfound::Page(page) = unfound(&nobody, &pool, false) else { panic!("offline, a page still") };
-        assert!(page.tracks.is_empty() && page.title == "Nobody Known" && page.sub.starts_with("Nothing of theirs is on this PC") && page.sub.contains("back online"));
+        assert!(page.tracks.is_empty() && page.title == "Nobody Known" && page.sub.starts_with(concat!("Nothing of theirs is on ", crate::os::this_pc!())) && page.sub.contains("back online"));
         assert!(matches!(unfound(&nobody, &pool, true), Unfound::Nobody));
         // A card that asks for a search gets one online, and offline when nothing is here.
         let ask = |name: &str| ArtistRef::ByName(Card { name: name.into(), sub: crate::OR_SEARCH.into(), ..Default::default() });

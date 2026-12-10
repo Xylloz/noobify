@@ -362,10 +362,14 @@ pub fn next(n: u8) -> u8 {
     LISTED[(at + 1) % LISTED.len()]
 }
 
-/// Why theme `n` can't look as it should on this PC, if so.
+/// Why theme `n` can't look as it should on this computer, if so.
 pub fn unavailable(n: u8) -> Option<&'static str> {
-    (theme(n).ground == Ground::Glass && !glass::possible()).then_some("Clear needs Windows 11: here it looks like Desktop.")
+    (theme(n).ground == Ground::Glass && !glass::possible()).then_some(NO_GLASS)
 }
+
+/// Why Clear looks like Desktop here. Windows 10 is told what it would take; a Mac or
+/// Linux, which no version of Windows is the answer for, only that it isn't here.
+const NO_GLASS: &str = if cfg!(windows) { "Clear needs Windows 11: here it looks like Desktop." } else { concat!("Clear's frosted glass isn't available on ", crate::os::this_pc!(), ": here it looks like Desktop.") };
 
 /// The theme saved as `n`; one this noobify doesn't know is Dark.
 pub fn theme(n: u8) -> &'static Theme {

@@ -465,7 +465,7 @@ impl Limiter {
             Check::Checking => "Checking\u{2026}".to_owned(),
             Check::Found(Probe::Back, _) => format!("{}.", back_words(self.name)),
             Check::Found(Probe::Refused(_), _) => format!("Still limited. noobify checks again by itself in about {}.", wait(self.minutes())),
-            Check::Found(Probe::NoAnswer, _) => format!("{} didn't answer. Is this PC online?", self.name),
+            Check::Found(Probe::NoAnswer, _) => format!(concat!("{} didn't answer. Is ", crate::os::this_pc!(), " online?"), self.name),
         })
     }
 

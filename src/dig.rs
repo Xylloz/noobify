@@ -2564,7 +2564,7 @@ pub const ERAS: [&str; 7] = ["Before 1970", "1970s", "1980s", "1990s", "2000s", 
 /// How far down to dig, each with the most plays a song may have.
 pub const DEPTHS: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 250K plays", 250_000), ("Under 25K plays", 25_000)];
 /// The last is another source altogether: records from Discogs (see `discogs`).
-pub const MODES: [&str; 5] = ["Shuffle", "For You", "Trending", "Favourites", "Discogs"];
+pub const MODES: [&str; 5] = ["Shuffle", "For You", "Trending", "Favorites", "Discogs"];
 
 impl Filter {
     fn takes(&self, cr: &Crate) -> bool {
@@ -4397,7 +4397,7 @@ pub(crate) mod counts {
         assert_eq!(filter_said(&trending, &none), "Trending \u{b7} Jazz \u{b7} Europe, North America \u{b7} Under 250K plays");
         assert_eq!(filters_on(&trending, &none), 3);
         let saved = Filter { mode: 3, ..kept };
-        assert_eq!((filter_said(&saved, &none).as_str(), filters_on(&saved, &none)), ("Favourites \u{b7} What you saved while digging", 0));
+        assert_eq!((filter_said(&saved, &none).as_str(), filters_on(&saved, &none)), ("Favorites \u{b7} What you saved while digging", 0));
         // Discogs has rows of its own.
         let discogs = Filter { mode: 4, ..kept };
         assert_eq!(filter_said(&discogs, &none), "Discogs \u{b7} Any genre \u{b7} Any country \u{b7} Any years \u{b7} Anything");

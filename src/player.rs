@@ -3448,7 +3448,7 @@ impl Engine {
                         load_current(&self.tx, &self.loads);
                         return;
                     }
-                    self.fail(format!("Can't play {}: no copy of it was found on this PC or online", track.name));
+                    self.fail(format!(concat!("Can't play {}: no copy of it was found on ", crate::os::this_pc!(), " or online"), track.name));
                     return;
                 }
             }

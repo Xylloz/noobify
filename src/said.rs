@@ -69,7 +69,7 @@ pub fn said(raw: &str, service: &str) -> Said {
     let who = who(raw, service);
     let (headline, advice) = if has(&["not a bot"]) {
         // YouTube's check on this computer, not a sign-in of the listener's (there is none).
-        ("YouTube is limiting noobify for now".to_owned(), "This clears up by itself, usually within minutes. Songs on this PC and from SoundCloud still play.".to_owned())
+        ("YouTube is limiting noobify for now".to_owned(), concat!("This clears up by itself, usually within minutes. Songs on ", crate::os::this_pc!(), " and from SoundCloud still play.").to_owned())
     } else if has(&["rate-limit", "rate limit", "too many requests"]) || code("429") {
         (format!("{who} is asking noobify to slow down"), "This clears up by itself, usually within a few minutes. Nothing is lost: try again shortly.".to_owned())
     } else if has(&["dns", "resolve", "no such host", "connection refused", "connection reset", "network", "timed out", "timeout", "10060", "11001", "10061", "unreachable", "tls", "connect"]) {

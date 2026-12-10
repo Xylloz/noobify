@@ -308,7 +308,7 @@ impl App {
         brand(ui, small);
         let spotify = Way { icon: SPOTIFY, title: "Sign in with Spotify", about: "Brings in your liked songs, playlists and search. The music plays from YouTube and SoundCloud.", first: true, muted: false, soft: false };
         let without = Way { icon: GLOBE, title: "Continue without Spotify", about: "Search and play from YouTube and SoundCloud. Connect Spotify any time from the account menu.", first: false, muted: false, soft: false };
-        let alone = Way { icon: OFFLINE, title: "Use it offline", about: "Plays the music on this PC, and nothing else. Nothing is looked up, downloaded or shared.", first: false, muted: false, soft: true };
+        let alone = Way { icon: OFFLINE, title: "Use it offline", about: concat!("Plays the music on ", crate::os::this_pc!(), ", and nothing else. Nothing is looked up, downloaded or shared."), first: false, muted: false, soft: true };
         let mut picked = None;
         let gap = 8.0;
         if offline && !self.signing_in {
@@ -321,7 +321,7 @@ impl App {
                 ui.label(note);
             });
             ui.add_space(10.0);
-            let first = Way { first: true, about: "Plays the music on this PC, and nothing else. Switch it off any time in Settings.", ..alone };
+            let first = Way { first: true, about: concat!("Plays the music on ", crate::os::this_pc!(), ", and nothing else. Switch it off any time in Settings."), ..alone };
             if way(ui, &first, small, false).0 {
                 picked = Some(Picked::Offline);
             }
@@ -330,7 +330,7 @@ impl App {
                 way(ui, &Way { first: false, muted: true, about: "Needs the internet.", ..w }, small, false);
             }
             ui.add_space(if small { 14.0 } else { 18.0 });
-            footnote(ui, Some(LOCK), "No account. Your library and stats stay on this PC.");
+            footnote(ui, Some(LOCK), concat!("No account. Your library and stats stay on ", crate::os::this_pc!(), "."));
         } else {
             let waiting = self.signing_in;
             let first = if waiting { Way { title: "Waiting for Spotify", about: "Approve noobify in the browser tab that opened. It gives up by itself after five minutes.", ..spotify } } else { spotify };
@@ -357,7 +357,7 @@ impl App {
                 }
                 ctx.request_repaint_after(Duration::from_secs(1));
             } else {
-                footnote(ui, Some(LOCK), "No account. Your library and stats stay on this PC.");
+                footnote(ui, Some(LOCK), concat!("No account. Your library and stats stay on ", crate::os::this_pc!(), "."));
                 ui.add_space(4.0);
                 footnote(ui, None, "Coming from Apple Music? Import after setup \u{2192} Settings.");
             }

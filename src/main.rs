@@ -87,6 +87,7 @@ mod kin;
 mod kinship;
 mod brainz;
 mod art;
+mod os;
 mod output;
 mod transitions;
 mod analyze;
@@ -1179,8 +1180,14 @@ pub(crate) fn alert(text: &str) {
     if crate::offscreen() {
         eprintln!("noobify: {text}");
     }
+    // macOS, Linux: on stderr always (a terminal, a log), and in a message box of the
+    // desktop's own where there is a desktop to show one on (see `procs::dialog`,
+    // which starts it and never waits: no start is held up, with or without a screen).
     #[cfg(not(windows))]
-    eprintln!("noobify: {text}");
+    {
+        eprintln!("noobify: {text}");
+        procs::dialog(text);
+    }
 }
 
 /// Whether noobify.exe was opened straight out of the zip: Windows then unpacks the
@@ -3882,7 +3889,7 @@ impl App {
                 p.media_keys(move || repaint.request_repaint());
                 self.player = Some(p);
             }
-            Err(e) => self.notice = Some(said::with_details("noobify can't play sound: no speakers or headphones were found. Plug some in, or pick one in Windows' sound settings, then restart noobify.", e)),
+            Err(e) => self.notice = Some(said::with_details(concat!("noobify can't play sound: no speakers or headphones were found. Plug some in, or pick one in ", crate::os::systems!(), " sound settings, then restart noobify."), e)),
         }
         self.refresh_library(ctx);
         self.api = Some(api);
@@ -4043,7 +4050,7 @@ impl App {
         }
         if let Some((_, _, label)) = what.iter().rev().find(|(kind, ..)| *kind != dig::SONG_AS_NAMED) {
             let label: String = label.chars().take(40).collect();
-            self.toast = Some((Instant::now(), format!("Noted: less like {label}. Take it back from the account menu")));
+            self.toast = Some((Instant::now(), format!("Noted: less like {label}. Take it back in Settings")));
         }
     }
 
@@ -4106,7 +4113,7 @@ impl App {
                 p.media_keys(move || repaint.request_repaint());
                 self.player = Some(p);
             }
-            Err(e) => self.notice = Some(said::with_details("noobify can't play sound: no speakers or headphones were found. Plug some in, or pick one in Windows' sound settings, then restart noobify.", e)),
+            Err(e) => self.notice = Some(said::with_details(concat!("noobify can't play sound: no speakers or headphones were found. Plug some in, or pick one in ", crate::os::systems!(), " sound settings, then restart noobify."), e)),
         }
         self.api = Some(Api::new(Auth::none()));
         self.start_page(ctx);
@@ -5346,7 +5353,7 @@ impl App {
                         let lists = search::own_lists_matching(&q, &library_lists(&playlists));
                         let c = search::candidates(&[], None, &[], &tracks, &lists);
                         let hero = search::top_result(&q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).map(|i| Hero::of(&c[i]));
-                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub: "Offline: showing songs on this PC".into(), tracks, hero, ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub: concat!("Offline: showing songs on ", crate::os::this_pc!()).into(), tracks, hero, ..Default::default() }));
                         if !lists.is_empty() {
                             send(Msg::Section(id, Section { slot: SLOT_PLAYLISTS, ..shelf("Playlists", Kind::Playlist, lists) }));
                         }
@@ -5759,8 +5766,8 @@ impl App {
         if speak {
             drop(said);
             let words = match now {
-                youtube::Pace::Busy => "You're changing songs quickly, so noobify waits a moment before loading each one from YouTube. That keeps YouTube from limiting you. Songs on this PC still start at once.",
-                _ => "noobify has asked YouTube for a lot in the last few minutes, so for now songs not on this PC take a few seconds to start and music videos wait. That keeps YouTube from limiting you. Songs on this PC still play at once.",
+                youtube::Pace::Busy => concat!("You're changing songs quickly, so noobify waits a moment before loading each one from YouTube. That keeps YouTube from limiting you. Songs on ", crate::os::this_pc!(), " still start at once."),
+                _ => concat!("noobify has asked YouTube for a lot in the last few minutes, so for now songs not on ", crate::os::this_pc!(), " take a few seconds to start and music videos wait. That keeps YouTube from limiting you. Songs on ", crate::os::this_pc!(), " still play at once."),
             };
             self.say(words.to_owned(), None);
         }
@@ -5775,7 +5782,7 @@ impl App {
             if service != "YouTube" {
                 continue;
             }
-            let words = if held { format!("{}. Songs on this PC, and stand-ins from elsewhere, still play.", limits::words(service, limits::YOUTUBE.minutes())) } else { format!("{}.", limits::back_words(service)) };
+            let words = if held { format!(concat!("{}. Songs on ", crate::os::this_pc!(), ", and stand-ins from elsewhere, still play."), limits::words(service, limits::YOUTUBE.minutes())) } else { format!("{}.", limits::back_words(service)) };
             self.say(words, None);
             // Back: a song stopped on YouTube's limit no longer says so (clicked again,
             // it comes from YouTube as usual).

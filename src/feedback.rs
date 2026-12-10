@@ -245,6 +245,56 @@ pub struct Facts {
     pub error: Option<String>,
 }
 
+/// A Mac's line of the details: its version of macOS, as the system's own
+/// SystemVersion.plist gives it (`plist`; read, nothing is run for it), else macOS alone.
+fn mac_line(plist: Option<&str>, arch: &str) -> String {
+    let version = plist.and_then(|p| {
+        let after = &p[p.find("<key>ProductVersion</key>")?..];
+        let from = after.find("<string>")? + "<string>".len();
+        let to = after[from..].find("</string>")? + from;
+        named(&after[from..to])
+    });
+    match version {
+        Some(v) => format!("macOS {v}, {arch}"),
+        None => format!("macOS, {arch}"),
+    }
+}
+
+/// Linux's line of the details: the distribution by the name it gives itself in
+/// os-release (`release`), and whether the desktop is X11 or Wayland (`session`),
+/// which decide between them most of what differs from one Linux to the next.
+fn linux_line(release: Option<&str>, session: Option<&'static str>, arch: &str) -> String {
+    let field = |key: &str| release?.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=')).and_then(|v| named(v.trim().trim_matches(['"', '\''])));
+    let distro = field("PRETTY_NAME").or_else(|| field("NAME"));
+    match (distro, session) {
+        (Some(d), Some(s)) => format!("Linux ({d}, {s}), {arch}"),
+        (Some(d), None) => format!("Linux ({d}), {arch}"),
+        (None, Some(s)) => format!("Linux ({s}), {arch}"),
+        (None, None) => format!("Linux, {arch}"),
+    }
+}
+
+/// X11 or Wayland: what the session says it is (`XDG_SESSION_TYPE`), else whichever
+/// display is set, Wayland first (under it X11's is set too, for older programs).
+/// None with neither, as on a console.
+fn session(xdg: Option<&str>, wayland: bool, x11: bool) -> Option<&'static str> {
+    match xdg.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
+        Some("wayland") => Some("Wayland"),
+        Some("x11") => Some("X11"),
+        _ if wayland => Some("Wayland"),
+        _ if x11 => Some("X11"),
+        _ => None,
+    }
+}
+
+/// A system's name or version as it goes in the details: one short line of plain
+/// characters, or nothing if there is none.
+fn named(raw: &str) -> Option<String> {
+    let kept: String = raw.chars().filter(|c| !c.is_control()).take(60).collect();
+    let kept = kept.trim().to_owned();
+    (!kept.is_empty()).then_some(kept)
+}
+
 impl Facts {
     /// This copy's, with `error` (else the last noted) as what went wrong.
     pub fn here(error: Option<&str>) -> Facts {
@@ -253,6 +303,12 @@ impl Facts {
         let os = match (std::env::consts::OS, crate::theme::glass::windows_build()) {
             ("windows", Some(build)) => format!("Windows build {build}, {arch}"),
             ("windows", None) => format!("Windows, {arch}"),
+            ("macos", _) => mac_line(std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok().as_deref(), arch),
+            ("linux", _) => {
+                let release = std::fs::read_to_string("/etc/os-release").or_else(|_| std::fs::read_to_string("/usr/lib/os-release")).ok();
+                let var = |name: &str| crate::args::var_os(name).filter(|v| !v.is_empty()).map(|v| v.to_string_lossy().into_owned());
+                linux_line(release.as_deref(), session(var("XDG_SESSION_TYPE").as_deref(), var("WAYLAND_DISPLAY").is_some(), var("DISPLAY").is_some()), arch)
+            }
             (other, _) => format!("{other}, {arch}"),
         };
         let channel = if cfg.update_experimental { "experimental updates" } else { "stable updates" };
@@ -618,6 +674,43 @@ mod tests {
         let none = diagnostics(&Facts { error: None, ..facts });
         assert!(!none.contains("Last error"));
         assert!(chars(&clamp(&"é".repeat(2000), DIAGNOSTICS_MAX)) == DIAGNOSTICS_MAX);
+    }
+
+    /// A Mac's details name its macOS; Linux's its distribution and whether the
+    /// desktop is X11 or Wayland. Each falls back to less, never to nothing or a guess.
+    #[test]
+    fn details_name_the_mac_s_version_and_linux_s_distro_and_session() {
+        let plist = "<?xml version=\"1.0\"?>\r\n<plist version=\"1.0\"><dict>\r\n<key>ProductName</key>\r\n<string>macOS</string>\r\n<key>ProductVersion</key>\r\n\t<string>15.2</string>\r\n<key>ProductBuildVersion</key><string>24C101</string></dict></plist>";
+        assert_eq!(mac_line(Some(plist), "aarch64"), "macOS 15.2, aarch64");
+        assert_eq!(mac_line(None, "aarch64"), "macOS, aarch64");
+        assert_eq!(mac_line(Some("<plist><dict><key>ProductName</key><string>macOS</string></dict></plist>"), "x86_64"), "macOS, x86_64");
+        assert_eq!(mac_line(Some("<key>ProductVersion</key><string>"), "x86_64"), "macOS, x86_64");
+        let ubuntu = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(linux_line(Some(ubuntu), Some("Wayland"), "x86_64"), "Linux (Ubuntu 24.04.1 LTS, Wayland), x86_64");
+        assert_eq!(linux_line(Some(&ubuntu.replace('\n', "\r\n")), Some("X11"), "x86_64"), "Linux (Ubuntu 24.04.1 LTS, X11), x86_64");
+        assert_eq!(linux_line(Some("NAME=Fedora\nID=fedora\n"), None, "x86_64"), "Linux (Fedora), x86_64");
+        assert_eq!(linux_line(Some("ID=odd\nPRETTY_NAME=\"\"\n"), Some("X11"), "x86_64"), "Linux (X11), x86_64");
+        assert_eq!(linux_line(None, None, "aarch64"), "Linux, aarch64");
+        // One short line, whatever the file holds.
+        let long = linux_line(Some(&format!("PRETTY_NAME=\"{}\"", "x".repeat(500))), None, "x86_64");
+        assert_eq!(chars(&long), "Linux (), x86_64".len() + 60);
+        // What the session says it is; else the display that is set, Wayland first.
+        assert_eq!(session(Some("wayland"), false, true), Some("Wayland"));
+        assert_eq!(session(Some("X11"), true, true), Some("X11"));
+        assert_eq!(session(Some("tty"), true, true), Some("Wayland"));
+        assert_eq!(session(None, false, true), Some("X11"));
+        assert_eq!(session(Some("tty"), false, false), None);
+        assert_eq!(session(None, false, false), None);
+        // The line goes where Windows' build does, and nowhere new: the same five
+        // lines of details, sent only with a report the listener sends.
+        let d = diagnostics(&Facts { version: "0.5.5 (stable updates)".into(), os: linux_line(Some(ubuntu), Some("Wayland"), "x86_64"), theme: "Skyline".into(), work_offline: false, error: None });
+        assert_eq!(d, "noobify 0.5.5 (stable updates)\nLinux (Ubuntu 24.04.1 LTS, Wayland), x86_64\nTheme: Skyline\nWork offline: off");
+        let here = Facts::here(None).os;
+        match std::env::consts::OS {
+            "linux" => assert!(here.starts_with("Linux") && here.ends_with(std::env::consts::ARCH), "{here}"),
+            "macos" => assert!(here.starts_with("macOS") && here.ends_with(std::env::consts::ARCH), "{here}"),
+            _ => assert!(here.starts_with("Windows"), "{here}"),
+        }
     }
 
     /// A token where the error line is cut is scrubbed whole first: no piece of it is
