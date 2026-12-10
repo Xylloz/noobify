@@ -1,0 +1,620 @@
+//! The listener's library on their phone: end-to-end encrypted sync, protocol v:2
+//! (docs/mobile-sync-v2-protocol.md says it byte by byte, for the phone apps).
+//!
+//! Linking (Settings > Connections > Phone, "Link Phone") makes a pairing key: 128
+//! random bits from the system, kept sealed with the sign-ins (see `secrets`), never in
+//! config.json. The phone is handed the same key, as a QR code or a code of 8 groups to
+//! type. Everything else comes from the key, by HKDF-SHA256:
+//!
+//!   - the library's id at the relay (16 bytes, as 32 lower-case hex characters);
+//!   - the write token the relay asks of whoever writes it (32 bytes, 64 hex);
+//!   - the AES-256-GCM key it is sealed with (32 bytes).
+//!
+//! What goes up is the library as JSON (`payload`), sealed: a random 96-bit nonce,
+//! then the ciphertext and its 16-byte tag, with the id and "v:2" bound in as the AAD.
+//! The relay (relay/src/sync.js) keeps only that, the id, the write token's SHA-256
+//! and a revision number: it can read nothing of the library, and knows nobody by it.
+//!
+//! What is sent of each song is what a shared list sends (see `share::list_share`):
+//! where it plays from when any noobify can find it there (`link::linkable`), its
+//! title, artists and length. Never one of the listener's own files (a `local:` or
+//! `file:` uri names a place on their PC), never a cover's address, never a token.
+//!
+//! Off until Link Phone is clicked. Once linked, a change to the library (see
+//! `store::library_edits`) is sent a little after the last of a run of them.
+
+use crate::api::Track;
+use ring::{aead, hkdf};
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The protocol's version, in the payload and the AAD.
+pub const VERSION: u64 = 2;
+/// HKDF-SHA256's salt: these 15 ASCII bytes, fixed, the same for everyone. (The key
+/// itself is uniformly random, so the salt adds nothing secret; fixing it keeps every
+/// implementation's derivation the same byte for byte.)
+pub const SALT: &[u8] = b"noobify-sync-v2";
+pub const INFO_ID: &[u8] = b"noobify-sync-v2-id";
+pub const INFO_WRITE: &[u8] = b"noobify-sync-v2-write";
+pub const INFO_ENC: &[u8] = b"noobify-sync-v2-enc";
+/// Output lengths, in bytes.
+pub const ID_LEN: usize = 16;
+pub const WRITE_LEN: usize = 32;
+pub const ENC_LEN: usize = 32;
+pub const NONCE_LEN: usize = 12;
+pub const TAG_LEN: usize = 16;
+/// The most a sealed library may be, as the relay takes it.
+pub const MOST_BYTES: usize = 1024 * 1024;
+/// What the QR code's text starts with, before the key in upper-case hex.
+pub const QR_PREFIX: &str = "NOOBIFY:SYNC2:";
+/// The longest titles, artists and names are cut to (as a shared list's).
+const MOST: usize = 200;
+/// How long after the last change to the library it is sent.
+const SETTLE_SECS: u64 = 8;
+/// How long after a failed send it is tried again.
+const RETRY_SECS: u64 = 120;
+
+/// What is worked out from the pairing key.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Keys {
+    pub id: String,
+    pub write_token: String,
+    pub aes_key: [u8; ENC_LEN],
+}
+
+struct Len(usize);
+
+impl hkdf::KeyType for Len {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+fn expand(prk: &hkdf::Prk, info: &[u8], out: &mut [u8]) {
+    // (Only fails for more than 255 hash lengths of output.)
+    prk.expand(&[info], Len(out.len())).and_then(|okm| okm.fill(out)).expect("HKDF output within its limit");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The id, write token and AES key of a pairing key.
+pub fn derive(key: &[u8; 16]) -> Keys {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, SALT).extract(key);
+    let (mut id, mut write, mut aes_key) = ([0u8; ID_LEN], [0u8; WRITE_LEN], [0u8; ENC_LEN]);
+    expand(&prk, INFO_ID, &mut id);
+    expand(&prk, INFO_WRITE, &mut write);
+    expand(&prk, INFO_ENC, &mut aes_key);
+    Keys { id: hex(&id), write_token: hex(&write), aes_key }
+}
+
+/// The AAD: the id's 32 ASCII characters, then "|v:2".
+pub fn aad(id: &str) -> Vec<u8> {
+    format!("{id}|v:{VERSION}").into_bytes()
+}
+
+fn sealer(keys: &Keys) -> aead::LessSafeKey {
+    aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &keys.aes_key).expect("a 32-byte key"))
+}
+
+/// `plain` sealed under `nonce`, as the relay keeps it: nonce || ciphertext || tag.
+pub fn seal_with(keys: &Keys, nonce: [u8; NONCE_LEN], plain: &[u8]) -> Vec<u8> {
+    let mut body = plain.to_vec();
+    sealer(keys).seal_in_place_append_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(aad(&keys.id)), &mut body).expect("within AES-GCM's length limit");
+    let mut wire = nonce.to_vec();
+    wire.extend(body);
+    wire
+}
+
+/// The same with a fresh random nonce, as every write must have.
+pub fn seal(keys: &Keys, plain: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::getrandom(&mut nonce).expect("the system's random numbers");
+    seal_with(keys, nonce, plain)
+}
+
+/// What a sealed library holds, or None when it isn't one sealed by these keys.
+pub fn open(keys: &Keys, wire: &[u8]) -> Option<Vec<u8>> {
+    if wire.len() < NONCE_LEN + TAG_LEN {
+        return None;
+    }
+    let (nonce, sealed) = wire.split_at(NONCE_LEN);
+    let mut body = sealed.to_vec();
+    let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+    let plain = sealer(keys).open_in_place(nonce, aead::Aad::from(aad(&keys.id)), &mut body).ok()?;
+    Some(plain.to_vec())
+}
+
+/// The pairing code as typed: 32 upper-case hex characters in 8 groups of 4.
+pub fn code(key: &[u8; 16]) -> String {
+    key.chunks(2).map(|g| format!("{:02X}{:02X}", g[0], g[1])).collect::<Vec<_>>().join("-")
+}
+
+/// The QR code's text: `NOOBIFY:SYNC2:` and the key in upper-case hex (all in the QR
+/// alphanumeric set, which makes it a version 3 symbol).
+pub fn qr_text(key: &[u8; 16]) -> String {
+    format!("{QR_PREFIX}{}", hex(key).to_uppercase())
+}
+
+/// A pairing code or QR text back to its key: any case, the prefix optional, and
+/// spaces and dashes anywhere ignored. None unless exactly 32 hex digits are left.
+pub fn parse(text: &str) -> Option<[u8; 16]> {
+    let text = text.trim();
+    let text = if text.len() >= QR_PREFIX.len() && text[..QR_PREFIX.len()].eq_ignore_ascii_case(QR_PREFIX) { &text[QR_PREFIX.len()..] } else { text };
+    let digits: Vec<u8> = text.bytes().filter(|b| !matches!(b, b' ' | b'-')).collect();
+    if digits.len() != 32 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut key = [0u8; 16];
+    for (i, pair) in digits.chunks(2).enumerate() {
+        key[i] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// The pairing key kept for this PC, if linked.
+fn kept_key() -> Option<[u8; 16]> {
+    parse(&crate::config::load().sync_key)
+}
+
+/// Whether a phone is linked.
+pub fn linked() -> bool {
+    kept_key().is_some()
+}
+
+/// The pairing code and QR text of the linked phone's key, for Settings to show.
+pub fn pairing() -> Option<(String, String)> {
+    kept_key().map(|k| (code(&k), qr_text(&k)))
+}
+
+// ---- What is sent.
+
+/// A song as the payload carries it (the relay lists' shape, as `share::list_share`
+/// makes it): None for one of the listener's own files or one without a name.
+pub fn song(t: &Track) -> Option<Value> {
+    if crate::share::own_file(&t.uri) {
+        return None;
+    }
+    let name = crate::along::clean(&t.name, MOST);
+    if name.is_empty() {
+        return None;
+    }
+    let mut song = json!({ "t": name });
+    if crate::link::linkable(&t.uri) {
+        song["u"] = t.uri.clone().into();
+    }
+    let artists = crate::along::clean(&t.artists, MOST);
+    if !artists.is_empty() {
+        song["a"] = artists.into();
+    }
+    if t.duration_ms > 0 && t.duration_ms < 86_400_000 {
+        song["d"] = t.duration_ms.into();
+    }
+    Some(song)
+}
+
+/// Something followed or saved, by its id and name: never one that names a place on
+/// this PC.
+fn followed(kind: &str, c: &crate::api::Card) -> Option<Value> {
+    let name = crate::along::clean(&c.name, MOST);
+    let id = c.id.trim();
+    if id.is_empty() || name.is_empty() || crate::share::own_file(id) || id.len() > 256 || id.chars().any(|ch| ch.is_control() || ch == '\\') || id.starts_with('/') {
+        return None;
+    }
+    Some(json!({ "kind": kind, "id": id, "name": name }))
+}
+
+/// What the library holds, gathered for `payload`.
+pub struct Library {
+    /// The playlists made here: id, name and songs.
+    pub lists: Vec<(String, String, Vec<Track>)>,
+    /// The liked songs, newest first, each with when it was liked.
+    pub liked: Vec<(Track, u64)>,
+    pub artists: Vec<crate::api::Card>,
+    pub albums: Vec<crate::api::Card>,
+    pub dig: crate::dig::Filter,
+    /// Songs saved from a dig, by uri.
+    pub dug: Vec<String>,
+    /// Lyrics offsets as (song uri, audio heard, ms).
+    pub offsets: Vec<(String, String, i32)>,
+}
+
+impl Library {
+    /// The library on this PC now.
+    pub fn now() -> Library {
+        let catch_all = crate::library::catch_all_id();
+        let lists = crate::library::own_lists().into_iter().filter(|(id, _)| Some(id) != catch_all.as_ref()).map(|(id, name)| {
+            let songs = crate::youtube::extras(&id);
+            (id, name, songs)
+        });
+        let liked = crate::youtube::saved();
+        let times = crate::youtube::saved_times(&liked);
+        let dug: std::collections::HashSet<String> = crate::dig::dug().into_iter().collect();
+        let dug = liked.iter().filter(|t| dug.contains(&t.uri) && crate::link::linkable(&t.uri)).map(|t| t.uri.clone()).collect();
+        Library {
+            lists: lists.collect(),
+            liked: liked.into_iter().zip(times.into_iter().chain(std::iter::repeat(0))).collect(),
+            artists: crate::library::artists(&[]),
+            albums: crate::library::albums(&[]),
+            dig: crate::config::load().dig,
+            dug,
+            offsets: crate::lyrics::offsets(),
+        }
+    }
+}
+
+/// What this noobify is, as the payload's `device` says: never a name or an id.
+fn device() -> Value {
+    let os = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    json!({ "kind": "desktop", "os": os, "app": crate::update::CURRENT })
+}
+
+/// The library as the v:2 payload: written as revision `rev` at `now` (unix seconds).
+pub fn payload(lib: &Library, rev: u64, now: u64) -> Value {
+    let lists: Vec<Value> = lib
+        .lists
+        .iter()
+        .map(|(id, name, songs)| {
+            let title = crate::along::clean(name.trim_matches('"'), MOST);
+            json!({ "id": id, "title": title, "tracks": songs.iter().filter_map(song).collect::<Vec<_>>() })
+        })
+        .collect();
+    let liked: Vec<Value> = lib
+        .liked
+        .iter()
+        .filter_map(|(t, at)| {
+            let mut s = song(t)?;
+            if *at > 0 {
+                s["at"] = (*at).into();
+            }
+            Some(s)
+        })
+        .collect();
+    let follows: Vec<Value> = lib.artists.iter().filter_map(|c| followed("artist", c)).chain(lib.albums.iter().filter_map(|c| followed("album", c))).collect();
+    let d = &lib.dig;
+    let offsets: Vec<Value> = lib
+        .offsets
+        .iter()
+        .filter(|(uri, audio, ms)| crate::link::linkable(uri) && *ms != 0 && audio.len() <= 64 && audio.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))
+        .map(|(uri, audio, ms)| json!({ "u": uri, "audio": audio, "ms": ms }))
+        .collect();
+    json!({
+        "v": VERSION,
+        "rev": rev,
+        "updated_at": now,
+        "device": device(),
+        "lists": lists,
+        "liked": liked,
+        "follows": follows,
+        "crates": { "dig": { "mode": d.mode, "sounds": d.sounds, "places": d.places, "eras": d.eras, "depth": d.depth }, "saved": lib.dug },
+        "lyrics_offsets": offsets,
+    })
+}
+
+/// The playlists a payload holds, read back as a shared list is read (see
+/// `share::opened`): what a phone's own edits will come back to this PC through, once
+/// phones write (v:2 has the desktop as its only writer).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn lists_of(payload: &Value) -> Vec<(String, crate::share::Opened)> {
+    if payload["v"].as_u64() != Some(VERSION) {
+        return Vec::new();
+    }
+    payload["lists"].as_array().into_iter().flatten().filter_map(|l| Some((l["id"].as_str()?.to_owned(), crate::share::opened(l)))).collect()
+}
+
+// ---- Sending it.
+
+/// How the last send went, for Settings to say.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Status {
+    pub busy: bool,
+    /// What went wrong last, until a send goes through.
+    pub trouble: Option<String>,
+}
+
+static STATUS: Mutex<Status> = Mutex::new(Status { busy: false, trouble: None });
+/// Asked for now (Sync now, a link just made), whatever the wait.
+static NOW: AtomicBool = AtomicBool::new(false);
+
+pub fn status() -> Status {
+    crate::lock(&STATUS).clone()
+}
+
+/// The revision an ETag names (`"7"`, or `W/"7"`), if it names one.
+fn revision(etag: &str) -> Option<u64> {
+    etag.trim().trim_start_matches("W/").trim_matches('"').parse().ok()
+}
+
+fn etag_of(answer: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    answer.headers().get("etag").and_then(|v| v.to_str().ok()).and_then(revision)
+}
+
+/// The revision the relay holds now: 0 when it holds none. What it holds is opened,
+/// and the payload's own `rev` counts too: the relay can't forge a payload, but could
+/// hand back an older one under a newer ETag, and a revision is never written twice.
+fn current(site: &str, keys: &Keys) -> Result<u64, String> {
+    let mut answer = crate::http::get(&format!("{site}/api/sync/{}", keys.id)).config().http_status_as_error(false).build().call().map_err(|e| unanswered(&e))?;
+    match answer.status().as_u16() {
+        200 => {
+            let tag = etag_of(&answer).ok_or_else(|| "The relay's answer named no revision".to_owned())?;
+            let wire = answer.body_mut().with_config().limit(MOST_BYTES as u64 + 1).read_to_vec().map_err(|e| unanswered(&e))?;
+            Ok(tag.max(written_rev(keys, &wire).unwrap_or(0)))
+        }
+        404 => Ok(0),
+        status => Err(refused(status)),
+    }
+}
+
+/// The revision a sealed library says it was written as, if it opens as a v:2 payload.
+fn written_rev(keys: &Keys, wire: &[u8]) -> Option<u64> {
+    let payload: Value = serde_json::from_slice(&open(keys, wire)?).ok()?;
+    if payload["v"].as_u64() != Some(VERSION) {
+        return None;
+    }
+    payload["rev"].as_u64()
+}
+
+fn unanswered(e: &ureq::Error) -> String {
+    crate::trace(&format!("sync: {e}"));
+    if e.to_string().contains(crate::net::OFFLINE) { "noobify is offline, so your phone wasn't synced".to_owned() } else { "Couldn't reach noobify.xyz, so your phone wasn't synced. Trying again shortly".to_owned() }
+}
+
+fn refused(status: u16) -> String {
+    crate::trace(&format!("sync: answered {status}"));
+    match status {
+        403 => "The relay didn't take this PC's key. Rotate the key and link your phone again".to_owned(),
+        413 => "Your library is too big to sync in one piece yet".to_owned(),
+        429 => "Synced too often just now. Trying again shortly".to_owned(),
+        500..=599 => format!("noobify's sync service is having trouble (error {status}). Trying again shortly"),
+        _ => format!("noobify.xyz refused the sync (error {status})"),
+    }
+}
+
+/// Seals the library and puts it at the relay over the revision this PC last wrote;
+/// a stale one (another device wrote since, or it expired) is read again and written
+/// over once. Blocks: call from a worker thread.
+pub fn push() -> Result<u64, String> {
+    let key = kept_key().ok_or("No phone is linked")?;
+    let keys = derive(&key);
+    let site = crate::along::site();
+    let lib = Library::now();
+    let mut over = crate::config::load().sync_rev;
+    for _ in 0..2 {
+        let body = serde_json::to_vec(&payload(&lib, over + 1, crate::now_secs())).map_err(|e| e.to_string())?;
+        let wire = seal(&keys, &body);
+        if wire.len() > MOST_BYTES {
+            return Err(refused(413));
+        }
+        let mut ask = crate::http::put(&format!("{site}/api/sync/{}", keys.id)).config().http_status_as_error(false).build().header("X-Sync-Write-Token", &keys.write_token).header("content-type", "application/octet-stream");
+        if over > 0 {
+            ask = ask.header("If-Match", &format!("\"{over}\""));
+        }
+        let answer = ask.send(&wire[..]).map_err(|e| unanswered(&e))?;
+        match answer.status().as_u16() {
+            200 | 201 => {
+                let rev = etag_of(&answer).unwrap_or(over + 1);
+                crate::config::update(|c| (c.sync_rev, c.sync_at) = (rev, crate::now_secs()));
+                return Ok(rev);
+            }
+            409 | 428 => over = current(&site, &keys)?,
+            status => return Err(refused(status)),
+        }
+    }
+    Err("Your phone's library kept changing while this PC synced. Trying again shortly".to_owned())
+}
+
+/// Forgets the library at the relay (with its write token). Blocks.
+fn delete_remote(key: &[u8; 16]) -> Result<(), String> {
+    let keys = derive(key);
+    let answer = crate::http::delete(&format!("{}/api/sync/{}", crate::along::site(), keys.id)).config().http_status_as_error(false).build().header("X-Sync-Write-Token", &keys.write_token).call().map_err(|e| unanswered(&e))?;
+    match answer.status().as_u16() {
+        200..=299 | 404 => Ok(()),
+        status => Err(refused(status)),
+    }
+}
+
+fn new_key() -> [u8; 16] {
+    let mut key = [0u8; 16];
+    getrandom::getrandom(&mut key).expect("the system's random numbers");
+    key
+}
+
+/// Links a phone: a new pairing key, kept sealed, and the library sent at once.
+pub fn link() {
+    let key = new_key();
+    crate::config::update(|c| (c.sync_key, c.sync_rev, c.sync_at) = (hex(&key), 0, 0));
+    sync_now();
+}
+
+/// Unlinks the phone, or (`rotate`) gives it a new key: the library kept under the old
+/// one is deleted from the relay, best effort, in the background.
+pub fn unlink(rotate: bool) {
+    let old = kept_key();
+    let next = rotate.then(new_key);
+    crate::config::update(|c| (c.sync_key, c.sync_rev, c.sync_at) = (next.map(|k| hex(&k)).unwrap_or_default(), 0, 0));
+    *crate::lock(&STATUS) = Status::default();
+    crate::pool::spawn(move || {
+        if let Some(old) = old
+            && let Err(e) = delete_remote(&old)
+        {
+            crate::trace(&format!("sync: the old library wasn't deleted: {e}"));
+        }
+    });
+    if rotate {
+        sync_now();
+    }
+}
+
+/// Sends the library as soon as the background turn comes round (see `start`).
+pub fn sync_now() {
+    NOW.store(true, Ordering::Relaxed);
+}
+
+/// Watches the library while a phone is linked: a run of changes is sent once it has
+/// settled for `SETTLE_SECS`, a failed send tried again after `RETRY_SECS`, and Sync
+/// now at once. Nothing at all happens until Link Phone is clicked.
+pub fn start() {
+    crate::pool::spawn(|| {
+        let mut seen = crate::store::library_edits();
+        // (Once linked, the first turn sends what changed while noobify was closed.)
+        let mut due: Option<u64> = Some(0);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let edits = crate::store::library_edits();
+            let now = crate::now_secs();
+            if edits != seen {
+                seen = edits;
+                due = Some(now + SETTLE_SECS);
+            }
+            let asked = NOW.swap(false, Ordering::Relaxed);
+            if !linked() || !(asked || due.is_some_and(|at| now >= at)) {
+                continue;
+            }
+            crate::lock(&STATUS).busy = true;
+            let result = push();
+            let mut status = crate::lock(&STATUS);
+            status.busy = false;
+            match result {
+                Ok(_) => {
+                    status.trouble = None;
+                    due = None;
+                }
+                Err(e) => {
+                    status.trouble = Some(e);
+                    due = Some(now + RETRY_SECS);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cross-language test vectors (docs/mobile-sync-v2-vectors.json), which
+    /// relay/test-sync-vectors.mjs checks with Node's own crypto too.
+    fn vectors() -> Value {
+        serde_json::from_str(include_str!("../docs/mobile-sync-v2-vectors.json")).unwrap()
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn the_test_vectors_derive_seal_and_open_byte_for_byte() {
+        let v = vectors();
+        let key: [u8; 16] = unhex(v["key"].as_str().unwrap()).try_into().unwrap();
+        assert_eq!(v["hkdf"]["salt"].as_str().unwrap().as_bytes(), SALT);
+        assert_eq!(v["hkdf"]["info_id"].as_str().unwrap().as_bytes(), INFO_ID);
+        assert_eq!(v["hkdf"]["info_write"].as_str().unwrap().as_bytes(), INFO_WRITE);
+        assert_eq!(v["hkdf"]["info_enc"].as_str().unwrap().as_bytes(), INFO_ENC);
+        let keys = derive(&key);
+        assert_eq!(keys.id, v["id"].as_str().unwrap());
+        assert_eq!(keys.write_token, v["write_token"].as_str().unwrap());
+        assert_eq!(hex(&keys.aes_key), v["aes_key"].as_str().unwrap());
+        {
+            use sha2::Digest;
+            assert_eq!(hex(&sha2::Sha256::digest(keys.write_token.as_bytes())), v["write_token_sha256"].as_str().unwrap());
+        }
+        assert_eq!(String::from_utf8(aad(&keys.id)).unwrap(), v["aad"].as_str().unwrap());
+        let nonce: [u8; 12] = unhex(v["nonce"].as_str().unwrap()).try_into().unwrap();
+        let plain = v["plaintext"].as_str().unwrap();
+        let wire = seal_with(&keys, nonce, plain.as_bytes());
+        assert_eq!(hex(&wire), v["wire"].as_str().unwrap());
+        assert_eq!(open(&keys, &wire).unwrap(), plain.as_bytes());
+        assert_eq!(written_rev(&keys, &wire), Some(1));
+        assert_eq!(written_rev(&derive(&[1; 16]), &wire), None, "another key opens nothing");
+        assert_eq!(code(&key), v["pairing_code"].as_str().unwrap());
+        assert_eq!(qr_text(&key), v["qr_text"].as_str().unwrap());
+        // The plaintext is a payload as this noobify reads one.
+        let payload: Value = serde_json::from_str(plain).unwrap();
+        let lists = lists_of(&payload);
+        assert_eq!(lists.len(), 1);
+        assert_eq!((lists[0].0.as_str(), lists[0].1.title.as_str(), lists[0].1.tracks[0].uri.as_str()), ("own:1767225600000", "Friday", "youtube:dQw4w9WgXcQ"));
+    }
+
+    #[test]
+    fn anything_changed_or_sealed_for_another_id_does_not_open() {
+        let keys = derive(&[7; 16]);
+        let wire = seal(&keys, b"{\"v\":2}");
+        assert_eq!(wire.len(), NONCE_LEN + 7 + TAG_LEN);
+        for at in [0, NONCE_LEN, wire.len() - 1] {
+            let mut bent = wire.clone();
+            bent[at] ^= 1;
+            assert!(open(&keys, &bent).is_none(), "byte {at}");
+        }
+        let other = Keys { id: "0".repeat(32), ..keys.clone() };
+        assert!(open(&other, &wire).is_none(), "the AAD binds the id");
+        assert!(open(&keys, &wire[..NONCE_LEN + TAG_LEN - 1]).is_none());
+        // Two seals of the same are never the same (a fresh nonce each).
+        assert_ne!(seal(&keys, b"x"), seal(&keys, b"x"));
+    }
+
+    #[test]
+    fn a_pairing_code_reads_back_however_it_is_typed() {
+        let key: [u8; 16] = core::array::from_fn(|i| (i * 17) as u8);
+        let c = code(&key);
+        assert_eq!(c.split('-').count(), 8);
+        assert!(c.split('-').all(|g| g.len() == 4));
+        for typed in [c.clone(), c.to_lowercase(), c.replace('-', " "), c.replace('-', ""), qr_text(&key), qr_text(&key).to_lowercase()] {
+            assert_eq!(parse(&typed), Some(key), "{typed}");
+        }
+        for bad in ["", "0011", &c[1..], &format!("{c}0"), &c.replace('A', "G"), "NOOBIFY:SYNC2:"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+        assert!(crate::qr::Qr::encode(&qr_text(&key)).is_some_and(|q| q.size == 29));
+    }
+
+    fn track(uri: &str, name: &str) -> Track {
+        Track { uri: uri.into(), name: name.into(), artists: "Someone".into(), duration_ms: 1000, art: Some("https://i.scdn.co/image/abc?token=x".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn the_payload_never_carries_a_file_of_the_listeners_own_nor_a_cover_nor_a_token() {
+        let lib = Library {
+            lists: vec![("own:1".into(), "Mine".into(), vec![track("youtube:dQw4w9WgXcQ", "Never"), track("local:C:/Users/me/song.mp3", "Mine"), track("file:///home/me/a.flac", "A"), track("spotify:local:x:y:z:1", "L"), track("discogs:9", "A record")])],
+            liked: vec![(track("spotify:track:4uLU6hMCjMI75M1A2tKUQC", "Groove"), 1_700_000_000), (track("local:/home/me/b.mp3", "B"), 5)],
+            artists: vec![crate::api::Card { id: "spotify:artist:1".into(), name: "One".into(), ..Default::default() }, crate::api::Card { id: "local:/home/me".into(), name: "Me".into(), ..Default::default() }],
+            albums: vec![crate::api::Card { id: "spotify:album:2".into(), name: "Two".into(), ..Default::default() }],
+            dig: Default::default(),
+            dug: vec!["spotify:track:4uLU6hMCjMI75M1A2tKUQC".into()],
+            offsets: vec![("youtube:dQw4w9WgXcQ".into(), "dQw4w9WgXcQ".into(), -400), ("local:/x.mp3".into(), "-".into(), 300)],
+        };
+        let p = payload(&lib, 3, 1_767_225_600);
+        let text = p.to_string();
+        for never in ["local:", "file:", "/home/me", "C:/Users", "scdn", "token", "spotify:local"] {
+            assert!(!text.contains(never), "{never} in {text}");
+        }
+        assert_eq!((p["v"].as_u64(), p["rev"].as_u64(), p["updated_at"].as_u64()), (Some(2), Some(3), Some(1_767_225_600)));
+        let tracks = p["lists"][0]["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0], json!({ "u": "youtube:dQw4w9WgXcQ", "t": "Never", "a": "Someone", "d": 1000 }));
+        assert_eq!(tracks[1], json!({ "t": "A record", "a": "Someone", "d": 1000 }), "by its name alone");
+        assert_eq!(p["liked"].as_array().unwrap().len(), 1);
+        assert_eq!(p["liked"][0]["at"], 1_700_000_000);
+        assert_eq!(p["follows"], json!([{ "kind": "artist", "id": "spotify:artist:1", "name": "One" }, { "kind": "album", "id": "spotify:album:2", "name": "Two" }]));
+        assert_eq!(p["crates"]["saved"], json!(["spotify:track:4uLU6hMCjMI75M1A2tKUQC"]));
+        assert_eq!(p["lyrics_offsets"], json!([{ "u": "youtube:dQw4w9WgXcQ", "audio": "dQw4w9WgXcQ", "ms": -400 }]));
+        assert_eq!(p["device"]["kind"], "desktop");
+        // Only the keys the protocol names.
+        let keys: Vec<&String> = p.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 9, "{keys:?}");
+    }
+
+    #[test]
+    fn an_etag_names_its_revision() {
+        assert_eq!(revision("\"7\""), Some(7));
+        assert_eq!(revision("W/\"12\""), Some(12));
+        assert_eq!(revision("nope"), None);
+    }
+}

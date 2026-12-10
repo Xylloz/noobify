@@ -48,7 +48,7 @@ fn file() -> std::path::PathBuf {
     config::dir().join("library.json")
 }
 
-static OWN: crate::store::Store<Own> = crate::store::Store::new(file, "the library");
+static OWN: crate::store::Store<Own> = crate::store::Store::library(file, "the library");
 
 fn load() -> Own {
     OWN.read(Own::clone)
@@ -131,6 +131,11 @@ pub fn make_catch_all() -> Card {
 /// The ids of the playlists made here.
 pub fn own_ids() -> Vec<String> {
     OWN.read(|own| own.lists.iter().map(|l| l.0.clone()).collect())
+}
+
+/// The playlists made here, as (id, name), newest first.
+pub fn own_lists() -> Vec<(String, String)> {
+    OWN.read(|own| own.lists.clone())
 }
 
 /// The library's playlists: those made here, then Spotify's under the names they

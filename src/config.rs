@@ -275,6 +275,16 @@ pub struct Config {
     /// The sound device picked by name in the player bar's Audio popover (see
     /// `output::choose_device`). Empty: whichever Windows plays through, as before.
     pub output_device: String,
+    /// The linked phone's pairing key (see `sync`), as 32 hex characters; empty while
+    /// none is linked. Kept sealed with the sign-ins (see `secrets`), and never read
+    /// from nor written to config.json, not even when they can't be sealed: then it
+    /// lasts only until noobify closes, and the phone is linked again.
+    #[serde(skip)]
+    pub sync_key: String,
+    /// The revision of the library this PC last put at the relay, and when (unix
+    /// seconds; 0 never). Neither is a secret.
+    pub sync_rev: u64,
+    pub sync_at: u64,
 }
 
 /// `Config::crossfade_mode` as read: never a hard cut, and a fade for anything not
@@ -287,7 +297,7 @@ fn crossfade_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::trans
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, genius_notes: true, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: fresh_theme(crate::theme::glass::possible()), theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, recent_searches: Vec::new(), video_share: VIDEO_SHARE, video_share_rev: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
+        Self { lyric_words: 1, genius_notes: true, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: fresh_theme(crate::theme::glass::possible()), theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, recent_searches: Vec::new(), video_share: VIDEO_SHARE, video_share_rev: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new(), sync_key: String::new(), sync_rev: 0, sync_at: 0 }
     }
 }
 
@@ -1021,10 +1031,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_settings_written_hold_no_secrets() {
-        let cfg = super::Config { refresh_token: "fake-refresh-token".into(), spotify_session: "fake-session".into(), soundcloud_token: "fake-sc".into(), lastfm_secret: "fake-secret".into(), lastfm_session: "fake-sk".into(), discogs_token: "fake-discogs".into(), discord_access: "fake-discord-access".into(), discord_refresh: "fake-discord-refresh".into(), ..Default::default() };
+        let cfg = super::Config { refresh_token: "fake-refresh-token".into(), spotify_session: "fake-session".into(), soundcloud_token: "fake-sc".into(), lastfm_secret: "fake-secret".into(), lastfm_session: "fake-sk".into(), discogs_token: "fake-discogs".into(), discord_access: "fake-discord-access".into(), discord_refresh: "fake-discord-refresh".into(), sync_key: "fake-sync-key".into(), ..Default::default() };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(!json.contains("fake-"), "{json}");
-        for field in ["refresh_token", "spotify_session", "soundcloud_token", "lastfm_secret", "lastfm_session", "discogs_token", "discord_access", "discord_refresh"] {
+        for field in ["refresh_token", "spotify_session", "soundcloud_token", "lastfm_secret", "lastfm_session", "discogs_token", "discord_access", "discord_refresh", "sync_key"] {
             assert!(!json.contains(field), "{field} in {json}");
         }
     }

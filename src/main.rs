@@ -23,6 +23,8 @@ mod ratelimit_e2e;
 mod profile;
 mod link;
 mod share;
+mod qr;
+mod sync;
 mod export;
 #[cfg(test)]
 mod stress;
@@ -3504,6 +3506,8 @@ impl App {
                 // (Only now: it asks GitHub, which a start working offline must not.)
                 youtube::keep_current();
                 lastfm::start();
+                // A linked phone's library, kept in step (nothing until Link Phone).
+                sync::start();
                 // Songs imported by name alone are looked up, gently (see `resolve`).
                 resolve::start();
                 youtube::set_levelling(config::load().level());

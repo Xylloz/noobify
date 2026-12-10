@@ -103,6 +103,10 @@ pub fn post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
     agent().post(url)
 }
 
+pub fn put(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
+    agent().put(url)
+}
+
 pub fn delete(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     agent().delete(url)
 }

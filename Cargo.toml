@@ -28,6 +28,9 @@ sha2 = "0.10"
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.2"
+# The phone's library sync (see `sync`): HKDF-SHA256 and AES-256-GCM. Already in the
+# build: ureq's TLS (rustls) uses it.
+ring = "0.17"
 # Reads Spotify's data export from its .zip, in memory (see `stats::zip`). Already in
 # the build: librespot uses it.
 flate2 = "1.1"

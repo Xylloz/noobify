@@ -75,6 +75,22 @@ name = "SHARES"
 namespace_id = "4304"
 simple = { limit = 10, period = 60 }
 
+# Phones' synced libraries (src/sync.js): end-to-end encrypted blobs the relay can't
+# read, each kept 30 days past its last write (a sliding expirationTtl). A namespace of
+# its own, never PLAYLISTS. The id below is a placeholder: make the namespace once with
+#   npx wrangler@4 kv namespace create SYNC
+# and put the id it gives here before deploying.
+[[kv_namespaces]]
+binding = "SYNC"
+id = "00000000000000000000000000000000"
+
+# How often one address may read, write or delete a synced library (/api/sync/<id>):
+# counted by Cloudflare and forgotten by it, as SHARES is.
+[[ratelimits]]
+name = "SYNCS"
+namespace_id = "4305"
+simple = { limit = 30, period = 60 }
+
 # Daily stats and the feedback form's hourly limit (src/stats.js, src/feedback.js): one
 # StatsCounter object named "stats" counts, another named "feedback" keeps the limit.
 # "stats" stores the day's salt and truncated salted hashes only until the 9 AM ET

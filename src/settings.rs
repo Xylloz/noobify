@@ -83,6 +83,39 @@ fn keep_last_words(words: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// How long ago the phone was last synced, said short.
+fn synced_ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "just now".to_owned(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+/// A QR code drawn module by module on white, with the four-module quiet zone readers
+/// need, each module a whole number of pixels so its edges stay sharp. Always dark on
+/// light, whatever the theme: phone cameras read it so.
+fn qr_code(ui: &mut Ui, qr: &crate::qr::Qr) {
+    let quiet = 4.0;
+    let ppp = ui.ctx().pixels_per_point();
+    // (5 px a module on a plain screen; whole pixels on any other.)
+    let module = (5.0 * ppp).round().max(3.0) / ppp;
+    let side = (qr.size as f32 + quiet * 2.0) * module;
+    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    let origin = pos2((rect.min.x * ppp).round() / ppp, (rect.min.y * ppp).round() / ppp);
+    let painter = ui.painter();
+    painter.rect_filled(egui::Rect::from_min_size(origin, vec2(side, side)), 8.0, egui::Color32::WHITE);
+    for y in 0..qr.size {
+        for x in 0..qr.size {
+            if qr.dark(x, y) {
+                let at = origin + vec2((x as f32 + quiet) * module, (y as f32 + quiet) * module);
+                painter.rect_filled(egui::Rect::from_min_size(at, vec2(module, module)), 0.0, egui::Color32::BLACK);
+            }
+        }
+    }
+}
+
 /// What the equalizer is set to, by name, as Settings and the player bar's Audio
 /// popover both say it: Off, one of its shapes (`eq::PRESETS`, not Flat, which is
 /// on with nothing changed), or Custom.
@@ -808,6 +841,7 @@ pub(crate) enum Row {
     DiscordWidget,
     SoundCloud,
     LastFm,
+    Phone,
     MediaKeys,
     Global,
     AllShortcuts,
@@ -846,7 +880,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 56] = [
+static ROWS: [Entry; 57] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
@@ -889,6 +923,7 @@ static ROWS: [Entry; 56] = [
     e(Row::DiscordWidget, Tab::Connections, "Discord profile widget", "Show your listening stats on your Discord profile.", "connect account connections"),
     e(Row::SoundCloud, Tab::Connections, "SoundCloud", "Adds your SoundCloud likes and playlists. Type your profile name or paste its link.", "sc account connections private token oauth"),
     e(Row::LastFm, Tab::Connections, "Last.fm", "Sends the songs you play to your Last.fm profile.", "lastfm scrobble scrobbling api key keys shared secret account connections"),
+    e(Row::Phone, Tab::Connections, "Phone", "Your playlists and liked songs on your phone, end-to-end encrypted. Off until linked.", "mobile sync link pair qr code iphone android encrypted e2e devices"),
     e(Row::MediaKeys, Tab::Shortcuts, "Hardware media keys", if cfg!(windows) { "Your keyboard's or headset's play and skip keys, and Windows' media panel." } else { "Your keyboard's or headset's play and skip keys, and the system media controls." }, "pause next previous"),
     e(Row::Global, Tab::Shortcuts, "Global shortcuts", "Play, skip and set the volume from any app or game.", "hotkey hotkeys keybind keybinds keybinding rebind keys work from anywhere customize customise"),
     e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", concat!("Every key noobify knows. ", keys::ctrl!("/"), " from anywhere."), "keyboard hotkey cheat sheet help list"),
@@ -1304,6 +1339,10 @@ pub(crate) struct Page {
     keys_open: bool,
     /// Last.fm's API keys are shown.
     lastfm_keys: bool,
+    /// The linked phone's QR code and pairing code are shown.
+    phone_qr: bool,
+    /// "Unlink / Rotate key" is waiting for which of the two.
+    phone_unlink: bool,
     /// SoundCloud's private token is shown.
     sc_token: bool,
     /// The chips for what the stats card shows are shown.
@@ -2640,6 +2679,94 @@ impl App {
             if open {
                 card(ui, |ui| self.lastfm_rows(ui, ctx, cfg));
             }
+        }
+        if f.shows(Row::Phone) {
+            sub(ui, "Phone");
+            card(ui, |ui| self.phone_rows(ui, cfg));
+        }
+    }
+
+    /// The phone: linked by a QR code (or a code to type) that carries the key the
+    /// library is encrypted with, then kept in step in the background (see `sync`).
+    fn phone_rows(&mut self, ui: &mut Ui, cfg: &config::Config) {
+        let pairing = crate::sync::pairing();
+        let status = crate::sync::status();
+        let about = match (&pairing, &status.trouble) {
+            (None, _) => entry(Row::Phone).about.to_owned(),
+            (Some(_), _) if status.busy => "Syncing your library to your phone\u{2026}".to_owned(),
+            (Some(_), Some(trouble)) => format!("{trouble}."),
+            (Some(_), None) if cfg.sync_at > 0 => format!("Linked, end-to-end encrypted. Last synced {}.", synced_ago(crate::now_secs().saturating_sub(cfg.sync_at))),
+            (Some(_), None) => "Linked, end-to-end encrypted. Waiting to sync.".to_owned(),
+        };
+        let (mut link, mut show, mut now, mut unlink) = (false, false, false, false);
+        row(ui, entry(Row::Phone).title, &about, |ui| {
+            if pairing.is_some() {
+                unlink = chip(ui, "Unlink / Rotate key", self.settings.phone_unlink);
+                now = chip(ui, "Sync now", false);
+                show = chip(ui, if self.settings.phone_qr { "Hide QR" } else { "Show QR" }, self.settings.phone_qr);
+            } else {
+                link = chip(ui, "Link Phone (Show QR)", false);
+            }
+        });
+        if link {
+            crate::sync::link();
+            (self.settings.phone_qr, self.settings.phone_unlink) = (true, false);
+        }
+        if show {
+            self.settings.phone_qr = !self.settings.phone_qr;
+        }
+        if now {
+            crate::sync::sync_now();
+        }
+        if unlink {
+            self.settings.phone_unlink = !self.settings.phone_unlink;
+        }
+        if pairing.is_none() {
+            (self.settings.phone_qr, self.settings.phone_unlink) = (false, false);
+            return;
+        }
+        if self.settings.phone_unlink {
+            let (mut rotate, mut drop, mut keep) = (false, false, false);
+            ui.indent("phone unlink", |ui| {
+                row(ui, "Unlink or rotate the key?", "Either deletes your library from noobify's relay. Rotate gives a new code to link your phone with again.", |ui| {
+                    keep = chip(ui, "Cancel", false);
+                    drop = chip(ui, "Unlink", false);
+                    rotate = chip(ui, "Rotate key", false);
+                });
+            });
+            if rotate || drop {
+                crate::sync::unlink(rotate);
+                (self.settings.phone_qr, self.settings.phone_unlink) = (rotate, false);
+            } else if keep {
+                self.settings.phone_unlink = false;
+            }
+        }
+        if self.settings.phone_qr
+            && let Some((code, text)) = &pairing
+        {
+            let carded = row_start(ui);
+            let mut copy = false;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 18.0;
+                if let Some(qr) = crate::qr::Qr::encode(text) {
+                    qr_code(ui, &qr);
+                }
+                ui.vertical(|ui| {
+                    let p = theme::pal();
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Scan with noobify on your phone, or type this code:").size(13.0).color(p.dim));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(code.as_str()).size(17.0).monospace().color(p.text));
+                    ui.add_space(6.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| copy = chip(ui, "Copy code", false));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Anyone with this code can read your library. Rotate the key if it got out.").size(12.0).color(p.dim));
+                });
+            });
+            if copy {
+                ui.ctx().copy_text(code.clone());
+            }
+            row_end(ui, carded);
         }
     }
 

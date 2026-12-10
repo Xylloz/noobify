@@ -610,6 +610,15 @@ pub fn set_offset(uri: &str, audio: &str, ms: i32) {
     if let Ok(json) = serde_json::to_vec(&*all) {
         let _ = crate::config::save(offsets_file(), json);
     }
+    crate::store::library_edited();
+}
+
+/// Every lyrics offset kept, as (song uri, audio heard, ms), oldest set first: what a
+/// linked phone is sent (see `sync`).
+pub fn offsets() -> Vec<(String, String, i32)> {
+    let mut all = OFFSETS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(|| std::fs::read(offsets_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    all.iter().filter_map(|(k, ms)| k.rsplit_once(' ').map(|(uri, audio)| (uri.to_owned(), audio.to_owned(), (*ms).clamp(-OFFSET_MAX_MS, OFFSET_MAX_MS)))).collect()
 }
 
 /// Puts `key`'s offset last, as the latest (none for 0), and keeps the latest

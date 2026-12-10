@@ -2681,6 +2681,7 @@ dependencies = [
  "memmap2",
  "raw-window-handle",
  "rfd",
+ "ring",
  "security-framework",
  "serde",
  "serde_json",

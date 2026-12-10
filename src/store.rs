@@ -23,17 +23,25 @@ pub struct Store<T> {
     /// tokens in plain text whenever they can't be kept apart (see `secrets`), and were
     /// written readable by every account on the computer.
     pretty: bool,
+    /// Part of the listener's library, as a linked phone is sent it (see `sync`): each
+    /// change to it counts in `library_edits`.
+    library: bool,
     /// The file's contents, and where they were read from.
     kept: Mutex<Option<(PathBuf, T)>>,
 }
 
 impl<T: Default + serde::Serialize + serde::de::DeserializeOwned> Store<T> {
     pub const fn new(file: fn() -> PathBuf, what: &'static str) -> Self {
-        Self { file, what, pretty: false, kept: Mutex::new(None) }
+        Self { file, what, pretty: false, library: false, kept: Mutex::new(None) }
     }
 
     pub const fn pretty(file: fn() -> PathBuf, what: &'static str) -> Self {
-        Self { file, what, pretty: true, kept: Mutex::new(None) }
+        Self { file, what, pretty: true, library: false, kept: Mutex::new(None) }
+    }
+
+    /// A file of the listener's library: its changes are counted (see `library_edits`).
+    pub const fn library(file: fn() -> PathBuf, what: &'static str) -> Self {
+        Self { file, what, pretty: false, library: true, kept: Mutex::new(None) }
     }
 
     /// Looks at what the file holds. One that can't be read just now looks empty, but
@@ -58,6 +66,9 @@ impl<T: Default + serde::Serialize + serde::de::DeserializeOwned> Store<T> {
         let path = (self.file)();
         let value = self.loaded(&mut kept, path.clone())?;
         let (r, changed) = f(value);
+        if changed && self.library {
+            library_edited();
+        }
         if changed {
             let json = if self.pretty { serde_json::to_vec_pretty(value) } else { serde_json::to_vec(value) };
             let written = json.map_err(std::io::Error::other).and_then(|json| {
@@ -125,6 +136,19 @@ impl<T: Default + serde::Serialize + serde::de::DeserializeOwned> Store<T> {
 /// What went wrong with a file, waiting to be said, and the files already spoken of
 /// (each only once, until it is saved again).
 static TROUBLE: Mutex<(Vec<String>, Vec<&'static str>)> = Mutex::new((Vec::new(), Vec::new()));
+
+/// How many changes the library has had since noobify started: the library store's
+/// change hook, which a linked phone's sync watches (see `sync::start`).
+static LIBRARY_EDITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn library_edits() -> u64 {
+    LIBRARY_EDITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts a change to the library made outside a `Store` (the lyrics offsets).
+pub fn library_edited() {
+    LIBRARY_EDITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn trouble(what: &'static str, why: &str) {
     crate::trace(&format!("store: {why}"));

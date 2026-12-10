@@ -64,6 +64,7 @@
 // anyone in.
 
 import { createList, readList, deleteList, listPage } from "./lists.js";
+import { sync } from "./sync.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
@@ -273,6 +274,11 @@ export default {
       if (request.method === "DELETE") return await deleteList(request, env, list[1]);
       if (request.method === "GET" || request.method === "HEAD") return await readList(env, list[1]);
       return new Response("GET, HEAD or DELETE only\n", { status: 405, headers: { allow: "GET, HEAD, DELETE" } });
+    }
+    // A library synced to a phone, end-to-end encrypted (see sync.js).
+    const synced = url.pathname.match(/^\/api\/sync\/([^/]+)$/);
+    if (synced) {
+      return await sync(request, env, synced[1]);
     }
     const listed = url.pathname.match(/^\/l\/([^/]+)\/?$/);
     if (listed) {

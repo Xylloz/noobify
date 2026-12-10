@@ -63,6 +63,8 @@ pub struct Secrets {
     pub discogs_token: String,
     pub discord_access: String,
     pub discord_refresh: String,
+    /// The linked phone's pairing key (see `sync`).
+    pub sync_key: String,
 }
 
 impl Secrets {
@@ -76,21 +78,22 @@ impl Secrets {
             discogs_token: c.discogs_token.clone(),
             discord_access: c.discord_access.clone(),
             discord_refresh: c.discord_refresh.clone(),
+            sync_key: c.sync_key.clone(),
         }
     }
 
     fn put(self, c: &mut Config) {
         (c.refresh_token, c.spotify_session, c.soundcloud_token) = (self.refresh_token, self.spotify_session, self.soundcloud_token);
         (c.lastfm_secret, c.lastfm_session, c.discogs_token) = (self.lastfm_secret, self.lastfm_session, self.discogs_token);
-        (c.discord_access, c.discord_refresh) = (self.discord_access, self.discord_refresh);
+        (c.discord_access, c.discord_refresh, c.sync_key) = (self.discord_access, self.discord_refresh, self.sync_key);
     }
 
-    fn all(&self) -> [&String; 8] {
-        [&self.refresh_token, &self.spotify_session, &self.soundcloud_token, &self.lastfm_secret, &self.lastfm_session, &self.discogs_token, &self.discord_access, &self.discord_refresh]
+    fn all(&self) -> [&String; 9] {
+        [&self.refresh_token, &self.spotify_session, &self.soundcloud_token, &self.lastfm_secret, &self.lastfm_session, &self.discogs_token, &self.discord_access, &self.discord_refresh, &self.sync_key]
     }
 
-    fn all_mut(&mut self) -> [&mut String; 8] {
-        [&mut self.refresh_token, &mut self.spotify_session, &mut self.soundcloud_token, &mut self.lastfm_secret, &mut self.lastfm_session, &mut self.discogs_token, &mut self.discord_access, &mut self.discord_refresh]
+    fn all_mut(&mut self) -> [&mut String; 9] {
+        [&mut self.refresh_token, &mut self.spotify_session, &mut self.soundcloud_token, &mut self.lastfm_secret, &mut self.lastfm_session, &mut self.discogs_token, &mut self.discord_access, &mut self.discord_refresh, &mut self.sync_key]
     }
 
     fn any(&self) -> bool {

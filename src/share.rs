@@ -73,7 +73,7 @@ impl Expiry {
 
 /// A song of the listener's own, which never leaves the PC: a file on it (as noobify
 /// lists it, or as a uri naming its place), or one in Spotify's list of local files.
-fn own_file(uri: &str) -> bool {
+pub(crate) fn own_file(uri: &str) -> bool {
     crate::local::is_local(uri) || uri.starts_with("file:") || uri.starts_with("spotify:local:")
 }
 

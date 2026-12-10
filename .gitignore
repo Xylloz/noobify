@@ -4,9 +4,13 @@
 /.claude
 /font-compare
 
-# Working notes and drafts: kept on this PC, not published.
+# Working notes and drafts: kept on this PC, not published. Only the phone sync's
+# protocol and its test vectors are published from docs/: the phone apps implement
+# them, and src/sync.rs's tests read the vectors.
 /notes/
-/docs/
+/docs/*
+!/docs/mobile-sync-v2-protocol.md
+!/docs/mobile-sync-v2-vectors.json
 
 # The local preview's own state (wrangler dev)
 .wrangler/

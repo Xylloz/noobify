@@ -2450,7 +2450,7 @@ fn store() -> std::path::PathBuf {
     config::dir().join("youtube.json")
 }
 
-static SAVED: crate::store::Store<Vec<Track>> = crate::store::Store::new(store, "your liked songs");
+static SAVED: crate::store::Store<Vec<Track>> = crate::store::Store::library(store, "your liked songs");
 
 fn times_file() -> std::path::PathBuf {
     config::dir().join("liked-times.json")
@@ -2546,7 +2546,7 @@ fn extras_store() -> std::path::PathBuf {
     config::dir().join("playlist-extras.json")
 }
 
-static EXTRAS: crate::store::Store<std::collections::HashMap<String, Vec<Track>>> = crate::store::Store::new(extras_store, "the songs added to your playlists");
+static EXTRAS: crate::store::Store<std::collections::HashMap<String, Vec<Track>>> = crate::store::Store::library(extras_store, "the songs added to your playlists");
 
 /// Changes every song added to any playlist here (kept only when one changed).
 pub fn edit_every_extra(mut change: impl FnMut(&mut Track)) {
