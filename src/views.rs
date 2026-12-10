@@ -7949,7 +7949,10 @@ fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
 /// or a sheet (see `keys::hold`). Not a menu, the queue's drawer, a floating card or
 /// the video filling the screen: Space still pauses under those, as it did.
 fn shortcuts_held(f: OverlayFlags) -> bool {
-    f.shortcuts || f.dialog || f.end_party_ask || f.local_edit || f.versions || f.news || f.feedback || f.save_to || f.download_ask || f.export_ask || f.download_fails || crate::party_log::showing().is_some()
+    // (Every flag named: one added for a new window doesn't build until it is put
+    // on one side or the other here.)
+    let OverlayFlags { dialog, end_party_ask, local_edit, versions, news, feedback, save_to, download_ask, export_ask, download_fails, shortcuts, video_full: _, popup_was_open: _ } = f;
+    shortcuts || dialog || end_party_ask || local_edit || versions || news || feedback || save_to || download_ask || export_ask || download_fails || crate::party_log::showing().is_some()
 }
 
 /// Whether Escape this frame is the queue drawer's to close it: it's open, nothing is
@@ -14328,6 +14331,11 @@ mod popups_part2_review_tests {
         }
         assert!(!shortcuts_held(OverlayFlags { popup_was_open: true, ..none }));
         assert!(!shortcuts_held(OverlayFlags { video_full: true, ..none }));
+        // Every flag is on one side or the other: `shortcuts_held` names them all, with
+        // no `..`, so a new one is a build error there until it is decided.
+        let held = &include_str!("views.rs")[include_str!("views.rs").find("fn shortcuts_held(f: OverlayFlags) -> bool {").unwrap()..];
+        let held = &held[..held.find("\n}\n").unwrap()];
+        assert!(held.contains("let OverlayFlags {") && !held.contains(".."));
         // One place says it, before anything reads a key; and only `keys` (which
         // closes the sheet by its own shortcut) reads past it.
         let src = include_str!("views.rs");
