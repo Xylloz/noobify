@@ -1827,6 +1827,13 @@ pub fn dig_opens_from(url: Option<&str>) -> bool {
     url != Some("crates:dig")
 }
 
+/// What one of digging's tabs is called in the room it has: its name where that fits
+/// (`name_w` wide, in `room`), else its short one ("Your crates" as "Yours"), never a
+/// name cut off at the tab's edge.
+pub fn tab_name<'a>(name: &'a str, short: &'a str, name_w: f32, room: f32) -> &'a str {
+    if name_w <= room { name } else { short }
+}
+
 /// A number that is another one every time it is asked for.
 pub(crate) fn chance() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2839,6 +2846,20 @@ pub(crate) mod counts {
             assert!(dig_opens_from(from), "{from:?}");
         }
         assert!(!dig_opens_from(Some("crates:dig")));
+    }
+
+    /// In a narrow window (1024 wide) a tab too narrow for "Your crates" says "Yours"
+    /// rather than showing the name cut off; with room, the whole name as before.
+    #[test]
+    fn a_tab_too_narrow_for_its_name_says_its_short_one() {
+        assert_eq!(tab_name("Your crates", "Yours", 78.0, 120.0), "Your crates");
+        assert_eq!(tab_name("Your crates", "Yours", 78.0, 78.0), "Your crates");
+        assert_eq!(tab_name("Your crates", "Yours", 78.0, 70.0), "Yours");
+        // (Each tab of `dig_tabs` has a short name, used through this.)
+        let views = include_str!("views.rs");
+        let tabs = &views[views.find("fn dig_tabs(").unwrap()..];
+        let tabs = &tabs[..tabs.find("\n}\n").unwrap()];
+        assert!(tabs.contains("\"Your crates\", \"Yours\"") && tabs.contains("crate::dig::tab_name("), "{tabs}");
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

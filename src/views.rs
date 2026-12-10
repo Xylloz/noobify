@@ -8322,12 +8322,13 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 /// underlined; the listener's own crates are put forward with a lit icon. Gives the
 /// page of the tab clicked, and whether the pointer is on the Dig's own tab.
 fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool) {
-    const TABS: [(&str, &str, &str, &str); 5] = [
-        ("\u{f074}", "Dig", "Endless shuffle", "crates:dig"),
-        ("\u{f005}", "Your crates", "Picked for you", "crates:"),
-        ("\u{f0e7}", "Right now", "New music now", "crates:now"),
-        ("\u{f001}", "By sound", "Crates by genre", "crates:sound"),
-        ("\u{f0ac}", "By place", "Crates by region", "crates:place"),
+    // (Each with a short name, for a tab too narrow for its own: see `dig::tab_name`.)
+    const TABS: [(&str, &str, &str, &str, &str); 5] = [
+        ("\u{f074}", "Dig", "Dig", "Endless shuffle", "crates:dig"),
+        ("\u{f005}", "Your crates", "Yours", "Picked for you", "crates:"),
+        ("\u{f0e7}", "Right now", "Now", "New music now", "crates:now"),
+        ("\u{f001}", "By sound", "Sound", "Crates by genre", "crates:sound"),
+        ("\u{f0ac}", "By place", "Place", "Crates by region", "crates:place"),
     ];
     let p = pal();
     let width = (right - ui.cursor().left()).max(200.0);
@@ -8340,10 +8341,10 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool)
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let rect = snap(ui, rect);
     ui.painter().rect(rect, 10.0, p.hover.gamma_multiply(0.45), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-    let here_at = TABS.iter().position(|t| t.3 == here);
+    let here_at = TABS.iter().position(|t| t.4 == here);
     let mut picked = None;
     let mut to_dig = false;
-    for (i, (icon, name, line, to)) in TABS.iter().enumerate() {
+    for (i, (icon, name, short, line, to)) in TABS.iter().enumerate() {
         // Each tab a button of its own, set in from the bar's edge by the same 4px all
         // round, its corners following the bar's.
         let cell = snap(ui, Rect::from_min_size(pos2(rect.left() + i as f32 * tab_w, rect.top()), vec2(tab_w, h)).shrink2(vec2(2.0, 4.0)));
@@ -8365,6 +8366,11 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool)
         let y = if said { cell.top() + 16.0 } else { cell.center().y };
         let ink = p.text;
         let quiet = if on { mix(p.dim, p.accent, 0.35) } else { p.dim };
+        // The name whole where the tab has room for it (beside its icon, or alone
+        // with a little air either side), else its short one: never cut at the edge.
+        let room = if iconed { cell.right() - (cell.left() + 33.0) - 6.0 } else { cell.width() - 8.0 };
+        let name_w = ui.painter().layout_no_wrap((*name).to_owned(), FontId::new(size, theme::bold()), ink).size().x;
+        let name = &crate::dig::tab_name(name, short, name_w, room);
         if iconed {
             let x = cell.left() + 12.0;
             painter.text(pos2(x + 6.0, y), egui::Align2::CENTER_CENTER, *icon, FontId::proportional(13.0), if lit { p.accent } else { p.dim });
