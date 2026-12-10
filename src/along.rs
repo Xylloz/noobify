@@ -3639,11 +3639,124 @@ fn room_for(steers: bool, lately: usize, waiting: usize) -> Option<usize> {
     (!steers).then(|| may_add(lately, waiting))
 }
 
-/// Whether a song this listener picks to play is the party's to play: they steer it,
-/// and its host takes asks. Otherwise (and outside a party) not: in a party, they are
-/// asked about leaving it first (see `ask`).
-pub fn steering() -> bool {
-    following().is_some_and(|f| f.ctl.load(Ordering::Relaxed)) && may_steer()
+/// Who this noobify is to the party it is in, as far as what it may do goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartyRole {
+    /// In no party.
+    Solo,
+    /// Its own party: it holds the room.
+    Host,
+    /// Listening along where the host lets everyone steer.
+    GuestOpen,
+    /// Listening along where only the host steers.
+    GuestListenOnly,
+}
+
+impl PartyRole {
+    #[cfg(test)]
+    pub const ALL: [PartyRole; 4] = [PartyRole::Solo, PartyRole::Host, PartyRole::GuestOpen, PartyRole::GuestListenOnly];
+
+    pub fn guest(self) -> bool {
+        matches!(self, PartyRole::GuestOpen | PartyRole::GuestListenOnly)
+    }
+}
+
+/// What a party has a say over, of what a listener does to what plays.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Shuffle,
+    Repeat,
+    PlayNext,
+    /// A song of the queue's picked to play now.
+    QueueClick,
+    /// A song of For You's picked to play now.
+    ForYou,
+}
+
+impl Action {
+    #[cfg(test)]
+    pub const ALL: [Action; 5] = [Action::Shuffle, Action::Repeat, Action::PlayNext, Action::QueueClick, Action::ForYou];
+}
+
+/// What becomes of an `Action` asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// Done here, as the listener's own.
+    Own,
+    /// Done for the whole party: asked of its host.
+    Party,
+    /// (Play next only.) Added at the end of the party's queue instead.
+    AtEnd,
+    /// The listener is asked about leaving the party to play it (see `leave_asked`).
+    Leave,
+    /// Nothing: it is the host's. The listener's own stays as it was, for after.
+    Hosts,
+}
+
+/// What this noobify may do to what plays, by the party it is in: the one answer for
+/// shuffle, repeat, Play next, a song picked from the queue or For You, and the words
+/// said of a song queued (see `capability`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Capability {
+    pub role: PartyRole,
+    /// A guest's host (and relay) takes asks; an older host takes none, and what the
+    /// guest does to their queue is their own.
+    pub asks: bool,
+}
+
+impl Capability {
+    /// See `capability`: `along`, listening along; `hosting`, holding a room of one's
+    /// own; `asks`, the followed host takes asks; `open`, it lets everyone steer.
+    pub fn of(along: bool, hosting: bool, asks: bool, open: bool) -> Capability {
+        let role = match (along, open) {
+            (true, true) => PartyRole::GuestOpen,
+            (true, false) => PartyRole::GuestListenOnly,
+            (false, _) if hosting => PartyRole::Host,
+            (false, _) => PartyRole::Solo,
+        };
+        Capability { role, asks: along && asks }
+    }
+
+    /// Whether a song a guest picks to play is the party's to play: they steer it, and
+    /// its host takes asks. Otherwise they are asked about leaving it first (see `ask`).
+    pub fn steers(&self) -> bool {
+        self.role == PartyRole::GuestOpen && self.asks
+    }
+
+    pub fn outcome(&self, a: Action) -> Outcome {
+        let guest = self.role.guest();
+        match a {
+            // A guest's shuffle and repeat stay their own, as they were: the party
+            // plays in its host's order.
+            Action::Shuffle | Action::Repeat if guest => Outcome::Hosts,
+            Action::Shuffle | Action::Repeat => Outcome::Own,
+            // Where only the host steers, Play next is added at the end (see `ask`).
+            Action::PlayNext if self.role == PartyRole::GuestListenOnly => Outcome::AtEnd,
+            Action::PlayNext if self.asks => Outcome::Party,
+            Action::PlayNext => Outcome::Own,
+            Action::QueueClick | Action::ForYou if !guest => Outcome::Own,
+            Action::QueueClick | Action::ForYou if self.steers() => Outcome::Party,
+            Action::QueueClick | Action::ForYou => Outcome::Leave,
+        }
+    }
+
+    /// Whether the listener's own control does it (shuffle, repeat): not for a guest.
+    pub fn can(&self, a: Action) -> bool {
+        self.outcome(a) != Outcome::Hosts
+    }
+
+    /// Whether Play next plays next (its toast says so), not at the end.
+    pub fn plays_next(&self) -> bool {
+        self.outcome(Action::PlayNext) != Outcome::AtEnd
+    }
+}
+
+/// What this noobify may do now (see `Capability`). Asked before the player's state is
+/// locked (see `share_playing`).
+pub fn capability() -> Capability {
+    let along = listening_along();
+    let asks = along && following().is_some_and(|f| f.ctl.load(Ordering::Relaxed));
+    Capability::of(along, !along && started(), asks, !along || may_steer())
 }
 
 /// The room being followed, while listening along.
@@ -5605,6 +5718,53 @@ mod tests {
         assert_eq!(adds_lately("flooder0001", now), 12);
         assert_eq!(may_add(adds_lately("flooder0001", now), 0), 0);
         assert_eq!(adds_lately("flooder0001", now + std::time::Duration::from_secs(61)), 0);
+    }
+
+    /// One policy says what a party lets this noobify do, as the Track 3 fixes had it
+    /// each in its own place: a guest's shuffle and repeat are the host's (their own
+    /// kept), Play next goes to the end where only the host steers, and a song picked
+    /// from the queue or For You is the party's when the guest steers, else they are
+    /// asked about leaving. Alone and hosting, everything is one's own.
+    #[test]
+    fn one_policy_says_what_a_party_lets_a_listener_do() {
+        use super::{Action as A, Capability, Outcome as O, PartyRole as R};
+        let solo = Capability::of(false, false, false, true);
+        let host = Capability::of(false, true, true, false);
+        let open = Capability::of(true, false, true, true);
+        let only = Capability::of(true, false, true, false);
+        // (An older host: it takes no asks, and says nothing of who steers.)
+        let old = Capability::of(true, false, false, true);
+        assert_eq!([solo.role, host.role, open.role, only.role, old.role], [R::Solo, R::Host, R::GuestOpen, R::GuestListenOnly, R::GuestOpen]);
+        assert_eq!(R::ALL.map(R::guest), [false, false, true, true]);
+        for c in [solo, host] {
+            assert!(A::ALL.iter().all(|a| c.outcome(*a) == O::Own), "{c:?}");
+            assert!(c.plays_next() && !c.steers() && !c.asks);
+        }
+        for c in [open, only, old] {
+            assert!(!c.can(A::Shuffle) && !c.can(A::Repeat), "{c:?}");
+            assert_eq!((c.outcome(A::Shuffle), c.outcome(A::Repeat)), (O::Hosts, O::Hosts));
+        }
+        assert_eq!([open.outcome(A::PlayNext), open.outcome(A::QueueClick), open.outcome(A::ForYou)], [O::Party, O::Party, O::Party]);
+        assert_eq!([only.outcome(A::PlayNext), only.outcome(A::QueueClick), only.outcome(A::ForYou)], [O::AtEnd, O::Leave, O::Leave]);
+        assert_eq!([old.outcome(A::PlayNext), old.outcome(A::QueueClick), old.outcome(A::ForYou)], [O::Own, O::Leave, O::Leave]);
+        assert!(open.steers() && !only.steers() && !old.steers());
+        assert!(open.plays_next() && !only.plays_next() && old.plays_next());
+        // Not along, whether a followed host would take asks is nothing.
+        assert!(!Capability::of(false, false, true, false).asks);
+        // Here and now, in no party; and listening along (said for this thread alone).
+        assert_eq!(super::capability(), solo);
+        super::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        let c = super::capability();
+        super::LISTENING_ALONG_HERE.with(|l| l.set(None));
+        assert!(c.role.guest() && !c.can(A::Shuffle) && !c.steers());
+        // The player's own shuffle and the pages ask it, and nothing else decides.
+        let player = include_str!("player.rs");
+        assert_eq!(player.matches("crate::along::capability().can(crate::along::Action::Shuffle)").count(), 2);
+        let views = include_str!("views.rs");
+        let code = &views[..views.find("#[cfg(test)]").unwrap()];
+        assert!(!code.contains("crate::along::steering()") && !code.contains("crate::along::may_steer()"));
+        assert_eq!(code.matches("queued_words(").count(), 2);
+        assert_eq!(code.matches("crate::along::capability().plays_next(), crate::along::room_to_add())").count(), 2);
     }
 
     /// The listener's own noobify reckons the same, to say so when a song of theirs

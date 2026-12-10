@@ -1939,12 +1939,14 @@ impl PlayerHandle {
             return;
         }
         let hints = crate::shuffle::hints(&tracks);
+        // (Asked before the state is locked: see `along::capability`.)
+        let own_shuffle = crate::along::capability().can(crate::along::Action::Shuffle);
         let mut s = self.state.locked();
         s.hints = hints;
         // (Listening along, the host's shuffle is the party's: this listener's own stays
         // as it was, as their repeat does, whether the song is asked of the host or they
         // are asked about leaving, and stay.)
-        if !crate::along::listening_along() {
+        if own_shuffle {
             s.set_shuffle(true);
         }
         let pick = s.random(tracks.len());
@@ -2157,7 +2159,7 @@ impl PlayerHandle {
     /// Nothing for a guest of a listening party, whose host's order the party plays in:
     /// their own shuffle stays as it was, as their repeat does (see `views::repeat_after`).
     pub fn cycle_shuffle(&self) {
-        if crate::along::listening_along() {
+        if !crate::along::capability().can(crate::along::Action::Shuffle) {
             return;
         }
         let queue = {

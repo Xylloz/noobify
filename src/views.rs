@@ -3235,7 +3235,7 @@ impl App {
                 if let Some(pl) = &self.player {
                     // (None added, in a party that takes no more of theirs for now: the
                     // party says so itself, see `along::ask`.)
-                    if let Some(how) = queued_words(next, crate::along::may_steer(), crate::along::room_to_add()) {
+                    if let Some(how) = queued_words(next, crate::along::capability().plays_next(), crate::along::room_to_add()) {
                         self.toast = Some((std::time::Instant::now(), format!("{how} · {}", t.name)));
                     }
                     pl.enqueue(t, next);
@@ -3528,7 +3528,7 @@ impl App {
                 let words = if pl.replace(&track.uri, with.clone()) {
                     format!("Playing {} in its place", with.name)
                 } else {
-                    let how = queued_words(true, crate::along::may_steer(), crate::along::room_to_add());
+                    let how = queued_words(true, crate::along::capability().plays_next(), crate::along::room_to_add());
                     pl.enqueue(with.clone(), true);
                     match how {
                         Some(how) => format!("{how} · {}", with.name),
@@ -6070,7 +6070,8 @@ impl App {
         let p = pal();
         // A guest of a listening party: its host controls repeat. (Asked before the
         // player's state is locked: see `along::share_playing`.)
-        let guest = crate::along::following().is_some();
+        let party = crate::along::capability();
+        let guest = !party.can(crate::along::Action::Repeat);
         let (cur, playing, loading, pos, (shuffle, smart), repeat, error, slow, length) = {
             let s = player.state.locked();
             (s.current().cloned(), s.playing, s.loading, s.position_ms(), (s.shuffle(), s.smart()), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms())
@@ -6111,7 +6112,7 @@ impl App {
                 }
                 Hot::Mute => self.toggle_mute(&player),
                 // (Nothing for a party's guest, as with repeat: see `PlayerHandle::cycle_shuffle`.)
-                Hot::Shuffle if guest => {}
+                Hot::Shuffle if !party.can(crate::along::Action::Shuffle) => {}
                 Hot::Shuffle => player.cycle_shuffle(),
                 Hot::Repeat => {
                     if let Some(then) = repeat_after(repeat, guest) {
@@ -6488,6 +6489,7 @@ impl App {
             (true, true) => "Smart shuffle is on: songs like this list mixed in. Click to turn shuffle off",
         };
         let rect = at(-92.0, 30.0);
+        let guest = !party.can(crate::along::Action::Shuffle);
         if guest {
             // Greyed out, and nothing on a click, as repeat is: the guest's own shuffle
             // is kept for after.
@@ -6521,6 +6523,7 @@ impl App {
             Repeat::All => (p.accent, "Repeat: all"),
             Repeat::Track => (p.accent, "Repeat: this song only"),
         };
+        let guest = !party.can(crate::along::Action::Repeat);
         match repeat_after(repeat, guest) {
             // Greyed out, and nothing on a click: the guest's own repeat is kept for after.
             None => {
@@ -7158,7 +7161,7 @@ impl App {
             // up to next, then on to it, both asked of the host); when only its host
             // does, picked as any song is, and they're asked about leaving to play it.
             if let Some((i, t)) = play {
-                if !crate::along::steering() {
+                if crate::along::capability().outcome(crate::along::Action::QueueClick) != crate::along::Outcome::Party {
                     player.play_tracks(vec![t], 0);
                 } else if i == 0 || crate::along::ask(crate::along::Ask::Move(t.uri.clone(), i, 0)) {
                     player.next();
@@ -7390,7 +7393,7 @@ impl App {
             self.song_act(&ui.ctx().clone(), act);
         }
         if let Some(i) = play {
-            if crate::along::following().is_some() && !crate::along::steering() {
+            if crate::along::capability().outcome(crate::along::Action::ForYou) == crate::along::Outcome::Leave {
                 // In a party only its host steers, a song picked to play is theirs
                 // alone: they're asked about leaving to play it, as anywhere else (not
                 // added at the end of the party's queue, with a word that they can't skip).
@@ -14005,12 +14008,12 @@ fn the_side_panel_s_songs_play_for_a_party_s_guest_as_the_host_allows() {
     // The party's queue: its cover's play button and a double-click do something.
     let queue = &code[code.find("id_salt((\"room-queue\"").unwrap()..code.find("Picked for you").unwrap()];
     assert!(queue.contains("if did.play {\n                        play = Some((i, t.clone()));"));
-    assert!(queue.contains("if !crate::along::steering() {\n                    player.play_tracks(vec![t], 0);"));
+    assert!(queue.contains("if crate::along::capability().outcome(crate::along::Action::QueueClick) != crate::along::Outcome::Party {\n                    player.play_tracks(vec![t], 0);"));
     assert!(queue.contains("crate::along::ask(crate::along::Ask::Move(t.uri.clone(), i, 0))"));
     // For You.
     let for_you = &code[code.find("fn suggested_ui").unwrap()..code.find("fn for_you_passes").unwrap()];
     assert!(for_you.contains("match crate::along::room_queue() {"));
-    assert!(for_you.contains("if crate::along::following().is_some() && !crate::along::steering() {"));
+    assert!(for_you.contains("if crate::along::capability().outcome(crate::along::Action::ForYou) == crate::along::Outcome::Leave {"));
     assert!(for_you.contains("player.play_tracks(vec![fresh[i].clone()], 0);"));
     assert!(!for_you.contains("&[crate::songs::SongAction::NotInterested], &mut"));
 }
