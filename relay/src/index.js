@@ -502,7 +502,7 @@ export class Room {
       if (!(await this.state.storage.get("key"))) {
         return refused(404, "no party");
       }
-      if (this.state.getWebSockets("host").length === 0) {
+      if (this.hosts().length === 0) {
         return refused(404, "host away");
       }
       this.expireKnocks(Date.now());
@@ -514,7 +514,7 @@ export class Room {
       }
       const id = crypto.randomUUID().slice(0, 12);
       // (A host that hears knocks says so of each: see `HEARD_MS`.)
-      const acks = this.state.getWebSockets("host").some((h) => (h.deserializeAttachment() || {}).acks === true);
+      const acks = this.hosts().some((h) => (h.deserializeAttachment() || {}).acks === true);
       // The invite link's pass, if the knock brings one: handed on to the host, which
       // alone knows whether it is its party's, and kept nowhere here (not on the knock's
       // connection either). Only in a header: an address is what logs keep.
@@ -588,7 +588,7 @@ export class Room {
       const byAsk = seen.by ? seen.byAsk && !(hello && claimed === seen.by) : !!claimed && !hello;
       // (An id someone is in by already isn't taken by asking with it: only their own
       // hello, back on a new connection, takes their place.)
-      if (by && !seen.by && byAsk && this.state.getWebSockets("listener").some((l) => l !== ws && (l.deserializeAttachment() || {}).by === by)) {
+      if (by && !seen.by && byAsk && this.state.getWebSockets("listener").some((l) => l !== ws && l.readyState === 1 && (l.deserializeAttachment() || {}).by === by)) {
         ws.close(4003, "removed");
         return;
       }
@@ -1013,8 +1013,7 @@ export class Room {
   // (rather than left) is counted in for `EMPTY_MS` from then, to come back, and one it
   // was just handed to until they are due in as host. `null` while anyone is in it.
   async emptyUntil() {
-    const open = (tag) => this.state.getWebSockets(tag).filter((s) => s.readyState === 1).length;
-    if (open("host") || open("listener")) {
+    if (this.hosts().length || this.listeners()) {
       return null;
     }
     const drops = Object.values((await this.state.storage.get("drops")) || {});
@@ -1105,7 +1104,7 @@ export class Room {
       due.push(ended.until);
     }
     const gone = await this.state.storage.get("gone");
-    if (gone && this.state.getWebSockets("host").length === 0) {
+    if (gone && this.hosts().length === 0) {
       const at = Date.now();
       if (gone.at + GRACE_MS > at) {
         due.push(gone.at + GRACE_MS);
@@ -1139,7 +1138,7 @@ export class Room {
       return;
     }
     const gone = await this.state.storage.get("gone");
-    if (gone && this.state.getWebSockets("host").length === 0) {
+    if (gone && this.hosts().length === 0) {
       if (at >= gone.at + IDLE_MS) {
         await this.end();
         return;
@@ -1206,14 +1205,14 @@ export class Room {
     if (!(await this.state.storage.get("key"))) {
       return { party: false };
     }
-    if (this.state.getWebSockets("host").length === 0) {
+    if (this.hosts().length === 0) {
       return { party: true, here: false };
     }
     const now = await this.current();
     const track = now && isObject(now.track) ? now.track : null;
     const host = now && isObject(now.party) && isObject(now.party.host) && typeof now.party.host.name === "string" ? NAME(now.party.host.name) : "";
     // Its name: as its host last said it, else as what it plays says it.
-    const told = this.state.getWebSockets("host").map((h) => (h.deserializeAttachment() || {}).title).find((t) => typeof t === "string");
+    const told = this.hosts().map((h) => (h.deserializeAttachment() || {}).title).find((t) => typeof t === "string");
     const title = TITLE(told !== undefined ? told : now && isObject(now.party) ? now.party.title : "");
     const text = (v, most) => (typeof v === "string" ? clean(v, most) : "");
     const artists = track && Array.isArray(track.artists) ? track.artists.filter((a) => typeof a === "string").join(", ") : track && track.artists;
@@ -1290,6 +1289,14 @@ export class Room {
   // Who is listening, by who they said they are.
   here() {
     return this.state.getWebSockets("listener").filter((s) => s.readyState === 1).map((s) => s.deserializeAttachment() || {}).filter((seen) => !seen.byAsk).map((seen) => seen.by).filter(Boolean);
+  }
+
+  // The host's connections that are open. A connection is still among the room's own
+  // (`getWebSockets`) while its close is heard of (`webSocketClose`), closing: counted
+  // there, a host that just went would still be in its room, and nothing would wait
+  // for it, nor hand its party on.
+  hosts() {
+    return this.state.getWebSockets("host").filter((s) => s.readyState === 1);
   }
 
   listeners() {

@@ -87,8 +87,18 @@ const open = async (q, h = {}) => {
 };
 const say = (ws, msg) => room.webSocketMessage(ws, JSON.stringify(msg));
 // Leaving on purpose (noobify closes its connection), or dropping (the network gone).
-const leave = async (ws) => { ws.close(); await room.webSocketClose(ws, 1005, "", true); };
-const drop = async (ws) => { ws.close(); await room.webSocketClose(ws, 1006, "", false); };
+// (As Cloudflare has it: while the room hears of it, the connection is still among its
+// own (`getWebSockets`), closing; closed, and gone from there, only after.)
+const closing = async (ws, code, clean) => {
+  ws.readyState = 2;
+  const close = ws.close;
+  ws.close = () => {};
+  await room.webSocketClose(ws, code, "", clean);
+  ws.close = close;
+  ws.close();
+};
+const leave = (ws) => closing(ws, 1005, true);
+const drop = (ws) => closing(ws, 1006, false);
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const last = (ws, key) => ws.got.filter((m) => key in m).at(-1);
 // Time going by, for the room's alarm.
