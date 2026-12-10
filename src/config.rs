@@ -524,13 +524,14 @@ mod tests {
     /// into `./noobify`, wherever noobify happened to be started from.
     #[test]
     fn an_empty_settings_folder_variable_counts_as_not_set() {
+        const HOME_DIR: &str = if cfg!(windows) { r"C:\Users\kim" } else { "/home/kim" };
         let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| std::ffi::OsString::from(v));
-        let home = super::home_base("/home/kim".into()).join("noobify");
+        let home = super::home_base(HOME_DIR.into()).join("noobify");
         assert!(home.is_absolute());
-        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", ""), ("HOME", "/home/kim")])), home);
-        assert_eq!(super::profile_in(env(&[("APPDATA", ""), ("XDG_CONFIG_HOME", ""), ("HOME", "/home/kim")])), home);
-        assert_eq!(super::profile_in(env(&[("HOME", "/home/kim")])), home);
-        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", "/cfg"), ("HOME", "/home/kim")])), std::path::PathBuf::from("/cfg/noobify"));
+        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", ""), ("HOME", HOME_DIR)])), home);
+        assert_eq!(super::profile_in(env(&[("APPDATA", ""), ("XDG_CONFIG_HOME", ""), ("HOME", HOME_DIR)])), home);
+        assert_eq!(super::profile_in(env(&[("HOME", HOME_DIR)])), home);
+        assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", "/cfg"), ("HOME", HOME_DIR)])), std::path::PathBuf::from("/cfg/noobify"));
         assert_eq!(super::profile_in(env(&[("APPDATA", "/roaming"), ("XDG_CONFIG_HOME", "/cfg")])), std::path::PathBuf::from("/roaming/noobify"));
         // (With no home at all there is nowhere better than here, as before.)
         assert_eq!(super::profile_in(env(&[("XDG_CONFIG_HOME", ""), ("HOME", "")])), std::path::PathBuf::from("./noobify"));

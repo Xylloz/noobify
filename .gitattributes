@@ -1,2 +1,4 @@
 # Shell scripts run on macOS and Linux too: a CRLF copy stops bash at its first line.
 *.sh text eol=lf
+# Keep Rust sources LF so include_str! source-scan tests behave identically on Windows checkouts.
+*.rs text eol=lf
