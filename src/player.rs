@@ -2306,6 +2306,7 @@ impl PlayerHandle {
             xf_gen: 0,
             crossfade_go: None,
             crossfade_failed: None,
+            jumped_to: None,
             started: None,
             entered: None,
             party_arm: None,
@@ -3110,6 +3111,9 @@ struct Engine {
     /// short): the song, where it plays from and where it was to start. It isn't got
     /// ready again for that (see `stage_failed`) while the song playing plays.
     crossfade_failed: Option<(String, String, u32)>,
+    /// Where the listener last jumped to in the song playing (none since it started):
+    /// see `outro`.
+    jumped_to: Option<u32>,
     /// The load that started the song now playing elsewhere (`yt`), and the song: what
     /// it says (its end), and a blend out of it, move the queue on only while the queue
     /// is still where that load left it (see `moved_on`).
@@ -3825,8 +3829,9 @@ impl Engine {
                 }
                 // A jump lets go of the song fading out and of the one got ready to
                 // blend in: the look-ahead begins again from where it lands.
-                if matches!(cmd, Cmd::Seek(..)) {
+                if let Cmd::Seek(_, ms) = &cmd {
                     self.crossfade_cancel();
+                    self.jumped_to = Some(*ms);
                 }
                 // The song fading out under the next is paused and played on with it:
                 // still the one heard while the next hasn't taken the speakers over yet
@@ -4053,6 +4058,7 @@ impl Engine {
         started_now();
         self.yt = None;
         self.crossfade_failed = None;
+        self.jumped_to = None;
         self.staged = None;
         self.spotify_loaded = None;
         let n = self.loads.load(Ordering::SeqCst);
@@ -4543,7 +4549,7 @@ impl Engine {
         };
         // (Come in by a blend itself, it plays a while alone first: see `after_entry`.)
         let entry = self.entered.as_ref().filter(|(uri, _)| *uri == cur.uri).map(|(_, ms)| *ms);
-        let plan = plan.and_then(|plan| after_entry(plan, entry, len));
+        let plan = plan.and_then(|plan| after_entry(plan, entry, len)).map(|plan| outro(plan, self.jumped_to, len));
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
         let key = youtube::key_of(&source);
         // (Couldn't be got ready for this once: no blend, and the next starts as usual.)
@@ -6030,6 +6036,18 @@ const AUTO_PREP_MS: u32 = 30_000;
 
 /// The hand-over by `plan`, looked at `pos` into the song playing: armed on its very
 /// frame while that is still to come; else begun now, as late as it is (see `late`).
+/// `plan`, for a song the listener jumped in past where its seam leaves it (`sought`:
+/// into the end the seam trims off). They asked to hear that part, so it is played: the
+/// song is left at its own end (`len`) instead, by the seam's blend there (each song at
+/// its own speed) or its cut, rather than cut off a moment after the jump (see
+/// `SeamPlan::late`). Any other plan, and a jump to before that, as it is.
+pub(crate) fn outro(plan: SeamPlan, sought: Option<u32>, len: u32) -> SeamPlan {
+    if !plan.trims || plan.end_ms >= len || !sought.is_some_and(|ms| ms > plan.end_ms) {
+        return plan;
+    }
+    SeamPlan { due_ms: len.saturating_sub(plan.fade_ms), end_ms: len, trims: false, tempo_glide: None, ..plan }
+}
+
 pub(crate) fn armed(plan: &SeamPlan, pos: u32) -> Option<crate::output::TransitionSpec> {
     if pos < plan.due_ms {
         plan.late(plan.due_ms).map(|spec| spec.starting_at(Some(plan.due_ms)))
@@ -7858,6 +7876,7 @@ mod tests {
             xf_gen: 0,
             crossfade_go: None,
             crossfade_failed: None,
+            jumped_to: None,
             started: None,
             entered: None,
             party_arm: None,
@@ -11128,6 +11147,56 @@ mod mix_tests {
         assert!(paused(&mut lanes));
         engine.preview_stop(None);
         assert_eq!(preview_state().stage, PreviewStage::Idle);
+    }
+
+    /// A seam that leaves the song 20 s early, and the listener jumps into those 20 s:
+    /// that part plays, the song left at its own end by the seam's blend (or its cut),
+    /// not cut to the next a moment after the jump. A jump to before where the seam
+    /// leaves it, or none, and the seam is as made; the next song, as it starts.
+    #[test]
+    fn seek_past_trim_end_plays_outro_instead_of_cutting() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let len = 200_000;
+        let plan = seam_plan(0, TransitionMode::Fade, len, 180_000, NO_BARS, Some(&edge(TransitionMode::Fade, 6, 20_000, 3_000))).unwrap();
+        assert_eq!((plan.due_ms, plan.end_ms, plan.in_ms, plan.trims), (174_000, 180_000, 3_000, true));
+        // (As it was, and still is with no jump there: found past its end, a cut.)
+        assert_eq!(armed(&plan, 190_000).map(|s| s.mode), Some(TransitionMode::HardCut));
+        for sought in [None, Some(0), Some(170_000), Some(176_000), Some(180_000)] {
+            assert_eq!(outro(plan, sought, len), plan, "{sought:?}");
+        }
+        let played = outro(plan, Some(190_000), len);
+        assert_eq!((played.due_ms, played.end_ms, played.in_ms, played.fade_ms, played.mode), (194_000, 200_000, 3_000, 6_000, TransitionMode::Fade));
+        let spec = armed(&played, 190_000).unwrap();
+        assert_eq!((spec.mode, spec.at_ms), (TransitionMode::Fade, Some(194_000)), "cut off after the jump");
+        assert!((spec.fade_secs - 6.0).abs() < 1e-3);
+        // (Into the last second: it plays out, and the next starts as usual.)
+        assert_eq!(armed(&outro(plan, Some(199_500), len), 199_500), None);
+        // A beat-locked seam: each at its own speed, over what the seam sounds.
+        let locked = SeamPlan { tempo_glide: Some(0.97), ..plan };
+        assert_eq!(outro(locked, Some(185_000), len).tempo_glide, None);
+        // A seam that cuts: at the song's own end.
+        let cut = seam_plan(0, TransitionMode::Fade, len, 180_000, NO_BARS, Some(&edge(TransitionMode::HardCut, 0, 20_000, 0))).unwrap();
+        let spec = armed(&outro(cut, Some(190_000), len), 190_000).unwrap();
+        assert_eq!((spec.mode, spec.at_ms), (TransitionMode::HardCut, Some(len)));
+        // One that trims nothing off the song's end is no other.
+        let whole = seam_plan(6_000, TransitionMode::Fade, len, 180_000, NO_BARS, None).unwrap();
+        assert_eq!(outro(whole, Some(199_000), len), whole);
+        // The player keeps the jump for the song playing, and for it alone.
+        let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+        state.locked().playing = true;
+        engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+        let n = engine.loads.load(Ordering::SeqCst);
+        rt.block_on(engine.command(Cmd::Seek(n, 190_000)));
+        assert_eq!(engine.jumped_to, Some(190_000));
+        rt.block_on(engine.command(Cmd::Seek(n + 1, 5_000)));
+        assert_eq!(engine.jumped_to, Some(190_000), "a jump in another load's song");
+        rt.block_on(engine.command(Cmd::Seek(n, 100_000)));
+        assert_eq!(engine.jumped_to, Some(100_000));
+        state.locked().queue.clear();
+        state.locked().index = None;
+        rt.block_on(engine.load_at(0));
+        assert_eq!(engine.jumped_to, None);
     }
 
     /// What the song playing hands over to is what plays after it: under Repeat: all, a
