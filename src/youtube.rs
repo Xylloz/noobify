@@ -9063,13 +9063,20 @@ pub(crate) mod tests_web {
 
     /// `matched`, and whether the match was kept for the month.
     pub(crate) fn matched_kept(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, mark: super::Mark) -> (Vec<String>, bool) {
+        let (ids, kept, _) = matched_asking(query, secs, web, songs, mark);
+        (ids, kept)
+    }
+
+    /// `matched_kept`, and what it asked for (`ASKED`), read before the next test here
+    /// can begin: read after, another's start may have emptied it already.
+    pub(crate) fn matched_asking(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, mark: super::Mark) -> (Vec<String>, bool, Vec<String>) {
         answering(web, songs, || {
             let ids = super::searched(query, secs, mark);
             let search = super::kept_file(&format!("search EgIQAQ%3D%3D {}", query.to_lowercase()));
             assert!(search.exists(), "the search wasn't kept");
             let _ = std::fs::remove_file(search);
             let kept = std::fs::remove_file(super::kept_file(&super::match_name(query, secs, mark))).is_ok();
-            (ids, kept)
+            (ids, kept, ASKED.lock().unwrap().clone())
         })
     }
 

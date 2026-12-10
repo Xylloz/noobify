@@ -77,7 +77,7 @@ pub(super) fn rescore(artist: &str, title: &str, secs: u32, mark: Mark, rows: &[
 #[cfg(test)]
 mod tests {
     use crate::youtube::Mark;
-    use crate::youtube::tests_web::{matched, video, ASKED};
+    use crate::youtube::tests_web::{matched, matched_asking, video};
     use serde_json::{Value, json};
 
     fn column(text: &str) -> Value {
@@ -172,9 +172,10 @@ mod tests {
         ];
         let songs = vec![record("H4RELGc9su8", "HUMBLE.", "Kendrick Lamar", "2:57", "1.6B", true), record("9fLtsX4K1TY", "HUMBLE. (Clean)", "Someone Else", "2:57", "20K", false)];
         for mark in [Mark::Unknown, Mark::Explicit] {
-            let ids = matched("Kendrick Lamar - HUMBLE.", 177, web.clone(), Some(songs.clone()), mark);
+            // (What it asked is read with the match: after, another test may have begun.)
+            let (ids, kept, asked) = matched_asking("Kendrick Lamar - HUMBLE.", 177, web.clone(), Some(songs.clone()), mark);
+            assert!(kept, "{mark:?}: not kept");
             assert_eq!(ids.first().map(String::as_str), Some("H4RELGc9su8"), "{mark:?}: {ids:?}");
-            let asked = ASKED.lock().unwrap().clone();
             assert!(asked.iter().all(|url| !url.contains("/player")), "{asked:?}");
             assert_eq!(asked.iter().filter(|url| url.contains("music.youtube.com")).count(), 1, "{asked:?}");
         }
