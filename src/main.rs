@@ -2508,23 +2508,29 @@ fn forget_ready(ready: &mut std::collections::HashMap<String, (Instant, Page)>, 
     going
 }
 
+/// One of Home's cards as the library has it now (see `lists_as_now`): whether it
+/// stays, a playlist renamed given its new name. So are the lists played from lately
+/// before Home's grid and "Jump back in" are made of them: the history still names a
+/// playlist deleted or hidden since, under the name it had when it was played.
+fn list_as_now(kind: Kind, c: &mut Card, playlists: &[Card], hidden: &[String]) -> bool {
+    if kind != Kind::Playlist {
+        return true;
+    }
+    match playlists.iter().find(|p| p.id == c.id) {
+        Some(p) => {
+            c.name = p.name.clone();
+            true
+        }
+        None => !library::is_own(&c.id) && !hidden.contains(&c.id),
+    }
+}
+
 /// The playlists on a page of tiles and rows (Home), as the library has them now: one
 /// made here and since deleted goes, as does one of Spotify's taken out of the library
 /// (`hidden`, by id); one renamed has its new name. (Any other the library doesn't list
 /// stays: Home shows those played from a link too.)
 fn lists_as_now(page: &mut Page, playlists: &[Card], hidden: &[String]) {
-    let stays = |kind: Kind, c: &mut Card| {
-        if kind != Kind::Playlist {
-            return true;
-        }
-        match playlists.iter().find(|p| p.id == c.id) {
-            Some(p) => {
-                c.name = p.name.clone();
-                true
-            }
-            None => !library::is_own(&c.id) && !hidden.contains(&c.id),
-        }
-    };
+    let stays = |kind: Kind, c: &mut Card| list_as_now(kind, c, playlists, hidden);
     page.tiles.retain_mut(|(kind, c)| stays(*kind, c));
     for s in &mut page.sections {
         // (A row of several kinds says each card's own, in step with its cards.)
@@ -4695,7 +4701,7 @@ impl App {
                     Nav::Home => {
                         // What was set out to play lately: each list played from once, as
                         // itself, and the songs played on their own (see `jump`).
-                        let row: Vec<(Kind, Card)> = HISTORY.read(|history| {
+                        let mut row: Vec<(Kind, Card)> = HISTORY.read(|history| {
                             jump::back(history, 20, |t| youtube::is_track(&t.uri))
                                 .into_iter()
                                 .map(|e| match e {
@@ -4704,6 +4710,11 @@ impl App {
                                 })
                                 .collect()
                         });
+                        // (As the library has them now: a playlist deleted or hidden since
+                        // it was played is in neither the grid nor the row, one renamed
+                        // has its name. See `list_as_now`.)
+                        let hidden = hidden_ids();
+                        row.retain_mut(|(kind, c)| list_as_now(*kind, c, &playlists, &hidden));
                         // The quick-access grid, from what is on this PC alone (see `home::grid`):
                         // it shows at once, offline too, and waits for no service.
                         let folder_lists: Vec<Card> = playlists.iter().filter(|c| crate::folders::fills(&c.id)).cloned().collect();
@@ -6671,7 +6682,11 @@ impl App {
                     }
                 }
                 Msg::Back(_) => {}
-                Msg::Page(id, page) if id == current => {
+                Msg::Page(id, mut page) if id == current => {
+                    // (Home made while a playlist was deleted, renamed or hidden: as now.)
+                    if matches!(self.nav, Some(Nav::Home)) {
+                        lists_as_now(&mut page, &self.playlists, &hidden_ids());
+                    }
                     self.page_offline |= !net::up();
                     self.check_liked(ctx, &page.tracks);
                     *self.fresh.as_mut().unwrap_or(&mut self.page) = page;
@@ -6962,7 +6977,16 @@ impl App {
                         }
                     }
                 }
-                Msg::Section(id, s) if id == current => put_section(self.fresh.as_mut().unwrap_or(&mut self.page), s),
+                Msg::Section(id, s) if id == current => {
+                    let home = matches!(self.nav, Some(Nav::Home));
+                    let page = self.fresh.as_mut().unwrap_or(&mut self.page);
+                    put_section(page, s);
+                    // (A row of Home's made before a playlist was deleted, renamed or
+                    // hidden, arriving after: as the library has it now.)
+                    if home {
+                        lists_as_now(page, &self.playlists, &hidden_ids());
+                    }
+                }
                 Msg::Row(row, section) => self.fill_row(row, section),
                 Msg::Repeat(w, section) => {
                     if repeat_is_current(Some(w)) {
@@ -8772,6 +8796,35 @@ mod playlist_page_tests {
         let edit = &main_src[main_src.find("            Edit::Add(list, songs) => {").unwrap()..main_src.find("            Edit::Remove(id, t) => {").unwrap()];
         assert!(edit.contains("show_added(&mut self.page, &list.id, &gained)") && edit.contains("show_added(fresh, &list.id, &gained)"));
         assert!(!include_str!("saveto.rs").contains("self.page.tracks.push("));
+    }
+
+    /// Home's grid and "Jump back in" are made of the lists played from lately as the
+    /// library has them now. The history still names a playlist deleted, renamed or
+    /// hidden since: a deleted one came back as a tile on Home, a renamed one under
+    /// its old name.
+    #[test]
+    fn home_is_made_of_the_playlists_as_they_are_now() {
+        let card = |id: &str, name: &str| Card { id: id.into(), name: name.into(), ..Default::default() };
+        let library = [card("own:1", "New name"), card("37i9dQZF1DX0000000000a", "Theirs")];
+        let hidden = ["hid".to_owned()];
+        // As `jump::back` gives the history: lists and a song, newest first.
+        let mut row = vec![(Kind::Playlist, card("own:2", "Deleted")), (Kind::Playlist, card("own:1", "Old name")), (Kind::YtVideo, card("v", "A song")), (Kind::Playlist, card("hid", "Hidden")), (Kind::Album, card("own:2", "An album, whatever its id")), (Kind::Playlist, card("from-a-link", "Played from a link"))];
+        row.retain_mut(|(kind, c)| list_as_now(*kind, c, &library, &hidden));
+        let grid = home::grid(card("liked", "Liked Songs"), &row, &library, &[]);
+        let said = |tiles: &[(Kind, Card)]| tiles.iter().map(|(_, c)| format!("{}={}", c.id, c.name)).collect::<Vec<_>>();
+        assert_eq!(said(&grid), ["liked=Liked Songs", "own:1=New name", "own:2=An album, whatever its id", "from-a-link=Played from a link", "37i9dQZF1DX0000000000a=Theirs"]);
+        assert_eq!(said(&home::jump_back_in(row, &grid)), ["v=A song"]);
+        // Home is made so, and what of it arrives after a change is put right as it lands.
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("fn home_is_made_of_the_playlists_as_they_are_now()").unwrap()];
+        let made = &code[code.find("                    Nav::Home => {").unwrap()..];
+        let as_now = made.find("row.retain_mut(|(kind, c)| list_as_now(*kind, c, &playlists, &hidden));").expect("the history's lists as they are now");
+        assert!(as_now < made.find("let grid = home::grid(liked_card(), &row, &playlists, &folder_lists);").unwrap());
+        assert!(as_now < made.find("let row = home::jump_back_in(row, &grid);").unwrap());
+        let page = &code[code.find("                Msg::Page(id, mut page) if id == current => {").unwrap()..];
+        assert!(page[..page.find("self.page_offline").unwrap()].contains("lists_as_now(&mut page, &self.playlists, &hidden_ids());"));
+        let section = &code[code.find("                Msg::Section(id, s) if id == current => {").unwrap()..];
+        assert!(section[..section.find("\n                }\n").unwrap()].contains("lists_as_now(page, &self.playlists, &hidden_ids());"));
     }
 
     /// The library kept for the next start holds Spotify's own alone. One followed here
