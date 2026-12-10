@@ -4262,19 +4262,15 @@ impl Listening {
     /// What the room said: the song, who is in the party, a host gone or this noobify
     /// made host, the end. `Some` when the room is done with.
     async fn heard(&mut self, text: &str, heard: &mut Heard, ws: &mut Ws) -> Option<Listened> {
-        let f = &self.f;
         let Ok(v) = serde_json::from_str::<Value>(text) else { return None };
         crate::reactions::heard(&v);
         if let Some(n) = v["listeners"].as_u64() {
-            f.listeners.store(n as usize, Ordering::Relaxed);
+            self.f.listeners.store(n as usize, Ordering::Relaxed);
         }
         if v["host"] == false {
-            self.alone_since.get_or_insert_with(Instant::now);
-            self.clock.another = true;
-            if self.host_was.is_none() {
-                self.host_was = ROOM_PARTY.lock().unwrap().as_ref().map(|p| p.host.name.clone());
-            }
+            self.host_gone();
         }
+        let f = &self.f;
         // The relay dropped a hello of this listener's (too many asks at once): said
         // again in a moment.
         if v["slow"] == true {
@@ -4377,6 +4373,26 @@ impl Listening {
             return Some(Listened::Done);
         }
         None
+    }
+
+    /// The relay said the room's host is gone (no song with it: nothing is said of the
+    /// music until another host is). A blend that host named, not begun here yet, is off
+    /// at once, the player told: nobody blends with a host that isn't there, and the
+    /// next host plays its own way from where the music is (see `take_over`).
+    fn host_gone(&mut self) {
+        self.alone_since.get_or_insert_with(Instant::now);
+        self.clock.another = true;
+        if self.host_was.is_none() {
+            self.host_was = ROOM_PARTY.lock().unwrap().as_ref().map(|p| p.host.name.clone());
+        }
+        let waited = self.mix_early.is_some();
+        self.mix_early_off();
+        if self.mix_told.take().is_some() && !waited {
+            note("the host is gone: its blend isn't made here");
+            if let Some(player) = crate::remote::player() {
+                player.party_mix(None);
+            }
+        }
     }
 
     /// The room's song as its host says it now (see `along_heard`), and how it hands
@@ -4699,7 +4715,9 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     STARTED.store(true, Ordering::Relaxed);
     *MY_STATUS.lock().unwrap() = String::new();
     // A hand-over with the old host's room, made or not yet, is over (see `forget_mix`):
-    // this player plans its own from here.
+    // this player plans its own from here. (One made already is where the music is:
+    // see `carried_on`.)
+    let fired = FIRED.lock().unwrap().clone();
     forget_mix();
     if let Some(player) = crate::remote::player() {
         // (One not begun yet is let go of before the party's queue is taken up, never
@@ -4707,8 +4725,8 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
         player.party_mix(None);
         // (The party's song as it plays here: someone's file, as the copy found here.)
         let here = player.state.locked().current().map(|t| t.uri.clone());
-        let song = along.map(|a| here.clone().filter(|h| shared_uri(h) == a.track.uri).unwrap_or_else(|| a.track.uri.clone()));
-        player.carry_on(song.as_deref(), queue.into_iter().map(|(t, _)| t).collect());
+        let (song, tracks) = carried_on(along.map(|a| a.track.uri.as_str()), here.as_deref(), fired.as_ref(), queue.into_iter().map(|(t, _)| t).collect());
+        player.carry_on(song.as_deref(), tracks);
         // The song had run out here, waiting for the old host's next: this one plays it.
         let ended = player.state.locked().ended;
         if ended {
@@ -4721,6 +4739,25 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     // as little as can be).
     share_playing();
     crate::remote::repaint();
+}
+
+/// Where a party taken over is carried on from (see `take_over`): the song that plays on
+/// here (as the player has it; `None`: whatever plays), and the songs after it. The
+/// room's song as its host last said it (`room`), which is what plays here (`here`: a
+/// file of someone's, as the copy found here), with the room's queue after it. But this
+/// player may have blended into the room's next song already, by that host's word
+/// (`fired`), the host gone before saying it plays it: then that song is where the
+/// music is. It plays on, and the queue goes on after it, never from it again.
+fn carried_on(room: Option<&str>, here: Option<&str>, fired: Option<&PartyMixGo>, mut queue: Vec<Track>) -> (Option<String>, Vec<Track>) {
+    let plays = |uri: &str| here.is_some_and(|h| h == uri || shared_uri(h) == uri);
+    if let Some(f) = fired.filter(|f| room == Some(f.cue.from_uri.as_str()) && f.cue.to_uri != f.cue.from_uri && plays(&f.cue.to_uri)) {
+        if queue.first().is_some_and(|t| t.uri == f.cue.to_uri) {
+            queue.remove(0);
+        }
+        return (here.map(str::to_owned), queue);
+    }
+    let song = room.map(|uri| here.filter(|h| shared_uri(h) == uri).unwrap_or(uri).to_owned());
+    (song, queue)
 }
 
 /// Who added the songs of a party taken over (`queue`, as its host that went shared it):
@@ -6341,6 +6378,78 @@ mod tests {
         room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, cue.at_ms + 100);
         assert!(room.mix_early.is_none() && room.mix_told.is_none() && waits(&room) && FIRED.lock().unwrap().is_none());
         *ROOM_QUEUE.lock().unwrap() = None;
+    }
+
+    /// The relay's word that the host is gone says nothing of the music, so nothing after
+    /// it would call a blend off: a blend that host named, armed here, is off at once
+    /// (with one waited for a moment early), not made a second later with nobody.
+    #[test]
+    fn host_gone_message_cancels_armed_party_mix_immediately() {
+        use super::*;
+        let _mix = MIX_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (mix_song("youtube:mixTTTTTTTT"), mix_song("youtube:mixUUUUUUUU"));
+        *FIRED.lock().unwrap() = None;
+        *ROOM_QUEUE.lock().unwrap() = Some(vec![(b.clone(), HOST.to_owned())]);
+        let f = || Follow { room: Room { door: "d".repeat(22), token: "t".repeat(22) }, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: String::new(), asks: tokio::sync::mpsc::unbounded_channel().0, rejoin: false };
+        let armed = || {
+            let mut room = Listening::new(f());
+            let here = now_ms();
+            room.clock.heard(here, here, Instant::now());
+            let mut along = Along::new(a.clone(), here - 190_000, true, false);
+            (along.asked, along.placed, along.made) = (Some(Instant::now()), true, Some(true));
+            room.along = Some(along);
+            let cue = mix_cue(&a.uri, &b.uri, here + 1_000);
+            room.mix_heard(Some(cue.clone()), &a, true);
+            assert!(room.mix_told.is_some());
+            (room, cue, here)
+        };
+        // The host dies a second before the blend.
+        let (mut room, _, _) = armed();
+        room.host_gone();
+        assert!(room.mix_told.is_none(), "the blend of a host gone is still armed");
+        assert!(room.alone_since.is_some() && room.clock.another);
+        assert!(room.along.as_ref().is_some_and(|n| n.track.uri == a.uri && n.asked.is_some()), "the song playing was touched");
+        // (Said again, as the relay may: nothing more.)
+        room.host_gone();
+        assert!(room.mix_told.is_none());
+        // Gone in the moment between its hand-over and the blend (see `room_song`).
+        let (mut room, cue, here) = armed();
+        room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, here + 900);
+        assert!(room.mix_early.is_some());
+        room.host_gone();
+        assert!(room.mix_told.is_none() && room.mix_early.is_none());
+        *ROOM_QUEUE.lock().unwrap() = None;
+    }
+
+    /// A listener made host that had blended into the room's next song already (the
+    /// host gone before saying it plays it) carries the party on from that song, where
+    /// it is, with the rest of the queue after it: never from that song's start again.
+    /// Not blended, as ever: the room's song, and all of its queue.
+    #[test]
+    fn take_over_after_fired_blend_does_not_restart_next_track() {
+        use super::*;
+        let (a, b, c) = (mix_song("youtube:mixVVVVVVVV"), mix_song("youtube:mixWWWWWWWW"), mix_song("youtube:mixXXXXXXXX"));
+        let fired = PartyMixGo { cue: mix_cue(&a.uri, &b.uri, 1_700_000_000_000), from: a.clone(), to: b.clone(), local_at: 1_700_000_000_000 };
+        let queue = || vec![b.clone(), c.clone()];
+        let uris = |tracks: &[Track]| tracks.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
+        // Blended into B, the room's last word still A: B plays on, C after it.
+        let (song, rest) = carried_on(Some(&a.uri), Some(&b.uri), Some(&fired), queue());
+        assert_eq!((song.as_deref(), uris(&rest)), (Some(b.uri.as_str()), vec![c.uri.clone()]), "the song blended into starts again");
+        // Not blended (or the blend let go of since): A, then B and C.
+        for fired in [None, Some(&fired)] {
+            let (song, rest) = carried_on(Some(&a.uri), Some(&a.uri), fired, queue());
+            assert_eq!((song.as_deref(), uris(&rest)), (Some(a.uri.as_str()), vec![b.uri.clone(), c.uri.clone()]));
+        }
+        // The room said B already: B, then what it said comes after.
+        let (song, rest) = carried_on(Some(&b.uri), Some(&b.uri), Some(&fired), vec![c.clone()]);
+        assert_eq!((song.as_deref(), uris(&rest)), (Some(b.uri.as_str()), vec![c.uri.clone()]));
+        // Something else plays here than either: the room's song is asked for, as ever.
+        let (song, rest) = carried_on(Some(&a.uri), Some(&c.uri), Some(&fired), queue());
+        assert_eq!((song.as_deref(), rest.len()), (Some(a.uri.as_str()), 2));
+        // No song of the room's known: whatever plays.
+        assert_eq!(carried_on(None, Some(&c.uri), None, queue()).0, None);
+        // (The player, told the song that plays here, keeps it where it is: see
+        // `PlayerHandle::carry_on`, and its own test.)
     }
 
     /// A party over, or one taken over by this noobify as its host, keeps nothing of a
