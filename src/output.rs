@@ -1411,11 +1411,21 @@ struct Watch {
     asked: std::cell::Cell<Instant>,
     /// What a test asks of these speakers (nothing, in a build no test drives).
     hooks: fault::Hooks,
+    /// (A test's own word of what the speakers are now, in place of the system's.)
+    #[cfg(test)]
+    now: Option<Arc<Mutex<&'static str>>>,
 }
 
 impl Watch {
     fn new(opened: Option<Speakers>) -> Self {
-        Self { opened, every: Duration::from_secs(1), asked: std::cell::Cell::new(Instant::now()), hooks: fault::Hooks::now() }
+        Self {
+            opened,
+            every: Duration::from_secs(1),
+            asked: std::cell::Cell::new(Instant::now()),
+            hooks: fault::Hooks::now(),
+            #[cfg(test)]
+            now: None,
+        }
     }
 
     /// `now` gives the default speakers; it is asked only when a look is due.
@@ -1585,7 +1595,16 @@ impl Output {
     /// Counts the speakers as gone once Windows plays through others (looked at about
     /// once a second), so they are opened again just as after a stream error.
     fn watch(&self) {
-        if self.watch.locked().moved(default_speakers) {
+        let watch = self.watch.locked();
+        #[cfg(not(test))]
+        let moved = watch.moved(default_speakers);
+        #[cfg(test)]
+        let moved = match &watch.now {
+            Some(now) => watch.moved(|| Some(Speakers::Named(*now.locked()))),
+            None => watch.moved(default_speakers),
+        };
+        drop(watch);
+        if moved {
             crate::trace("audio: the default speakers changed");
             self.shared.broken.store(true, Ordering::Relaxed);
         }
@@ -1686,6 +1705,10 @@ impl Deck {
     /// device went away, this deck plays no more, or `give_up` said to stop waiting.
     pub fn write(&self, samples: &[f32], give_up: impl Fn() -> bool) -> bool {
         loop {
+            // (Looked at here too, not only between writes: speakers that take nothing
+            // more, or a song armed with its queue full, wait here, and other speakers
+            // chosen meanwhile were never seen, the song silent until sought or skipped.)
+            self.watch();
             if self.broken() {
                 return false;
             }
@@ -3069,6 +3092,47 @@ mod tests {
         assert!(crate::eq::tests::clean(&eq));
         let (l, r) = eq.run(0.25, -0.25);
         assert!(l.is_finite() && r.is_finite() && l != 0.0 && r != 0.0);
+    }
+
+    /// A deck waiting for room in a full queue (speakers that take nothing more, or a
+    /// song armed to take over, its queue full until its frame comes) still sees the
+    /// speakers change: its wait ends at once, for it to open the new ones, rather than
+    /// going on until a seek or a skip.
+    #[test]
+    fn write_polls_watch_while_buffer_full_so_device_switch_unblocks_wedged_deck() {
+        for armed in [false, true] {
+            let out = speakers();
+            let now = Arc::new(Mutex::new("Speakers"));
+            {
+                let mut watch = out.watch.locked();
+                (watch.opened, watch.every, watch.now) = (Some(Speakers::Named("Speakers")), Duration::from_millis(20), Some(now.clone()));
+            }
+            let a = deck(&out, 1, None);
+            a.origin(1_000);
+            let b = armed.then(|| deck(&out, 2, Some(TransitionSpec::of(TransitionMode::Fade, 4_000).starting_at(Some(60_000)))));
+            let waiting = b.as_ref().unwrap_or(&a);
+            // Its queue full (nothing takes from it: no device behind these speakers).
+            while waiting.waiting() < out.room as u64 / 2 {
+                assert!(waiting.write(&level(2_048, 0.2), || true));
+            }
+            let began = Instant::now();
+            assert!(!waiting.write(&level(2_048, 0.2), || began.elapsed() > Duration::from_millis(60)), "written to a full queue");
+            assert!(!waiting.broken());
+            let (said, heard) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let began = Instant::now();
+                    let wrote = waiting.write(&level(2_048, 0.2), || began.elapsed() > Duration::from_secs(20));
+                    let _ = said.send((wrote, began.elapsed()));
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(heard.try_recv().is_err(), "armed: {armed}: not waiting for room");
+                *now.locked() = "Headphones";
+                let (wrote, _) = heard.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("armed: {armed}: still waiting 5 s after the speakers changed"));
+                assert!(!wrote);
+            });
+            assert!(waiting.broken(), "armed: {armed}: the change wasn't seen");
+        }
     }
 
     /// The speakers go away while the next song is armed to take over (the queue moved on
