@@ -1718,27 +1718,34 @@ pub const DEPTHS: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 250K plays
 pub const MODES: [&str; 5] = ["Shuffle", "For You", "Trending", "Favourites", "Discogs"];
 
 /// Which of `ERAS` a crate is from, read from its place ("Nigeria, 1970s"; a span
-/// like "1960s–70s" counts from its first year).
-fn era(cr: &Crate) -> usize {
+/// like "1960s–70s" counts from its first year). A place that says "today" or "now"
+/// without being a scene of today is from the 2010s on. None for a place that names
+/// no time at all ("Portugal"): such a crate is from no decade, not from the 1970s.
+fn era(cr: &Crate) -> Option<usize> {
     if cr.now {
-        return 6;
+        return Some(6);
     }
     let digits: Vec<char> = cr.place.chars().collect();
-    let year = digits.windows(4).find(|w| w.iter().all(char::is_ascii_digit)).and_then(|w| w.iter().collect::<String>().parse::<u32>().ok()).unwrap_or(1970);
-    match year {
+    let Some(year) = digits.windows(4).find(|w| w.iter().all(char::is_ascii_digit)).and_then(|w| w.iter().collect::<String>().parse::<u32>().ok()) else {
+        let place = cr.place.to_lowercase();
+        return ["today", "now"].iter().any(|w| said(&place, w) > 0).then_some(5);
+    };
+    Some(match year {
         ..1970 => 0,
         1970..1980 => 1,
         1980..1990 => 2,
         1990..2000 => 3,
         2000..2010 => 4,
         _ => 5,
-    }
+    })
 }
 
 impl Filter {
     fn takes(&self, cr: &Crate) -> bool {
         let wanted = |bits: u32, bit: usize| bits == 0 || bits & (1 << bit) != 0;
-        wanted(self.sounds as u32, cr.family as usize) && wanted(self.places as u32, cr.region as usize) && if self.mode == 2 { cr.now } else { wanted(self.eras as u32, era(cr)) }
+        // (With a time chosen, a crate from no known time is not of it.)
+        let of_time = |bits: u32| bits == 0 || era(cr).is_some_and(|e| bits & (1 << e) != 0);
+        wanted(self.sounds as u32, cr.family as usize) && wanted(self.places as u32, cr.region as usize) && if self.mode == 2 { cr.now } else { of_time(self.eras as u32) }
     }
 
     /// The crates this dig goes through.
@@ -2284,10 +2291,12 @@ mod tests {
     #[test]
     fn a_crate_is_from_the_time_its_place_names() {
         let at = |place: &'static str, now| era(&Crate { name: "", place, region: 0, family: 0, query: "", now });
-        assert_eq!(at("Ghana, 1960s–70s", false), 0);
-        assert_eq!(at("Nigeria, 1970s", false), 1);
-        assert_eq!(at("USA, early 1980s", false), 2);
-        assert_eq!(at("USA & Britain", true), 6);
+        assert_eq!(at("Ghana, 1960s–70s", false), Some(0));
+        assert_eq!(at("Nigeria, 1970s", false), Some(1));
+        assert_eq!(at("USA, early 1980s", false), Some(2));
+        assert_eq!(at("USA & Britain", true), Some(6));
+        assert_eq!(at("South Africa, today", false), Some(5));
+        assert_eq!(at("Portugal", false), None);
     }
 
     #[test]
@@ -2297,6 +2306,32 @@ mod tests {
         assert!(!jazz.crates().is_empty() && jazz.crates().iter().all(|c| c.family == 1));
         let now = Filter { mode: 2, ..Default::default() };
         assert!(now.crates().iter().all(|c| c.now));
+    }
+
+    /// A crate whose place names no year is from no decade: it is not counted among the
+    /// 1970s' (41 were), and one whose place says "today" is from the 2010s on, so that
+    /// chip finds it. With no time chosen, every crate is still taken.
+    #[test]
+    fn an_undated_crate_is_not_from_the_1970s() {
+        let chip = |e: usize| Filter { mode: 0, eras: 1 << e, ..Default::default() }.crates();
+        let dated = |cr: &Crate| cr.place.chars().collect::<Vec<_>>().windows(4).any(|w| w.iter().all(char::is_ascii_digit));
+        let seventies = chip(1);
+        assert!(!seventies.is_empty());
+        for cr in &seventies {
+            assert!(dated(cr), "{} ({}) is among the 1970s", cr.name, cr.place);
+        }
+        let amapiano = by_name("Deep amapiano").unwrap();
+        assert_eq!(amapiano.place, "South Africa, today");
+        assert!(chip(5).iter().any(|c| c.name == amapiano.name), "2010s on finds {:?}", chip(5).iter().map(|c| c.name).collect::<Vec<_>>());
+        assert!(!seventies.iter().any(|c| c.name == amapiano.name));
+        // Every chip of ERAS finds a crate; and an undated crate is under none of the
+        // decades, only in a Dig kept to no time.
+        for e in 0..ERAS.len() {
+            assert!(!chip(e).is_empty(), "{} finds no crate", ERAS[e]);
+        }
+        let fado = by_name("Fado").unwrap();
+        assert!((0..ERAS.len()).all(|e| !chip(e).iter().any(|c| c.name == fado.name)));
+        assert_eq!(Filter { mode: 0, ..Default::default() }.crates().len(), CRATES.len());
     }
 
     /// Years of an imported Spotify export fill in the taste Dig and the radios go by
