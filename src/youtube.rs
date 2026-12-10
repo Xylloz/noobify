@@ -2513,6 +2513,23 @@ pub fn set_saved(track: &Track, on: bool) -> Vec<Track> {
     saved()
 }
 
+/// The liked song `t` as it is now (a file of this PC's whose details or cover were
+/// changed: see `local::spread`), where it was in the list. Kept only when it changed;
+/// false when it isn't liked, or was the same already.
+pub fn refresh_saved(t: &Track) -> bool {
+    SAVED
+        .edit_if(|saved| {
+            let mut changed = false;
+            for x in saved.iter_mut().filter(|x| x.uri == t.uri) {
+                let was = serde_json::to_string(&*x).unwrap_or_default();
+                *x = t.clone();
+                changed |= serde_json::to_string(&*x).unwrap_or_default() != was;
+            }
+            (changed, changed)
+        })
+        .unwrap_or(false)
+}
+
 // ---- YouTube songs in playlists. Spotify's playlists can only hold Spotify songs, so
 // the YouTube songs added to one are kept here, by playlist, and shown with it.
 

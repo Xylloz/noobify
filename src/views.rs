@@ -5043,9 +5043,9 @@ impl App {
     }
 
     /// A local song changed (its details, cover or file): shown as it is now on the
-    /// page and in the queue.
+    /// page, in the queue and among the liked songs (kept so by `local::spread`).
     pub fn local_changed(&mut self, ctx: &egui::Context, t: Track) {
-        for x in self.page.tracks.iter_mut().filter(|x| x.uri == t.uri) {
+        for x in self.page.tracks.iter_mut().chain(self.yt_saved.iter_mut()).filter(|x| x.uri == t.uri) {
             *x = t.clone();
         }
         if let Some(player) = &self.player {

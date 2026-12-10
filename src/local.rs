@@ -459,13 +459,14 @@ pub fn edit(uri: &str, title: &str, artist: &str, album: &str) -> Option<Track> 
     Some(t)
 }
 
-/// Puts the song as it is now in every playlist holding it.
+/// Puts the song as it is now in every playlist holding it, and in the liked songs.
 pub(crate) fn spread(t: &Track) {
     crate::youtube::edit_every_extra(|x| {
         if x.uri == t.uri {
             *x = t.clone();
         }
     });
+    crate::youtube::refresh_saved(t);
 }
 
 /// Looks for covers online for local songs that have none, by artist and title in
@@ -771,6 +772,34 @@ fn forget_missing(uri: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file's details changed (its title, artists, cover): its copy among the liked
+    /// songs is as it is now too, as its copies in playlists are; a song not liked isn't
+    /// added, and the others stay as they were.
+    #[test]
+    fn a_changed_file_is_as_it_is_now_among_the_liked_songs() {
+        crate::store::test_profile();
+        let song = |uri: &str, name: &str| Track { uri: uri.into(), name: name.into(), artists: "Before".into(), ..Default::default() };
+        let (mine, other) = (song("local:/spread-test/mine.mp3", "Old title"), song("local:/spread-test/other.mp3", "Other"));
+        crate::youtube::set_saved(&mine, true);
+        crate::youtube::set_saved(&other, true);
+        let now = Track { name: "New title".into(), artists: "After".into(), art: Some("https://i.scdn.co/image/new".into()), ..mine.clone() };
+        spread(&now);
+        let saved = crate::youtube::saved();
+        let got = |uri: &str| saved.iter().find(|t| t.uri == uri).cloned();
+        assert_eq!(got(&mine.uri).map(|t| (t.name, t.artists, t.art)), Some(("New title".to_owned(), "After".to_owned(), now.art.clone())));
+        assert_eq!(got(&other.uri).map(|t| t.name), Some("Other".to_owned()));
+        // (Where it was in the list: after the one liked later.)
+        let place = |uri: &str| saved.iter().position(|t| t.uri == uri).unwrap();
+        assert!(place(&other.uri) < place(&mine.uri));
+        // The same again changes nothing; one not liked isn't added.
+        assert!(!crate::youtube::refresh_saved(&now));
+        let stranger = song("local:/spread-test/stranger.mp3", "Stranger");
+        spread(&stranger);
+        assert!(!crate::youtube::saved().iter().any(|t| t.uri == stranger.uri));
+        crate::youtube::set_saved(&mine, false);
+        crate::youtube::set_saved(&other, false);
+    }
 
     /// The Music folder Linux's desktop names: under the home folder or anywhere else,
     /// the last line said; not one written as the home folder itself (a folder that was
