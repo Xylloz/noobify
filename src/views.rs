@@ -1953,7 +1953,7 @@ impl App {
         // playing from it plays them all either way. A channel's lists all its uploads.
         // (One put together from this PC's own songs, known by name alone, lists them all:
         // see `artists::ArtistViewModel`.)
-        let top_five = artist.as_deref().is_some_and(|id| !id.is_empty());
+        let top_five = top_five(artist.as_deref(), self.page.here);
         let rows = if top_five && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
         // A playlist (or the liked songs) can be played as a mix (see `transitions`): its
         // header has a Mix chip, and while it's on, its seams show between its songs.
@@ -7662,6 +7662,13 @@ fn select_whole(ctx: &egui::Context, id: egui::Id, text: &str) {
     state.store(ctx, id);
 }
 
+/// Whether an artist's page lists their five best known songs under "Popular": one
+/// known by id (`artist`), but not one put together from this PC's songs (`here`: say
+/// their own page could not load offline), which lists all of them as "On this PC".
+fn top_five(artist: Option<&str>, here: bool) -> bool {
+    !here && artist.is_some_and(|id| !id.is_empty())
+}
+
 /// How wide the ⋯ of the song in the player bar is, in a left block `left_w` wide: none
 /// only where it would leave the title no room.
 fn bar_more(left_w: f32) -> f32 {
@@ -9282,6 +9289,25 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// An artist's page that fell back to this PC's songs (offline, their own could not
+/// load) is headed "On this PC" and lists them all, though the artist is known by id.
+#[cfg(test)]
+#[test]
+fn an_artist_s_page_from_this_pc_lists_all_that_is_here() {
+    assert!(top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), false));
+    assert!(!top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), true));
+    assert!(!top_five(Some(""), false) && !top_five(None, false));
+    let pool: Vec<Track> = (0..7).map(|i| Track { uri: format!("local:{i}"), name: format!("Song {i}"), artists: "Burial".into(), ..Default::default() }).collect();
+    for r in [crate::ArtistRef::Spotify(Card { id: "4tZwfgrHOc3mvqYlEYSvVi".into(), name: "Burial".into(), ..Default::default() }), crate::ArtistRef::Catalogue(Card { id: "deezer:artist:1".into(), name: "Burial".into(), ..Default::default() })] {
+        let page = crate::artists::offline_page(&r, &pool, false).unwrap();
+        assert!(page.here && page.tracks.len() == 7 && !top_five(Some(&r.id), page.here));
+    }
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    assert!(code.contains("let top_five = top_five(artist.as_deref(), self.page.here);"));
+    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five { \"Popular\" } else { \"On this PC\" }"));
 }
 
 /// The search shortcut (`/` or Ctrl+K) goes to the search box with what is in it

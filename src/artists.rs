@@ -70,7 +70,7 @@ impl ArtistViewModel {
             n => format!("{n} songs on this PC"),
         };
         let why = if offline { "the rest of their page loads once you are back online" } else { "nobody of this name was found to look up" };
-        Page { label: "artist", title: self.name, sub: format!("{here} \u{b7} {why}"), art: self.art, tracks: self.tracks, ..Default::default() }
+        Page { label: "artist", title: self.name, sub: format!("{here} \u{b7} {why}"), art: self.art, tracks: self.tracks, here: true, ..Default::default() }
     }
 }
 
@@ -173,6 +173,7 @@ mod tests {
         let theirs = ArtistRef::Catalogue(Card { id: "deezer:artist:1".into(), ..named("Burial") });
         let page = offline_page(&theirs, &pool, false).expect("their songs here");
         assert_eq!(page.tracks.len(), 2);
+        assert!(page.here);
         assert!(offline_page(&theirs, &pool, true).is_none());
     }
 

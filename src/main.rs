@@ -354,6 +354,10 @@ struct Page {
     /// A playlist not in the library (opened from a link): it can be saved to it whole.
     #[serde(default)]
     keepable: bool,
+    /// An artist's page put together from this PC's own songs (see
+    /// `artists::ArtistViewModel`): all of them are listed, as what is here.
+    #[serde(skip)]
+    here: bool,
     /// Quick-access tiles at the top of Home.
     tiles: Vec<(Kind, Card)>,
     tracks: Vec<Track>,
