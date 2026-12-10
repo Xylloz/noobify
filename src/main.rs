@@ -87,6 +87,9 @@ mod output;
 mod transitions;
 mod analyze;
 mod captions;
+mod fold;
+mod genius;
+mod netease;
 mod dig;
 mod taste;
 mod discogs;
@@ -405,6 +408,8 @@ enum Msg {
     Liked(Vec<(String, bool)>),
     /// The lyrics found for a song, and whether to keep them (`Found::timed_to_upload`).
     Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>, bool),
+    /// Genius's notes on a song's lines (see `App::want_notes`).
+    Notes(String, Vec<genius::Note>),
     /// The listening log read and added up for the stats page (see `stats::Board`):
     /// the reading's number, the span and day it is of, the listens and their summary.
     Stats(u64, (u16, i64), Vec<stats::Play>, Box<stats::Summary>),
@@ -829,6 +834,10 @@ struct App {
     lyric_second: u32,
     /// Every word heard in the video playing and when, for lighting lyrics word by word.
     lyric_heard: Vec<(u32, String)>,
+    /// Genius's notes on the song whose lyrics show, by its uri (see `want_notes`), and
+    /// the song they were last asked for.
+    lyric_notes: Option<(String, std::sync::Arc<Vec<genius::Note>>)>,
+    notes_asked: String,
     hearing: Option<Hearing>,
     /// The listening log as last read (None: to be read again), what the stats page
     /// shows of it (see `stats::Board`), and which span of it.
@@ -3376,6 +3385,8 @@ impl App {
             save_to: None,
             lyrics: None,
             lyric_heard: Vec::new(),
+            lyric_notes: None,
+            notes_asked: String::new(),
             hearing: None,
             stats: None,
             stats_sum: stats::Board::default(),
@@ -5637,6 +5648,24 @@ impl App {
         });
     }
 
+    /// Asks Genius for the notes on `track`'s lines, once its words show (so they never
+    /// hold the words up), in the background, unless already here or asked, or turned
+    /// off (Settings → Lyric notes). Nothing comes back when they can't be had.
+    pub(crate) fn want_notes(&mut self, ctx: &egui::Context, track: &Track) {
+        if !genius::on() || self.demo || self.notes_asked == track.uri || self.lyric_notes.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
+            return;
+        }
+        self.notes_asked = track.uri.clone();
+        let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
+        jobs::later(jobs::Pri::Idle, move || {
+            let (artist, title, _) = lyrics::wanted(&track);
+            if let Ok(notes) = genius::notes(&artist, &title) {
+                let _ = tx.send(Msg::Notes(track.uri.clone(), notes));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     /// The name the listener goes by: the one they set (in the tour or Settings), else
     /// Spotify's when signed in to it, else their Windows account's.
     pub(crate) fn profile_name(&self) -> String {
@@ -6761,6 +6790,7 @@ impl App {
                         LYRICS_LATELY.locked().get_or_insert_with(Default::default).insert(uri, Instant::now());
                     }
                 }
+                Msg::Notes(uri, notes) => self.lyric_notes = Some((uri, std::sync::Arc::new(notes))),
                 Msg::Record(uri, record) => {
                     // Kept on the song in the queue itself, so everything showing it
                     // (the bar, Now playing, the Discord status) has it.

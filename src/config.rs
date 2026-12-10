@@ -38,6 +38,9 @@ pub struct Config {
     /// How the line being sung is lit: 0 the whole line at once, 1 word by word where
     /// the words' times are known from what is heard (and the whole line where not).
     pub lyric_words: u8,
+    /// Genius's notes on lines of the lyrics, marked under them and read by pointing
+    /// at one (see `genius`): asked for in the background once the words show.
+    pub genius_notes: bool,
     /// Even out loudness between songs that come from YouTube ("Volume normalization"
     /// on). How loud is `level_loud`; both together are `Config::level`.
     pub level_volume: bool,
@@ -121,14 +124,12 @@ pub struct Config {
     pub video_audio: crate::video::MvAudio,
     /// Theater: the music video takes Now Playing, the details down to a line.
     pub theater: bool,
-    /// How much of Now Playing's width the music video takes beside the lyrics.
+    /// How much of Now Playing's width the music video takes beside the lyrics, dragged
+    /// between `VIDEO_SHARE_LEAST` and `VIDEO_SHARE_MOST` (see `video_share_once`).
     pub video_share: f32,
-    /// Now Playing's layout, a preview to pick from (see `views::NowVariant`): 0 as it
-    /// has always been, 1 tempo, key and samples in a "Track info" pill and the video
-    /// wider, 2 the pill and the lyrics held to a narrow rail beside the video. 0 unless
-    /// chosen in Settings.
-    pub now_layout: u8,
-    /// With layout 1 or 2: tempo, key and samples kept under the title, as in 0.
+    /// 1 once `video_share` has been moved to the wider default (see `video_share_once`).
+    pub video_share_rev: u8,
+    /// Tempo, key and samples kept under the title, rather than behind "Track info".
     pub pin_track_info: bool,
     /// How tall (in pixels) the last music video was watched: the next is fetched
     /// that sharp from the start, rather than again once it's made bigger.
@@ -283,7 +284,7 @@ fn crossfade_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::trans
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, now_layout: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
+        Self { lyric_words: 1, genius_notes: true, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: VIDEO_SHARE, video_share_rev: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new() }
     }
 }
 
@@ -340,6 +341,27 @@ impl Config {
 pub fn viz_wide_once(c: &mut Config) {
     if c.viz_wide_rev == 0 {
         (c.viz_wide, c.viz_wide_rev) = (true, 1);
+    }
+}
+
+/// The share of Now Playing's width the music video takes beside the lyrics at first,
+/// and the least and most it can be dragged to.
+pub const VIDEO_SHARE: f32 = 0.65;
+pub const VIDEO_SHARE_LEAST: f32 = 0.3;
+pub const VIDEO_SHARE_MOST: f32 = 0.75;
+
+/// A share dragged to, held to what it can be.
+pub fn video_share_held(share: f32) -> f32 {
+    if share.is_finite() { share.clamp(VIDEO_SHARE_LEAST, VIDEO_SHARE_MOST) } else { VIDEO_SHARE }
+}
+
+/// The video was half the width at first until the Track info pill took tempo, key and
+/// samples from under the title: a share left at that half becomes the new one, once
+/// (`video_share_rev`), and one dragged elsewhere is kept (held to what it can be).
+pub fn video_share_once(c: &mut Config) {
+    if c.video_share_rev == 0 {
+        let share = if (c.video_share - 0.5).abs() < 1e-3 { VIDEO_SHARE } else { c.video_share };
+        (c.video_share, c.video_share_rev) = (video_share_held(share), 1);
     }
 }
 
@@ -413,6 +435,7 @@ fn migrated(cfg: &mut Config) {
     if !cfg.bank_set && cfg.bank_gb == 3 {
         cfg.bank_gb = Config::default().bank_gb;
     }
+    video_share_once(cfg);
 }
 
 pub fn load() -> Config {
@@ -660,6 +683,36 @@ mod tests {
         let mut kept: super::Config = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         super::viz_wide_once(&mut kept);
         assert!(!kept.viz_wide && kept.viz_wide_rev == 1);
+    }
+
+    /// The video starts at 0.65 of the width; a share left at the old half moves to it
+    /// once, one dragged elsewhere stays (held to 0.3-0.75), and one set after stays put.
+    #[test]
+    fn the_video_share_starts_wider_and_old_halves_move_once() {
+        let fresh = super::Config::default();
+        assert_eq!((fresh.video_share, super::VIDEO_SHARE), (0.65, 0.65));
+        for (stored, now) in [(0.5, 0.65), (0.6, 0.6), (0.2, 0.3), (0.9, 0.75), (f32::NAN, 0.65)] {
+            let mut old: super::Config = serde_json::from_str(r#"{"video_share": 0.5}"#).unwrap();
+            old.video_share = stored;
+            assert_eq!(old.video_share_rev, 0);
+            super::video_share_once(&mut old);
+            assert!(old.video_share == now && old.video_share_rev == 1, "{stored}: {}", old.video_share);
+        }
+        // Dragged back to a half after: kept.
+        let mut set = super::Config { video_share: 0.5, video_share_rev: 1, ..Default::default() };
+        let mut kept: super::Config = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        super::video_share_once(&mut kept);
+        assert_eq!(kept.video_share, 0.5);
+        // Settings from before it was kept at all start at the new share.
+        set = serde_json::from_str("{}").unwrap();
+        super::video_share_once(&mut set);
+        assert_eq!(set.video_share, 0.65);
+        // The layout preview's choice, left in a config.json, is let go of.
+        let preview: super::Config = serde_json::from_str(r#"{"now_layout": 2, "pin_track_info": true}"#).unwrap();
+        assert!(preview.pin_track_info && !serde_json::to_string(&preview).unwrap().contains("now_layout"));
+        for (s, held) in [(0.1, 0.3), (0.3, 0.3), (0.5, 0.5), (0.75, 0.75), (0.8, 0.75)] {
+            assert_eq!(super::video_share_held(s), held);
+        }
     }
 
     /// Normalization from settings with only on/off: on is Normal, off is Off; each
@@ -1000,6 +1053,10 @@ mod tests {
         // (Off, as most 0.5.0 settings were: the same.)
         let off: super::Config = serde_json::from_str(&old.replace(r#""legacy_spotify_stream":true"#, r#""legacy_spotify_stream":false"#)).unwrap();
         assert_eq!(off.theme, 3);
+        // Its video at the old half of the width moves to the wider one, once.
+        let mut moved = cfg.clone();
+        super::video_share_once(&mut moved);
+        assert_eq!((moved.video_share, moved.video_share_rev), (0.65, 1));
     }
 
     #[test]

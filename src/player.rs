@@ -5643,15 +5643,21 @@ mod tests {
         let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
         let banned = [["librespot", "_playback"].concat(), ["librespot", "-playback"].concat(), ["Spotify", "Sink"].concat(), ["audio", "_backend"].concat(), ["spotify", "_streams"].concat()];
         assert!(!manifest.contains(&banned[1]), "Cargo.toml still has {}", banned[1]);
-        let mut seen = Vec::new();
-        for entry in std::fs::read_dir(root.join("src")).unwrap().flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "rs") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                seen.extend(banned.iter().filter(|b| text.contains(b.as_str())).map(|b| format!("{}: {b}", path.display())));
+        // Every Rust file under src, in folders too.
+        let (mut seen, mut dirs, mut files) = (Vec::new(), vec![root.join("src")], 0);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files += 1;
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    seen.extend(banned.iter().filter(|b| text.contains(b.as_str())).map(|b| format!("{}: {b}", path.display())));
+                }
             }
         }
-        assert!(seen.is_empty(), "{seen:?}");
+        assert!(files > 100 && seen.is_empty(), "{files} files: {seen:?}");
         // (The rest of librespot stays, for the library, playlists, lyrics and sign-in.)
         for kept in ["librespot-core", "librespot-metadata", "librespot-protocol", "librespot-oauth"] {
             assert!(manifest.contains(kept), "{kept}");

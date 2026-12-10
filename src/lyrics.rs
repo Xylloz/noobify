@@ -1,4 +1,7 @@
-//! Lyrics from LRCLIB (lrclib.net), a free community lyrics database.
+//! Lyrics from Spotify (for its own songs), LRCLIB (lrclib.net, a free community
+//! lyrics database), NetEase Cloud Music's open lyrics (synced, and strong on songs in
+//! Chinese, Japanese and Korean) and, for words alone, Genius: asked in that order
+//! until words timed to what is heard are found.
 
 use crate::api::Track;
 use serde_json::Value;
@@ -43,24 +46,26 @@ fn parse(v: &Value, timed: bool) -> Option<Vec<Line>> {
     Some(synced.into_iter().map(|l| (None, l.1)).collect::<Vec<_>>()).filter(|l| !l.is_empty())
 }
 
-/// Drops "(Official Video)", "[Remastered]" and the like.
+/// Drops "(Official Video)", "[Remastered]", "【MV】" and the like, and the corner
+/// quotes a Japanese title is often put in (「アイドル」 is アイドル).
 pub(crate) fn unbracketed(s: &str) -> String {
     let (mut out, mut depth) = (String::new(), 0u32);
     for c in s.chars() {
         match c {
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            '(' | '[' | '{' | '【' | '（' | '［' | '〔' | '〖' => depth += 1,
+            ')' | ']' | '}' | '】' | '）' | '］' | '〕' | '〗' => depth = depth.saturating_sub(1),
+            '「' | '」' | '『' | '』' | '〈' | '〉' | '《' | '》' => out.push(' '),
             _ if depth == 0 => out.push(c),
             _ => {}
         }
     }
-    out.trim().to_owned()
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A name boiled down for comparing: lower case, no brackets, no featured artists,
-/// no punctuation or spaces.
+/// A name boiled down for comparing: lower case, no accents (see `fold`), no
+/// brackets, no featured artists, no punctuation or spaces.
 pub fn norm(s: &str) -> String {
-    let mut s = unbracketed(s).to_lowercase();
+    let mut s = crate::fold::fold(&unbracketed(s));
     for cut in [" feat", " ft.", " ft ", " featuring", " x ", " with "] {
         if let Some(i) = s.find(cut) {
             s.truncate(i);
@@ -208,7 +213,15 @@ fn last_stamp(lrc: &str) -> Option<f64> {
 fn rank(v: &Value, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Option<(i64, bool)> {
     let (ct, ca) = (norm(v["trackName"].as_str()?), norm(v["artistName"].as_str().unwrap_or_default()));
     let same_title = ct == nt;
-    let close_title = same_title || (ct.len().min(nt.len()) >= 5 && (ct.contains(nt) || nt.contains(&ct)));
+    // A title within another counts when both are long enough to say so (in letters:
+    // "アイドル" is four, not twelve bytes); a short one ("Idol") only as the other's
+    // first words ("Idol (English Version)" is, "Idolize" isn't).
+    let mut joined = String::new();
+    let leads = crate::fold::tokens(&unbracketed(v["trackName"].as_str()?)).iter().any(|w| {
+        joined.push_str(w);
+        joined == nt
+    });
+    let close_title = same_title || leads || (ct.chars().count().min(nt.chars().count()) >= 5 && (ct.contains(nt) || nt.contains(&ct)));
     let same_artist = !ca.is_empty() && !na.is_empty() && (ca.contains(na) || na.contains(&ca));
     let dur = v["duration"].as_f64().unwrap_or(0.0);
     let off = if secs == 0.0 { 0.0 } else { (dur - secs).abs() };
@@ -228,15 +241,16 @@ fn rank(v: &Value, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Opt
 }
 
 /// The best entry's lyrics, timed only when its length matches what is heard.
-fn best_of(found: Vec<Value>, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Option<Vec<Line>> {
+pub(crate) fn best_of(found: Vec<Value>, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Option<Vec<Line>> {
     found.into_iter().filter_map(|v| rank(&v, na, nt, sure, secs, clock).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed))
 }
 
 /// Tries aligning candidate timed lyric lists against `caps`. On success returns the
 /// best aligned lines and populates `heard` when `caps.timed`; on failure clears
 /// `heard` so stale/unaligned word timings never ride on fallback Spotify/LRCLIB lines.
-fn align_with_captions(entries: &[(i64, Vec<Line>)], caps: &crate::captions::Captions, heard: &mut Vec<(u32, String)>) -> Option<Vec<Line>> {
-    let fitted = entries.iter().take(6).filter_map(|(_, lines)| crate::captions::align(lines, &caps.words));
+/// `prior` is where the video's sound says the song lies in it (see `captions::align_with`).
+fn align_with_captions(entries: &[(i64, Vec<Line>)], caps: &crate::captions::Captions, heard: &mut Vec<(u32, String)>, prior: &[(u32, i32)]) -> Option<Vec<Line>> {
+    let fitted = entries.iter().take(6).filter_map(|(_, lines)| crate::captions::align_with(lines, &caps.words, prior));
     if let Some((_, lines)) = fitted.rev().max_by_key(|(found, _)| *found) {
         if caps.timed {
             *heard = caps.words.clone();
@@ -295,7 +309,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     let mut video_plain: Option<Vec<Line>> = None;
     if let Some(id) = upload.as_deref() {
         let (caps, mut found) = crate::pool::scope(|s| {
-            let caps = s.spawn(|| crate::captions::fetch(id));
+            let caps = s.spawn(|| crate::captions::fetch(id, &t.name));
             let found = list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)));
             (caps.join().ok().flatten(), found)
         });
@@ -315,9 +329,20 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
             if let Some(own) = own.as_ref().filter(|l| l.iter().any(|l| l.0.is_some())) {
                 entries.insert(0, (0, own.clone()));
             }
+            // Nothing on LRCLIB under this title: NetEase's synced words (in the language
+            // sung, as often as not) are lined up instead.
+            if entries.is_empty()
+                && let Some(lines) = crate::netease::find(&artist, &title, secs, 0.0).filter(|l| l.iter().any(|l| l.0.is_some()))
+            {
+                entries.push((0, lines));
+            }
             entries.dedup_by(|a, b| a.1 == b.1);
+            // Where the video's sound says the song lies in it (its cuts and scenes, from
+            // the waveforms: see `video::line_up`), when that is known: the frame the
+            // words are fitted to, so a skit or a cut never sends the rest adrift.
+            let prior = crate::video::known_picture(t).filter(|p| !p.own && p.id == id).map(|p| p.pieces).unwrap_or_default();
             // Of the entries that line up, the one that agrees with the video in the most places.
-            if let Some(lines) = align_with_captions(&entries, &caps, heard) {
+            if let Some(lines) = align_with_captions(&entries, &caps, heard, &prior) {
                 *source = "timed against the captions of the upload heard";
                 crate::trace("lyrics: timed against the video's captions");
                 return lines;
@@ -410,29 +435,112 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) || !t.uploader.is_empty() {
         exact.push_str(&format!("&album_name={}", encode(&t.album)));
     }
-    // Words without times from the exact answer are kept, but only as the last resort:
-    // the full candidate lists may still hold an entry timed to what is heard.
+    // Words with times for what is heard end the search; words without them are kept
+    // (the first found), but only as the last resort: a later source may have times.
     let timed = |lines: &[Line]| lines.iter().any(|l| l.0.is_some());
     let mut plain: Option<Vec<Line>> = None;
-    if let Some(lines) = get(&exact).and_then(|v| best(vec![v])) {
-        if timed(&lines) {
+    let timed_or_kept = |lines: Option<Vec<Line>>, plain: &mut Option<Vec<Line>>| match lines {
+        Some(lines) if timed(&lines) => Some(lines),
+        Some(lines) => {
+            plain.get_or_insert(lines);
+            None
+        }
+        None => None,
+    };
+    let search = |artist: &str, title: &str| list(format!("search?track_name={}&artist_name={}", encode(title), encode(artist)));
+    if let Some(lines) = timed_or_kept(get(&exact).and_then(|v| best(vec![v])), &mut plain) {
+        return or_captions(or_untimed(lines), heard);
+    }
+    if let Some(lines) = timed_or_kept(best(search(&artist, &title)), &mut plain) {
+        return or_captions(or_untimed(lines), heard);
+    }
+    if let Some(lines) = timed_or_kept(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))), &mut plain) {
+        return or_captions(or_untimed(lines), heard);
+    }
+    // Under other names: accents left off, the reupload's own "Artist - Title", and
+    // what MusicBrainz knows the artist and the song as (in another script, say).
+    // Asked only while nothing is found at all: words alone already found are enough
+    // to stop at, but for NetEase's synced ones below.
+    let mut names = vec![(artist.clone(), title.clone())];
+    if plain.is_none() {
+        for (a, ti) in other_names(t, &artist, &title) {
+            names.push((a.clone(), ti.clone()));
+            let found = best_of(search(&a, &ti), &norm(&a), &norm(&ti), true, secs, clock);
+            if let Some(lines) = timed_or_kept(found, &mut plain) {
+                return or_captions(or_untimed(lines), heard);
+            }
+            if plain.is_some() {
+                break;
+            }
+        }
+    }
+    if plain.is_none() {
+        let (artists, titles) = crate::brainz::names(&artist, &title);
+        for a in artists.iter().take(3) {
+            for ti in titles.iter().take(3) {
+                if (norm(a), norm(ti)) == (na.clone(), nt.clone()) {
+                    continue;
+                }
+                names.push((a.clone(), ti.clone()));
+                let found = best_of(search(a, ti), &norm(a), &norm(ti), true, secs, clock);
+                if let Some(lines) = timed_or_kept(found, &mut plain) {
+                    return or_captions(or_untimed(lines), heard);
+                }
+            }
+        }
+    }
+    // NetEase: synced words under any of the names, timed when as long as what is heard.
+    for (a, ti) in names.iter().take(4) {
+        if let Some(lines) = timed_or_kept(crate::netease::find(a, ti, secs, clock), &mut plain) {
+            *source = "NetEase";
             return or_captions(or_untimed(lines), heard);
         }
+    }
+    // Genius: words alone, when there are none from anywhere else.
+    if plain.is_none() && untimed.is_none()
+        && let Some(lines) = crate::genius::lyrics(&artist, &title)
+    {
+        *source = "Genius";
         plain = Some(lines);
     }
-    if let Some(lines) = best(list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)))) {
-        if timed(&lines) || plain.is_none() {
-            return or_captions(or_untimed(lines), heard);
+    or_captions(or_untimed(plain.unwrap_or_default()), heard)
+}
+
+/// Other ways the song `t` (looked for as `artist`, `title`) may be filed: with the
+/// accents left off, and as a reupload's title names it ("Artist - Title" on a channel
+/// that isn't the artist's, when the uploader's own name led nowhere).
+fn other_names(t: &Track, artist: &str, title: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut add = |a: String, ti: String| {
+        let (a, ti) = (a.trim().to_owned(), ti.trim().trim_matches('"').to_owned());
+        if !a.is_empty() && !ti.is_empty() && (a != artist || ti != title) && !out.contains(&(a.clone(), ti.clone())) {
+            out.push((a, ti));
+        }
+    };
+    let (fa, ft) = (crate::fold::fold(artist), crate::fold::fold(title));
+    if fa != artist.to_lowercase() || ft != title.to_lowercase() {
+        add(fa, ft);
+    }
+    if let Some((a, ti)) = artist_title(&t.name) {
+        add(a, ti);
+    }
+    out
+}
+
+/// The artist and title an upload's own title gives, as "Artist - Title (Official
+/// Video)" or "Artist「Title」" (a Japanese upload's way).
+pub(crate) fn artist_title(name: &str) -> Option<(String, String)> {
+    let first = name.split('|').next().unwrap_or(name);
+    for (open, close) in [('「', '」'), ('『', '』')] {
+        if let Some((a, rest)) = first.split_once(open)
+            && let Some((ti, _)) = rest.split_once(close)
+            && !unbracketed(a).is_empty()
+        {
+            return Some((unbracketed(a), ti.trim().to_owned()));
         }
     }
-    let found = best(list(format!("search?q={}", encode(&format!("{artist} {title}")))));
-    let lines = match (found, plain) {
-        (Some(f), None) => f,
-        (Some(f), Some(_)) if timed(&f) => f,
-        (_, Some(p)) => p,
-        (None, None) => Vec::new(),
-    };
-    or_captions(or_untimed(lines), heard)
+    let base = unbracketed(first);
+    [" - ", " – ", " — ", " / "].iter().find_map(|dash| base.split_once(dash)).map(|(a, ti)| (a.trim().to_owned(), ti.trim().trim_matches('"').to_owned()))
 }
 
 /// Whether the record's words of the song `uri` have no times (or there are none), so
@@ -704,7 +812,7 @@ mod tests {
         // Pre-seed `heard` as if an earlier step had populated it: failed alignment must
         // clear it completely.
         let mut heard = caps.words.clone();
-        assert!(super::align_with_captions(&entries, &caps, &mut heard).is_none());
+        assert!(super::align_with_captions(&entries, &caps, &mut heard, &[]).is_none());
         assert!(heard.is_empty(), "stale word timings survived failed align: {heard:?}");
     }
 

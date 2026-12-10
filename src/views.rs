@@ -5254,25 +5254,17 @@ impl App {
         let facts = self.facts.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, f)| f);
         let tempo = facts.and_then(|f| f.tempo.clone()).flatten();
         let (uses, used_by) = facts.and_then(|f| f.samples.clone()).unwrap_or_default();
-        // The layout picked (a preview, see `NowVariant`): with the pill, tempo, key and
-        // samples are behind "Track info" by the switches rather than under the title.
-        let variant = NowVariant::now();
-        let in_pill = variant != NowVariant::Stacked && !info_pinned();
+        // Tempo, key and samples are behind "Track info" by the switches rather than
+        // under the title, unless pinned there.
+        let in_pill = !info_pinned();
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
         // The cover and the words under it come first: in a short window it gives way
         // to them, and is left out when too little is left (see `now_viz_fit`).
         // Beside the lyrics the video takes the share of the width it was dragged to.
         // Theater gives it more: the share dragged to, and a fifth more of the width.
-        // (The pill's layout gives it 15 points more; the rail's, all the lyrics' rail
-        // leaves: see `rail_share`.)
-        let bump = match variant {
-            _ if theater => 0.2,
-            NowVariant::Stacked => 0.0,
-            NowVariant::Pill => 0.15,
-            NowVariant::Rail => rail_share(full.width(), self.video_share) - self.video_share,
-        };
+        let bump = if theater { 0.2 } else { 0.0 };
         let share = (self.video_share + bump).clamp(0.3, 0.8);
-        let measure = if variant == NowVariant::Rail && wide { NOW_RAIL_MOST } else { NOW_LYRICS_MOST };
+        let measure = NOW_LYRICS_MOST;
         let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF {
             0.0
         } else {
@@ -5312,15 +5304,14 @@ impl App {
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
         }
-        if wide && switch(&mut corner, "Theater", self.theater, "Make the video the focus: the details come down to a line and the visualiser steps aside") {
-            self.theater = !self.theater;
-            let on = self.theater;
-            config::update(|c| c.theater = on);
-        }
-        if has_video && switch(&mut corner, "Video", self.video_on, "Show the music video in place of the cover") {
-            self.video_on = !self.video_on;
-            let on = self.video_on;
-            config::update(|c| c.video = on);
+        // One pill for the video, clicked through Off, Video and Theater (see `VideoMode`).
+        let mode = VideoMode::of(self.video_on, self.theater, wide);
+        let hint = if wide { "Click to cycle: Video -> Theater -> Off" } else { "Click to show or hide the music video" };
+        if has_video && switch(&mut corner, mode.label(), mode != VideoMode::Off, hint) {
+            let next = mode.next(wide);
+            (self.video_on, self.theater) = (next != VideoMode::Off, next == VideoMode::Theater);
+            let (on, big) = (self.video_on, self.theater);
+            config::update(|c| (c.video, c.theater) = (on, big));
         }
         if switch(&mut corner, "Lyrics", self.show_lyrics, "Show the lyrics beside the cover") {
             self.show_lyrics = !self.show_lyrics;
@@ -5330,7 +5321,7 @@ impl App {
         // Sync: audio source, lyrics & video timing, and sync recovery in one place.
         let timed_lyrics = self.show_lyrics && self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()).is_some_and(|l| l.iter().any(|l| l.0.is_some()));
         let other_video = picture.as_ref().filter(|p| !p.own && has_video && self.video_on);
-        if has_video || self.show_lyrics {
+        if sync_shown(has_video && self.video_on, timed_lyrics) {
             let custom = crate::sync_ui::has_active_override(timed_lyrics, lyric_offset, other_video.is_some(), voiced.is_some(), choice);
             let sync_btn = switch_response(&mut corner, "Sync", false, "Audio source, lyrics & video timing, and recovery");
             if custom {
@@ -5370,8 +5361,9 @@ impl App {
             match sync_act {
                 Some(crate::sync_ui::SyncAction::ChooseVersion) => self.choose_version(&ctx, t.clone()),
                 Some(crate::sync_ui::SyncAction::HideVideo) => {
-                    self.video_on = false;
-                    config::update(|c| c.video = false);
+                    // (Off, as the video pill's Off: Theater with it.)
+                    (self.video_on, self.theater) = (false, false);
+                    config::update(|c| (c.video, c.theater) = (false, false));
                 }
                 Some(crate::sync_ui::SyncAction::RefetchLyrics) => {
                     crate::lyrics::set_offset(&t.uri, &lyric_audio, 0);
@@ -5383,8 +5375,8 @@ impl App {
                 None => {}
             }
         }
-        if in_pill && !theater && (tempo.is_some() || !uses.is_empty() || !used_by.is_empty()) {
-            let pill = switch_response(&mut corner, "Track info", false, "Tempo, key and samples");
+        if !theater && (tempo.is_some() || !uses.is_empty() || !used_by.is_empty()) {
+            let pill = switch_response(&mut corner, "Track info", !in_pill, "Tempo, key and samples");
             let mut look = None;
             let mut pin = false;
             let popup = egui::Popup::menu(&pill)
@@ -5418,11 +5410,13 @@ impl App {
                     }
                 }
                 ui.add_space(6.0);
-                pin = ui.add(Label::new(RichText::new("Pin under the title").size(11.5).color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("As before: tempo, key and samples under the title (also in Settings)").clicked();
+                let (words, about) = if in_pill { ("Pin under the video", "Keep tempo, key and samples under the title, below the video (also in Settings)") } else { ("Pinned under the video: unpin", "Put tempo, key and samples back behind this pill") };
+                pin = ui.add(Label::new(RichText::new(words).size(11.5).color(if in_pill { p.dim } else { p.accent })).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(about).clicked();
             });
             if pin {
-                set_info_pinned(true);
-                config::update(|c| c.pin_track_info = true);
+                let on = in_pill;
+                set_info_pinned(on);
+                config::update(|c| c.pin_track_info = on);
             }
             if let Some(q) = look {
                 self.search = q.clone();
@@ -5643,7 +5637,7 @@ impl App {
                 if grip.dragged() {
                     // (From the width drawn: where height holds the video back, dragging on
                     // doesn't store a share it can't have.)
-                    self.video_share = ((side + grip.drag_delta().x) / top.width() - bump).clamp(0.3, 0.75);
+                    self.video_share = config::video_share_held((side + grip.drag_delta().x) / top.width() - bump);
                 }
                 if grip.drag_stopped() {
                     let s = self.video_share;
@@ -5695,6 +5689,20 @@ impl App {
                 ctx.data_mut(|d| d.insert_temp(scrolled, place));
             }
             let mut seek = None;
+            // Genius's notes on the lines (Settings → Lyric notes), asked for once the
+            // words show, and which line each is on (worked out once per song's words).
+            if !listing && !lines.is_empty() {
+                self.want_notes(&ctx, &t);
+            }
+            let notes = self.lyric_notes.as_ref().filter(|(uri, _)| !listing && *uri == t.uri && crate::genius::on()).map(|(_, n)| n.clone());
+            let noted: Vec<Option<usize>> = notes.as_ref().map_or(Vec::new(), |n| {
+                let key = egui::Id::NULL.with(("lyric-notes", &t.uri, lines.len(), lines.first().map(|l| l.1.clone()), n.len()));
+                ctx.data(|d| d.get_temp::<Vec<Option<usize>>>(key)).unwrap_or_else(|| {
+                    let on = crate::genius::on_lines(&lines, n);
+                    ctx.data_mut(|d| d.insert_temp(key, on.clone()));
+                    on
+                })
+            });
             // Each song has its own scroll position, starting at the top: one shared by all
             // songs left a new song wherever the last one ended until its first line was sung.
             let scroll = egui::ScrollArea::vertical().id_salt(("lyrics", &t.uri)).auto_shrink([false, false]);
@@ -5737,6 +5745,9 @@ impl App {
                         };
                         if ms.is_some() { line.on_hover_cursor(egui::CursorIcon::PointingHand) } else { line }
                     };
+                    if let Some(note) = noted.get(i).copied().flatten().and_then(|k| notes.as_deref()?.get(k)) {
+                        lyric_note(ui, &resp, note, color, egui::Id::NULL.with(("genius-note", &t.uri, i)));
+                    }
                     if here && follow {
                         resp.scroll_to_me(Some(Align::Center));
                     }
@@ -8256,6 +8267,46 @@ fn now_text_h(theater: bool, fact_lines: usize) -> f32 {
 /// 17 and 22 points, so a line takes about its width; a narrower face is let grow by
 /// a quarter at most, keeping a few rows more on the page. A list of chapters is
 /// smaller, in any font.
+/// A Genius note on a lyric line (Settings → Lyric notes). Resting, a quiet dotted
+/// underline in the line's own ink; pointed at (the line, or the note once it is open),
+/// the note in a smoked-glass card just under the line, Genius named on it with a link
+/// to the note there.
+fn lyric_note(ui: &Ui, line: &egui::Response, note: &crate::genius::Note, ink: Color32, id: egui::Id) {
+    let r = line.rect;
+    let dot = ink.gamma_multiply(0.5);
+    let mut x = r.left() + 1.0;
+    while x < r.right() {
+        ui.painter().circle_filled(pos2(x, r.bottom() + 1.5), 0.8, dot);
+        x += 4.0;
+    }
+    let ctx = ui.ctx();
+    let over_card = ctx.data(|d| d.get_temp::<Rect>(id)).is_some_and(|card| ctx.pointer_hover_pos().is_some_and(|at| card.expand(4.0).contains(at)));
+    if !line.hovered() && !over_card {
+        ctx.data_mut(|d| d.remove::<Rect>(id));
+        return;
+    }
+    let light = pal().light();
+    let body: String = if note.body.chars().count() > 600 { note.body.chars().take(600).chain(std::iter::once('…')).collect() } else { note.body.clone() };
+    let card = egui::Area::new(id).order(egui::Order::Foreground).constrain(true).fixed_pos(pos2(r.left(), r.bottom() + 3.0)).show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(Color32::from_black_alpha(if light { 205 } else { 220 }))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(30)))
+            .corner_radius(10)
+            .inner_margin(12)
+            .shadow(egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: Color32::from_black_alpha(90) })
+            .show(ui, |ui| {
+                ui.set_max_width(340.0);
+                ui.label(RichText::new(body).size(13.0).color(Color32::from_gray(232)));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Genius").size(11.0).strong().color(Color32::from_rgb(255, 255, 100)));
+                    ui.hyperlink_to(RichText::new("Open the note").size(11.0).color(Color32::from_gray(190)), &note.url);
+                });
+            });
+    });
+    ctx.data_mut(|d| d.insert_temp(id, card.response.rect));
+}
+
 fn lyric_sizes(listing: bool, advance_em: f32) -> (f32, f32) {
     if listing {
         return (18.0, 15.0);
@@ -8351,64 +8402,52 @@ fn now_layout_in(top: Rect, wide: bool, has_words: bool, theater: bool, share: f
 /// points, with two lines of samples under the cover), so that one doesn't move.
 const NOW_LYRICS_MOST: f32 = 840.0;
 
-/// The narrowest and widest the lyrics' rail is beside a video in `NowVariant::Rail`.
-const NOW_RAIL_LEAST: f32 = 280.0;
-const NOW_RAIL_MOST: f32 = 360.0;
-/// The room between Now Playing's picture and its lyrics (see `now_layout`).
-const NOW_LYRICS_GAP: f32 = 40.0;
 
-/// Now Playing's layouts to pick from (Settings' "Now Playing layout", a preview).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NowVariant {
-    /// As it has always been: tempo, key and samples under the title, the video taking
-    /// the share of the width it was dragged to (half, at first).
-    Stacked,
-    /// Tempo, key and samples behind a "Track info" pill by the switches, and the
-    /// video 15 points of the width more.
-    Pill,
-    /// The pill, and the lyrics on a rail of their own measure (`rail_share`), the
-    /// video taking the rest.
-    Rail,
-}
-
-/// The layout picked, as `config::now_layout` (`u8::MAX`: not read yet).
-static NOW_VARIANT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 /// Whether tempo, key and samples are pinned under the title (`u8::MAX`: not read yet).
 static INFO_PINNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
-impl NowVariant {
-    fn of(n: u8) -> Self {
-        match n {
-            1 => NowVariant::Pill,
-            2 => NowVariant::Rail,
-            _ => NowVariant::Stacked,
+/// What Now Playing's video pill shows, clicked through in turn: Off, Video, Theater,
+/// and Off again. Theater wants a wide window: in a narrow one it is Off and Video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoMode {
+    Off,
+    Video,
+    Theater,
+}
+
+impl VideoMode {
+    /// From the settings (`video`, `theater`): Theater stays set in a narrow window,
+    /// where it shows as Video.
+    fn of(video_on: bool, theater: bool, wide: bool) -> Self {
+        match (video_on, theater && wide) {
+            (false, _) => VideoMode::Off,
+            (true, true) => VideoMode::Theater,
+            (true, false) => VideoMode::Video,
         }
     }
 
-    /// The layout picked: `--now-layout a|b|c` for a look at each, else Settings'.
-    pub(crate) fn now() -> Self {
-        use std::sync::atomic::Ordering::Relaxed;
-        let mut n = NOW_VARIANT.load(Relaxed);
-        if n == u8::MAX {
-            n = match crate::args::all().skip_while(|a| a != "--now-layout").nth(1).as_deref() {
-                Some("a") => 0,
-                Some("b") => 1,
-                Some("c") => 2,
-                _ => config::load().now_layout,
-            };
-            NOW_VARIANT.store(n, Relaxed);
+    fn next(self, wide: bool) -> Self {
+        match self {
+            VideoMode::Off => VideoMode::Video,
+            VideoMode::Video if wide => VideoMode::Theater,
+            _ => VideoMode::Off,
         }
-        Self::of(n)
     }
 
-    /// Picked in Settings.
-    pub(crate) fn set(n: u8) {
-        NOW_VARIANT.store(n.min(2), std::sync::atomic::Ordering::Relaxed);
+    /// "Video" (dim while off) or "Theater".
+    fn label(self) -> &'static str {
+        if self == VideoMode::Theater { "Theater" } else { "Video" }
     }
 }
 
-/// Whether tempo, key and samples stay under the title in a layout with the pill:
-/// `--pin-info` for a look, else Settings' "Pin track info".
+/// Sync (audio source, timing, recovery) is offered while there is something to time:
+/// a video showing, or lyrics that follow the song.
+fn sync_shown(video_showing: bool, synced_lyrics: bool) -> bool {
+    video_showing || synced_lyrics
+}
+
+/// Whether tempo, key and samples stay under the title rather than behind the pill:
+/// `--pin-info` for a look, else Settings' "Pin track info" (or the pill's own Pin).
 pub(crate) fn info_pinned() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let mut on = INFO_PINNED.load(Relaxed);
@@ -8422,15 +8461,6 @@ pub(crate) fn info_pinned() -> bool {
 /// Pinned or not, in Settings or the pill.
 pub(crate) fn set_info_pinned(on: bool) {
     INFO_PINNED.store(on as u8, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The share of `width` a video takes beside the lyrics' rail (`NowVariant::Rail`):
-/// the rail a quarter of the width, 280 to 360 points, the rest the video's; `share`
-/// dragged from a half moves it as far as the rail lets it go either way.
-fn rail_share(width: f32, share: f32) -> f32 {
-    let of = |rail: f32| (width - NOW_LYRICS_GAP - rail) / width.max(1.0);
-    let fluid = (width * 0.25).clamp(NOW_RAIL_LEAST, NOW_RAIL_MOST);
-    (of(fluid) + share - 0.5).clamp(of(NOW_RAIL_MOST), of(NOW_RAIL_LEAST))
 }
 
 /// Now Playing's visualiser, `tall`, along the bottom of `full` (see `now_full`).
@@ -13855,30 +13885,42 @@ fn usual_now_top() -> Rect {
     Rect::from_min_max(pos2(full.left(), full.top() + NOW_SWITCHES), pos2(full.right(), full.bottom() - viz - NOW_VIZ_GAP))
 }
 
-/// The rail's layout (`NowVariant::Rail`, a preview): the lyrics a quarter of the
-/// width, never under 280 nor over 360 points, the video the rest; dragged, as far as
-/// the rail lets it go. The layout picked unless another is chosen is as it always was.
+/// One pill for the video: a click goes Off, Video, Theater, Off; in a narrow window
+/// Off, Video, Off. Its label is "Video" (dim) while off.
 #[cfg(test)]
 #[test]
-fn the_rail_keeps_the_lyrics_between_280_and_360_points() {
-    assert_eq!(NowVariant::of(config::Config::default().now_layout), NowVariant::Stacked);
+fn the_video_pill_cycles_off_video_theater() {
+    use VideoMode::*;
+    assert_eq!((Off.next(true), Video.next(true), Theater.next(true)), (Video, Theater, Off));
+    assert_eq!((Off.next(false), Video.next(false)), (Video, Off));
+    assert_eq!((VideoMode::of(false, true, true), VideoMode::of(true, false, true), VideoMode::of(true, true, true), VideoMode::of(true, true, false)), (Off, Video, Theater, Video));
+    assert_eq!((Off.label(), Video.label(), Theater.label()), ("Video", "Video", "Theater"));
+    // Three clicks from where the settings start (video on, Theater off) come back to it.
+    let start = VideoMode::of(config::Config::default().video, config::Config::default().theater, true);
+    assert_eq!(start.next(true).next(true).next(true), start);
+}
+
+/// Sync shows only with a video showing or lyrics that follow the song.
+#[cfg(test)]
+#[test]
+fn sync_shows_only_with_a_video_or_synced_lyrics() {
+    assert!(sync_shown(true, false) && sync_shown(false, true) && sync_shown(true, true));
+    assert!(!sync_shown(false, false));
+}
+
+/// The video starts at 0.65 of the width beside the lyrics, and a drag holds it to
+/// 0.3-0.75 of it: laid out, it takes that share, and tempo, key and samples are
+/// behind the pill unless pinned.
+#[cfg(test)]
+#[test]
+fn the_video_takes_065_at_first_and_drags_between_030_and_075() {
     assert!(!config::Config::default().pin_track_info);
-    for w in [700.0, 1000.0, 1244.0, 1404.0, 1884.0] {
-        for dragged in [0.3, 0.5, 0.75] {
-            let rail = w - NOW_LYRICS_GAP - w * rail_share(w, dragged);
-            assert!((NOW_RAIL_LEAST - 0.01..=NOW_RAIL_MOST + 0.01).contains(&rail), "{w} {dragged} {rail}");
-        }
-    }
-    // Not dragged, 1244 points wide: a quarter, 311; dragged on, the video grows.
-    let rail = |dragged: f32| 1244.0 - NOW_LYRICS_GAP - 1244.0 * rail_share(1244.0, dragged);
-    assert!((rail(0.5) - 311.0).abs() < 0.01 && rail(0.52) < rail(0.5));
-    // Laid out, the lyrics take the rail: beside a video held by the width, and beside
-    // one held by the height, centred with it and no wider.
-    for tall in [2000.0, 400.0] {
-        let top = Rect::from_min_size(pos2(0.0, 0.0), vec2(1244.0, tall));
-        let l = now_layout_in(top, true, true, false, rail_share(1244.0, 0.5), 0, NOW_RAIL_MOST);
-        assert!((NOW_RAIL_LEAST - 0.01..=NOW_RAIL_MOST + 0.01).contains(&l.lyrics.width()), "{tall}: {l:?}");
-    }
+    let top = Rect::from_min_size(pos2(0.0, 0.0), vec2(1244.0, 2000.0));
+    let at = |share: f32| now_layout_in(top, true, true, false, share, 0, NOW_LYRICS_MOST).art.width() / top.width();
+    assert!((at(config::Config::default().video_share) - 0.65).abs() < 0.01, "{}", at(0.65));
+    assert!(at(config::video_share_held(0.1)) > 0.29 && at(config::video_share_held(0.99)) < 0.76);
+    // Dragged a little either way, the video moves with it: no step, no snap.
+    assert!(at(0.66) > at(0.65) && at(0.64) < at(0.65) && (at(0.651) - at(0.65)).abs() < 0.005);
 }
 
 /// In the usual window the cover and the video sit where they always have, to the

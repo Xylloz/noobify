@@ -559,6 +559,7 @@ pub(crate) enum Row {
     Autoplay,
     Equalizer,
     Lyrics,
+    LyricNotes,
     Videos,
     VideoAudio,
     Skips,
@@ -601,7 +602,6 @@ pub(crate) enum Row {
     Feedback,
     AudioDelay,
     VizUnfocused,
-    NowLayout,
     PinTrackInfo,
     Experimental,
     Older,
@@ -640,6 +640,7 @@ static ROWS: [Entry; 55] = [
     e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
+    e(Row::LyricNotes, Tab::Playback, "Lyric notes", "Genius notes on lines, marked by a dotted underline. Point at one to read it.", "genius annotations meaning explained notes referents"),
     e(Row::Videos, Tab::Playback, "Music videos", "Plays the official video instead of the cover.", "mv clip performance memory cpu"),
     e(Row::VideoAudio, Tab::Playback, "Music video audio", "Sound under a music video, unless a song has its own Sync choice.", "mv sound studio clean explicit sync"),
     e(Row::Skips, Tab::Playback, "Learn from skips", "Songs and artists skipped early step back and recover later. Never hides liked songs.", "recommendations suggestions skip memory reset forgive cooled down taste"),
@@ -682,8 +683,7 @@ static ROWS: [Entry; 55] = [
     e(Row::Feedback, Tab::Updates, "Send feedback", "Report a bug, request a feature or share feedback. Straight to the developer, zero tracking.", "bug report issue problem feature request idea suggestion contact developer help support"),
     adv(Row::AudioDelay, "Audio delay", "Lyrics or video ahead of the sound (Bluetooth, a mixer)? Slide right.", "latency sync offset lag headphones"),
     adv(Row::VizUnfocused, "Pause visualizers when unfocused", "Rests them while another window is focused. Saves a percent or two.", "visualiser background performance cpu"),
-    adv(Row::NowLayout, "Now Playing layout (preview)", "A: as it is. B: Track info pill, wider video. C: pill, narrow lyrics rail.", "now playing layout video lyrics rail pill track info preview bpm key samples"),
-    adv(Row::PinTrackInfo, "Pin track info", "With layout B or C: tempo, key and samples stay under the title.", "bpm key samples sampled tempo pill now playing"),
+    adv(Row::PinTrackInfo, "Pin track info", "Tempo, key and samples stay under the title rather than behind the Track info pill.", "bpm key samples sampled tempo pill now playing track info"),
     adv(Row::Experimental, "Experimental updates", "Early versions with new features; they can have bugs.", "beta preview prerelease channel stable"),
     adv(Row::Older, "Older versions", "Go back to an earlier noobify. Your library and settings are kept.", "rollback downgrade previous install"),
     adv(Row::OwnSpotify, "Own Spotify app", "Leave empty, or your own Spotify app's Client ID.", "developer api redirect uri"),
@@ -1520,7 +1520,7 @@ impl App {
     }
 
     fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if f.any(&[Row::Normalize, Row::Crossfade, Row::CrossfadeStyle, Row::FlowShuffle, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
+        if f.any(&[Row::Normalize, Row::Crossfade, Row::CrossfadeStyle, Row::FlowShuffle, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::LyricNotes, Row::Videos, Row::VideoAudio, Row::Skips, Row::Offline]) {
             card(ui, |ui| self.playback_card(ui, ctx, cfg, f));
         }
     }
@@ -1608,6 +1608,16 @@ impl App {
                 let (on, words) = (self.show_lyrics, self.lyric_words);
                 config::update(|c| (c.lyrics, c.lyric_words) = (on, words));
             }
+        }
+        if f.shows(Row::LyricNotes) && self.show_lyrics {
+            let e = entry(Row::LyricNotes);
+            row(ui, e.title, e.about, |ui| {
+                let on = crate::genius::on();
+                if switch(ui, on) {
+                    crate::genius::set_on(!on);
+                    config::update(|c| c.genius_notes = !on);
+                }
+            });
         }
         if f.shows(Row::Videos) {
             let e = entry(Row::Videos);
@@ -2837,15 +2847,6 @@ impl App {
                 config::update(|c| c.calm = on);
             }
         }
-        if f.shows(Row::NowLayout) {
-            let e = entry(Row::NowLayout);
-            row(ui, e.title, e.about, |ui| {
-                if let Some(n) = segmented(ui, &["A", "B", "C"], cfg.now_layout.min(2) as usize) {
-                    crate::views::NowVariant::set(n as u8);
-                    config::update(|c| c.now_layout = n as u8);
-                }
-            });
-        }
         if f.shows(Row::PinTrackInfo) {
             let e = entry(Row::PinTrackInfo);
             row(ui, e.title, e.about, |ui| {
@@ -3204,7 +3205,7 @@ mod tests {
         assert_eq!(on(Row::Reactions), (Tab::Connections, false));
         assert_eq!(on(Row::LastFm), (Tab::Connections, false));
         assert_eq!(on(Row::MediaKeys), (Tab::Shortcuts, false));
-        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::NowLayout, Row::PinTrackInfo, Row::Experimental, Row::Older, Row::OwnSpotify, Row::Discogs, Row::AppData] {
+        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::PinTrackInfo, Row::Experimental, Row::Older, Row::OwnSpotify, Row::Discogs, Row::AppData] {
             assert_eq!(on(deep), (Tab::Updates, true));
         }
     }

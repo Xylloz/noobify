@@ -8440,7 +8440,7 @@ pub(crate) mod gate_tests {
         assert!(search_songs("gate test words").is_empty());
         assert!(official_videos("Gate Artist", "Gate Song", 200, Spend::Playing("youtube:gatetest")).is_none_or(|(v, _)| v.is_empty()));
         assert!(music_only(vec![song.clone()]).len() <= 1);
-        assert!(crate::captions::fetch("zzzzzzzzzz5").is_none());
+        assert!(crate::captions::fetch("zzzzzzzzzz5", "").is_none());
         assert!(crate::video::kind("zzzzzzzzzz6", Spend::Playing("youtube:zzzzzzzzzz6")).is_none());
         assert!(sound_search("gate test words", 5).is_empty());
         // The song itself, as a click on it starts it (and the bank fetches it). (Not

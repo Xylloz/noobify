@@ -60,3 +60,89 @@ pub fn artists_at(resource: &str) -> Result<Vec<(String, Vec<String>)>, String> 
     }
     Ok(out)
 }
+
+/// The other names an artist and one of their songs go by, as MusicBrainz knows them
+/// (in another script, say: YOASOBI's "Idol" is also "アイドル"), as (the artist's,
+/// the song's), each with the name asked about first. Asked once per song in a run
+/// (two requests, paced), and only when the lyrics could be found under no name the
+/// song has here; on any failure, just the names asked about.
+pub fn names(artist: &str, title: &str) -> (Vec<String>, Vec<String>) {
+    static KNOWN: Mutex<Vec<((String, String), (Vec<String>, Vec<String>))>> = Mutex::new(Vec::new());
+    let key = (artist.to_owned(), title.to_owned());
+    if let Some((_, found)) = crate::lock(&KNOWN).iter().find(|(k, _)| *k == key) {
+        return found.clone();
+    }
+    let quoted = |s: &str| format!("\"{}\"", s.replace(['"', '\\'], " "));
+    let mut artists = vec![artist.to_owned()];
+    let mut titles = vec![title.to_owned()];
+    if let Ok(Some(found)) = ask(&format!("artist?query={}&limit=3&fmt=json", crate::api::encode(&format!("artist:{} OR alias:{}", quoted(artist), quoted(artist))))) {
+        let (a, id) = artist_aliases(&found, artist);
+        artists.extend(a);
+        if let Some(id) = id
+            && let Ok(Some(found)) = ask(&format!("recording?query={}&limit=10&fmt=json", crate::api::encode(&format!("arid:{id} AND (recording:{} OR alias:{})", quoted(title), quoted(title)))))
+        {
+            titles.extend(recording_names(&found));
+        }
+    }
+    let dedup = |list: &mut Vec<String>| {
+        let mut seen = Vec::new();
+        list.retain(|n| {
+            let k = crate::lyrics::norm(n);
+            !k.is_empty() && !seen.contains(&k) && {
+                seen.push(k);
+                true
+            }
+        });
+    };
+    dedup(&mut artists);
+    dedup(&mut titles);
+    let found = (artists, titles);
+    crate::lock(&KNOWN).push((key, found.clone()));
+    found
+}
+
+/// The best-matching artist of a MusicBrainz artist search `found` for `asked` (scored
+/// 90 or more): its name and aliases, and its id.
+fn artist_aliases(found: &serde_json::Value, asked: &str) -> (Vec<String>, Option<String>) {
+    let Some(best) = found["artists"].as_array().and_then(|a| a.first()).filter(|a| a["score"].as_u64().unwrap_or(0) >= 90) else { return (Vec::new(), None) };
+    let mut names: Vec<String> = best["name"].as_str().map(str::to_owned).into_iter().collect();
+    names.extend(best["aliases"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str().map(str::to_owned)));
+    names.retain(|n| crate::lyrics::norm(n) != crate::lyrics::norm(asked));
+    (names, best["id"].as_str().map(str::to_owned))
+}
+
+/// The titles and title aliases of a MusicBrainz recording search's results (scored 90
+/// or more).
+fn recording_names(found: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in found["recordings"].as_array().into_iter().flatten().filter(|r| r["score"].as_u64().unwrap_or(0) >= 90) {
+        out.extend(r["title"].as_str().map(str::to_owned));
+        out.extend(r["aliases"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str().map(str::to_owned)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod name_tests {
+    /// MusicBrainz's other names for an artist and a song, from its answers: in
+    /// another script, and never the name already asked about.
+    #[test]
+    fn other_names_come_from_aliases_and_recordings() {
+        let artists = serde_json::json!({"artists": [
+            {"id": "a1", "score": 100, "name": "YOASOBI", "aliases": [{"name": "ヨアソビ"}, {"name": "yoasobi"}]},
+            {"id": "a2", "score": 60, "name": "Someone Else", "aliases": []}
+        ]});
+        let (names, id) = super::artist_aliases(&artists, "YOASOBI");
+        assert_eq!((names, id.as_deref()), (vec!["ヨアソビ".to_owned()], Some("a1")));
+        let weak = serde_json::json!({"artists": [{"id": "a2", "score": 60, "name": "Nope"}]});
+        assert_eq!(super::artist_aliases(&weak, "x"), (Vec::new(), None));
+        let recs = serde_json::json!({"recordings": [
+            {"score": 100, "title": "アイドル", "aliases": [{"name": "Idol"}]},
+            {"score": 95, "title": "Idol"},
+            {"score": 40, "title": "Unrelated"}
+        ]});
+        assert_eq!(super::recording_names(&recs), ["アイドル", "Idol", "Idol"]);
+        // In a test run nothing is asked: the names asked about come back.
+        assert_eq!(super::names("YOASOBI", "Idol"), (vec!["YOASOBI".to_owned()], vec!["Idol".to_owned()]));
+    }
+}
