@@ -1695,6 +1695,15 @@ pub fn nothing_dug(label: &str, mode: u8, online: bool) -> Option<(&'static str,
     }
 }
 
+/// Whether the next Dig is made ready ahead of being opened. It asks YouTube for five
+/// crates' songs, so only where that serves: the crates' own shuffles (not the saved
+/// songs, a list read from this PC, nor Discogs, whose every draw is a round of
+/// questions to it), online, and not after a Dig that brought nothing up (`came_up`:
+/// the next would bring as little).
+pub fn warms_ahead(mode: u8, online: bool, came_up: bool) -> bool {
+    online && came_up && !matches!(mode, 3 | 4)
+}
+
 /// A number that is another one every time it is asked for.
 pub(crate) fn chance() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2487,6 +2496,21 @@ pub(crate) mod counts {
         assert_eq!(nothing_dug("crate", 3, true), nothing_dug("crate", 1, true));
         assert_eq!(nothing_dug("playlist", 1, true), None);
         assert_eq!(nothing_dug("crates", 1, false), None);
+    }
+
+    /// The Dig made ready ahead after one is shown: only for the crates' shuffles, online,
+    /// after a Dig that found something. Not in Favourites, in Discogs, offline, or after
+    /// an empty one, where it was a second round of questions for nothing.
+    #[test]
+    fn the_next_dig_is_made_ahead_only_where_it_serves() {
+        for mode in 0..=2 {
+            assert!(warms_ahead(mode, true, true), "mode {mode}");
+            assert!(!warms_ahead(mode, false, true), "mode {mode}, offline");
+            assert!(!warms_ahead(mode, true, false), "mode {mode}, after an empty dig");
+        }
+        for mode in [3, 4] {
+            assert!(!warms_ahead(mode, true, true), "mode {mode}");
+        }
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

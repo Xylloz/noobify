@@ -4092,7 +4092,9 @@ impl App {
                 if dig {
                     let _ = std::fs::remove_file(dig_file());
                     // And the next one, for coming back.
-                    self.warm_page(ctx, nav, false, jobs::Pri::Idle);
+                    if dig::warms_ahead(config::load().dig.mode, net::up(), !self.page.tracks.is_empty()) {
+                        self.warm_page(ctx, nav, false, jobs::Pri::Idle);
+                    }
                 }
                 return;
             }
@@ -6944,9 +6946,12 @@ impl App {
                     }
                     if let Some(key) = self.nav.as_ref().filter(|n| keeps(n) && self.page_error.is_none()).and_then(page_key) {
                         if is_dig(&key) {
-                            // Coming back to the Dig finds the next shuffle ready.
-                            let nav = self.nav.clone().unwrap();
-                            self.warm_page(ctx, nav, false, jobs::Pri::Idle);
+                            // Coming back to the Dig finds the next shuffle ready, where
+                            // one is worth asking for (see `dig::warms_ahead`).
+                            if dig::warms_ahead(config::load().dig.mode, net::up(), !self.page.tracks.is_empty()) {
+                                let nav = self.nav.clone().unwrap();
+                                self.warm_page(ctx, nav, false, jobs::Pri::Idle);
+                            }
                         } else {
                             // (The Dig is no longer got ready after Home: only when the
                             // pointer rests on the way to it, see `rest_on_dig`.)
