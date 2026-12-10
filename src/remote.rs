@@ -438,14 +438,17 @@ const CAPS: [&str; 1] = ["play-file"];
 /// named whole: an absolute path with no ".." in it, to a regular file (followed
 /// through any link, and the link's own name too) of a kind the player takes
 /// (`local::KINDS`). Never an address (https, file://, anything with a scheme) nor a
-/// network path (`\\server\share`, `//server/share`): nothing is looked up, and nothing
-/// off this PC is asked for.
+/// network or device path: one that opens with two slashes of either kind
+/// (`\\server\share`, `//server/share`, `\/server`, `/\server`, `\\?\`, `\\.\`) is refused
+/// before anything is asked about it, since Windows would go to the network just to say
+/// whether it is there; and one that leads off this PC's drives through a link (see
+/// `own_drive`) is refused once it is known where it leads.
 fn play_file(file: Option<&str>) -> Result<std::path::PathBuf, &'static str> {
     let file = file.ok_or("play takes a file: the absolute path of a music file")?;
     if file.contains("://") || file.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:")) {
         return Err("an address is not played, only a file's absolute path");
     }
-    if file.starts_with("\\\\") || file.starts_with("//") {
+    if file.len() >= 2 && file.bytes().take(2).all(|b| b == b'/' || b == b'\\') {
         return Err("a network path is not played");
     }
     let path = std::path::Path::new(file);
@@ -456,6 +459,9 @@ fn play_file(file: Option<&str>) -> Result<std::path::PathBuf, &'static str> {
         return Err("a path with .. in it is not played");
     }
     let real = path.canonicalize().map_err(|_| "no such file")?;
+    if !own_drive(&real) {
+        return Err("a network path is not played");
+    }
     if !real.is_file() {
         return Err("not a regular file");
     }
@@ -463,6 +469,22 @@ fn play_file(file: Option<&str>) -> Result<std::path::PathBuf, &'static str> {
         return Err("not a music file noobify plays");
     }
     Ok(path.to_owned())
+}
+
+/// Whether a file, as Windows says where it really is, is on one of this PC's drives
+/// (`C:\`, or `\\?\C:\` as it comes resolved): not on another computer
+/// (`\\server\share`, `\\?\UNC\server\share`, which a link or a drive letter given to a
+/// share leads to) nor a device (`\\.\`).
+#[cfg(windows)]
+fn own_drive(real: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(real.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+/// (macOS, Linux: a path has no such beginning.)
+#[cfg(not(windows))]
+fn own_drive(_real: &std::path::Path) -> bool {
+    true
 }
 
 /// Whether a line is an HTTP request's first ("POST / HTTP/1.1"), or plainly a
@@ -715,6 +737,15 @@ mod play_tests {
             (format!("FILE:{}", text(&song)), "an address is not played, only a file's absolute path"),
             ("//server/share/song.wav".to_owned(), "a network path is not played"),
             ("\\\\server\\share\\song.wav".to_owned(), "a network path is not played"),
+            // Either slash, mixed: Windows takes each of these for another computer's too.
+            ("\\/server\\share\\song.wav".to_owned(), "a network path is not played"),
+            ("/\\server/share/song.wav".to_owned(), "a network path is not played"),
+            ("\\\\?\\C:\\song.wav".to_owned(), "a network path is not played"),
+            ("\\\\.\\C:\\song.wav".to_owned(), "a network path is not played"),
+            ("\\\\?\\UNC\\server\\share\\song.wav".to_owned(), "a network path is not played"),
+            ("//".to_owned(), "a network path is not played"),
+            // (A drive's own folder, wherever that is: not a whole path.)
+            ("C:song.wav".to_owned(), "not an absolute path"),
             ("song.wav".to_owned(), "not an absolute path"),
             ("./song.wav".to_owned(), "not an absolute path"),
             ("../song.wav".to_owned(), "not an absolute path"),
@@ -743,8 +774,25 @@ mod play_tests {
             assert_eq!(play_file(Some(&link("plain", &song))), Err("not a music file noobify plays"));
             assert_eq!(play_file(Some(&link("folder.wav", &dir))), Err("not a regular file"));
             assert_eq!(play_file(Some(&link("nowhere.wav", &dir.join("gone.wav")))), Err("no such file"));
+            // (Here a link to another computer's file, as Windows writes it, leads nowhere.)
+            assert_eq!(play_file(Some(&link("shared.wav", std::path::Path::new("\\\\server\\share\\song.wav")))), Err("no such file"));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where a link (or a drive letter given to a share) really leads is played only on
+    /// one of this PC's drives. (Told from the path alone: nothing is asked of Windows.)
+    #[cfg(windows)]
+    #[test]
+    fn a_file_on_another_computer_is_not_played_through_a_link() {
+        use super::own_drive;
+        use std::path::Path;
+        for own in [r"C:\Music\song.wav", r"\\?\C:\Music\song.wav", r"\\?\d:\song.wav"] {
+            assert!(own_drive(Path::new(own)), "{own}");
+        }
+        for away in [r"\\?\UNC\server\share\song.wav", r"\\server\share\song.wav", r"\\.\C:\song.wav", r"\\.\pipe\song.wav", r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\song.wav", r"\Music\song.wav", r"Music\song.wav", ""] {
+            assert!(!own_drive(Path::new(away)), "{away}");
+        }
     }
 
     /// Every state line says the feed plays files.
