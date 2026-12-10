@@ -1707,8 +1707,9 @@ impl App {
                     use crate::cards::CardAction as Do;
                     let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned), bare: crate::radio_bare(kind, c, demo, no_spotify) };
                     // (An artist, channel or profile followed here and not on Spotify
-                    // is no longer followed: its line says that, not what hiding does.)
-                    let here_only = kind == Kind::Artist && crate::library::follows(&c.id) && !spotify_follows.iter().any(|a| a.id == c.id);
+                    // is no longer followed: its line says that, not what hiding does.
+                    // By any of their accounts: see `followed_here_only`.)
+                    let here_only = kind == Kind::Artist && followed_here_only(crate::library::follows(&c.id), &crate::kinship::pages_of(&c.id), spotify_follows);
                     for a in crate::cards::menu_here(kind, &place, here_only) {
                         if !crate::cards::item(ui, a).clicked() {
                             continue;
@@ -9825,6 +9826,34 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
     }
     act
+}
+
+/// Whether a row of the library's artists is one followed in noobify only: followed
+/// here, and none of the artist's accounts (`pages`, the row's own among them: see
+/// `kinship::pages_of`) is one Spotify lists. An artist of several accounts is one
+/// row, and taking it out stops every follow of theirs: with a Spotify account among
+/// them that one is hidden, so the row has Spotify's wording, whichever account's
+/// card it shows.
+fn followed_here_only(follows_here: bool, pages: &[String], spotify: &[Card]) -> bool {
+    follows_here && !crate::kinship::followed(pages, spotify)
+}
+
+#[cfg(test)]
+#[test]
+fn an_artist_with_an_account_spotify_lists_is_not_followed_here_only() {
+    let card = |id: &str| Card { id: id.into(), ..Default::default() };
+    let spotify = [card("3TVXtAsR1Inumwj472S9r4")];
+    let channel = "https://www.youtube.com/@drake".to_owned();
+    // A channel followed here, nobody Spotify lists: here only.
+    assert!(followed_here_only(true, std::slice::from_ref(&channel), &spotify));
+    // The same row once the channel is known as an account of an artist Spotify
+    // lists: not here only (it had the local wording, by the row's own id alone).
+    assert!(!followed_here_only(true, &[channel.clone(), "3TVXtAsR1Inumwj472S9r4".to_owned()], &spotify));
+    // Spotify's own, and one not followed here at all.
+    assert!(!followed_here_only(true, &["3TVXtAsR1Inumwj472S9r4".to_owned()], &spotify));
+    assert!(!followed_here_only(false, std::slice::from_ref(&channel), &spotify));
+    // (An artist's accounts always include the one asked by.)
+    assert!(crate::kinship::pages_of(&channel).contains(&channel));
 }
 
 /// What a library tab says when pointed at: how many it lists, "1 playlist" for one

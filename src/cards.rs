@@ -217,7 +217,7 @@ mod tests {
         }
         let views = include_str!("views.rs");
         let code = &views[..views.find("#[cfg(test)]").unwrap()];
-        assert!(code.contains("let here_only = kind == Kind::Artist && crate::library::follows(&c.id) && !spotify_follows.iter().any(|a| a.id == c.id);"));
+        assert!(code.contains("let here_only = kind == Kind::Artist && followed_here_only(crate::library::follows(&c.id), &crate::kinship::pages_of(&c.id), spotify_follows);"));
         assert!(code.contains("for a in crate::cards::menu_here(kind, &place, here_only) {"));
     }
 
