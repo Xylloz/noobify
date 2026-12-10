@@ -3024,7 +3024,9 @@ impl App {
                             crate::entity_menu::context(&resp, |ui| {
                                 entity_menu(ui, &spot, EntityRef::Card(kind, c), liked, &self.playlists, &mut act);
                                 use crate::songs::{SongAction::NotInterested, item_for};
-                                if pass && !c.sub.is_empty() {
+                                // (Not of a song that is liked: nothing of it is turned
+                                // down, as its own menu has it. See `quick_allowed`.)
+                                if pass && !c.sub.is_empty() && crate::entity_menu::quick_allowed(NotInterested, liked, crate::local::is_local(&t.uri)) {
                                     ui.separator();
                                     if item_for(ui, NotInterested, &format!("Not interested in {}", c.sub), "Stops suggesting anything from them").clicked() {
                                         act = Some(Act::Pass(vec![(1, c.sub.clone(), c.sub.clone())]));
@@ -9289,6 +9291,20 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
+}
+
+/// A song's card on Home that is liked has nothing to turn down: not the song (its own
+/// menu, see `songs::menu`), and not whoever it is by either.
+#[cfg(test)]
+#[test]
+fn a_liked_song_s_card_does_not_offer_to_turn_its_artist_down() {
+    use crate::songs::SongAction::NotInterested;
+    assert!(crate::entity_menu::quick_allowed(NotInterested, false, false));
+    assert!(!crate::entity_menu::quick_allowed(NotInterested, true, false) && !crate::entity_menu::quick_allowed(NotInterested, false, true));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    let line = code.find("if item_for(ui, NotInterested, &format!(\"Not interested in {}\", c.sub), \"Stops suggesting anything from them\").clicked() {").unwrap();
+    assert!(code[..line].ends_with("if pass && !c.sub.is_empty() && crate::entity_menu::quick_allowed(NotInterested, liked, crate::local::is_local(&t.uri)) {\n                                    ui.separator();\n                                    "));
 }
 
 /// An artist's page that fell back to this PC's songs (offline, their own could not
