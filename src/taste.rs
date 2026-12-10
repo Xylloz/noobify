@@ -245,7 +245,7 @@ fn track_display(t: &Track) -> String {
     }
 }
 
-fn crate_of(t: &Track) -> Option<&'static crate::dig::Crate> {
+pub(crate) fn crate_of(t: &Track) -> Option<&'static crate::dig::Crate> {
     t.album.split(" · ").next().and_then(crate::dig::by_name)
 }
 

@@ -1180,6 +1180,19 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
     gems_at(cr, max, 0, u64::MAX, false)
 }
 
+/// A crate's songs for its own page and its card's play button, each named for its
+/// crate as the Dig names them (see `from_crates`): what is learned from a song played
+/// or skipped there is learned of its crate too (`taste::crate_of`), and its album
+/// column says where it was dug from.
+pub fn crate_songs(cr: &Crate, max: usize) -> Vec<Track> {
+    gems(cr, max).into_iter().map(|t| of_crate(cr, t)).collect()
+}
+
+/// A song as one dug from this crate: its album names the crate and its place.
+fn of_crate(cr: &Crate, t: Track) -> Track {
+    Track { album: format!("{} · {}", cr.name, cr.place), ..t }
+}
+
 /// The same from another corner of the crate: `turn` is added to the day wherever the
 /// day decides what is looked at and in which order, so each turn gives other songs;
 /// and nothing with more than `most_plays` plays is taken. `digging`: for the Dig
@@ -1773,7 +1786,7 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
         for cr in &drawn {
             let tx = tx.clone();
             s.spawn(move || {
-                let songs = gems_at(cr, 6, chance() % 365, most, true).into_iter().map(|t| Track { album: format!("{} · {}", cr.name, cr.place), ..t }).collect::<Vec<_>>();
+                let songs = gems_at(cr, 6, chance() % 365, most, true).into_iter().map(|t| of_crate(cr, t)).collect::<Vec<_>>();
                 let _ = tx.send(songs);
             });
         }
@@ -2432,6 +2445,22 @@ pub(crate) mod counts {
             // A page of crates' covers: one search each, then none (found, or missed).
             assert_eq!(total(&crates), 24, "{crates:?}");
             assert_eq!(total(&crates_again), 0, "{crates_again:?}");
+        });
+    }
+
+    /// A crate's own page and its card's play button hand over songs that carry their
+    /// crate, as the Dig's do: taste learns the crate from them, and the album column
+    /// names it.
+    #[test]
+    fn a_crate_s_own_songs_carry_their_crate() {
+        with_fixtures(|| {
+            let cr = by_name("Afrobeat").unwrap();
+            let (_, songs) = counted(new_run(), "crates", || crate_songs(cr, 40));
+            assert!(!songs.is_empty());
+            for t in &songs {
+                assert_eq!(t.album, "Afrobeat · Nigeria, 1970s", "{}", t.name);
+                assert_eq!(crate::taste::crate_of(t).map(|c| c.name), Some("Afrobeat"));
+            }
         });
     }
 
