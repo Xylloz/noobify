@@ -14079,6 +14079,11 @@ mod playlist_header_tests {
         let edit = &main_src[main_src.find("            Edit::Order(id, order, name) => {").unwrap()..main_src.find("            Edit::Cover(id, pick) => {").unwrap()];
         assert!(edit.contains("library::reorder(&id, &order)") && edit.contains("library::put_in_order(&mut page.tracks, &order);") && edit.contains("undo = Some(Undo::Order(id, before));"));
         assert!(main_src.contains("Undo::Order(id, before) => drop(library::reorder(&id, &before)),"));
+        // A drag never outlives its page: gone to another playlist made here with the
+        // button still down, the row held was the first page's, not a place in this one.
+        let go = &main_src[main_src.find("    fn go(&mut self, ctx: &egui::Context, nav: Nav) {").unwrap()..];
+        let go = &go[..go.find("        // Pages that need no network.").unwrap()];
+        assert!(go.contains("self.list_drag = None;"));
     }
 
     /// "Save to library" waits for all of a page's songs (clicked mid-load it saved

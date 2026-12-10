@@ -4032,6 +4032,8 @@ impl App {
         self.page_error = None;
         self.page_offline = !net::up();
         self.filter.clear();
+        // (A song being dragged was the page left's: its row is no place in this one.)
+        self.list_drag = None;
         self.chips_open = false;
         self.loading = false;
         // (A batch still on its way was the page left's: see `grew`.)
