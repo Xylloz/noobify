@@ -2101,9 +2101,15 @@ fn system_font(fonts: &'static [(&'static str, &'static str)], has: impl Fn(&str
 pub fn install_fonts(ctx: &egui::Context) {
     // `--font N` on the command line overrides the setting, for trying one out.
     let choice = crate::args::all().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
+    MONO_TEXT.store(matches!(choice, 1 | 2), Ordering::Relaxed);
+    ctx.set_fonts(fonts_for(choice));
+}
+
+/// The fonts of the text font saved as `choice` (the Font row's chips, in order), as
+/// this PC has them.
+pub(crate) fn fonts_for(choice: u8) -> FontDefinitions {
     // The regular and heavier files of the text font. JetBrains Mono is the icon
     // font itself, so it needs no file of its own.
-    MONO_TEXT.store(matches!(choice, 1 | 2), Ordering::Relaxed);
     const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
     let dirs = font_dirs(crate::config::home_dir());
     let find = |file: &str| mapped(&dirs, file);
@@ -2145,7 +2151,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     fonts.families.insert(FontFamily::Proportional, text);
     fonts.families.insert(bold(), heavy);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 pub struct Icons {

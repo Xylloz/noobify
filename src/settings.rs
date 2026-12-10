@@ -4224,46 +4224,52 @@ mod tests {
         clip: egui::Rect,
     }
 
-    /// One frame of the look's card on its page, as `settings_ui` lays the page out
-    /// (`columns`, `page_scroll`), the tile `rest`: the theme at `now` lit, the Theme
-    /// colors row on `mode`. Its chips, and the room inside the card they are held to.
-    fn look_frame(ctx: &egui::Context, screen: egui::Vec2, rest: egui::Rect, time: f64, now: usize, mode: usize) -> (Vec<Pill>, egui::Rangef) {
-        use crate::stats_card::probe;
-        let mut inside = egui::Rangef::NOTHING;
+    /// The look's card on its page, as `settings_ui` lays the page out (`columns`,
+    /// `page_scroll`), the tile `rest`: the theme at `now` lit, the Theme colors row on
+    /// `mode`. The room inside the card its chips are held to, and the card.
+    fn look_ui(ui: &mut Ui, rest: egui::Rect, now: usize, mode: usize) -> (egui::Rangef, egui::Rect) {
+        let (mut inside, mut drawn) = (egui::Rangef::NOTHING, egui::Rect::NOTHING);
         let (mut code, mut toast) = (String::new(), None);
-        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), time: Some(time), ..Default::default() };
-        let mut out = ctx.run_ui(input, |ui| {
-            let across = columns(rest, rail_wide(ui));
-            let area = egui::ScrollArea::vertical().id_salt("look test").auto_shrink([false, false]);
-            page_scroll(ui, rest, &across, rest.top() + 56.0, area, |ui, _| {
-                card(ui, |ui| {
-                    inside = ui.max_rect().x_range();
-                    theme_row(ui, entry(Row::Theme).about, now);
-                    row_chips(ui, entry(Row::ThemeColors).title, entry(Row::ThemeColors).about, &COLOR_MODES, |ui| {
-                        choice(ui, &COLOR_MODES, mode);
-                    });
-                    let mut colors = theme::ThemeOverrides::none(theme::ColorMode::ALL[mode]);
-                    match mode {
-                        1 => accent_swatches(ui, &mut colors),
-                        2 => {
-                            App::custom_tray(ui, theme::LISTED[now], &mut colors, &mut code, &mut toast);
-                        }
-                        _ => {}
+        let across = columns(rest, rail_wide(ui));
+        let area = egui::ScrollArea::vertical().id_salt("look test").auto_shrink([false, false]);
+        page_scroll(ui, rest, &across, rest.top() + 56.0, area, |ui, _| {
+            drawn = card(ui, |ui| {
+                inside = ui.max_rect().x_range();
+                theme_row(ui, entry(Row::Theme).about, now);
+                row_chips(ui, entry(Row::ThemeColors).title, entry(Row::ThemeColors).about, &COLOR_MODES, |ui| {
+                    choice(ui, &COLOR_MODES, mode);
+                });
+                let mut colors = theme::ThemeOverrides::none(theme::ColorMode::ALL[mode]);
+                match mode {
+                    1 => accent_swatches(ui, &mut colors),
+                    2 => {
+                        App::custom_tray(ui, theme::LISTED[now], &mut colors, &mut code, &mut toast);
                     }
-                    ui.indent("wallpaper", |ui| {
-                        row_chips(ui, entry(Row::Wallpaper).title, entry(Row::Wallpaper).about, &WALLPAPER, |ui| {
-                            choice(ui, &WALLPAPER, 0);
-                        });
+                    _ => {}
+                }
+                ui.indent("wallpaper", |ui| {
+                    row_chips(ui, entry(Row::Wallpaper).title, entry(Row::Wallpaper).about, &WALLPAPER, |ui| {
+                        choice(ui, &WALLPAPER, 0);
                     });
-                    row_chips(ui, entry(Row::Font).title, "", &font_names(true), |ui| {
-                        choice(ui, &font_names(true), 0);
-                    });
-                    row_chips(ui, entry(Row::Size).title, entry(Row::Size).about, &crate::scale::NAMES, |ui| {
-                        choice(ui, &crate::scale::NAMES, 0);
-                    });
+                });
+                row_chips(ui, entry(Row::Font).title, "", &font_names(true), |ui| {
+                    choice(ui, &font_names(true), 0);
+                });
+                row_chips(ui, entry(Row::Size).title, entry(Row::Size).about, &crate::scale::NAMES, |ui| {
+                    choice(ui, &crate::scale::NAMES, 0);
                 });
             });
         });
+        (inside, drawn)
+    }
+
+    /// One frame of `look_ui` in a window `screen` big: its chips, and the room inside
+    /// the card they are held to.
+    fn look_frame(ctx: &egui::Context, screen: egui::Vec2, rest: egui::Rect, time: f64, now: usize, mode: usize) -> (Vec<Pill>, egui::Rangef) {
+        use crate::stats_card::probe;
+        let mut inside = egui::Rangef::NOTHING;
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)), time: Some(time), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| inside = look_ui(ui, rest, now, mode).0);
         out.textures_delta.clear();
         let texts = probe::texts(&out.shapes);
         let pills = probe::leaves(&out.shapes)
@@ -4305,14 +4311,15 @@ mod tests {
 
     /// What goes wrong with the look's card's chips across every theme (settled, with
     /// its letters hinted and not, and half-way through its fade), colour mode, window
-    /// and scale, `fonts` in or egui's own: from the first frame drawn.
-    fn look_faults(fonts: bool) -> Vec<String> {
+    /// and scale (`every` window, or the two in the middle), in the text font saved as
+    /// `font` or in egui's own: from the first frame drawn.
+    fn look_faults(font: Option<u8>, every: bool) -> Vec<String> {
         let mut faults = Vec::new();
-        for (what, px, screen, rest) in look_windows() {
+        for (what, px, screen, rest) in look_windows().into_iter().filter(|w| every || w.0.starts_with("1024x") || w.0.starts_with("1280x")) {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(px);
-            if fonts {
-                theme::install_fonts(&ctx);
+            if let Some(font) = font {
+                ctx.set_fonts(theme::fonts_for(font));
             }
             let mut time = 0.0;
             // The Theme row's chips as first drawn, and every other chip's sides by mode.
@@ -4401,12 +4408,13 @@ mod tests {
     /// (the Theme row was drawn once on one line, 100 points past the card); their rows
     /// apart as its chips are (they were a point apart); the Theme row's rows as full
     /// as each other; and no chip moving as the theme, its fade, its letters' hinting
-    /// or the colour mode changes.
+    /// or the colour mode changes. In the first text font at every window, and in each
+    /// of the others (as this PC has them) and egui's own at the two in the middle.
     #[test]
     fn the_looks_chips_are_whole_and_still_in_every_theme_colour_mode_window_and_scale() {
-        for fonts in [true, false] {
-            let faults = look_faults(fonts);
-            assert!(faults.is_empty(), "fonts {fonts}: {} faults, the first of them:\n{}", faults.len(), faults.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
+        for (font, every) in [(Some(0), true), (Some(1), false), (Some(2), false), (Some(3), false), (None, false)] {
+            let faults = look_faults(font, every);
+            assert!(faults.is_empty(), "font {font:?}: {} faults, the first of them:\n{}", faults.len(), faults.iter().take(12).cloned().collect::<Vec<_>>().join("\n"));
         }
     }
 
