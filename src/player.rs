@@ -2289,6 +2289,7 @@ impl PlayerHandle {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            crossfade_failed: None,
             started: None,
             entered: None,
             party_arm: None,
@@ -3089,6 +3090,10 @@ struct Engine {
     xf_gen: u64,
     /// The load that starts the song blending in, and how it blends (see `load_at`).
     crossfade_go: Option<(u64, crate::output::TransitionSpec)>,
+    /// The next song couldn't be got ready to blend in (its file damaged, empty or cut
+    /// short): the song, where it plays from and where it was to start. It isn't got
+    /// ready again for that (see `stage_failed`) while the song playing plays.
+    crossfade_failed: Option<(String, String, u32)>,
     /// The load that started the song now playing elsewhere (`yt`), and the song: what
     /// it says (its end), and a blend out of it, move the queue on only while the queue
     /// is still where that load left it (see `moved_on`).
@@ -4020,6 +4025,7 @@ impl Engine {
     async fn load_at(&mut self, start_ms: u32) {
         started_now();
         self.yt = None;
+        self.crossfade_failed = None;
         self.staged = None;
         self.spotify_loaded = None;
         let n = self.loads.load(Ordering::SeqCst);
@@ -4489,6 +4495,11 @@ impl Engine {
         let entry = self.entered.as_ref().filter(|(uri, _)| *uri == cur.uri).map(|(_, ms)| *ms);
         let plan = plan.and_then(|plan| after_entry(plan, entry, len));
         let (Some(source), Some(plan)) = (source, plan) else { return again(self) };
+        let key = youtube::key_of(&source);
+        // (Couldn't be got ready for this once: no blend, and the next starts as usual.)
+        if self.stage_failed(&next.uri, &key, plan.in_ms) {
+            return again(self);
+        }
         let due = plan.due_ms;
         // Hosting a party, the room is told how, and when (see `along::share_at`).
         if hosting {
@@ -4499,7 +4510,6 @@ impl Engine {
         if pos < prime {
             return self.crossfade_after(prime - pos);
         }
-        let key = youtube::key_of(&source);
         if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == next.uri && st.key == key && st.at == plan.in_ms) {
             self.yt_count += 1;
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
@@ -4678,6 +4688,14 @@ impl Engine {
         set_preview(run.stage, &run.key.clone(), None);
         self.preview_after(next.1);
         (self.notify)();
+    }
+
+    /// Whether the song `uri`, played from `key` and to come in `at` ms in, couldn't be
+    /// got ready to blend in while the song playing has played (see `crossfade_failed`):
+    /// then it isn't tried again. Looked at again each tick as the blend nears, a file
+    /// that can't be read had a decoder started for it every 100 ms, each to fail.
+    fn stage_failed(&self, uri: &str, key: &str, at: u32) -> bool {
+        self.crossfade_failed.as_ref().is_some_and(|(u, k, a)| u == uri && k == key && *a == at)
     }
 
     /// Begins the blend into the next song (got ready: `crossfade_staged`) as `spec`
@@ -5023,7 +5041,8 @@ impl Engine {
                 youtube::Event::Paused(_) => st.ready = true,
                 youtube::Event::Failed(e) => {
                     crate::trace(&format!("audio: the next song couldn't be got ready to blend in ({e}): it starts as usual"));
-                    self.crossfade_staged = None;
+                    // (And isn't got ready again: see `stage_failed`.)
+                    self.crossfade_failed = self.crossfade_staged.take().map(|st| (st.uri, st.key, st.at));
                 }
                 _ => {}
             }
@@ -7495,6 +7514,55 @@ mod tests {
         assert_eq!(engine.entered, None);
     }
 
+    /// A next song that can't be got ready to blend in (a damaged, empty or cut-off
+    /// file) is tried once for its seam: its failure is kept, however often the blend
+    /// is looked at again as it nears, until the song playing is over. Another song
+    /// next, another source of it or another place to start it is a seam of its own.
+    #[test]
+    fn corrupt_next_track_stages_at_most_once_per_seam() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, _lanes, state) = test_engine();
+        state.locked().queue.clear();
+        state.locked().index = None;
+        // The look-ahead as `crossfade_check` makes it, every 100 ms for 2.5 s: got ready
+        // where it isn't yet and hasn't failed, each try failing at once.
+        let mut tries = 0;
+        let mut look = |engine: &mut Engine, uri: &str, key: &str, at: u32| {
+            if engine.stage_failed(uri, key, at) {
+                return;
+            }
+            if !engine.crossfade_staged.as_ref().is_some_and(|st| st.uri == uri && st.key == key && st.at == at) {
+                engine.yt_count += 1;
+                tries += 1;
+                engine.crossfade_staged = Some(CrossfadeStaged { number: engine.yt_count, playback: youtube::Playback::idle_for_tests(), uri: uri.into(), key: key.into(), at, ready: false });
+            }
+            let number = engine.crossfade_staged.as_ref().unwrap().number;
+            engine.youtube_event(number, youtube::Event::Failed("the sound to switch to couldn't be read".into()));
+        };
+        for _ in 0..25 {
+            look(&mut engine, "B", "k", 0);
+        }
+        assert!(engine.crossfade_staged.is_none() && engine.stage_failed("B", "k", 0));
+        // Another next song, another source of the same, another start: each its own.
+        assert!(!engine.stage_failed("C", "k", 0) && !engine.stage_failed("B", "other", 0) && !engine.stage_failed("B", "k", 5_000));
+        for _ in 0..25 {
+            look(&mut engine, "B", "k", 5_000);
+        }
+        // The song playing over (any load): tried afresh for the song after it.
+        rt.block_on(engine.load_at(0));
+        assert!(!engine.stage_failed("B", "k", 5_000));
+        for _ in 0..25 {
+            look(&mut engine, "B", "k", 5_000);
+        }
+        assert_eq!(tries, 3, "got ready again and again for a seam that failed");
+        // (One that says it is ready, then anything else, is not a failure.)
+        engine.crossfade_failed = None;
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 99, playback: youtube::Playback::idle_for_tests(), uri: "D".into(), key: "k".into(), at: 0, ready: false });
+        engine.youtube_event(99, youtube::Event::Paused(0));
+        assert!(engine.crossfade_staged.as_ref().is_some_and(|st| st.ready) && !engine.stage_failed("D", "k", 0));
+    }
+
     /// The listener starts another song (or changes what is next) just as the song
     /// playing ends or its blend begins: the queue is moved on once, by them, not again
     /// by the end of the song before (said before their load was come to) nor by its
@@ -7702,6 +7770,7 @@ mod tests {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            crossfade_failed: None,
             started: None,
             entered: None,
             party_arm: None,
