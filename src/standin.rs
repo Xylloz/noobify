@@ -28,7 +28,7 @@ impl StandIn {
     pub fn from(&self) -> &'static str {
         match self {
             StandIn::SoundCloud(_) => "SoundCloud",
-            StandIn::Local(_) => "this PC",
+            StandIn::Local(_) => crate::os::this_pc!(),
         }
     }
 
@@ -247,8 +247,8 @@ fn start() {
                 loop {
                     // (Offline, only this PC's files are looked through: what the others
                     // would have said is asked once back, see `back_online`.)
-                    let online: &[Service] = &[("SoundCloud", &soundcloud), ("this PC", &local)];
-                    let offline: &[Service] = &[("this PC", &local)];
+                    let online: &[Service] = &[("SoundCloud", &soundcloud), (crate::os::this_pc!(), &local)];
+                    let offline: &[Service] = &[(crate::os::this_pc!(), &local)];
                     if !looked_for() || !PLANNER.step(if crate::net::up() { online } else { offline }) {
                         PLANNER.wait();
                     }
