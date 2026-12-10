@@ -6170,7 +6170,9 @@ impl App {
                     if let Some(act) = song_pick.take() {
                         self.song_act(&ui.ctx().clone(), act);
                     }
-                    if actions < 2.0 {
+                    // (None for a file of the listener's own: it is one already, and its
+                    // menu has no Download either. It failed after the Save dialog.)
+                    if actions < 2.0 || !exports_as_file(&t.uri) {
                         return;
                     }
                     // And out of noobify altogether, as a file.
@@ -8562,6 +8564,34 @@ fn chip_enabled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Resp
     let resp = ui.add_enabled(enabled, egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend));
     ui.spacing_mut().button_padding = padding;
     resp
+}
+
+/// Whether the player bar offers "Download this song as a file" for the song `uri`:
+/// not for a file of the listener's own (as a song's menu leaves Download out: see
+/// `songs::menu`).
+fn exports_as_file(uri: &str) -> bool {
+    !crate::local::is_local(uri)
+}
+
+/// The bar's download button is there for what a song's menu offers Download for,
+/// and for nothing else: on one of the listener's own files it opened the Save
+/// dialog, then failed.
+#[cfg(test)]
+#[test]
+fn the_bars_download_button_is_not_shown_for_a_local_file() {
+    use crate::songs::{Entry, Song, SongAction};
+    let local = Track { uri: "local:00000000000000aa".into(), ..Default::default() };
+    let streamed = Track { uri: "spotify:track:x".into(), ..Default::default() };
+    assert!(crate::local::is_local(&local.uri));
+    for t in [&local, &streamed] {
+        let in_menu = crate::songs::menu(&Song::of(t, false), &Place::default()).iter().any(|e| matches!(e, Entry::Do(SongAction::Download)));
+        assert_eq!(exports_as_file(&t.uri), in_menu, "{}", t.uri);
+    }
+    assert!(!exports_as_file(&local.uri) && exports_as_file(&streamed.uri));
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    let button = code.find("let save = ctl(ui, \"\\u{f019}\", 14.0, theme::quiet(0.6), \"Download this song as a file\");").unwrap();
+    assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
 }
 
 /// A chip for what has to be asked of the internet (an artist's radio): offline (see
