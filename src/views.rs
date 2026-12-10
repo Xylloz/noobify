@@ -3026,8 +3026,10 @@ impl App {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
                     for &(kind, c) in cards {
                         let (mut clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
-                        if storefront && shelf_in_view.is_none() && ui.is_rect_visible(resp.rect) {
-                            shelf_in_view = Some(cards.iter().take(crate::dig::PREFILL_A_SHELF).filter_map(|(_, c)| c.id.strip_prefix("crate:").map(str::to_owned)).collect());
+                        // (A crate's card only: any other card in view first would say the
+                        // shelf in view has no crates, and none would be looked up.)
+                        if storefront && shelf_in_view.is_none() && c.id.starts_with("crate:") && ui.is_rect_visible(resp.rect) {
+                            shelf_in_view = Some(shelf_front(cards));
                         }
                         if crates_page && c.art.is_none() && near(ui, resp.rect.top()) {
                             if let Some(name) = c.id.strip_prefix("crate:") {
@@ -8255,6 +8257,33 @@ fn crate_cover(ui: &Ui, rect: Rect, cr: &crate::dig::Crate, radius: f32) {
         }
     }
     sleeve(ui, rect, cr, radius);
+}
+
+/// The crates at the front of a shelf, by name, as shown: its first cards' (see
+/// `dig::PREFILL_A_SHELF`), whichever of them are crates.
+fn shelf_front(cards: &[(Kind, &Card)]) -> Vec<String> {
+    cards.iter().take(crate::dig::PREFILL_A_SHELF).filter_map(|(_, c)| c.id.strip_prefix("crate:").map(str::to_owned)).collect()
+}
+
+/// The shelf in view on Your crates is a shelf of crates: a card that is no crate's
+/// never stands for it (one above the crates' shelves would have named an empty shelf,
+/// and no cover would be looked up ahead for the crates under it).
+#[cfg(test)]
+#[test]
+fn the_shelf_in_view_is_named_by_a_crates_card_only() {
+    let cards: Vec<Card> = crate::dig::CRATES.iter().take(12).map(|cr| crate::dig::card(cr, None)).collect();
+    let other = Card { id: "https://www.youtube.com/playlist?list=PLshelf".into(), name: "Not a crate".into(), ..Default::default() };
+    let shelf: Vec<(Kind, &Card)> = std::iter::once(&other).chain(&cards).map(|c| (Kind::YtList, c)).collect();
+    let front = shelf_front(&shelf);
+    assert_eq!(front, crate::dig::CRATES.iter().take(crate::dig::PREFILL_A_SHELF - 1).map(|c| c.name.to_owned()).collect::<Vec<_>>());
+    assert!(shelf_front(&[(Kind::YtList, &other)]).is_empty());
+    // (Read with its lines ended one way: a Windows checkout ends them "\r\n".)
+    let src = include_str!("views.rs").replace("\r\n", "\n");
+    let set: Vec<&str> = src.lines().filter(|l| l.contains(&format!("{} = Some(", "shelf_in_view"))).collect();
+    assert_eq!(set.len(), 1, "{set:?}");
+    let at = src.find(set[0]).unwrap();
+    let guard = src[..at].lines().last().unwrap();
+    assert!(guard.contains("c.id.starts_with(\"crate:\")") && guard.contains("shelf_in_view.is_none()"), "{guard}");
 }
 
 /// What is written on a sleeve of colour `fill`: the theme's text colour where it
