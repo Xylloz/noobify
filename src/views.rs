@@ -3191,7 +3191,11 @@ impl App {
         match act {
             Act::Enqueue(t, next) => {
                 if let Some(pl) = &self.player {
-                    self.toast = Some((std::time::Instant::now(), format!("{} · {}", if next { "Playing next" } else { "Added to queue" }, t.name)));
+                    // (None added, in a party that takes no more of theirs for now: the
+                    // party says so itself, see `along::ask`.)
+                    if let Some(how) = queued_words(next, crate::along::may_steer(), crate::along::room_to_add()) {
+                        self.toast = Some((std::time::Instant::now(), format!("{how} · {}", t.name)));
+                    }
                     pl.enqueue(t, next);
                 }
             }
@@ -3482,8 +3486,12 @@ impl App {
                 let words = if pl.replace(&track.uri, with.clone()) {
                     format!("Playing {} in its place", with.name)
                 } else {
+                    let how = queued_words(true, crate::along::may_steer(), crate::along::room_to_add());
                     pl.enqueue(with.clone(), true);
-                    format!("Playing next · {}", with.name)
+                    match how {
+                        Some(how) => format!("{how} · {}", with.name),
+                        None => return,
+                    }
                 };
                 self.toast = Some((std::time::Instant::now(), words));
             }
@@ -7231,8 +7239,13 @@ impl App {
             }
         });
         if add_all {
+            // (In a party that takes only so many of theirs for now, as many as it takes:
+            // see `along::room_to_add`; none, and the party says so itself.)
+            let n = crate::along::room_to_add().map_or(fresh.len(), |room| room.min(fresh.len()));
             player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
-            self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
+            if n > 0 {
+                self.toast = Some((std::time::Instant::now(), format!("Added {n} song{} to the queue", if n == 1 { "" } else { "s" })));
+            }
         }
         if let Some(act) = pick {
             self.song_act(&ui.ctx().clone(), act);
@@ -11563,6 +11576,14 @@ fn render_floating_toast(ctx: &egui::Context, anchor: egui::Pos2, max_w: f32, al
     (act, area.response.rect.height())
 }
 
+/// What the toast says of a song added to the queue (`next`: picked to play next), or
+/// nothing when it isn't added. In a listening party only its host steers (`steers`
+/// false) Play next is added at the end, as any song is (see `along::ask`), and each
+/// member adds only so many (`room`: how many more now, see `along::room_to_add`).
+fn queued_words(next: bool, steers: bool, room: Option<usize>) -> Option<&'static str> {
+    (room != Some(0)).then_some(if next && steers { "Playing next" } else { "Added to queue" })
+}
+
 /// What the repeat button and its key turn repeat to from `repeat`: off, all, this
 /// song, round again. Nothing for a guest of a listening party, whose host controls
 /// repeat: their own stays as it was, and works again once they leave.
@@ -13430,6 +13451,20 @@ mod fit_title_tests {
             assert_eq!(fit(title, *room), *shown, "{title:?} in {room}");
         }
     }
+}
+
+/// A song added to the queue is said as what became of it: Play next only where it does
+/// play next (in a party only its host steers it is added at the end), and nothing when
+/// the party takes no more of this listener's for now (it says so itself).
+#[cfg(test)]
+#[test]
+fn a_song_queued_in_a_party_is_said_as_what_became_of_it() {
+    assert_eq!(queued_words(true, true, None), Some("Playing next"));
+    assert_eq!(queued_words(false, true, None), Some("Added to queue"));
+    assert_eq!(queued_words(true, false, Some(3)), Some("Added to queue"));
+    assert_eq!(queued_words(false, false, Some(1)), Some("Added to queue"));
+    assert_eq!(queued_words(true, false, Some(0)), None);
+    assert_eq!(queued_words(false, false, Some(0)), None);
 }
 
 #[cfg(test)]

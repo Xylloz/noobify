@@ -3593,6 +3593,34 @@ fn may_add(lately: usize, waiting: usize) -> usize {
     MOST_ADDED_A_MINUTE.saturating_sub(lately).min(MOST_WAITING.saturating_sub(waiting))
 }
 
+/// When this listener added each song to the party's queue while only its host steers,
+/// over the last minute: what the host counts of them (see `ADDS`), kept here too, to
+/// say when a song wouldn't be added (see `room_to_add`).
+static MY_ADDS: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// What a listener is told when the host would add no more of their songs for now.
+const ADDED_MOST: &str = "You have added as many songs as you may for now. Try again in a minute";
+
+/// How many more songs this listener may add to the party's queue now, by what its
+/// host allows each member while only they steer (see `may_add`; the host has the last
+/// word, in `obey`). `None`: as many as they like (alone, everyone steers, or an older
+/// host).
+pub fn room_to_add() -> Option<usize> {
+    let f = following().filter(|f| f.ctl.load(Ordering::Relaxed))?;
+    let me = public_id(&f.by);
+    let waiting = room_queue().unwrap_or_default().iter().filter(|(_, by)| *by == me).count();
+    let now = Instant::now();
+    let mut adds = MY_ADDS.lock().unwrap();
+    // (A moment longer than the host counts them for: it heard of each a moment later.)
+    adds.retain(|at| now.duration_since(*at) < Duration::from_secs(62));
+    room_for(may_steer(), adds.len(), waiting)
+}
+
+/// See `room_to_add`: `steers`, whether this listener may steer the party.
+fn room_for(steers: bool, lately: usize, waiting: usize) -> Option<usize> {
+    (!steers).then(|| may_add(lately, waiting))
+}
+
 /// The room being followed, while listening along.
 #[derive(Clone)]
 pub struct Follow {
@@ -3788,10 +3816,20 @@ pub fn ask(what: Ask) -> bool {
             json!({"do": "song", "track": song, "list": list})
         }
         Ask::Queue(tracks, next) => {
+            // No more of theirs for now, the host would say (see `obey`): said here,
+            // where the listener is, not left to go unanswered.
+            let room = room_to_add();
+            if room == Some(0) {
+                say(ADDED_MOST);
+                return true;
+            }
             // As many as fit in one message to the relay.
             let (tracks, _) = window(&tracks, MOST_ASKED);
             if tracks.is_empty() {
                 return true;
+            }
+            if let Some(room) = room {
+                MY_ADDS.lock().unwrap().extend(std::iter::repeat_n(Instant::now(), tracks.len().min(room)));
             }
             json!({"do": "queue", "tracks": tracks, "next": next})
         }
@@ -3839,6 +3877,7 @@ pub fn leave() {
         // (Nothing is asked of the party now: not whether to leave it.)
         *LEAVE_ASKED.lock().unwrap() = None;
         *LIST_REST.lock().unwrap() = None;
+        MY_ADDS.lock().unwrap().clear();
         FACES_FOR.fetch_add(1, Ordering::Relaxed);
         *FACES.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
@@ -5400,6 +5439,22 @@ mod tests {
         assert_eq!(adds_lately("flooder0001", now), 12);
         assert_eq!(may_add(adds_lately("flooder0001", now), 0), 0);
         assert_eq!(adds_lately("flooder0001", now + std::time::Duration::from_secs(61)), 0);
+    }
+
+    /// The listener's own noobify reckons the same, to say so when a song of theirs
+    /// wouldn't be added (the host says nothing of it): only while the host alone steers.
+    #[test]
+    fn a_listener_is_told_when_the_host_would_add_no_more_of_theirs() {
+        use super::*;
+        assert_eq!(room_for(true, MOST_ADDED_A_MINUTE, MOST_WAITING), None);
+        assert_eq!(room_for(false, 0, 0), Some(MOST_ADDED_A_MINUTE));
+        assert_eq!(room_for(false, MOST_ADDED_A_MINUTE, 0), Some(0));
+        assert_eq!(room_for(false, 0, MOST_WAITING), Some(0));
+        // (Outside a party, any number; and never unsaid: the ask says why.)
+        assert_eq!(room_to_add(), None);
+        let code = include_str!("along.rs");
+        let ask = &code[code.find("pub fn ask(what: Ask) -> bool").unwrap()..code.find("static FOLLOWING").unwrap()];
+        assert!(ask.contains("if room == Some(0) {\n                say(ADDED_MOST);\n                return true;"));
     }
 
     #[test]
