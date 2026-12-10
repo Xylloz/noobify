@@ -3830,8 +3830,19 @@ impl Engine {
                 // A jump lets go of the song fading out and of the one got ready to
                 // blend in: the look-ahead begins again from where it lands.
                 if let Cmd::Seek(_, ms) = &cmd {
+                    // (But for a blend with the room, armed and not begun: it is due by
+                    // the room's clock, wherever this song is put, and this jump is as
+                    // likely the room's own, placing the song here: see
+                    // `along::carry_out`. Kept, with the song got ready for it, and
+                    // looked at afresh; nothing else tells the player of it again.)
+                    let room = self.party_arm.take().filter(|_| crate::along::listening_along());
+                    let ready = room.as_ref().and_then(|_| self.crossfade_staged.take());
                     self.crossfade_cancel();
                     self.jumped_to = Some(*ms);
+                    if room.is_some() {
+                        (self.party_arm, self.crossfade_staged) = (room, ready);
+                        self.party_step(self.party_gen);
+                    }
                 }
                 // The song fading out under the next is paused and played on with it:
                 // still the one heard while the next hasn't taken the speakers over yet
@@ -10737,6 +10748,55 @@ mod mix_tests {
         let n = engine.loads.load(Ordering::SeqCst);
         rt.block_on(engine.command(Cmd::Seek(n, 1_000)));
         assert!(engine.party_arm.is_none());
+    }
+
+    /// Listening along, the song here is put where the room's is (a jump: on coming in,
+    /// or drifted too far), with a blend of the room's armed: the blend stays armed, with
+    /// the song got ready for it, and is looked at again; nothing would tell the player
+    /// of it a second time. One already past its moment is let go of there, as ever; and
+    /// not listening along, a jump lets go of everything, as ever.
+    #[test]
+    fn carry_out_seek_does_not_drop_armed_party_mix() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (from, to) = ("youtube:partyEEEEEE", "youtube:partyFFFFFF");
+        let playing = || {
+            let (mut engine, tx, lanes, state) = super::tests::test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = vec![Track { uri: from.into(), ..Default::default() }];
+                s.index = Some(0);
+                (s.playing, s.loading) = (true, false);
+            }
+            engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+            (engine, tx, lanes, state)
+        };
+        let staged = || Some(CrossfadeStaged { number: 3, playback: youtube::Playback::idle_for_tests(), uri: to.into(), key: "k".into(), at: 12_000, ready: true });
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        // The room's blend 20 s off, the next song got ready; the song is placed.
+        let (mut engine, _tx, _lanes, _state) = playing();
+        engine.party_arm = Some(party_go(from, to, crate::along::now_ms() + 20_000));
+        engine.crossfade_staged = staged();
+        let (n, look) = (engine.loads.load(Ordering::SeqCst), engine.party_gen);
+        rt.block_on(engine.command(Cmd::Seek(n, 150_000)));
+        assert!(engine.party_arm.is_some(), "placed with the room, its blend was let go of");
+        assert!(engine.crossfade_staged.as_ref().is_some_and(|st| st.uri == to), "the next song got ready for it was let go of");
+        assert!(engine.party_gen > look, "the look from before the jump still counts");
+        assert_eq!(engine.jumped_to, Some(150_000));
+        // Past its moment: let go of at the look after the jump.
+        let (mut engine, _tx, _lanes, _state) = playing();
+        engine.party_arm = Some(party_go(from, to, crate::along::now_ms() - 2_000));
+        engine.crossfade_staged = staged();
+        rt.block_on(engine.command(Cmd::Seek(n, 150_000)));
+        assert!(engine.party_arm.is_none() && engine.crossfade_staged.is_none());
+        // Not listening along (the room left since): everything is let go of.
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(false)));
+        let (mut engine, _tx, _lanes, _state) = playing();
+        engine.party_arm = Some(party_go(from, to, crate::along::now_ms() + 20_000));
+        engine.crossfade_staged = staged();
+        rt.block_on(engine.command(Cmd::Seek(n, 150_000)));
+        assert!(engine.party_arm.is_none() && engine.crossfade_staged.is_none());
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(None));
     }
 
     /// The room's next song couldn't be got ready here (a damaged file): the blend with
