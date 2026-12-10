@@ -2154,7 +2154,11 @@ impl App {
                     // (What plays, keeps or shares its songs needs some: an empty
                     // playlist has the rest, its menu and the check for changes.)
                     let has_songs = !self.page.tracks.is_empty();
-                    if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading) {
+                    // (And what the page has of its own whatever it lists: an artist or a
+                    // channel to follow, with their radio and their menu, a list from a
+                    // link to keep, once it has loaded, and a pin.)
+                    let of_its_own = followable(self.nav.as_ref(), &self.page).is_some() || (self.page.keepable && !self.loading) || self.page_pin().is_some() || !self.page.kin.is_empty();
+                    if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading, of_its_own) {
                         ui.add_space(6.0);
                         // The buttons wrap onto a second row rather than run past the
                         // page's edge (which widened the page, and pushed the list's
@@ -7909,10 +7913,6 @@ fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
         || egui::Popup::is_any_open(ctx)
 }
 
-/// Whether Escape this frame is the queue drawer's to close it: it's open, nothing is
-/// over it, and no text box wants the key.
-fn drawer_takes_escape(open: bool, f: OverlayFlags, ctx: &egui::Context) -> bool {
-    open && !overlay_is_open_above_drawer(f, ctx) && !ctx.egui_wants_keyboard_input()
 /// Whether a window is open over the app that keeps the keyboard to itself: a dialog
 /// or a sheet (see `keys::hold`). Not a menu, the queue's drawer, a floating card or
 /// the video filling the screen: Space still pauses under those, as it did.
@@ -7920,6 +7920,10 @@ fn shortcuts_held(f: OverlayFlags) -> bool {
     f.shortcuts || f.dialog || f.end_party_ask || f.local_edit || f.versions || f.news || f.feedback || f.save_to || f.download_ask || f.export_ask || f.download_fails || crate::party_log::showing().is_some()
 }
 
+/// Whether Escape this frame is the queue drawer's to close it: it's open, nothing is
+/// over it, and no text box wants the key.
+fn drawer_takes_escape(open: bool, f: OverlayFlags, ctx: &egui::Context) -> bool {
+    open && !overlay_is_open_above_drawer(f, ctx) && !ctx.egui_wants_keyboard_input()
 }
 
 /// For how long full screen video's controls stay after the pointer last moved (s).
@@ -8720,8 +8724,11 @@ fn chip_w(ui: &Ui, label: &str) -> f32 {
 /// and, empty, a playlist of the library's (its menu renames it, changes its cover,
 /// pins and deletes it) or a list Spotify is asked about (the check for changes).
 /// Without the row an emptied playlist could not be renamed or deleted from its page.
-fn actions_row_shows(songs: usize, library_playlist: bool, asks_spotify: bool) -> bool {
-    songs > 0 || library_playlist || asks_spotify
+/// And, empty, a page with buttons `of_its_own` that need no songs: an artist's or a
+/// channel's (Follow, Artist radio, its menu), a list from a link (Save to library),
+/// one pinned or to pin. An artist with no songs listed could not be followed.
+fn actions_row_shows(songs: usize, library_playlist: bool, asks_spotify: bool, of_its_own: bool) -> bool {
+    songs > 0 || library_playlist || asks_spotify || of_its_own
 }
 
 /// What the list is sorted by, in words with a caret ("Custom order"), or where
@@ -13970,13 +13977,6 @@ mod popups_part2_review_tests {
         assert!(matches!(crate::songs::sticky_menu().close_behavior, egui::PopupCloseBehavior::CloseOnClickOutside));
     }
 
-    /// Escape closes the queue drawer only when nothing is over it: not when a menu
-    /// opened from it was open (and Escape just closed it), nor under any dialog.
-    #[test]
-    fn escape_leaves_the_queue_drawer_open_under_a_menu_or_a_dialog() {
-        let ctx = egui::Context::default();
-        let none = OverlayFlags::default();
-        assert!(drawer_takes_escape(true, none, &ctx));
     /// Every dialog and sheet keeps the shortcuts from what is under it (`keys::hold`,
     /// said once a frame in `App::ui` and read by every `keys::pressed` and `keys::hit`);
     /// a menu, the video filling the screen and nothing at all don't.
@@ -14017,6 +14017,13 @@ mod popups_part2_review_tests {
         }
     }
 
+    /// Escape closes the queue drawer only when nothing is over it: not when a menu
+    /// opened from it was open (and Escape just closed it), nor under any dialog.
+    #[test]
+    fn escape_leaves_the_queue_drawer_open_under_a_menu_or_a_dialog() {
+        let ctx = egui::Context::default();
+        let none = OverlayFlags::default();
+        assert!(drawer_takes_escape(true, none, &ctx));
         assert!(!drawer_takes_escape(false, none, &ctx));
         let over: [(&str, OverlayFlags); 12] = [
             ("popup_was_open", OverlayFlags { popup_was_open: true, ..none }),
@@ -14374,14 +14381,22 @@ mod playlist_header_tests {
     #[test]
     fn an_empty_playlist_keeps_its_menu_and_its_check_for_changes() {
         // Any list with songs; a playlist of the library's or one Spotify is asked about, empty.
-        assert!(actions_row_shows(3, false, false));
-        assert!(actions_row_shows(0, true, false));
-        assert!(actions_row_shows(0, false, true));
-        // An album, a search or a playlist from a link with nothing in it: no row.
-        assert!(!actions_row_shows(0, false, false));
+        assert!(actions_row_shows(3, false, false, false));
+        assert!(actions_row_shows(0, true, false, false));
+        assert!(actions_row_shows(0, false, true, false));
+        // An album or a search with nothing in it: no row.
+        assert!(!actions_row_shows(0, false, false, false));
+        // An artist's or a channel's page with no songs listed still has Follow, Artist
+        // radio and its menu; a list from a link, Save to library; a pinned page, its pin.
+        assert!(actions_row_shows(0, false, false, true));
         let src = include_str!("views.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
-        assert!(code.contains("if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading) {"));
+        assert!(code.contains("if actions_row_shows(self.page.tracks.len(), self.page.playlist_id.is_some(), spotify_list && !self.loading, of_its_own) {"));
+        assert!(code.contains("let of_its_own = followable(self.nav.as_ref(), &self.page).is_some() || (self.page.keepable && !self.loading) || self.page_pin().is_some() || !self.page.kin.is_empty();"));
+        // (None of them asks for songs.)
+        for free in ["if let Some(own) = &followable {", "if let Some(source) = crate::kept_source(self.nav.as_ref()).filter(|_| self.page.keepable) {", "if list.is_some() || pin.is_some() || radio.is_some() || kin_menu {"] {
+            assert!(code.contains(free), "{free}");
+        }
         assert!(!code.contains("if !self.page.tracks.is_empty() {\n                        ui.add_space(6.0);\n                        ui.horizontal(|ui| {"), "the row is no longer only for a list with songs");
         assert!(code.contains("actions_row(ui, page_right, if has_songs { 38.0 } else { 28.0 }, |ui| {") && code.contains("list_tools(ui, list_tools_w(n, spotify_list, counted_w), |ui| {"));
         // What plays, keeps or shares the songs is there only with some.
