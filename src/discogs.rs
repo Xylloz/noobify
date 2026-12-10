@@ -512,7 +512,9 @@ fn looks(with_token: bool, rare: bool) -> usize {
 /// The next stretch of a dig through Discogs: one page of the search for what is
 /// wanted, a dozen or so of its releases by lot, and two songs by lot from each;
 /// none of `have`. With a token in Settings it is asked as that account.
-pub fn dig(have: &[String]) -> Vec<Track> {
+/// Its songs are handed over (`each`) as its releases are looked inside, a few at a
+/// time, and nothing more is asked once `alive` no longer holds (see `look_inside`).
+pub fn dig_each(have: &[String], alive: crate::dig::Alive, each: &mut dyn FnMut(Vec<Track>)) {
     // (The background's questions wait while this draw is under way: see `spare`.)
     struct Digging;
     impl Drop for Digging {
@@ -524,20 +526,22 @@ pub fn dig(have: &[String]) -> Vec<Track> {
     let _digging = Digging;
     let cfg = crate::config::load();
     let token = cfg.discogs_token.trim();
-    let drawn = draw(&cfg.discogs, token, have);
-    *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) = drawn.as_ref().err().cloned();
-    drawn.unwrap_or_default()
+    let drawn = draw(&cfg.discogs, token, have, alive, each);
+    *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) = drawn.err();
 }
 
-fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> {
+fn draw(w: &Wanted, token: &str, have: &[String], alive: crate::dig::Alive, each: &mut dyn FnMut(Vec<Track>)) -> Result<(), String> {
     use crate::dig::chance;
+    if !alive() {
+        return Ok(());
+    }
     let all = years(w.eras, this_year());
     let asked = query(w, (!all.is_empty()).then(|| all[(chance() % all.len().max(1) as u64) as usize]));
     // One search a draw. Only when a remembered page is no longer there (the
     // catalogue moved on) is the first asked for instead.
     let page = page_at(pages_known().get(&asked).copied().unwrap_or(0), chance());
     let mut found = search(&asked, page, token);
-    if page > 1 && !found.as_ref().is_ok_and(|f| !f.hits.is_empty()) {
+    if page > 1 && !found.as_ref().is_ok_and(|f| !f.hits.is_empty()) && alive() {
         found = search(&asked, 1, token);
     }
     let found = found?;
@@ -545,29 +549,156 @@ fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> 
     let under = RARITIES[(w.rarity as usize).min(RARITIES.len() - 1)].1;
     let rare = w.rarity > 0;
     let hits = chosen(found.hits, under, looks(!token.is_empty(), rare), chance());
-    // Each release with whether it names a video for one of its songs.
-    let looked: Vec<(bool, Vec<Track>)> = crate::pool::scope(|s| {
-        let inside = |hit: &Hit| {
-            let r = looked_up(hit.id, token)?;
-            let sure = sure(hit.id, &r);
-            Some((!sure.is_empty(), picked(tracks(hit.id, &r, Some(hit)), 2, chance(), &sure, rare)))
-        };
-        let jobs: Vec<_> = hits.iter().map(|hit| s.spawn(move || inside(hit))).collect();
-        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
-    });
-    let songs: Vec<Vec<Track>> = if rare { playable_first(looked, 5) } else { looked.into_iter().map(|(_, songs)| songs).collect() };
-    let songs: Vec<Vec<Track>> = songs.into_iter().take(15).collect();
+    look_inside(&hits, rare, have, alive, &|hit| looked_up(hit.id, token), each);
+    Ok(())
+}
+
+/// How many releases are looked inside at a time, their songs handed over before the
+/// next few are asked for.
+const LOOKS_AT_ONCE: usize = 3;
+/// How many releases at most a draw hands songs from.
+const RELEASES_A_DRAW: usize = 15;
+/// Among rare records, how many releases a draw hands over at least, those that name
+/// no video making up the number (see `playable_first`).
+const RARE_AT_LEAST: usize = 5;
+
+/// Looks inside `hits` (`inside`: one release, a question to Discogs each) and hands
+/// over two songs by lot from each, `LOOKS_AT_ONCE` releases at a time: the first
+/// songs show while the rest are still being asked for, where a draw gave nothing
+/// until all twelve to twenty-five releases had answered. Before each round `alive` is
+/// asked: a dig whose filters were changed, or whose page was left, asks Discogs
+/// nothing more, rather than spending the minute's questions on a draw nobody waits
+/// for. (No more is asked than before, and each question still waits its turn:
+/// `wait_turn`.)
+/// What can certainly be played comes first, whatever the rarity asked for: of a
+/// release, the songs it names a video for (`picked`); of each round, the releases
+/// that name one. Among rare records, where most releases have nothing on YouTube,
+/// those that name none are held back, and only as many are handed over at the end
+/// as it takes to have `RARE_AT_LEAST` in all (as `playable_first` has it).
+/// A video a release names for a song is noted (`seed_videos`), so playing the song
+/// asks neither Discogs for the release again nor YouTube for a match.
+/// None of `have`, nor what the listener turned down; each round as the listener's
+/// taste has it, those cooling off after a skip last.
+fn look_inside(hits: &[Hit], rare: bool, have: &[String], alive: crate::dig::Alive, inside: &(dyn Fn(&Hit) -> Option<Release> + Sync), each: &mut dyn FnMut(Vec<Track>)) {
+    use crate::dig::chance;
+    let mut given: Vec<String> = Vec::new();
+    let (mut releases, mut sure_releases) = (0usize, 0usize);
+    let mut held: Vec<Vec<Track>> = Vec::new();
     // The releases take turns, so two songs in a row are never from the same one.
-    let mut out: Vec<Track> = Vec::new();
-    for i in 0..2 {
-        for t in songs.iter().filter_map(|of| of.get(i)) {
-            if !have.contains(&t.uri) && !crate::dig::unwanted(t) && !out.iter().any(|o| o.uri == t.uri) {
-                out.push(t.clone());
+    let hand = |of: Vec<Vec<Track>>, given: &mut Vec<String>, each: &mut dyn FnMut(Vec<Track>)| {
+        let mut out: Vec<Track> = Vec::new();
+        for i in 0..2 {
+            for t in of.iter().filter_map(|songs| songs.get(i)) {
+                if !have.contains(&t.uri) && !crate::dig::unwanted(t) && !given.contains(&t.uri) && !out.iter().any(|o| o.uri == t.uri) {
+                    out.push(t.clone());
+                }
             }
         }
+        given.extend(out.iter().map(|t| t.uri.clone()));
+        if !out.is_empty() {
+            each(crate::dig::by_taste(out));
+        }
+    };
+    for some in hits.chunks(LOOKS_AT_ONCE) {
+        if !alive() || releases >= RELEASES_A_DRAW {
+            return;
+        }
+        // Each release with whether it names a video for one of its songs.
+        let looked: Vec<(bool, Vec<Track>)> = crate::pool::scope(|s| {
+            let look = |hit: &Hit| {
+                let r = inside(hit)?;
+                seed_videos(hit.id, &r);
+                let sure = sure(hit.id, &r);
+                Some((!sure.is_empty(), picked(tracks(hit.id, &r, Some(hit)), 2, chance(), &sure, true)))
+            };
+            let jobs: Vec<_> = some.iter().map(|hit| s.spawn(move || look(hit))).collect();
+            jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+        });
+        // (Left while they were asked for: nothing is handed to a page that is gone.)
+        if !alive() {
+            return;
+        }
+        let (with, without): (Vec<_>, Vec<_>) = looked.into_iter().partition(|(has, _)| *has);
+        let mut now: Vec<Vec<Track>> = with.into_iter().map(|(_, songs)| songs).collect();
+        sure_releases += now.len();
+        if rare {
+            held.extend(without.into_iter().map(|(_, songs)| songs));
+        } else {
+            now.extend(without.into_iter().map(|(_, songs)| songs));
+        }
+        now.truncate(RELEASES_A_DRAW - releases);
+        releases += now.len();
+        hand(now, &mut given, each);
     }
-    // As the listener's taste has them, those cooling off after a skip last.
-    Ok(crate::dig::by_taste(out))
+    if rare && alive() {
+        // (Those that named a video were handed over already: they only count here.)
+        let all = (0..sure_releases).map(|_| (true, None)).chain(held.into_iter().map(|songs| (false, Some(songs)))).collect();
+        let spare: Vec<Vec<Track>> = playable_first(all, RARE_AT_LEAST).into_iter().flatten().take(RELEASES_A_DRAW.saturating_sub(releases)).collect();
+        hand(spare, &mut given, each);
+    }
+}
+
+/// Where the videos Discogs' releases name for their songs are noted: by the song's
+/// place ("<release>-<n>", as `video` is asked), its YouTube id.
+fn seeds_file() -> std::path::PathBuf {
+    #[cfg(test)]
+    if crate::limits::tag().run != 0 {
+        return crate::config::dir().join(format!("discogs-videos-{}.json", crate::limits::tag().run));
+    }
+    crate::config::dir().join("discogs-videos.json")
+}
+
+/// The most videos noted: the oldest go first.
+const SEEDS_KEPT: usize = 4000;
+
+/// The videos noted, in the order they were: read once (and again when the file is
+/// another: a test's own).
+static SEEDS: std::sync::Mutex<Option<(std::path::PathBuf, Vec<(String, String)>)>> = std::sync::Mutex::new(None);
+
+fn seeds<R>(f: impl FnOnce(&mut Vec<(String, String)>) -> R) -> R {
+    let file = seeds_file();
+    let mut kept = SEEDS.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.as_ref().is_none_or(|(at, _)| *at != file) {
+        let read = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        *kept = Some((file, read));
+    }
+    f(&mut kept.as_mut().expect("read").1)
+}
+
+/// A release has been looked inside: the video it names for each of its songs is
+/// noted against that song, for good. Discogs was asked already (the release was
+/// looked inside for the dig) and YouTube isn't asked at all: the id is the one on the
+/// release's own page.
+/// Playing the song then finds its video here (`video`), where it found it in the
+/// release kept for a week and, after that week, asked Discogs for the release again
+/// while the listener waited for the song to start.
+/// It is still only where the match starts from (`youtube::ranked` asks `video`
+/// first): whether that video may be played, and what is checked of it, is decided
+/// where every other match's is.
+fn seed_videos(id: u64, r: &Release) {
+    let named: Vec<(String, String)> = r.songs.iter().enumerate().filter_map(|(n, s)| Some((format!("{id}-{n}"), s.video.clone()?))).collect();
+    if named.is_empty() {
+        return;
+    }
+    let json = seeds(|all| {
+        let before = all.clone();
+        for (place, video) in named {
+            all.retain(|(p, _)| *p != place);
+            all.push((place, video));
+        }
+        let from = all.len().saturating_sub(SEEDS_KEPT);
+        all.drain(..from);
+        (*all != before).then(|| serde_json::to_vec(all).ok()).flatten()
+    });
+    if let Some(json) = json {
+        let _ = crate::config::save(seeds_file(), json);
+    }
+}
+
+/// The video noted for the song at `place`, if its release named one when it was
+/// looked inside. Asks nobody.
+fn seeded(place: &str) -> Option<String> {
+    seeds(|all| all.iter().find(|(p, _)| p == place).map(|(_, video)| video.clone()))
 }
 
 /// The release and the place on it that a song's uri names.
@@ -587,6 +718,11 @@ pub fn release_of(uri: &str) -> Option<String> {
 /// its audio is filed.
 pub fn video(place: &str) -> Option<String> {
     let (id, n) = named(&format!("discogs:{place}"))?;
+    // (Noted when its release was looked inside for a dig: nobody is asked. See
+    // `seed_videos`.)
+    if let Some(noted) = seeded(&format!("{id}-{n}")) {
+        return Some(noted);
+    }
     looked_up(id, crate::config::load().discogs_token.trim())?.songs.get(n)?.video.clone()
 }
 
@@ -611,6 +747,145 @@ pub fn opened(uri: &str) -> Option<(String, String, Option<String>, Vec<Track>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn a_hit(id: u64) -> Hit {
+        Hit { id, title: format!("Lookin Artist {id} - Record {id}"), have: 10, art: None, art_big: None }
+    }
+
+    /// A release of three songs; with `video`, it names one for its last.
+    fn a_release(id: u64, video: bool) -> Release {
+        let song = |n: usize| Song { title: format!("Lookin Song {id} {n}"), artists: format!("Lookin Artist {id}"), secs: 200, video: (video && n == 2).then(|| format!("lk{id:05}v{n:03}")) };
+        Release { title: format!("Record {id}"), country: "Japan".into(), year: 1975, art: None, art_big: None, songs: (0..3).map(song).collect() }
+    }
+
+    /// One draw of `hits` looked inside, the releases in `videos` naming a video: the
+    /// songs as they were handed over, round by round, and how many releases Discogs
+    /// was asked for. `alive`: given how many were asked for and how many rounds were
+    /// handed over so far.
+    fn looked(run: u64, hits: std::ops::RangeInclusive<u64>, videos: &[u64], rare: bool, alive: impl Fn(usize, usize) -> bool + Sync) -> (Vec<Vec<String>>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (asked, handed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let hits: Vec<Hit> = hits.map(a_hit).collect();
+        let mut rounds: Vec<Vec<String>> = Vec::new();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            look_inside(
+                &hits,
+                rare,
+                &[],
+                &|| alive(asked.load(Relaxed), handed.load(Relaxed)),
+                &|hit| {
+                    asked.fetch_add(1, Relaxed);
+                    Some(a_release(hit.id, videos.contains(&hit.id)))
+                },
+                &mut |songs| {
+                    handed.fetch_add(1, Relaxed);
+                    rounds.push(songs.into_iter().map(|t| t.uri).collect());
+                },
+            );
+        });
+        (rounds, asked.load(Relaxed))
+    }
+
+    /// A draw hands its songs over as its releases are looked inside, three at a time,
+    /// where it gave nothing until every release had answered. What can certainly be
+    /// played comes first whatever the rarity: the release that names a video leads
+    /// its round, with the song it names it for.
+    #[test]
+    fn a_draw_s_songs_come_as_its_releases_are_looked_inside_playable_first() {
+        let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=7, &[2, 5], false, |_, _| true);
+        assert_eq!((rounds.len(), asked), (3, 7), "{rounds:?}");
+        assert_eq!(rounds.iter().map(Vec::len).collect::<Vec<_>>(), [6, 6, 2]);
+        // (Two songs of each release, the releases taking turns.)
+        assert_eq!(rounds[0][0], "discogs:2-2", "{rounds:?}");
+        assert_eq!(rounds[1][0], "discogs:5-2", "{rounds:?}");
+        let release = |uri: &String| named(uri).unwrap().0;
+        assert_eq!(rounds[0].iter().map(release).collect::<Vec<_>>(), [2, 1, 3, 2, 1, 3]);
+        assert_eq!(rounds[2].iter().map(release).collect::<Vec<_>>(), [7, 7]);
+        let all: Vec<&String> = rounds.iter().flatten().collect();
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "no song twice");
+        // No more than fifteen releases a draw, as before.
+        let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=25, &[], false, |_, _| true);
+        assert_eq!((rounds.iter().map(Vec::len).sum::<usize>(), asked), (RELEASES_A_DRAW * 2, RELEASES_A_DRAW));
+    }
+
+    /// A dig whose filters were changed, or whose page was left, asks Discogs nothing
+    /// more: not the next round's releases, and none at all when it was left before
+    /// the first. What was being asked for when it was left is handed to nobody.
+    #[test]
+    fn a_draw_no_longer_wanted_asks_discogs_nothing_more() {
+        // Left once the first round was handed over.
+        let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=12, &[1], false, |_, handed| handed == 0);
+        assert_eq!((rounds.len(), asked), (1, LOOKS_AT_ONCE), "{rounds:?}");
+        // Left before anything.
+        assert_eq!(looked(crate::dig::counts::new_run(), 1..=12, &[1], false, |_, _| false), (Vec::new(), 0));
+        // Left while the first round was being asked for.
+        assert_eq!(looked(crate::dig::counts::new_run(), 1..=12, &[1], false, |asked, _| asked == 0), (Vec::new(), LOOKS_AT_ONCE));
+        // The same of a dig among rare records, whose held-back releases come last.
+        let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=12, &[1], true, |_, handed| handed == 0);
+        assert_eq!((rounds.len(), asked), (1, LOOKS_AT_ONCE), "{rounds:?}");
+    }
+
+    /// Among rare records the releases that name a video come as they are found, and
+    /// those that name none only at the end, as many as it takes to have five in all.
+    #[test]
+    fn a_rare_draw_holds_back_what_names_no_video() {
+        let release = |uri: &String| named(uri).unwrap().0;
+        let (rounds, asked) = looked(crate::dig::counts::new_run(), 1..=9, &[4], true, |_, _| true);
+        assert_eq!(asked, 9);
+        assert_eq!(rounds.iter().map(|r| r.iter().map(release).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![4, 4], vec![1, 2, 3, 5, 1, 2, 3, 5]], "{rounds:?}");
+        assert_eq!(rounds[0][0], "discogs:4-2");
+        // Five that name one: none of the others.
+        let (rounds, _) = looked(crate::dig::counts::new_run(), 1..=9, &[1, 2, 3, 4, 5], true, |_, _| true);
+        assert!(rounds.iter().flatten().all(|uri| release(uri) <= 5), "{rounds:?}");
+        assert_eq!(rounds.iter().map(Vec::len).sum::<usize>(), 10);
+    }
+
+    /// The video a release names for a song is noted when the release is looked inside
+    /// for a dig, and playing the song finds it there: Discogs is not asked for the
+    /// release again, YouTube is not searched, and noting it spends none of the hour's
+    /// music checks (it is where the match starts from; what is checked of the video
+    /// is checked where every match's is, `youtube::ranked` on).
+    #[test]
+    fn a_video_a_release_names_is_noted_and_found_without_asking() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::with_tag(crate::limits::Tag { run: crate::dig::counts::new_run(), ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let _ = std::fs::remove_file(seeds_file());
+            let questions = || ASKED.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let (asked, checks) = (questions(), crate::youtube::checks_used());
+            assert_eq!(seeded("8404091-2"), None);
+            seed_videos(8404091, &a_release(8404091, true));
+            seed_videos(8404092, &a_release(8404092, false));
+            assert_eq!(video("8404091-2").as_deref(), Some("lk8404091v002"));
+            assert_eq!(seeded("8404091-0"), None, "a song it names no video for");
+            assert_eq!(seeded("8404092-2"), None, "a release that names none");
+            assert_eq!((questions(), crate::youtube::checks_used()), (asked, checks), "noting and finding one asks nobody");
+            // Kept in the profile, once: noted again it is still one entry.
+            seed_videos(8404091, &a_release(8404091, true));
+            let kept: Vec<(String, String)> = serde_json::from_slice(&std::fs::read(seeds_file()).unwrap()).unwrap();
+            assert_eq!(kept, [("8404091-2".to_owned(), "lk8404091v002".to_owned())]);
+            // No more than `SEEDS_KEPT` are kept: the oldest go.
+            seeds(|all| all.extend((0..SEEDS_KEPT).map(|n| (format!("9{n}-0"), "x".to_owned()))));
+            seed_videos(8404093, &a_release(8404093, true));
+            assert_eq!(seeds(|all| all.len()), SEEDS_KEPT);
+            assert_eq!((seeded("8404091-2"), seeded("8404093-2").as_deref()), (None, Some("lk8404093v002")));
+            let _ = std::fs::remove_file(seeds_file());
+        });
+        // A draw notes them as it looks inside.
+        let run = crate::dig::counts::new_run();
+        let _ = looked(run, 8404101..=8404103, &[8404102], false, |_, _| true);
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            assert_eq!(seeded("8404102-2").as_deref(), Some("lk8404102v002"));
+            let _ = std::fs::remove_file(seeds_file());
+        });
+        // The match still starts from it, and nothing here goes round the music filter.
+        let youtube = include_str!("youtube.rs");
+        assert!(youtube.contains("let Some(named) = key.strip_prefix(\"dg-\").and_then(crate::discogs::video) else { return searched(query, secs, mark) };"));
+        let src = include_str!("discogs.rs");
+        let from = src.find("\nfn seed_videos(").unwrap();
+        let body = &src[from..from + src[from..].find("\n}\n").unwrap()];
+        assert!(!body.contains("youtube::") && !body.contains("ask("), "{body}");
+    }
 
     /// A release is saved to the library under one link, whichever of its songs its
     /// page was opened from: its first song's, which opens the release.

@@ -2520,7 +2520,7 @@ pub fn stream_each_while(filter: &Filter, have: &[String], alive: Alive, each: &
         }
     };
     if filter.mode == 4 {
-        pass(crate::discogs::dig(have));
+        crate::discogs::dig_each(have, alive, &mut pass);
     } else {
         from_crates(filter, have, alive, &mut pass);
     }
@@ -3780,7 +3780,9 @@ pub(crate) mod counts {
             let pick = &dig[dig.find("\nfn pick_at(").unwrap()..];
             assert!(pick[..pick.find("\n}\n").unwrap()].contains("ranked_at("));
             let draw = &discogs[discogs.find("\nfn draw(").unwrap()..];
-            assert!(draw[..draw.find("\n}\n").unwrap()].contains("crate::dig::by_taste("));
+            assert!(draw[..draw.find("\n}\n").unwrap()].contains("look_inside("));
+            let inside = &discogs[discogs.find("\nfn look_inside(").unwrap()..];
+            assert!(inside[..inside.find("\n}\n").unwrap()].contains("each(crate::dig::by_taste(out))"));
         });
     }
 
