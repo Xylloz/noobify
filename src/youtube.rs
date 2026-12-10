@@ -12,6 +12,9 @@ use std::time::Duration;
 
 // YouTube Music's "Songs" read for matching: removable on its own (see its file).
 mod ytm_songs;
+// The matcher's golden corpus (tests only).
+#[cfg(test)]
+mod matcher_golden;
 
 /// Why yt-dlp did not start, in terms of the copy of noobify this is.
 fn missing() -> String {
@@ -9052,6 +9055,20 @@ pub(crate) mod tests_web {
 
     /// `matched`, and whether the match was kept for the month.
     pub(crate) fn matched_kept(query: &str, secs: u32, web: Vec<Value>, songs: Option<Vec<Value>>, mark: super::Mark) -> (Vec<String>, bool) {
+        answering(web, songs, || {
+            let ids = super::searched(query, secs, mark);
+            let search = super::kept_file(&format!("search EgIQAQ%3D%3D {}", query.to_lowercase()));
+            assert!(search.exists(), "the search wasn't kept");
+            let _ = std::fs::remove_file(search);
+            let kept = std::fs::remove_file(super::kept_file(&super::match_name(query, secs, mark))).is_ok();
+            (ids, kept)
+        })
+    }
+
+    /// Runs `f` with YouTube's search answering `web` and YouTube Music's "Songs" `songs`
+    /// (`None`: no answer), SoundCloud held, and what it keeps kept apart as this run's
+    /// own (for `f` to throw away).
+    pub(crate) fn answering<R>(web: Vec<Value>, songs: Option<Vec<Value>>, f: impl FnOnce() -> R) -> R {
         let _lock = crate::limits::tests::lock();
         crate::limits::tests::open(&crate::limits::YOUTUBE);
         crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
@@ -9062,16 +9079,9 @@ pub(crate) mod tests_web {
         *super::ANSWERS.lock().unwrap() = Some(answers);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
         let tag = crate::limits::Tag { run: 0x0e00_0000_0000 | (nanos & 0xffff_ffff), ..Default::default() };
-        let ids = crate::limits::with_tag(tag, || {
-            let ids = super::searched(query, secs, mark);
-            let search = super::kept_file(&format!("search EgIQAQ%3D%3D {}", query.to_lowercase()));
-            assert!(search.exists(), "the search wasn't kept");
-            let _ = std::fs::remove_file(search);
-            let kept = std::fs::remove_file(super::kept_file(&super::match_name(query, secs, mark))).is_ok();
-            (ids, kept)
-        });
+        let out = crate::limits::with_tag(tag, f);
         *super::ANSWERS.lock().unwrap() = None;
         crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
-        ids
+        out
     }
 }

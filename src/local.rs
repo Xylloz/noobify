@@ -896,6 +896,138 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A folder for a test of links, emptied; and a file of its own in it, no two alike.
+    #[cfg(unix)]
+    fn linked(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nb-local-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn song(file: &Path) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, format!("not really music {} {}", file.display(), std::process::id()).repeat(40)).unwrap();
+    }
+
+    /// `work` on a thread of its own, given up on after a minute: a walk that went round
+    /// a circle of links for ever fails its test, where it would hang the run.
+    #[cfg(unix)]
+    fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(tx.send(work())));
+        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|_| panic!("{what} never ended (or panicked): a circle of links followed?"))
+    }
+
+    /// A folder dropped with links in it that lead round in a circle (to itself, to the
+    /// folder above, two to each other): none is followed, so each file is come by
+    /// once, by its own path, however deep the walk may go; and its songs come in once.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_folders_links_round_in_a_circle_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = linked("link-loop");
+        let (one, two) = (dir.join("Album/Loop Artist - Loop One.mp3"), dir.join("Album/Disc/Loop Artist - Loop Two.mp3"));
+        song(&one);
+        song(&two);
+        symlink(&dir, dir.join("Album/Disc/up")).unwrap();
+        symlink("..", dir.join("Album/Disc/parent")).unwrap();
+        symlink(dir.join("Album"), dir.join("Album/again")).unwrap();
+        symlink("self", dir.join("self")).unwrap();
+        symlink(dir.join("b"), dir.join("a")).unwrap();
+        symlink(dir.join("a"), dir.join("b")).unwrap();
+        let root = dir.clone();
+        let (mut seen, songs) = in_time("the walk", move || {
+            // (Far deeper than any walk of noobify's goes: followed, a circle would
+            // hand the same files back at every level of it.)
+            let mut seen = Vec::new();
+            assert!(walk(&root, 64, &mut |f| {
+                seen.push(f.to_owned());
+                seen.len() < 10_000
+            }));
+            (seen, import(std::slice::from_ref(&root)))
+        });
+        seen.sort();
+        assert_eq!(seen, [two.clone(), one.clone()]);
+        let mut names: Vec<&str> = songs.iter().map(|t| t.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Loop One", "Loop Two"]);
+        for t in &songs {
+            let kept = PathBuf::from(entry(&t.uri).unwrap().path);
+            assert!(kept == one || kept == two, "{} is kept by a path through a link", kept.display());
+        }
+        change(|all| songs.iter().for_each(|t| drop(all.remove(&t.uri))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder dropped brings in its own files only: a link in it to a folder
+    /// elsewhere (by its whole path, or by `..`), to a single file elsewhere, or to one
+    /// of its own files a second time brings nothing, and what the links point at is
+    /// left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_a_dropped_folder_brings_nothing_in() {
+        use std::os::unix::fs::symlink;
+        let dir = linked("link-out");
+        let (root, outside) = (dir.join("Dropped"), dir.join("Elsewhere"));
+        let mine = root.join("Album/Out Artist - Mine.mp3");
+        let (secret, more) = (outside.join("Out Artist - Not Mine.mp3"), outside.join("deep/Out Artist - Nor This.mp3"));
+        for f in [&mine, &secret, &more] {
+            song(f);
+        }
+        symlink(&outside, root.join("linked")).unwrap();
+        symlink("../Elsewhere", root.join("relative")).unwrap();
+        symlink("../../Elsewhere/deep", root.join("Album/deeper")).unwrap();
+        symlink(&secret, root.join("Out Artist - Linked.mp3")).unwrap();
+        symlink("Album/Out Artist - Mine.mp3", root.join("Out Artist - Mine Again.mp3")).unwrap();
+        // (The links are there, and lead where they say.)
+        assert!(root.join("linked/deep/Out Artist - Nor This.mp3").is_file() && root.join("Out Artist - Linked.mp3").is_file());
+        let dropped = root.clone();
+        let songs = in_time("the drop", move || import(std::slice::from_ref(&dropped)));
+        assert_eq!(songs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Mine"]);
+        assert_eq!(entry(&songs[0].uri).map(|e| PathBuf::from(e.path)), Some(mine.clone()));
+        // Nothing of elsewhere is known for having been linked to.
+        for f in [&secret, &more] {
+            let (uri, _) = id_of(f).unwrap();
+            assert!(entry(&uri).is_none(), "{} came in through a link", f.display());
+            assert!(f.is_file());
+        }
+        change(|all| all.remove(&songs[0].uri));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file gone from where it was is looked for in the folders near it, never through
+    /// a link out of them: one moved elsewhere, with a link to there left in its old
+    /// folder, is not found by the search, and nothing about it is changed. (Linux:
+    /// Windows and macOS find a moved file by its id first, wherever it went.)
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_moved_file_is_never_looked_for_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let dir = linked("link-search");
+        let (was, now) = (dir.join("Music/Album/Search Artist - Moved.mp3"), dir.join("Elsewhere/kept/Search Artist - Moved.mp3"));
+        song(&was);
+        let songs = import(std::slice::from_ref(&was));
+        assert_eq!(songs.len(), 1);
+        let uri = songs[0].uri.clone();
+        std::fs::create_dir_all(now.parent().unwrap()).unwrap();
+        std::fs::rename(&was, &now).unwrap();
+        symlink(dir.join("Elsewhere"), dir.join("Music/Album/shortcut")).unwrap();
+        symlink(&dir, dir.join("Music/round")).unwrap();
+        assert!(dir.join("Music/Album/shortcut/kept/Search Artist - Moved.mp3").is_file());
+        let asked = uri.clone();
+        assert_eq!(in_time("the search", move || path(&asked)), None, "found through a link out of the folders searched");
+        assert_eq!(entry(&uri).map(|e| PathBuf::from(e.path)), Some(was.clone()), "and nothing about it is changed");
+        // Moved back beside where it was, it is found as ever.
+        let near = dir.join("Music/Search Artist - Moved.mp3");
+        std::fs::rename(&now, &near).unwrap();
+        let asked = uri.clone();
+        assert_eq!(in_time("the search", move || path(&asked)), Some(near));
+        change(|all| all.remove(&uri));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Moved where no search looks: found by the id Windows keeps for it; and the rest
     /// of its folder, moved along with it, found in the new folder by that.
     /// (Windows and macOS find a file by its id, see `by_file_id`.)

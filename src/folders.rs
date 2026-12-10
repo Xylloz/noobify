@@ -1478,6 +1478,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `work` on a thread of its own, given up on after a minute: a scan that went
+    /// round a circle of links for ever fails its test, where it would hang the run.
+    #[cfg(unix)]
+    fn in_time<T: Send + 'static>(what: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(tx.send(work())));
+        rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| panic!("{what} never ended (or panicked): a circle of links followed?"))
+    }
+
+    /// Links that lead round in a circle (a folder linked from inside itself, up to the
+    /// music folder, to itself, two to each other) are never followed: the scan ends,
+    /// each file is found once and by its own path, and the count is the files' own.
+    #[cfg(unix)]
+    #[test]
+    fn links_that_lead_round_in_a_circle_are_never_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("link-loop");
+        let tag = std::process::id().to_string();
+        std::fs::create_dir_all(dir.join("Album/Disc")).unwrap();
+        std::fs::write(dir.join("Album/one.wav"), wav("Loop One", "Someone", &format!("loop-one{tag}"))).unwrap();
+        std::fs::write(dir.join("Album/Disc/two.wav"), wav("Loop Two", "Someone", &format!("loop-two{tag}"))).unwrap();
+        symlink(&dir, dir.join("Album/Disc/up")).unwrap();
+        symlink(dir.join("Album"), dir.join("Album/again")).unwrap();
+        symlink("..", dir.join("Album/Disc/parent")).unwrap();
+        symlink("self", dir.join("self")).unwrap();
+        symlink(dir.join("b"), dir.join("a")).unwrap();
+        symlink(dir.join("a"), dir.join("b")).unwrap();
+        let root = dir.clone();
+        let (found, counted, names, counts, paths) = in_time("the scan", move || {
+            let mut found = Vec::new();
+            files_under(&root, &[], &mut |p, _, _| found.push(p));
+            found.sort();
+            let mut run = Run::new();
+            let out = run.go(std::slice::from_ref(&root));
+            // (And again, as every later time through does.)
+            let again = run.go(std::slice::from_ref(&root));
+            assert!(again.gone.iter().all(Vec::is_empty) && again.changed.is_empty());
+            let mut paths: Vec<String> = run.seen.files.keys().cloned().collect();
+            paths.sort();
+            let uris: Vec<String> = run.list.iter().map(|t| t.uri.clone()).collect();
+            let names = run.names();
+            local::forget(&uris);
+            (found, count(&root), names, out.counts, paths)
+        });
+        assert_eq!(found, vec![dir.join("Album/Disc/two.wav"), dir.join("Album/one.wav")]);
+        assert_eq!(counted, 2);
+        assert_eq!(names, ["Loop One", "Loop Two"]);
+        assert_eq!(counts.get(&dir.to_string_lossy().into_owned()), Some(&2));
+        assert_eq!(paths, [dir.join("Album/Disc/two.wav").to_string_lossy().into_owned(), dir.join("Album/one.wav").to_string_lossy().into_owned()], "a file was kept by a path through a link");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link out of a music folder brings nothing in: not a folder elsewhere (linked
+    /// by its whole path, or by `..`), nor a single file elsewhere, nor a file of the
+    /// folder's own linked a second time. Only what is in the folder is its music,
+    /// every path kept lies under it, and what the links point at is left untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_a_music_folder_brings_nothing_in() {
+        use std::os::unix::fs::symlink;
+        let dir = temp("link-out");
+        let tag = std::process::id().to_string();
+        let (root, outside) = (dir.join("Music"), dir.join("Elsewhere"));
+        std::fs::create_dir_all(root.join("Album")).unwrap();
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(root.join("Album/mine.wav"), wav("Mine", "Someone", &format!("out-mine{tag}"))).unwrap();
+        std::fs::write(outside.join("secret.wav"), wav("Not Mine", "Someone", &format!("out-secret{tag}"))).unwrap();
+        std::fs::write(outside.join("deep/more.wav"), wav("Nor This", "Someone", &format!("out-more{tag}"))).unwrap();
+        symlink(&outside, root.join("linked")).unwrap();
+        symlink("../Elsewhere", root.join("relative")).unwrap();
+        symlink("../../Elsewhere/deep", root.join("Album/deeper")).unwrap();
+        symlink(outside.join("secret.wav"), root.join("secret.wav")).unwrap();
+        symlink("Album/mine.wav", root.join("mine-again.wav")).unwrap();
+        // (The links are there, and lead where they say.)
+        assert!(root.join("linked/secret.wav").is_file() && root.join("relative/deep/more.wav").is_file() && root.join("secret.wav").is_file());
+        let scanned = root.clone();
+        let (found, names, paths) = in_time("the scan", move || {
+            let mut found = Vec::new();
+            files_under(&scanned, &[], &mut |p, _, _| found.push(p));
+            let mut run = Run::new();
+            run.go(std::slice::from_ref(&scanned));
+            let paths: Vec<String> = run.seen.files.keys().cloned().collect();
+            let kept: Vec<String> = run.list.iter().filter_map(|t| local::entry(&t.uri)).map(|e| e.path).collect();
+            let names = run.names();
+            local::forget(&run.list.iter().map(|t| t.uri.clone()).collect::<Vec<_>>());
+            (found, names, [paths, kept].concat())
+        });
+        assert_eq!(found, vec![root.join("Album/mine.wav")]);
+        assert_eq!(count(&root), 1);
+        assert_eq!(names, ["Mine"]);
+        let real_root = root.canonicalize().unwrap();
+        for p in &paths {
+            assert!(Path::new(p).starts_with(&root), "{p} is kept, outside the music folder");
+            assert!(Path::new(p).canonicalize().unwrap().starts_with(&real_root), "{p} leads out of the music folder");
+        }
+        // The same, watched (Linux): a change where a link leads is not heard.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0);
+            assert!(watch_tree(fd, &root, &[]));
+            let heard = |file: &Path| {
+                std::fs::write(file, b"x").unwrap();
+                let mut ready = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                if unsafe { libc::poll(&mut ready, 1, 300) } <= 0 {
+                    return 0;
+                }
+                let mut buf = [0u8; 4096];
+                unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
+            };
+            assert_eq!(heard(&outside.join("new.mp3")), 0, "a change where a link leads was heard");
+            assert_eq!(heard(&outside.join("deep/new.mp3")), 0, "a change deep where a link leads was heard");
+            assert!(heard(&root.join("Album/new.mp3")) > 0, "a change in the music folder was not heard");
+            unsafe { libc::close(fd) };
+        }
+        assert!(outside.join("secret.wav").is_file() && outside.join("deep/more.wav").is_file(), "what a link points at was touched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn kept_folders_are_named_once() {
         // (As Windows and macOS name them: this was every system's rule.)
