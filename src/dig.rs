@@ -1426,6 +1426,10 @@ fn prefill_word(cr: &Crate) -> Option<String> {
     telling(&prefill_query(cr)).or_else(|| telling(cr.name))
 }
 
+/// How long a crate's word must be for a playlist's name to say it written apart
+/// (`prefill_pick`).
+const PREFILL_APART_FROM: usize = 6;
+
 /// A crate's four covers out of what the catalogue's playlists for it are shown by
 /// (`catalog::list_covers`: name and cover, best first): the first four, each a
 /// different picture, of playlists whose name says the crate's word (`prefill_word`).
@@ -1435,7 +1439,10 @@ pub fn prefill_pick(cr: &Crate, lists: &[(String, String)]) -> Option<Vec<String
     let mut covers: Vec<String> = Vec::new();
     for (name, cover) in lists {
         let said = plain_words(name);
-        if covers.len() < COLLAGE && !cover.is_empty() && !covers.contains(cover) && (said.contains(&word) || said.concat().contains(&word)) {
+        // Said as a word of its own, or (a long word only) written apart: "zam rock" for
+        // "zamrock". A short one is found inside anything: "city" in "electricity".
+        let apart = word.chars().count() >= PREFILL_APART_FROM && said.concat().contains(&word);
+        if covers.len() < COLLAGE && !cover.is_empty() && !covers.contains(cover) && (said.contains(&word) || apart) {
             covers.push(cover.clone());
         }
     }
@@ -3807,6 +3814,14 @@ pub(crate) mod counts {
         assert_eq!(prefill_pick(&zam, &lists), Some(["a", "b", "c", "d"].map(str::to_owned).to_vec()));
         assert_eq!(prefill_pick(&zam, &lists[..6]), None, "three covers are no collage");
         assert_eq!(prefill_pick(&named("Funk & pop"), &lists), None);
+        // A short word is said only as a word of its own: "city" is not in "electricity",
+        // nor "boom" in "kaboom". A long one may be written apart ("zam rock", above).
+        let inside = [list("Electricity", "a"), list("Kaboom!", "b"), list("Velocity pop", "c"), list("Boom town rats", "d"), list("Simplicity", "e"), list("city-pop", "f")];
+        assert_eq!(prefill_pick(&named("City pop"), &inside), None);
+        assert_eq!(prefill_pick(&named("Boom bap deep cuts"), &inside), None);
+        let said: Vec<(String, String)> = ["w", "x", "y", "z"].iter().map(|c| list("City Pop nights", c)).chain([list("Electricity", "no")]).collect();
+        assert_eq!(prefill_pick(&named("City pop"), &said), Some(["w", "x", "y", "z"].map(str::to_owned).to_vec()));
+        assert!(PREFILL_APART_FROM >= 6 && "zamrock".len() >= PREFILL_APART_FROM);
         with_fixtures(|| {
             crate::limits::tests::open(&crate::limits::DEEZER);
             let cr = named("Ahead Kept 840 & more");
