@@ -617,7 +617,7 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<Did> {
         ui.set_width(WIDTH);
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         match &mine {
-            Some(card) => own_panel(ui, &who, card, span),
+            Some(card) => own_panel(ui, &who, card),
             None => shadowed(ui, |ui| crate::stats_card::show(ui, &who, &body)),
         }
     });
@@ -681,37 +681,21 @@ fn shadowed<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     r
 }
 
-/// One's own card and, under it in a tray of the card's own make, its span and its
-/// picture (see `stats_card::controls`): the same beside the party's list as over the
-/// Stats page (the controls floated unframed under the one, and the other was boxed
-/// twice). Says so when the card isn't shared in parties: only they see it.
-fn own_panel(ui: &mut Ui, who: &Who, card: &Card, span: Span) -> Option<Did> {
-    let p = crate::theme::pal();
-    let did = shadowed(ui, |ui| crate::stats_card::show(ui, who, &Body::Card(card)));
-    ui.add_space(8.0);
+/// One's own card (see `stats_card::show_own`): one card, with its span and its
+/// picture's buttons on it, the same beside the party's list as over the Stats page.
+/// It says so when the card isn't shared in parties: only they see it.
+fn own_panel(ui: &mut Ui, who: &Who, card: &Card) -> Option<Did> {
     let copied = crate::poster::copied_ago(PICTURE).is_some_and(|ago| ago.as_secs_f32() < 2.0);
     if copied {
         ui.ctx().request_repaint_after(Duration::from_millis(400));
     }
     let shared = crate::config::load().party_stats.on;
-    let tray = shadowed(ui, |ui| {
-        egui::Frame::new()
-            .fill(p.bg.to_opaque())
-            .stroke(egui::Stroke::new(1.0, p.border))
-            .corner_radius(12)
-            .inner_margin(egui::Margin { left: 14, right: 14, top: 4, bottom: 12 })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let did = crate::stats_card::controls(ui, span, crate::poster::making(PICTURE), copied);
-                if !shared {
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(egui::RichText::new("Only you see it: you don't share your stats in parties (Settings).").size(11.5).color(p.dim)).wrap());
-                }
-                did
-            })
-            .inner
-    });
-    tray.or(did)
+    own_panel_as(ui, who, card, crate::poster::making(PICTURE), copied, shared)
+}
+
+/// `own_panel`, with its picture `making` or just `copied`, the card `shared` in parties or not.
+fn own_panel_as(ui: &mut Ui, who: &Who, card: &Card, making: Option<crate::poster::Want>, copied: bool, shared: bool) -> Option<Did> {
+    shadowed(ui, |ui| crate::stats_card::show_own(ui, who, card, &crate::stats_card::Tools { making, copied, shared }))
 }
 
 /// Does what was pressed under one's own card (`card`, as it shows).
@@ -764,11 +748,11 @@ pub fn own_ui(ctx: &egui::Context) -> Option<Did> {
     let name = crate::along::my_name();
     let pic = crate::profile::picture();
     let who = Who { name: &name, pic: pic.as_ref(), own: true };
-    // (No frame of its own: the card and its tray are framed, as beside the party's list.)
+    // (No frame of its own: the card is framed, as beside the party's list.)
     let modal = egui::Modal::new(own_open_id().with("modal")).frame(egui::Frame::NONE).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        own_panel(ui, &who, &card, span)
+        own_panel(ui, &who, &card)
     });
     let closing = modal.should_close();
     let mut went = None;
@@ -841,6 +825,112 @@ mod tests {
         // (By the frames alone.)
         let o = Open { id: String::new(), row: None, since: 10, shown: 14 };
         assert!(still_shown(&o, 14) && still_shown(&o, 15) && !still_shown(&o, 16));
+    }
+
+    /// One's own card, whole, in a window `width` wide and 680 points high (the least
+    /// the window is): everything drawn.
+    fn own_drawn(width: f32, shared: bool) -> Vec<egui::epaint::ClippedShape> {
+        own_drawn_in(width, 680.0, shared, crate::stats_card::probe::full_card(23))
+    }
+
+    /// `card` as one's own, in a window `width` wide and `tall` high: everything drawn.
+    fn own_drawn_in(width: f32, tall: f32, shared: bool, card: Card) -> Vec<egui::epaint::ClippedShape> {
+        crate::stats_card::probe::shapes(egui::vec2(width, tall), |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            own_panel_as(ui, &Who { name: "Kay", pic: None, own: true }, &card, None, false, shared);
+        })
+    }
+
+    /// One's own card is one card: its span picked beside the figures' heading (quietly:
+    /// the accent is the picture's button's alone), its picture copied or saved from a
+    /// strip at its foot, and under them the word that only they see it. Before, the
+    /// span and the picture were a second card under the first, two bright chips over
+    /// two pills, and the two together were taller than the window at its least.
+    #[test]
+    fn ones_own_card_is_one_card_with_its_span_by_its_heading_and_its_picture_at_its_foot() {
+        use crate::stats_card::probe;
+        let p = crate::theme::pal();
+        for width in [330.0, 340.0] {
+            for shared in [true, false] {
+                let what = format!("{width} wide, shared {shared}");
+                let shapes = own_drawn(width, shared);
+                let texts = probe::texts(&shapes);
+                let at = |words: &str| texts.iter().find(|t| t.text.starts_with(words)).unwrap_or_else(|| panic!("{what}: {words:?} isn't written: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>()));
+                // One framed card, whole in the window.
+                let frames: Vec<egui::Rect> = probe::leaves(&shapes)
+                    .into_iter()
+                    .filter_map(|(s, _)| match s {
+                        egui::Shape::Rect(r) if r.stroke.color == p.border && r.corner_radius == egui::CornerRadius::same(12) && r.rect.width() >= width - 2.0 => Some(r.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(frames.len(), 1, "{what}: one card, not {frames:?}");
+                let frame = frames[0];
+                assert!(frame.top() >= 0.0 && frame.bottom() <= 680.0, "{what}: the card {frame:?} doesn't fit a window 680 high");
+                // The span: beside the heading, at the card's right.
+                let (heading, month, ever) = (at(Span::Month.label()), at("30d"), at("All-Time"));
+                for pick in [month, ever] {
+                    assert!((pick.rect.center().y - heading.rect.center().y).abs() <= 3.0, "{what}: {:?} isn't on the heading's line {:?}", pick.rect, heading.rect);
+                    assert!(pick.whole, "{what}: {:?} is cut", pick.text);
+                }
+                assert!(month.rect.right() < ever.rect.left() && heading.rect.right() < month.rect.left(), "{what}");
+                assert!((frame.right() - 14.0 - ever.rect.right()).abs() <= 14.0, "{what}: the span {:?} isn't at the card's right {frame:?}", ever.rect);
+                // The accent is one button's: the picture's copy.
+                let (copy, save) = (at("Copy PNG"), at("Save PNG"));
+                let lit: Vec<egui::Rect> = probe::leaves(&shapes)
+                    .into_iter()
+                    .filter_map(|(s, _)| match s {
+                        egui::Shape::Rect(r) if r.fill == p.accent => Some(r.rect),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(lit.len() == 1 && lit[0].contains(copy.rect.center()), "{what}: in the accent: {lit:?}");
+                // The picture's buttons: on one line in the card, under a hairline across it.
+                assert!((copy.rect.center().y - save.rect.center().y).abs() <= 0.5 && copy.rect.right() < save.rect.left(), "{what}");
+                assert!(frame.contains_rect(copy.rect) && frame.contains_rect(save.rect) && copy.whole && save.whole, "{what}: {:?} {:?} in {frame:?}", copy.rect, save.rect);
+                let ruled = probe::leaves(&shapes).into_iter().any(|(s, _)| match s {
+                    egui::Shape::LineSegment { points, stroke } => stroke.color == p.border && points[0].y == points[1].y && (points[1].x - points[0].x).abs() >= width - 4.0 && points[0].y < copy.rect.top() && points[0].y > copy.rect.top() - 24.0,
+                    _ => false,
+                });
+                assert!(ruled, "{what}: no hairline over the picture's buttons");
+                // The word that only they see it: under the buttons, in the card, whole.
+                let note = texts.iter().find(|t| t.text.starts_with("Only you see it"));
+                assert_eq!(note.is_some(), !shared, "{what}");
+                if let Some(note) = note {
+                    assert!(note.rect.top() >= copy.rect.bottom() && note.rect.bottom() <= frame.bottom() - 6.0 && note.whole, "{what}: {note:?} in {frame:?}");
+                    assert_eq!(note.text, "Only you see it: you don't share your stats in parties (Settings).");
+                }
+                // Nothing outside the card, nothing written over anything.
+                for t in &texts {
+                    assert!(frame.expand(0.5).contains_rect(t.rect), "{what}: {:?} at {:?} is outside the card {frame:?}", t.text, t.rect);
+                }
+                let over = probe::overlaps(&texts);
+                assert!(over.is_empty(), "{what}: {over:#?}");
+            }
+        }
+        // All of it is there, nothing cut or scrolled out of sight: in a window with the
+        // room for all a card can hold; and in the least window, 680 high, for a card
+        // with every top (all but a playlist shown off, which takes a window 60 higher).
+        let all = ["Top artists", "Top songs", "First song", "Third song", "Top album", "An album", "Copy PNG", "Only you see it"];
+        for (tall, card, more) in [(800.0, probe::full_card(23), &["Showcased playlist", "Late nights"][..]), (680.0, Card { list: None, ..probe::full_card(23) }, &[][..])] {
+            for width in [330.0, 340.0] {
+                let texts = probe::texts(&own_drawn_in(width, tall, false, card.clone()));
+                for words in all.iter().chain(more) {
+                    let found = texts.iter().find(|t| t.text.starts_with(words)).unwrap_or_else(|| panic!("{width} x {tall}: {words:?} isn't written"));
+                    assert!(found.whole && found.rect.bottom() <= tall, "{width} x {tall}: {found:?}");
+                }
+                assert!(texts.iter().all(|t| t.whole), "{width} x {tall}: {:?}", texts.iter().filter(|t| !t.whole).collect::<Vec<_>>());
+            }
+        }
+        // (A friend's card has no span to pick and no picture to copy.)
+        let card = probe::full_card(23);
+        let shapes = probe::shapes(egui::vec2(330.0, 2000.0), |ui| {
+            ui.set_width(330.0);
+            crate::stats_card::show(ui, &Who { name: "Alex", pic: None, own: false }, &Body::Card(&card));
+        });
+        let texts = probe::texts(&shapes);
+        assert!(!texts.iter().any(|t| ["30d", "All-Time", "Copy PNG", "Save PNG"].contains(&t.text.as_str()) || t.text.starts_with("Only you see it")), "{:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
     }
 
     fn play(at: u64, name: &str, artist: &str, art: Option<&str>) -> Play {

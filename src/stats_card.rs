@@ -72,6 +72,14 @@ impl Span {
             Span::AllTime => "All-Time",
         }
     }
+
+    /// As one's own card's switch between the two says it, beside that heading.
+    fn short(self) -> &'static str {
+        match self {
+            Span::Month => "30d",
+            Span::AllTime => "All-Time",
+        }
+    }
 }
 
 impl Card {
@@ -110,7 +118,7 @@ pub enum Did {
     Album(String, String),
     /// Its note's button.
     Button,
-    /// On one's own card (see `controls`): the span it covers picked.
+    /// On one's own card (see `show_own`): the span it covers picked.
     Span(Span),
     /// On one's own card: its picture, copied or saved (see `poster`).
     Picture(crate::poster::Want),
@@ -128,9 +136,33 @@ fn hours(h: f64) -> String {
     if h < 10.0 { format!("{h:.1} h") } else { format!("{} h", h.round() as u64) }
 }
 
+/// What one's own card has that a friend's hasn't (see `show_own`): its picture being
+/// made (`making`) or just `copied`, and whether the card is `shared` in parties.
+pub struct Tools {
+    pub making: Option<crate::poster::Want>,
+    pub copied: bool,
+    pub shared: bool,
+}
+
 /// The card, as wide as `ui` has room for (it reads best from 300 points to 380).
 /// Whatever was clicked on it, if anything.
 pub fn show(ui: &mut Ui, who: &Who, body: &Body) -> Option<Did> {
+    show_with(ui, who, body, None)
+}
+
+/// One's own card: the same card, with the span it covers picked beside its figures'
+/// heading, and at its foot, under a hairline, its picture copied or saved (and the
+/// word that only they see it, when it isn't shared in parties). One card: the span
+/// and the picture were a second one under it. Never taller than the window: what is
+/// between its name and its foot scrolls when the window is too low for all of it.
+pub fn show_own(ui: &mut Ui, who: &Who, card: &Card, tools: &Tools) -> Option<Did> {
+    show_with(ui, who, &Body::Card(card), Some(tools))
+}
+
+/// The room kept between one's own card and the window's edges, above and below.
+const WINDOW_MARGIN: f32 = 8.0;
+
+fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>) -> Option<Did> {
     let p = pal();
     let width = ui.available_width();
     let pad = 14.0;
@@ -148,15 +180,28 @@ pub fn show(ui: &mut Ui, who: &Who, body: &Body) -> Option<Did> {
             ui.vertical(|ui| {
                 ui.set_width(width - 2.0 * pad);
                 header(ui, who, body);
-                match body {
-                    Body::Card(card) => did = figures_and_tops(ui, card, who.own),
-                    Body::Asking => {
+                match (body, tools) {
+                    (Body::Card(card), None) => did = figures_and_tops(ui, card, who.own, false),
+                    (Body::Card(card), Some(tools)) => {
+                        // All of it where the window has the room; else its foot stays
+                        // in the window and what is over it scrolls (its bar over the
+                        // card's edge, taking no room from it).
+                        let around = pad + HEADER + HEADER_GAP + footer_tall(ui, tools) + pad;
+                        let most = (ui.ctx().content_rect().height() - 2.0 * WINDOW_MARGIN - around).max(120.0);
+                        ui.spacing_mut().scroll.floating_allocated_width = 0.0;
+                        did = egui::ScrollArea::vertical().id_salt("own stats card").max_height(most).min_scrolled_height(most).auto_shrink([false, true]).show(ui, |ui| figures_and_tops(ui, card, true, true)).inner;
+                        let edge = egui::Rangef::new(top.x + 1.0, top.x + width - 1.0);
+                        if let Some(pressed) = footer(ui, tools, edge) {
+                            did = Some(pressed);
+                        }
+                    }
+                    (Body::Asking, _) => {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
                         egui::Spinner::new().size(20.0).color(p.dim).paint_at(ui, Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(20.0, 20.0)));
                         ui.painter().text(rect.center() + vec2(0.0, 20.0), Align2::CENTER_CENTER, format!("Asking {}'s noobify…", who.name), FontId::proportional(12.5), p.dim);
                         ui.ctx().request_repaint();
                     }
-                    Body::Note { icon, title, sub, button } => {
+                    (Body::Note { icon, title, sub, button }, _) => {
                         if note(ui, icon, title, sub, *button) {
                             did = Some(Did::Button);
                         }
@@ -179,6 +224,10 @@ pub fn show(ui: &mut Ui, who: &Who, body: &Body) -> Option<Did> {
 /// How tall the name's part of the card is, below its padding.
 const HEADER: f32 = 46.0;
 
+/// The room under the name's part before a card's first heading (which brings its own
+/// room above it: see `label`).
+const HEADER_GAP: f32 = 8.0;
+
 /// Their picture and name, and since when they listen with noobify.
 fn header(ui: &mut Ui, who: &Who, body: &Body) {
     let p = pal();
@@ -195,7 +244,8 @@ fn header(ui: &mut Ui, who: &Who, body: &Body) {
     let sub = since.unwrap_or_else(|| "Listening stats".to_owned());
     font_in(ui, words.with_max_y(rect.center().y + 1.0), who.name, FontId::new(17.0, theme::bold()), p.text);
     text_in(ui, words.with_min_y(rect.center().y + 1.0), &sub, 12.0, p.dim);
-    ui.add_space(16.0);
+    // (A word in place of the stats has no heading over it: the room is its own.)
+    ui.add_space(if matches!(body, Body::Card(_)) { HEADER_GAP } else { 16.0 });
 }
 
 /// A word in place of the stats. True when its button was pressed.
@@ -244,13 +294,25 @@ pub(crate) fn streak_said(n: u32) -> String {
     format!("{}-day streak", thousands(n as u64))
 }
 
-/// The month's figures in a row of tiles, then the tops (`own`: one's own card). What
+/// The month's figures in a row of tiles, then the tops (`own`: one's own card;
+/// `switch`: with the span picked beside the figures' heading, see `show_own`). What
 /// was clicked, if anything.
-fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool) -> Option<Did> {
+fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool, switch: bool) -> Option<Did> {
     let p = pal();
-    if card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() }) {
+    let mut did = None;
+    let empty = card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() });
+    // (The span's heading is there for its switch too, whatever the card shows: an
+    // empty month is left for all time by it.)
+    if switch || (!empty && (card.hours.is_some() || card.plays.is_some())) {
+        let line = label(ui, card.span.label());
+        if switch && let Some(span) = span_switch(ui, line, card.span) {
+            did = Some(Did::Span(span));
+        }
+    }
+    if empty {
+        ui.add_space(if switch { 0.0 } else { 16.0 - HEADER_GAP });
         note(ui, "\u{f001}", "Nothing to show yet", empty_note(card.span, own), None);
-        return None;
+        return did;
     }
     // (Each with what it says in words, on hover: "1,101-day streak".)
     let mut figures: Vec<(&str, &str, String, String)> = Vec::new();
@@ -260,12 +322,10 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool) -> Option<Did> {
     if let Some(n) = card.plays {
         figures.push(("\u{f001}", if n == 1 { "Play" } else { "Plays" }, thousands(n), if n == 1 { "1 play".to_owned() } else { format!("{} plays", thousands(n)) }));
     }
-    if card.hours.is_some() || card.plays.is_some() {
-        label(ui, card.span.label());
-    }
-    // (The days as the figure, under "Day streak": "1101 days" was cut to "1101 d…".)
+    // (The days as the figure, under "Streak": "1101 days" was cut to "1101 d…", then
+    // "Day streak" over them to "Day stre…" in a row of three.)
     if let Some(n) = card.streak {
-        figures.push(("\u{f06d}", "Day streak", thousands(n as u64), streak_said(n)));
+        figures.push(("\u{f06d}", "Streak", format!("{} d", thousands(n as u64)), streak_said(n)));
     }
     if !figures.is_empty() {
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
@@ -282,9 +342,7 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool) -> Option<Did> {
             let value_at = Rect::from_min_max(pos2(inner.left(), inner.top() + 16.0), inner.max);
             font_in(ui, value_at, value, FontId::new(fit_size(ui, value, 16.0, 11.0, value_at.width()), theme::bold()), p.text);
         }
-        ui.add_space(4.0);
     }
-    let mut did = None;
     if !card.artists.is_empty() {
         label(ui, "Top artists");
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover());
@@ -308,28 +366,27 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool) -> Option<Did> {
                 did = Some(Did::Go(artist_nav(&a.name)));
             }
         }
-        ui.add_space(4.0);
     }
     if !card.songs.is_empty() {
         label(ui, "Top songs");
         for (i, s) in card.songs.iter().take(3).enumerate() {
-            if line(ui, s, Some(i), Kind::Album, 36.0) {
+            if line(ui, s, Some(i), Kind::Album, SONG) {
                 did = Some(Did::Play(song_of(s)));
             }
         }
-        ui.add_space(4.0);
     }
+    // (The album's and the playlist's covers as wide as a song's place and cover, so
+    // every name down the card starts on one line: see `FEATURED`.)
     if let Some(album) = &card.album {
         label(ui, "Top album");
-        if line(ui, album, None, Kind::Album, 44.0) {
+        if line(ui, album, None, Kind::Album, FEATURED) {
             did = Some(Did::Album(album.by.clone(), album.name.clone()));
         }
-        ui.add_space(4.0);
     }
     if let Some(list) = &card.list {
         label(ui, "Showcased playlist");
         let shown = Pick { by: if list.by.is_empty() { "Playlist".to_owned() } else { list.by.clone() }, ..list.clone() };
-        if line(ui, &shown, None, Kind::Playlist, 44.0) {
+        if line(ui, &shown, None, Kind::Playlist, FEATURED) {
             did = Some(Did::Go(Nav::Search(list.name.clone())));
         }
     }
@@ -346,10 +403,62 @@ fn fit_size(ui: &Ui, text: &str, size: f32, least: f32, room: f32) -> f32 {
     at
 }
 
-/// A small heading over a part of the card.
-fn label(ui: &mut Ui, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-    font_in(ui, Rect::from_min_max(pos2(rect.left(), rect.top() + 8.0), rect.max), text, FontId::new(12.0, theme::bold()), pal().dim);
+/// How wide a song's place is, before its cover (see `line`).
+const RANK: f32 = 18.0;
+
+/// A song's cover's side.
+const SONG: f32 = 36.0;
+
+/// The album's and the playlist's covers' side: a song's place and its cover together,
+/// so their names start where the songs' do.
+const FEATURED: f32 = RANK + SONG;
+
+/// The room over a heading (what sets a part of the card off from the one above it),
+/// and the room kept clear under its line before what it is over.
+const LABEL_ABOVE: f32 = 12.0;
+const LABEL_UNDER: f32 = 6.0;
+
+/// A small heading over a part of the card, with room above it and under it. Where its
+/// line is.
+fn label(ui: &mut Ui, text: &str) -> Rect {
+    let font = FontId::new(12.0, theme::bold());
+    let tall = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), pal().dim).size().y;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), LABEL_ABOVE + tall + LABEL_UNDER), Sense::hover());
+    let line = Rect::from_min_max(pos2(rect.left(), rect.top() + LABEL_ABOVE), pos2(rect.right(), rect.bottom() - LABEL_UNDER));
+    font_in(ui, line, text, font, pal().dim);
+    line
+}
+
+/// On one's own card, at the right of the figures' heading (`line`): the span the card
+/// covers, the two side by side on one small track, the one picked quietly filled
+/// (the accent is the picture's button's alone). The other, when it is clicked.
+fn span_switch(ui: &mut Ui, line: Rect, span: Span) -> Option<Span> {
+    let p = pal();
+    let font = FontId::proportional(11.0);
+    let (tall, inset) = (18.0, 2.0);
+    let spans = [Span::Month, Span::AllTime];
+    let wide = spans.map(|s| ui.painter().layout_no_wrap(s.short().to_owned(), font.clone(), p.text).size().x + 16.0);
+    let track = Rect::from_min_max(pos2(line.right() - wide.iter().sum::<f32>() - 2.0 * inset, line.center().y - tall / 2.0 - inset), pos2(line.right(), line.center().y + tall / 2.0 + inset));
+    ui.painter().rect_filled(track, track.height() / 2.0, p.hover.gamma_multiply(0.55));
+    let mut picked = None;
+    let mut left = track.left() + inset;
+    for (s, wide) in spans.into_iter().zip(wide) {
+        let cell = Rect::from_min_size(pos2(left, track.top() + inset), vec2(wide, tall));
+        left += wide;
+        let on = s == span;
+        let resp = ui.interact(cell, ui.scope_id().with(("card-span", s.short())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(match s {
+            Span::Month => "The last 30 days",
+            Span::AllTime => "All your listening",
+        });
+        if on {
+            ui.painter().rect_filled(cell, tall / 2.0, p.text.gamma_multiply(0.12));
+        }
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, s.short(), font.clone(), if on || resp.hovered() { p.text } else { p.dim });
+        if resp.clicked() && !on {
+            picked = Some(s);
+        }
+    }
+    picked
 }
 
 /// A place in a top three, on a disc at a cover's corner (as the Stats page's tiles have).
@@ -405,11 +514,13 @@ fn line(ui: &mut Ui, pick: &Pick, rank: Option<usize>, kind: Kind, side: f32) ->
     let mut left = row.left();
     if let Some(i) = rank {
         ui.painter().text(pos2(left + 6.0, row.center().y), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::monospace(12.0), p.dim);
-        left += 18.0;
+        left += RANK;
     }
     let art = Rect::from_min_size(pos2(left, row.center().y - side / 2.0), vec2(side, side));
     cover(ui, art, pick.art.as_deref(), 6.0, &pick.name, kind);
     let words = Rect::from_min_max(pos2(art.right() + 10.0, art.top()), pos2(row.right(), art.bottom()));
+    // (Beside a taller cover, its two lines as close as a song's, in its middle.)
+    let words = Rect::from_center_size(words.center(), vec2(words.width(), words.height().min(SONG)));
     if pick.by.is_empty() {
         text_in(ui, words, &pick.name, 13.5, p.text);
     } else {
@@ -419,33 +530,41 @@ fn line(ui: &mut Ui, pick: &Pick, rank: Option<usize>, kind: Kind, side: f32) ->
     resp.clicked()
 }
 
-// ---- One's own card: its span, and its picture ----
+// ---- One's own card: its picture, at its foot ----
 
-/// Under one's own card: the span it covers ("This month (30d)" or "All-Time"), and its
-/// picture copied or saved (`making`: one being made; `copied`: one just was). What was
+/// What is said at one's own card's foot when it isn't shared in parties.
+const ONLY_YOU: &str = "Only you see it: you don't share your stats in parties (Settings).";
+
+/// The room over the foot's hairline, and under it before its buttons.
+const FOOT_GAP: f32 = 10.0;
+
+/// How tall one's own card's foot is (see `footer`), in the room `ui` has.
+fn footer_tall(ui: &Ui, tools: &Tools) -> f32 {
+    let note = if tools.shared { 0.0 } else { 6.0 + ui.painter().layout(ONLY_YOU.to_owned(), FontId::proportional(11.5), pal().dim, ui.available_width()).size().y };
+    FOOT_GAP + 1.0 + FOOT_GAP + 28.0 + note
+}
+
+/// One's own card's foot: under a hairline from edge to edge of the card (`edge`), its
+/// picture copied (the card's one button in the accent) or saved, and under them the
+/// word that only they see it, when the card isn't shared in parties. What was
 /// pressed, if anything.
-pub fn controls(ui: &mut Ui, span: Span, making: Option<crate::poster::Want>, copied: bool) -> Option<Did> {
+fn footer(ui: &mut Ui, tools: &Tools, edge: egui::Rangef) -> Option<Did> {
     use crate::poster::Want;
+    let p = pal();
     let mut did = None;
-    ui.add_space(8.0);
+    ui.add_space(FOOT_GAP);
+    let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(edge, rule.center().y, Stroke::new(1.0, p.border));
+    ui.add_space(FOOT_GAP);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for s in [Span::Month, Span::AllTime] {
-            if crate::views::chip(ui, s.label(), span == s) && span != s {
-                did = Some(Did::Span(s));
-            }
-        }
-    });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let busy = making.is_some();
-        let copy = match (making, copied) {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let busy = tools.making.is_some();
+        let copy = match (tools.making, tools.copied) {
             (Some(Want::Copy), _) => "Copying\u{2026}",
             (_, true) => "Copied!",
             _ => "Copy PNG",
         };
-        let save = if making == Some(Want::Save) { "Saving\u{2026}" } else { "Save PNG" };
+        let save = if tools.making == Some(Want::Save) { "Saving\u{2026}" } else { "Save PNG" };
         if crate::views::pill_enabled(ui, copy, true, !busy, "Copy your stats card as a picture, to paste to friends", "Making the picture\u{2026}").clicked() {
             did = Some(Did::Picture(Want::Copy));
         }
@@ -453,6 +572,10 @@ pub fn controls(ui: &mut Ui, span: Span, making: Option<crate::poster::Want>, co
             did = Some(Did::Picture(Want::Save));
         }
     });
+    if !tools.shared {
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(egui::RichText::new(ONLY_YOU).size(11.5).color(p.dim)).wrap());
+    }
     did
 }
 
@@ -646,6 +769,105 @@ fn thousands(n: u64) -> String {
     crate::catalog::grouped(n)
 }
 
+/// What a card draws, for its tests: every shape, and its texts with whether each is
+/// written whole (`poster::guard` reads a text cut short as the whole of it).
+#[cfg(test)]
+pub(crate) mod probe {
+    use super::*;
+    use eframe::egui::{Shape, epaint::ClippedShape};
+
+    /// A text as drawn: its words, where (as cut by its clip), how wide it is laid out,
+    /// and whether all of it is there (not ended in "…", not cut by its clip).
+    #[derive(Clone, Debug)]
+    pub struct Text {
+        pub text: String,
+        pub rect: Rect,
+        pub wide: f32,
+        pub tall: f32,
+        pub whole: bool,
+    }
+
+    /// What `add` draws in a window `size` big, at one pixel a point, the theme's
+    /// fonts in: the third frame's shapes (once fonts and sizes have settled).
+    pub fn shapes(size: egui::Vec2, mut add: impl FnMut(&mut Ui)) -> Vec<ClippedShape> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut shapes = Vec::new();
+        for frame in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), time: Some(frame as f64 * 0.1), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| add(ui));
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        shapes
+    }
+
+    fn walk<'a>(s: &'a Shape, clip: Rect, out: &mut Vec<(&'a Shape, Rect)>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+            Shape::Noop => {}
+            s => out.push((s, clip)),
+        }
+    }
+
+    /// Every shape among `shapes` that is one thing drawn, with its clip.
+    pub fn leaves(shapes: &[ClippedShape]) -> Vec<(&Shape, Rect)> {
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, cs.clip_rect, &mut out);
+        }
+        out
+    }
+
+    /// Every visible text among `shapes`.
+    pub fn texts(shapes: &[ClippedShape]) -> Vec<Text> {
+        leaves(shapes)
+            .into_iter()
+            .filter_map(|(s, clip)| match s {
+                Shape::Text(t) => {
+                    let laid = t.galley.rect.translate(t.pos.to_vec2());
+                    let rect = laid.intersect(clip);
+                    let seen = rect.width() > 0.0 && rect.height() > 0.0 && !t.galley.text().trim().is_empty();
+                    let whole = !t.galley.elided && (rect.width() - laid.width()).abs() <= 0.5 && (rect.height() - laid.height()).abs() <= 0.5;
+                    seen.then(|| Text { text: t.galley.text().to_owned(), rect, wide: laid.width(), tall: laid.height(), whole })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Where everything drawn among `shapes` is, each as cut by its clip.
+    pub fn bounds(shapes: &[ClippedShape]) -> Vec<Rect> {
+        leaves(shapes).into_iter().map(|(s, clip)| s.visual_bounding_rect().intersect(clip)).filter(|r| r.is_positive()).collect()
+    }
+
+    /// Every two texts written over each other by 1 x 2 points or more.
+    pub fn overlaps(texts: &[Text]) -> Vec<String> {
+        let as_guard: Vec<crate::poster::guard::Text> = texts.iter().map(|t| crate::poster::guard::Text { text: t.text.clone(), rect: t.rect }).collect();
+        crate::poster::guard::overlaps(&as_guard)
+    }
+
+    fn pick(name: &str, by: &str) -> Pick {
+        Pick { name: name.into(), by: by.into(), art: None }
+    }
+
+    /// A card with all it can hold, in names short enough to be written whole, and a
+    /// streak of `streak` days.
+    pub fn full_card(streak: u32) -> Card {
+        Card {
+            span: Span::Month,
+            artists: vec![pick("Ana", ""), pick("Bo", ""), pick("Cy", "")],
+            songs: vec![pick("First song", "Ana"), pick("Second song", "Bo"), pick("Third song", "Cy")],
+            album: Some(pick("An album", "Ana")),
+            hours: Some(36.0),
+            plays: Some(1_284),
+            streak: Some(streak),
+            since: Some(19_500),
+            list: Some(pick("Late nights", "")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,8 +913,8 @@ mod tests {
     }
 
     /// The card at 330 points (as beside the party's list), a friend's and one's own
-    /// with its span and picture under it, and its picture (600): no two texts written
-    /// over each other, and its figures whole: "1,101" days, never "1101 d…".
+    /// with its span and its picture's buttons on it, and its picture (600): no two
+    /// texts written over each other, and its figures whole: "1,101 d", never "1101 d…".
     #[test]
     fn a_stats_card_with_long_counts_and_streaks_writes_nothing_over_anything() {
         for span in [Span::Month, Span::AllTime] {
@@ -701,14 +923,15 @@ mod tests {
                 let texts = crate::poster::guard::drawn_whole(330.0, |ui| {
                     ui.set_width(330.0);
                     let who = Who { name: "Nguyễn Thị Minh Anh \u{2661} 東京の夜 and Many More Words", pic: None, own };
-                    show(ui, &who, &Body::Card(&card));
                     if own {
-                        controls(ui, span, None, false);
+                        show_own(ui, &who, &card, &Tools { making: None, copied: false, shared: false });
+                    } else {
+                        show(ui, &who, &Body::Card(&card));
                     }
                 });
                 let over = crate::poster::guard::overlaps(&texts);
                 assert!(over.is_empty(), "{span:?} own {own}: {over:#?}");
-                for whole in ["142,819", "1,101", "Plays", "Day streak"] {
+                for whole in ["142,819", "1,101 d", "Plays", "Streak"] {
                     assert!(texts.iter().any(|t| t.text == whole), "{span:?}: {whole} not written whole: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
                 }
                 assert!(!texts.iter().any(|t| t.text.contains("Songs") || t.text.contains("songs played") || t.text.contains("days streak")));
@@ -719,7 +942,72 @@ mod tests {
             });
             let over = crate::poster::guard::overlaps(&texts);
             assert!(over.is_empty(), "{span:?} picture: {over:#?}");
+            // (The picture says its streak as it did: the days large, by "day streak".)
+            assert!(texts.iter().any(|t| t.text == "day streak") && !texts.iter().any(|t| t.text == "Streak" || t.text.ends_with(" d")), "{span:?} picture: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
         }
+    }
+
+    /// A card as a friend's is drawn, `width` wide: everything drawn.
+    fn card_drawn(width: f32, streak: u32) -> Vec<egui::epaint::ClippedShape> {
+        let card = probe::full_card(streak);
+        probe::shapes(vec2(width, 2000.0), |ui| {
+            ui.set_width(width);
+            show(ui, &Who { name: "Alex", pic: None, own: false }, &Body::Card(&card));
+        })
+    }
+
+    /// Every heading has room under it: 5 points at least between its line and what
+    /// it is over (there were under 2: "This month (30d)" sat on its tiles).
+    #[test]
+    fn a_heading_never_crowds_what_is_under_it() {
+        for width in [330.0, 340.0] {
+            let shapes = card_drawn(width, 23);
+            let (texts, bounds) = (probe::texts(&shapes), probe::bounds(&shapes));
+            for heading in [Span::Month.label(), "Top artists", "Top songs", "Top album", "Showcased playlist"] {
+                let at = texts.iter().find(|t| t.text == heading).unwrap_or_else(|| panic!("{heading} isn't written")).rect;
+                // (What starts under its line: not what is beside it.)
+                let under = bounds.iter().filter(|r| r.top() >= at.bottom() - 4.0).map(|r| r.top()).fold(f32::INFINITY, f32::min);
+                assert!(under - at.bottom() >= 5.0, "{width}: {heading} ends at {}, what is under it starts at {under}", at.bottom());
+            }
+        }
+    }
+
+    /// The songs', the album's and the playlist's names start on one line down the
+    /// card (the album's and the playlist's were 10 points left of the songs').
+    #[test]
+    fn the_songs_the_album_and_the_playlist_are_named_on_one_rail() {
+        for width in [330.0, 340.0] {
+            let texts = probe::texts(&card_drawn(width, 23));
+            let left = |name: &str| texts.iter().find(|t| t.text == name).unwrap_or_else(|| panic!("{name} isn't written")).rect.left();
+            let rail = left("First song");
+            for name in ["Second song", "Third song", "An album", "Late nights", "Playlist"] {
+                assert!((left(name) - rail).abs() <= 0.5, "{width}: {name} starts at {}, the songs at {rail}", left(name));
+            }
+            // (And the songs' rail is where it was: their place, then their cover.)
+            assert!((rail - (14.0 + 64.0)).abs() <= 0.5, "{width}: {rail}");
+        }
+    }
+
+    /// The streak's tile is written whole, its name and its days, the shortest streak
+    /// and the longest: "Day streak" was cut to "Day stre…" in a row of three.
+    #[test]
+    fn the_streak_tile_is_written_whole() {
+        for width in [330.0, 340.0] {
+            // (The room for a tile's name: its tile, less its padding and its icon.)
+            let room = (width - 28.0 - 16.0) / 3.0 - 20.0 - 15.0;
+            for (days, said) in [(1, "1 d"), (23, "23 d"), (1101, "1,101 d")] {
+                let texts = probe::texts(&card_drawn(width, days));
+                let cut: Vec<&probe::Text> = texts.iter().filter(|t| !t.whole).collect();
+                assert!(cut.is_empty(), "{width}, {days} days: cut short: {cut:?}");
+                let name = texts.iter().find(|t| t.text == "Streak").unwrap_or_else(|| panic!("{width}: no Streak among {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>()));
+                assert!(name.wide <= room, "{width}: Streak is {} wide in {room}", name.wide);
+                // Its days at the size of the other figures: not made smaller to fit.
+                let (figure, plays) = (texts.iter().find(|t| t.text == said).unwrap_or_else(|| panic!("{width}: no {said:?}")), texts.iter().find(|t| t.text == "1,284").unwrap());
+                assert!((figure.tall - plays.tall).abs() <= 0.01 && (figure.rect.top() - plays.rect.top()).abs() <= 0.5, "{width}: {figure:?} {plays:?}");
+            }
+        }
+        // Said in words on hover, and on the picture, as it was.
+        assert_eq!(streak_said(23), "23-day streak");
     }
 
     /// One's own empty card speaks to them, never of "they": a friend's says "they".
