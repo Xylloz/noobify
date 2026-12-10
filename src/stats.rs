@@ -67,18 +67,22 @@ impl Play {
 
     /// Where it was played from, as `SOURCES` names them: a file of this PC's and a
     /// record from the catalogue (the open one's, or Discogs') are their own, not
-    /// Spotify's, which is a song of Spotify's and one read from its history.
-    fn source(&self) -> usize {
+    /// Spotify's, which is a song of Spotify's and one read from its history. None for
+    /// a listen that says neither (one read from Apple Music's history, a song known
+    /// only by its name): it is nobody's, and never Spotify's for want of a better guess.
+    fn source(&self) -> Option<usize> {
         if self.uri.starts_with("youtube:") {
-            1
+            Some(1)
         } else if self.uri.starts_with("soundcloud:") {
-            2
+            Some(2)
         } else if crate::local::is_local(&self.uri) {
-            3
+            Some(3)
         } else if crate::youtube::is_record(&self.uri) {
-            4
+            Some(4)
+        } else if self.uri.starts_with("spotify:") || self.from.starts_with("spotify-") {
+            Some(0)
         } else {
-            0
+            None
         }
     }
 }
@@ -1376,7 +1380,9 @@ fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
     for p in &plays {
         hours[hour_of(p.at)] += 1;
         weekdays[weekday(day_of(p.at))] += p.ms as u64;
-        sources[p.source()] += p.ms as u64;
+        if let Some(from) = p.source() {
+            sources[from] += p.ms as u64;
+        }
     }
     let in_span = || days.range(from..=to);
     let busiest = in_span().max_by_key(|(day, d)| (d.0, d.1, **day)).map(|(day, d)| (*day, d.0, d.1));
@@ -1407,7 +1413,7 @@ fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
     let mut mixes = top(&long, 50, |p| Some((p.name.clone(), p.artist.clone())));
     mixes.sort_by(|a, b| b.ms.cmp(&a.ms).then(a.name.cmp(&b.name)));
     let mut ever = [false; SOURCES.len()];
-    all.iter().for_each(|p| ever[p.source()] = true);
+    all.iter().filter_map(Play::source).for_each(|from| ever[from] = true);
 
     // An artist is shown by their portrait; failing that, by a cover of theirs.
     let mut artists = top(&plays, 48, |p| (!p.artist.is_empty()).then(|| (p.artist.clone(), String::new())));
@@ -2908,7 +2914,7 @@ mod tests {
     #[test]
     fn played_from_counts_files_and_catalogue_records_as_their_own() {
         let day = 86_400;
-        let from = |uri: &str| heard_at(uri, "Song", "Artist", 500 * day).source();
+        let from = |uri: &str| heard_at(uri, "Song", "Artist", 500 * day).source().unwrap();
         assert_eq!(SOURCES[from("spotify:track:a")], "Spotify");
         assert_eq!(SOURCES[from("youtube:abc")], "YouTube");
         assert_eq!(SOURCES[from("soundcloud:1")], "SoundCloud");
@@ -2922,6 +2928,14 @@ mod tests {
         assert_eq!(s.ever, [false, false, false, true, true]);
         let shown: Vec<&str> = SOURCES.iter().enumerate().filter(|(i, _)| source_shown(*i, &s.ever)).map(|(_, n)| *n).collect();
         assert_eq!(shown, ["YouTube", "SoundCloud", "Local", "Catalogue"]);
+        // A listen that says nothing of where it is from is nobody's: one read from Apple
+        // Music's history (a song known by its name) was counted as Spotify's. One read
+        // from Spotify's own history is Spotify's, whatever it is known by.
+        let apple = Play { uri: crate::resolve::named_uri("Daft Punk", "One More Time"), from: "apple-privacy".into(), ..heard_at("", "One More Time", "Daft Punk", 500 * day) };
+        let export = Play { uri: "import:daft punk:one more time".into(), from: "spotify-export".into(), ..apple.clone() };
+        assert_eq!((apple.source(), export.source(), heard_at("", "A", "B", 500 * day).source(), heard_at("spotify:local:a:b:c:1", "A", "B", 500 * day).source()), (None, Some(0), None, Some(0)));
+        let s = summarise(&[apple, heard_at("youtube:abc", "B", "Artist", 500 * day)], &Looks::default(), 0, 500);
+        assert_eq!((s.sources, s.ever), ([0, 200_000, 0, 0, 0], [false, true, false, false, false]));
         // As before for the rest: YouTube and SoundCloud always, Spotify once played from.
         assert!(!source_shown(0, &[false; 5]) && source_shown(1, &[false; 5]) && source_shown(2, &[false; 5]) && !source_shown(3, &[false; 5]));
         assert!(source_shown(0, &[true, false, false, false, false]));

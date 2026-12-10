@@ -1,7 +1,8 @@
 //! The parity matrix: every surface a song is shown on, against every place a song
 //! comes from, has the same menu; every party role against every action has one
 //! outcome. And the guards that keep it so: no right-click menu attached anywhere but
-//! `entity_menu`, and no song's menu reached but through the one dispatcher.
+//! `entity_menu`, no song's menu reached but through the one dispatcher, and no listen
+//! taken for Spotify's for want of knowing where it is from.
 
 use crate::api::Track;
 use crate::arrange::Place as Origin;
@@ -178,4 +179,16 @@ fn a_song_s_menu_is_reached_through_the_one_dispatcher() {
     for (file, n, line) in code_lines() {
         assert!(file == "views.rs" || file == "parity_matrix_tests.rs" || !line.contains("song_menu("), "{file}:{n}: {line}");
     }
+}
+
+/// Where a listen was played from is said only by what says it (see `stats::Play`):
+/// its reckoning never ends in a bare Spotify for a uri it does not know.
+#[test]
+fn a_listen_of_unknown_origin_is_never_taken_for_spotify_s() {
+    let stats = include_str!("stats.rs");
+    let at = stats.find("    fn source(&self) -> Option<usize> {").expect("it says when it does not know");
+    let body = &stats[at..at + stats[at..].find("\n    }\n").unwrap()];
+    assert!(body.contains("} else if self.uri.starts_with(\"spotify:\") || self.from.starts_with(\"spotify-\") {\n            Some(0)\n        } else {\n            None\n        }"), "{body}");
+    assert!(!body.contains("else {\n            0\n") && !body.contains("else {\n            Some(0)\n        }\n    "), "{body}");
+    assert!(!stats.contains("fn source(&self) -> usize"));
 }
