@@ -933,6 +933,63 @@ mod tests {
         assert!(!texts.iter().any(|t| ["30d", "All-Time", "Copy PNG", "Save PNG"].contains(&t.text.as_str()) || t.text.starts_with("Only you see it")), "{:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
     }
 
+    /// The fades drawn over one's own card where it scrolls (see `stats_card::fade`):
+    /// where each is, from the card's own colour to nothing.
+    fn fades(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        let bg = crate::theme::pal().bg.to_opaque();
+        crate::stats_card::probe::leaves(shapes)
+            .into_iter()
+            .filter_map(|(s, _)| match s {
+                egui::Shape::Mesh(m) if m.vertices.len() == 4 && m.vertices.iter().any(|v| v.color == bg) && m.vertices.iter().any(|v| v.color == egui::Color32::TRANSPARENT) && m.vertices.iter().all(|v| v.color == bg || v.color == egui::Color32::TRANSPARENT) => Some(m.calc_bounds()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// In a window too low for all of one's own card (the least, 680 high, and a card
+    /// with all it can hold), what is over its foot scrolls and fades into the card at
+    /// the edge it goes on past, so no heading is cut through; and its foot is whole
+    /// in the window. In a window 720 high all of it is there: nothing scrolls, and
+    /// nothing fades.
+    #[test]
+    fn ones_own_card_scrolls_and_fades_over_its_foot_in_a_low_window_and_not_in_one_720_high() {
+        use crate::stats_card::probe;
+        for width in [330.0, 340.0] {
+            let shapes = own_drawn_in(width, 680.0, false, probe::full_card(23));
+            let texts = probe::texts(&shapes);
+            let at = |words: &str| texts.iter().find(|t| t.text.starts_with(words)).unwrap_or_else(|| panic!("{width}: {words:?} isn't written"));
+            // Its foot: whole, in the window.
+            for words in ["Copy PNG", "Save PNG", "Only you see it"] {
+                assert!(at(words).whole && at(words).rect.bottom() <= 680.0, "{width}: {:?}", at(words));
+            }
+            // It scrolls: the last of it isn't all in sight.
+            assert!(!texts.iter().any(|t| t.text == "Late nights" && t.whole), "{width}: all of the card is in sight in a window 680 high");
+            // And fades at the edge it goes on past, just over the foot's hairline;
+            // not at its top, where it starts.
+            let drawn = fades(&shapes);
+            assert_eq!(drawn.len(), 1, "{width}: {drawn:?}");
+            let fade = drawn[0];
+            assert!(fade.height() >= 16.0 && fade.width() >= width - 4.0, "{width}: {fade:?}");
+            assert!(fade.bottom() < at("Copy PNG").rect.top() && fade.bottom() > at("Copy PNG").rect.top() - 40.0 && fade.top() > at("Top songs").rect.bottom(), "{width}: {fade:?}");
+
+            // 720 high, and shared in parties: all of it, nothing scrolled or faded.
+            let shapes = own_drawn_in(width, 720.0, true, probe::full_card(23));
+            let texts = probe::texts(&shapes);
+            for words in ["Top artists", "Top songs", "Top album", "Showcased playlist", "Late nights", "Copy PNG", "Save PNG"] {
+                let found = texts.iter().find(|t| t.text.starts_with(words)).unwrap_or_else(|| panic!("{width} x 720: {words:?} isn't written"));
+                assert!(found.whole && found.rect.bottom() <= 720.0, "{width} x 720: {found:?}");
+            }
+            assert!(texts.iter().all(|t| t.whole) && fades(&shapes).is_empty(), "{width} x 720: {:?} {:?}", texts.iter().filter(|t| !t.whole).collect::<Vec<_>>(), fades(&shapes));
+        }
+        // (A friend's card, and the card as a picture, never fade: they don't scroll.)
+        let card = probe::full_card(23);
+        let shapes = probe::shapes(egui::vec2(330.0, 400.0), |ui| {
+            ui.set_width(330.0);
+            crate::stats_card::show(ui, &Who { name: "Alex", pic: None, own: false }, &Body::Card(&card));
+        });
+        assert!(fades(&shapes).is_empty());
+    }
+
     fn play(at: u64, name: &str, artist: &str, art: Option<&str>) -> Play {
         Play { at, ms: 200_000, uri: format!("youtube:{name}"), name: name.into(), artist: artist.into(), album: format!("{artist} LP"), art: art.map(str::to_owned), dur: 200_000, from: String::new(), credit: String::new() }
     }

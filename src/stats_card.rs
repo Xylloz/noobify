@@ -159,8 +159,25 @@ pub fn show_own(ui: &mut Ui, who: &Who, card: &Card, tools: &Tools) -> Option<Di
     show_with(ui, who, &Body::Card(card), Some(tools))
 }
 
-/// The room kept between one's own card and the window's edges, above and below.
-const WINDOW_MARGIN: f32 = 8.0;
+/// The room kept between one's own card and the window's edges, above and below (so
+/// that a card with all it can hold, shared in parties, is whole in a window 720 high).
+const WINDOW_MARGIN: f32 = 6.0;
+
+/// How far what scrolls on one's own card fades into the card at an edge it goes on past.
+const FADE: f32 = 22.0;
+
+/// What scrolls on one's own card fading into the card (`bg`) over `tall` points at
+/// `y`, across `across`: gone at `y`, whole `tall` points from it (up, for `tall` under 0).
+fn fade(across: egui::Rangef, y: f32, tall: f32, bg: egui::Color32) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    for (at, colour) in [(y, bg), (y + tall, egui::Color32::TRANSPARENT)] {
+        mesh.colored_vertex(pos2(across.min, at), colour);
+        mesh.colored_vertex(pos2(across.max, at), colour);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    egui::Shape::mesh(mesh)
+}
 
 fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>) -> Option<Did> {
     let p = pal();
@@ -189,8 +206,19 @@ fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>) -> Opti
                         let around = pad + HEADER + HEADER_GAP + footer_tall(ui, tools) + pad;
                         let most = (ui.ctx().content_rect().height() - 2.0 * WINDOW_MARGIN - around).max(120.0);
                         ui.spacing_mut().scroll.floating_allocated_width = 0.0;
-                        did = egui::ScrollArea::vertical().id_salt("own stats card").max_height(most).min_scrolled_height(most).auto_shrink([false, true]).show(ui, |ui| figures_and_tops(ui, card, true, true)).inner;
+                        let scrolled = egui::ScrollArea::vertical().id_salt("own stats card").max_height(most).min_scrolled_height(most).auto_shrink([false, true]).show(ui, |ui| figures_and_tops(ui, card, true, true));
                         let edge = egui::Rangef::new(top.x + 1.0, top.x + width - 1.0);
+                        // Where it goes on past an edge, it fades into the card there:
+                        // a heading is never cut through. (On the card in the window
+                        // alone: its picture is drawn whole, by `poster`.)
+                        let (seen, at) = (scrolled.inner_rect, scrolled.state.clamped_offset().y);
+                        if at > 0.5 {
+                            ui.painter().add(fade(edge, seen.top(), FADE, p.bg.to_opaque()));
+                        }
+                        if scrolled.content_size.y - at > seen.height() + 0.5 {
+                            ui.painter().add(fade(edge, seen.bottom(), -FADE, p.bg.to_opaque()));
+                        }
+                        did = scrolled.inner;
                         if let Some(pressed) = footer(ui, tools, edge) {
                             did = Some(pressed);
                         }
