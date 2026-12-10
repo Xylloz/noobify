@@ -25,7 +25,7 @@ const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".wrangler"
 // Explicit allowlist for Rust `Command::new(...)` sites that intentionally launch a
 // user-facing Windows GUI app via `procs::outside` (Explorer, only ever from `procs::open`
 // and `procs::reveal`; the installer and a relaunch from src/update.rs), run only on non-Windows (`open`,
-// `xdg-open`, `xdg-mime`, a fatal start's message box, a test's `sh`; all live in src/procs.rs behind `#[cfg(not(windows))]`),
+// `xdg-open`, `xdg-mime`, a test's `sh`; all four live in src/procs.rs behind `#[cfg(not(windows))]`),
 // or are a `#[cfg(test)]` dummy sentinel. Entries are anchored by `(file, anchor, count)`
 // rather than hardcoded line numbers so unrelated edits never cause false positives, while
 // any extra or stale unguarded `Command::new` call fails deterministically.
@@ -57,13 +57,6 @@ export const ALLOWED_RUST = Object.freeze([
     count: 1,
     kind: "NON_WINDOWS",
     reason: '#[cfg(all(unix, not(target_os = "macos")))] procs::xdg_mime: Linux `xdg-mime default`, which says which desktop entry opens noobify:// links',
-  },
-  {
-    file: "src/procs.rs",
-    anchor: "let mut cmd = Command::new(&line[0])",
-    count: 1,
-    kind: "NON_WINDOWS",
-    reason: "#[cfg(not(windows))] procs::dialog: the desktop's own message box for a fatal start (macOS `osascript`; Linux `zenity`, then `kdialog`), only with a desktop to show it on and never on a test's run; Windows says the same with MessageBoxW, which starts nothing",
   },
   {
     file: "src/procs.rs",

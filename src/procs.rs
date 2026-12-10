@@ -291,49 +291,6 @@ fn hand_over(cmd: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether there is a desktop here to show a message box on (macOS, Linux): a
-/// display on Linux (X11's or Wayland's), and nowhere on a build server (`CI`) or,
-/// on a Mac, over a remote shell, where a box would open on a screen nobody is at.
-#[cfg(not(windows))]
-fn desktop_here(mac: bool, display: bool, wayland: bool, ci: bool, remote: bool) -> bool {
-    !ci && if mac { !remote } else { display || wayland }
-}
-
-/// The programs that can show `text` as a message box, each with what it is given, in
-/// the order they are tried: macOS's own `osascript`; on Linux `zenity` (GNOME and
-/// most others), then `kdialog` (KDE). The text is one argument of its own, never
-/// part of a script or of markup, so nothing in it is carried out.
-#[cfg(not(windows))]
-fn dialog_lines(mac: bool, text: &str) -> Vec<Vec<String>> {
-    let text: String = text.chars().take(2000).collect();
-    let line = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<String>>();
-    if mac {
-        vec![line(&["osascript", "-e", "on run argv", "-e", "display dialog (item 1 of argv) with title \"noobify\" buttons {\"OK\"} default button 1 with icon stop", "-e", "end run", "--", &text])]
-    } else {
-        vec![line(&["zenity", "--error", "--title=noobify", "--no-markup", "--width=420", &format!("--text={text}")]), line(&["kdialog", "--title", "noobify", "--error", &text])]
-    }
-}
-
-/// Says `text` in a message box of the desktop's own (macOS, Linux), for what has to
-/// be said when noobify has no window to say it in. Best effort, and never waited
-/// for: the box is started and left to itself, so a desktop that never shows it, or
-/// a box nobody closes, holds nothing up. False when none was started: no desktop
-/// (see `desktop_here`), a test's run, or none of the programs is here. Then it is
-/// only said on stderr, as it is in any case (see `alert`).
-#[cfg(not(windows))]
-pub fn dialog(text: &str) -> bool {
-    let set = |name: &str| crate::args::var_os(name).is_some_and(|v| !v.is_empty());
-    let mac = cfg!(target_os = "macos");
-    if cfg!(test) || crate::offscreen() || !desktop_here(mac, set("DISPLAY"), set("WAYLAND_DISPLAY"), set("CI"), set("SSH_CONNECTION") || set("SSH_TTY")) {
-        return false;
-    }
-    dialog_lines(mac, text).iter().any(|line| {
-        let mut cmd = Command::new(&line[0]);
-        cmd.args(&line[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        hand_over(&mut cmd).is_ok()
-    })
-}
-
 /// Opens a file, a folder or a link with whatever the system opens it with (macOS,
 /// Linux): the browser, the file manager. Those keep running after noobify closes.
 #[cfg(not(windows))]
@@ -569,39 +526,6 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
-
-    /// A fatal start's message box (macOS, Linux) is only for a desktop someone is
-    /// at: never a build server's, never without a display, never on a test's run.
-    #[cfg(not(windows))]
-    #[test]
-    fn a_message_box_is_only_shown_where_there_is_a_desktop() {
-        // Linux: a display, X11's or Wayland's.
-        assert!(desktop_here(false, true, false, false, false));
-        assert!(desktop_here(false, false, true, false, false));
-        assert!(!desktop_here(false, false, false, false, false), "headless: stderr only");
-        assert!(!desktop_here(false, true, true, true, false), "a build server: stderr only");
-        // (Over ssh with a display forwarded, the box opens where the person is.)
-        assert!(desktop_here(false, true, false, false, true));
-        // A Mac: its own screen, not a remote shell or a build server.
-        assert!(desktop_here(true, false, false, false, false));
-        assert!(!desktop_here(true, false, false, false, true));
-        assert!(!desktop_here(true, false, false, true, false));
-        // The words are an argument of their own, whatever is in them.
-        let odd = "--help \"; rm -rf ~ $(x) `y` <b>bold</b>\nline two";
-        let mac = dialog_lines(true, odd);
-        assert_eq!(mac.len(), 1);
-        assert_eq!((mac[0][0].as_str(), mac[0].last().unwrap().as_str()), ("osascript", odd));
-        assert_eq!(mac[0][mac[0].len() - 2], "--", "after --, nothing is an option");
-        assert!(mac[0][..mac[0].len() - 1].iter().all(|a| !a.contains("rm -rf")), "the script itself never holds the words");
-        let linux = dialog_lines(false, odd);
-        assert_eq!(linux.iter().map(|l| l[0].as_str()).collect::<Vec<_>>(), ["zenity", "kdialog"]);
-        assert!(linux[0].contains(&"--no-markup".to_owned()) && linux[0].last().unwrap() == &format!("--text={odd}"));
-        assert_eq!((linux[1][3].as_str(), linux[1][4].as_str()), ("--error", odd));
-        // Long words are cut, not handed over whole.
-        assert_eq!(dialog_lines(true, &"x".repeat(9000))[0].last().unwrap().chars().count(), 2000);
-        // A test's run starts nothing, display or none.
-        assert!(!dialog("never shown"));
-    }
 
     // `cmd` starts `ping`, which holds the pipe as yt-dlp's real process does.
     #[cfg(windows)]

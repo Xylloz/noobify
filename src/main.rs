@@ -1180,14 +1180,12 @@ pub(crate) fn alert(text: &str) {
     if crate::offscreen() {
         eprintln!("noobify: {text}");
     }
-    // macOS, Linux: on stderr always (a terminal, a log), and in a message box of the
-    // desktop's own where there is a desktop to show one on (see `procs::dialog`,
-    // which starts it and never waits: no start is held up, with or without a screen).
+    // macOS, Linux: on stderr only (a terminal, a log). No message
+    // box there: one would mean starting another program (osascript, zenity, kdialog),
+    // and every program noobify starts is held to the no-popup check
+    // (scripts/check-no-popup.mjs), which is not given an exception for it.
     #[cfg(not(windows))]
-    {
-        eprintln!("noobify: {text}");
-        procs::dialog(text);
-    }
+    eprintln!("noobify: {text}");
 }
 
 /// Whether noobify.exe was opened straight out of the zip: Windows then unpacks the
