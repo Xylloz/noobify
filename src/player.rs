@@ -4865,6 +4865,10 @@ impl Engine {
         };
         let key = youtube::key_of(&source);
         let in_ms = go.cue.in_ms;
+        // (Couldn't be got ready for this once: not again every look, see `stage_failed`.)
+        if self.stage_failed(&go.to.uri, &key, in_ms) {
+            return call_off(self, "the next song couldn't be got ready");
+        }
         if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == go.to.uri && st.key == key && st.at == in_ms) {
             self.yt_count += 1;
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
@@ -10733,6 +10737,41 @@ mod mix_tests {
         let n = engine.loads.load(Ordering::SeqCst);
         rt.block_on(engine.command(Cmd::Seek(n, 1_000)));
         assert!(engine.party_arm.is_none());
+    }
+
+    /// The room's next song couldn't be got ready here (a damaged file): the blend with
+    /// the room is let go of, not tried again at every look until its moment is past
+    /// (a decoder begun each 100 ms). The room's word of the song plays it, as any.
+    #[test]
+    fn party_step_does_not_restage_failed_next_song() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        // (The room's song again, Repeat one: got ready from the audio playing, here
+        // whatever it is.)
+        let song = "youtube:partyDDDDDD";
+        let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+        {
+            let mut s = state.locked();
+            s.queue = vec![Track { uri: song.into(), ..Default::default() }];
+            s.index = Some(0);
+            (s.playing, s.loading) = (true, false);
+        }
+        engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+        let go = party_go(song, song, crate::along::now_ms() + 300);
+        let key = youtube::key_of(&engine.source_now(&go.to).expect("a source"));
+        // Got ready once, it failed (as `youtube_event` keeps it).
+        engine.crossfade_staged = Some(CrossfadeStaged { number: 7, playback: youtube::Playback::idle_for_tests(), uri: song.into(), key: key.clone(), at: go.cue.in_ms, ready: false });
+        engine.party_arm = Some(go.clone());
+        engine.youtube_event(7, youtube::Event::Failed("the sound couldn't be read".into()));
+        assert!(engine.crossfade_staged.is_none() && engine.stage_failed(song, &key, go.cue.in_ms));
+        // The next look: let go of, nothing begun.
+        let count = engine.yt_count;
+        engine.party_gen += 1;
+        engine.party_step(engine.party_gen);
+        assert_eq!(engine.yt_count, count, "a decoder begun again for a song that couldn't be read");
+        assert!(engine.party_arm.is_none() && engine.crossfade_staged.is_none());
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(None));
     }
 
     /// The blend with the room, begun: the room's next song is the one playing here now
