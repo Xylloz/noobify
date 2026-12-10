@@ -4544,6 +4544,11 @@ impl Engine {
             self.crossfade_staged = None;
             return self.crossfade_after(prime - pos);
         }
+        // (Past where a blend still fits, as after a jump to the song's last moments:
+        // the song plays out and the next starts as usual, nothing got ready for it.)
+        if armed(&plan, pos).is_none() {
+            return again(self);
+        }
         if !self.crossfade_staged.as_ref().is_some_and(|st| st.uri == next.uri && st.key == key && st.at == plan.in_ms) {
             self.yt_count += 1;
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
@@ -11105,6 +11110,52 @@ mod mix_tests {
         assert!(paused(&mut lanes));
         engine.preview_stop(None);
         assert_eq!(preview_state().stage, PreviewStage::Idle);
+    }
+
+    /// A jump to the song's last half second, where no blend fits any more (under
+    /// `CROSSFADE_LEAST_MS` is left): the next song is not got ready, no decoder begun
+    /// for a blend that can't be; nor is one got ready before kept. (The song again,
+    /// under Repeat one: its audio is here whatever it is.)
+    #[test]
+    fn seek_inside_last_second_does_not_spawn_staged_decoder() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        CROSSFADE_HERE.with(|c| c.set(Some(6)));
+        // (198 s in, with 2 s of blend left and the next got ready: begun, so the look
+        // does get as far as getting one ready, where one fits.)
+        for (pos, fits) in [(199_500, false), (199_001, false), (198_000, true)] {
+            for staged in if fits { vec![true] } else { vec![false, true] } {
+                let (mut engine, _tx, _lanes, state) = super::tests::test_engine();
+                let song = Track { uri: "youtube:aaaaaaaaaaa".into(), duration_ms: 200_000, ..Default::default() };
+                {
+                    let mut s = state.locked();
+                    s.queue = vec![song.clone()];
+                    s.index = Some(0);
+                    s.repeat = Repeat::Track;
+                    (s.playing, s.loading, s.pos_ms, s.pos_at) = (true, false, pos, Instant::now());
+                }
+                let source = engine.source_now(&song).expect("a source");
+                let (playback, _audio) = youtube::Playback::whole_for_tests(200_000);
+                engine.yt = Some((1, playback));
+                if staged {
+                    engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: song.uri.clone(), key: youtube::key_of(&source), at: 0, ready: true });
+                }
+                let (count, loads) = (engine.yt_count, engine.loads.load(Ordering::SeqCst));
+                engine.crossfade_check(engine.xf_gen);
+                if fits {
+                    assert!(engine.crossfade_go.is_some() && engine.fading_yt.is_some() && engine.crossfade_staged.is_some(), "no blend with 2 s left");
+                    continue;
+                }
+                assert!(engine.crossfade_staged.is_none(), "{pos} ms in, one got ready before: {staged}");
+                assert_eq!((engine.yt_count, engine.loads.load(Ordering::SeqCst)), (count, loads), "{pos} ms in: a decoder begun, or the blend");
+                assert!(engine.crossfade_go.is_none() && engine.fading_yt.is_none());
+            }
+        }
+        CROSSFADE_HERE.with(|c| c.set(None));
+        // (Where one still fits, it is made: what is left of it, a second at least.)
+        let plan = seam_plan(6_000, TransitionMode::Fade, 200_000, 200_000, NO_BARS, None).unwrap();
+        assert!(armed(&plan, 198_500).is_some_and(|spec| (spec.fade_secs - 1.5).abs() < 1e-3));
+        assert!(armed(&plan, 199_500).is_none());
     }
 
     /// Crossfade set to 0 as a blend plays: the song coming in is told to end the blend
