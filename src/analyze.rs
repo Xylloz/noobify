@@ -1068,14 +1068,15 @@ struct Match {
 }
 
 impl Match {
-    /// Whether the two can be beat-locked: the next song's beat is the first's within
-    /// what the player glides (`output::GLIDE_MIN..=GLIDE_MAX`, 6% slower or faster).
-    /// One measure for every beat-locked way and for the glide itself: by the tempos'
-    /// difference as a share of the first's, a next song 6% slower passed where it
-    /// couldn't glide (and so never locked), and one up to 6% faster that could was
-    /// turned away.
+    /// Whether the two can be beat-locked: their tempos no more than `GLIDE_DELTA` of
+    /// the first's apart, and the next song's speed for its beat to be the first's
+    /// within what the player glides (`output::GLIDE_MIN..=GLIDE_MAX`). Both, as one
+    /// measure for every beat-locked way and for the glide itself: each alone lets
+    /// through what the other turns away (a next song 6% slower by the first, which
+    /// can't glide; one 6.4% faster by the second), and nothing locks that either
+    /// would not have.
     fn locks(&self) -> bool {
-        (crate::output::GLIDE_MIN as f64..=crate::output::GLIDE_MAX as f64).contains(&self.speed)
+        self.delta <= GLIDE_DELTA && (crate::output::GLIDE_MIN as f64..=crate::output::GLIDE_MAX as f64).contains(&self.speed)
     }
 }
 
@@ -1138,8 +1139,10 @@ fn locked(a: &TrackAnalysis, b: &TrackAnalysis, m: Match, lo: f64, hi: f64, long
     Some((fade as u32, a.length_ms - a0.round() as u32, in_ms as u32))
 }
 
-/// How far apart two songs' tempos may be for a `Rise` at all (14% of the first's; to
-/// be beat-locked, the next gliding in at the first's: see `Match::locks`).
+/// How far apart two songs' tempos may be (a share of the first's) to be beat-locked,
+/// the next gliding in at the first's (6%, and within the player's own
+/// `output::GLIDE_MIN..=GLIDE_MAX`: see `Match::locks`), and for a `Rise` at all (14%).
+pub const GLIDE_DELTA: f64 = 0.06;
 pub const RISE_DELTA: f64 = 0.14;
 
 /// The next song's speed as it glides in (the first's tempo over the next's, at the
@@ -1800,10 +1803,12 @@ mod tests {
         assert!(d.tempo_glide.is_some(), "{d:?}");
     }
 
-    /// The next song locks to the first's beat as far the one way as the other: up to 6%
-    /// slower or faster than its own speed (what the player glides), by one measure for
-    /// the beat-locked ways and the glide alike. Whatever is found near enough to lock
-    /// can glide; past 6% either way, nothing locks.
+    /// Whether two songs lock beat to beat and whether the next can glide in are asked
+    /// by one measure: their tempos within 6% of the first's, and the next's speed
+    /// within what the player glides. Whatever locks can glide, and nothing locks past
+    /// either edge. The edges are where they were: from 120, a next song down to 113.3
+    /// (its speed 1.06) and up to 127.2 (6% of 120), never the 127.66 that the speed
+    /// alone (0.94) would let through.
     #[test]
     fn tempo_match_and_glide_eligibility_are_symmetric_at_six_percent() {
         let a = Song::new(120.0).read();
@@ -1812,31 +1817,34 @@ mod tests {
         let at = |r: f64, ratio: f64| TrackAnalysis { bpm: Some((x / (r * ratio)) as f32), ..a.clone() };
         let locked = |d: &AutoDecision| matches!(d.mode, TransitionMode::BassSwap | TransitionMode::Overlap);
         for ratio in [1.0, 2.0, 0.5] {
-            for off in [0.002, 0.02, 0.04, 0.059] {
-                for r in [1.0 - off, 1.0 + off] {
-                    let b = at(r, ratio);
-                    let m = tempo_match(&a, &b).unwrap();
-                    assert!(m.ratio == ratio && near(m.speed, r, 1e-4), "{r} at {ratio}x: {m:?}");
-                    assert!(m.locks(), "{r} at {ratio}x doesn't lock: {m:?}");
-                    assert!(glide_of(m).is_some_and(|g| near(g, r, 1e-4)), "{r} at {ratio}x locks and can't glide");
-                    let d = auto_plan(&a, &b);
-                    assert!(locked(&d) && d.tempo_glide.is_some_and(|g| near(g as f64, r, 1e-4)), "{r} at {ratio}x: {d:?}");
-                }
-            }
-            // Past 6%, either way alike: no lock, no glide.
-            for r in [0.939, 1.061, 0.92, 1.08] {
+            for r in [0.945, 0.96, 0.98, 0.998, 1.002, 1.02, 1.04, 1.059] {
                 let b = at(r, ratio);
                 let m = tempo_match(&a, &b).unwrap();
-                assert!(!m.locks() && glide_of(m).is_none(), "{r} at {ratio}x: {m:?}");
+                assert!(m.ratio == ratio && near(m.speed, r, 1e-4), "{r} at {ratio}x: {m:?}");
+                assert!(m.locks(), "{r} at {ratio}x doesn't lock: {m:?}");
+                assert!(glide_of(m).is_some_and(|g| near(g, r, 1e-4)), "{r} at {ratio}x locks and can't glide");
+                let d = auto_plan(&a, &b);
+                assert!(locked(&d) && d.tempo_glide.is_some_and(|g| near(g as f64, r, 1e-4)), "{r} at {ratio}x: {d:?}");
+            }
+            // Past either edge: no lock, no glide. (0.941 and 0.9425: a speed the player
+            // glides, the tempos more than 6% of the first's apart. 1.061 and 1.0625:
+            // tempos within 6%, a speed it doesn't glide.)
+            for r in [0.941, 0.9425, 1.061, 1.0625, 0.939, 0.92, 1.08] {
+                let b = at(r, ratio);
+                let m = tempo_match(&a, &b).unwrap();
+                assert!(m.ratio == ratio && !m.locks() && glide_of(m).is_none(), "{r} at {ratio}x: {m:?}");
                 let d = auto_plan(&a, &b);
                 assert!(!locked(&d) && d.tempo_glide.is_none(), "{r} at {ratio}x: {d:?}");
             }
+            // (Each measure alone would have let one of those through.)
+            let (fast, slow) = (tempo_match(&a, &at(0.9425, ratio)).unwrap(), tempo_match(&a, &at(1.0625, ratio)).unwrap());
+            assert!(fast.delta > GLIDE_DELTA && fast.speed >= crate::output::GLIDE_MIN as f64, "{fast:?}");
+            assert!(slow.delta <= GLIDE_DELTA && slow.speed > crate::output::GLIDE_MAX as f64, "{slow:?}");
         }
-        // As the tempos read: from 120, a next song at 113.5 locks as one at 127.5 does
-        // (each within 6% of its own speed), and neither 113 nor 128.
+        // As the tempos read, the edges as they were: from 120, 113.3 to 127.2.
         let bpm = |y: f32| TrackAnalysis { bpm: Some(y), ..a.clone() };
         let from = TrackAnalysis { bpm: Some(120.0), ..a.clone() };
-        for (y, locks) in [(113.5, true), (127.5, true), (113.0, false), (128.0, false)] {
+        for (y, locks) in [(113.3, true), (113.5, true), (127.0, true), (127.1, true), (127.3, false), (127.5, false), (127.66, false), (113.1, false), (113.0, false), (128.0, false)] {
             let d = auto_plan(&from, &bpm(y));
             assert_eq!((locked(&d), d.tempo_glide.is_some()), (locks, locks), "120 into {y}: {d:?}");
         }
