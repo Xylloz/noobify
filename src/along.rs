@@ -3499,10 +3499,12 @@ fn obey(ask: &Value) {
 /// Whether an ask still fits the song playing: a jump, next or back says which song it
 /// was made in (`uri`), and one for a song the room has since left (a skip crossing it
 /// on the way) is not carried out in this one. Play and pause fit any song, and so
-/// does an ask from an older noobify, which doesn't say.
+/// does an ask from an older noobify, which doesn't say. `current` is the song as the
+/// host's player has it; the ask names it as the room was told it (see `shared_uri`: a
+/// file of the host's own goes by another name there).
 fn for_this_song(ask: &Value, current: Option<&str>) -> bool {
     let song_s_own = matches!(ask["do"].as_str(), Some("seek" | "next" | "prev"));
-    !song_s_own || ask["uri"].as_str().is_none_or(|uri| Some(uri) == current)
+    !song_s_own || ask["uri"].as_str().is_none_or(|uri| current.is_some_and(|c| shared_uri(c) == uri))
 }
 
 /// Whether this ask is newer than the last one heard from its listener (`by`, with
@@ -5008,6 +5010,16 @@ mod tests {
         // Pausing fits any song; an older listener's asks say no song.
         assert!(super::for_this_song(&json!({"do": "pause", "uri": "youtube:a"}), Some("youtube:b")));
         assert!(super::for_this_song(&json!({"do": "seek", "ms": 1000}), Some("youtube:b")));
+        // A file of the host's own: the room knows it by another name than the player
+        // here does, and a listener's jump, next or back names it that way.
+        let file = super::Track { uri: "local:/music/song.mp3".into(), name: "Song".into(), ..Default::default() };
+        let told = super::shareable(&file).uri;
+        assert!(super::is_private(&told) && told != file.uri);
+        for what in ["seek", "next", "prev"] {
+            assert!(super::for_this_song(&json!({"do": what, "ms": 1000, "uri": told}), Some(&file.uri)), "{what}");
+            assert!(!super::for_this_song(&json!({"do": what, "ms": 1000, "uri": told}), Some("local:/music/other.mp3")), "{what}");
+        }
+        assert!(!super::for_this_song(&seek("youtube:a"), None));
     }
 
     #[test]
