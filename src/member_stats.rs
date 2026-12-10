@@ -490,12 +490,33 @@ pub fn e2e_ask(name: &str, again: bool) -> Result<(), String> {
 // ---- On screen ----
 
 /// The card open beside the party's list: whose (their id), where their row was last
-/// drawn, and the frame it was opened on.
+/// drawn, the frame it was opened on, and the last one the party's list had it (see
+/// `show`).
 #[derive(Clone)]
 struct Open {
     id: String,
     row: Option<Rect>,
     since: u64,
+    shown: u64,
+}
+
+/// The card open, if the party's list is still there to show it: `show` is called each
+/// frame the list is drawn, and a card it wasn't called for since the frame before
+/// (the party over or left, the side panel closed or on the queue) is closed here,
+/// not left open unseen, where it would hold every shortcut (see `is_open`).
+fn open_now(ctx: &egui::Context) -> Option<Open> {
+    let open = ctx.data(|d| d.get_temp::<Option<Open>>(open_id())).flatten()?;
+    if still_shown(&open, ctx.cumulative_frame_nr()) {
+        return Some(open);
+    }
+    ctx.data_mut(|d| d.insert_temp::<Option<Open>>(open_id(), None));
+    None
+}
+
+/// Whether the card was opened, or had by the party's list, on this frame (`frame`) or
+/// the one before.
+fn still_shown(open: &Open, frame: u64) -> bool {
+    frame <= open.since.max(open.shown) + 1
 }
 
 fn open_id() -> egui::Id {
@@ -504,14 +525,14 @@ fn open_id() -> egui::Id {
 
 /// Whether a party member's listening stats card is currently open.
 pub fn is_open(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<Option<Open>>(open_id())).flatten().is_some()
+    open_now(ctx).is_some()
 }
 
 /// Opens `m`'s card beside their row in the party's list.
 pub fn open(ctx: &egui::Context, m: &crate::along::Member) {
     with(|a| a.open(&m.id, &m.name, Instant::now()));
     let since = ctx.cumulative_frame_nr();
-    ctx.data_mut(|d| d.insert_temp(open_id(), Some(Open { id: m.id.clone(), row: None, since })));
+    ctx.data_mut(|d| d.insert_temp(open_id(), Some(Open { id: m.id.clone(), row: None, since, shown: since })));
 }
 
 /// The menu entry that opens `m`'s card (`you`: their own).
@@ -537,7 +558,13 @@ pub fn row_drawn(ctx: &egui::Context, id: &str, row: Rect) {
 /// or its member leaving the party. Where it led, if anywhere.
 pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::Nav> {
     open_at_start(ctx, party);
-    let open = ctx.data(|d| d.get_temp::<Option<Open>>(open_id())).flatten()?;
+    let open = open_now(ctx)?;
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if let Some(o) = d.get_temp_mut_or_default::<Option<Open>>(open_id()).as_mut() {
+            o.shown = frame;
+        }
+    });
     let close = || ctx.data_mut(|d| d.insert_temp::<Option<Open>>(open_id(), None));
     let Some(m) = std::iter::once(&party.host).chain(&party.members).find(|m| m.id == open.id) else {
         close();
@@ -718,6 +745,45 @@ fn open_at_start(ctx: &egui::Context, party: &crate::along::Party) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One frame of the app, the party's list drawn in it (`party`) or not.
+    fn frame(ctx: &egui::Context, party: Option<&crate::along::Party>) {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(party) = party {
+                show(ui.ctx(), party);
+            }
+        });
+        // (Nothing is drawn of it here: the font's picture it would hand over is let go.)
+        out.textures_delta.clear();
+    }
+
+    /// A card left open as the party's list went (the party over or left, the side panel
+    /// closed or on the queue) is closed: nothing draws it, and it would hold every
+    /// shortcut, Back, Forward and Escape (see `App::any_overlay_open`).
+    #[test]
+    fn a_card_is_closed_once_the_party_s_list_is_no_longer_drawn() {
+        let ctx = egui::Context::default();
+        let m = crate::along::Member { id: "peer-1".into(), name: "Alex".into(), ..Default::default() };
+        let party = crate::along::Party { members: vec![m.clone()], ..Default::default() };
+        frame(&ctx, Some(&party));
+        open(&ctx, &m);
+        assert!(is_open(&ctx));
+        // Open for as long as the list is drawn, however long.
+        for _ in 0..5 {
+            frame(&ctx, Some(&party));
+            assert!(is_open(&ctx));
+        }
+        // The list gone: closed once a frame went by without it.
+        frame(&ctx, None);
+        assert!(!is_open(&ctx));
+        // And not back when the list is: closed, not hidden.
+        frame(&ctx, Some(&party));
+        frame(&ctx, Some(&party));
+        assert!(!is_open(&ctx));
+        // (By the frames alone.)
+        let o = Open { id: String::new(), row: None, since: 10, shown: 14 };
+        assert!(still_shown(&o, 14) && still_shown(&o, 15) && !still_shown(&o, 16));
+    }
 
     fn play(at: u64, name: &str, artist: &str, art: Option<&str>) -> Play {
         Play { at, ms: 200_000, uri: format!("youtube:{name}"), name: name.into(), artist: artist.into(), album: format!("{artist} LP"), art: art.map(str::to_owned), dur: 200_000, from: String::new(), credit: String::new() }
