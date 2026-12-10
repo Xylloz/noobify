@@ -9425,10 +9425,9 @@ mod mix_tests {
     #[test]
     fn a_party_guest_s_shuffle_stays_as_it_was() {
         crate::store::test_profile();
-        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
         let (tx, _rx) = lanes();
         let state = Arc::new(Mutex::new(super::tests::state(4)));
-        let handle = PlayerHandle { state: state.clone(), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() };
+        let handle = PlayerHandle { state: state.clone(), tx, loads: Default::default(), chosen: Default::default(), volume: Default::default() };
         let songs = state.locked().queue.clone();
         crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
         handle.cycle_shuffle();
