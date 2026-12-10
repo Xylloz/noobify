@@ -3404,7 +3404,7 @@ fn obey(ask: &Value) {
     }
     let upcoming = |uri: &str, at: u64| {
         let s = player.state.locked();
-        s.upcoming().get(at as usize).copied().filter(|&i| s.queue.get(i).is_some_and(|t| t.uri == uri))
+        s.upcoming().get(at as usize).copied().filter(|&i| s.queue.get(i).is_some_and(|t| told_as(&t.uri, uri)))
     };
     match what {
         "play" if !playing || ended => player.toggle(),
@@ -3501,6 +3501,13 @@ fn obey(ask: &Value) {
     }
 }
 
+/// Whether the song the host's player has as `here` is the one a listener's ask names
+/// (`told`, as the room was told it: see `shared_uri`): a file of the host's own goes
+/// by another name there than here, in the queue as when it plays (see `for_this_song`).
+fn told_as(here: &str, told: &str) -> bool {
+    shared_uri(here) == told
+}
+
 /// Whether an ask still fits the song playing: a jump, next or back says which song it
 /// was made in (`uri`), and one for a song the room has since left (a skip crossing it
 /// on the way) is not carried out in this one. Play and pause fit any song, and so
@@ -3509,7 +3516,7 @@ fn obey(ask: &Value) {
 /// file of the host's own goes by another name there).
 fn for_this_song(ask: &Value, current: Option<&str>) -> bool {
     let song_s_own = matches!(ask["do"].as_str(), Some("seek" | "next" | "prev"));
-    !song_s_own || ask["uri"].as_str().is_none_or(|uri| current.is_some_and(|c| shared_uri(c) == uri))
+    !song_s_own || ask["uri"].as_str().is_none_or(|uri| current.is_some_and(|c| told_as(c, uri)))
 }
 
 /// Whether this ask is newer than the last one heard from its listener (`by`, with
@@ -5081,6 +5088,24 @@ mod tests {
             assert!(!super::for_this_song(&json!({"do": what, "ms": 1000, "uri": told}), Some("local:/music/other.mp3")), "{what}");
         }
         assert!(!super::for_this_song(&seek("youtube:a"), None));
+    }
+
+    /// A song in the host's queue is taken out or moved by the name the room was told:
+    /// a file of the host's own too, which the queue shared names another way than the
+    /// player here does (the listener's "drop" and "move" found no such song).
+    #[test]
+    fn a_host_s_file_in_the_queue_is_found_by_the_name_the_room_was_told() {
+        let file = super::Track { uri: "local:/music/queued.mp3".into(), name: "Queued".into(), ..Default::default() };
+        let told = super::next_shared(std::slice::from_ref(&file))[0]["uri"].as_str().unwrap().to_owned();
+        assert!(super::is_private(&told) && told != file.uri);
+        assert!(super::told_as(&file.uri, &told));
+        assert!(!super::told_as("local:/music/another.mp3", &told));
+        // (A song any noobify can find goes by its own name, there and here.)
+        assert!(super::told_as("youtube:abc", "youtube:abc") && !super::told_as("youtube:abc", "youtube:abd"));
+        // As `obey` looks one up for "drop" and "move".
+        let code = include_str!("along.rs");
+        let obey = &code[code.find("fn obey(ask: &Value)").unwrap()..code.find("fn told_as").unwrap()];
+        assert!(obey.contains("s.queue.get(i).is_some_and(|t| told_as(&t.uri, uri))") && !obey.contains("|t| t.uri == uri"));
     }
 
     #[test]
