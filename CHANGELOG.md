@@ -16,7 +16,7 @@ Crates with real covers, Auto (DJ) and Playlist Mix, unified song menus across e
 - **Playlist Mix**: Give any playlist custom DJ transitions from its Mix bar with an inline seam editor, local **Preview**, shareable Mix links, and synced **Listening party Mix** blends.
 - **Four new mood themes & Theme colors**: **Dusk**, **Sakura**, **Moss**, and **Nord** bring the lineup to 11 themes, alongside **Theme colors** in Settings to pick any accent or customize every color slot with contrast checks and shareable theme codes.
 - **Native macOS and Linux builds**: Native builds for Apple Silicon Macs (unsigned preview) and x86_64 Linux are now published alongside Windows, using each system's keyring, media controls, fonts, and wording.
-- **Word-aligned lyrics & Genius notes**: Lyrics line up word by word in the language sung, with optional Genius lyric notes.
+- **Word-aligned lyrics**: Lyrics line up word by word in the language sung.
 
 ### Improved
 - **Song menus everywhere & library UX**: Every song row, card, queue item, search result, stats row, and the player bar now share one heart button and `⋯` / right-click menu; plus multi-disc album groupings, recent searches with one-click clear, explicit badges, Quick Grid play buttons, **Add to queue** / **Play next** for whole playlists and albums, saving albums to your library without Spotify, and offline artist pages.

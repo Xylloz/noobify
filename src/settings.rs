@@ -895,6 +895,8 @@ struct Has {
     update_auto: bool,
     experimental: bool,
     older: bool,
+    /// Genius is used in this build (`genius::ENABLED`): its notes have a row.
+    lyric_notes: bool,
 }
 
 /// Whether a row has anything to show: plays from other Spotify devices only with
@@ -909,6 +911,7 @@ fn present(row: Row, has: &Has) -> bool {
         Row::UpdateAuto => has.update_auto,
         Row::Experimental => has.experimental,
         Row::Older => has.older,
+        Row::LyricNotes => has.lyric_notes,
         _ => true,
     }
 }
@@ -1735,6 +1738,7 @@ impl App {
             update_auto: updating && update::installed(),
             experimental: updating && update::has_experimental(),
             older: update::can_go_back(),
+            lyric_notes: crate::genius::ENABLED,
         }
     }
 
@@ -3377,7 +3381,34 @@ mod tests {
 
     /// Everything there (Spotify connected, Discord open, a wallpaper theme…).
     fn all() -> Has {
-        Has { wallpaper: true, hidden: true, spotify: true, discord: true, discord_widget: true, update_auto: true, experimental: true, older: true }
+        Has { wallpaper: true, hidden: true, spotify: true, discord: true, discord_widget: true, update_auto: true, experimental: true, older: true, lyric_notes: true }
+    }
+
+    /// While Genius isn't used in a build (`genius::ENABLED`, off for 0.5.5), its notes
+    /// are off whatever was saved or is set, and Settings has no row for them, shown
+    /// or searched for; with it, the row is there as it was.
+    #[test]
+    fn lyric_notes_are_off_and_out_of_settings_unless_genius_is_enabled() {
+        let enabled = crate::genius::ENABLED;
+        crate::genius::set_on(true);
+        assert_eq!(crate::genius::on(), enabled, "on with Genius not used");
+        crate::genius::set_on(false);
+        assert!(!crate::genius::on());
+        // The row is there only as the build has it, and the page reads it from the build.
+        let has = Has { lyric_notes: enabled, ..all() };
+        assert_eq!(present(Row::LyricNotes, &has), enabled);
+        for query in ["", "genius", "lyric notes", "annotations"] {
+            assert_eq!(Filter::new(query, &has).shows(Row::LyricNotes), enabled, "{query:?}");
+            assert!(Filter::new(query, &all()).shows(Row::LyricNotes), "{query:?}: its words still find it where it is there");
+        }
+        assert!(!present(Row::LyricNotes, &Has::default()));
+        let src = include_str!("settings.rs").replace("\r\n", "\n");
+        let page = &src[src.find("    fn has(&self, cfg: &config::Config) -> Has {").unwrap()..src.find("    fn settings_body(").unwrap()];
+        assert!(page.contains("lyric_notes: crate::genius::ENABLED,"), "the page doesn't read the row from genius::ENABLED");
+        // Nothing is asked of Genius without it: its words are not looked for either.
+        let lyrics = include_str!("lyrics.rs").replace("\r\n", "\n");
+        assert_eq!(lyrics.matches("crate::genius::").count(), 2, "every use of Genius in lyrics.rs is behind ENABLED");
+        assert!(lyrics.contains("if crate::genius::ENABLED && plain.is_none() && untimed.is_none()\n        && let Some(lines) = crate::genius::lyrics(&artist, &title)"));
     }
 
     /// `entry` reads `ROWS` by a row's place, so each must be at its own; and every
@@ -3580,7 +3611,7 @@ mod tests {
         // Last.fm is there with nothing set up at all.
         assert!(present(Row::LastFm, &Has::default()) && Filter::new("", &Has::default()).shows(Row::LastFm));
         let none = Has::default();
-        for row in [Row::Wallpaper, Row::Hidden, Row::Discord, Row::DiscordWidget, Row::UpdateAuto, Row::Experimental, Row::Older] {
+        for row in [Row::Wallpaper, Row::Hidden, Row::Discord, Row::DiscordWidget, Row::UpdateAuto, Row::Experimental, Row::Older, Row::LyricNotes] {
             assert!(!present(row, &none) && present(row, &all()), "{row:?}");
         }
         // What one's stats card shows is always there: it is their own card's, and its

@@ -19,20 +19,27 @@ pub struct Note {
     pub url: String,
 }
 
+/// Whether Genius is used at all in this build. Off for 0.5.5 (its words and its notes
+/// come back in 0.6.0's beta): nothing here is asked of Genius, no note is shown, and
+/// Settings has no row for them. The setting saved (`Config::genius_notes`) is kept
+/// as it is.
+pub(crate) const ENABLED: bool = false;
+
 /// Whether notes are shown (Settings → Lyric notes), as `config` has it, read once.
 static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
 /// Whether Genius's notes are shown on the lyrics, and asked for.
 pub fn on() -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    match ON.load(Relaxed) {
-        u8::MAX => {
-            let on = crate::config::load().genius_notes;
-            ON.store(on as u8, Relaxed);
-            on
+    ENABLED
+        && match ON.load(Relaxed) {
+            u8::MAX => {
+                let on = crate::config::load().genius_notes;
+                ON.store(on as u8, Relaxed);
+                on
+            }
+            n => n == 1,
         }
-        n => n == 1,
-    }
 }
 
 /// Notes shown or not, from now on (the setting is saved by the caller).
@@ -50,7 +57,8 @@ const REST: Duration = Duration::from_secs(10 * 60);
 fn ask(url: &str) -> Result<Value, ()> {
     // (Offline, or the network kept out: not asked, and not held off for it either,
     // so notes come as soon as it's back.)
-    if cfg!(test) || !crate::net::up() || crate::net::sealed() || crate::lock(&HELD).is_some_and(|until| Instant::now() < until) {
+    // (Nor at all while Genius isn't used: see `ENABLED`.)
+    if !ENABLED || cfg!(test) || !crate::net::up() || crate::net::sealed() || crate::lock(&HELD).is_some_and(|until| Instant::now() < until) {
         return Err(());
     }
     crate::trace(&format!("genius: {url}"));
@@ -66,7 +74,7 @@ fn ask(url: &str) -> Result<Value, ()> {
 
 /// A page of Genius's, as text.
 fn page(url: &str) -> Option<String> {
-    if cfg!(test) || !url.starts_with("https://genius.com/") || crate::lock(&HELD).is_some_and(|until| Instant::now() < until) {
+    if !ENABLED || cfg!(test) || !url.starts_with("https://genius.com/") || crate::lock(&HELD).is_some_and(|until| Instant::now() < until) {
         return None;
     }
     match crate::http::get(url).header("User-Agent", crate::http::USER_AGENT).call() {

@@ -501,7 +501,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
         }
     }
     // Genius: words alone, when there are none from anywhere else.
-    if plain.is_none() && untimed.is_none()
+    if crate::genius::ENABLED && plain.is_none() && untimed.is_none()
         && let Some(lines) = crate::genius::lyrics(&artist, &title)
     {
         *source = "Genius";
