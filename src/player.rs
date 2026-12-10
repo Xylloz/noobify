@@ -3825,8 +3825,16 @@ impl Engine {
                     }
                     return;
                 }
-                // (The blend begun and the next song not started yet: the song fading
-                // out is all there is to pause, and it was, above.)
+                // The blend begun and the next song not started yet: the song fading
+                // out is all there is to pause, and it was, above. The pause is kept
+                // here too, so the next comes in paused even with that song over (its
+                // end, or the speakers going) before the next takes over; played on
+                // again meanwhile, playing.
+                if self.crossfade_go.is_some() && !matches!(cmd, Cmd::Seek(..)) {
+                    let mut s = self.state.locked();
+                    s.accrue_heard();
+                    s.playing = matches!(cmd, Cmd::Play);
+                }
                 if self.fading_yt.is_some() {
                     return;
                 }
@@ -7448,6 +7456,36 @@ mod tests {
         blending(&mut engine, n);
         engine.play_elsewhere(&track, youtube::Source::File("C:/blend/t1.flac".into()), n, false);
         assert!(engine.yt.as_ref().is_some_and(|(_, p)| !p.paused()));
+    }
+
+    /// Paused as the blend hands over, the song fading out over (its end reached, or let
+    /// go of with the speakers) before the next has taken over: the next still comes in
+    /// paused, never aloud by itself. Played on again meanwhile, it comes in playing.
+    #[test]
+    fn pause_during_crossfade_go_preserved_even_if_fading_yt_ends_early() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let track = Track { uri: "t1".into(), ..Default::default() };
+        for (what, again) in [("ended", false), ("cut", false), ("failed", false), ("ended", true)] {
+            let over = match what {
+                "ended" => youtube::Event::Ended,
+                "cut" => youtube::Event::Cut,
+                _ => youtube::Event::Failed("gone".into()),
+            };
+            let (mut engine, _tx, _lanes, state) = test_engine();
+            state.locked().playing = true;
+            let n = engine.loads.load(Ordering::SeqCst);
+            blending(&mut engine, n);
+            rt.block_on(engine.command(Cmd::Pause));
+            engine.youtube_event(1, over);
+            assert!(engine.fading_yt.is_none());
+            if again {
+                rt.block_on(engine.command(Cmd::Play));
+            }
+            engine.play_elsewhere(&track, youtube::Source::File("C:/blend/t1.flac".into()), n, false);
+            assert!(engine.yt.as_ref().is_some_and(|(number, p)| *number == 2 && p.paused() != again), "after {what}, played on again: {again}");
+            assert_eq!(state.locked().playing, again);
+        }
     }
 
     /// The crossfade changed in Settings: the song playing blends by it at once (its
