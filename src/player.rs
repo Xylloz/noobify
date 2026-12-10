@@ -2289,6 +2289,7 @@ impl PlayerHandle {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            started: None,
             entered: None,
             party_arm: None,
             party_gen: 0,
@@ -3088,6 +3089,10 @@ struct Engine {
     xf_gen: u64,
     /// The load that starts the song blending in, and how it blends (see `load_at`).
     crossfade_go: Option<(u64, crate::output::TransitionSpec)>,
+    /// The load that started the song now playing elsewhere (`yt`), and the song: what
+    /// it says (its end), and a blend out of it, move the queue on only while the queue
+    /// is still where that load left it (see `moved_on`).
+    started: Option<(u64, String)>,
     /// The song playing came in by a blend, and where in it it was once that was over
     /// (ms): its own hand-over never begins before it has played a while alone from
     /// there (see `after_entry`). None for a song started, or jumped in, as usual.
@@ -4231,6 +4236,7 @@ impl Engine {
         }
         self.spotify_wait = None;
         self.waited_on = Some((n, Some(source.clone())));
+        self.started = Some((n, track.uri.clone()));
         // The song got ready to blend in (see `crossfade_begin`): it rises over the one
         // before as that fades out. Anything else starts as usual, and the song before
         // (if still fading) is let go of.
@@ -4517,7 +4523,7 @@ impl Engine {
         }
         if self.crossfade_staged.as_ref().is_some_and(|st| st.ready) {
             if let Some(spec) = armed(&plan, pos) {
-                self.crossfade_begin(spec);
+                self.crossfade_begin(spec, &cur.uri, &next.uri);
             }
             return;
         }
@@ -4678,9 +4684,18 @@ impl Engine {
     /// says (a hard cut: at once): the queue moves on now, the song playing becomes the one fading out (what it
     /// says from here moves nothing: see `youtube_event`), and the next is started by
     /// the load this asks for, blending in (see `play_elsewhere`).
-    fn crossfade_begin(&mut self, spec: crate::output::TransitionSpec) {
-        if !self.state.locked().advance(true) {
-            return;
+    /// Only while the queue is as the blend was planned (`from` playing, `to` next,
+    /// looked at again here with the queue held): the listener may have started
+    /// another song or changed what comes next since the plan was made, and moving on
+    /// then would skip the song they asked for.
+    fn crossfade_begin(&mut self, spec: crate::output::TransitionSpec, from: &str, to: &str) {
+        {
+            let mut s = self.state.locked();
+            let next = if s.repeat == Repeat::Track { s.current().cloned() } else { s.coming(1).into_iter().next() };
+            let planned = !s.loading && s.current().is_some_and(|t| t.uri == from) && next.is_some_and(|t| t.uri == to);
+            if !planned || moved_on(self.started.as_ref(), self.loads.load(Ordering::SeqCst), s.current()) || !s.advance(true) {
+                return;
+            }
         }
         self.fading_yt = self.yt.take();
         let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -5099,6 +5114,11 @@ impl Engine {
                 s.set_playing(false, held, ms);
             }
             youtube::Event::Ended => {
+                // (Another song asked for since this one started, its load on its
+                // way: this one's end, come first, moves nothing on.)
+                if moved_on(self.started.as_ref(), self.loads.load(Ordering::SeqCst), s.current()) {
+                    return;
+                }
                 if s.advance(true) {
                     load_current(&self.tx, &self.loads);
                 } else {
@@ -6167,6 +6187,15 @@ pub(crate) fn seam_plan(cfg_ms: u32, cfg_mode: crate::transitions::TransitionMod
     }
     let mode = if fade == 0 { TransitionMode::HardCut } else { e.mode };
     Some(SeamPlan { mode: mode.heard(), fade_ms: fade, due_ms: end - fade, end_ms: end, in_ms, trims: end < cur_ms || in_ms > 0, tempo_glide: None })
+}
+
+/// Whether the queue has moved on from the song a load started (`started`: the load's
+/// number and the song): another load asked for since (`loads`: the last asked for),
+/// or another song now the queue's (`current`). Then a load is on its way for the song
+/// the listener asked for, and what the song still playing says or plans (its end, a
+/// blend into what came next) must not move the queue on again, past that song.
+fn moved_on(started: Option<&(u64, String)>, loads: u64, current: Option<&Track>) -> bool {
+    started.is_some_and(|(n, uri)| *n != loads || current.is_none_or(|t| t.uri != *uri))
 }
 
 /// How long a song that came in by a blend plays alone, at the least, before its own
@@ -7466,6 +7495,92 @@ mod tests {
         assert_eq!(engine.entered, None);
     }
 
+    /// The listener starts another song (or changes what is next) just as the song
+    /// playing ends or its blend begins: the queue is moved on once, by them, not again
+    /// by the end of the song before (said before their load was come to) nor by its
+    /// blend (planned before they asked). The song they asked for is the one that plays.
+    #[test]
+    fn crossfade_begin_and_ended_do_not_double_skip_after_user_load() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let song = |uri: &str| Track { uri: uri.into(), ..Default::default() };
+        let spec = crate::output::TransitionSpec::crossfade(6_000);
+        // A playing (by load `n`), B next, C after.
+        let playing = || {
+            let (mut engine, tx, lanes, state) = test_engine();
+            {
+                let mut s = state.locked();
+                s.queue = vec![song("A"), song("B"), song("C")];
+                s.index = Some(0);
+                (s.playing, s.loading) = (true, false);
+            }
+            let n = engine.loads.load(Ordering::SeqCst);
+            engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+            engine.started = Some((n, "A".into()));
+            (engine, tx, lanes, state)
+        };
+        let now = |state: &Arc<Mutex<State>>| state.locked().current().map(|t| t.uri.clone()).unwrap_or_default();
+        // As planned, nothing asked since: each moves on, once.
+        let (mut engine, _tx, _lanes, state) = playing();
+        engine.youtube_event(1, youtube::Event::Ended);
+        assert_eq!(now(&state), "B");
+        let (mut engine, _tx, _lanes, state) = playing();
+        engine.crossfade_begin(spec, "A", "B");
+        assert_eq!(now(&state), "B");
+        assert!(engine.fading_yt.is_some() && engine.crossfade_go.is_some());
+        // The listener plays another list (P1 first), as `PlayerHandle::play_tracks`
+        // does: the queue theirs, and a load asked for, not yet come to.
+        let asks = |engine: &Engine, state: &Arc<Mutex<State>>| {
+            let mut s = state.locked();
+            s.queue = vec![song("P1"), song("P2"), song("P3")];
+            s.select(0);
+            drop(s);
+            engine.loads.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let (mut engine, _tx, _lanes, state) = playing();
+        let n = asks(&engine, &state);
+        engine.youtube_event(1, youtube::Event::Ended);
+        assert_eq!((now(&state).as_str(), engine.loads.load(Ordering::SeqCst)), ("P1", n), "A's end skipped the song asked for");
+        let (mut engine, _tx, _lanes, state) = playing();
+        let n = asks(&engine, &state);
+        engine.crossfade_begin(spec, "A", "B");
+        assert_eq!((now(&state).as_str(), engine.loads.load(Ordering::SeqCst)), ("P1", n), "A's blend skipped the song asked for");
+        assert!(engine.fading_yt.is_none() && engine.crossfade_go.is_none() && engine.yt.is_some());
+        // The queue theirs already and the load not yet asked for (the moment between).
+        for ended in [true, false] {
+            let (mut engine, _tx, _lanes, state) = playing();
+            let n = engine.loads.load(Ordering::SeqCst);
+            {
+                let mut s = state.locked();
+                s.queue = vec![song("P1"), song("P2")];
+                s.select(0);
+            }
+            if ended { engine.youtube_event(1, youtube::Event::Ended) } else { engine.crossfade_begin(spec, "A", "B") }
+            assert_eq!((now(&state).as_str(), engine.loads.load(Ordering::SeqCst)), ("P1", n), "ended: {ended}");
+        }
+        // A jump to C in the same queue (B then, D after): A's end, or its blend into B.
+        for ended in [true, false] {
+            let (mut engine, _tx, _lanes, state) = playing();
+            state.locked().queue.push(song("D"));
+            state.locked().select(2);
+            let n = engine.loads.fetch_add(1, Ordering::SeqCst) + 1;
+            if ended { engine.youtube_event(1, youtube::Event::Ended) } else { engine.crossfade_begin(spec, "A", "B") }
+            assert_eq!((now(&state).as_str(), engine.loads.load(Ordering::SeqCst)), ("C", n), "ended: {ended}: on to D, past the song asked for");
+        }
+        // The same song asked for again (played from its start): its load is on its way.
+        let (mut engine, _tx, _lanes, state) = playing();
+        let n = engine.loads.fetch_add(1, Ordering::SeqCst) + 1;
+        engine.youtube_event(1, youtube::Event::Ended);
+        assert_eq!((now(&state).as_str(), engine.loads.load(Ordering::SeqCst)), ("A", n));
+        // What comes next changed since the blend was planned (B taken out): not begun
+        // into a song got ready for another.
+        let (mut engine, _tx, _lanes, state) = playing();
+        state.locked().queue.remove(1);
+        engine.crossfade_begin(spec, "A", "B");
+        assert_eq!(now(&state), "A");
+        assert!(engine.fading_yt.is_none() && engine.crossfade_go.is_none());
+    }
+
     fn blending(engine: &mut Engine, go: u64) {
         engine.fading_yt = Some((1, youtube::Playback::idle_for_tests()));
         engine.crossfade_staged = Some(CrossfadeStaged { number: 2, playback: youtube::Playback::idle_for_tests(), uri: "t1".into(), key: youtube::key_of(&youtube::Source::File("C:/blend/t1.flac".into())), at: 0, ready: true });
@@ -7587,6 +7702,7 @@ mod tests {
             crossfade_staged: None,
             xf_gen: 0,
             crossfade_go: None,
+            started: None,
             entered: None,
             party_arm: None,
             party_gen: 0,
