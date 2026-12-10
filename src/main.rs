@@ -680,6 +680,11 @@ struct App {
     /// The albums Spotify lists, less the hidden ones: what `albums` is laid over.
     spotify_albums: Vec<Card>,
     artists: Vec<Card>,
+    /// The artists Spotify lists as followed, the hidden ones too: kept apart from
+    /// `artists` (those followed here, then these less the hidden), so one followed
+    /// here and unfollowed is not taken for Spotify's on the next start, and unfollowing
+    /// one Spotify lists always hides it.
+    spotify_artists: Vec<Card>,
     /// Sidebar chip: show only this kind of library item.
     lib_filter: Option<Kind>,
     /// The library folded into a rail of covers (see `config::lib_rail`).
@@ -2451,6 +2456,46 @@ fn hidden_ids() -> Vec<String> {
     config::load().hidden.iter().map(|(id, _)| id.clone()).collect()
 }
 
+/// How pages/library.json is laid out now: Spotify's playlists, albums and followed
+/// artists, then this. (Before, it had no number, and its artists were the library's
+/// merged list: those followed here among Spotify's, not told apart.)
+const LIBRARY_KEPT: u8 = 2;
+
+/// The library kept from last time (pages/library.json, see `Msg::Library`), for the
+/// sidebar to show at once: Spotify's playlists and albums less what was taken out of
+/// noobify since (`hidden`, by id), and the artists followed on Spotify, all of them
+/// (see `App::spotify_artists`; `shown_artists` leaves the hidden out).
+/// A copy an older version kept has its artists left out till Spotify lists them
+/// again: they were kept merged with those followed here, so one unfollowed here
+/// since would come back as Spotify's.
+fn library_kept(json: &str, hidden: &[String]) -> Option<(Vec<Card>, Vec<Card>, Vec<Card>)> {
+    let (mut lists, mut albums, artists) = match serde_json::from_str::<(Vec<Card>, Vec<Card>, Vec<Card>, u8)>(json) {
+        Ok((lists, albums, artists, _)) => (lists, albums, artists),
+        Err(_) => {
+            let (lists, albums, _merged): (Vec<Card>, Vec<Card>, Vec<Card>) = serde_json::from_str(json).ok()?;
+            (lists, albums, Vec::new())
+        }
+    };
+    for list in [&mut lists, &mut albums] {
+        list.retain(|c| !hidden.contains(&c.id));
+    }
+    Some((lists, albums, artists))
+}
+
+/// The artists followed on Spotify that the library shows: not the hidden ones.
+fn shown_artists(spotify: &[Card], hidden: &[String]) -> Vec<Card> {
+    spotify.iter().filter(|c| !hidden.contains(&c.id)).cloned().collect()
+}
+
+/// Whether to stop following an artist hides them from the library (see
+/// `App::hide_from_library`), rather than only ending the follow kept here: always
+/// when Spotify lists them as followed (`on_spotify`), followed here too or not, since
+/// Spotify would bring them back on its next answer; and, as before, when they are
+/// not followed here at all.
+fn unfollow_hides(here: bool, on_spotify: bool) -> bool {
+    on_spotify || !here
+}
+
 /// Lets go of the page kept ready under `key`, and of any load of it going ahead of a
 /// click (their ids are given, for what else is kept by them): it is made again when
 /// next opened. What such a load still sends is for no page, and dropped.
@@ -3390,6 +3435,7 @@ impl App {
             albums: library::albums(&[]),
             spotify_albums: Vec::new(),
             artists: library::artists(&[]),
+            spotify_artists: Vec::new(),
             lib_filter: None,
             lib_rail: config::load().lib_rail,
             lib_sort: config::load().lib_sort,
@@ -3634,16 +3680,18 @@ impl App {
 
     fn signed_in(&mut self, ctx: &egui::Context, auth: Arc<Auth>) {
         // The library as it was last time, until the fresh one arrives.
-        let saved = std::fs::read_to_string(config::dir().join("pages").join("library.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
+        // (Less what was taken out of noobify since it was kept.)
+        let hidden = hidden_ids();
+        let saved = std::fs::read_to_string(config::dir().join("pages").join("library.json")).ok().and_then(|s| library_kept(&s, &hidden));
         // (Spotify's playlists as Spotify lists them: the names and covers given them
-        // here, and the playlists made here, are laid over them as they are now.)
-        if let Some((spotify_lists, albums, artists)) = saved {
-            let spotify_lists: Vec<Card> = spotify_lists;
+        // here, and the playlists made here, are laid over them as they are now. So
+        // with the artists: those followed here as they are now, then Spotify's.)
+        if let Some((spotify_lists, albums, spotify_artists)) = saved {
             self.playlists = library::playlists(&spotify_lists.iter().filter(|c| !library::is_own(&c.id)).cloned().collect::<Vec<_>>());
-            let albums: Vec<Card> = albums;
             // (Spotify's albums as it lists them; the ones saved here lead them.)
             self.albums = library::albums(&albums);
-            (self.spotify_lists, self.spotify_albums, self.artists) = (spotify_lists, albums, artists);
+            self.artists = library::artists(&shown_artists(&spotify_artists, &hidden));
+            (self.spotify_lists, self.spotify_albums, self.spotify_artists) = (spotify_lists, albums, spotify_artists);
             self.spotify_lists.retain(|c| !library::is_own(&c.id));
         }
 
@@ -3770,6 +3818,7 @@ impl App {
                 cfg.hidden.push(entry);
             }
         });
+        // (Not from `spotify_artists`: Spotify lists them still.)
         for list in [&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.spotify_albums, &mut self.artists] {
             list.retain(|x| x.id != c.id);
         }
@@ -3902,6 +3951,7 @@ impl App {
         self.spotify_albums.clear();
         self.albums = library::albums(&[]);
         self.artists.clear();
+        self.spotify_artists.clear();
         self.recent.clear();
         self.back.clear();
         self.forward.clear();
@@ -3988,17 +4038,20 @@ impl App {
 
     fn follow_one(&mut self, ctx: &egui::Context, artist: Card, on: bool) {
         let here = library::artists(&[]).iter().any(|a| a.id == artist.id);
+        // (Followed on Spotify too, hidden once and followed again here or not: only
+        // hiding keeps them from coming back with Spotify's next answer.)
+        let on_spotify = self.spotify_artists.iter().any(|a| a.id == artist.id);
         library::follow(&artist, on);
         if on {
             config::update(|cfg| cfg.hidden.retain(|(id, _)| *id != artist.id));
             self.artists.retain(|a| a.id != artist.id);
             self.say(format!("Following {}", artist.name), None);
             self.artists.insert(0, artist);
-        } else if here {
+        } else if unfollow_hides(here, on_spotify) {
+            self.hide_from_library(ctx, &artist);
+        } else {
             self.artists.retain(|a| a.id != artist.id);
             self.say(format!("No longer following {}", artist.name), None);
-        } else {
-            self.hide_from_library(ctx, &artist);
         }
     }
 
@@ -6578,6 +6631,10 @@ impl App {
                     self.library_read = true;
                     // What the user hid from noobify stays out, however often Spotify lists it.
                     let hidden = config::load().hidden;
+                    // (The artists Spotify lists are kept whole as well: see `spotify_artists`.)
+                    if kind == Kind::Artist {
+                        self.spotify_artists = cards.clone();
+                    }
                     cards.retain(|c| !hidden.iter().any(|(id, _)| *id == c.id));
                     match kind {
                         Kind::Playlist => {
@@ -6592,7 +6649,9 @@ impl App {
                         _ => {}
                     }
                     // Kept for the next start, so the sidebar is there straight away.
-                    if let Ok(json) = serde_json::to_string(&(&self.spotify_lists, &self.spotify_albums, &self.artists)) {
+                    // (Spotify's own alone: what is saved or followed here is kept by
+                    // `library`, and read as it is then.)
+                    if let Ok(json) = serde_json::to_string(&(&self.spotify_lists, &self.spotify_albums, &self.spotify_artists, LIBRARY_KEPT)) {
                         let _ = std::fs::create_dir_all(config::dir().join("pages"));
                         let _ = crate::config::save(config::dir().join("pages").join("library.json"), json);
                     }
@@ -8713,6 +8772,70 @@ mod playlist_page_tests {
         let edit = &main_src[main_src.find("            Edit::Add(list, songs) => {").unwrap()..main_src.find("            Edit::Remove(id, t) => {").unwrap()];
         assert!(edit.contains("show_added(&mut self.page, &list.id, &gained)") && edit.contains("show_added(fresh, &list.id, &gained)"));
         assert!(!include_str!("saveto.rs").contains("self.page.tracks.push("));
+    }
+
+    /// The library kept for the next start holds Spotify's own alone. One followed here
+    /// (a channel, a profile, an artist of another catalogue) and unfollowed came back on
+    /// the next start, offline or before Spotify answered, out of a copy that had
+    /// merged them in; and what was hidden since the copy was made came back too.
+    #[test]
+    fn the_library_kept_holds_spotifys_follows_alone_and_leaves_out_the_hidden() {
+        let card = |id: &str| Card { id: id.into(), name: id.to_uppercase(), ..Default::default() };
+        let ids = |cards: &[Card]| cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+        let hidden = ["list-hid".to_owned(), "album-hid".to_owned(), "artist-hid".to_owned()];
+        // As `Msg::Library` keeps it now.
+        let now = serde_json::to_string(&(&[card("list-a"), card("list-hid")], &[card("album-a"), card("album-hid")], &[card("artist-a"), card("artist-hid")], LIBRARY_KEPT)).unwrap();
+        let (lists, albums, artists) = library_kept(&now, &hidden).unwrap();
+        assert_eq!((ids(&lists), ids(&albums)), (vec!["list-a".to_owned()], vec!["album-a".to_owned()]));
+        // Spotify's follows whole (the hidden one is still Spotify's: unfollowing it
+        // again must hide it again), shown without the hidden.
+        assert_eq!(ids(&artists), ["artist-a", "artist-hid"]);
+        assert_eq!(ids(&shown_artists(&artists, &hidden)), ["artist-a"]);
+        // As an older version kept it: its artists were the merged list, the ones
+        // followed here among them. None of them is taken for Spotify's.
+        let old = serde_json::to_string(&(&[card("list-a")], &[card("album-hid"), card("album-a")], &[card("https://www.youtube.com/@unfollowed"), card("artist-a")])).unwrap();
+        let (lists, albums, artists) = library_kept(&old, &hidden).unwrap();
+        assert_eq!((ids(&lists), ids(&albums)), (vec!["list-a".to_owned()], vec!["album-a".to_owned()]));
+        assert!(artists.is_empty());
+        assert!(library_kept("not json", &hidden).is_none());
+        // What is written is Spotify's list, never the merged one, and it is read back
+        // through `library_kept`.
+        // (The source above this test: not its own words.)
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("fn the_library_kept_holds_spotifys_follows_alone_and_leaves_out_the_hidden()").unwrap()];
+        assert!(code.contains("serde_json::to_string(&(&self.spotify_lists, &self.spotify_albums, &self.spotify_artists, LIBRARY_KEPT))"));
+        // (Nor the merged albums: those saved here are `library`'s to keep too.)
+        assert!(!code.contains("&self.spotify_albums, &self.artists)") && !code.contains("&self.albums, &self.artists)") && !code.contains("&self.albums, &self.spotify_artists"));
+        assert!(code.contains("(self.spotify_lists, self.spotify_albums, self.spotify_artists) = (spotify_lists, albums, spotify_artists);"));
+        assert!(code.contains(".and_then(|s| library_kept(&s, &hidden));"));
+        assert!(code.contains("self.artists = library::artists(&shown_artists(&spotify_artists, &hidden));"));
+    }
+
+    /// Unfollowing an artist Spotify lists always hides them. Hidden once, followed
+    /// again here and unfollowed again, only the follow kept here was ended: Spotify
+    /// brought them back on its next answer.
+    #[test]
+    fn unfollowing_an_artist_spotify_lists_always_hides_them() {
+        // Followed here alone (a channel, a profile): the follow ends, nothing hidden.
+        assert!(!unfollow_hides(true, false));
+        // On Spotify, followed here as well or not: hidden.
+        assert!(unfollow_hides(true, true) && unfollow_hides(false, true));
+        // (Neither, as before: one the library shows from elsewhere.)
+        assert!(unfollow_hides(false, false));
+        let src = include_str!("main.rs");
+        let code = &src[..src.find("fn the_library_kept_holds_spotifys_follows_alone_and_leaves_out_the_hidden()").unwrap()];
+        let follow = &code[code.find("    fn follow_one(&mut self, ctx: &egui::Context, artist: Card, on: bool) {").unwrap()..];
+        let follow = &follow[..follow.find("\n    }\n").unwrap()];
+        assert!(follow.contains("let on_spotify = self.spotify_artists.iter().any(|a| a.id == artist.id);"));
+        assert!(follow.contains("} else if unfollow_hides(here, on_spotify) {\n            self.hide_from_library(ctx, &artist);"));
+        // Spotify's list is kept whole, the hidden too, so a hidden artist followed
+        // again is still known as Spotify's: before the hidden are left out of what is
+        // shown, and not let go of by hiding.
+        let got = &code[code.find("                Msg::Library(kind, mut cards) => {").unwrap()..];
+        assert!(got.find("self.spotify_artists = cards.clone();").unwrap() < got.find("cards.retain(|c| !hidden.iter().any(|(id, _)| *id == c.id));").unwrap());
+        let hide = &code[code.find("    fn hide_from_library(&mut self, ctx: &egui::Context, c: &Card) {").unwrap()..];
+        let hide = &hide[..hide.find("\n    }\n").unwrap()];
+        assert!(hide.contains("[&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.spotify_albums, &mut self.artists]") && !hide.contains("&mut self.spotify_artists"));
     }
 
     /// A playlist made, renamed or deleted: Home, kept ready for five minutes with
