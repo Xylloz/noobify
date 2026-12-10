@@ -474,8 +474,10 @@ impl eframe::App for App {
         }
         // On a narrow window the queue would squeeze the page, so it waits for more room.
         // Now Playing has no library beside it, so it can spare the room sooner.
-        // There, it slides over the page from the right instead (see `queue_drawer_ui`).
-        let queue_as = queue_as(self.show_queue, window_w, focus);
+        // There, it slides over the page from the right instead (see `queue_drawer_ui`),
+        // and only once asked for: on its own it would cover half the page's header.
+        self.queue_narrow = window_w < queue_side_from(focus);
+        let queue_as = queue_as(self.show_queue, self.queue_drawer, window_w, focus);
         let queue_on = queue_as == QueueAs::Side;
         if !queue_on {
             ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("queue-left")));
@@ -5903,7 +5905,8 @@ impl App {
                 }
                 Hot::Queue => {
                     // (From the party, to the queue.)
-                    self.show_queue = !self.show_queue || self.side_party;
+                    let open = !self.side_open() || self.side_party;
+                    self.set_side(open);
                     self.side_party = false;
                     self.side_visit += 1;
                 }
@@ -6102,15 +6105,15 @@ impl App {
                 // The two labelled buttons open the two views beside the page: the
                 // side panel (queue, For You, recent) and Now Playing.
                 let queue_words = queue_words(words);
-                let queue_shown = self.show_queue && !self.side_party;
+                let queue_shown = self.side_open() && !self.side_party;
                 if pill(ui, &queue_words, queue_shown, &keys::hint(if queue_shown { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)) {
-                    self.show_queue = !queue_shown;
+                    self.set_side(!queue_shown);
                     self.side_party = false;
                     self.side_visit += 1;
                 }
                 // Beside it, the listening party, in the same panel: lit while in one,
                 // with how many are in it.
-                let party_shown = self.show_queue && self.side_party;
+                let party_shown = self.side_open() && self.side_party;
                 let hint = match (in_party, crate::along::following().is_some()) {
                     (false, _) => "Listening party: listen together with friends, in time, and share a queue".to_owned(),
                     (true, true) => format!("You're in a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
@@ -6131,7 +6134,8 @@ impl App {
                     } else {
                         // Opened over the queue, it goes back to it when closed.
                         self.queue_under_party = queue_shown;
-                        (self.show_queue, self.side_party) = (true, true);
+                        self.set_side(true);
+                        self.side_party = true;
                     }
                     self.side_visit += 1;
                 }
@@ -6416,6 +6420,19 @@ impl App {
             let ctx = ui.ctx().clone();
             self.set_theme(&ctx, theme);
         }
+    }
+
+    /// The side panel (the queue, or the party's view) is on screen: asked for, and
+    /// either beside the page or, on a narrow window, asked for there as its drawer.
+    pub(crate) fn side_open(&self) -> bool {
+        side_open(self.show_queue, self.queue_drawer, self.queue_narrow)
+    }
+
+    /// Opens or closes the side panel, as asked by the user: opened on a narrow window,
+    /// it is the drawer that was asked for.
+    fn set_side(&mut self, open: bool) {
+        self.show_queue = open;
+        self.queue_drawer = open && self.queue_narrow;
     }
 
     /// Closes the party's view of the side panel: back to the queue if it was open under
@@ -7761,19 +7778,31 @@ enum QueueAs {
     Drawer,
 }
 
+/// The queue as the app starts (`show_queue`, `queue_drawer`): wanted, beside the page
+/// where there's room, and no drawer asked for.
+pub(crate) const QUEUE_AT_START: (bool, bool) = (true, false);
+
 /// The narrowest window the queue fits beside the page in: Now Playing, with no
 /// library beside it, spares the room sooner.
 fn queue_side_from(focus: bool) -> f32 {
     if focus { 760.0 } else { 1000.0 }
 }
 
-/// Where the queue goes for a window `window_w` wide (`focus`: on Now Playing).
-fn queue_as(show_queue: bool, window_w: f32, focus: bool) -> QueueAs {
+/// Where the queue goes for a window `window_w` wide (`focus`: on Now Playing). Too
+/// narrow for it beside the page, it is a drawer over the page, and only when `drawer`:
+/// asked for on a narrow window, never opened over the page on its own.
+fn queue_as(show_queue: bool, drawer: bool, window_w: f32, focus: bool) -> QueueAs {
     match (show_queue, window_w >= queue_side_from(focus)) {
         (false, _) => QueueAs::Hidden,
         (true, true) => QueueAs::Side,
-        (true, false) => QueueAs::Drawer,
+        (true, false) if drawer => QueueAs::Drawer,
+        (true, false) => QueueAs::Hidden,
     }
+}
+
+/// The side panel is on screen (see `queue_as`), for a window that is `narrow`.
+fn side_open(show_queue: bool, drawer: bool, narrow: bool) -> bool {
+    show_queue && (drawer || !narrow)
 }
 
 /// How wide the queue's drawer is over a page `room_w` wide.
@@ -12761,7 +12790,7 @@ impl App {
             seen.picked = s.queue.iter().filter(|t| s.picked(&t.uri)).count();
             let pos = s.position_ms();
             seen.chapter = self.chapters.as_ref().filter(|(uri, list)| seen.song.as_ref() == Some(uri) && !list.is_empty()).and_then(|(_, list)| list.iter().rposition(|(ms, _)| *ms <= pos));
-            if self.queue_tab == 1 && self.show_queue {
+            if self.queue_tab == 1 && self.side_open() {
                 let suggested = self.suggested.as_ref().filter(|(uri, _)| seen.song.as_ref() == Some(uri)).and_then(|(_, list)| list.as_ref());
                 seen.foryou = suggested.map_or(0, Vec::len);
             }
@@ -13318,12 +13347,15 @@ mod popups_part2_tests {
     /// while it's open it counts as over the app, so Escape closes it and no more.
     #[test]
     fn narrow_windows_open_the_queue_as_a_drawer_that_counts_as_an_overlay() {
-        assert_eq!(queue_as(false, 700.0, false), QueueAs::Hidden);
-        assert_eq!(queue_as(true, 999.0, false), QueueAs::Drawer);
-        assert_eq!(queue_as(true, 1000.0, false), QueueAs::Side);
-        assert_eq!(queue_as(true, 759.0, true), QueueAs::Drawer);
-        assert_eq!(queue_as(true, 760.0, true), QueueAs::Side);
-        assert_eq!(queue_as(true, 900.0, true), QueueAs::Side);
+        // (Asked for there: on its own it stays shut, see the test below.)
+        assert_eq!(queue_as(false, true, 700.0, false), QueueAs::Hidden);
+        assert_eq!(queue_as(true, true, 999.0, false), QueueAs::Drawer);
+        assert_eq!(queue_as(true, true, 1000.0, false), QueueAs::Side);
+        assert_eq!(queue_as(true, true, 759.0, true), QueueAs::Drawer);
+        assert_eq!(queue_as(true, true, 760.0, true), QueueAs::Side);
+        assert_eq!(queue_as(true, true, 900.0, true), QueueAs::Side);
+        assert_eq!(queue_as(true, false, 999.0, false), QueueAs::Hidden);
+        assert_eq!(queue_as(true, false, 759.0, true), QueueAs::Hidden);
         for room in [200.0, 300.0, 340.0, 900.0] {
             let w = queue_drawer_width(room);
             assert!((260.0..=340.0).contains(&w), "drawer {w} for {room}");
@@ -13341,6 +13373,45 @@ mod popups_part2_tests {
             out.textures_delta.clear();
         }
         assert!(!queue_drawer_shown(&ctx) && !overlay_is_open(OverlayFlags::default(), &ctx, true));
+    }
+
+    /// A new window too narrow for the queue beside the page starts with its drawer shut
+    /// (it covered half the playlist's header until closed), a wide one with the queue
+    /// docked as ever. The drawer opens when asked for, stays through a resize, and one
+    /// that was closed is not opened again by widening or narrowing the window.
+    #[test]
+    fn a_narrow_window_starts_with_the_queue_drawer_shut_and_a_wide_one_docks_it() {
+        // As the app starts: the queue wanted, no drawer asked for.
+        let (show, drawer) = QUEUE_AT_START;
+        assert!(show && !drawer);
+        for w in [860.0, 999.0, 400.0] {
+            assert_eq!(queue_as(show, drawer, w, false), QueueAs::Hidden, "{w}");
+            assert!(!side_open(show, drawer, true));
+        }
+        for w in [1000.0, 1280.0] {
+            assert_eq!(queue_as(show, drawer, w, false), QueueAs::Side, "{w}");
+        }
+        assert!(side_open(show, drawer, false));
+        // Narrowed and widened without being touched: docked again, never a drawer.
+        assert_eq!(queue_as(show, drawer, 1280.0, false), QueueAs::Side);
+        // Asked for on the narrow window (the Queue button): the drawer, kept through
+        // a resize there and back.
+        let asked = |open: bool, narrow: bool| (open, open && narrow);
+        let (show, drawer) = asked(true, true);
+        assert_eq!(queue_as(show, drawer, 860.0, false), QueueAs::Drawer);
+        assert!(side_open(show, drawer, true));
+        assert_eq!(queue_as(show, drawer, 1280.0, false), QueueAs::Side);
+        assert_eq!(queue_as(show, drawer, 860.0, false), QueueAs::Drawer);
+        // Closed: it stays closed, however wide the window gets.
+        let (show, drawer) = asked(false, true);
+        for w in [860.0, 1280.0, 860.0] {
+            assert_eq!(queue_as(show, drawer, w, false), QueueAs::Hidden, "{w}");
+        }
+        // Opened beside the page of a wide window, it is not a drawer when narrowed.
+        let (show, drawer) = asked(true, false);
+        assert_eq!(queue_as(show, drawer, 1280.0, false), QueueAs::Side);
+        assert_eq!(queue_as(show, drawer, 860.0, false), QueueAs::Hidden);
+        assert_eq!(queue_as(show, drawer, 1280.0, false), QueueAs::Side);
     }
 
     #[test]

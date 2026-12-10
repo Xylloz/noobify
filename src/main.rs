@@ -854,6 +854,11 @@ struct App {
     typed: Option<(String, Instant)>,
     filter: String,
     show_queue: bool,
+    /// The side panel was asked for on a window too narrow for it beside the page: it
+    /// shows as a drawer over the page there. Never on its own (see `views::queue_as`).
+    queue_drawer: bool,
+    /// The window is too narrow for the side panel beside the page (as last drawn).
+    queue_narrow: bool,
     /// The side panel shows the listening party (who is in it, inviting) in place of the
     /// queue: the party button in the player bar opens it, the Queue button goes back.
     side_party: bool,
@@ -3339,7 +3344,9 @@ impl App {
             visit: 0,
             side_visit: 0,
             filter: String::new(),
-            show_queue: true,
+            show_queue: views::QUEUE_AT_START.0,
+            queue_drawer: views::QUEUE_AT_START.1,
+            queue_narrow: false,
             side_party: false,
             party_settings: false,
             queue_under_party: false,
@@ -5710,7 +5717,7 @@ impl App {
             Duration::ZERO
         };
         // Made ready while nothing else is going on; at once if For You is on screen.
-        let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
+        let shown = self.side_open() && !self.side_party && self.queue_tab == 1;
         let find = move || {
             std::thread::sleep(wait);
             let key = format!("for-you {}", track.uri);
@@ -7198,7 +7205,7 @@ impl App {
             let coming = self.player.as_ref().map(|p| p.state.locked().coming(6)).unwrap_or_default();
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
             let queue = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
-            (self.show_queue, self.side_party) = (true, !queue);
+            (self.show_queue, self.queue_drawer, self.side_party) = (true, true, !queue);
         }
         // `--party-recap [rich|small|old|crowd] [past|mix]`: the recap of a made-up
         // party, as one shows when your time in it ends (see `party_log::demo_recap`);
@@ -7210,7 +7217,7 @@ impl App {
             let songs = self.player.as_ref().map(|p| p.state.locked().queue.clone()).unwrap_or_default();
             crate::party_log::demo_recap(&songs, how, !has("past") && !has("mix"));
             if has("past") {
-                (self.show_queue, self.side_party) = (true, true);
+                (self.show_queue, self.queue_drawer, self.side_party) = (true, true, true);
             }
             if has("mix") && let Some(r) = crate::party_log::past().first() {
                 self.open(ctx, Nav::YouTube(crate::recap::mix_link(r.id())));
@@ -7235,6 +7242,7 @@ impl App {
         // `--side 1` or `--side 2` opens the side panel on For You or Recent.
         if let Some(tab) = crate::args::all().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
             self.queue_tab = tab;
+            self.queue_drawer = true;
             self.side_visit += 1;
         }
     }
