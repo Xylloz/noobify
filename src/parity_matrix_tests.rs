@@ -152,8 +152,53 @@ fn no_right_click_menu_is_attached_outside_entity_menu() {
             continue;
         }
         assert!(!line.contains(".context_menu("), "{file}:{n}: a right-click menu goes through `entity_menu::context`: {line}");
+        // (Nor by egui's own way round a response's: `Popup::context_menu(&resp)`.)
+        assert!(!line.contains("Popup::context_menu("), "{file}:{n}: a right-click menu goes through `entity_menu::context`: {line}");
     }
     assert_eq!(calls, 1, "`entity_menu::context` is the one call");
+}
+
+/// What a song's menu holds is asked of `songs::menu` in three places only: `songs`
+/// itself, `entity_menu` (what the matrix above reads) and `views::song_menu`, which
+/// draws it. Any other caller would be a menu built beside the one every surface has.
+/// (A test may ask, to say what the menu should hold.)
+#[test]
+fn what_a_song_s_menu_holds_is_asked_in_one_place() {
+    let lines = code_lines();
+    // In `views.rs`: the function a line is in, and whether that function is a test.
+    let (mut within, mut tested, mut before) = (String::new(), false, String::new());
+    let (mut drawn, mut seen) = (0, 0);
+    for (file, n, line) in &lines {
+        if file == "views.rs" {
+            let l = line.trim_start();
+            if l.starts_with("fn ") || l.starts_with("pub fn ") || l.starts_with("pub(crate) fn ") {
+                within = l.split('(').next().unwrap_or_default().rsplit(' ').next().unwrap_or_default().to_owned();
+                tested = before == "#[test]";
+            }
+            if !l.is_empty() {
+                before = l.to_owned();
+            }
+        }
+        // (Called by its path everywhere but in `songs.rs`, which no other file's `menu(` is.)
+        if !line.contains("songs::menu(") {
+            continue;
+        }
+        seen += 1;
+        match file.as_str() {
+            "songs.rs" | "entity_menu.rs" | "parity_matrix_tests.rs" => {}
+            "views.rs" if within == "song_menu" => drawn += 1,
+            "views.rs" if tested => {}
+            _ => panic!("{file}:{n}: a song's menu is `views::song_menu`'s to draw: {line}"),
+        }
+    }
+    assert_eq!(drawn, 1, "`views::song_menu` asks once");
+    assert!(seen >= 3);
+    // And nothing takes `songs::menu` under another name to call it unseen.
+    for (file, n, line) in &lines {
+        let brought = line.contains("use crate::songs::*") || (line.contains("use crate::songs::") && (line.contains("songs::menu;") || line.contains("{menu,") || line.contains(" menu,") || line.contains(" menu}")));
+        // (This guard names them, in strings.)
+        assert!(!brought || file == "songs.rs" || file == "parity_matrix_tests.rs", "{file}:{n}: {line}");
+    }
 }
 
 /// A song's menu is reached through `views::entity_menu` alone: `song_menu` is called
