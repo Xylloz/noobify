@@ -5991,6 +5991,8 @@ impl App {
                     config::update(|c| c.volume = v);
                 }
                 Hot::Mute => self.toggle_mute(&player),
+                // (Nothing for a party's guest, as with repeat: see `PlayerHandle::cycle_shuffle`.)
+                Hot::Shuffle if guest => {}
                 Hot::Shuffle => player.cycle_shuffle(),
                 Hot::Repeat => {
                     if let Some(then) = repeat_after(repeat, guest) {
@@ -6367,13 +6369,19 @@ impl App {
             (true, true) => "Smart shuffle is on: songs like this list mixed in. Click to turn shuffle off",
         };
         let rect = at(-92.0, 30.0);
-        if ctl_at(ui, rect, "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint(said, Hot::Shuffle)).clicked() {
+        if guest {
+            // Greyed out, and nothing on a click, as repeat is: the guest's own shuffle
+            // is kept for after.
+            let resp = ui.interact(rect, ui.scope_id().with("shuffle"), Sense::hover());
+            icon_at(ui, rect.center(), icons().shuffle, 14.0, p.dim.gamma_multiply(0.45));
+            hover(resp, "The host controls shuffle in this party");
+        } else if ctl_at(ui, rect, "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint(said, Hot::Shuffle)).clicked() {
             player.cycle_shuffle();
         }
-        if smart {
+        if smart && !guest {
             icon_at(ui, rect.center() + vec2(9.0, -8.0), SPARKLE, 9.0, p.accent);
         }
-        if shuffle {
+        if shuffle && !guest {
             dot(ui, -92.0, p.accent);
         }
         if ctl_at(ui, at(-48.0, 32.0), "prev", icons().prev, 16.0, p.text, &keys::hint("Previous", Hot::Prev)).clicked() {

@@ -2325,7 +2325,12 @@ impl PlayerHandle {
         let hints = crate::shuffle::hints(&tracks);
         let mut s = self.state.locked();
         s.hints = hints;
-        s.set_shuffle(true);
+        // (Listening along, the host's shuffle is the party's: this listener's own stays
+        // as it was, as their repeat does, whether the song is asked of the host or they
+        // are asked about leaving, and stay.)
+        if !crate::along::listening_along() {
+            s.set_shuffle(true);
+        }
         let pick = s.random(tracks.len());
         let refused = youtube::refused();
         drop(s);
@@ -2533,7 +2538,12 @@ impl PlayerHandle {
 
     /// The shuffle button and its key (see `State::cycle_shuffle`): off, shuffle,
     /// smart shuffle, off. What the deal knows of the songs is read first, unlocked.
+    /// Nothing for a guest of a listening party, whose host's order the party plays in:
+    /// their own shuffle stays as it was, as their repeat does (see `views::repeat_after`).
     pub fn cycle_shuffle(&self) {
+        if crate::along::listening_along() {
+            return;
+        }
         let queue = {
             let s = self.state.locked();
             (!s.shuffle()).then(|| s.queue.clone())
@@ -10528,6 +10538,37 @@ mod mix_tests {
         let live = seam_plan(0, TransitionMode::Fade, 197_000, 180_000, NO_BARS, Some(&e)).unwrap();
         assert_eq!(live.due_ms, 191_000);
         assert_eq!(tried.a_from_ms + tried.lead_ms, live.due_ms);
+    }
+
+    /// A guest of a listening party doesn't change their own shuffle (the party plays in
+    /// its host's order): not by the button or its key, nor by Shuffle on a list, which
+    /// only asks the host for it, or them whether to leave.
+    #[test]
+    fn a_party_guest_s_shuffle_stays_as_it_was() {
+        crate::store::test_profile();
+        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
+        let (tx, _rx) = lanes();
+        let state = Arc::new(Mutex::new(super::tests::state(4)));
+        let handle = PlayerHandle { state: state.clone(), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() };
+        let songs = state.locked().queue.clone();
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        handle.cycle_shuffle();
+        assert!(!state.locked().shuffle(), "the button");
+        handle.play_shuffled(songs.clone());
+        assert!(!state.locked().shuffle(), "Shuffle on a list");
+        // (Nor is it turned off.)
+        state.locked().set_shuffle(true);
+        handle.cycle_shuffle();
+        assert!(state.locked().shuffle() && !state.locked().smart());
+        // Alone, both do as ever.
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(false)));
+        handle.cycle_shuffle();
+        assert!(state.locked().smart());
+        handle.cycle_shuffle();
+        assert!(!state.locked().shuffle());
+        handle.play_shuffled(songs);
+        assert!(state.locked().shuffle());
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(None));
     }
 
     /// Shuffle, repeat and the queue changed: the next blend is planned again at once.
