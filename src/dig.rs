@@ -791,6 +791,24 @@ pub fn passed_over(list: &[(u8, String, String)], t: &Track) -> bool {
     turned_down_as(list, &t.uri, &song_key(t), &names)
 }
 
+/// A Dig made ready ahead (in memory, or kept from the last run) as it is opened:
+/// without what the listener has said since they are not interested in. Its songs were
+/// picked before that was said.
+pub fn still_wanted(tracks: Vec<Track>) -> Vec<Track> {
+    wanted_of(&passed(), tracks)
+}
+
+/// These songs without those turned down in `list` (`passed`): a song, the same song
+/// under another id, whoever made it, or the crate it was dug from (named by its
+/// album, see `of_crate`).
+fn wanted_of(list: &[(u8, String, String)], tracks: Vec<Track>) -> Vec<Track> {
+    if list.is_empty() {
+        return tracks;
+    }
+    let crate_gone = |t: &Track| t.album.split(" · ").next().is_some_and(|name| list.iter().any(|(kind, key, _)| *kind == 2 && key == name));
+    tracks.into_iter().filter(|t| !passed_over(list, t) && !crate_gone(t)).collect()
+}
+
 /// How much each family of sound is held back by what was turned down and by negative
 /// artist/tag affinities in `TasteModel`: passing on an artist (`kind == 1`), a crate
 /// (`kind == 2`), or a song (`kind == 0`) now all attenuate their families.
@@ -2646,6 +2664,30 @@ pub(crate) mod counts {
             let (_, never_asked) = counted(new_run(), "crates", || covers_failed(&crates[..2]));
             assert_eq!(never_asked, vec![crates[0].name.to_owned(), crates[1].name.to_owned()]);
         });
+    }
+
+    /// A Dig made ready before the listener said "Not interested" is shown without what
+    /// they turned down: that song (under any id), that artist's songs, that crate's.
+    #[test]
+    fn a_dig_made_ahead_leaves_out_what_was_turned_down_since() {
+        use super::{song_passes, wanted_of};
+        let cr = by_name("Afrobeat").unwrap();
+        let song = |id: &str, name: &str, by: &str, from: &Crate| of_crate(from, Track { uri: format!("youtube:{id}"), name: name.into(), artists: by.into(), ..Default::default() });
+        let other = by_name("Highlife").unwrap();
+        let made = vec![song("DigAhead001", "Dig Ahead Band - First Song", "Dig Ahead Channel", cr), song("DigAhead002", "Second Song", "Dig Ahead Other", other), song("DigAhead003", "Third Song", "Dig Ahead Third", other)];
+        let uris = |tracks: Vec<Track>| tracks.into_iter().map(|t| t.uri).collect::<Vec<_>>();
+        assert_eq!(uris(wanted_of(&[], made.clone())).len(), 3);
+        // The song itself.
+        assert_eq!(uris(wanted_of(&song_passes(&made[1]), made.clone())), ["youtube:DigAhead001", "youtube:DigAhead003"]);
+        // Its artist.
+        let artist = [(1u8, crate::lyrics::norm("Dig Ahead Third"), "Dig Ahead Third".to_owned())];
+        assert_eq!(uris(wanted_of(&artist, made.clone())), ["youtube:DigAhead001", "youtube:DigAhead002"]);
+        // Its crate: every song dug from it.
+        let highlife = [(2u8, "Highlife".to_owned(), "Highlife".to_owned())];
+        assert_eq!(uris(wanted_of(&highlife, made.clone())), ["youtube:DigAhead001"]);
+        // (A Dig through Discogs names a record as its album, no crate.)
+        let record = Track { uri: "discogs:1:1".into(), name: "A".into(), artists: "B".into(), album: "Highlife Hits".into(), ..Default::default() };
+        assert_eq!(wanted_of(&highlife, vec![record]).len(), 1);
     }
 
     /// A crate's own page and its card's play button hand over songs that carry their

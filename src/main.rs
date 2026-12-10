@@ -4086,7 +4086,8 @@ impl App {
                 Some((at, _)) if at.elapsed() >= fresh_for(&key) => None,
                 // Made while Home could not ask YouTube (minimised, say), or long ago.
                 Some(_) if key == "home" && !home_rows_fresh() => None,
-                Some(_) if dig => self.ready.remove(&key).map(|(_, page)| page),
+                // (Without what was turned down since it was made; all of it, a fresh one.)
+                Some(_) if dig => self.ready.remove(&key).map(|(_, page)| Page { tracks: dig::still_wanted(page.tracks.clone()), ..page }).filter(|page| !page.tracks.is_empty()),
                 found => found.map(|(_, page)| page.clone()),
             };
             if let Some(page) = page {
