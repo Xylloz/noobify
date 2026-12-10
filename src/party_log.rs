@@ -1429,7 +1429,8 @@ impl Stretch {
         let mut bounds: Vec<u64> = self.plays.iter().map(|p| p.at).collect();
         bounds[0] = bounds[0].min(self.start);
         bounds.push(end);
-        let styles: Vec<Option<String>> = (0..n).map(|i| genres.get(i).cloned().flatten().and_then(|g| g.styles.first().map(|(s, _)| s.clone()))).collect();
+        // (A skip, see `counted`, says nothing of the night's sound.)
+        let styles: Vec<Option<String>> = (0..n).map(|i| genres.get(i).filter(|_| self.counted(i)).cloned().flatten().and_then(|g| g.styles.first().map(|(s, _)| s.clone()))).collect();
         let mut out: Vec<Chapter> = chapters(&bounds, &styles)
             .into_iter()
             .map(|sp| {

@@ -1089,13 +1089,16 @@ fn local_offset_now() -> i64 {
     // SAFETY: `time` with no pointer only answers; `localtime_r` writes the one `tm`
     // it is given (zeroed: a plain C struct) and nothing shared.
     let now = unsafe { libc::time(std::ptr::null_mut()) };
+    if now == -1 {
+        return 0;
+    }
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
         return 0;
     }
-    // (Within a day of UTC, on quarter hours: anything else is not a zone.)
+    // (Within 14 hours of UTC, on quarter hours: anything else is not a zone.)
     let off = tm.tm_gmtoff as i64;
-    if off.abs() <= 86_400 { (off as f64 / 900.0).round() as i64 * 900 } else { 0 }
+    if off.abs() <= 14 * 3600 { (off as f64 / 900.0).round() as i64 * 900 } else { 0 }
 }
 
 /// The local day a moment falls on (days since 1970).

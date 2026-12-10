@@ -696,7 +696,8 @@ impl Card<'_> {
                 None => "One sound all night".to_owned(),
             };
             font_in(ui, Rect::from_min_max(pos2(inner.left(), inner.top() + 20.0), pos2(inner.right(), inner.top() + 40.0)), &name, FontId::new(15.0, theme::bold()), p.text);
-            let songs = plural((c.to - c.from) as u64, "song", "songs");
+            // (Its songs as the card counts them: skips left out, see `Stretch::counted`.)
+            let songs = plural((c.from..c.to).filter(|&i| s.counted(i)).count() as u64, "song", "songs");
             let sub_at = Rect::from_min_max(pos2(inner.left(), inner.top() + 42.0), pos2(inner.right(), inner.top() + 58.0));
             if c.peak {
                 // "4 songs · the peak", where both fit; else the songs alone, never with
@@ -714,7 +715,7 @@ impl Card<'_> {
                 text_in(ui, sub_at, &songs, 12.0, p.dim);
             }
             // Its covers: the songs it reacted to most, else the first it played.
-            let mut picks: Vec<usize> = (c.from..c.to).collect();
+            let mut picks: Vec<usize> = (c.from..c.to).filter(|&i| s.counted(i)).collect();
             picks.sort_by_key(|&i| std::cmp::Reverse(s.reactions.iter().filter(|r| r.play == i).map(|r| r.n as u64).sum::<u64>()));
             let mut keys: Vec<&str> = Vec::new();
             let shown: Vec<usize> = picks.into_iter().filter(|&i| !keys.contains(&s.plays[i].key.as_str()) && { keys.push(&s.plays[i].key); true }).take(3).collect();
@@ -761,7 +762,11 @@ impl Card<'_> {
             let right = px + 14.0 + ww <= row.right();
             let lx = if right { px + 14.0 } else { px - 14.0 };
             // And the song that was playing then, where there is room for it.
-            let song = s.plays.iter().rposition(|pl| pl.at <= at).map(|i| s.plays[i].track.name.clone()).filter(|n| !n.trim().is_empty());
+            // (A skip isn't one of the night's songs: then the next that is, in the two
+            // minutes, or none.)
+            let then = s.plays.iter().rposition(|pl| pl.at <= at).unwrap_or(0);
+            let heard = (then..s.plays.len()).take_while(|&i| i == then || s.plays[i].at < at + 120_000).find(|&i| s.counted(i));
+            let song = heard.map(|i| s.plays[i].track.name.clone()).filter(|n| !n.trim().is_empty());
             let room = if right { row.right() - lx } else { lx - row.left() } - ww;
             let named = song.map(|song| crate::views::fit_title(&format!(" \u{b7} {song}"), room, |t| width_of(ui, t, &FontId::proportional(11.5)))).filter(|t| room >= 60.0 && t.chars().count() > 4);
             // (Left of the mark, the two end at it; right of it, they start there.)
@@ -1069,12 +1074,18 @@ impl Card<'_> {
     fn ends(&self, ui: &mut Ui) {
         let p = pal();
         let s = &self.r.stretch;
-        let Some((first, last)) = s.plays.first().zip(s.plays.last()) else { return };
+        // (Of the songs counted: a skip neither opens nor closes it.)
+        let mut counted = (0..s.plays.len()).filter(|&i| s.counted(i)).map(|i| &s.plays[i]);
+        let Some(first) = counted.next() else { return };
+        let last = counted.last();
         ui.add_space(12.0);
         let w = ui.available_width();
         let (row, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
         ui.painter().rect_filled(row, 12.0, p.hover.gamma_multiply(0.35));
-        let halves: Vec<(&str, &party_log::Play)> = if s.plays.len() == 1 { vec![("The only song", first)] } else { vec![("Opened with", first), ("Closed with", last)] };
+        let halves: Vec<(&str, &party_log::Play)> = match last {
+            None => vec![("The only song", first)],
+            Some(last) => vec![("Opened with", first), ("Closed with", last)],
+        };
         let hw = row.width() / halves.len() as f32;
         for (i, (what, play)) in halves.iter().enumerate() {
             let half = Rect::from_min_size(row.min + vec2(i as f32 * hw, 0.0), vec2(hw, row.height())).shrink2(vec2(12.0, 9.0));
@@ -1217,7 +1228,7 @@ fn mix_card(ui: &mut Ui, r: &Recap, saved: bool) -> Option<Did> {
     // Four covers in a square, as a playlist's.
     let side = inner.height();
     let square = Rect::from_min_size(inner.min, vec2(side, side));
-    let arts: Vec<Option<String>> = r.stretch.plays.iter().filter(|p| p.mix.is_some()).map(art_of).take(4).collect();
+    let arts: Vec<Option<String>> = r.stretch.plays.iter().enumerate().filter(|&(i, p)| p.mix.is_some() && r.stretch.counted(i)).map(|(_, p)| art_of(p)).take(4).collect();
     if arts.len() >= 4 {
         let q = side / 2.0;
         for (k, art) in arts.iter().enumerate() {
@@ -1287,7 +1298,7 @@ impl App {
             let who = r.name.clone().or_else(|| party_log::with_names(&s.others()).map(|n| format!("With {n}"))).unwrap_or_else(|| "A listening party".to_owned());
             font_in(ui, Rect::from_min_max(pos2(left, mid - 17.0), pos2(rect.right() - 6.0, mid - 1.0)), &who, FontId::new(14.0, theme::bold()), p.text);
             let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), today);
-            let n = s.plays.len();
+            let n = s.counted_len();
             let sub = format!("{day} \u{b7} {n} song{} \u{b7} {}", if n == 1 { "" } else { "s" }, crate::stats::length(s.length()));
             text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2(rect.right() - 6.0, mid + 17.0)), &sub, 12.0, p.dim);
             if resp.clicked() {
@@ -1589,6 +1600,37 @@ mod guard_tests {
         // A "·" is never left hanging: whatever ends in one has more written straight after.
         for t in texts.iter().filter(|t| t.text.trim_end().ends_with('\u{b7}')) {
             assert!(texts.iter().any(|n| (n.rect.left() - t.rect.right()).abs() < 2.0 && (n.rect.center().y - t.rect.center().y).abs() < 4.0), "{:?} left hanging", t.text);
+        }
+    }
+
+    /// A skip (heard under 30 s, the last song aside) is in none of the card's songs:
+    /// not its chapters' counts or covers, not what it opened or closed with.
+    #[test]
+    fn a_skip_is_in_none_of_the_cards_songs() {
+        let mut r = party("small");
+        let n = r.stretch.plays.len();
+        assert!(n >= 4, "{n}");
+        // The first song and one in the middle were skipped, each a song of its own.
+        for i in [0, n / 2] {
+            let play = &mut r.stretch.plays[i];
+            play.heard = 9_000;
+            play.track.name = format!("Skipped Song {i}");
+            play.key = format!("youtube:skipped{i}");
+        }
+        r.stretch.reactions.retain(|x| x.play != 0 && x.play != n / 2);
+        let night = night_of(&r);
+        let counted = r.stretch.counted_len();
+        assert_eq!(counted, n - 2);
+        let songs: usize = night.chapters.iter().map(|c| (c.from..c.to).filter(|&i| r.stretch.counted(i)).count()).sum();
+        assert_eq!(songs, counted, "the chapters' songs are the card's");
+        for capture in [true, false] {
+            let texts = guard::drawn_whole(crate::poster::CARD, |ui| {
+                Card { r: &r, night: &night, width: crate::poster::CARD, capture }.show(ui);
+            });
+            let all: Vec<&String> = texts.iter().map(|t| &t.text).collect();
+            assert!(all.iter().all(|t| !t.contains("Skipped Song")), "{all:?}");
+            let said: usize = all.iter().filter_map(|t| t.split(' ').next().filter(|_| t.ends_with(" song") || t.ends_with(" songs") || t.contains(" songs \u{b7}") || t.contains(" song \u{b7}")).and_then(|d| d.parse::<usize>().ok())).sum();
+            assert_eq!(said, counted, "the chapters say {said} songs of {counted}: {all:?}");
         }
     }
 }
