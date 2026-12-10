@@ -1979,7 +1979,9 @@ fn one_artist(nav: &Nav, id: u64, on_screen: bool, player: Option<PlayerHandle>,
 fn short_spotify(text: &str) -> bool {
     let Ok(uri) = text.trim().parse::<::http::Uri>() else { return false };
     let host = uri.host().unwrap_or_default().to_ascii_lowercase();
-    uri.scheme_str() == Some("https") && uri.port().is_none() && matches!(host.as_str(), "spotify.link" | "spoti.fi") && uri.path().len() > 1
+    // (No name or password before it either: `https://x@spotify.link/` is someone's trick.)
+    let bare = uri.authority().is_some_and(|a| !a.as_str().contains('@'));
+    uri.scheme_str() == Some("https") && bare && uri.port().is_none() && matches!(host.as_str(), "spotify.link" | "spoti.fi") && uri.path().len() > 1
 }
 
 /// Where a short share link leads (its first redirect), without following it further.
@@ -7537,7 +7539,7 @@ mod link_tests {
         assert!(is_yt("https://spotify.link/ZcYhXRbPbBb"));
         assert!(super::short_spotify("https://spoti.fi/3abcDEF") && super::short_spotify("https://SPOTIFY.link/ZcYhXRbPbBb"));
         // Only the host counts: one named in another site's path or query is not a share link.
-        for not in ["https://evil.example/?x=spotify.link/", "https://evil.example/spotify.link/ZcYhXRbPbBb", "https://spotify.link.evil.example/ZcYhXRbPbBb", "https://evil.example@spotify.link.evil.example/x", "http://spotify.link/ZcYhXRbPbBb", "https://spotify.link/", "spotify.link/ZcYhXRbPbBb"] {
+        for not in ["https://evil.example/?x=spotify.link/", "https://evil.example/spotify.link/ZcYhXRbPbBb", "https://spotify.link.evil.example/ZcYhXRbPbBb", "https://evil.example@spotify.link.evil.example/x", "https://user@spotify.link/ZcYhXRbPbBb", "http://spotify.link/ZcYhXRbPbBb", "https://spotify.link/", "spotify.link/ZcYhXRbPbBb"] {
             assert!(!super::short_spotify(not), "{not}");
         }
         assert!(pasted("just some words").is_none());

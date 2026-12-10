@@ -654,7 +654,8 @@ export function scanPySource(filePath, src) {
       else if (")]}".includes(c)) depth--;
       else if (depth === 0) top += c;
     }
-    if (!/(?:^|[\s,])creationflags\s*=/.test(top)) {
+    // (And not `creationflags=0`: no flag at all is no hiding.)
+    if (!/(?:^|[\s,])creationflags\s*=(?!\s*0+\s*(?:[,)]|$))/.test(top)) {
       violations.push({ file: filePath, line: lineAt(src, m.index), rule: "py-missing-create-no-window", detail: `subprocess.${m[1]}(...) missing top-level \`creationflags=\` (CREATE_NO_WINDOW)` });
     }
   }
@@ -1196,6 +1197,7 @@ export function runProve(repoRoot = REPO) {
       ["subprocess.run without creationflags", "subprocess.run(['ffmpeg', '-y'], check=True)\n", "py-missing-create-no-window"],
       ["Popen with creationflags only inside a nested call", "subprocess.Popen(cmd(creationflags=HIDDEN), stdout=PIPE)\n", "py-missing-create-no-window"],
       ["creationflags only in a string", "subprocess.check_output(['x', 'creationflags=1'])\n", "py-missing-create-no-window"],
+      ["creationflags=0", "subprocess.run(['ffmpeg', '-y'], creationflags=0)\n", "py-missing-create-no-window"],
       ["os.system", "os.system('ffmpeg -version')\n", "py-os-system"],
     ];
     for (const [name, snippet, rule] of badPy) {

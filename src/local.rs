@@ -512,7 +512,7 @@ pub fn find_covers(uris: &[String]) -> Vec<Track> {
 /// has no Burial, say). Only one whose title and artist match: never a near guess.
 /// Err when it couldn't be asked or didn't answer.
 fn itunes_cover(artist: &str, title: &str) -> Result<Option<String>, ()> {
-    let term: String = format!("{artist} {title}").bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let term = crate::http::encode(&format!("{artist} {title}"));
     let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", crate::http::USER_AGENT).call().map_err(|_| ())?.body_mut().read_json().map_err(|_| ())?;
     let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
     let Some(results) = found["results"].as_array() else { return Err(()) };
