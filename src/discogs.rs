@@ -430,6 +430,8 @@ fn asked(path: &str, token: &str) -> Result<Value, String> {
             REFUSED_AT.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
             "Discogs asks for a pause: too many questions in a minute. Try again shortly.".to_owned()
         }),
+        // (Never asked, offline: said as everything else says it, see `limits`.)
+        Err(_) if !crate::net::up() => Err(format!("{}: Discogs is asked again once it is back online", crate::net::OFFLINE)),
         Err(_) => Err("Discogs is not answering.".to_owned()),
     }
 }
@@ -617,6 +619,20 @@ mod tests {
         assert_eq!(release_of("discogs:249504-0").as_deref(), Some("discogs:249504-0"));
         assert!(release_of("deezer:12").is_none() && release_of("discogs:x-1").is_none());
         assert!(is_found(&release_of("discogs:249504-3").unwrap()));
+    }
+
+    /// Offline, a question to Discogs is said to have waited on the connection, in the
+    /// words everything else uses: not "Discogs is not answering", which blames Discogs.
+    #[test]
+    fn offline_discogs_says_this_pc_is_offline() {
+        std::thread::spawn(|| {
+            crate::net::offline_here();
+            let why = asked("database/search?q=offline-test", "").unwrap_err();
+            assert!(why.starts_with(crate::net::OFFLINE), "{why}");
+            assert!(!why.contains("not answering"), "{why}");
+        })
+        .join()
+        .unwrap();
     }
 
     /// A search answer in the shape Discogs documents (and gave on 2026-11-20).

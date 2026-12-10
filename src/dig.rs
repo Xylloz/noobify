@@ -1795,6 +1795,7 @@ pub fn card_needs_net(id: &str) -> bool {
 pub fn nothing_dug(label: &str, mode: u8, online: bool) -> Option<(&'static str, &'static str, Option<&'static str>)> {
     match label {
         "dig" if mode == 3 => Some(("Nothing saved while digging yet.", "Liking a song found while digging collects it here.", None)),
+        "dig" if !online => Some((crate::net::OFFLINE, "The Dig's songs come from the internet. They are dug up once it is back online.", Some("Dig again"))),
         "dig" => Some(("Nothing came up this time.", "The crates did not answer, or nothing fits these filters.", Some("Dig again"))),
         "crate" if !online => Some((crate::net::OFFLINE, "A crate's songs come from the internet. They are dug up once it is back online.", Some("Try again"))),
         "crate" => Some(("Nothing came up from this crate.", "Nowhere answered with its songs just now. Try again in a moment.", Some("Try again"))),
@@ -2805,6 +2806,20 @@ pub(crate) mod counts {
             let (said, why, again) = nothing_dug("dig", 3, online).expect("an empty Favourites says so");
             assert!(said.contains("saved") && why.to_lowercase().contains("lik"), "{said} {why}");
             assert_eq!(again, None);
+        }
+    }
+
+    /// An empty Dig while offline says the PC is offline, whichever its mode: not that
+    /// the crates did not answer (they were never asked).
+    #[test]
+    fn an_empty_dig_offline_says_offline() {
+        for mode in [0, 1, 2, 4] {
+            let (said, why, again) = nothing_dug("dig", mode, false).expect("says so");
+            assert_eq!(said, crate::net::OFFLINE, "mode {mode}");
+            assert!(!why.contains("did not answer") && why.contains("back online"), "{why}");
+            assert_eq!(again, Some("Dig again"));
+            let (said, why, _) = nothing_dug("dig", mode, true).unwrap();
+            assert_eq!((said, why), ("Nothing came up this time.", "The crates did not answer, or nothing fits these filters."), "mode {mode}");
         }
     }
 
