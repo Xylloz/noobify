@@ -4106,11 +4106,23 @@ impl Engine {
             return call_off(self, "no longer listening along");
         }
         let now = crate::along::now_ms();
-        let here = {
+        let (here, voiced) = {
             let s = self.state.locked();
-            s.playing && !s.loading && s.voiced().is_none() && s.current().is_some_and(|t| t.uri == go.from.uri)
+            (s.playing && !s.loading && s.current().is_some_and(|t| t.uri == go.from.uri), s.voiced().is_some())
         };
-        if !here || self.yt.is_none() {
+        // The room's song isn't what plays here yet: the room's word of its blend comes
+        // before the player is told to play its song (on coming in), or to play it on
+        // (the room paused, and plays on: see `along::Listening::room_song`), and
+        // nothing tells the player of the same blend twice. Looked at again while there
+        // is still time for it, and let go of only once there isn't.
+        if !here {
+            return match party_mix_step(now, go.local_at, false) {
+                PartyMixStep::Late => call_off(self, "the room's song isn't what plays here"),
+                _ => self.party_after(PARTY_HERE_MS),
+            };
+        }
+        // Playing here, and not from audio of this player's own: never.
+        if voiced || self.yt.is_none() {
             return call_off(self, "the room's song isn't what plays here");
         }
         // (Whether there is still time for it at all, before anything is got ready.)
@@ -5131,6 +5143,10 @@ const CROSSFADE_PRIME_MS: u32 = 1_500;
 /// room to be told of it in time to get ready and blend with it (ms; see
 /// `along::PartyMixCue`).
 const PARTY_MIX_LEAD_MS: u32 = 12_000;
+
+/// How long until a blend with the room is looked at again, its song not what plays here
+/// yet (see `Engine::party_step`), ms.
+const PARTY_HERE_MS: i64 = 100;
 
 /// What comes of a blend with the room due at `local_at` (ms since 1970 on this clock)
 /// at `now`, the next song `ready` or not (see `Engine::party_step`).
@@ -9104,9 +9120,9 @@ mod mix_tests {
     }
 
     /// A listener that can't make the room's blend lets it go, at once and quietly:
-    /// nothing playing here (Spotify's own stream, or the song ran out early, another
-    /// upload being shorter), another song than the room's, paused, or in too late. The
-    /// room's word that there is no blend now lets go of one not begun, and of the next
+    /// nothing playing here from audio of its own (Spotify's own stream), or in too
+    /// late. (Another song than the room's, or paused, only while that lasts: see
+    /// `a_blend_with_the_room_waits_for_its_song_to_play_here`.) The room's word that there is no blend now lets go of one not begun, and of the next
     /// song got ready for it; never of one begun, which plays on.
     #[test]
     fn a_listener_that_cant_blend_with_the_room_lets_it_go() {
@@ -9130,14 +9146,13 @@ mod mix_tests {
         // Nothing playing here from audio of its own.
         armed(&mut engine, party_go(from, to, soon()));
         assert!(engine.party_arm.is_none(), "kept with nothing to blend from");
-        // Another song than the room's.
         engine.yt = Some((1, youtube::Playback::idle_for_tests()));
-        armed(&mut engine, party_go("youtube:partyCCCCCC", to, soon()));
-        assert!(engine.party_arm.is_none(), "kept from another song");
-        // Paused here.
+        // Another song than the room's, or paused here, and past its moment.
+        armed(&mut engine, party_go("youtube:partyCCCCCC", to, crate::along::now_ms() - 2_000));
+        assert!(engine.party_arm.is_none(), "kept from another song, past its moment");
         state.locked().playing = false;
-        armed(&mut engine, party_go(from, to, soon()));
-        assert!(engine.party_arm.is_none(), "kept while paused");
+        armed(&mut engine, party_go(from, to, crate::along::now_ms() - 2_000));
+        assert!(engine.party_arm.is_none(), "kept while paused, past its moment");
         state.locked().playing = true;
         // In too late.
         armed(&mut engine, party_go(from, to, crate::along::now_ms() - 2_000));
@@ -9159,6 +9174,55 @@ mod mix_tests {
         let n = engine.loads.load(Ordering::SeqCst);
         rt.block_on(engine.command(Cmd::Seek(n, 1_000)));
         assert!(engine.party_arm.is_none());
+    }
+
+    /// The room's word of its blend reaches the player before the room's song plays here:
+    /// on coming in (the song not asked for yet, then on its way), and when the room
+    /// paused and plays on (the player is told to play on after it is told of the
+    /// blend). Nothing tells it of the same blend again, so it isn't let go of there: it
+    /// stays armed, with the next song got ready for it, nothing begun, and is gone on
+    /// with once the song plays here; let go of only when its moment passes first.
+    #[test]
+    fn a_blend_with_the_room_waits_for_its_song_to_play_here() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        let (from, to) = ("youtube:partyGGGGGG", "youtube:partyHHHHHH");
+        let staged = || Some(CrossfadeStaged { number: 3, playback: youtube::Playback::idle_for_tests(), uri: to.into(), key: "k".into(), at: 12_000, ready: true });
+        let kept = |engine: &Engine| engine.party_arm.is_some() && engine.crossfade_staged.is_some() && engine.crossfade_go.is_none() && engine.fading_yt.is_none();
+        let (mut engine, _tx, mut lanes, state) = super::tests::test_engine();
+        let looks = |lanes: &mut Lanes| std::iter::from_fn(|| lanes.try_recv().ok()).filter(|c| matches!(c, Cmd::PartyMixStep(_))).count();
+        // Just come in: nothing plays here yet. Told of the room's blend, 5 s off.
+        engine.crossfade_staged = staged();
+        rt.block_on(engine.command(Cmd::PartyMix(Some(Box::new(party_go(from, to, crate::along::now_ms() + 5_000))))));
+        assert!(kept(&engine), "let go of with nothing playing here yet");
+        // The room's song is asked for, and on its way.
+        {
+            let mut s = state.locked();
+            s.queue = vec![Track { uri: from.into(), ..Default::default() }];
+            s.index = Some(0);
+            (s.playing, s.loading) = (false, true);
+        }
+        engine.party_step(engine.party_gen);
+        assert!(kept(&engine), "let go of with the room's song on its way");
+        // Here, and paused (the room paused; it plays on, which the player is told next).
+        engine.yt = Some((1, youtube::Playback::idle_for_tests()));
+        state.locked().loading = false;
+        engine.party_step(engine.party_gen);
+        assert!(kept(&engine), "let go of while paused");
+        // Each of those is looked at again, in a moment.
+        rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(PARTY_HERE_MS as u64 + 150)).await });
+        assert_eq!(looks(&mut lanes), 3, "not looked at again");
+        // Played on: gone on with as any (too soon to begin: kept, to be looked at when due).
+        state.locked().playing = true;
+        engine.party_step(engine.party_gen);
+        assert!(kept(&engine));
+        // Still paused when its moment has passed: let go of, with the song got ready.
+        state.locked().playing = false;
+        engine.party_arm = Some(party_go(from, to, crate::along::now_ms() - 2_000));
+        engine.party_step(engine.party_gen);
+        assert!(engine.party_arm.is_none() && engine.crossfade_staged.is_none(), "kept past its moment");
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(None));
     }
 
     /// Listening along, the song here is put where the room's is (a jump: on coming in,
