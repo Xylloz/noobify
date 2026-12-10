@@ -2918,6 +2918,32 @@ pub(crate) mod counts {
         assert!(tabs.contains("\"Your crates\", \"Yours\"") && tabs.contains("crate::dig::tab_name("), "{tabs}");
     }
 
+    /// What opening one crate spends of the hour's music checks (YouTube's player, one
+    /// video each: the playlists' covers, the songs picked, the long sets), printed for
+    /// whoever weighs it; and that a crate left before it loaded spends none of them.
+    /// (A crate of its own, so no other test's checks are already kept for its videos.)
+    #[test]
+    fn what_one_crate_opened_spends_of_the_hour_s_checks() {
+        with_fixtures(|| {
+            let cr = Crate { name: "Checks Counted 835", place: "Nowhere, 1970s", region: 0, family: 0, query: "checks counted 835 crate", now: false };
+            let used = crate::youtube::checks_used;
+            let before = used();
+            counted(new_run(), "crates", || {
+                crate_songs(&cr, 40, &|| false);
+                crate_rows(&cr, &|| false, &mut |_, _, _| {});
+            });
+            assert_eq!(used() - before, 0, "a crate left spends no checks");
+            let (asked, (songs, after_songs)) = counted(new_run(), "crates", || {
+                let songs = crate_songs(&cr, 40, &|| true).len();
+                let after_songs = used();
+                crate_rows(&cr, &|| true, &mut |_, _, _| {});
+                (songs, after_songs)
+            });
+            println!("one crate opened: {} checks for its {songs} songs, {} more for its rows; lookups {asked:?}", after_songs - before, used() - after_songs);
+            assert!(songs > 0 && after_songs > before);
+        });
+    }
+
     /// A crate's own page and its card's play button hand over songs that carry their
     /// crate, as the Dig's do: taste learns the crate from them, and the album column
     /// names it.
