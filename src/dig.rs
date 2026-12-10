@@ -918,6 +918,30 @@ fn listened(may_ask: bool) -> [f32; 7] {
     weights
 }
 
+/// Whether `places` asks MusicBrainz now: when today's answer isn't in yet (`known_on`:
+/// the day of the one kept), and only online. Offline every question would fail, each
+/// after its wait, for most of a minute: what is known stands instead.
+fn asks_places(known_on: Option<u64>, today: u64, online: bool) -> bool {
+    online && known_on != Some(today)
+}
+
+/// One asking at a time: the turn is taken by setting `flag`, and given back when this
+/// is dropped, however the asking ended (with nothing concluded, or by a panic), so the
+/// next one is not shut out for as long as noobify runs.
+struct Turn(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Turn {
+    fn take(flag: &'static std::sync::atomic::AtomicBool) -> Option<Turn> {
+        (!flag.swap(true, std::sync::atomic::Ordering::Relaxed)).then_some(Turn(flag))
+    }
+}
+
 /// Which country codes belong to each of `REGIONS`.
 const COUNTRIES: [&str; 10] = [
     "NG GH SN ML CI CM CD CG BJ BF TG GN SL LR GM NE CV AO GA",
@@ -940,8 +964,11 @@ pub fn places() -> [f32; 10] {
     static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let file = profile_file("places.json");
     let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 10])>(&b).ok()).filter(|k| k.1 == 2).map(|(on, _, w)| (on, w));
-    if known.is_none_or(|(on, _)| on != day()) && !ASKING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if asks_places(known.map(|k| k.0), day(), crate::net::up())
+        && let Some(turn) = Turn::take(&ASKING)
+    {
         crate::pool::spawn(move || {
+            let _turn = turn;
             // The artists really listened to (see `heard_artists`), and only names the
             // catalogue knows as artists: an upload's title is often something else.
             let artists: Vec<String> = heard_artists(30).into_iter().filter_map(|(a, _)| crate::catalog::lead(&a, "").map(|c| c.name)).take(14).collect();
@@ -2332,6 +2359,29 @@ mod tests {
         let fado = by_name("Fado").unwrap();
         assert!((0..ERAS.len()).all(|e| !chip(e).iter().any(|c| c.name == fado.name)));
         assert_eq!(Filter { mode: 0, ..Default::default() }.crates().len(), CRATES.len());
+    }
+
+    /// Working out where the listener's artists are from is one asking at a time, and the
+    /// turn is given back when it ends: one that concluded nothing (too few answers)
+    /// left it taken, and nothing was asked again until noobify was started again. And
+    /// offline nothing is asked: what is known stands.
+    #[test]
+    fn places_gives_its_turn_back_and_asks_nothing_offline() {
+        static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let first = Turn::take(&ASKING).expect("free at first");
+        assert!(Turn::take(&ASKING).is_none(), "one at a time");
+        drop(first);
+        let again = Turn::take(&ASKING).expect("given back when the asking ends");
+        // (Given back by a panic too.)
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _turn = again;
+            panic!("asking failed");
+        }));
+        assert!(Turn::take(&ASKING).is_some());
+
+        assert!(asks_places(None, 100, true) && asks_places(Some(99), 100, true));
+        assert!(!asks_places(Some(100), 100, true));
+        assert!(!asks_places(None, 100, false) && !asks_places(Some(99), 100, false));
     }
 
     /// Years of an imported Spotify export fill in the taste Dig and the radios go by
