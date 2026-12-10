@@ -451,11 +451,22 @@ fn clock(ms: u64) -> String {
     crate::stats::time_of_day(ms / 1000)
 }
 
-/// A part of the card under its own heading, with room above it.
-fn section(ui: &mut Ui, text: &str) {
+/// A part of the card under its own heading, with room above it. Where the heading's
+/// letters stand (its baseline), for what else is written on its line.
+fn section(ui: &mut Ui, text: &str) -> f32 {
     ui.add_space(22.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    font_in(ui, Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 8.0)), text, FontId::new(14.5, theme::bold()), pal().text.gamma_multiply(0.86));
+    let line = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 8.0));
+    let font = FontId::new(14.5, theme::bold());
+    font_in(ui, line, text, font.clone(), pal().text.gamma_multiply(0.86));
+    // (Its capitals are centred on the line's middle: see `views::text_top`.)
+    line.center().y + caps(ui, &font) / 2.0
+}
+
+/// How tall `font`'s capitals are.
+fn caps(ui: &Ui, font: &FontId) -> f32 {
+    let ink = ui.painter().layout_no_wrap("H".to_owned(), font.clone(), Color32::WHITE).mesh_bounds;
+    if ink.is_finite() && ink.height() > 0.0 { ink.height() } else { font.size * 0.7 }
 }
 
 /// A tile's fill, as the figures have.
@@ -814,10 +825,13 @@ impl Card<'_> {
         if rows.is_empty() {
             return;
         }
-        section(ui, "Who was there");
+        let base = section(ui, "Who was there");
         let w = ui.available_width();
         let row_h = 36.0;
-        let (panel, _) = ui.allocate_exact_size(vec2(w, 12.0 + 24.0 + rows.len() as f32 * row_h + 8.0), Sense::hover());
+        // Its rows alone, 8 points over the first and under the last: the columns are
+        // headed over it, on the section's own line (a strip for them in the panel
+        // left it empty at its left, over the first name).
+        let (panel, _) = ui.allocate_exact_size(vec2(w, 8.0 + rows.len() as f32 * row_h + 8.0), Sense::hover());
         tile(ui, panel, false);
         let inner = panel.shrink2(vec2(14.0, 0.0));
         // The columns, from the left: who, then each figure right-aligned to its own edge
@@ -830,25 +844,33 @@ impl Card<'_> {
         let reacts_r = picks_r + reacts_w;
         let go_c = reacts_r + go_w / 2.0;
         let pleaser_l = reacts_r + go_w + PLEASER_GAP;
-        let head_y = panel.top() + 12.0 + 12.0;
+        // Each heading on its column's own edge, its letters standing where the
+        // section's heading's do.
         let head = FontId::proportional(11.5);
-        let say = |x: f32, align: Align2, text: &str| {
-            ui.painter().text(pos2(x, head_y), align, text, head.clone(), p.dim);
+        let head_top = crate::views::text_top(ui, &head, base - caps(ui, &head) / 2.0);
+        let say = |x: f32, align: egui::Align, text: &str| {
+            let galley = ui.painter().layout_no_wrap(text.to_owned(), head.clone(), p.dim);
+            let left = match align {
+                egui::Align::Min => x,
+                egui::Align::Center => x - galley.size().x / 2.0,
+                egui::Align::Max => x - galley.size().x,
+            };
+            ui.painter().galley(pos2(left, head_top), galley, p.dim);
         };
         if timed {
-            say(time_r, Align2::RIGHT_CENTER, "Time in");
+            say(time_r, egui::Align::Max, "Time in");
         }
-        say(picks_r, Align2::RIGHT_CENTER, "Picks");
+        say(picks_r, egui::Align::Max, "Picks");
         if reacted {
-            say(reacts_r, Align2::RIGHT_CENTER, "Reacts");
-            say(go_c, Align2::CENTER_CENTER, "Go-to");
+            say(reacts_r, egui::Align::Max, "Reacts");
+            say(go_c, egui::Align::Center, "Go-to");
         }
         if pleased {
-            say(pleaser_l, Align2::LEFT_CENTER, "Crowd pleaser");
+            say(pleaser_l, egui::Align::Min, "Crowd pleaser");
         }
         let figure = FontId::monospace(12.5);
         for (i, row) in rows.iter().enumerate() {
-            let y = panel.top() + 12.0 + 24.0 + i as f32 * row_h + row_h / 2.0;
+            let y = panel.top() + 8.0 + i as f32 * row_h + row_h / 2.0;
             let at = Rect::from_center_size(pos2(inner.left() + 12.0, y), vec2(24.0, 24.0));
             mark(ui, at, s, &row.who);
             text_in(ui, Rect::from_min_max(pos2(at.right() + 9.0, y - 9.0), pos2(inner.left() + name_w - 10.0, y + 9.0)), &row.who.name, 13.5, p.text);
@@ -1550,6 +1572,74 @@ mod guard_tests {
                 assert_eq!(texts.iter().any(|t| t.text == "noobify.xyz"), capture, "{how} {width}");
                 if capture {
                     assert!(texts.iter().all(|t| !t.text.contains("Today")));
+                }
+            }
+        }
+    }
+
+    /// "Who was there"'s columns are headed on the section's own line, over its panel,
+    /// each heading on its column's edge; and the panel holds its rows alone, 8 points
+    /// over the first and under the last. (The headings were on a strip of their own
+    /// inside the panel, 36 points of it, empty at its left over the first name.) On
+    /// the recap's picture as in the window: they are drawn by the same code.
+    #[test]
+    fn who_was_theres_columns_are_headed_on_its_own_line_over_a_panel_of_rows_alone() {
+        use crate::stats_card::probe;
+        const HEADS: [&str; 5] = ["Time in", "Picks", "Reacts", "Go-to", "Crowd pleaser"];
+        for how in ["rich", "crowd", "small"] {
+            let r = party(how);
+            let night = night_of(&r);
+            let n = night.rows.len();
+            assert!(n >= 1, "{how}");
+            for (width, capture) in [(crate::poster::CARD, true), (WIDEST, false), (420.0, false)] {
+                let what = format!("{how}, {width} wide, picture {capture}");
+                let shapes = probe::shapes(vec2(width, 6000.0), |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    Card { r: &r, night: &night, width, capture }.show(ui);
+                });
+                let texts = probe::texts(&shapes);
+                let heading = texts.iter().find(|t| t.text == "Who was there").unwrap_or_else(|| panic!("{what}: no heading")).rect;
+                // Its panel: the first tile under the heading, as wide as the card's inside.
+                let panel = probe::leaves(&shapes)
+                    .into_iter()
+                    .filter_map(|(s, _)| match s {
+                        egui::Shape::Rect(t) if (t.rect.width() - (width - 2.0 * PAD)).abs() <= 0.5 && t.rect.top() >= heading.bottom() - 1.0 => Some(t.rect),
+                        _ => None,
+                    })
+                    .min_by(|a, b| a.top().total_cmp(&b.top()))
+                    .unwrap_or_else(|| panic!("{what}: no panel"));
+                // Rows alone: no strip for the headings in it, and none of them in it.
+                assert!((panel.height() - (8.0 + n as f32 * 36.0 + 8.0)).abs() <= 0.5, "{what}: the panel is {} high for {n} rows", panel.height());
+                assert!(panel.top() - heading.bottom() <= 12.0, "{what}: the panel {panel:?} is far under {heading:?}");
+                let names: Vec<Rect> = texts.iter().filter(|t| panel.contains_rect(t.rect) && (t.rect.left() - (panel.left() + 14.0 + 24.0 + 9.0)).abs() <= 1.0).map(|t| t.rect).collect();
+                assert_eq!(names.len(), n, "{what}: {names:?}");
+                let (over, under) = (names[0].center().y - panel.top(), panel.bottom() - names[n - 1].center().y);
+                assert!((over - 26.0).abs() <= 2.0 && (under - 26.0).abs() <= 2.0, "{what}: {over} over the first name's middle, {under} under the last's");
+                // The headings: on the section's line (their letters stand where its do),
+                // over the panel, clear of the section's heading.
+                let heads: Vec<&probe::Text> = texts.iter().filter(|t| HEADS.contains(&t.text.as_str()) && t.rect.top() >= heading.top() - 30.0 && t.rect.bottom() <= panel.bottom()).collect();
+                assert!(heads.iter().any(|t| t.text == "Picks"), "{what}: {heads:?}");
+                if how == "rich" && width >= WIDEST {
+                    assert_eq!(heads.len(), 5, "{what}: every column is headed: {heads:?}");
+                }
+                for t in &heads {
+                    assert!(t.whole && t.rect.bottom() <= panel.top() + 0.5, "{what}: {:?} at {:?} isn't over the panel {panel:?}", t.text, t.rect);
+                    assert!((t.rect.bottom() - heading.bottom()).abs() <= 3.0 && t.rect.top() >= heading.top() - 0.5, "{what}: {:?} at {:?} isn't on the heading's line {heading:?}", t.text, t.rect);
+                    assert!(t.rect.left() >= heading.right() + 12.0, "{what}: {:?} at {:?} is on the heading {heading:?}", t.text, t.rect);
+                }
+                // Each on its column's edge: the figures under it end where it ends.
+                for of in ["Time in", "Picks", "Reacts"] {
+                    let Some(head) = heads.iter().find(|t| t.text == of) else { continue };
+                    let under = texts.iter().filter(|t| panel.contains_rect(t.rect) && (t.rect.right() - head.rect.right()).abs() <= 0.5).count();
+                    assert_eq!(under, n, "{what}: {of} ends at {}, over {under} of {n} figures", head.rect.right());
+                }
+                // (The reactions' is over their middle, the crowd pleaser's where its cover starts.)
+                if let (Some(reacts), Some(go)) = (heads.iter().find(|t| t.text == "Reacts"), heads.iter().find(|t| t.text == "Go-to")) {
+                    assert!((go.rect.center().x - (reacts.rect.right() + 26.0)).abs() <= 0.75, "{what}: {go:?} after {reacts:?}");
+                    if let Some(pleaser) = heads.iter().find(|t| t.text == "Crowd pleaser") {
+                        assert!((pleaser.rect.left() - (reacts.rect.right() + 52.0 + PLEASER_GAP)).abs() <= 0.75 && pleaser.rect.right() <= panel.right() - 14.0, "{what}: {pleaser:?}");
+                    }
                 }
             }
         }
