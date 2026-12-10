@@ -1602,7 +1602,7 @@ impl App {
                     ui.painter().text(tab.rect.left_top(), Align2::LEFT_TOP, label, FontId::monospace(12.5), p.text);
                 }
                 let tab = match n {
-                    Some(n) => tab.on_hover_text(format!("{n} {}", label.to_lowercase())),
+                    Some(n) => tab.on_hover_text(tab_count(n, label)),
                     None => tab,
                 };
                 if tab.clicked() {
@@ -1636,6 +1636,8 @@ impl App {
         let mut listed: Vec<(Kind, Pin, &Card)> = self.sc_cards.iter().filter(|_| wanted(Kind::Playlist)).map(|c| (Kind::YtList, Pin::new(Shelf::Playlist, &c.id), c)).collect();
         // (An artist of several accounts followed is one row: see `kinship::rows`.)
         let artists = crate::kinship::rows(&self.artists);
+        // (Which of them Spotify lists: the rest are followed here only.)
+        let spotify_follows = &self.spotify_artists;
         for (kind, shelf, list) in [(Kind::Playlist, Shelf::Playlist, &self.playlists), (Kind::Album, Shelf::Album, &self.albums), (Kind::Artist, Shelf::Artist, &artists)] {
             if wanted(kind) {
                 listed.extend(list.iter().map(|c| (kind, Pin::new(shelf, &c.id), c)));
@@ -1704,7 +1706,10 @@ impl App {
                     // one made here is deleted, one of Spotify's only leaves this list.
                     use crate::cards::CardAction as Do;
                     let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned), bare: crate::radio_bare(kind, c, demo, no_spotify) };
-                    for a in crate::cards::menu(kind, &place) {
+                    // (An artist, channel or profile followed here and not on Spotify
+                    // is no longer followed: its line says that, not what hiding does.)
+                    let here_only = kind == Kind::Artist && crate::library::follows(&c.id) && !spotify_follows.iter().any(|a| a.id == c.id);
+                    for a in crate::cards::menu_here(kind, &place, here_only) {
                         if !crate::cards::item(ui, a).clicked() {
                             continue;
                         }
@@ -1713,7 +1718,7 @@ impl App {
                             Do::Rename => rename = Some(c.clone()),
                             Do::ChangeCover => recover = Some(c.id.clone()),
                             Do::Pin | Do::Unpin => pin = Some((key.clone(), !is_pinned)),
-                            Do::Delete | Do::RemoveFromLibrary => hide = Some(c.clone()),
+                            Do::Delete | Do::RemoveFromLibrary | Do::Unfollow => hide = Some(c.clone()),
                         }
                         ui.close();
                     }
@@ -9820,6 +9825,22 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
     }
     act
+}
+
+/// What a library tab says when pointed at: how many it lists, "1 playlist" for one
+/// (it said "1 playlists").
+fn tab_count(n: usize, label: &str) -> String {
+    let what = label.to_lowercase();
+    format!("{n} {}", if n == 1 { what.strip_suffix('s').unwrap_or(&what) } else { &what })
+}
+
+#[cfg(test)]
+#[test]
+fn a_library_tab_counts_one_in_the_singular() {
+    assert_eq!([tab_count(1, "Playlists"), tab_count(1, "Albums"), tab_count(1, "Artists")], ["1 playlist", "1 album", "1 artist"]);
+    assert_eq!([tab_count(0, "Playlists"), tab_count(2, "Albums"), tab_count(31, "Artists")], ["0 playlists", "2 albums", "31 artists"]);
+    let src = include_str!("views.rs");
+    assert!(src[..src.find("#[cfg(test)]").unwrap()].contains("Some(n) => tab.on_hover_text(tab_count(n, label)),"));
 }
 
 /// Whether the page is a search on its All tab (the first), which shows the best of

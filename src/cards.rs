@@ -20,6 +20,9 @@ pub enum CardAction {
     Delete,
     /// One of Spotify's, an album or an artist: out of noobify's library only.
     RemoveFromLibrary,
+    /// The same line for an artist, channel or profile followed here only (see
+    /// `menu_here`): it stops following them, and nothing of it is Spotify's.
+    Unfollow,
 }
 
 /// Which radio a card has.
@@ -51,7 +54,7 @@ impl CardAction {
             Rename => "\u{f040}",
             ChangeCover => "\u{f03e}",
             Pin | Unpin => "\u{f08d}",
-            Delete | RemoveFromLibrary => "\u{f00d}",
+            Delete | RemoveFromLibrary | Unfollow => "\u{f00d}",
         }
     }
 
@@ -65,7 +68,7 @@ impl CardAction {
             Pin => "Pin",
             Unpin => "Unpin",
             Delete => "Delete playlist",
-            RemoveFromLibrary => "Remove from library",
+            RemoveFromLibrary | Unfollow => "Remove from library",
         }
     }
 
@@ -78,6 +81,7 @@ impl CardAction {
             Unpin => "Takes it off the top of your library.",
             Delete => "Deletes this playlist and what was put in it.",
             RemoveFromLibrary => "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.",
+            Unfollow => "Stops following them. They are followed in noobify only, so nothing changes anywhere else. You can follow them again from their page.",
             Rename | ChangeCover => "",
         }
     }
@@ -111,6 +115,14 @@ pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
         }
     }
     out
+}
+
+/// `menu` for a card of the library's that may be an artist, channel or profile
+/// followed here only (`here_only`: not one Spotify lists). Taking that one out is
+/// stopping to follow them: the line says so, where it said nothing changes on
+/// Spotify and that it comes back from the account menu, neither of which is so.
+pub fn menu_here(kind: Kind, place: &Place, here_only: bool) -> Vec<CardAction> {
+    menu(kind, place).into_iter().map(|a| if here_only && a == RemoveFromLibrary { Unfollow } else { a }).collect()
 }
 
 /// Whether a line of a card's menu has to ask the internet: its radio.
@@ -178,9 +190,35 @@ mod tests {
         for of in [RadioOf::Playlist, RadioOf::Album, RadioOf::Artist] {
             assert!(!enabled(Radio(of)), "{:?}", Radio(of));
         }
-        for a in [Rename, ChangeCover, Pin, Unpin, Delete, RemoveFromLibrary] {
+        for a in [Rename, ChangeCover, Pin, Unpin, Delete, RemoveFromLibrary, Unfollow] {
             assert!(!needs_net(a) && enabled(a), "{a:?}");
         }
+    }
+
+    /// Taking an artist followed here only out of the library says what it does: it
+    /// made a claim about Spotify, where they never were, and about the account menu,
+    /// which has only what was hidden. Spotify's own keep the line they had.
+    #[test]
+    fn removing_an_artist_followed_here_only_says_nothing_of_spotify() {
+        let place = Place { own: false, pinned: Some(false), bare: false };
+        assert_eq!(menu_here(Kind::Artist, &place, true), [Radio(RadioOf::Artist), Pin, Unfollow]);
+        assert_eq!(menu_here(Kind::Artist, &place, false), menu(Kind::Artist, &place));
+        assert_eq!(menu(Kind::Artist, &place), [Radio(RadioOf::Artist), Pin, RemoveFromLibrary]);
+        // The same words and icon on the line; what it says when pointed at differs.
+        assert_eq!((Unfollow.label(), Unfollow.icon()), (RemoveFromLibrary.label(), RemoveFromLibrary.icon()));
+        assert!(!Unfollow.hint().contains("Spotify") && !Unfollow.hint().contains("account menu"));
+        assert!(Unfollow.hint().contains("followed in noobify only"));
+        assert!(RemoveFromLibrary.hint().contains("Nothing changes on Spotify"));
+        // (Anything else of the library's is as it was, whatever is said of follows.)
+        let own = Place { own: true, pinned: Some(true), bare: false };
+        for kind in [Kind::Playlist, Kind::Album, Kind::YtList, Kind::Liked, Kind::Artist] {
+            assert_eq!(menu_here(kind, &own, false), menu(kind, &own));
+            assert_eq!(menu_here(kind, &Place::default(), true), menu(kind, &Place::default()));
+        }
+        let views = include_str!("views.rs");
+        let code = &views[..views.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("let here_only = kind == Kind::Artist && crate::library::follows(&c.id) && !spotify_follows.iter().any(|a| a.id == c.id);"));
+        assert!(code.contains("for a in crate::cards::menu_here(kind, &place, here_only) {"));
     }
 
     /// Card actions are drawn only from here: none of their words is written out

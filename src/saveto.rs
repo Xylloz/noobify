@@ -230,6 +230,30 @@ fn name_of<'a>(id: &str, playlists: &'a [Card]) -> &'a str {
     if id == LIKED { "Liked Songs" } else { playlists.iter().find(|c| c.id == id).map_or("", |c| c.name.as_str()) }
 }
 
+/// How many songs one of Spotify's playlists holds here: Spotify's count (`listed`),
+/// those added here, less those of Spotify's taken out here (`library::dropped`),
+/// which the count still had in it.
+fn spotify_count(listed: usize, added: usize, dropped: usize) -> usize {
+    (listed + added).saturating_sub(dropped)
+}
+
+/// One of Spotify's playlists is counted without the songs taken out of it here: it
+/// said "Spotify · 12 songs" of a list of 12 with two taken out, which opens with 10.
+#[cfg(test)]
+#[test]
+fn a_spotify_playlists_count_leaves_out_the_songs_taken_out_here() {
+    assert_eq!(spotify_count(12, 0, 0), 12);
+    assert_eq!(spotify_count(12, 3, 0), 15);
+    assert_eq!(spotify_count(12, 0, 2), 10);
+    assert_eq!(spotify_count(12, 3, 2), 13);
+    // (Never under nothing, whatever an old file says was taken out.)
+    assert_eq!(spotify_count(1, 0, 4), 0);
+    // (`describe`, below this test: the last place its name is written so.)
+    let src = include_str!("saveto.rs");
+    let describe = &src[src.rfind("fn describe(").unwrap()..];
+    assert!(describe[..describe.find("\n}\n").unwrap()].contains("songs(spotify_count(n, added, library::dropped(id).len()))"));
+}
+
 /// A playlist's name, and the line under it.
 fn describe(id: &str, card: Option<&Card>, added: &HashMap<String, usize>) -> (String, String) {
     if id == LIKED {
@@ -243,7 +267,7 @@ fn describe(id: &str, card: Option<&Card>, added: &HashMap<String, usize>) -> (S
     } else {
         // Spotify's count (from the list of playlists, see `lists`) and those added here.
         match crate::lists::length(id) {
-            Some(n) => format!("Spotify · {}", songs(n + added)),
+            Some(n) => format!("Spotify · {}", songs(spotify_count(n, added, library::dropped(id).len()))),
             None if c.sub.is_empty() => "Spotify playlist".to_owned(),
             None => format!("Spotify · {}", c.sub),
         }
