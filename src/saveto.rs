@@ -286,7 +286,7 @@ fn place_row(ui: &mut Ui, card: Option<(&Card, bool)>, name: &str, sub: &str, ma
     match mark {
         Mark::On => {
             ui.painter().circle_filled(tick, 10.0, p.accent);
-            let on = crate::theme::on_fill(p.accent);
+            let on = p.on_accent();
             let stroke = Stroke::new(2.0, on);
             ui.painter().line_segment([tick + vec2(-4.5, 0.2), tick + vec2(-1.2, 3.4)], stroke);
             ui.painter().line_segment([tick + vec2(-1.2, 3.4), tick + vec2(4.8, -3.6)], stroke);

@@ -66,6 +66,13 @@ export const ALLOWED_RUST = Object.freeze([
     reason: "#[cfg(all(test, not(windows)))] procs::quiet_cmd: `sh -c` stand-in for a helper in macOS/Linux tests",
   },
   {
+    file: "src/procs.rs",
+    anchor: "let mut watcher = Command::new(std::env::current_exe().unwrap())",
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: "#[cfg(unix)] #[test] procs::tests::helpers_end_once_noobify_is_gone: the helpers' watcher, started afresh as this test program",
+  },
+  {
     file: "src/update.rs",
     anchor: "procs::outside(std::process::Command::new(&file)",
     count: 1,
