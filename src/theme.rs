@@ -2014,7 +2014,9 @@ fn mapped(dirs: &[PathBuf], file: &str) -> Option<FontData> {
 fn centred(data: &[u8]) -> egui::epaint::text::FontTweak {
     use skrifa::MetadataProvider;
     let mut tweak = egui::epaint::text::FontTweak::default();
-    let Ok(font) = skrifa::FontRef::new(data) else { return tweak };
+    // (The first face, as `mapped` installs: a collection, .ttc, has no single font
+    // to read, so `FontRef::new` refused it and Helvetica Neue was left uncentred.)
+    let Ok(font) = skrifa::FontRef::from_index(data, 0) else { return tweak };
     let m = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
     if let Some(cap) = m.cap_height.filter(|c| *c > 0.0) {
         tweak.y_offset_factor = cap_offset(m.ascent, m.descent, m.leading, cap, m.units_per_em as f32);
@@ -2197,6 +2199,36 @@ mod tests {
         // The icon font, built in, is read the same way and barely moves.
         let nerd = centred(include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf"));
         assert!(nerd.y_offset_factor.abs() < 0.02, "{}", nerd.y_offset_factor);
+    }
+
+    #[test]
+    fn a_collections_first_font_is_centred_like_the_font_alone() {
+        // A font with capitals well off the middle: the icon font, its capitals'
+        // height (OS/2's sCapHeight, 88 bytes in) rewritten to 300 units.
+        const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
+        let be = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap()) as usize;
+        let tables = u16::from_be_bytes([NERD[4], NERD[5]]) as usize;
+        let mut font = NERD.to_vec();
+        let os2 = (0..tables).map(|i| 12 + 16 * i).find(|r| &NERD[*r..*r + 4] == b"OS/2").expect("the font has an OS/2 table");
+        let cap = be(NERD, os2 + 8) + 88;
+        font[cap..cap + 2].copy_from_slice(&300i16.to_be_bytes());
+        let alone = centred(&font).y_offset_factor;
+        assert!(alone.abs() > 0.05, "{alone}");
+        // The same font as a collection of one (.ttc): a 16 byte heading naming where
+        // its font starts, then the font, each table 16 bytes further on.
+        let mut collection = Vec::from(*b"ttcf");
+        collection.extend([0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16]);
+        collection.extend(&font);
+        for record in (0..tables).map(|i| 16 + 12 + 16 * i) {
+            let moved = (be(&collection, record + 8) + 16) as u32;
+            collection[record + 8..record + 12].copy_from_slice(&moved.to_be_bytes());
+        }
+        // No single font, so read as one it is refused (and was left where it was).
+        assert!(skrifa::FontRef::new(&collection).is_err());
+        assert!(skrifa::FontRef::from_index(&collection, 0).is_ok());
+        assert_eq!(centred(&collection).y_offset_factor, alone);
+        // And what is no font at all still moves nothing.
+        assert_eq!(centred(b"not a font").y_offset_factor, 0.0);
     }
 
     #[test]
