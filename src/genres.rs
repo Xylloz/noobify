@@ -460,6 +460,54 @@ pub fn of(track: &Track) -> Option<Genres> {
     with(|s| of_in(s.cache(), track, chapters.as_deref()))
 }
 
+/// What is kept of an artist's genres: never asks anything, and never puts anything
+/// in the queue (the Crates work the listener's taste out from it, see `dig::listened`).
+/// `None` while nothing is known of them.
+pub fn of_artist(artist: &str) -> Option<Genres> {
+    with(|s| artist_in(s.cache(), artist))
+}
+
+/// An artist's genres from what is kept: the spread of their releases when Discogs was
+/// asked for it, else what their songs looked up so far have between them, each genre
+/// and style by its share of those songs.
+fn artist_in(c: &Cache, artist: &str) -> Option<Genres> {
+    let key = norm(artist);
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(Answer::Found(g)) = c.artists.get(&key).map(|e| &e.answer) {
+        return Some(g.clone());
+    }
+    let theirs = format!("{key}\u{1f}");
+    let songs: Vec<&Genres> = c
+        .songs
+        .iter()
+        .filter(|(k, _)| k.starts_with(&theirs))
+        .filter_map(|(_, e)| match &e.answer {
+            Answer::Found(g) => Some(g),
+            _ => None,
+        })
+        .collect();
+    if songs.is_empty() {
+        return None;
+    }
+    let share = |pick: &dyn Fn(&Genres) -> &Vec<(String, f32)>| {
+        let mut out: Vec<(String, f32)> = Vec::new();
+        for g in &songs {
+            for (name, part) in pick(g) {
+                match out.iter_mut().find(|(n, _)| n == name) {
+                    Some(o) => o.1 += part / songs.len() as f32,
+                    None => out.push((name.clone(), part / songs.len() as f32)),
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out
+    };
+    let (styles, genres) = (share(&|g| &g.styles), share(&|g| &g.genres));
+    (!styles.is_empty() || !genres.is_empty()).then_some(Genres { styles, genres, basis: Basis::Artist })
+}
+
 /// `track` has been heard in a party for `seconds` so far, and is at `position_ms`
 /// when that is known. Once 30 seconds are heard its genres are looked for, in the
 /// background and paced (see the module's notes); for a mix, those of each chapter
@@ -537,6 +585,31 @@ fn work() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is kept of an artist, for the Crates to tell the listener's taste by: the
+    /// spread Discogs gave of them, else what their songs looked up so far share.
+    /// Nothing of an artist never looked up, of one Discogs had nothing for, nor from
+    /// another artist's songs.
+    #[test]
+    fn an_artists_genres_are_told_from_what_is_kept() {
+        let found = |styles: &[(&str, f32)], genres: &[(&str, f32)]| Entry { at: 1, tries: 0, answer: Answer::Found(Genres { styles: styles.iter().map(|(n, s)| (n.to_string(), *s)).collect(), genres: genres.iter().map(|(n, s)| (n.to_string(), *s)).collect(), ..Default::default() }) };
+        let mut c = Cache::default();
+        let song = |artist: &str, title: &str| Want { artist: artist.into(), title: title.into() }.key();
+        c.songs.insert(song("Burna Boy", "Ye"), found(&[("Afrobeats", 1.0)], &[]));
+        c.songs.insert(song("Burna Boy", "Anybody"), found(&[("Afrobeats", 0.5), ("Dancehall", 0.5)], &[]));
+        c.songs.insert(song("Burna Boy", "Gone"), Entry { at: 1, tries: 0, answer: Answer::Nothing });
+        c.songs.insert(song("Burna Boyz", "Other"), found(&[("Techno", 1.0)], &[]));
+        c.artists.insert(norm("Tems"), found(&[("Contemporary R&B", 0.6), ("Afrobeats", 0.4)], &[("Funk / Soul", 1.0)]));
+        c.artists.insert(norm("Nobody"), Entry { at: 1, tries: 0, answer: Answer::Nothing });
+        let burna = artist_in(&c, "burna boy").expect("from their songs");
+        assert_eq!(burna.styles, vec![("Afrobeats".to_owned(), 0.75), ("Dancehall".to_owned(), 0.25)]);
+        assert!(burna.weak() && burna.genres.is_empty());
+        let tems = artist_in(&c, "Tems").expect("their spread");
+        assert_eq!(tems.names(), ["Contemporary R&B", "Afrobeats"]);
+        assert_eq!(artist_in(&c, "Nobody"), None);
+        assert_eq!(artist_in(&c, "Rema"), None);
+        assert_eq!(artist_in(&c, ""), None);
+    }
 
     fn record(name: &str, by: &str) -> Track {
         Track { uri: format!("spotify:track:{}", norm(name)), name: name.into(), artists: by.into(), duration_ms: 240_000, ..Default::default() }

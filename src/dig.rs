@@ -12,6 +12,10 @@ pub struct Crate {
     pub region: u8,
     /// Broad family of sound, so one day's crates do not all sound alike.
     pub family: u8,
+    /// When it is from: bit `e` for `ERAS[e]` (`E60`..`NOW`), every decade it spans.
+    /// Said outright for each crate rather than read from its place, which for forty of
+    /// them named no time at all.
+    pub eras: u8,
     /// What to search YouTube for.
     pub query: &'static str,
     /// A scene that is happening now, rather than a crate of old records.
@@ -22,122 +26,148 @@ pub struct Crate {
 // 3 South Asia, 4 East & South-East Asia, 5 Europe, 6 Latin America, 7 Caribbean,
 // 8 North America, 9 Oceania.
 // Families: 0 funk/soul, 1 jazz, 2 rock/psych, 3 electronic, 4 hip-hop, 5 folk/roots, 6 pop.
-const fn c(name: &'static str, place: &'static str, region: u8, family: u8, query: &'static str) -> Crate {
-    Crate { name, place, region, family, query, now: false }
+// Eras, as `ERAS`: before 1970, the 1970s, 80s, 90s, 2000s, the 2010s on, and right now.
+pub const E60: u8 = 1;
+pub const E70: u8 = 1 << 1;
+pub const E80: u8 = 1 << 2;
+pub const E90: u8 = 1 << 3;
+pub const E00: u8 = 1 << 4;
+pub const E10: u8 = 1 << 5;
+pub const NOW: u8 = 1 << 6;
+
+const fn c(name: &'static str, place: &'static str, region: u8, family: u8, eras: u8, query: &'static str) -> Crate {
+    Crate { name, place, region, family, eras, query, now: false }
 }
 
 /// A scene of today.
 const fn n(name: &'static str, place: &'static str, region: u8, family: u8, query: &'static str) -> Crate {
-    Crate { name, place, region, family, query, now: true }
+    Crate { name, place, region, family, eras: NOW, query, now: true }
 }
 
 pub const CRATES: &[Crate] = &[
-    c("Afrobeat", "Nigeria, 1970s", 0, 0, "nigerian afrobeat 1970s"),
-    c("Highlife", "Ghana, 1960s–70s", 0, 5, "ghana highlife 1970s"),
-    c("Afro-funk", "Benin & Togo, 1970s", 0, 0, "benin afro funk orchestre 1970s"),
-    c("Soukous & rumba", "Congo, 1970s", 0, 6, "congolese rumba soukous 1970s"),
-    c("Mande guitar", "Mali & Guinea", 0, 5, "mali guinea orchestre 1970s guitar"),
-    c("Makossa", "Cameroon, 1970s–80s", 0, 0, "cameroon makossa 1980s"),
-    c("Coladeira & funaná", "Cape Verde", 0, 5, "cape verde funana coladeira"),
-    c("Ethio-jazz", "Ethiopia, 1970s", 1, 1, "ethio jazz ethiopia 1970s"),
-    c("Zamrock", "Zambia, 1970s", 1, 2, "zamrock zambia 1970s"),
-    c("Benga", "Kenya, 1970s", 1, 5, "kenya benga 1970s"),
-    c("Township jazz", "South Africa", 1, 1, "south african jazz 1970s township"),
-    c("Bubblegum & kwaito", "South Africa, 1980s–90s", 1, 3, "south african bubblegum kwaito 1980s"),
-    c("Deep amapiano", "South Africa, today", 1, 3, "amapiano deep underground"),
-    c("Taarab", "Zanzibar & the Swahili coast", 1, 5, "taarab zanzibar"),
-    c("Semba & kizomba", "Angola, 1970s", 1, 5, "angola semba 1970s"),
-    c("Raï", "Algeria, 1980s", 2, 6, "algerian rai 1980s cassette"),
-    c("Gnawa", "Morocco", 2, 5, "gnawa morocco guembri"),
-    c("Anatolian rock", "Turkey, 1970s", 2, 2, "anadolu rock 1970s turkish psych"),
-    c("Cairo pop & shaabi", "Egypt, 1970s–80s", 2, 6, "egyptian 1970s funk shaabi cassette"),
-    c("Funk & pop", "Iran, before 1979", 2, 0, "iranian funk pop 1970s"),
-    c("Lebanese jazz & pop", "Beirut, 1970s–80s", 2, 1, "lebanese 1970s jazz funk ziad rahbani"),
-    c("Tishoumaren", "The Sahara", 2, 2, "tuareg desert blues tishoumaren"),
-    c("Dabke & synth", "Syria & the Levant", 2, 3, "dabke synth syrian wedding"),
-    c("Filmi funk", "India, 1970s", 3, 0, "bollywood funk 1970s r d burman"),
-    c("Qawwali", "Pakistan", 3, 5, "qawwali live"),
-    c("Lollywood pop", "Pakistan, 1970s", 3, 6, "pakistani film pop 1970s"),
-    c("Baila", "Sri Lanka", 3, 6, "sri lanka baila 1970s"),
-    c("Hindustani classical", "North India", 3, 5, "hindustani raga sitar sarod"),
-    c("Indo jazz", "India, 1960s–70s", 3, 1, "indo jazz fusion 1970s"),
-    c("City pop", "Japan, 1980s", 4, 6, "japanese city pop 1980s"),
-    c("Kankyō ongaku", "Japan, 1980s ambient", 4, 3, "japanese ambient 1980s kankyo ongaku"),
-    c("Jazz kissa", "Japan, 1970s", 4, 1, "japanese jazz 1970s three blind mice"),
-    c("Molam", "Thailand & Laos", 4, 5, "molam thai funk 1970s luk thung"),
-    c("Cambodian rock", "Phnom Penh, 1960s–70s", 4, 2, "cambodian rock 1960s"),
-    c("Pop yeh yeh", "Singapore & Malaysia, 1960s", 4, 2, "pop yeh yeh 1960s malaysia singapore"),
-    c("Dangdut & funk", "Indonesia, 1970s", 4, 0, "indonesian funk 1970s"),
-    c("Trot & folk rock", "South Korea, 1970s", 4, 2, "korean psych rock 1970s shin joong hyun"),
-    c("Manila sound", "Philippines, 1970s", 4, 6, "manila sound 1970s opm"),
-    c("Viet soul & rock", "Saigon, before 1975", 4, 2, "saigon rock soul 1970s"),
-    c("Canto & Mando pop", "Hong Kong & Taiwan, 1980s", 4, 6, "cantopop 1980s"),
-    c("Krautrock", "West Germany, 1970s", 5, 2, "krautrock 1970s"),
-    c("Italo disco", "Italy, 1980s", 5, 3, "italo disco 1983 12 inch"),
-    c("Library music", "Italy & France, 1970s", 5, 1, "italian library music 1970s"),
-    c("Chanson & yé-yé", "France, 1960s", 5, 6, "french ye ye 1960s"),
-    c("French boogie", "France, 1980s", 5, 0, "french boogie funk 1983"),
-    c("Fado", "Portugal", 5, 5, "fado lisboa guitarra"),
-    c("Rebetiko", "Greece", 5, 5, "rebetiko 1930s bouzouki"),
-    c("Balkan brass & folk", "The Balkans", 5, 5, "balkan brass serbian trubaci"),
-    c("Yugo new wave", "Yugoslavia, 1980s", 5, 2, "yugoslav new wave 1980s"),
-    c("Soviet jazz & funk", "USSR, 1970s", 5, 1, "soviet jazz funk 1970s melodiya"),
-    c("Polish jazz", "Poland, 1960s–70s", 5, 1, "polish jazz 1970s"),
-    c("UK garage & jungle", "London, 1990s", 5, 3, "jungle 1994 white label"),
-    c("Northern soul", "England's dance halls", 5, 0, "northern soul rare 45"),
-    c("Nordic folk & jazz", "Scandinavia", 5, 1, "swedish jazz 1970s folk"),
-    c("Flamenco & rumba", "Spain, 1970s", 5, 5, "rumba flamenca 1970s gipsy rock"),
-    c("Tropicália", "Brazil, late 1960s", 6, 2, "tropicalia 1968"),
-    c("Samba soul & MPB", "Brazil, 1970s", 6, 0, "brazilian samba soul 1970s"),
-    c("Bossa & samba jazz", "Rio, 1960s", 6, 1, "samba jazz 1960s bossa trio"),
-    c("Funk carioca antigo", "Rio's favelas", 6, 3, "funk carioca antigo 1990s"),
-    c("Cumbia", "Colombia", 6, 5, "cumbia colombiana 1970s discos fuentes"),
-    c("Chicha", "Peru, 1970s", 6, 2, "chicha peruana cumbia amazonica 1970s"),
-    c("Salsa dura", "Colombia & Venezuela", 6, 0, "salsa dura 1970s"),
-    c("Nueva canción & folk", "Chile & Argentina", 6, 5, "nueva cancion chilena folklore"),
-    c("Rock nacional", "Argentina, 1970s", 6, 2, "rock argentino 1970s"),
-    c("Candombe", "Uruguay", 6, 0, "candombe beat uruguay 1970s"),
-    c("Son & boleros", "Mexico", 6, 5, "son jarocho huasteco"),
-    c("Roots reggae", "Jamaica, 1970s", 7, 5, "roots reggae 1970s 7 inch"),
-    c("Dub", "Kingston's studios", 7, 3, "dub 1970s king tubby"),
-    c("Rocksteady & ska", "Jamaica, 1960s", 7, 0, "rocksteady 1967"),
-    c("Digital dancehall", "Jamaica, 1980s", 7, 4, "dancehall 1985 digital riddim"),
-    c("Son & descarga", "Cuba", 7, 1, "descarga cubana 1960s"),
-    c("Compas & mizik rasin", "Haiti", 7, 5, "haiti compas 1970s"),
-    c("Calypso & soca", "Trinidad", 7, 5, "calypso 1970s trinidad soca"),
-    c("Zouk & gwo ka", "Guadeloupe & Martinique", 7, 6, "zouk antilles 1980s cadence"),
-    c("Deep soul", "The American South, 1960s", 8, 0, "deep soul 45 rare 1960s"),
-    c("Spiritual jazz", "USA, 1970s", 8, 1, "spiritual jazz 1970s strata east"),
-    c("Private press & loner folk", "USA, 1970s", 8, 5, "private press folk 1970s"),
-    c("Boogie & modern soul", "USA, early 1980s", 8, 0, "boogie funk 1982 12 inch"),
-    c("Detroit techno & house", "Detroit & Chicago", 8, 3, "detroit techno 1990s underground"),
-    c("Memphis rap tapes", "Memphis, 1990s", 8, 4, "memphis rap 1994 tape"),
-    c("Boom bap deep cuts", "New York, 1990s", 8, 4, "underground hip hop 1995 12 inch"),
-    c("Gospel funk", "USA, 1970s", 8, 0, "gospel funk 1970s"),
-    c("Chopped & screwed", "Houston, 1990s", 8, 4, "houston rap 1990s screwed up click"),
-    c("Mobb music & hyphy", "The Bay Area", 8, 4, "bay area mobb music 1990s rap"),
-    c("G-funk deep cuts", "Los Angeles, 1990s", 8, 4, "g-funk 1994 rare west coast"),
-    c("Jazz rap & abstract", "USA, 1990s–2000s", 8, 4, "jazz rap abstract hip hop 1990s underground"),
-    c("Rap français", "France, 1990s", 5, 4, "rap francais 1995 classique"),
-    c("Grime & UK rap", "London, 2000s", 5, 4, "grime 2004 white label instrumental mc"),
-    c("Deutschrap", "Germany, 1990s", 5, 4, "deutscher hip hop 1990s underground"),
-    c("Rap nacional", "Brazil, 1990s", 6, 4, "rap nacional anos 90"),
-    c("Rap en español", "Latin America & Spain", 6, 4, "rap en español 1990s underground"),
-    c("Japanese hip-hop", "Tokyo, 1990s", 4, 4, "japanese hip hop 1990s underground"),
-    c("Hiplife & Galsen rap", "Ghana & Senegal", 0, 4, "senegal hip hop galsen hiplife ghana"),
-    c("Bongo flava & kwaito rap", "East & Southern Africa", 1, 4, "bongo flava old school tanzania hip hop"),
-    c("Desi hip-hop", "India & Pakistan", 3, 4, "desi hip hop underground"),
-    c("Arabic rap", "The Levant & Maghreb", 2, 4, "arabic rap underground palestine morocco"),
-    c("Reggaetón roots", "Puerto Rico, 1990s", 7, 4, "reggaeton underground 1990s the noise playero"),
-    c("Aotearoa & Aussie hip-hop", "Oceania", 9, 4, "new zealand hip hop 1990s 2000s"),
-    c("Garage & psych", "USA, 1960s", 8, 2, "garage psych 1967 45"),
-    c("Zydeco & swamp pop", "Louisiana", 8, 5, "zydeco swamp pop"),
-    c("Powwow & Native rock", "First Nations", 8, 5, "native american rock 1970s"),
-    c("Québec chanson & prog", "Québec, 1970s", 8, 2, "quebec prog folk 1970s"),
-    c("Pacific soul & reggae", "Aotearoa & the Pacific", 9, 0, "new zealand maori soul funk 1970s"),
-    c("Pub rock & post-punk", "Australia, 1980s", 9, 2, "australian post punk 1980s"),
-    c("String bands", "Papua New Guinea & Melanesia", 9, 5, "png string band"),
-    c("Hawaiian slack key", "Hawaiʻi", 9, 5, "hawaiian slack key 1970s"),
+    c("Afrobeat", "Nigeria, 1970s", 0, 0, E70, "nigerian afrobeat 1970s"),
+    c("Highlife", "Ghana, 1960s–70s", 0, 5, E60 | E70, "ghana highlife 1970s"),
+    c("Afro-funk", "Benin & Togo, 1970s", 0, 0, E70, "benin afro funk orchestre 1970s"),
+    c("Soukous & rumba", "Congo, 1970s", 0, 6, E70, "congolese rumba soukous 1970s"),
+    c("Mande guitar", "Mali & Guinea", 0, 5, E70 | E80, "mali guinea orchestre 1970s guitar"),
+    c("Makossa", "Cameroon, 1970s–80s", 0, 0, E70 | E80, "cameroon makossa 1980s"),
+    c("Coladeira & funaná", "Cape Verde", 0, 5, E70 | E80, "cape verde funana coladeira"),
+    c("Ethio-jazz", "Ethiopia, 1970s", 1, 1, E70, "ethio jazz ethiopia 1970s"),
+    c("Zamrock", "Zambia, 1970s", 1, 2, E70, "zamrock zambia 1970s"),
+    c("Benga", "Kenya, 1970s", 1, 5, E70, "kenya benga 1970s"),
+    c("Township jazz", "South Africa", 1, 1, E60 | E70, "south african jazz 1970s township"),
+    c("Bubblegum & kwaito", "South Africa, 1980s–90s", 1, 3, E80 | E90, "south african bubblegum kwaito 1980s"),
+    c("Taarab", "Zanzibar & the Swahili coast", 1, 5, E60 | E70, "taarab zanzibar"),
+    c("Semba & kizomba", "Angola, 1970s", 1, 5, E70, "angola semba 1970s"),
+    c("Raï", "Algeria, 1980s", 2, 6, E80, "algerian rai 1980s cassette"),
+    c("Gnawa", "Morocco", 2, 5, E70 | E80 | E90, "gnawa morocco guembri"),
+    c("Anatolian rock", "Turkey, 1970s", 2, 2, E70, "anadolu rock 1970s turkish psych"),
+    c("Cairo pop & shaabi", "Egypt, 1970s–80s", 2, 6, E70 | E80, "egyptian 1970s funk shaabi cassette"),
+    c("Funk & pop", "Iran, before 1979", 2, 0, E60 | E70, "iranian funk pop 1970s"),
+    c("Lebanese jazz & pop", "Beirut, 1970s–80s", 2, 1, E70 | E80, "lebanese 1970s jazz funk ziad rahbani"),
+    c("Dabke & synth", "Syria & the Levant", 2, 3, E90 | E00, "dabke synth syrian wedding"),
+    c("Filmi funk", "India, 1970s", 3, 0, E70, "bollywood funk 1970s r d burman"),
+    c("Qawwali", "Pakistan", 3, 5, E70 | E80 | E90, "qawwali live"),
+    c("Lollywood pop", "Pakistan, 1970s", 3, 6, E70, "pakistani film pop 1970s"),
+    c("Baila", "Sri Lanka", 3, 6, E70 | E80, "sri lanka baila 1970s"),
+    c("Hindustani classical", "North India", 3, 5, E60 | E70 | E80, "hindustani raga sitar sarod"),
+    c("Indo jazz", "India, 1960s–70s", 3, 1, E60 | E70, "indo jazz fusion 1970s"),
+    c("City pop", "Japan, 1980s", 4, 6, E80, "japanese city pop 1980s"),
+    c("Kankyō ongaku", "Japan, 1980s ambient", 4, 3, E80, "japanese ambient 1980s kankyo ongaku"),
+    c("Jazz kissa", "Japan, 1970s", 4, 1, E70, "japanese jazz 1970s three blind mice"),
+    c("Molam", "Thailand & Laos", 4, 5, E70 | E80, "molam thai funk 1970s luk thung"),
+    c("Cambodian rock", "Phnom Penh, 1960s–70s", 4, 2, E60 | E70, "cambodian rock 1960s"),
+    c("Pop yeh yeh", "Singapore & Malaysia, 1960s", 4, 2, E60, "pop yeh yeh 1960s malaysia singapore"),
+    c("Dangdut & funk", "Indonesia, 1970s", 4, 0, E70, "indonesian funk 1970s"),
+    c("Trot & folk rock", "South Korea, 1970s", 4, 2, E70, "korean psych rock 1970s shin joong hyun"),
+    c("Manila sound", "Philippines, 1970s", 4, 6, E70, "manila sound 1970s opm"),
+    c("Viet soul & rock", "Saigon, before 1975", 4, 2, E60 | E70, "saigon rock soul 1970s"),
+    c("Canto & Mando pop", "Hong Kong & Taiwan, 1980s", 4, 6, E80, "cantopop 1980s"),
+    c("Krautrock", "West Germany, 1970s", 5, 2, E70, "krautrock 1970s"),
+    c("Italo disco", "Italy, 1980s", 5, 3, E80, "italo disco 1983 12 inch"),
+    c("Library music", "Italy & France, 1970s", 5, 1, E70, "italian library music 1970s"),
+    c("Chanson & yé-yé", "France, 1960s", 5, 6, E60, "french ye ye 1960s"),
+    c("French boogie", "France, 1980s", 5, 0, E80, "french boogie funk 1983"),
+    c("Fado", "Portugal", 5, 5, E60 | E70, "fado lisboa guitarra"),
+    c("Rebetiko", "Greece", 5, 5, E60, "rebetiko 1930s bouzouki"),
+    c("Balkan brass & folk", "The Balkans", 5, 5, E70 | E80 | E90, "balkan brass serbian trubaci"),
+    c("Yugo new wave", "Yugoslavia, 1980s", 5, 2, E80, "yugoslav new wave 1980s"),
+    c("Soviet jazz & funk", "USSR, 1970s", 5, 1, E70, "soviet jazz funk 1970s melodiya"),
+    c("Polish jazz", "Poland, 1960s–70s", 5, 1, E60 | E70, "polish jazz 1970s"),
+    c("UK garage & jungle", "London, 1990s", 5, 3, E90, "jungle 1994 white label"),
+    c("Northern soul", "England's dance halls", 5, 0, E60 | E70, "northern soul rare 45"),
+    c("Nordic folk & jazz", "Scandinavia", 5, 1, E70, "swedish jazz 1970s folk"),
+    c("Flamenco & rumba", "Spain, 1970s", 5, 5, E70, "rumba flamenca 1970s gipsy rock"),
+    c("Tropicália", "Brazil, late 1960s", 6, 2, E60, "tropicalia 1968"),
+    c("Samba soul & MPB", "Brazil, 1970s", 6, 0, E70, "brazilian samba soul 1970s"),
+    c("Bossa & samba jazz", "Rio, 1960s", 6, 1, E60, "samba jazz 1960s bossa trio"),
+    c("Funk carioca antigo", "Rio's favelas", 6, 3, E90 | E00, "funk carioca antigo 1990s"),
+    c("Cumbia", "Colombia", 6, 5, E60 | E70, "cumbia colombiana 1970s discos fuentes"),
+    c("Chicha", "Peru, 1970s", 6, 2, E70, "chicha peruana cumbia amazonica 1970s"),
+    c("Salsa dura", "Colombia & Venezuela", 6, 0, E70, "salsa dura 1970s"),
+    c("Nueva canción & folk", "Chile & Argentina", 6, 5, E60 | E70, "nueva cancion chilena folklore"),
+    c("Rock nacional", "Argentina, 1970s", 6, 2, E70, "rock argentino 1970s"),
+    c("Candombe", "Uruguay", 6, 0, E70, "candombe beat uruguay 1970s"),
+    c("Son & boleros", "Mexico", 6, 5, E60, "son jarocho huasteco"),
+    c("Roots reggae", "Jamaica, 1970s", 7, 5, E70, "roots reggae 1970s 7 inch"),
+    c("Dub", "Kingston's studios", 7, 3, E70 | E80, "dub 1970s king tubby"),
+    c("Rocksteady & ska", "Jamaica, 1960s", 7, 0, E60, "rocksteady 1967"),
+    c("Digital dancehall", "Jamaica, 1980s", 7, 4, E80, "dancehall 1985 digital riddim"),
+    c("Son & descarga", "Cuba", 7, 1, E60, "descarga cubana 1960s"),
+    c("Compas & mizik rasin", "Haiti", 7, 5, E70 | E80, "haiti compas 1970s"),
+    c("Calypso & soca", "Trinidad", 7, 5, E60 | E70, "calypso 1970s trinidad soca"),
+    c("Zouk & gwo ka", "Guadeloupe & Martinique", 7, 6, E80, "zouk antilles 1980s cadence"),
+    c("Deep soul", "The American South, 1960s", 8, 0, E60, "deep soul 45 rare 1960s"),
+    c("Spiritual jazz", "USA, 1970s", 8, 1, E70, "spiritual jazz 1970s strata east"),
+    c("Private press & loner folk", "USA, 1970s", 8, 5, E70, "private press folk 1970s"),
+    c("Boogie & modern soul", "USA, early 1980s", 8, 0, E80, "boogie funk 1982 12 inch"),
+    c("Detroit techno & house", "Detroit & Chicago", 8, 3, E80 | E90, "detroit techno 1990s underground"),
+    c("Memphis rap tapes", "Memphis, 1990s", 8, 4, E90, "memphis rap 1994 tape"),
+    c("Boom bap deep cuts", "New York, 1990s", 8, 4, E90, "underground hip hop 1995 12 inch"),
+    c("Gospel funk", "USA, 1970s", 8, 0, E70, "gospel funk 1970s"),
+    c("Chopped & screwed", "Houston, 1990s", 8, 4, E90, "houston rap 1990s screwed up click"),
+    c("Mobb music & hyphy", "The Bay Area", 8, 4, E90 | E00, "bay area mobb music 1990s rap"),
+    c("G-funk deep cuts", "Los Angeles, 1990s", 8, 4, E90, "g-funk 1994 rare west coast"),
+    c("Jazz rap & abstract", "USA, 1990s–2000s", 8, 4, E90 | E00, "jazz rap abstract hip hop 1990s underground"),
+    c("Rap français", "France, 1990s", 5, 4, E90, "rap francais 1995 classique"),
+    c("Grime & UK rap", "London, 2000s", 5, 4, E00, "grime 2004 white label instrumental mc"),
+    c("Deutschrap", "Germany, 1990s", 5, 4, E90, "deutscher hip hop 1990s underground"),
+    c("Rap nacional", "Brazil, 1990s", 6, 4, E90, "rap nacional anos 90"),
+    c("Rap en español", "Latin America & Spain", 6, 4, E90 | E00, "rap en español 1990s underground"),
+    c("Japanese hip-hop", "Tokyo, 1990s", 4, 4, E90, "japanese hip hop 1990s underground"),
+    c("Hiplife & Galsen rap", "Ghana & Senegal", 0, 4, E90 | E00, "senegal hip hop galsen hiplife ghana"),
+    c("Bongo flava & kwaito rap", "East & Southern Africa", 1, 4, E90 | E00, "bongo flava old school tanzania hip hop"),
+    c("Desi hip-hop", "India & Pakistan", 3, 4, E00 | E10, "desi hip hop underground"),
+    c("Arabic rap", "The Levant & Maghreb", 2, 4, E00 | E10, "arabic rap underground palestine morocco"),
+    c("Reggaetón roots", "Puerto Rico, 1990s", 7, 4, E90, "reggaeton underground 1990s the noise playero"),
+    c("Aotearoa & Aussie hip-hop", "Oceania", 9, 4, E90 | E00, "new zealand hip hop 1990s 2000s"),
+    c("Garage & psych", "USA, 1960s", 8, 2, E60, "garage psych 1967 45"),
+    c("Zydeco & swamp pop", "Louisiana", 8, 5, E60 | E70 | E80, "zydeco swamp pop"),
+    c("Powwow & Native rock", "First Nations", 8, 5, E70, "native american rock 1970s"),
+    c("Québec chanson & prog", "Québec, 1970s", 8, 2, E70, "quebec prog folk 1970s"),
+    c("Pacific soul & reggae", "Aotearoa & the Pacific", 9, 0, E70 | E80, "new zealand maori soul funk 1970s"),
+    c("Pub rock & post-punk", "Australia, 1980s", 9, 2, E80, "australian post punk 1980s"),
+    c("String bands", "Papua New Guinea & Melanesia", 9, 5, E70 | E80, "png string band"),
+    c("Hawaiian slack key", "Hawaiʻi", 9, 5, E70, "hawaiian slack key 1970s"),
+    // The 2010s: scenes with a beginning and, mostly, an end.
+    c("Vaporwave", "The internet, 2010s", 8, 3, E10, "vaporwave 2012 album"),
+    c("Cloud rap", "USA & Sweden, 2010s", 8, 4, E10, "cloud rap 2012 underground"),
+    c("Chicago drill & early trap", "Chicago & Atlanta, early 2010s", 8, 4, E10, "chicago drill 2012 mixtape"),
+    c("Witch house", "USA, around 2010", 8, 3, E10, "witch house 2010"),
+    c("Chillwave", "USA, around 2010", 8, 6, E10, "chillwave 2010"),
+    c("Footwork & juke", "Chicago, 2010s", 8, 3, E10, "chicago footwork juke 2013"),
+    c("Gqom", "Durban, 2010s", 1, 3, E10, "gqom durban 2016"),
+    c("Shangaan electro", "Limpopo, around 2010", 1, 3, E10, "shangaan electro 2010"),
+    c("Singeli", "Dar es Salaam, 2010s", 1, 3, E10, "singeli dar es salaam"),
+    c("Azonto & early afrobeats", "Ghana & Nigeria, early 2010s", 0, 6, E10, "azonto 2012 ghana naija"),
+    c("Batida & kuduro", "Lisbon, 2010s", 5, 3, E10, "batida lisboa kuduro principe"),
+    c("PC Music & bubblegum bass", "London, 2010s", 5, 3, E10, "pc music bubblegum bass 2014"),
+    c("UK funky & bassline", "England, around 2010", 5, 3, E00 | E10, "uk funky 2009 bassline"),
+    c("Cumbia digital", "Buenos Aires, 2010s", 6, 3, E10, "cumbia digital zzk"),
+    c("Reggae revival", "Jamaica, 2010s", 7, 5, E10, "reggae revival 2013 jamaica"),
+    c("K-indie", "Seoul, 2010s", 4, 2, E10, "korean indie band 2010s hongdae"),
+    c("Indian indie", "India, 2010s", 3, 2, E10, "indian indie rock 2010s"),
+    c("Aussie psych revival", "Australia, 2010s", 9, 2, E10, "australian psych rock 2012"),
     // What is being made now.
     n("UK drill", "London", 5, 4, "uk drill"),
     n("New York drill", "Brooklyn & the Bronx", 8, 4, "ny drill sample drill"),
@@ -186,7 +216,7 @@ pub const CRATES: &[Crate] = &[
     n("Japanese indie & math rock", "Japan", 4, 2, "japanese indie rock math rock"),
     n("Indie folk", "USA & Britain", 8, 5, "indie folk"),
     n("Corridos tumbados", "Mexico", 6, 5, "corridos tumbados"),
-    n("Desert blues", "The Sahara", 0, 5, "tuareg desert blues"),
+    n("Desert blues", "The Sahara", 0, 5, "tuareg desert blues tishoumaren"),
     n("Aussie & Kiwi indie", "Oceania", 9, 2, "australian indie rock new zealand indie"),
 ];
 
@@ -195,17 +225,30 @@ pub const REGIONS: [&str; 10] = ["West & Central Africa", "East & Southern Afric
 pub const FAMILIES: [&str; 7] = ["Funk & soul", "Jazz", "Rock & psych", "Electronic", "Hip-hop", "Folk & roots", "Pop"];
 /// Which families sit next to each one: where a listener of one is led next.
 const NEXT_DOOR: [&[u8]; 7] = [&[1, 4, 6], &[0, 4, 5], &[5, 0, 6], &[4, 0, 6], &[0, 1, 3], &[1, 2, 0], &[0, 3, 2]];
-/// Words that give a family away in the names of playlists an artist is filed in.
-const SIGNS: [&[&str]; 7] = [
-    &["soul", "funk", "r&b", "rnb", "motown", "disco", "boogie", "gospel"],
-    &["jazz", "bossa", "bebop", "fusion", "swing"],
-    &["rock", "punk", "metal", "psych", "indie", "grunge", "shoegaze"],
-    &["techno", "house", "electronic", "edm", "drum and bass", "dnb", "jungle", "garage", "ambient", "synth", "dubstep", "trance"],
-    &["hip hop", "hip-hop", "hiphop", "rap", "freestyle", "trap", "boom bap", "drill", "grime", "cypher"],
-    &["folk", "reggae", "roots", "country", "blues", "traditional", "acoustic", "world music"],
+/// Words that name a family of sound: in the genres and styles kept of an artist
+/// (`genres`: Discogs' "Funk / Soul", "Afrobeats", "Hard Bop"), in a song's title, in
+/// what was turned down. Scenes are named as their own people name them, not only in
+/// English ("amapiano", "reggaetón", "cumbia"): an artist from one is of its family.
+/// (A scene is of the family its crate is: "afrobeats" is pop, "afrobeat" funk.)
+const KINDS: [&[&str]; 7] = [
+    &["soul", "funk", "r&b", "rnb", "motown", "disco", "boogie", "gospel", "afrobeat", "samba", "mpb", "salsa", "makossa"],
+    &["jazz", "bossa", "bebop", "fusion", "swing", "bop", "big band"],
+    &["rock", "punk", "metal", "psych", "indie", "grunge", "shoegaze", "emo", "krautrock", "new wave", "psychedelic"],
+    &["techno", "house", "electronic", "edm", "drum and bass", "dnb", "jungle", "garage", "ambient", "synth", "dubstep", "trance", "electro", "downtempo", "idm", "breakbeat", "trip hop", "amapiano", "gqom", "kwaito", "footwork", "vaporwave", "breakcore", "hyperpop", "baile funk"],
+    &["hip hop", "hip-hop", "hiphop", "rap", "freestyle", "trap", "boom bap", "drill", "grime", "cypher", "phonk", "gangsta", "crunk", "g-funk"],
+    &["folk", "reggae", "roots", "country", "blues", "traditional", "acoustic", "world music", "bluegrass", "americana", "highlife", "cumbia", "flamenco", "fado", "celtic", "dub", "ska", "rocksteady", "calypso", "african", "qawwali", "gnawa", "corridos"],
     // ("Hits" and "chart" were tried: every artist has a greatest hits playlist.)
-    &["pop", "k-pop", "kpop", "j-pop"],
+    &["pop", "k-pop", "kpop", "j-pop", "afrobeats", "afropop", "reggaeton", "reggaetón", "dancehall", "bollywood", "chanson", "schlager", "soukous", "zouk", "mandopop", "cantopop"],
 ];
+
+/// How much of each family of sound some words name (`KINDS`), counted.
+fn kinds_in(text: &str) -> [f32; 7] {
+    let mut out = [0.0f32; 7];
+    for (o, words) in out.iter_mut().zip(KINDS) {
+        *o = words.iter().map(|w| said(text, w)).sum::<usize>() as f32;
+    }
+    out
+}
 
 /// What to search for to hear what is being made now in each family.
 const NOW_WORDS: [&[&str]; 7] = [&["r&b", "neo soul"], &["jazz"], &["indie rock"], &["drum and bass", "house", "uk garage"], &["rap", "hip hop"], &["indie folk"], &["pop"]];
@@ -224,10 +267,7 @@ pub fn families_in(text: &str) -> [f32; 7] {
         out[cr.family as usize] = 2.0;
         return out;
     }
-    for (o, words) in out.iter_mut().zip(SIGNS) {
-        *o = words.iter().map(|w| said(&text, w)).sum::<usize>() as f32;
-    }
-    out
+    kinds_in(&text)
 }
 
 fn artist_kinds_file() -> std::path::PathBuf {
@@ -294,10 +334,7 @@ fn kinds_filed(filed: &str) -> Option<[f32; 7]> {
     if filed.is_empty() {
         return None;
     }
-    let mut found = [0.0f32; 7];
-    for (f, words) in found.iter_mut().zip(SIGNS) {
-        *f = words.iter().map(|w| said(filed, w)).sum::<usize>() as f32;
-    }
+    let mut found = kinds_in(filed);
     let total: f32 = found.iter().sum();
     if total > 0.0 {
         found.iter_mut().for_each(|f| *f /= total);
@@ -311,7 +348,12 @@ fn kinds_filed(filed: &str) -> Option<[f32; 7]> {
 /// skipped of theirs then holds their families back (`artist_families_known`) without
 /// another question to YouTube. One already known stays as it was looked up.
 fn note_heard(artists: &[String], lists: &[String]) {
-    let learned: Vec<(String, [f32; 7])> = artists.iter().zip(lists).filter_map(|(artist, filed)| Some((crate::lyrics::norm(artist), kinds_filed(filed)?))).collect();
+    note_kinds(artists.iter().zip(lists).filter_map(|(artist, filed)| Some((crate::lyrics::norm(artist), kinds_filed(filed)?))).collect());
+}
+
+/// `note_heard`, of what was learned already: each artist (boiled down) with their
+/// families of sound.
+fn note_kinds(learned: Vec<(String, [f32; 7])>) {
     if learned.is_empty() {
         return;
     }
@@ -343,7 +385,7 @@ pub fn subject(t: &Track) -> Option<String> {
         return Some(artist).filter(|a| a.len() > 1);
     }
     let title = t.name.to_lowercase();
-    if let Some(kind) = SIGNS.iter().flat_map(|words| words.iter()).find(|w| !["acoustic", "traditional"].contains(w) && said(&title, w) > 0) {
+    if let Some(kind) = KINDS.iter().flat_map(|words| words.iter()).find(|w| !["acoustic", "traditional"].contains(w) && said(&title, w) > 0) {
         return Some((*kind).to_owned());
     }
     // A single song on a channel is most likely the artist's own.
@@ -534,15 +576,9 @@ pub fn strays(seed: &Track, x: &Track, regional: bool) -> bool {
 }
 
 /// How much of each family of sound the listener plays, from 0 to 1, worked out from
-/// the artists played here lately: each is looked up on YouTube, and the names of the
-/// playlists people file them in say what kind of music it is. Worked out once a day.
+/// what noobify already knows of them (`listened`): nobody is asked.
 pub fn taste() -> [f32; 7] {
-    taste_with(true)
-}
-
-/// `taste`, asking YouTube only if `may_ask` (see `listened`).
-pub fn taste_with(may_ask: bool) -> [f32; 7] {
-    let mut weights = listened(may_ask);
+    let mut weights = listened();
     // What the listener turned down counts against its family of sound, at once.
     for (w, off) in weights.iter_mut().zip(put_off()) {
         *w *= 1.0 - off.min(0.8);
@@ -661,7 +697,15 @@ pub fn liked_crates() -> Vec<String> {
     if let Some(known) = &*LIKED_CRATES.read().unwrap() {
         return known.clone();
     }
-    let read: Vec<String> = std::fs::read(liked_crates_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let kept: Vec<String> = std::fs::read(liked_crates_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // (One saved under the name of a crate that went into another is that one, once.)
+    let mut read: Vec<String> = Vec::new();
+    for name in kept {
+        let name = RENAMED.iter().find(|(was, _)| *was == name).map_or(name, |(_, is)| (*is).to_owned());
+        if !read.contains(&name) {
+            read.push(name);
+        }
+    }
     *LIKED_CRATES.write().unwrap() = Some(read.clone());
     read
 }
@@ -861,7 +905,7 @@ fn put_off() -> [f32; 7] {
             }
             0 => {
                 let text = label.to_lowercase();
-                let hits: Vec<f32> = SIGNS.iter().map(|words| words.iter().map(|w| said(&text, w)).sum::<usize>() as f32).collect();
+                let hits = kinds_in(&text);
                 let total: f32 = hits.iter().sum();
                 if total > 0.0 {
                     off.iter_mut().zip(&hits).for_each(|(o, h)| *o += 0.12 * h / total);
@@ -907,48 +951,143 @@ pub fn seeds(count: usize, fallback: &[Track]) -> Vec<Track> {
     out
 }
 
-/// The kinds of music listened to, worked out at most once a day. Without `may_ask`
-/// (Home made in the background), YouTube isn't asked: what was worked out last stands,
-/// however old. One at a time: Home and Dig asking together ask once.
-fn listened(may_ask: bool) -> [f32; 7] {
-    static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if let Some((on, known)) = crate::taste::cached_families() {
-        if on == day() || !may_ask {
-            return known;
+/// What noobify knows of the listener's kinds of music without asking anyone: all of
+/// it is in the profile already.
+#[derive(Default, Debug, Clone)]
+pub(crate) struct Signals {
+    /// The artists most listened to (`heard_artists`): each with how much, and their
+    /// families of sound where those are known (`artist_kinds`).
+    pub artists: Vec<(String, f32, Option<[f32; 7]>)>,
+    /// The crates something was learned of from what was played or skipped in them
+    /// (`TasteModel`'s "crate:" tags), each with its score, -1 to 1.
+    pub crates: Vec<(String, f32)>,
+    /// What was learned of each family outright (its "family:" tags), -1 to 1.
+    pub families: [f32; 7],
+    /// The crates saved.
+    pub liked: Vec<String>,
+    /// The titles of songs heard lately, lower case.
+    pub titles: Vec<String>,
+}
+
+/// An artist's families of sound, 0 to 1 each and summing to 1, from what is kept of
+/// them: the genres and styles Discogs files them under (`genres::of_artist`, by their
+/// share), else what was remembered of them before (`artist_families_known`). None
+/// when neither says. Never asks.
+fn artist_kinds(artist: &str) -> Option<[f32; 7]> {
+    let told = crate::genres::of_artist(artist).and_then(|g| kinds_of_genres(&g));
+    told.or_else(|| artist_families_known(artist).filter(|k| k.iter().any(|w| *w > 0.0)))
+}
+
+/// The families some genres name (`KINDS`), each genre by its share: the styles, which
+/// say most ("Afrobeats"), and the broad genres at half that ("Hip Hop").
+fn kinds_of_genres(g: &crate::genres::Genres) -> Option<[f32; 7]> {
+    let mut out = [0.0f32; 7];
+    for (list, say) in [(&g.styles, 1.0), (&g.genres, 0.5)] {
+        for (name, share) in list {
+            let hits = kinds_in(&name.to_lowercase());
+            let total: f32 = hits.iter().sum();
+            if total > 0.0 {
+                out.iter_mut().zip(hits).for_each(|(o, h)| *o += say * share * h / total);
+            }
         }
     }
-    if !may_ask {
-        return [0.0; 7];
-    }
-    let _one = WORKING.lock().unwrap_or_else(|e| e.into_inner());
-    // (Worked out by another meanwhile.)
-    if let Some((_, known)) = crate::taste::cached_families().filter(|k| k.0 == day()) {
-        return known;
-    }
-    let heard = heard_artists(16);
-    let artists: Vec<String> = heard.iter().map(|(a, _)| a.clone()).collect();
-    // Titles that name a kind of music: of songs heard for a minute or more lately.
-    let titles: Vec<String> = crate::stats::shared().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
-    let filed: Vec<String> = crate::pool::scope(|s| {
-        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | "))).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    let total: f32 = out.iter().sum();
+    (total > 0.0).then(|| out.map(|o| o / total))
+}
+
+/// What is known of the listener now (`Signals`), read from the profile.
+fn signals() -> Signals {
+    let now = crate::now_secs();
+    let artists = heard_artists(16).into_iter().map(|(artist, say)| { let kinds = artist_kinds(&artist); (artist, say, kinds) }).collect();
+    let (crates, families) = crate::taste::read(|m| {
+        let crates = m.tags.keys().filter_map(|k| k.strip_prefix("crate:")).map(|name| (name.to_owned(), m.tag_score(&format!("crate:{name}"), now))).collect();
+        let mut families = [0.0f32; 7];
+        for (f, score) in families.iter_mut().enumerate() {
+            *score = m.tag_score(&format!("family:{f}"), now);
+        }
+        (crates, families)
     });
-    note_heard(&artists, &filed);
-    // (Each artist's own name has a say beside their playlists'.)
-    let filed: Vec<String> = filed.into_iter().zip(&artists).map(|(lists, artist)| if lists.is_empty() { artist.to_lowercase() } else { format!("{lists} | {}", artist.to_lowercase()) }).collect();
-    let mut weights = [0.0f32; 7];
-    // Each artist has the say of how much they are listened to, however many playlists
-    // they are in; and each song heard lately a quarter, when its title names a kind.
-    for (text, say) in filed.iter().zip(heard.iter().map(|h| h.1)).map(|(f, say)| (f.clone(), say)).chain(titles.into_iter().map(|t| (t, 0.25))) {
-        let hits: Vec<f32> = SIGNS.iter().map(|words| words.iter().map(|w| said(&text, w)).sum::<usize>() as f32).collect();
+    // Titles that name a kind of music: of songs heard for a minute or more lately.
+    let titles = crate::stats::shared().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
+    Signals { artists, crates, families, liked: liked_crates(), titles }
+}
+
+/// The kinds of music listened to, from what is known of the listener (`Signals`):
+/// 1 for the family played most, the others by how they compare. All 0 when nothing
+/// says anything yet.
+/// Mostly the artists listened to, each with the say of how much they are, by the
+/// genres kept of them; one whose genres are not known yet goes by their own name,
+/// if it names a kind. Then the crates saved and those played through (not those
+/// skipped out of: what puts a family off is `put_off`'s), and what was learned of a
+/// family outright. Last, a little, the songs heard lately whose title names a kind.
+pub(crate) fn taste_from(s: &Signals) -> [f32; 7] {
+    let mut by_artists = [0.0f32; 7];
+    let mut said_by = 0.0f32;
+    for (artist, say, kinds) in &s.artists {
+        let kinds = kinds.or_else(|| kinds_filed(&artist.to_lowercase())).filter(|k| k.iter().any(|w| *w > 0.0));
+        if let Some(kinds) = kinds {
+            let total: f32 = kinds.iter().sum();
+            by_artists.iter_mut().zip(kinds).for_each(|(w, k)| *w += say.max(0.0) * k / total);
+            said_by += say.max(0.0);
+        }
+    }
+    if said_by > 0.0 {
+        by_artists.iter_mut().for_each(|w| *w /= said_by);
+    }
+    let mut by_crates = [0.0f32; 7];
+    for name in &s.liked {
+        if let Some(cr) = by_name(name) {
+            by_crates[cr.family as usize] += 0.5;
+        }
+    }
+    for (name, score) in &s.crates {
+        if let Some(cr) = by_name(name) {
+            by_crates[cr.family as usize] += 0.5 * score.max(0.0);
+        }
+    }
+    by_crates.iter_mut().zip(s.families).for_each(|(w, f)| *w = (*w + f.max(0.0)).min(1.0));
+    let mut by_titles = [0.0f32; 7];
+    let mut naming = 0.0f32;
+    for title in &s.titles {
+        let hits = kinds_in(title);
         let total: f32 = hits.iter().sum();
         if total > 0.0 {
-            weights.iter_mut().zip(&hits).for_each(|(w, h)| *w += say * h / total);
+            by_titles.iter_mut().zip(hits).for_each(|(w, h)| *w += h / total);
+            naming += 1.0;
         }
+    }
+    // (A title or two naming a kind says little: they count as among eight.)
+    by_titles.iter_mut().for_each(|w| *w /= naming.max(8.0));
+    let mut weights = [0.0f32; 7];
+    for f in 0..7 {
+        weights[f] = by_artists[f] + 0.6 * by_crates[f] + 0.3 * by_titles[f];
     }
     let most = weights.iter().cloned().fold(0.0, f32::max);
     if most > 0.0 {
         weights.iter_mut().for_each(|w| *w /= most);
+    }
+    weights
+}
+
+/// The kinds of music listened to (`taste_from`), from the listener's own profile
+/// alone: the artists they play and the genres kept of those, the crates they saved
+/// and played through, what the taste learned. YouTube is not asked (it was, a search
+/// for each of sixteen artists a day, to read the names of the playlists they are filed
+/// in: "Best of Burna Boy" names no kind of music). So it follows what is played as it
+/// is played, and costs nothing to work out.
+/// While nothing says anything yet, what was worked out before stands.
+fn listened() -> [f32; 7] {
+    let known = signals();
+    let weights = taste_from(&known);
+    if weights.iter().all(|w| *w == 0.0) {
+        return crate::taste::cached_families().map(|k| k.1).unwrap_or_default();
+    }
+    // What was told of each artist is remembered (`artist_families_known`): what is
+    // turned down or skipped of theirs then holds their families back.
+    note_kinds(known.artists.iter().filter_map(|(artist, _, kinds)| Some((crate::lyrics::norm(artist), (*kinds)?))).collect());
+    // Kept, for the day: what stands when nothing says anything, and what an older
+    // noobify reads (`taste::set_cached_families`).
+    if crate::taste::cached_families().is_none_or(|(on, was)| on != day() || was.iter().zip(weights).any(|(a, b)| (a - b).abs() > 0.05)) {
         crate::taste::set_cached_families(day(), weights);
     }
     weights
@@ -1041,12 +1180,7 @@ pub fn places() -> [f32; 10] {
 /// (`lane`), the families next door to those, and everything else. Within a pile the
 /// order changes daily and moves around the world rather than staying in one place.
 pub fn piles() -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>) {
-    piles_with(true)
-}
-
-/// `piles`, asking YouTube only if `may_ask` (see `listened`).
-pub fn piles_with(may_ask: bool) -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>) {
-    let taste = taste_with(may_ask);
+    let taste = taste();
     let own: Vec<u8> = (0..7u8).filter(|f| taste[*f as usize] >= 0.55).collect();
     let next: Vec<u8> = own.iter().flat_map(|f| NEXT_DOOR[*f as usize].iter().copied()).filter(|f| !own.contains(f)).collect();
     let n = CRATES.len() as u64;
@@ -1078,11 +1212,50 @@ pub fn piles_with(may_ask: bool) -> (Vec<&'static Crate>, Vec<&'static Crate>, V
     (lane, door, rest)
 }
 
+/// Ten ways in, for a listener of whom nothing is known yet: crates that have brought
+/// many people to digging, from eight parts of the world and every family of sound.
+pub const STARTERS: [&str; 10] = ["Afrobeat", "City pop", "Ethio-jazz", "Roots reggae", "Samba soul & MPB", "Italo disco", "Spiritual jazz", "Anatolian rock", "Boom bap deep cuts", "Amapiano"];
+
+pub const START_DIGGING: &str = "Start digging";
+/// What "Your crates" says of itself while it is that storefront.
+pub const START_SUB: &str = "Ten crates to start from, then the rest of the world. What you play here shapes it";
+
+/// "Your crates" as shelves, each with its title: the listener's lane, next door to it
+/// and everything else. Before there is a lane (nothing played here yet, or nothing
+/// that says what kind of music it is), a storefront instead: `STARTERS` under "Start
+/// digging", then the rest round the world, rather than every crate in one pile called
+/// "Somewhere else entirely" (else than what?). `cold` says which.
+/// The crates saved (`liked`) are on a shelf of their own above these, so in none.
+pub struct Storefront {
+    pub cold: bool,
+    pub shelves: Vec<(&'static str, Vec<&'static Crate>)>,
+}
+
+pub fn storefront(liked: &[String]) -> Storefront {
+    let (lane, door, rest) = piles();
+    storefront_of(lane, door, rest, liked)
+}
+
+fn storefront_of(lane: Vec<&'static Crate>, door: Vec<&'static Crate>, rest: Vec<&'static Crate>, liked: &[String]) -> Storefront {
+    let unsaved = |pile: Vec<&'static Crate>| -> Vec<&'static Crate> { pile.into_iter().filter(|c| !liked.iter().any(|n| n == c.name)).collect() };
+    let cold = lane.is_empty();
+    let shelves = if cold {
+        // (Whatever was turned down is in no pile, so on no shelf.)
+        let all: Vec<&'static Crate> = door.into_iter().chain(rest).collect();
+        let starters: Vec<&'static Crate> = STARTERS.iter().filter_map(|name| all.iter().copied().find(|c| c.name == *name)).collect();
+        let others: Vec<&'static Crate> = all.into_iter().filter(|c| !STARTERS.contains(&c.name)).collect();
+        vec![(START_DIGGING, unsaved(starters)), ("Round the world", unsaved(others))]
+    } else {
+        vec![("In your lane", unsaved(lane)), ("Next door to what you play", unsaved(door)), ("Somewhere else entirely", unsaved(rest))]
+    };
+    Storefront { cold, shelves: shelves.into_iter().filter(|(_, pile)| !pile.is_empty()).collect() }
+}
+
 /// The crates put forward on Home: some in the listener's lane, more from next door,
 /// and a couple from somewhere else entirely. Before there is any taste to go by, a
 /// spread from around the world.
-pub fn for_you(count: usize, now: bool, may_ask: bool) -> Vec<&'static Crate> {
-    let (lane, door, rest) = piles_with(may_ask);
+pub fn for_you(count: usize, now: bool) -> Vec<&'static Crate> {
+    let (lane, door, rest) = piles();
     let of = |pile: Vec<&'static Crate>| pile.into_iter().filter(move |c| c.now == now);
     if lane.is_empty() {
         return if now { of(rest).take(count).collect() } else { today(count) };
@@ -1262,9 +1435,16 @@ pub fn today(count: usize) -> Vec<&'static Crate> {
     picked
 }
 
+/// A crate by its name; by the name it had, for the two that were the same scene
+/// twice over and are one now (a crate liked or learned of under the old name is the
+/// one it became).
 pub fn by_name(name: &str) -> Option<&'static Crate> {
+    let name = RENAMED.iter().find(|(was, _)| *was == name).map_or(name, |(_, is)| is);
     CRATES.iter().find(|c| c.name == name)
 }
+
+/// Crates that went into another: (the name it had, the crate it is now).
+pub const RENAMED: [(&str, &str); 2] = [("Tishoumaren", "Desert blues"), ("Deep amapiano", "Amapiano")];
 
 /// The card for a crate; `art` is a cover from one of its songs.
 pub fn card(cr: &Crate, art: Option<String>) -> Card {
@@ -1798,6 +1978,7 @@ fn ranked_at(found: Vec<(Track, u64)>, lean: f32, turn: u64) -> Vec<Track> {
     let day = || day() + turn;
     let heard: Vec<(String, String)> = history().into_iter().map(|t| (t.uri, t.artists.to_lowercase())).collect();
     let mut ranked: Vec<(f32, Track)> = Vec::new();
+    let mut songs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (place, (t, views)) in found.into_iter().enumerate() {
         let title = t.name.to_lowercase();
         // One song, not a mix or a whole album; and not the machine-made "lost tapes"
@@ -1813,6 +1994,12 @@ fn ranked_at(found: Vec<(Track, u64)>, lean: f32, turn: u64) -> Vec<Track> {
             continue;
         }
         if ranked.iter().any(|(_, r)| r.uri == t.uri) {
+            continue;
+        }
+        // The same song put up by someone else (its artist and title boiled down,
+        // `song_key`; only where both are told): once is enough, the first found.
+        let key = song_key(&t);
+        if !key.starts_with('|') && !key.ends_with('|') && !songs.insert(key) {
             continue;
         }
         // YouTube's own order says how well it fits; the fewer plays, the further up it moves.
@@ -2098,16 +2285,15 @@ pub fn home() -> Home {
 }
 
 /// The crates (`now`: the scenes of today) Home puts forward.
-/// Without `may_ask` (Home made while not being opened or shown), nothing is asked
-/// of YouTube to choose them: the taste last worked out stands.
-pub fn home_crates(now: bool, may_ask: bool) -> Vec<&'static Crate> {
-    for_you(8, now, may_ask)
+/// Choosing them asks nothing of anyone (`listened`).
+pub fn home_crates(now: bool) -> Vec<&'static Crate> {
+    for_you(8, now)
 }
 
 /// Home's row of crates (`now`: of scenes) as cards, with their covers; the crates end
 /// with the card that opens every crate.
 pub fn home_cards(now: bool) -> Vec<Card> {
-    let mut cards = covered(home_crates(now, true));
+    let mut cards = covered(home_crates(now));
     if !now {
         cards.push(Card { name: "Every crate".into(), ..all_card() });
     }
@@ -2115,8 +2301,8 @@ pub fn home_cards(now: bool) -> Vec<Card> {
 }
 
 /// What `home_cards` shows before any cover is looked up (see `cards_now`).
-pub fn home_cards_now(now: bool, may_ask: bool) -> Vec<Card> {
-    let mut cards = cards_now(&home_crates(now, may_ask)).0;
+pub fn home_cards_now(now: bool) -> Vec<Card> {
+    let mut cards = cards_now(&home_crates(now)).0;
     if !now {
         cards.push(Card { name: "Every crate".into(), ..all_card() });
     }
@@ -2131,7 +2317,7 @@ pub fn home_row_title(cr: &Crate) -> String {
 /// The songs of the first crate (`now`: scene) Home puts forward, under their shelf
 /// title; the second is tried, after, only when the first has fewer than 5.
 pub fn home_row(now: bool) -> Option<(String, Vec<Track>)> {
-    home_crates(now, true).into_iter().take(2).find_map(|cr| {
+    home_crates(now).into_iter().take(2).find_map(|cr| {
         let songs = gems(cr, 16);
         (songs.len() >= 5).then(|| (home_row_title(cr), songs))
     })
@@ -2171,34 +2357,11 @@ pub const DEPTHS: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 250K plays
 /// The last is another source altogether: records from Discogs (see `discogs`).
 pub const MODES: [&str; 5] = ["Shuffle", "For You", "Trending", "Favourites", "Discogs"];
 
-/// Which of `ERAS` a crate is from, read from its place ("Nigeria, 1970s"; a span
-/// like "1960s–70s" counts from its first year). A place that says "today" or "now"
-/// without being a scene of today is from the 2010s on. None for a place that names
-/// no time at all ("Portugal"): such a crate is from no decade, not from the 1970s.
-fn era(cr: &Crate) -> Option<usize> {
-    if cr.now {
-        return Some(6);
-    }
-    let digits: Vec<char> = cr.place.chars().collect();
-    let Some(year) = digits.windows(4).find(|w| w.iter().all(char::is_ascii_digit)).and_then(|w| w.iter().collect::<String>().parse::<u32>().ok()) else {
-        let place = cr.place.to_lowercase();
-        return ["today", "now"].iter().any(|w| said(&place, w) > 0).then_some(5);
-    };
-    Some(match year {
-        ..1970 => 0,
-        1970..1980 => 1,
-        1980..1990 => 2,
-        1990..2000 => 3,
-        2000..2010 => 4,
-        _ => 5,
-    })
-}
-
 impl Filter {
     fn takes(&self, cr: &Crate) -> bool {
         let wanted = |bits: u32, bit: usize| bits == 0 || bits & (1 << bit) != 0;
-        // (With a time chosen, a crate from no known time is not of it.)
-        let of_time = |bits: u32| bits == 0 || era(cr).is_some_and(|e| bits & (1 << e) != 0);
+        // (A crate is of every decade it spans: `Crate::eras`.)
+        let of_time = |bits: u32| bits == 0 || bits & cr.eras as u32 != 0;
         wanted(self.sounds as u32, cr.family as usize) && wanted(self.places as u32, cr.region as usize) && if self.mode == 2 { cr.now } else { of_time(self.eras as u32) }
     }
 
@@ -2562,7 +2725,7 @@ mod tests {
             crate::taste::edit(|m| {
                 m.tags.insert(format!("crate:{target}"), crate::taste::Affinity { score: -0.60, updated_at: now, skips: 4, ..Default::default() });
             });
-            let (lane, door, rest) = super::piles_with(false);
+            let (lane, door, rest) = super::piles();
             assert!(!lane.iter().any(|c| c.name == target) && !door.iter().any(|c| c.name == target));
             assert_eq!(rest.last().map(|c| c.name), Some(target), "demoted crate moves to back of rest");
             crate::taste::edit(|m| {
@@ -2759,15 +2922,38 @@ mod tests {
 
     use super::*;
 
+    /// A crate is from the decades it says outright (`Crate::eras`): every one it spans
+    /// ("1960s–70s" is of both), and one whose place names no time is dated all the same.
+    /// Where a place does name a year, the crate is of that year's decade. A scene of
+    /// today is of right now and nothing else; an old crate never is.
     #[test]
     fn a_crate_is_from_the_time_its_place_names() {
-        let at = |place: &'static str, now| era(&Crate { name: "", place, region: 0, family: 0, query: "", now });
-        assert_eq!(at("Ghana, 1960s–70s", false), Some(0));
-        assert_eq!(at("Nigeria, 1970s", false), Some(1));
-        assert_eq!(at("USA, early 1980s", false), Some(2));
-        assert_eq!(at("USA & Britain", true), Some(6));
-        assert_eq!(at("South Africa, today", false), Some(5));
-        assert_eq!(at("Portugal", false), None);
+        let of = |name: &str| by_name(name).unwrap().eras;
+        assert_eq!(of("Highlife"), E60 | E70);
+        assert_eq!(of("Afrobeat"), E70);
+        assert_eq!(of("Boogie & modern soul"), E80);
+        assert_eq!(of("Jazz rap & abstract"), E90 | E00);
+        assert_eq!(of("Alt R&B"), NOW);
+        assert_eq!(of("Fado"), E60 | E70);
+        assert_eq!([E60, E70, E80, E90, E00, E10, NOW].map(|e| e.trailing_zeros() as usize), [0, 1, 2, 3, 4, 5, 6], "a bit for each of ERAS, in its order");
+        for cr in CRATES {
+            assert!(cr.eras != 0 && (cr.eras as u32) < 1 << ERAS.len(), "{} is from no time", cr.name);
+            assert_eq!(cr.now, cr.eras == NOW, "{}", cr.name);
+            assert!(cr.now || cr.eras & NOW == 0, "{} is an old crate of right now", cr.name);
+            let digits: Vec<char> = cr.place.chars().collect();
+            let year = digits.windows(4).find(|w| w.iter().all(char::is_ascii_digit)).and_then(|w| w.iter().collect::<String>().parse::<u32>().ok());
+            if let (Some(year), false) = (year, cr.now) {
+                let bit = match year {
+                    ..1970 => E60,
+                    1970..1980 => E70,
+                    1980..1990 => E80,
+                    1990..2000 => E90,
+                    2000..2010 => E00,
+                    _ => E10,
+                };
+                assert!(cr.eras & bit != 0, "{} ({}) is not of {year}", cr.name, cr.place);
+            }
+        }
     }
 
     #[test]
@@ -2779,30 +2965,37 @@ mod tests {
         assert!(now.crates().iter().all(|c| c.now));
     }
 
-    /// A crate whose place names no year is from no decade: it is not counted among the
-    /// 1970s' (41 were), and one whose place says "today" is from the 2010s on, so that
-    /// chip finds it. With no time chosen, every crate is still taken.
+    /// Every time chip finds crates enough to dig through (five at least), and exactly
+    /// those of its decade. No crate is left under no chip: the forty whose place names
+    /// no time ("Portugal") were under none, so a Dig kept to any time never reached
+    /// them (before that, all of them were counted among the 1970s').
+    /// The 2010s have scenes of their own, with a beginning and mostly an end, apart
+    /// from what is being made right now.
     #[test]
-    fn an_undated_crate_is_not_from_the_1970s() {
+    fn every_time_has_its_crates() {
         let chip = |e: usize| Filter { mode: 0, eras: 1 << e, ..Default::default() }.crates();
-        let dated = |cr: &Crate| cr.place.chars().collect::<Vec<_>>().windows(4).any(|w| w.iter().all(char::is_ascii_digit));
-        let seventies = chip(1);
-        assert!(!seventies.is_empty());
-        for cr in &seventies {
-            assert!(dated(cr), "{} ({}) is among the 1970s", cr.name, cr.place);
-        }
-        let amapiano = by_name("Deep amapiano").unwrap();
-        assert_eq!(amapiano.place, "South Africa, today");
-        assert!(chip(5).iter().any(|c| c.name == amapiano.name), "2010s on finds {:?}", chip(5).iter().map(|c| c.name).collect::<Vec<_>>());
-        assert!(!seventies.iter().any(|c| c.name == amapiano.name));
-        // Every chip of ERAS finds a crate; and an undated crate is under none of the
-        // decades, only in a Dig kept to no time.
         for e in 0..ERAS.len() {
-            assert!(!chip(e).is_empty(), "{} finds no crate", ERAS[e]);
+            let found = chip(e);
+            assert!(found.len() >= 5, "{} finds {} crates", ERAS[e], found.len());
+            assert!(found.iter().all(|c| c.eras & (1 << e) != 0));
+            assert_eq!(found.len(), CRATES.iter().filter(|c| c.eras & (1 << e) != 0).count());
+        }
+        for cr in CRATES {
+            assert!((0..ERAS.len()).any(|e| chip(e).iter().any(|c| c.name == cr.name)), "{} is under no time", cr.name);
         }
         let fado = by_name("Fado").unwrap();
-        assert!((0..ERAS.len()).all(|e| !chip(e).iter().any(|c| c.name == fado.name)));
+        let under = |e: usize| chip(e).iter().any(|c| c.name == fado.name);
+        assert!(under(0) && under(1) && !under(3) && !under(6));
+        let tens = chip(5);
+        assert!((10..=20).contains(&tens.iter().filter(|c| c.eras == E10).count()), "{:?}", tens.iter().map(|c| c.name).collect::<Vec<_>>());
+        assert!(tens.iter().all(|c| !c.now) && chip(6).iter().all(|c| c.now));
         assert_eq!(Filter { mode: 0, ..Default::default() }.crates().len(), CRATES.len());
+        // Two times chosen: the crates of either.
+        let both = Filter { mode: 0, eras: E60 | E10, ..Default::default() }.crates();
+        assert_eq!(both.len(), CRATES.iter().filter(|c| c.eras & (E60 | E10) != 0).count());
+        // (The day's order goes through the crates 37 apart: it reaches every one only
+        // while their number is no multiple of 37.)
+        assert!(CRATES.len() % 37 != 0, "{}", CRATES.len());
     }
 
     /// Working out where the listener's artists are from is one asking at a time, and the
@@ -3059,7 +3252,7 @@ pub(crate) mod counts {
     /// so a ceiling is worked out from the two that lead, not one number for every day.
     /// (Chosen without asking anything: the taste last worked out stands.)
     fn rows_ask_at_most(run: u64) -> [usize; 2] {
-        counted(run, "home", || [true, false].map(|now| home_crates(now, false).first().map_or(0, |cr| row_asks_at_most(cr)))).1
+        counted(run, "home", || [true, false].map(|now| home_crates(now).first().map_or(0, |cr| row_asks_at_most(cr)))).1
     }
 
     /// The counts, each a run as the listener would see it, YouTube answered by the
@@ -3322,7 +3515,7 @@ pub(crate) mod counts {
     fn what_one_crate_opened_spends_of_the_hour_s_checks() {
         with_fixtures(|| {
             let used = crate::youtube::checks_used;
-            let cr = Crate { name: "Checks Counted 835", place: "Nowhere, 1970s", region: 0, family: 0, query: "checks counted 835 crate", now: false };
+            let cr = Crate { name: "Checks Counted 835", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "checks counted 835 crate", now: false };
             let before = used();
             counted(new_run(), "crates", || {
                 crate_songs(&cr, 40, &|| false);
@@ -3331,7 +3524,7 @@ pub(crate) mod counts {
             assert_eq!(used() - before, 0, "a crate left spends no checks");
             // Before: its songs by the music filter's batches, its playlists and long sets
             // checked whole, as its page asked until now.
-            let old = Crate { name: "Checks Counted 840 Before", query: "checks counted 840 before crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, query: "", now: false } };
+            let old = Crate { name: "Checks Counted 840 Before", query: "checks counted 840 before crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "", now: false } };
             let (old_asked, (old_songs, old_spent)) = crate::youtube::with_fresh_checks(|| {
                 counted(new_run(), "crates", || {
                     let songs = gems_while(&old, 40, 0, u64::MAX, false, &|| true).len();
@@ -3366,7 +3559,7 @@ pub(crate) mod counts {
     #[test]
     fn a_crate_opened_shows_only_what_youtube_said_is_music() {
         with_fixtures(|| {
-            let cr = Crate { name: "Sure Music 840", place: "Nowhere, 1970s", region: 0, family: 0, query: "sure music 840 crate", now: false };
+            let cr = Crate { name: "Sure Music 840", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "sure music 840 crate", now: false };
             let used = crate::youtube::checks_used;
             let sure = |songs: &[Track]| songs.iter().all(|t| crate::youtube::filed_known(&video_id(t)) == Some(true) && !t.uri.ends_with(['d', 'e', 'f']));
             let run = new_run();
@@ -3404,7 +3597,7 @@ pub(crate) mod counts {
             let (line, button) = waits_said(spent_out, songs.len() + more.songs.len()).unwrap();
             assert!(line.contains("used up") && button.is_none(), "{line}");
             // A fresh opening while they are used up: what is known to be music, no more.
-            let dry = Crate { name: "Sure Music 840 Dry", query: "sure music 840 dry crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, query: "", now: false } };
+            let dry = Crate { name: "Sure Music 840 Dry", query: "sure music 840 dry crate", ..Crate { name: "", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "", now: false } };
             let (_, (dry_songs, dry_waits)) = counted(new_run(), "crates", || (crate_songs(&dry, 40, &|| true), crate_waits(&dry)));
             assert_eq!(used(), at, "a crate opened with the hour's checks used up spent one");
             assert!(dry_songs.iter().all(|t| !t.uri.starts_with("youtube:")), "shown unasked: {:?}", dry_songs.iter().map(|t| &t.uri).collect::<Vec<_>>());
@@ -3418,7 +3611,7 @@ pub(crate) mod counts {
     #[test]
     fn a_crate_opened_again_is_as_found_less_what_was_turned_down() {
         with_fixtures(|| {
-            let cr = Crate { name: "Kept Crate 840", place: "Nowhere, 1970s", region: 0, family: 0, query: "kept crate 840", now: false };
+            let cr = Crate { name: "Kept Crate 840", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "kept crate 840", now: false };
             let used = crate::youtube::checks_used;
             let run = new_run();
             let uris = |songs: &[Track]| songs.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
@@ -3524,6 +3717,115 @@ pub(crate) mod counts {
         });
     }
 
+    /// The listener's kinds of music are told from what noobify already knows of them,
+    /// asking nobody: the genres kept of the artists they play (by how much each is
+    /// played), the crates they saved and played through, what the taste learned of a
+    /// family, and a little the titles heard. Artists no English playlist name says
+    /// anything of are told by their genres: Burna Boy, Tems and Rema came to all
+    /// zeros, and the Crates had no lane for whoever plays them.
+    #[test]
+    fn the_taste_is_told_from_what_is_known_of_the_listener() {
+        let genres = |styles: &[(&str, f32)], genres: &[(&str, f32)]| crate::genres::Genres { styles: styles.iter().map(|(n, s)| (n.to_string(), *s)).collect(), genres: genres.iter().map(|(n, s)| (n.to_string(), *s)).collect(), ..Default::default() };
+        // Genres and styles as Discogs names them, to families.
+        let afro = kinds_of_genres(&genres(&[("Afrobeats", 0.7), ("Dancehall", 0.3)], &[("Hip Hop", 0.5), ("Funk / Soul", 0.5)])).unwrap();
+        assert!(afro[6] > 0.6 && afro[4] > 0.0 && afro[0] > 0.0 && (afro.iter().sum::<f32>() - 1.0).abs() < 1e-5, "{afro:?}");
+        assert_eq!(kinds_of_genres(&genres(&[("Hard Bop", 1.0)], &[])), Some([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(kinds_of_genres(&genres(&[], &[("Folk, World, & Country", 1.0)])), Some([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]));
+        assert_eq!(kinds_of_genres(&genres(&[("Amapiano", 1.0)], &[])).map(|k| k[3]), Some(1.0));
+        assert_eq!(kinds_of_genres(&genres(&[("Soundtrack", 1.0)], &[("Stage & Screen", 1.0)])), None);
+        assert_eq!(kinds_of_genres(&genres(&[], &[])), None);
+        // Nothing known: no taste, so no lane.
+        assert_eq!(taste_from(&Signals::default()), [0.0; 7]);
+        // Three artists with their genres kept: pop leads, by a listener who never
+        // played a song with "pop" in its title.
+        let heard = Signals { artists: vec![("Burna Boy".into(), 3.0, Some(afro)), ("Tems".into(), 2.0, kinds_of_genres(&genres(&[("Contemporary R&B", 0.6), ("Afrobeats", 0.4)], &[]))), ("Rema".into(), 1.0, None)], ..Default::default() };
+        let taste = taste_from(&heard);
+        assert_eq!(taste[6], 1.0, "{taste:?}");
+        assert!(taste[0] > 0.2 && taste[0] < 1.0 && taste[1] == 0.0 && taste[2] == 0.0, "{taste:?}");
+        // The artist played most has the most say; one nothing is kept of has none,
+        // unless their own name names a kind.
+        let jazz = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let rock = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        let two = taste_from(&Signals { artists: vec![("A".into(), 3.0, Some(jazz)), ("B".into(), 1.0, Some(rock)), ("C".into(), 9.0, None)], ..Default::default() });
+        assert_eq!((two[1], two[2]), (1.0, 1.0 / 3.0));
+        let named = taste_from(&Signals { artists: vec![("The Jazz Messengers".into(), 1.0, None)], ..Default::default() });
+        assert_eq!(named, jazz);
+        // Crates saved and played through say their family; one skipped out of does
+        // not count for it (nor against it here: that is `put_off`'s).
+        let saved = taste_from(&Signals { liked: vec!["Ethio-jazz".into(), "Tishoumaren".into()], crates: vec![("Zamrock".into(), 0.8), ("City pop".into(), -0.9)], ..Default::default() });
+        assert_eq!(saved[1], 1.0, "{saved:?}");
+        assert!(saved[5] == 1.0 && saved[2] > 0.5 && saved[6] == 0.0, "{saved:?}");
+        // What was learned of a family outright; and titles, a little: one title
+        // naming a kind is no lane beside an artist listened to.
+        let family = taste_from(&Signals { families: [0.0, 0.0, 0.0, 0.9, -0.5, 0.0, 0.0], ..Default::default() });
+        assert_eq!(family, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let titled = taste_from(&Signals { artists: vec![("A".into(), 1.0, Some(jazz))], titles: vec!["deep house mix".into(), "untitled".into()], ..Default::default() });
+        assert!(titled[1] == 1.0 && titled[3] > 0.0 && titled[3] < 0.55, "{titled:?}");
+        // Nowhere in working the taste out is YouTube asked.
+        let dig = include_str!("dig.rs");
+        let from = dig.find("\nfn listened() ->").unwrap();
+        let listened = &dig[from..from + dig[from..].find("\n}\n").unwrap()];
+        let from = dig.find("\nfn signals() ->").unwrap();
+        let signals = &dig[from..from + dig[from..].find("\n}\n").unwrap()];
+        for asking in ["youtube::", "artist_families(", "pool::scope"] {
+            assert!(!listened.contains(asking) && !signals.contains(asking), "{asking}");
+        }
+    }
+
+    /// "Your crates" before anything is known of the listener is a storefront: ten
+    /// crates to start with under "Start digging", from around the world and of every
+    /// kind, then the rest; no pile called "Somewhere else entirely" with nothing for it
+    /// to be else than. With a lane, the three shelves as ever. Every crate is on one
+    /// shelf, once; a saved one on none (it has its own, above).
+    #[test]
+    fn your_crates_start_as_a_storefront() {
+        let all: Vec<&'static Crate> = CRATES.iter().collect();
+        let starters: Vec<&Crate> = STARTERS.iter().map(|n| CRATES.iter().find(|c| c.name == *n).unwrap_or_else(|| panic!("{n} is no crate"))).collect();
+        let distinct = |of: &dyn Fn(&Crate) -> u8| starters.iter().map(|c| of(c)).collect::<std::collections::HashSet<u8>>().len();
+        assert_eq!((starters.len(), distinct(&|c| c.family)), (10, 7));
+        assert!(distinct(&|c| c.region) >= 7 && starters.iter().any(|c| c.now) && starters.iter().filter(|c| !c.now).count() >= 8);
+        let cold = storefront_of(Vec::new(), Vec::new(), all.clone(), &[]);
+        assert!(cold.cold);
+        assert_eq!(cold.shelves.iter().map(|(t, pile)| (*t, pile.len())).collect::<Vec<_>>(), [(START_DIGGING, 10), ("Round the world", CRATES.len() - 10)]);
+        assert_eq!(cold.shelves[0].1.iter().map(|c| c.name).collect::<Vec<_>>(), STARTERS);
+        let mut names: Vec<&str> = cold.shelves.iter().flat_map(|(_, pile)| pile.iter().map(|c| c.name)).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), CRATES.len());
+        // One saved, one turned down (so in no pile): on no shelf.
+        let fewer: Vec<&'static Crate> = all.iter().copied().filter(|c| c.name != "City pop").collect();
+        let cold = storefront_of(Vec::new(), Vec::new(), fewer, &["Afrobeat".to_owned()]);
+        assert_eq!(cold.shelves[0].1.len(), 8);
+        assert!(!cold.shelves.iter().any(|(_, pile)| pile.iter().any(|c| c.name == "Afrobeat" || c.name == "City pop")));
+        // A lane: the shelves as ever.
+        let (lane, rest): (Vec<&'static Crate>, Vec<&'static Crate>) = all.iter().copied().partition(|c| c.family == 1);
+        let (door, rest): (Vec<&'static Crate>, Vec<&'static Crate>) = rest.into_iter().partition(|c| c.family == 0);
+        let warm = storefront_of(lane, door, rest, &[]);
+        assert!(!warm.cold);
+        assert_eq!(warm.shelves.iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["In your lane", "Next door to what you play", "Somewhere else entirely"]);
+        assert_eq!(warm.shelves.iter().map(|(_, pile)| pile.len()).sum::<usize>(), CRATES.len());
+    }
+
+    /// One song put up by two channels is dug up once: the same artist and title
+    /// boiled down (`song_key`), whoever uploaded it.
+    #[test]
+    fn a_song_put_up_twice_is_dug_up_once() {
+        let run = new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let up = |id: &str, name: &str, by: &str| (Track { uri: format!("youtube:{id}"), name: name.into(), artists: by.into(), duration_ms: 200_000, ..Default::default() }, 9_000u64);
+            let found = vec![up("TwiceUp0001", "Orchestre Deux - Soleil 840", "Label Channel"), up("TwiceUp0002", "Orchestre Deux - Soleil 840 (Official Audio)", "Some Fan"), up("TwiceUp0003", "Orchestre Deux - Lune 840", "Another Fan"), up("TwiceUp0004", "Sans Tiret 840", "Uploader Four"), up("TwiceUp0005", "Sans Tiret 840", "Uploader Five")];
+            let keys: Vec<String> = found.iter().map(|(t, _)| song_key(t)).collect();
+            assert_eq!(keys[0], keys[1], "the fixture's two uploads are one song");
+            let ranked = ranked_at(found, 0.6, 0);
+            let ids: Vec<&str> = ranked.iter().map(|t| t.uri.trim_start_matches("youtube:")).collect();
+            assert!(ids.contains(&"TwiceUp0001") && !ids.contains(&"TwiceUp0002"), "{ids:?}");
+            assert!(ids.contains(&"TwiceUp0003"), "another song of theirs stays: {ids:?}");
+            // Two uploads with the same bare title by different channels are two songs
+            // as far as anyone can tell (their artists differ): both stay.
+            assert_eq!(keys[3] == keys[4], !(ids.contains(&"TwiceUp0004") && ids.contains(&"TwiceUp0005")), "{ids:?} {keys:?}");
+        });
+    }
+
     /// Every crate and scene has a name of its own: a crate is found by its name
     /// (`by_name`), so a scene named as an old crate opened that crate instead.
     #[test]
@@ -3532,7 +3834,17 @@ pub(crate) mod counts {
         names.sort();
         let twice: Vec<&&str> = names.windows(2).filter(|w| w[0] == w[1]).map(|w| &w[0]).collect();
         assert!(twice.is_empty(), "{twice:?}");
-        assert!(by_name("Amapiano").is_some_and(|c| c.now) && by_name("Deep amapiano").is_some_and(|c| !c.now));
+        // Two scenes were there twice, as an old crate and as a scene of today asking
+        // YouTube for the same records: each is one now, and found by the name it had.
+        for (was, is) in RENAMED {
+            assert!(!names.contains(&was) && names.contains(&is), "{was} -> {is}");
+            assert_eq!(by_name(was).map(|c| c.name), Some(is));
+        }
+        assert!(by_name("Amapiano").is_some_and(|c| c.now) && by_name("Desert blues").is_some_and(|c| c.now && c.query.contains("tishoumaren")));
+        let mut asks: Vec<&str> = CRATES.iter().map(|c| c.query).collect();
+        asks.sort();
+        let twice: Vec<&&str> = asks.windows(2).filter(|w| w[0] == w[1]).map(|w| &w[0]).collect();
+        assert!(twice.is_empty(), "asked for twice: {twice:?}");
     }
 
     /// A playlist with a cover of its own whose browse fails (its first video unknown)
@@ -3582,30 +3894,35 @@ pub(crate) mod counts {
     }
 
     /// Home on a returning listener's profile, with history: working out their taste
-    /// asks one playlist search per artist heard (three here), browses none of them
-    /// (only the lists' names are read), and once a day. Made while Home isn't being
-    /// opened or shown, choosing its crates asks nothing, even with yesterday's taste.
+    /// asks nobody anything (it asked YouTube one playlist search per artist heard, once
+    /// a day; it is told from the profile alone now, see `listened`), so choosing Home's
+    /// crates asks nothing either, shown or not, and whatever day the taste kept is of.
     #[test]
     fn a_returning_listener_s_home_asks_for_their_taste_once_a_day_and_only_when_shown() {
         with_fixtures(|| {
             let run = new_run();
             returning(run, 0);
-            let (taste, weights) = counted(run, "home", || taste_with(true));
+            let (asked, weights) = counted(run, "home", taste);
             let (fresh, _) = counted(run, "home", home_opens);
             let (again, _) = counted(run, "home", home_opens);
-            println!("taste {taste:?} {weights:?}\nfresh {} {fresh:?}\nagain {again:?}", total(&fresh));
-            assert!(total(&taste) <= 3 && !taste.iter().any(|(k, _)| k.ends_with(".browse")), "{taste:?}");
+            println!("taste {asked:?} {weights:?}\nfresh {} {fresh:?}\nagain {again:?}", total(&fresh));
+            assert_eq!(total(&asked), 0, "{asked:?}");
             let [scene, a_crate] = rows_ask_at_most(run);
             assert!(total(&fresh) <= HOME_ASKS_FIRST + scene + a_crate, "{fresh:?}");
             assert_eq!(total(&again), 0, "{again:?}");
-            // Yesterday's taste, Home made in the background: nothing asked to choose
-            // its crates. Opened: it is worked out again, once.
+            // Yesterday's taste kept: nothing asked to choose Home's crates, made in the
+            // background or opened; and with nothing in the profile saying a kind of
+            // music (three artists no genre is kept of), what was kept stands.
             let stale = new_run();
             returning(stale, 1);
-            let (quiet, _) = counted(stale, "home", || (home_cards_now(true, false), home_cards_now(false, false), home_crates(true, false)));
+            let (quiet, _) = counted(stale, "home", || (home_cards_now(true), home_cards_now(false), home_crates(true)));
             assert_eq!(total(&quiet), 0, "{quiet:?}");
-            let (shown, _) = counted(stale, "home", || (home_cards_now(true, true), home_cards_now(false, true)));
-            assert!(total(&shown) > 0 && total(&shown) <= 3, "{shown:?}");
+            let (shown, kept) = counted(stale, "home", || {
+                (home_cards_now(true), home_cards_now(false));
+                taste()
+            });
+            assert_eq!(total(&shown), 0, "{shown:?}");
+            assert_eq!(kept, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         });
     }
 
@@ -3625,7 +3942,7 @@ pub(crate) mod counts {
             // Home's shelves start from songs heard: the profile's own plays.
             let seeds: Vec<Track> = ["Burna Boy", "Tems", "Rema"].iter().flat_map(|a| (0..2).map(move |n| Track { uri: format!("youtube:{}", video(a, n)), name: format!("{a} song {n}"), artists: a.to_string(), ..Default::default() })).collect();
             counted(run, "home", || {
-                taste_with(true);
+                taste();
                 home_opens();
                 crate::youtube::home_shelves(&seeds);
             });

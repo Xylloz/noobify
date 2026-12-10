@@ -4630,6 +4630,11 @@ impl App {
                             "place" => ("Crates by place", "Every crate, by part of the world"),
                             _ => ("Your crates", "Picked from what you play here, then further and further out"),
                         };
+                        // (Your crates, with nothing played here to pick them by yet: a
+                        // storefront to start from, which says so. See `dig::storefront`.)
+                        let liked = dig::liked_crates();
+                        let front = (!matches!(&url[7..], "now" | "sound" | "place")).then(|| dig::storefront(&liked));
+                        let sub = if front.as_ref().is_some_and(|f| f.cold) { dig::START_SUB } else { sub };
                         send(Msg::Page(id, Page { label: "crates", title: title.into(), sub: sub.into(), ..Default::default() }));
                         match &url[7..] {
                             view @ ("sound" | "now") => {
@@ -4649,17 +4654,12 @@ impl App {
                             _ => {
                                 // The crates the listener saved first, each once, then the
                                 // rest without them.
-                                let liked = dig::liked_crates();
                                 let saved: Vec<Card> = liked.iter().filter_map(|n| all.iter().find(|c| c.name == *n).cloned()).collect();
                                 if !saved.is_empty() {
                                     send(Msg::Section(id, grid(SAVED_CRATES, saved)));
                                 }
-                                let (lane, door, rest) = dig::piles();
-                                for (title, pile) in [("In your lane", lane), ("Next door to what you play", door), ("Somewhere else entirely", rest)] {
-                                    let pile: Vec<&'static dig::Crate> = pile.into_iter().filter(|c| !liked.iter().any(|n| n == c.name)).collect();
-                                    if !pile.is_empty() {
-                                        send(Msg::Section(id, grid(title, cards(pile))));
-                                    }
+                                for (title, pile) in front.map(|f| f.shelves).unwrap_or_default() {
+                                    send(Msg::Section(id, grid(title, cards(pile))));
                                 }
                             }
                         }
@@ -4876,7 +4876,7 @@ impl App {
                             if kept.fresh() && kept.last().is_some_and(|found| found.is_some()) {
                                 return kept.last().and_then(|found| home_row_section(row, &found));
                             }
-                            let first = dig::home_crates(row == HOME_ROW_SCENE, may_ask(true)).first().map(|cr| dig::home_row_title(cr)).unwrap_or_default();
+                            let first = dig::home_crates(row == HOME_ROW_SCENE).first().map(|cr| dig::home_row_title(cr)).unwrap_or_default();
                             let before = kept.last().and_then(|found| home_row_section(row, &found)).or_else(|| {
                                 let prefix = if row == HOME_ROW_SCENE { "Right now: " } else { "From the crates: " };
                                 last_home.as_ref()?.sections.iter().find(|s| s.row == row || (s.row == 0 && s.title.starts_with(prefix))).cloned()
@@ -4884,14 +4884,14 @@ impl App {
                             let title = before.as_ref().map_or(first, |b| b.title.clone());
                             Some(Section { row, waiting: true, title, ..before.unwrap_or_else(|| shelf("", Kind::YtVideo, Vec::new())) })
                         };
-                        let scenes = dig::home_cards_now(true, may_ask(true));
+                        let scenes = dig::home_cards_now(true);
                         if !scenes.is_empty() {
                             send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, scenes)));
                         }
                         if let Some(s) = row(HOME_ROW_SCENE) {
                             send(Msg::Section(id, s));
                         }
-                        send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, dig::home_cards_now(false, may_ask(true)))));
+                        send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, dig::home_cards_now(false))));
                         if let Some(s) = row(HOME_ROW_CRATE) {
                             send(Msg::Section(id, s));
                         }
