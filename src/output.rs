@@ -950,7 +950,7 @@ impl Decks {
     fn hurry(&mut self, frames: u64) {
         let frames = frames.max(1);
         let short = |pos: &mut u64, total: &mut u64| {
-            if *total - *pos > frames {
+            if total.saturating_sub(*pos) > frames {
                 let t = *pos as f64 / (*total).max(1) as f64;
                 *pos = (t * frames as f64 / (1.0 - t)).round() as u64;
                 *total = *pos + frames;
@@ -3358,6 +3358,12 @@ mod tests {
             assert!(step < 0.02, "{mode:?} {glide:?}: stepped by {step}");
             let alone = decks.frame(&mut pa, &mut pb).0;
             assert!((alone - 0.5).abs() < 1e-3, "{mode:?} {glide:?}: the next song at {alone}");
+            // (One whose place is past its length, which nothing leaves it at: left as it
+            // is too, not taken for one with frames beyond counting left.)
+            let mut odd = Decks::new();
+            odd.primary_fade = Some((10, 5, FadeCurve::default()));
+            odd.hurry(rate as u64 / 10);
+            assert_eq!(odd.primary_fade.map(|(pos, total, _)| (pos, total)), Some((10, 5)));
             // (One nearly over already is left as it is.)
             let mut decks = Decks::new();
             decks.claim(1, None);
