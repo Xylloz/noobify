@@ -445,8 +445,18 @@ pub(crate) fn list_covers_answered(query: &str, answer: Value) {
 }
 
 fn list_covers_of(v: &Value) -> Vec<(String, String)> {
-    list(v).filter(|l| l["picture_type"].as_str() == Some("cover")).filter_map(|l| Some((l["title"].as_str()?.to_owned(), l["picture_medium"].as_str().filter(|p| !p.is_empty())?.to_owned()))).collect()
+    list(v).filter(|l| l["picture_type"].as_str() == Some("cover")).filter_map(|l| Some((l["title"].as_str()?.to_owned(), l["picture_medium"].as_str().filter(|p| is_cover(p))?.to_owned()))).collect()
 }
+
+/// Whether a picture's address is a cover to show: an https one, and not the grey
+/// square the catalogue gives for a record with no cover (no name where the picture's
+/// would be, or the name of nothing: the MD5 of no bytes).
+fn is_cover(picture: &str) -> bool {
+    picture.starts_with("https://") && !picture.contains("/images/cover//") && !picture.contains(NO_COVER)
+}
+
+/// What the catalogue names the picture of a record that has none: the MD5 of nothing.
+const NO_COVER: &str = "d41d8cd98f00b204e9800998ecf8427e";
 
 /// The catalogue's songs for a search, as it gives them (one request).
 pub fn songs_found(query: &str) -> Vec<Track> {
@@ -686,6 +696,12 @@ mod tests {
         ]});
         assert_eq!(super::list_covers_of(&v), [("Zamrock".to_owned(), "https://covers.test/a.jpg".to_owned()), ("Welcome to Zamrock".to_owned(), "https://covers.test/b.jpg".to_owned())]);
         assert!(super::list_covers_of(&serde_json::Value::Null).is_empty() && super::list_covers_of(&serde_json::json!({"error": {"code": 4}})).is_empty());
+        // Only an https address, and never the square the catalogue shows for no cover.
+        let odd = |picture: &str| serde_json::json!({"data": [{"title": "Zamrock", "picture_medium": picture, "picture_type": "cover"}]});
+        for none in ["http://covers.test/a.jpg", "file:///C:/covers/a.jpg", "//covers.test/a.jpg", "covers.test/a.jpg", "https://cdn.test/images/cover//250x250-000000-80-0-0.jpg", "https://cdn.test/images/cover/d41d8cd98f00b204e9800998ecf8427e/250x250-000000-80-0-0.jpg"] {
+            assert!(super::list_covers_of(&odd(none)).is_empty(), "{none}");
+        }
+        assert_eq!(super::list_covers_of(&odd("https://cdn.test/images/cover/5cbfd346a1354b8e5471459eaaa6a48e/250x250-000000-80-0-0.jpg")).len(), 1);
         // One request, of the catalogue's search for playlists.
         assert_eq!(super::list_covers_path("Boom bap"), "search/playlist?q=Boom%20bap&limit=25");
     }
