@@ -1667,7 +1667,10 @@ pub fn crate_rows(cr: &Crate, alive: Alive, each: &mut dyn FnMut(&'static str, c
     if !alive() {
         return;
     }
-    let mut o = opened(cr).unwrap_or_else(|| Opening { cut: cut(cr.name), made: crate::now_secs(), left: CHECKS_A_CRATE, ..Default::default() });
+    // (An opening kept longer than `CRATE_KEPT` is no longer shown: when the crate dug
+    // anew found no songs, none took its place, and its rows were still the old ones.)
+    let now = crate::now_secs();
+    let mut o = opened(cr).filter(|o| opening_fresh(o.made, now)).unwrap_or_else(|| Opening { cut: cut(cr.name), made: now, left: CHECKS_A_CRATE, ..Default::default() });
     if !o.rows_made {
         let purse = Purse::of(o.left);
         let listed = crate::limits::part("lists", || crate::youtube::playlists_listed(cr.query));
@@ -3750,6 +3753,38 @@ pub(crate) mod counts {
             // How long it is kept.
             assert_eq!(CRATE_KEPT, 900);
             assert!(opening_fresh(1_000, 1_000) && opening_fresh(1_000, 1_899) && !opening_fresh(1_000, 1_900));
+        });
+    }
+
+    /// A crate's rows are those of an opening still fresh. One kept longer than a quarter
+    /// of an hour, which stays when the crate dug anew found no songs to take its place,
+    /// no longer has its rows shown: they are asked for anew.
+    #[test]
+    fn a_crate_s_rows_are_not_those_of_an_opening_gone_stale() {
+        with_fixtures(|| {
+            let cr = Crate { name: "Stale Rows 840", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "stale rows 840 crate", now: false };
+            let stale = |name: &str| Card { id: format!("stale-{name}"), name: name.to_owned(), sub: String::new(), art: None, date: String::new(), by: Vec::new(), added: 0, explicit: false };
+            let kept = |made: u64| Opening { cut: 0, made, left: 0, rows_made: true, lists: vec![stale("old list")], sets: vec![stale("old set")], ..Default::default() };
+            let rows_of = || {
+                let mut ids: Vec<String> = Vec::new();
+                crate_rows(&cr, &|| true, &mut |_, _, cards| ids.extend(cards.into_iter().map(|c| c.id)));
+                ids
+            };
+            let now = crate::now_secs();
+            // Still fresh: as it was found, nothing asked.
+            let (asked, ids) = counted(new_run(), "crates", || {
+                keep_opening(&cr, kept(now - CRATE_KEPT + 60));
+                rows_of()
+            });
+            assert_eq!((total(&asked), ids), (0, vec!["stale-old list".to_owned(), "stale-old set".to_owned()]), "{asked:?}");
+            // Gone stale: asked for anew, none of the old ones shown, and kept as of now.
+            let (asked, (ids, made)) = counted(new_run(), "crates", || {
+                keep_opening(&cr, kept(now - CRATE_KEPT - 1));
+                (rows_of(), opened(&cr).map(|o| o.made))
+            });
+            assert!(total(&asked) > 0, "{asked:?}");
+            assert!(!ids.iter().any(|id| id.starts_with("stale-")), "{ids:?}");
+            assert!(made.is_some_and(|made| made >= now), "{made:?}");
         });
     }
 
