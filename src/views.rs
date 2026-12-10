@@ -146,6 +146,8 @@ struct RowInfo<'a> {
     /// The list's songs can be dragged to a new place in it (see `reorders`): the row
     /// being dragged, while one is.
     drag: Option<&'a std::cell::Cell<Option<usize>>>,
+    /// An album's own page: no Album column (every row would name the page's album).
+    one_album: bool,
 }
 
 /// Whether a list's songs can be dragged into a new order: a playlist made here,
@@ -2730,7 +2732,9 @@ impl App {
                 let dated = matches!(self.nav, Some(Nav::Liked | Nav::Playlist(_)));
                 let picked = self.picks_page();
                 let kept = self.nav.as_ref().and_then(crate::page_key).is_some_and(|k| config::load().kept_pages.contains(&k));
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag) };
+                // (An album's page, Spotify's or the catalogue's: its songs are all its own.)
+                let one_album = matches!(self.nav, Some(Nav::Album(_))) || self.page.label == "album";
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept, drag: reorder.then_some(&drag), one_album };
                 // A playlist played as a mix shows its seams (see `transitions`).
                 let mut mix = mix_on.as_ref().map(|(list, m)| MixRows::new(ui, list, m, &self.page.tracks, rows, self.player.as_ref()));
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act, mix.as_mut());
@@ -11432,6 +11436,14 @@ fn track_columns(width: f32, dated: bool) -> (bool, f32, [f32; 8]) {
     (with_album, date_w, [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 154.0, width - 90.0, width - 30.0, width])
 }
 
+/// `track_columns` for a list that has no album column at any width (an album's own
+/// page, where each row named the album in the page's title again): its room is the
+/// titles', as in a narrow table.
+fn without_album((_, date_w, mut cols): (bool, f32, [f32; 8])) -> (bool, f32, [f32; 8]) {
+    cols[2] = cols[3];
+    (false, date_w, cols)
+}
+
 /// The least room an album's name keeps in its column beside the tag that says where
 /// the song is from, and the tag's width as its dot alone.
 const ALBUM_MIN: f32 = 96.0;
@@ -11447,6 +11459,30 @@ fn source_tag_w(column: f32, full: f32) -> f32 {
 #[cfg(test)]
 mod album_column_tests {
     use super::*;
+
+    /// An album's own page has no Album column, however wide: the titles have its
+    /// room, and every other column is where it was.
+    #[test]
+    fn an_albums_own_page_has_no_album_column() {
+        for width in [500.0, 540.0, 760.0, 1000.0, 1400.0] {
+            for dated in [false, true] {
+                let (_, date_w, cols) = track_columns(width, dated);
+                let (with_album, date_w_now, now) = without_album(track_columns(width, dated));
+                assert!(!with_album, "{width}");
+                assert_eq!(date_w_now, date_w);
+                // The title's column runs to where the date's (or the heart's) starts.
+                assert_eq!(now[2], cols[3], "{width}");
+                assert_eq!((now[..2].to_vec(), now[3..].to_vec()), (cols[..2].to_vec(), cols[3..].to_vec()), "{width}");
+                // (As a narrow table already was.)
+                if width < 540.0 {
+                    assert_eq!(now, cols);
+                }
+            }
+        }
+        let src = include_str!("views.rs");
+        let code = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(code.contains("let one_album = matches!(self.nav, Some(Nav::Album(_))) || self.page.label == \"album\";"));
+    }
 
     /// The album cell in a table `width` wide, as `track_rows` cuts it from its column.
     fn album_cell(width: f32, dated: bool) -> Option<f32> {
@@ -12489,7 +12525,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     // duration, and the ⋯ of everything else.
     // A narrow table gives the album column's room to the titles, and before that
     // the date's (a playlist's) to both.
-    let (with_album, date_w, cols) = track_columns(width, info.dated);
+    let (with_album, date_w, cols) = if info.one_album { without_album(track_columns(width, info.dated)) } else { track_columns(width, info.dated) };
     // Songs from more than one place each say where they are from.
     let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_name(t) != source_name(first)));
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
@@ -14326,7 +14362,7 @@ mod playlist_header_tests {
             let (mut moved, mut picked_up) = (None, false);
             for events in frames {
                 let liked = |_: &str| false;
-                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held) };
+                let info = RowInfo { liked: &liked, playlist_id: Some("own:1700000000000"), view: own, dated: true, picked: false, playlists: &[], kept: false, drag: reorder.then_some(&held), one_album: false };
                 let mut act = None;
                 let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))), ..Default::default() }, |ui| {
                     track_rows(ui, &tracks, &shown, None, false, false, &info, &mut act, None);
