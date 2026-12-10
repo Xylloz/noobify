@@ -1796,6 +1796,8 @@ pub fn crate_more(cr: &Crate, alive: Alive) -> More {
     if !alive() {
         return More::default();
     }
+    // (Its fourth cover may have come only now: its card has its collage at once.)
+    note_collage(cr, &o.songs);
     keep_opening(cr, o);
     more
 }
@@ -3785,6 +3787,27 @@ pub(crate) mod counts {
             assert!(total(&asked) > 0, "{asked:?}");
             assert!(!ids.iter().any(|id| id.starts_with("stale-")), "{ids:?}");
             assert!(made.is_some_and(|made| made >= now), "{made:?}");
+        });
+    }
+
+    /// A crate that comes by its fourth cover only when looked further into ("Check
+    /// more") has its collage from then on, not only when it is next opened.
+    #[test]
+    fn a_crate_looked_further_into_leaves_its_collage_at_once() {
+        with_fixtures(|| {
+            let cr = Crate { name: "More Collage 840", place: "Nowhere, 1970s", region: 0, family: 0, eras: E70, query: "more collage 840 crate", now: false };
+            let song = |uri: String, art: &str| Track { uri, art: Some(art.to_owned()), ..Default::default() };
+            let songs: Vec<Track> = (0..3).map(|n| song(format!("youtube:MoreCollag{n:02}"), &format!("shown-{n}"))).collect();
+            let waiting: Vec<Track> = (0..12).map(|n| song(format!("youtube:{}", video("more collage 840 waiting", n)), &format!("waited-{n}"))).collect();
+            let (_, (before, more, after)) = counted(new_run(), "crates", || {
+                keep_opening(&cr, Opening { cut: 0, made: crate::now_secs(), left: 0, songs: songs.clone(), waiting, rows_made: true, ..Default::default() });
+                assert!(!note_collage(&cr, &songs), "three covers make no collage");
+                (collage(cr.name), crate_more(&cr, &|| true), collage(cr.name))
+            });
+            assert_eq!(before, None);
+            assert!(!more.songs.is_empty(), "the fixtures file some of what waited as music");
+            let covers: Vec<String> = songs.iter().chain(&more.songs).filter_map(|t| t.art.clone()).take(COLLAGE).collect();
+            assert_eq!(after.map(Vec::from), Some(covers));
         });
     }
 
