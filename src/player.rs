@@ -1103,6 +1103,18 @@ impl State {
         false
     }
 
+    /// Several songs right after the one playing, in their order, each the listener's
+    /// own and played once (see `PlayerHandle::enqueue`).
+    fn insert_all_next(&mut self, tracks: Vec<Track>) {
+        // Last first: each goes in right after the song playing, so they end in order.
+        for t in tracks.into_iter().rev() {
+            let uri = t.uri.clone();
+            self.once.insert(uri.clone());
+            self.insert_next(t);
+            self.mine.insert(uri);
+        }
+    }
+
     fn insert_next(&mut self, track: Track) -> bool {
         self.unsuggest(&track.uri);
         let Some(i) = self.index else { return self.append(vec![track]) };
@@ -2240,6 +2252,26 @@ impl PlayerHandle {
             return;
         }
         self.queue_all_mine(tracks);
+    }
+
+    /// Puts several songs right after the one playing, in their order and as the
+    /// listener's own (a whole album's Play next). With nothing playing they are the
+    /// queue, as `enqueue_all` makes them. In a party, asked as any Play next is.
+    pub fn enqueue_all_next(&self, mut tracks: Vec<Track>) {
+        crate::jump::tag(&mut tracks, None);
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if tracks.is_empty() || crate::along::ask(crate::along::Ask::Queue(tracks.clone(), true)) {
+            return;
+        }
+        let mut s = self.state.locked();
+        if s.index.is_none() {
+            drop(s);
+            return self.queue_all_mine(tracks);
+        }
+        s.drop_auto();
+        s.insert_all_next(tracks);
+        drop(s);
+        self.next_changed();
     }
 
     /// Adds the rest of a list that is playing to the end of the queue (songs that
@@ -6971,6 +7003,31 @@ mod tests {
         let mut all = s.order.clone();
         all.sort_unstable();
         assert_eq!(all, (0..20).collect::<Vec<_>>());
+    }
+
+    /// A whole album's Play next: its songs come next in their own order, shuffled or
+    /// not, ahead of what was coming, each the listener's own and played once.
+    #[test]
+    fn a_whole_list_played_next_comes_next_in_its_order() {
+        for shuffled in [false, true] {
+            let mut s = state(10);
+            s.set_shuffle(shuffled);
+            skip(&mut s);
+            let was: Vec<String> = s.coming(3).iter().map(|t| t.uri.clone()).collect();
+            let album: Vec<Track> = ["a1", "a2", "a3"].iter().map(|u| Track { uri: (*u).into(), ..Default::default() }).collect();
+            s.insert_all_next(album);
+            let now: Vec<String> = s.coming(6).iter().map(|t| t.uri.clone()).collect();
+            assert_eq!(now[..3], ["a1", "a2", "a3"], "shuffled {shuffled}");
+            assert_eq!(now[3..], was[..], "shuffled {shuffled}");
+            for uri in ["a1", "a2", "a3"] {
+                assert!(s.mine.contains(uri) && s.once.contains(uri));
+            }
+        }
+        let src = include_str!("player.rs");
+        let at = src.find("    pub fn enqueue_all_next(").unwrap();
+        let body = &src[at..at + src[at..].find("\n    }\n").unwrap()];
+        // Asked of a party as any Play next is, and with nothing playing they are the queue.
+        assert!(body.contains("crate::along::ask(crate::along::Ask::Queue(tracks.clone(), true))") && body.contains("return self.queue_all_mine(tracks);") && body.contains("s.insert_all_next(tracks);"));
     }
 
     #[test]

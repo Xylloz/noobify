@@ -534,6 +534,9 @@ enum Msg {
     Toast(String),
     /// Songs fetched for a cover's play button: play them, from the first.
     PlayAll(Vec<Track>),
+    /// Songs fetched for a card's Add to queue or Play next (`true`): queue them all,
+    /// said by the name of what they are the songs of.
+    QueueAll(Vec<Track>, bool, String),
     /// Open this page: something the listener asked for, looked up in the background,
     /// has been found. With the visit it was asked in: opened (the page it was asked
     /// on kept for the back button) only if the listener has gone nowhere since.
@@ -6264,6 +6267,34 @@ impl App {
         });
     }
 
+    /// Puts every song of what a card stands for (an album, a playlist, a crate) in
+    /// the queue without opening it: at its end, or right after the song playing
+    /// (`next`). Its songs are fetched as its play button fetches them.
+    fn queue_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card, next: bool) {
+        let session_player = self.player.clone();
+        let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), self.api.clone());
+        crate::pool::spawn(move || {
+            let found = card_songs(kind, &c, session_player.as_ref(), api.as_ref());
+            let _ = tx.send(queue_card_msg(&c, found, next));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Queues all of `tracks`, the songs of `name` (see `queue_card`; a page's own
+    /// are at hand), and says so as a song queued is said (see `views::queued_words`).
+    fn queue_songs(&mut self, tracks: Vec<Track>, next: bool, name: &str) {
+        let Some(pl) = &self.player else { return };
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if tracks.is_empty() {
+            self.toast = Some((Instant::now(), format!("Nothing to queue in {name}")));
+            return;
+        }
+        if let Some(how) = views::queued_words(next, along::capability().plays_next(), along::room_to_add()) {
+            self.toast = Some((Instant::now(), queued_all_words(how, name, tracks.len())));
+        }
+        if next { pl.enqueue_all_next(tracks) } else { pl.enqueue_all(tracks) }
+    }
+
     /// Saves a song as a file. The audio starts downloading at once; meanwhile the
     /// system's Save window asks for the file's name and place (starting in the folder
     /// used last), and closing that window calls the whole thing off. Once saved, the
@@ -7141,6 +7172,7 @@ impl App {
                         pl.play_tracks(tracks, 0);
                     }
                 }
+                Msg::QueueAll(tracks, next, name) => self.queue_songs(tracks, next, &name),
                 Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
                 Msg::Hero(id, hero) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).hero = Some(hero),
                 Msg::Kept(id, page) if id == current && self.loading => self.show_kept(ctx, page),
@@ -7842,6 +7874,21 @@ fn play_card_msg(c: &Card, found: Result<Vec<Track>, String>, from: Option<jump:
         Ok(_) => Msg::Toast(format!("Nothing to play in {}", c.name)),
         Err(e) => Msg::Toast(e),
     }
+}
+
+/// Outcome message for `App::queue_card`: the songs to queue, or why there are none.
+fn queue_card_msg(c: &Card, found: Result<Vec<Track>, String>, next: bool) -> Msg {
+    match found {
+        Ok(tracks) if !tracks.is_empty() => Msg::QueueAll(tracks, next, c.name.clone()),
+        Ok(_) => Msg::Toast(format!("Nothing to queue in {}", c.name)),
+        Err(e) => Msg::Toast(e),
+    }
+}
+
+/// What the toast says of a whole list queued: how (see `views::queued_words`), what,
+/// and how many songs that is.
+fn queued_all_words(how: &str, name: &str, songs: usize) -> String {
+    format!("{how} \u{b7} {name} \u{b7} {songs} {}", if songs == 1 { "song" } else { "songs" })
 }
 
 /// Outcome message for `App::find_album`: opens the found album page on success (from
@@ -8635,6 +8682,14 @@ mod soundcloud_late_tests {
         assert!(matches!(super::play_card_msg(&card, Ok(vec![song.clone()]), None), Msg::PlayAll(ts) if ts.len() == 1));
         assert!(matches!(super::play_card_msg(&card, Ok(vec![]), None), Msg::Toast(s) if s == "Nothing to play in Ye Leaks"));
         assert!(matches!(super::play_card_msg(&card, Err("offline".into()), None), Msg::Toast(s) if s == "offline"));
+
+        // queue_card_msg: the same for a card's Add to queue and Play next.
+        assert!(matches!(super::queue_card_msg(&card, Ok(vec![song.clone(), song.clone()]), true), Msg::QueueAll(ts, true, name) if ts.len() == 2 && name == "Ye Leaks"));
+        assert!(matches!(super::queue_card_msg(&card, Ok(vec![song.clone()]), false), Msg::QueueAll(_, false, _)));
+        assert!(matches!(super::queue_card_msg(&card, Ok(vec![]), false), Msg::Toast(s) if s == "Nothing to queue in Ye Leaks"));
+        assert!(matches!(super::queue_card_msg(&card, Err("offline".into()), true), Msg::Toast(s) if s == "offline"));
+        assert_eq!(super::queued_all_words("Playing next", "Ye Leaks", 12), "Playing next \u{b7} Ye Leaks \u{b7} 12 songs");
+        assert_eq!(super::queued_all_words("Added to queue", "Ye Leaks", 1), "Added to queue \u{b7} Ye Leaks \u{b7} 1 song");
 
         // find_album_msg: success sends Open(visit, Nav::Album) (no toast); miss sends genuine not-found toast.
         assert!(matches!(super::find_album_msg(&song, Some(song.clone()), 5), Msg::Open(5, super::Nav::Album(id)) if id == "alb-42"));

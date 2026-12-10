@@ -10,6 +10,10 @@ use eframe::egui::{self, AtomExt, RichText, Ui, vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CardAction {
+    /// Every song of the list or album, at the end of the queue.
+    AddToQueue,
+    /// The same, right after the song playing.
+    PlayNext,
     /// Songs like the list's (or the artist's), none of a list's own.
     Radio(RadioOf),
     Rename,
@@ -50,6 +54,8 @@ impl RadioOf {
 impl CardAction {
     pub fn icon(self) -> &'static str {
         match self {
+            AddToQueue => crate::songs::SongAction::AddToQueue.icon(),
+            PlayNext => crate::songs::SongAction::PlayNext.icon(),
             Radio(_) => crate::songs::SongAction::Radio.icon(),
             Rename => "\u{f040}",
             ChangeCover => "\u{f03e}",
@@ -60,6 +66,9 @@ impl CardAction {
 
     pub fn label(self) -> &'static str {
         match self {
+            // (A song's own words: the whole of it is queued as a song is.)
+            AddToQueue => crate::songs::SongAction::AddToQueue.label(),
+            PlayNext => crate::songs::SongAction::PlayNext.label(),
             Radio(RadioOf::Playlist) => "Go to playlist radio",
             Radio(RadioOf::Album) => "Go to album radio",
             Radio(RadioOf::Artist) => "Go to artist radio",
@@ -82,6 +91,8 @@ impl CardAction {
             Delete => "Deletes this playlist and what was put in it.",
             RemoveFromLibrary => "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.",
             Unfollow => "Stops following them. They are followed in noobify only, so nothing changes anywhere else. You can follow them again from their page.",
+            AddToQueue => "Adds all of its songs to the end of the queue",
+            PlayNext => "Plays all of its songs after this one",
             Rename | ChangeCover => "",
         }
     }
@@ -102,10 +113,20 @@ pub struct Place {
     pub list: bool,
 }
 
-/// A card's menu, in its one order: its radio, then what makes it one's own (its
-/// name, its cover), then its place in the library.
+/// Whether a card of `kind` stands for a list of songs that can be queued whole: an
+/// album, a playlist, Liked Songs, a crate or a YouTube playlist. (Not an artist, who
+/// is not a list; not a radio, which goes on; not a video, which is a song and has a
+/// song's menu.)
+pub fn queues(kind: Kind) -> bool {
+    matches!(kind, Kind::Album | Kind::Playlist | Kind::Liked | Kind::YtList)
+}
+
+/// A card's menu, in its one order: the whole of it into the queue (as a song's menu
+/// begins), its radio, then what makes it one's own (its name, its cover), then its
+/// place in the library.
 pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
-    let mut out: Vec<CardAction> = RadioOf::of(kind).filter(|_| !place.bare).map(Radio).into_iter().collect();
+    let mut out: Vec<CardAction> = if queues(kind) && !place.bare { vec![AddToQueue, PlayNext] } else { Vec::new() };
+    out.extend(RadioOf::of(kind).filter(|_| !place.bare).map(Radio));
     if place.own || place.list {
         out.extend([Rename, ChangeCover]);
     }
@@ -180,25 +201,53 @@ mod tests {
     #[test]
     fn a_cards_menu_is_in_one_order_wherever_it_is() {
         // On Home, a search or an artist's page: its radio.
-        assert_eq!(menu(Kind::Album, &Place::default()), [Radio(RadioOf::Album)]);
-        assert_eq!(menu(Kind::Playlist, &Place::default()), [Radio(RadioOf::Playlist)]);
+        assert_eq!(menu(Kind::Album, &Place::default()), [AddToQueue, PlayNext, Radio(RadioOf::Album)]);
+        assert_eq!(menu(Kind::Playlist, &Place::default()), [AddToQueue, PlayNext, Radio(RadioOf::Playlist)]);
         assert_eq!(menu(Kind::Artist, &Place::default()), [Radio(RadioOf::Artist)]);
         // A crate, Liked Songs: a playlist's radio.
-        assert_eq!(menu(Kind::YtList, &Place::default()), [Radio(RadioOf::Playlist)]);
-        assert_eq!(menu(Kind::Liked, &Place { pinned: Some(false), ..Default::default() }), [Radio(RadioOf::Playlist), Pin]);
+        assert_eq!(menu(Kind::YtList, &Place::default()), [AddToQueue, PlayNext, Radio(RadioOf::Playlist)]);
+        assert_eq!(menu(Kind::Liked, &Place { pinned: Some(false), ..Default::default() }), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Pin]);
         // In the library: one made here, and one of Spotify's.
-        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: false }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
-        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false, list: false }), [Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
-        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false), bare: false, list: false }), [Radio(RadioOf::Playlist), Pin]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: false }), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false, list: false }), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
+        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false), bare: false, list: false }), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Pin]);
         // A list known to have nothing a radio could start from offers none.
         assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(false), bare: true, list: false }), [Rename, ChangeCover, Pin, Delete]);
         assert!(menu(Kind::Liked, &Place { bare: true, ..Default::default() }).is_empty());
         // A playlist of Spotify's in the library is renamed and given a cover here too,
         // as its page lets it be; it still only leaves the library.
-        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false, list: true }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Pin, RemoveFromLibrary]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false, list: true }), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Rename, ChangeCover, Pin, RemoveFromLibrary]);
         assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: true }), menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false, list: false }));
         // A video's card and a radio's own have no radio of their own.
         assert!(menu(Kind::YtVideo, &Place::default()).is_empty() && menu(Kind::Radio, &Place::default()).is_empty());
+    }
+
+    /// A list of songs is queued whole from its card and its page, by a song's own
+    /// two lines and before anything else, as a song's menu begins: an album, a
+    /// playlist, Liked Songs, a crate. Not an artist, a radio or a video; and not a
+    /// list known to hold nothing.
+    #[test]
+    fn a_list_s_card_queues_the_whole_of_it() {
+        use crate::songs::SongAction as S;
+        for kind in [Kind::Album, Kind::Playlist, Kind::Liked, Kind::YtList] {
+            assert!(queues(kind));
+            for place in [Place::default(), Place { own: true, pinned: Some(true), bare: false, list: true }] {
+                assert_eq!(menu(kind, &place)[..2], [AddToQueue, PlayNext]);
+                assert_eq!(page_menu(kind, &place, kind == Kind::Playlist)[..2], [AddToQueue, PlayNext]);
+                assert_eq!(menu_here(kind, &place, false)[..2], [AddToQueue, PlayNext]);
+            }
+            let bare = menu(kind, &Place { bare: true, pinned: Some(false), ..Default::default() });
+            assert!(!bare.contains(&AddToQueue) && !bare.contains(&PlayNext));
+        }
+        for kind in [Kind::Artist, Kind::Radio, Kind::YtVideo] {
+            assert!(!queues(kind));
+            let lines = menu(kind, &Place { pinned: Some(false), ..Default::default() });
+            assert!(!lines.contains(&AddToQueue) && !lines.contains(&PlayNext));
+        }
+        // In a song's words and with its icons, in a song's order.
+        assert_eq!((AddToQueue.label(), AddToQueue.icon()), (S::AddToQueue.label(), S::AddToQueue.icon()));
+        assert_eq!((PlayNext.label(), PlayNext.icon()), (S::PlayNext.label(), S::PlayNext.icon()));
+        assert!(!needs_net(AddToQueue) && !needs_net(PlayNext));
     }
 
     /// A list page's ⋯ menu is its row's in the library, line for line: a playlist's
@@ -211,14 +260,14 @@ mod tests {
             assert_eq!(page_menu(Kind::Playlist, &place, true), menu(Kind::Playlist, &place), "own {own} pinned {pinned}");
         }
         // Not listed to pin (opened by a link): renamed, covered and taken out all the same.
-        assert_eq!(page_menu(Kind::Playlist, &Place { own: true, pinned: None, bare: false, list: true }, true), [Radio(RadioOf::Playlist), Rename, ChangeCover, Delete]);
+        assert_eq!(page_menu(Kind::Playlist, &Place { own: true, pinned: None, bare: false, list: true }, true), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Rename, ChangeCover, Delete]);
         assert_eq!(page_menu(Kind::Playlist, &Place { own: false, pinned: None, bare: true, list: true }, true), [Rename, ChangeCover, RemoveFromLibrary]);
         // An album's and an artist's: their radio and their pin (Save and Follow are beside it).
         let lib = Place { own: false, pinned: Some(false), bare: false, list: false };
-        assert_eq!(page_menu(Kind::Album, &lib, false), [Radio(RadioOf::Album), Pin]);
+        assert_eq!(page_menu(Kind::Album, &lib, false), [AddToQueue, PlayNext, Radio(RadioOf::Album), Pin]);
         assert_eq!(page_menu(Kind::Artist, &Place { bare: true, pinned: Some(true), ..Default::default() }, false), [Unpin]);
-        assert_eq!(page_menu(Kind::Liked, &Place::default(), false), [Radio(RadioOf::Playlist)]);
-        assert_eq!(page_menu(Kind::YtList, &lib, false), [Radio(RadioOf::Playlist), Pin]);
+        assert_eq!(page_menu(Kind::Liked, &Place::default(), false), [AddToQueue, PlayNext, Radio(RadioOf::Playlist)]);
+        assert_eq!(page_menu(Kind::YtList, &lib, false), [AddToQueue, PlayNext, Radio(RadioOf::Playlist), Pin]);
         // No line of a page's menu is written out on the page.
         let views = include_str!("views.rs");
         for words in ["\"Rename playlist\").clicked()", "\"Pin in your library\"", "\"Unpin from your library\"", "\"Remove from your library\"", "ui.button(\"Change cover"] {
@@ -248,7 +297,7 @@ mod tests {
         for of in [RadioOf::Playlist, RadioOf::Album, RadioOf::Artist] {
             assert!(!enabled(Radio(of)), "{:?}", Radio(of));
         }
-        for a in [Rename, ChangeCover, Pin, Unpin, Delete, RemoveFromLibrary, Unfollow] {
+        for a in [AddToQueue, PlayNext, Rename, ChangeCover, Pin, Unpin, Delete, RemoveFromLibrary, Unfollow] {
             assert!(!needs_net(a) && enabled(a), "{a:?}");
         }
     }

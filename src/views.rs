@@ -56,6 +56,10 @@ enum Act {
     Export(Track, u8),
     /// Play what a card stands for straight away, without opening its page.
     PlayCard(Kind, Card),
+    /// Queue every song of what a card stands for: at the end, or (`true`) next.
+    QueueCard(Kind, Card, bool),
+    /// Queue these songs, the page's own, said by its name: at the end, or next.
+    QueueSongs(Vec<Track>, bool, String),
     /// Play these songs from the one at this place (a row of songs' tile).
     PlaySongs(Vec<Track>, usize),
     /// Show Home's "On repeat" over another stretch.
@@ -1613,6 +1617,8 @@ impl App {
         let mut open = None;
         let mut warm = None;
         let mut hide: Option<Card> = None;
+        // A list queued whole from its row's menu.
+        let mut queue: Option<(Kind, Card, bool)> = None;
         let mut again = false;
         // (The rail shows everything: its tabs are folded away with it.)
         let wanted = |kind: Kind| rail || self.lib_filter.is_none_or(|f| f == kind);
@@ -1666,8 +1672,10 @@ impl App {
                 let menu = crate::cards::menu(Kind::Liked, &crate::cards::Place { bare: crate::radio_bare(Kind::Liked, &liked_card(), demo, no_spotify), ..Default::default() });
                 if !menu.is_empty() {
                     crate::entity_menu::context(&liked, |ui| {
-                        if crate::cards::pick(ui, &menu).is_some() {
-                            open = crate::list_radio(Kind::Liked, &liked_card(), None).map(Nav::Radio);
+                        match crate::cards::pick(ui, &menu).and_then(|a| card_act(a, Kind::Liked, &liked_card())) {
+                            Some(Act::Open(nav)) => open = Some(nav),
+                            Some(Act::QueueCard(kind, c, next)) => queue = Some((kind, c, next)),
+                            _ => {}
                         }
                     });
                 }
@@ -1711,6 +1719,7 @@ impl App {
                     if let Some(a) = crate::cards::pick(ui, &crate::cards::menu_here(kind, &place, here_only)) {
                         match a {
                             Do::Radio(_) => open = crate::list_radio(kind, c, None).map(Nav::Radio),
+                            Do::AddToQueue | Do::PlayNext => queue = Some((kind, c.clone(), a == Do::PlayNext)),
                             Do::Rename => rename = Some(c.clone()),
                             Do::ChangeCover => recover = Some(c.id.clone()),
                             Do::Pin | Do::Unpin => pin = Some((key.clone(), !is_pinned)),
@@ -1779,6 +1788,9 @@ impl App {
         }
         if let Some((key, on)) = pin {
             crate::pinned::set(&key, on);
+        }
+        if let Some((kind, c, next)) = queue {
+            self.queue_card(&ctx, kind, c, next);
         }
         if let Some(c) = rename {
             self.dialog = Some(NameDialog { heading: "Rename playlist", text: c.name.clone(), rename: Some(c.id.clone()), with: Vec::new(), mix: None, just_opened: true });
@@ -2443,6 +2455,8 @@ impl App {
                                                         act = Some(Act::Open(Nav::Radio(card.clone())));
                                                     }
                                                 }
+                                                // (The page's own songs, as it has them.)
+                                                (Do::AddToQueue | Do::PlayNext, _, _) => act = Some(Act::QueueSongs(self.page.tracks.clone(), a == Do::PlayNext, self.page.title.clone())),
                                                 (Do::Rename, Some(id), _) => act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new(), mix: None, just_opened: true })),
                                                 (Do::ChangeCover, Some(id), _) => act = Some(Act::Edit(Edit::Cover(id.clone(), true))),
                                                 (Do::Pin | Do::Unpin, _, Some(pin)) => crate::pinned::set(pin, a == Do::Pin),
@@ -3048,8 +3062,8 @@ impl App {
                             continue;
                         }
                         crate::entity_menu::context(&resp, |ui| {
-                            if crate::cards::pick(ui, &radio).is_some() {
-                                act = crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
+                            if let Some(a) = crate::cards::pick(ui, &radio) {
+                                act = card_act(a, kind, c);
                             }
                             if let Some(name) = crate_name {
                                 if !radio.is_empty() {
@@ -3206,6 +3220,8 @@ impl App {
             Some(Act::Arrange(view)) => self.set_view(view),
             Some(Act::Pass(what)) => self.not_interested(&what),
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
+            Some(Act::QueueCard(kind, c, next)) => self.queue_card(&ctx, kind, c, next),
+            Some(Act::QueueSongs(songs, next, name)) => self.queue_songs(songs, next, &name),
             Some(Act::PlaySongs(songs, at)) => {
                 if let Some(pl) = &self.player {
                     pl.play_tracks(songs, at);
@@ -7679,6 +7695,19 @@ fn top_five(artist: Option<&str>, here: bool) -> bool {
     !here && artist.is_some_and(|id| !id.is_empty())
 }
 
+/// What a card's line does wherever the card is (Home, a search, an artist's page,
+/// the library): the whole of it into the queue, or its radio. None for the lines
+/// only the library's rows and a list's page have (a name, a cover, a pin), which
+/// each carries out its own way.
+fn card_act(a: crate::cards::CardAction, kind: Kind, c: &Card) -> Option<Act> {
+    use crate::cards::CardAction as Do;
+    match a {
+        Do::AddToQueue | Do::PlayNext => Some(Act::QueueCard(kind, c.clone(), a == Do::PlayNext)),
+        Do::Radio(_) => crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r))),
+        _ => None,
+    }
+}
+
 /// A radio's line under its name ("Songs like Burial") with what it is of a link to
 /// that page (see `crate::radio_seed`). None for any other page, or a line that does
 /// not name what the radio is of: said as it is.
@@ -9311,6 +9340,36 @@ fn the_bars_download_button_is_not_shown_for_a_local_file() {
     assert!(code[..button].ends_with("if actions < 2.0 || !exports_as_file(&t.uri) {\n                        return;\n                    }\n                    // And out of noobify altogether, as a file.\n                    "));
 }
 
+/// A card's Add to queue and Play next queue the whole of what it stands for, the
+/// same from every place a card is: Home and a page's shelves, a search, its top
+/// result, the library's rows, and a list's own page (whose songs are at hand).
+#[cfg(test)]
+#[test]
+fn a_card_s_queue_lines_queue_the_whole_of_it_wherever_it_is() {
+    use crate::cards::CardAction as Do;
+    let c = Card { id: "al1".into(), name: "Untrue".into(), ..Default::default() };
+    assert!(matches!(card_act(Do::AddToQueue, Kind::Album, &c), Some(Act::QueueCard(Kind::Album, card, false)) if card.id == "al1"));
+    assert!(matches!(card_act(Do::PlayNext, Kind::Playlist, &c), Some(Act::QueueCard(Kind::Playlist, _, true))));
+    assert!(matches!(card_act(Do::Radio(crate::cards::RadioOf::Album), Kind::Album, &c), Some(Act::Open(Nav::Radio(r))) if r.name == "Untrue Radio"));
+    assert!(card_act(Do::Pin, Kind::Album, &c).is_none() && card_act(Do::Rename, Kind::Playlist, &c).is_none());
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    // Shelves and grids, a search's shelves, its top result, Home's quick tiles.
+    // (Counted over the whole file, and once more for these words themselves.)
+    assert!(src.matches("act = card_act(a, ").count() >= 4);
+    // The library: Liked Songs and every row.
+    assert!(code.contains("match crate::cards::pick(ui, &menu).and_then(|a| card_act(a, Kind::Liked, &liked_card())) {"));
+    assert!(code.contains("Do::AddToQueue | Do::PlayNext => queue = Some((kind, c.clone(), a == Do::PlayNext)),"));
+    assert!(code.contains("self.queue_card(&ctx, kind, c, next);"));
+    // A list's page: its own songs.
+    assert!(code.contains("(Do::AddToQueue | Do::PlayNext, _, _) => act = Some(Act::QueueSongs(self.page.tracks.clone(), a == Do::PlayNext, self.page.title.clone())),"));
+    assert!(code.contains("Some(Act::QueueCard(kind, c, next)) => self.queue_card(&ctx, kind, c, next),") && code.contains("Some(Act::QueueSongs(songs, next, name)) => self.queue_songs(songs, next, &name),"));
+    // No card's menu is taken to be its radio alone any more.
+    for lines in ["radio", "menu"] {
+        assert!(!src.contains(&format!("crate::cards::pick(ui, &{lines}).is_some()")), "{lines}");
+    }
+}
+
 /// A radio's page says what it is of, and that is a link to it: the artist, the
 /// album, the list, a song's artist.
 #[cfg(test)]
@@ -10388,8 +10447,8 @@ impl crate::App {
                     crate::entity_menu::context(&resp, |ui| entity_menu(ui, &Site::on(Surface::Search), EntityRef::Card(*kind, c), liked, &self.playlists, &mut act));
                 } else if !radio.is_empty() {
                     crate::entity_menu::context(&resp, |ui| {
-                        if crate::cards::pick(ui, &radio).is_some() {
-                            act = crate::list_radio(*kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
+                        if let Some(a) = crate::cards::pick(ui, &radio) {
+                            act = card_act(a, *kind, c);
                         }
                     });
                 }
@@ -10537,8 +10596,8 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool, is_liked: &dy
         let radio = crate::cards::menu(h.kind, &crate::cards::Place { bare, ..Default::default() });
         if !radio.is_empty() {
             crate::entity_menu::context(&resp, |ui| {
-                if crate::cards::pick(ui, &radio).is_some() {
-                    act = crate::list_radio(h.kind, &h.card, None).map(|r| Act::Open(Nav::Radio(r)));
+                if let Some(a) = crate::cards::pick(ui, &radio) {
+                    act = card_act(a, h.kind, &h.card);
                 }
             });
         }
@@ -12370,7 +12429,7 @@ fn render_floating_toast(ctx: &egui::Context, anchor: egui::Pos2, max_w: f32, al
 /// nothing when it isn't added. In a listening party only its host steers (`steers`
 /// false) Play next is added at the end, as any song is (see `along::ask`), and each
 /// member adds only so many (`room`: how many more now, see `along::room_to_add`).
-fn queued_words(next: bool, steers: bool, room: Option<usize>) -> Option<&'static str> {
+pub(crate) fn queued_words(next: bool, steers: bool, room: Option<usize>) -> Option<&'static str> {
     (room != Some(0)).then_some(if next && steers { "Playing next" } else { "Added to queue" })
 }
 
