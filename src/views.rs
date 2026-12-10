@@ -9970,9 +9970,26 @@ fn a_song_s_heart_stays_while_its_more_menu_is_open() {
 /// An artist's page that fell back to this PC's songs (offline, their own could not
 /// load) is headed "On this PC" and lists them all, though the artist is known by id.
 #[cfg(test)]
+#[test]
+fn an_artist_s_page_from_this_pc_lists_all_that_is_here() {
+    assert!(top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), false));
+    assert!(!top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), true));
+    assert!(!top_five(Some(""), false) && !top_five(None, false));
+    let pool: Vec<Track> = (0..7).map(|i| Track { uri: format!("local:{i}"), name: format!("Song {i}"), artists: "Burial".into(), ..Default::default() }).collect();
+    for r in [crate::ArtistRef::Spotify(Card { id: "4tZwfgrHOc3mvqYlEYSvVi".into(), name: "Burial".into(), ..Default::default() }), crate::ArtistRef::Catalogue(Card { id: "deezer:artist:1".into(), name: "Burial".into(), ..Default::default() })] {
+        let page = crate::artists::offline_page(&r, &pool, false).unwrap();
+        assert!(page.here && page.tracks.len() == 7 && !top_five(Some(&r.id), page.here));
+    }
+    let src = include_str!("views.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    assert!(code.contains("let top_five = top_five(artist.as_deref(), self.page.here);"));
+    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five { \"Popular\" } else { concat!(\"On \", crate::os::this_pc!()) }"));
+}
+
 /// For You with nothing to list says why. Off the internet that is the reason, by
 /// chance or by choice, never a search that can't end nor "nothing similar"; what was
 /// found before is still listed.
+#[cfg(test)]
 #[test]
 fn for_you_offline_says_so_instead_of_nothing_similar() {
     use NoSuggestions as No;
@@ -10015,6 +10032,7 @@ fn for_you_offline_says_so_instead_of_nothing_similar() {
 
 /// A search with nothing to show: offline it says only the songs here were searched,
 /// and why; online it gives a hint to go on with.
+#[cfg(test)]
 #[test]
 fn an_empty_search_says_why_offline_and_what_to_try_online() {
     let here = crate::os::words(crate::os::HERE).this;
@@ -10041,6 +10059,7 @@ fn an_empty_search_says_why_offline_and_what_to_try_online() {
 
 /// What shows is spelled the American way: Favorites, colors, visualizer, Maximize.
 /// (Names in the code, settings' hidden search words and saved fields are as they were.)
+#[cfg(test)]
 #[test]
 fn what_is_shown_is_spelled_the_american_way() {
     assert_eq!(crate::dig::MODES[3], "Favorites");
@@ -10061,22 +10080,6 @@ fn what_is_shown_is_spelled_the_american_way() {
             }
         }
     }
-}
-
-#[test]
-fn an_artist_s_page_from_this_pc_lists_all_that_is_here() {
-    assert!(top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), false));
-    assert!(!top_five(Some("4tZwfgrHOc3mvqYlEYSvVi"), true));
-    assert!(!top_five(Some(""), false) && !top_five(None, false));
-    let pool: Vec<Track> = (0..7).map(|i| Track { uri: format!("local:{i}"), name: format!("Song {i}"), artists: "Burial".into(), ..Default::default() }).collect();
-    for r in [crate::ArtistRef::Spotify(Card { id: "4tZwfgrHOc3mvqYlEYSvVi".into(), name: "Burial".into(), ..Default::default() }), crate::ArtistRef::Catalogue(Card { id: "deezer:artist:1".into(), name: "Burial".into(), ..Default::default() })] {
-        let page = crate::artists::offline_page(&r, &pool, false).unwrap();
-        assert!(page.here && page.tracks.len() == 7 && !top_five(Some(&r.id), page.here));
-    }
-    let src = include_str!("views.rs");
-    let code = &src[..src.find("#[cfg(test)]").unwrap()];
-    assert!(code.contains("let top_five = top_five(artist.as_deref(), self.page.here);"));
-    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five { \"Popular\" } else { concat!(\"On \", crate::os::this_pc!()) }"));
 }
 
 /// The search shortcut (`/` or Ctrl+K) goes to the search box with what is in it
