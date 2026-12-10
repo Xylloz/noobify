@@ -333,7 +333,7 @@ pub struct Theme {
 /// wallpaper; Skyline is a picture that comes with noobify and is where everyone
 /// starts, since it looks the same on every PC (a bright or moving wallpaper made
 /// Desktop's first screen hard to read).
-pub static THEMES: [Theme; 7] = [
+pub static THEMES: [Theme; 11] = [
     Theme { name: "Desktop", ground: Ground::Wallpaper, palette: None, swatch: [c(52, 56, 66), c(214, 218, 226), c(128, 150, 190)] },
     Theme { name: "Dark", ground: Ground::Colour, palette: Some(DARK), swatch: [DARK.bg, DARK.accent, DARK.accent2] },
     Theme { name: "Midnight", ground: Ground::Colour, palette: Some(MIDNIGHT), swatch: [MIDNIGHT.bg, MIDNIGHT.accent, MIDNIGHT.accent2] },
@@ -345,11 +345,16 @@ pub static THEMES: [Theme; 7] = [
     Theme { name: "Skyline", ground: Ground::Image(include_bytes!("../assets/skyline.jpg")), palette: None, swatch: [c(22, 26, 36), c(236, 184, 112), c(128, 160, 220)] },
     // Frost ringing ice blue and lilac.
     Theme { name: "Clear", ground: Ground::Glass, palette: Some(CLEAR), swatch: [c(206, 220, 234), CLEAR.accent, CLEAR.accent2] },
+    // The moods: each its own ten colours and a glow of its two accents, as Ember's.
+    Theme { name: "Dusk", ground: Ground::Gradient, palette: Some(DUSK), swatch: [DUSK.bg, DUSK.accent, DUSK.accent2] },
+    Theme { name: "Sakura", ground: Ground::Gradient, palette: Some(SAKURA), swatch: [SAKURA.bg, SAKURA.accent, SAKURA.accent2] },
+    Theme { name: "Moss", ground: Ground::Gradient, palette: Some(MOSS), swatch: [MOSS.bg, MOSS.accent, MOSS.accent2] },
+    Theme { name: "Nord", ground: Ground::Gradient, palette: Some(NORD), swatch: [NORD.bg, NORD.accent, NORD.accent2] },
 ];
 
 /// The themes in the order the pickers list them, most used first, Clear beside the
-/// other that shows the desktop.
-pub const LISTED: [u8; 7] = [0, 6, 1, 2, 3, 4, 5];
+/// other that shows the desktop, and the moods beside Ember, the first of them.
+pub const LISTED: [u8; 11] = [0, 6, 1, 2, 3, 4, 7, 8, 9, 10, 5];
 
 /// The theme after `n` in the pickers (Ctrl+T), round to the first again.
 pub fn next(n: u8) -> u8 {
@@ -404,6 +409,19 @@ const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), base: c(0, 0, 0), tile: c(0,
 const LIGHT: Palette = Palette { bg: c(240, 236, 228), base: c(240, 236, 228), tile: rgba([252, 250, 246], 218), lit_tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(179, 56, 24), accent2: c(22, 104, 138) };
 /// Ember: charcoal warmed by firelight, orange and amber.
 const EMBER: Palette = Palette { bg: c(15, 10, 8), base: c(15, 10, 8), tile: rgba([36, 25, 20], 150), lit_tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
+/// Dusk: an indigo-slate night after the sun has gone, smoked edges and cool mist
+/// for ink, the last terracotta of the sky and a soft cyan.
+const DUSK: Palette = Palette { bg: c(13, 14, 24), base: c(13, 14, 24), tile: rgba([28, 30, 48], 150), lit_tile: rgba([28, 30, 48], 150), border: c(68, 68, 92), hover: c(44, 46, 70), text: c(228, 233, 244), dim: c(164, 172, 194), accent: c(236, 138, 102), accent2: c(124, 210, 226) };
+/// Sakura: plum and espresso, muted rose edges, blush-ivory ink, cherry-blossom
+/// pink and a soft peach.
+const SAKURA: Palette = Palette { bg: c(19, 12, 16), base: c(19, 12, 16), tile: rgba([41, 27, 34], 150), lit_tile: rgba([41, 27, 34], 150), border: c(104, 66, 80), hover: c(66, 43, 53), text: c(250, 237, 232), dim: c(198, 170, 174), accent: c(255, 143, 176), accent2: c(255, 198, 162) };
+/// Moss: a forest floor's charcoal, sage edges, warm cream ink, soft jade and a
+/// muted gold.
+const MOSS: Palette = Palette { bg: c(10, 14, 11), base: c(10, 14, 11), tile: rgba([24, 33, 27], 150), lit_tile: rgba([24, 33, 27], 150), border: c(72, 92, 74), hover: c(40, 54, 44), text: c(241, 236, 220), dim: c(170, 180, 160), accent: c(112, 208, 162), accent2: c(216, 188, 112) };
+/// Nord: cool arctic slate, steel edges, crisp snow ink, frost cyan and a muted
+/// periwinkle. Its slate is lighter than the other moods' grounds, so its tiles are
+/// a little more solid.
+const NORD: Palette = Palette { bg: c(24, 28, 36), base: c(24, 28, 36), tile: rgba([40, 46, 58], 165), lit_tile: rgba([40, 46, 58], 165), border: c(82, 92, 112), hover: c(56, 63, 79), text: c(236, 239, 244), dim: c(178, 188, 204), accent: c(136, 198, 214), accent2: c(166, 178, 238) };
 
 /// How frosted Clear's glass is, over the blur Windows gives it: how much dark tint
 /// (out of 255) lies over the whole window, and then over each tile on top of that.
@@ -1027,7 +1045,7 @@ pub fn compute() -> Rice {
     match t.ground {
         // (The glass is Windows' own, put up by `apply` once these colours are on.)
         Ground::Colour | Ground::Glass => return Rice { palette, backdrop: None },
-        // Light and Ember glow softly from two corners, like paper in the sun and a fire.
+        // Light, Ember and the moods glow softly from two corners, like paper in the sun and a fire.
         Ground::Gradient => return Rice { palette, backdrop: Some(glow(palette)) },
         Ground::Image(picture) => return image::load_from_memory(picture).map_or(fallback, |img| from_picture(img.to_rgb8())),
         Ground::Wallpaper => {}
@@ -1705,8 +1723,61 @@ mod tests {
         // The settings save a theme by its place in `THEMES`: one moved would change
         // everyone's theme.
         let names: Vec<_> = THEMES.iter().map(|t| t.name).collect();
-        assert_eq!(names, ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline", "Clear"]);
+        assert_eq!(names[..7], ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline", "Clear"]);
+        // The moods came after them, at the end.
+        assert_eq!(names[7..], ["Dusk", "Sakura", "Moss", "Nord"]);
         assert_eq!(theme(200).name, "Dark");
+    }
+
+    #[test]
+    fn the_moods_are_whole_palettes_of_their_own_with_a_glow() {
+        let hue_apart = |a: Color32, b: Color32| {
+            let d = (to_hsl(a).0 - to_hsl(b).0).rem_euclid(360.0);
+            d.min(360.0 - d)
+        };
+        let tokens = |p: &Palette| [p.bg, p.base, p.tile, p.lit_tile, p.border, p.hover, p.text, p.dim, p.accent, p.accent2];
+        let moods: Vec<&Theme> = THEMES[7..].iter().collect();
+        assert_eq!(moods.len(), 4);
+        for t in &moods {
+            let p = t.palette.unwrap_or_else(|| panic!("{} has no colours of its own", t.name));
+            // A glow of its two accents behind the tiles, as Ember has.
+            assert_eq!(t.ground, Ground::Gradient, "{}", t.name);
+            assert_ne!(glow(p).pixels.first(), glow(p).pixels.last(), "{}", t.name);
+            // No token is Dark's or Ember's: not either with another accent.
+            for other in [DARK, EMBER] {
+                for (mine, theirs) in tokens(&p).into_iter().zip(tokens(&other)) {
+                    assert_ne!(mine, theirs, "{}", t.name);
+                }
+            }
+            // Tinted all the way down: its ground, tiles, edges and quiet words have a
+            // hue (Dark's are greys), and two accents well apart.
+            for (name, c) in [("bg", p.bg), ("tile", Color32::from_rgb(p.tile.r(), p.tile.g(), p.tile.b())), ("border", p.border), ("hover", p.hover), ("dim", p.dim)] {
+                assert!(to_hsl(c).1 >= 0.08, "{}: {name} {c:?} is a grey", t.name);
+            }
+            assert!(hue_apart(p.accent, p.accent2) >= 25.0, "{}", t.name);
+            // Dark, see-through tiles, and the ground laid in order under them.
+            assert!(!p.light() && !p.black() && p.tile.a() < 255, "{}", t.name);
+            assert!(luminance(p.bg) < luminance(p.hover) && luminance(p.hover) < luminance(p.border), "{}", t.name);
+            assert!(luminance(p.border) < luminance(p.dim) && luminance(p.dim) < luminance(p.text), "{}", t.name);
+            // Its words read on its tiles over the brightest of its glow as they are
+            // (the tile is not made more solid for them), and on a pointed-at row.
+            let (dark, bright) = extremes(&glow(p)).unwrap();
+            assert_eq!(p.floor_tile(&[dark, bright]), p.tile, "{}", t.name);
+            for on in p.surfaces(bright) {
+                for (name, c) in [("text", p.text), ("dim", p.dim), ("accent", p.accent)] {
+                    assert!(contrast(c, on) >= TEXT_CONTRAST, "{}: {name} on {on:?} is {:.2}:1", t.name, contrast(c, on));
+                }
+            }
+            assert_eq!(p.on_accent(), p.bg, "{}", t.name);
+        }
+        // Each its own: no two share a colour.
+        for (i, a) in moods.iter().enumerate() {
+            for b in &moods[i + 1..] {
+                for (x, y) in tokens(&a.palette.unwrap()).into_iter().zip(tokens(&b.palette.unwrap())) {
+                    assert_ne!(x, y, "{} and {}", a.name, b.name);
+                }
+            }
+        }
     }
 
     #[test]

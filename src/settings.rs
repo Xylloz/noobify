@@ -394,6 +394,13 @@ fn choice_tips(ui: &mut Ui, names: &[&str], now: usize, tip: impl Fn(usize) -> S
     picked
 }
 
+/// The text fonts as the Font row names them. The first is Segoe UI, which only
+/// Windows has: elsewhere it is the system's own font that is found in its place
+/// (see `theme::FALLBACKS`), so it is called that.
+fn font_names(windows: bool) -> [&'static str; 4] {
+    [if windows { "Segoe UI" } else { "System" }, "JetBrains", "Cascadia", "Bahnschrift"]
+}
+
 /// A smaller heading inside a chapter, over a card: a group of rows that belong together.
 fn sub(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
@@ -564,9 +571,9 @@ static ROWS: [Entry; 54] = [
     e(Row::VideoAudio, Tab::Playback, "Music video audio", "Sound under a music video, unless a song has its own Sync choice.", "mv sound studio clean explicit sync"),
     e(Row::Skips, Tab::Playback, "Learn from skips", "Songs and artists skipped early step back and recover later. Never hides liked songs.", "recommendations suggestions skip memory reset forgive cooled down taste"),
     e(Row::Offline, Tab::Playback, "Work offline", "Keeps noobify off the internet: only local and downloaded songs play.", "network airplane no wifi"),
-    e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline"),
+    e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline dusk sakura moss nord mood"),
     e(Row::Wallpaper, Tab::Appearance, "Wallpaper", "Your Wallpaper Engine video behind noobify: still or moving, with or without the beat.", "background pulse music"),
-    e(Row::Font, Tab::Appearance, "Font", "", "typeface text segoe jetbrains cascadia bahnschrift"),
+    e(Row::Font, Tab::Appearance, "Font", "", "typeface text segoe system jetbrains cascadia bahnschrift"),
     e(Row::Size, Tab::Appearance, "Interface size", concat!("Text, buttons and covers, larger together. ", keys::ctrl!("="), " and ", keys::ctrl!("-"), " too."), "zoom scale dpi bigger smaller ui"),
     e(Row::VizStyle, Tab::Appearance, "Visualizer", "The animation behind the cover on Now Playing.", "visualiser style look stage aurora classic preview"),
     e(Row::VizAcross, Tab::Appearance, "Visualizer across the app", "Carries Now Playing's visualizer behind every page while a song plays.", "visualiser background everywhere"),
@@ -1646,7 +1653,7 @@ impl App {
         }
         if f.shows(Row::Font) {
             row_wide(ui, entry(Row::Font).title, "", |ui| {
-                if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"], cfg.font.min(3) as usize) {
+                if let Some(font) = choice(ui, &font_names(cfg!(windows)), cfg.font.min(3) as usize) {
                     config::update(|c| c.font = font as u8);
                     theme::install_fonts(ctx);
                 }
@@ -3434,5 +3441,18 @@ mod tests {
     fn the_chapters_are_a_rail_from_780_wide_and_pills_under_it() {
         assert!(railed(780.0) && railed(1400.0));
         assert!(!railed(779.0) && !railed(400.0));
+    }
+
+    #[test]
+    fn the_first_font_is_named_for_what_it_is_on_this_system() {
+        // Segoe UI is Windows' own: on macOS and Linux the same slot is the system's font.
+        assert_eq!(font_names(true), ["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"]);
+        assert_eq!(font_names(false), ["System", "JetBrains", "Cascadia", "Bahnschrift"]);
+        assert_eq!(font_names(cfg!(windows))[0] == "Segoe UI", cfg!(windows));
+        // Found by either name, and the moods by theirs.
+        assert!(matching("system").contains(&Row::Font) && matching("segoe").contains(&Row::Font));
+        for mood in ["dusk", "sakura", "moss", "nord"] {
+            assert!(matching(mood).contains(&Row::Theme), "{mood}");
+        }
     }
 }
