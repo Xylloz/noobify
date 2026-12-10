@@ -6203,7 +6203,7 @@ impl App {
                 if asking > 0 && !party_shown {
                     let at = party.response.rect.right_top() + vec2(-3.0, 3.0);
                     ui.painter().circle(at, 7.5, p.accent, Stroke::new(1.5, p.bg.to_opaque()));
-                    ui.painter().text(at, Align2::CENTER_CENTER, asking.to_string(), FontId::new(10.0, theme::bold()), p.bg.to_opaque());
+                    ui.painter().text(at, Align2::CENTER_CENTER, asking.to_string(), FontId::new(10.0, theme::bold()), p.on_accent());
                 }
                 if party.inner {
                     if party_shown {
@@ -7665,7 +7665,7 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
         }
         (_, Kind::Liked) => {
             ui.painter().rect_filled(rect, radius, p.accent.gamma_multiply(0.85));
-            icon_at(ui, rect.center(), crate::songs::HEART, rect.height() * 0.38, p.bg);
+            icon_at(ui, rect.center(), crate::songs::HEART, rect.height() * 0.38, p.on_accent());
         }
         _ => {
             let icon = if kind == Kind::Artist { icons().user } else { icons().album };
@@ -8521,7 +8521,7 @@ pub(crate) fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Respons
 /// A chip that can't be clicked for now (`enabled` false): greyed, as egui greys it.
 fn chip_enabled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Response {
     let p = pal();
-    let text = RichText::new(label).size(12.0).monospace().color(if on { p.bg } else { p.text });
+    let text = RichText::new(label).size(12.0).monospace().color(if on { p.on_accent() } else { p.text });
     let fill = if on { p.accent } else { p.hover };
     // Its own padding, set and put back rather than in a scope: a scope takes all the
     // room left in the row, so a row of chips that wraps never wrapped (the last one
@@ -8999,7 +8999,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
         } else if resp.hovered() {
             ui.painter().rect_filled(tab, tab.height() / 2.0, p.accent.gamma_multiply(0.22));
         }
-        let ink = if here { p.bg } else { p.text };
+        let ink = if here { p.on_accent() } else { p.text };
         let c = pos2(tab.left() + 21.0, tab.center().y);
         if which == 0 {
             // A little house: roof, two walls and a lintel, leaving the doorway open.
@@ -10855,7 +10855,7 @@ fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32
     let (fill, edge, ink) = if !enabled {
         (p.hover.gamma_multiply(0.45), p.border.gamma_multiply(0.6), p.dim.gamma_multiply(0.55))
     } else if on {
-        (tone.lerp_to_gamma(Color32::WHITE, 0.12 * lit - 0.08 * down), tone, p.bg)
+        (tone.lerp_to_gamma(Color32::WHITE, 0.12 * lit - 0.08 * down), tone, p.on(tone))
     } else {
         (p.hover.lerp_to_gamma(tone, 0.18 * lit), p.border.lerp_to_gamma(tone, lit), p.text)
     };
@@ -11003,7 +11003,7 @@ fn react_button(ui: &mut Ui) -> egui::Response {
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
     let down = pressed(ui, &resp);
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
-    let (fill, edge, ink) = if open { (p.accent, p.accent, p.bg) } else { (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text) };
+    let (fill, edge, ink) = if open { (p.accent, p.accent, p.on_accent()) } else { (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text) };
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     icon_at(ui, rect.center(), "\u{f118}", 13.0 - 0.6 * down, ink);
     hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), "React: send a heart or an emoji to everyone in the party. Hold one down to send a stream")
@@ -11266,7 +11266,7 @@ fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
     let c = rect.center();
     let s = rect.height() * 0.17;
     if glyph == PlayGlyph::Loading {
-        return egui::Spinner::new().color(p.bg).paint_at(ui, Rect::from_center_size(c, vec2(s * 2.6, s * 2.6)));
+        return egui::Spinner::new().color(p.on_accent()).paint_at(ui, Rect::from_center_size(c, vec2(s * 2.6, s * 2.6)));
     }
     // Play and pause turn into each other: one shrinks and fades as the other grows in.
     let t = ui.ctx().animate_bool_with_time(resp.id.with("glyph"), glyph == PlayGlyph::Pause, 0.14);
@@ -11274,13 +11274,13 @@ fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
         // Shifted right so the triangle's visual weight is centred.
         let k = s * (1.0 - 0.35 * t);
         let points = vec![pos2(c.x - k * 0.72, c.y - k), pos2(c.x + k * 1.08, c.y), pos2(c.x - k * 0.72, c.y + k)];
-        ui.painter().add(egui::Shape::convex_polygon(points, p.bg.gamma_multiply(1.0 - t), Stroke::NONE));
+        ui.painter().add(egui::Shape::convex_polygon(points, p.on_accent().gamma_multiply(1.0 - t), Stroke::NONE));
     }
     if t > 0.0 {
         let k = s * (0.65 + 0.35 * t);
         for dx in [-k * 0.62, k * 0.62] {
             let bar = Rect::from_center_size(pos2(c.x + dx, c.y), vec2(k * 0.62, k * 2.0));
-            ui.painter().rect_filled(bar, 1.0, p.bg.gamma_multiply(t));
+            ui.painter().rect_filled(bar, 1.0, p.on_accent().gamma_multiply(t));
         }
     }
 }

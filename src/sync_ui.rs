@@ -306,7 +306,7 @@ fn segmented_sound(ui: &mut Ui, width: f32, active: Sound) -> Option<Sound> {
         } else if resp.hovered() || resp.has_focus() {
             ui.painter().rect_filled(cell, 6.0, p.hover);
         }
-        let ink = if on { p.bg } else if resp.hovered() { p.text } else { p.dim };
+        let ink = if on { p.on_accent() } else if resp.hovered() { p.text } else { p.dim };
         let font = if on { FontId::new(12.0, theme::bold()) } else { FontId::proportional(12.0) };
         let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
         ui.painter().galley(cell.center() - galley.size() / 2.0, galley, ink);

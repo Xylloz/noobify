@@ -808,6 +808,26 @@ impl Palette {
         }
         p
     }
+
+    /// The words that are hard to read in this theme, its tiles over `grounds`, and
+    /// how they measure at their worst on a tile or a popup: the text, else the
+    /// quiet text, when it keeps less than 4.5:1 there. For a warning beside colours
+    /// the listener picked, which are theirs to pick.
+    pub fn faint_words(&self, grounds: &[Color32]) -> Option<(&'static str, f32)> {
+        let on: Vec<Color32> = grounds.iter().map(|g| self.surfaces(*g)[0]).chain([self.bg]).collect();
+        [("Text", self.text), ("Muted text", self.dim)].into_iter().find_map(|(name, c)| {
+            let c = Color32::from_rgb(c.r(), c.g(), c.b());
+            let least = on.iter().map(|s| contrast(c, *s)).fold(f32::MAX, f32::min);
+            (least < TEXT_CONTRAST).then_some((name, least))
+        })
+    }
+}
+
+/// The words that are hard to read in the theme on screen now, if any (see
+/// `Palette::faint_words`).
+pub fn faint_words() -> Option<(&'static str, f32)> {
+    let (p, grounds) = pal_now();
+    p.faint_words(&grounds)
 }
 
 /// How strong theme `n`'s own glow is, as `ThemeOverrides::glow` counts it: 100
@@ -984,7 +1004,14 @@ impl Palette {
     /// not read on this accent, whichever of the text colour, white and black does,
     /// or reads best.
     pub fn on_accent(&self) -> Color32 {
-        let fill = Color32::from_rgb(self.accent.r(), self.accent.g(), self.accent.b());
+        self.on(self.accent)
+    }
+
+    /// The same on a fill of any colour (a button lit in a colour of its own). By
+    /// relative luminance, so there is always one that reads: white or black keeps
+    /// at least 4.58:1 on any colour there is.
+    pub fn on(&self, fill: Color32) -> Color32 {
+        let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
         let inks = [self.bg, self.text, Color32::WHITE, Color32::BLACK];
         let best = inks.into_iter().max_by(|a, b| contrast(*a, fill).total_cmp(&contrast(*b, fill))).unwrap_or(self.bg);
         inks.into_iter().find(|c| contrast(*c, fill) >= TEXT_CONTRAST).unwrap_or(best)

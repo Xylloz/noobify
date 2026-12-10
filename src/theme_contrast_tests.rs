@@ -471,3 +471,267 @@ fn a_cards_round_play_button_has_its_triangle_in_the_themes_ink() {
     assert_eq!(views.matches("convex_polygon(tip.to_vec(), p.on_accent(),").count(), 2);
     assert!(!views.contains("convex_polygon(tip.to_vec(), Color32::from_gray"));
 }
+
+// ---- The WCAG 2.1 matrix: every theme as it comes, and with accents picked to
+// break it. Words 4.5:1, what is clicked and its marks 3:1.
+
+/// The eleven themes by name: the six bases, Ember and the four moods.
+const PRESETS: [&str; 11] = ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline", "Clear", "Dusk", "Sakura", "Moss", "Nord"];
+
+/// Accents picked to be unreadable somewhere: white, black, and the two colours
+/// brightest and most garish.
+const ADVERSARIAL: [Rgb; 4] = [[255, 255, 255], [0, 0, 0], [255, 255, 0], [255, 0, 255]];
+
+/// Whether a theme shown is over a wallpaper bright enough that a pointed-at row
+/// on it is lighter than the tile under it: there the accent on a row is kept a
+/// mark that stands out (see `the_accent_reads_as_words_on_a_pointed_at_row_in_every_theme`).
+fn over_a_bright_wallpaper(name: &str) -> bool {
+    name.contains("mid wallpaper") || name.contains("white wallpaper")
+}
+
+/// The matrix for one theme as shown: its words, and what is clicked in it.
+fn holds_the_matrix(s: &Shown, what: &str) {
+    let (p, plain) = s.now();
+    let name = format!("{} {what}", s.name);
+    let [tile, row, popup, popup_row] = p.surfaces(plain[0]);
+    let bright = over_a_bright_wallpaper(&s.name);
+    // Body text: the words and the quiet words, on a tile and in a popup, and on a
+    // pointed-at row of each.
+    for (ink_name, ink) in [("text", p.text), ("dim", p.dim)] {
+        for (on_name, on) in [("a tile", tile), ("a popup", popup), ("a popup's row", popup_row), ("a row", row)] {
+            // (Over a mid or a white wallpaper a row is lighter than its tile,
+            // which is as solid as its words need: the quiet words on it are kept
+            // as readable as the wallpaper leaves them, as 812 measured.)
+            if bright && on_name == "a row" && ink_name == "dim" {
+                continue;
+            }
+            assert!(contrast(ink, on) >= TEXT_CONTRAST - 0.01, "{name}: {ink_name} on {on_name} is {:.2}:1", contrast(ink, on));
+        }
+    }
+    // Over every part of its ground, too: the tile is as solid as that takes.
+    for ground in &s.grounds {
+        for (ink_name, ink) in [("text", p.text), ("dim", p.dim)] {
+            let on = over(p.tile, *ground);
+            assert!(contrast(ink, on) >= TEXT_CONTRAST - 0.01, "{name}: {ink_name} on a tile over {ground:?} is {:.2}:1", contrast(ink, on));
+        }
+    }
+    // The accent as words (the playing song's name) and the link colour.
+    for (ink_name, ink) in [("accent", p.accent), ("accent2", p.accent2)] {
+        for (on_name, on) in [("a tile", tile), ("a popup", popup), ("a popup's row", popup_row)] {
+            // (The themes' own second accents are as 812 left them: links are held
+            // to the matrix where the listener picked them, below.)
+            if ink_name == "accent2" && what.is_empty() {
+                assert!(contrast(ink, on) >= MARK_CONTRAST, "{name}: {ink_name} on {on_name} is {:.2}:1", contrast(ink, on));
+                continue;
+            }
+            assert!(contrast(ink, on) >= TEXT_CONTRAST - 0.01, "{name}: {ink_name} on {on_name} is {:.2}:1", contrast(ink, on));
+        }
+        assert!(contrast(ink, row) >= MARK_CONTRAST, "{name}: {ink_name} on a row is {:.2}:1", contrast(ink, row));
+    }
+    // Interactive chrome. A primary button, a lit chip, a lit segment, the play
+    // button and a switch's knob: its ink on the accent.
+    let on_accent = p.on_accent();
+    assert!(contrast(on_accent, p.accent) >= TEXT_CONTRAST, "{name}: {on_accent:?} on the accent {:?} is {:.2}:1", p.accent, contrast(on_accent, p.accent));
+    for under in [Color32::BLACK, Color32::WHITE] {
+        let fill = over(p.accent.gamma_multiply(0.92), under);
+        assert!(contrast(on_accent, fill) >= MARK_CONTRAST, "{name}: on the play button over {under:?} {:.2}:1", contrast(on_accent, fill));
+    }
+    // What is lit in the accent stands off what it is on: a lit chip or switch, the
+    // ring round what is chosen, a slider's filled end.
+    for (on_name, on) in [("a tile", tile), ("a row", row), ("a popup", popup), ("a popup's row", popup_row)] {
+        assert!(contrast(p.accent, on) >= MARK_CONTRAST, "{name}: the accent on {on_name} is {:.2}:1", contrast(p.accent, on));
+    }
+    // The edge of a text box or a tick box.
+    let edge = p.control_edge(&plain);
+    for on in [tile, row, popup, popup_row] {
+        assert!(contrast(edge, on) >= MARK_CONTRAST - 0.01, "{name}: a control's edge on {on:?} is {:.2}:1", contrast(edge, on));
+    }
+    // Words on the accent's wash: selected text, a pressed button.
+    let v = visuals(p, &plain);
+    for fill in [v.selection.bg_fill, v.widgets.active.bg_fill, v.widgets.active.weak_bg_fill] {
+        for on in [tile, row, popup, popup_row] {
+            let got = contrast(p.text, over(fill, on));
+            assert!(got >= TEXT_CONTRAST - 0.01, "{name}: text on the accent's wash over {on:?} is {got:.2}:1");
+        }
+    }
+    // A placeholder in a text box.
+    let hint = v.weak_text_color.unwrap();
+    for on in [tile, popup] {
+        let field = over(p.field(), on);
+        assert!(contrast(hint, field) >= TEXT_CONTRAST - 0.01, "{name}: a placeholder is {:.2}:1", contrast(hint, field));
+    }
+}
+
+#[test]
+fn the_wcag_matrix_holds_in_all_eleven_themes() {
+    let all = shown();
+    for preset in PRESETS {
+        assert!(all.iter().any(|s| s.name == preset || s.name.starts_with(&format!("{preset} "))), "{preset} is not shown");
+    }
+    assert_eq!(THEMES.len(), PRESETS.len());
+    for s in &all {
+        holds_the_matrix(s, "");
+        if s.told() {
+            let (p, plain) = s.now();
+            let [tile, row, ..] = p.surfaces(plain[0]);
+            eprintln!("{}: text {:.2}:1, dim {:.2}:1 on a tile; dim {:.2}:1, accent {:.2}:1 on a row; on accent {:.2}:1; control edge {:.2}:1", s.name, contrast(p.text, tile), contrast(p.dim, tile), contrast(p.dim, row), contrast(p.accent, row), contrast(p.on_accent(), p.accent), contrast(p.control_edge(&plain), tile));
+        }
+    }
+}
+
+/// Every theme as it comes (read once: Skyline's picture is slow to).
+fn as_they_come() -> &'static [(String, u8, Rice, Ground)] {
+    static ALL: std::sync::OnceLock<Vec<(String, u8, Rice, Ground)>> = std::sync::OnceLock::new();
+    ALL.get_or_init(super::colors_tests::rices)
+}
+
+/// Every theme with `colors` laid over it, as it is then on screen.
+fn dressed(colors: &ThemeOverrides) -> Vec<Shown> {
+    as_they_come()
+        .iter()
+        .map(|(name, _, rice, ground)| {
+            let rice = colors.dressed(Rice { palette: rice.palette, backdrop: rice.backdrop.clone() }, *ground);
+            Shown { name: name.clone(), grounds: grounds_under(&rice.palette, rice.backdrop.as_ref()), p: rice.palette }
+        })
+        .collect()
+}
+
+#[test]
+fn the_wcag_matrix_holds_with_any_accent_picked_on_any_theme() {
+    let mut picks: Vec<(String, Rgb, Rgb)> = ADVERSARIAL.iter().map(|c| (hex(*c), *c, second_of(*c))).collect();
+    // Each against itself, too (a white accent with a black second, and so on),
+    // and the ten offered by name.
+    picks.extend(ADVERSARIAL.iter().map(|c| (format!("{} twice", hex(*c)), *c, *c)));
+    picks.push(("white and black".into(), [255, 255, 255], [0, 0, 0]));
+    picks.push(("black and white".into(), [0, 0, 0], [255, 255, 255]));
+    picks.extend(ACCENTS.iter().map(|a| (a.0.to_owned(), a.1, a.2)));
+    for (pick, accent, second) in picks {
+        // (Custom lays an accent on as Accent does: the ten by name are tried in one.)
+        let named = ACCENTS.iter().any(|a| a.0 == pick);
+        for mode in [ColorMode::Accent, ColorMode::Custom].into_iter().take(if named { 1 } else { 2 }) {
+            let mut colors = ThemeOverrides::none(mode);
+            colors.set(Slot::Accent, Some(accent));
+            colors.set(Slot::Secondary, Some(second));
+            let all = dressed(&colors);
+            for preset in PRESETS {
+                assert!(all.iter().any(|s| s.name == preset || s.name.starts_with(&format!("{preset} "))), "{preset} is not shown");
+            }
+            for s in &all {
+                holds_the_matrix(s, &format!("with {pick} picked ({mode:?})"));
+                // Still the colour picked: its hue kept (where it has one), and where
+                // it read already, itself.
+                let own = Color32::from_rgb(accent[0], accent[1], accent[2]);
+                if to_hsl(own).1 > 0.2 && to_hsl(s.p.accent).1 > 0.2 {
+                    assert!(hue_apart(s.p.accent, own) < 8.0, "{} with {pick}: became {:?}", s.name, s.p.accent);
+                }
+                if s.told() && mode == ColorMode::Accent && ADVERSARIAL.contains(&accent) {
+                    eprintln!("{} with {pick}: accent {:?} {:.2}:1 at worst, on it {:?} {:.2}:1", s.name, s.p.accent, least_on(&s.now().0, s.p.accent, &s.now().1), s.p.on_accent(), contrast(s.p.on_accent(), s.p.accent));
+                }
+            }
+        }
+    }
+    // An accent that reads already is drawn exactly as picked: Rose on Dark.
+    let rose = ACCENTS[8];
+    let mut colors = ThemeOverrides::none(ColorMode::Accent);
+    colors.set(Slot::Accent, Some(rose.1));
+    colors.set(Slot::Secondary, Some(rose.2));
+    let dark = dressed(&colors).into_iter().find(|s| s.name == "Dark").unwrap();
+    assert_eq!((Slot::Accent.of(&dark.p), Slot::Secondary.of(&dark.p)), (rose.1, rose.2));
+    // And the theme's words are not touched by an accent.
+    assert_eq!((dark.p.text, dark.p.dim, dark.p.bg, dark.p.tile), (DARK.text, DARK.dim, DARK.bg, DARK.tile));
+}
+
+#[test]
+fn the_ink_on_any_fill_reads_whatever_the_fill() {
+    // By luminance: on every colour there is, one of the inks keeps 4.5:1 (white or
+    // black always does), so no accent and no button's own colour can lose its words.
+    let mut fills = Vec::new();
+    for r in (0..=255).step_by(15) {
+        for g in (0..=255).step_by(15) {
+            for b in (0..=255).step_by(15) {
+                fills.push(Color32::from_rgb(r as u8, g as u8, b as u8));
+            }
+        }
+    }
+    fills.extend(ADVERSARIAL.map(|c| Color32::from_rgb(c[0], c[1], c[2])));
+    let mut least = f32::MAX;
+    for s in shown().into_iter().filter(Shown::told) {
+        for fill in &fills {
+            let ink = s.p.on(*fill);
+            least = least.min(contrast(ink, *fill));
+            assert!(contrast(ink, *fill) >= TEXT_CONTRAST, "{}: {ink:?} on {fill:?} is {:.2}:1", s.name, contrast(ink, *fill));
+        }
+        // The accent's is that, and the background colour wherever it reads.
+        assert_eq!(s.p.on_accent(), s.p.on(s.p.accent), "{}", s.name);
+        // (See-through, a fill counts as solid: it is drawn over what it is on.)
+        assert_eq!(s.p.on(s.p.accent.gamma_multiply(0.5)).a(), 255);
+    }
+    eprintln!("the ink on a fill: {least:.2}:1 at worst over {} fills", fills.len());
+    // Picked to break it, as a theme's accent laid on raw: still read.
+    for c in ADVERSARIAL {
+        for t in THEMES.iter().filter_map(|t| t.palette) {
+            let p = Palette { accent: Color32::from_rgb(c[0], c[1], c[2]), ..t };
+            assert!(contrast(p.on_accent(), p.accent) >= TEXT_CONTRAST, "{c:?}");
+        }
+    }
+    // What is lit in the accent draws its words through it, not in the background
+    // colour whatever the accent.
+    let (views, settings, sync, saveto) = (include_str!("views.rs"), include_str!("settings.rs"), include_str!("sync_ui.rs"), include_str!("saveto.rs"));
+    let chip = &views[views.find("fn chip_enabled(").unwrap()..];
+    assert!(chip[..300].contains("if on { p.on_accent() } else { p.text }"));
+    let play = &views[views.find("fn paint_play(").unwrap()..views.find("fn play_button(").unwrap()];
+    assert_eq!(play.matches("p.on_accent()").count(), 3);
+    assert!(!play.contains("p.bg"));
+    assert!(views.contains("tone, p.on(tone))"));
+    let segmented = &settings[settings.find("fn segmented(").unwrap()..settings.find("fn fold(").unwrap()];
+    assert!(segmented.contains("if i == now { p.on_accent() } else { p.text }"));
+    let switch = &settings[settings.find("fn switch(").unwrap()..settings.find("fn choice(").unwrap()];
+    assert!(switch.contains("p.dim.lerp_to_gamma(p.on_accent(), t)"));
+    assert!(sync.contains("if on { p.on_accent() }") && saveto.contains("let on = p.on_accent();"));
+}
+
+#[test]
+fn custom_words_that_are_hard_to_read_are_said_and_left_as_picked() {
+    // No theme as it comes has any.
+    for s in shown() {
+        let (p, plain) = s.now();
+        assert_eq!(p.faint_words(&plain), None, "{}", s.name);
+    }
+    let custom = |slot: Slot, c: Rgb| {
+        let mut o = ThemeOverrides::none(ColorMode::Custom);
+        o.set(slot, Some(c));
+        dressed(&o)
+    };
+    // Text as dark as the tiles, on every dark theme: said, with how it measures,
+    // and drawn as picked all the same.
+    for s in custom(Slot::Text, [40, 40, 44]).into_iter().filter(|s| !s.p.light()) {
+        let (p, plain) = s.now();
+        let (what, ratio) = p.faint_words(&plain).unwrap_or_else(|| panic!("{}: nothing said", s.name));
+        assert_eq!(what, "Text", "{}", s.name);
+        assert!(ratio < TEXT_CONTRAST && ratio >= 1.0, "{}: {ratio}", s.name);
+        assert_eq!(Slot::Text.of(&s.p), [40, 40, 44], "{}", s.name);
+    }
+    // The quiet text alone.
+    for s in custom(Slot::Muted, [70, 70, 76]).into_iter().filter(|s| !s.p.light()) {
+        let (p, plain) = s.now();
+        assert_eq!(p.faint_words(&plain).map(|w| w.0), Some("Muted text"), "{}", s.name);
+        assert_eq!(Slot::Muted.of(&s.p), [70, 70, 76], "{}", s.name);
+    }
+    // A background as pale as the words, or tiles as pale: the words are what is said.
+    let ember = custom(Slot::Background, [250, 240, 230]).into_iter().find(|s| s.name == "Ember").unwrap();
+    assert!(ember.p.faint_words(&[ember.grounds[0]]).is_some());
+    // At the threshold: 4.5:1 is not said, a hair under is.
+    let p = Palette { text: Color32::from_gray(116), dim: Color32::from_gray(116), ..written("Midnight") };
+    assert!(contrast(p.text, p.bg) < TEXT_CONTRAST && p.faint_words(&[p.bg]).is_some());
+    let p = Palette { text: Color32::from_gray(117), dim: Color32::from_gray(117), ..written("Midnight") };
+    assert!(contrast(p.text, p.bg) >= TEXT_CONTRAST && p.faint_words(&[p.bg]).is_none());
+    // Readable colours picked: nothing said.
+    for s in custom(Slot::Text, [250, 250, 250]).into_iter().filter(|s| !s.p.light()) {
+        let (p, plain) = s.now();
+        assert_eq!(p.faint_words(&plain), None, "{}", s.name);
+    }
+    // And Settings says it beside Custom's colours, as a pill, blocking nothing.
+    let settings = include_str!("settings.rs");
+    let tray = &settings[settings.find("fn custom_tray(").unwrap()..settings.find("fn visualizer_rows(").unwrap()];
+    assert!(tray.contains("if let Some((what, ratio)) = theme::faint_words()") && tray.contains("is hard to read here"));
+}

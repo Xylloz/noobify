@@ -129,6 +129,12 @@ fn cost_tag(ui: &mut Ui, cost: Cost) {
         Cost::Small => ("Small saving", p.dim),
         Cost::Low => ("Low use", p.dim),
     };
+    tag(ui, words, colour);
+}
+
+/// A dot in `colour` and a word or two in a soft pill.
+fn tag(ui: &mut Ui, words: &str, colour: egui::Color32) {
+    let p = theme::pal();
     let galley = ui.painter().layout_no_wrap(words.to_owned(), egui::FontId::proportional(11.0), p.dim);
     let (tag, _) = ui.allocate_exact_size(vec2(9.0 + 6.0 + 5.0 + galley.size().x + 9.0, 18.0), Sense::hover());
     ui.painter().rect_filled(tag, 9.0, colour.gamma_multiply(if p.light() { 0.10 } else { 0.11 }));
@@ -246,7 +252,7 @@ pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
     let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
     ui.painter().rect_filled(rect, 10.0, p.hover.lerp_to_gamma(p.accent, t));
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
-    ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, p.dim.lerp_to_gamma(p.bg, t));
+    ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, p.dim.lerp_to_gamma(p.on_accent(), t));
     resp.clicked()
 }
 
@@ -295,7 +301,7 @@ pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize
         if hovered == Some(i) && i != now {
             painter.rect_filled(*cell, cell.height() / 2.0, p.text.gamma_multiply(0.06));
         }
-        let galley = painter.layout_no_wrap((*name).to_owned(), font.clone(), if i == now { p.bg } else { p.text });
+        let galley = painter.layout_no_wrap((*name).to_owned(), font.clone(), if i == now { p.on_accent() } else { p.text });
         let at = cell.center() - galley.size() / 2.0;
         let px = ui.pixels_per_point();
         painter.galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, p.text);
@@ -1876,6 +1882,10 @@ impl App {
                 }
                 if o.changes() && chip_response(ui, "Reset to base", false).on_hover_text("Back to the theme's own colors.").clicked() {
                     *o = theme::ThemeOverrides::none(o.mode);
+                }
+                // Theirs to pick, so only said: words that are hard to read as picked.
+                if let Some((what, ratio)) = theme::faint_words() {
+                    tag(ui, &format!("{what} is hard to read here ({ratio:.1}:1)"), theme::mark(theme::COST_MEDIUM));
                 }
             });
         });
