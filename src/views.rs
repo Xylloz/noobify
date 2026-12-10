@@ -2917,10 +2917,6 @@ impl App {
                         if resp.hovered() && matches!(kind, Kind::Album | Kind::Artist) {
                             warm = Some(nav_for(kind, c));
                         }
-                        // A crate's card is on the way to digging.
-                        if resp.hovered() && c.id.starts_with("crate") {
-                            rest_dig = true;
-                        }
                         // Its radio, wherever it is; on Home, what it says shapes what
                         // Home, the crates and Up next put forward. (Nothing to turn down in
                         // the listener's own lists, Jump back in's included, or a radio.)

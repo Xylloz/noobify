@@ -2513,6 +2513,21 @@ pub(crate) mod counts {
         }
     }
 
+    /// Resting the pointer on a crate's card starts no Dig: that was five crates' songs
+    /// asked of YouTube for a page the card does not open. Only the way to the Dig itself
+    /// (its tab, the pill in the top bar) gets it ready, and only where a Dig made ahead
+    /// serves (`warms_ahead`: not offline).
+    #[test]
+    fn a_crate_s_card_pointed_at_gets_no_dig_ready() {
+        let views = include_str!("views.rs");
+        assert!(!views.contains("rest_dig = true"), "a card sets the Dig warming");
+        assert_eq!(views.matches("rest_dig |= to_dig").count(), 1, "the Dig's tab still does");
+        let main = include_str!("main.rs");
+        let rest = &main[main.find("fn rest_on_dig(").unwrap()..];
+        let rest = &rest[..rest.find("\n    }\n").unwrap()];
+        assert!(rest.contains("dig::warms_ahead("), "{rest}");
+    }
+
     /// A crate's own page and its card's play button hand over songs that carry their
     /// crate, as the Dig's do: taste learns the crate from them, and the album column
     /// names it.

@@ -735,9 +735,9 @@ struct App {
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
-    /// Since when the pointer has rested on the way to the Dig (its tab, a crate's
-    /// card), and the frame it was last seen there: held long enough, the Dig is got
-    /// ready (see `rest_on_dig`).
+    /// Since when the pointer has rested on the way to the Dig (its tab, its pill in
+    /// the top bar), and the frame it was last seen there: held long enough, the Dig is
+    /// got ready (see `rest_on_dig`).
     dig_rest: Option<(Instant, u64)>,
     /// Home's rows of songs being loaded now (see `want_row`), by `Section::row`.
     rows_loading: Vec<u8>,
@@ -5220,12 +5220,17 @@ impl App {
         });
     }
 
-    /// The pointer is on the way to the Dig this frame (its tab, a crate's card): once
-    /// it has rested there for about 150 ms, the Dig is got ready, so a click on it opens
-    /// at once. Only then: the Dig asks YouTube for five crates' songs, too much to make
-    /// on every start for a page that may not be opened. (By keyboard there is nothing
-    /// to rest on: the page fills as it loads, as any other does.)
+    /// The pointer is on the way to the Dig this frame (its tab, its pill in the top
+    /// bar; not a crate's card, which opens the crate): once it has rested there for
+    /// about 150 ms, the Dig is got ready, so a click on it opens at once. Only then:
+    /// the Dig asks YouTube for five crates' songs, too much to make on every start for
+    /// a page that may not be opened. (By keyboard there is nothing to rest on: the page
+    /// fills as it loads, as any other does.)
     fn rest_on_dig(&mut self, ctx: &egui::Context) {
+        // (Not where a Dig made ahead serves nothing: offline, the saved songs, Discogs.)
+        if !dig::warms_ahead(config::load().dig.mode, net::up(), true) {
+            return;
+        }
         let frame = ctx.cumulative_pass_nr();
         match self.dig_rest {
             Some((since, last)) if last + 1 >= frame => {
