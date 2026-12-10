@@ -4455,6 +4455,11 @@ impl Listening {
         // (Made already: the room's word of it, as ever.)
         let early = due.map(|(_, at)| *at).filter(|_| !waited && !FIRED.lock().unwrap().as_ref().is_some_and(|f| f.cue.to_uri == track.uri));
         along_heard(&mut self.along, track, start, playing, cue);
+        // (Waited for, and the host jumped in it meanwhile: to be placed there, as any,
+        // never blended into where the blend named.)
+        if waited && self.along.as_ref().is_some_and(|a| !a.placed) {
+            self.mix_early_off();
+        }
         if let Some(at) = early
             && let Some(a) = self.along.as_mut()
         {
@@ -6399,6 +6404,13 @@ mod tests {
             assert!(room.mix_early.is_none() && room.mix_told.is_none());
             assert!(room.along.as_ref().is_some_and(|n| n.track.uri == track.uri && n.asked.is_none()));
         }
+        // The host jumps in the next song meanwhile (a minute in): placed there, as any,
+        // the blend off (it would bring the song in where the blend named).
+        let (mut room, cue, here) = armed(200);
+        room.room_song(b.clone(), cue.at_ms - 12_000, true, false, None, here);
+        room.room_song(b.clone(), cue.at_ms - 72_000, true, false, None, here + 50);
+        assert!(room.mix_early.is_none() && room.mix_told.is_none(), "a blend waited for outlived the host's jump");
+        assert!(room.along.as_ref().is_some_and(|n| n.track.uri == b.uri && n.asked.is_none() && !n.placed));
         // A skip to the next song well before the blend (5 s), or to another song: a skip.
         for (track, until) in [(b.clone(), 5_000), (c.clone(), 200)] {
             let (mut room, _, here) = armed(until);
