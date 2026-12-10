@@ -6795,8 +6795,20 @@ mod decoder_tests {
     /// is stopped and waited for: none left running, none ended and never let go of.
     #[test]
     fn a_decoder_is_stopped_and_waited_for_however_its_song_ends() {
-        let line = if cfg!(windows) { "ping -n 30 127.0.0.1 >NUL" } else { "exec sleep 30" };
-        let spawn = || crate::procs::quiet_cmd(line).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("a child");
+        // (The child itself, with no shell over it: stopped, a `cmd /C` would leave what
+        // it started running its 30 s.)
+        #[cfg(windows)]
+        fn long() -> Command {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = Command::new("ping");
+            cmd.args(["-n", "30", "127.0.0.1"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            cmd
+        }
+        #[cfg(not(windows))]
+        fn long() -> Command {
+            crate::procs::quiet_cmd("exec sleep 30")
+        }
+        let spawn = || long().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("a child");
         #[cfg(target_os = "linux")]
         let gone = |pid: u32| !std::path::Path::new(&format!("/proc/{pid}")).exists();
         #[cfg(not(target_os = "linux"))]
