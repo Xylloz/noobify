@@ -11,8 +11,9 @@
 //! answer is kept in memory for the party, and asked again when the card is opened
 //! more than two minutes on.
 //!
-//! Asks are few: one at a time to each member, and one in 10 s from this noobify in
-//! all. An answer that hasn't come in 8 s is taken as none (an older noobify, or
+//! Asks are few: one at a time to each member and one in 10 s to the same one, and
+//! one in 2 s from this noobify in all (so a second friend's card isn't held up by
+//! the first's for long). An answer that hasn't come in 8 s is taken as none (an older noobify, or
 //! relay, which pays the ask no mind).
 
 use crate::stats::Play;
@@ -31,11 +32,12 @@ pub const ANSWER: &str = "stats";
 /// The most an answer comes to, as sent: well within one message to the relay.
 const MOST_BYTES: usize = 3800;
 
-/// How long an answer is waited for, how long one is good for, and how often this
-/// noobify asks anyone.
+/// How long an answer is waited for, how long one is good for, how often this noobify
+/// asks anyone, and how often it asks the same member.
 const WAIT: Duration = Duration::from_secs(8);
 const FRESH: Duration = Duration::from_secs(120);
-const EVERY: Duration = Duration::from_secs(10);
+const EVERY: Duration = Duration::from_secs(2);
+const EACH_EVERY: Duration = Duration::from_secs(10);
 
 /// How often this noobify answers any one member: they ask at most every 10 s.
 const ANSWERS_EVERY: Duration = Duration::from_secs(3);
@@ -187,6 +189,8 @@ struct Entry {
     asked: Option<Instant>,
     /// An ask is wanted, and goes as soon as it may.
     due: bool,
+    /// When this member was last asked.
+    last: Option<Instant>,
 }
 
 /// What the card shows of a member.
@@ -214,9 +218,9 @@ impl Asks {
     /// The card of member `id` (called `name`) is opened: asked for unless an answer
     /// fresher than `FRESH` is here, or an ask is on its way.
     fn open(&mut self, id: &str, name: &str, now: Instant) {
-        let e = self.members.entry(id.to_owned()).or_insert_with(|| Entry { name: name.to_owned(), got: None, asked: None, due: false });
+        let e = self.members.entry(id.to_owned()).or_insert_with(|| Entry { name: name.to_owned(), got: None, asked: None, due: false, last: None });
         if e.name != name {
-            *e = Entry { name: name.to_owned(), got: None, asked: None, due: false };
+            *e = Entry { name: name.to_owned(), got: None, asked: None, due: false, last: None };
         }
         if e.asked.is_none() && e.got.as_ref().is_none_or(|(_, at)| now.duration_since(*at) >= FRESH) {
             e.due = true;
@@ -231,10 +235,12 @@ impl Asks {
     }
 
     /// Gives up on answers that didn't come in time, and sends the asks due that may
-    /// go (`send` says whether one went). How long until the next waiting may, if one
-    /// waits.
+    /// go (`send` says whether one went): not within `EVERY` of the last to anyone, nor
+    /// `EACH_EVERY` of the last to the same member. How long until the next waiting
+    /// may, if one waits.
     fn poll(&mut self, now: Instant, mut send: impl FnMut(&str) -> bool) -> Option<Duration> {
-        let mut wait = None;
+        let mut wait: Option<Duration> = None;
+        let mut wait_for = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
         for (id, e) in self.members.iter_mut() {
             if e.asked.is_some_and(|at| now.duration_since(at) >= WAIT) {
                 (e.asked, e.got) = (None, Some((Got::Unreached, now)));
@@ -242,13 +248,14 @@ impl Asks {
             if !e.due || e.asked.is_some() {
                 continue;
             }
-            if let Some(since) = self.last.map(|l| now.duration_since(l)).filter(|s| *s < EVERY) {
-                wait = Some(EVERY - since);
+            let since = |last: Option<Instant>, every: Duration| last.map(|l| now.duration_since(l)).filter(|s| *s < every).map(|s| every - s);
+            if let Some(left) = since(e.last, EACH_EVERY).into_iter().chain(since(self.last, EVERY)).max() {
+                wait_for(left);
                 continue;
             }
             e.due = false;
             if send(id) {
-                (e.asked, self.last) = (Some(now), Some(now));
+                (e.asked, e.last, self.last) = (Some(now), Some(now), Some(now));
             } else {
                 e.got = Some((Got::Unreached, now));
             }
@@ -344,7 +351,9 @@ fn own_card(cfg: &crate::config::Config, span: Span) -> Card {
     if let Some((.., card)) = made.iter().find(|(.., c)| c.span == span) {
         return card.clone();
     }
-    let plays = if crate::along::demo() { crate::stats::demo() } else { crate::stats::load() };
+    let mut plays = if crate::along::demo() { crate::stats::demo() } else { crate::stats::load() };
+    // (Named as the Stats page names them: the same artists, album and covers.)
+    crate::stats::dress_known(&mut plays);
     let today = crate::stats::day_of(crate::now_secs());
     let card = summary(&plays, today, |item| !hidden.iter().any(|h| h == item), showcase.as_ref(), span);
     made.push((Instant::now(), hidden, showcase, card.clone()));
@@ -580,18 +589,19 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<Did> {
         ctx.request_repaint_after(wait);
     }
     let you = m.id == party.me;
-    let view = with(|a| a.view(&m.id));
+    // (One's own card is made here, not asked for: whether or not it is shared.)
+    let view = if you { View::Asking } else { with(|a| a.view(&m.id)) };
     let pic = crate::along::face(&m.id);
-    let who = Who { name: &m.name, pic: pic.as_ref() };
+    let who = Who { name: &m.name, pic: pic.as_ref(), own: you };
     let (title, sub);
-    // One's own card: over the span they pick, with its picture to copy or save.
+    // One's own card: over the span they pick, with its picture to copy or save; shown
+    // to them whether or not they share it in parties (see `own`).
     let span = own_span(ctx);
-    let mine = (you && matches!(view, View::Card(_))).then(|| own(span));
+    let mine = you.then(|| own(span));
     let body = match &view {
-        View::Card(_) if mine.is_some() => Body::Card(mine.as_ref().unwrap()),
+        _ if mine.is_some() => Body::Card(mine.as_ref().unwrap()),
         View::Card(c) => Body::Card(c),
         View::Asking => Body::Asking,
-        View::NotShared if you => Body::Note { icon: "\u{f023}", title: "You don't share your stats", sub: "Settings, Share my stats in parties", button: None },
         View::NotShared => {
             title = format!("{} keeps their stats to themselves", first_name(&m.name));
             Body::Note { icon: "\u{f023}", title: &title, sub: "They don't share them in parties", button: None }
@@ -605,12 +615,11 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<Did> {
     let at = pos2(row.left() - 10.0, row.top() - 6.0);
     let area = egui::Area::new(open_id().with("card")).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_TOP).fixed_pos(at).constrain(true).show(ctx, |ui| {
         ui.set_width(WIDTH);
-        let shadow = egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: egui::Color32::from_black_alpha(110) };
-        let back = ui.painter().add(egui::Shape::Noop);
-        let did = crate::stats_card::show(ui, &who, &body);
-        ui.painter().set(back, shadow.as_shape(ui.min_rect(), egui::CornerRadius::same(12)));
-        let own = mine.is_some().then(|| own_controls(ui, span)).flatten();
-        own.or(did)
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+        match &mine {
+            Some(card) => own_panel(ui, &who, card, span),
+            None => shadowed(ui, |ui| crate::stats_card::show(ui, &who, &body)),
+        }
     });
     let mut went = None;
     match area.inner {
@@ -661,13 +670,48 @@ fn own(span: Span) -> Card {
     card
 }
 
-/// Under one's own card: its span and its picture (see `stats_card::controls`).
-fn own_controls(ui: &mut Ui, span: Span) -> Option<Did> {
+/// What `add` draws, with the card's shadow under it.
+fn shadowed<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let shadow = egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: egui::Color32::from_black_alpha(110) };
+    let back = ui.painter().add(egui::Shape::Noop);
+    let top = ui.cursor().min;
+    let r = add(ui);
+    let drawn = egui::Rect::from_min_max(top, egui::pos2(top.x + ui.available_width().max(ui.min_rect().width()), ui.cursor().min.y));
+    ui.painter().set(back, shadow.as_shape(drawn, egui::CornerRadius::same(12)));
+    r
+}
+
+/// One's own card and, under it in a tray of the card's own make, its span and its
+/// picture (see `stats_card::controls`): the same beside the party's list as over the
+/// Stats page (the controls floated unframed under the one, and the other was boxed
+/// twice). Says so when the card isn't shared in parties: only they see it.
+fn own_panel(ui: &mut Ui, who: &Who, card: &Card, span: Span) -> Option<Did> {
+    let p = crate::theme::pal();
+    let did = shadowed(ui, |ui| crate::stats_card::show(ui, who, &Body::Card(card)));
+    ui.add_space(8.0);
     let copied = crate::poster::copied_ago(PICTURE).is_some_and(|ago| ago.as_secs_f32() < 2.0);
     if copied {
         ui.ctx().request_repaint_after(Duration::from_millis(400));
     }
-    crate::stats_card::controls(ui, span, crate::poster::making(PICTURE), copied)
+    let shared = crate::config::load().party_stats.on;
+    let tray = shadowed(ui, |ui| {
+        egui::Frame::new()
+            .fill(p.bg.to_opaque())
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(12)
+            .inner_margin(egui::Margin { left: 14, right: 14, top: 4, bottom: 12 })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let did = crate::stats_card::controls(ui, span, crate::poster::making(PICTURE), copied);
+                if !shared {
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(egui::RichText::new("Only you see it: you don't share your stats in parties (Settings).").size(11.5).color(p.dim)).wrap());
+                }
+                did
+            })
+            .inner
+    });
+    tray.or(did)
 }
 
 /// Does what was pressed under one's own card (`card`, as it shows).
@@ -690,9 +734,21 @@ fn own_open_id() -> egui::Id {
     egui::Id::unique("own-stats-card-open")
 }
 
-/// Opens one's own card over the Stats page (see `own_ui`).
-pub fn open_own(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(own_open_id(), true));
+/// Opens one's own card over the Stats page (see `own_ui`), over `span` where the
+/// page's span is one the card has (else the card's last).
+pub fn open_own(ctx: &egui::Context, span: Option<Span>) {
+    ctx.data_mut(|d| {
+        d.insert_temp(own_open_id(), true);
+        if let Some(span) = span {
+            d.insert_temp(span_id(), span);
+        }
+    });
+}
+
+/// Whether one's own card is open over the window (see `own_ui`): it holds Escape,
+/// Back and every shortcut, as any window over the app does (see `App::any_overlay_open`).
+pub fn own_is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(own_open_id())).unwrap_or(false)
 }
 
 /// One's own card over the window, while it is open: as friends in a party see it
@@ -700,21 +756,19 @@ pub fn open_own(ctx: &egui::Context) {
 /// copy or save. What was clicked on it that leads somewhere, as `show` gives it, if
 /// anything.
 pub fn own_ui(ctx: &egui::Context) -> Option<Did> {
-    let open = ctx.data(|d| d.get_temp::<bool>(own_open_id())).unwrap_or(false);
-    if !open {
+    if !own_is_open(ctx) {
         return None;
     }
     let span = own_span(ctx);
     let card = own(span);
     let name = crate::along::my_name();
     let pic = crate::profile::picture();
-    let who = Who { name: &name, pic: pic.as_ref() };
-    let frame = egui::Frame::new().fill(crate::theme::pal().bg.to_opaque()).corner_radius(14.0).inner_margin(12.0);
-    let modal = egui::Modal::new(own_open_id().with("modal")).frame(frame).show(ctx, |ui| {
+    let who = Who { name: &name, pic: pic.as_ref(), own: true };
+    // (No frame of its own: the card and its tray are framed, as beside the party's list.)
+    let modal = egui::Modal::new(own_open_id().with("modal")).frame(egui::Frame::NONE).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-        let did = crate::stats_card::show(ui, &who, &Body::Card(&card));
-        own_controls(ui, span).or(did)
+        own_panel(ui, &who, &card, span)
     });
     let closing = modal.should_close();
     let mut went = None;
@@ -910,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn asks_are_one_at_a_time_to_each_and_one_in_ten_seconds_in_all() {
+    fn asks_are_one_at_a_time_to_each_one_in_ten_seconds_to_each_and_one_in_two_in_all() {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut asks = Asks::default();
@@ -921,37 +975,38 @@ mod tests {
         };
         asks.open("ana", "Ana", at(0));
         asks.open("bo", "Bo", at(0));
-        // Ana's goes; Bo's waits its turn, 10 s on.
+        // Ana's goes; Bo's waits its turn, 2 s on (not 10: a second friend's card
+        // looked at straight after the first isn't held up for long).
         assert_eq!(asks.poll(at(0), |id| send(&mut sent, id)), Some(EVERY));
         assert_eq!(sent, ["ana"]);
         assert_eq!(asks.view("ana"), View::Asking);
         // Opened again while asked: no second ask to her.
         asks.open("ana", "Ana", at(1));
-        assert_eq!(asks.poll(at(5), |id| send(&mut sent, id)), Some(Duration::from_secs(5)));
+        assert_eq!(asks.poll(at(1), |id| send(&mut sent, id)), Some(Duration::from_secs(1)));
         assert_eq!(sent, ["ana"]);
-        assert!(asks.answer("ana", Got::Card(Card { streak: Some(3), ..Default::default() }), at(6)));
-        assert!(matches!(asks.view("ana"), View::Card(_)));
-        assert_eq!(asks.poll(at(10), |id| send(&mut sent, id)), None);
+        assert_eq!(asks.poll(at(2), |id| send(&mut sent, id)), None);
         assert_eq!(sent, ["ana", "bo"]);
+        assert!(asks.answer("ana", Got::Card(Card { streak: Some(3), ..Default::default() }), at(3)));
+        assert!(matches!(asks.view("ana"), View::Card(_)));
         // Bo's noobify never answers: not reached, 8 s on.
-        asks.poll(at(17), |_| unreachable!());
+        asks.poll(at(9), |_| unreachable!());
         assert_eq!(asks.view("bo"), View::Asking);
-        asks.poll(at(18), |_| unreachable!());
+        asks.poll(at(10), |_| unreachable!());
         assert_eq!(asks.view("bo"), View::Unreached);
+        // Try again: not within 10 s of the last ask to him, whoever else was asked.
+        asks.again("bo");
+        assert_eq!(asks.view("bo"), View::Asking);
+        assert_eq!(asks.poll(at(10), |_| unreachable!()), Some(Duration::from_secs(2)));
+        asks.poll(at(12), |id| send(&mut sent, id));
+        assert_eq!(sent.last().map(String::as_str), Some("bo"));
         // An answer is good for two minutes: opened again sooner, nothing is asked.
         asks.open("ana", "Ana", at(60));
         assert_eq!(asks.poll(at(60), |_| unreachable!()), None);
         asks.open("ana", "Ana", at(130));
         asks.poll(at(130), |id| send(&mut sent, id));
-        assert_eq!(sent, ["ana", "bo", "ana"]);
+        assert_eq!(sent, ["ana", "bo", "bo", "ana"]);
         // (Still shown while asked for anew.)
         assert!(matches!(asks.view("ana"), View::Card(_)));
-        // Try again, once the 10 s are up.
-        asks.again("bo");
-        assert_eq!(asks.view("bo"), View::Asking);
-        assert_eq!(asks.poll(at(135), |_| unreachable!()), Some(Duration::from_secs(5)));
-        asks.poll(at(140), |id| send(&mut sent, id));
-        assert_eq!(sent.last().map(String::as_str), Some("bo"));
         // An ask that can't go (not in the room just now) is not reached at once.
         asks.open("cy", "Cy", at(150));
         asks.poll(at(150), |_| false);
@@ -961,6 +1016,8 @@ mod tests {
         asks.open("cy", "Dee", at(151));
         assert_eq!(asks.view("cy"), View::Asking);
         assert!(!asks.answer("eve", Got::NotShared, at(152)));
+        // (In all, never more often than 2 s; to one member, never more often than 10.)
+        assert_eq!((EVERY, EACH_EVERY), (Duration::from_secs(2), Duration::from_secs(10)));
     }
 
     #[test]

@@ -311,7 +311,10 @@ fn the_pages_draw_those_through_the_theme() {
     assert!(settings.contains("theme::mark(theme::COST_HIGH)") && settings.contains("theme::mark(theme::COST_MEDIUM)"));
     assert!(views.contains("\"Fixed\" => theme::ink(theme::FIXED)"));
     let avatar = &views[views.find("fn avatar(").unwrap()..];
-    assert!(avatar[..600].contains("p.on_accent()") && !avatar[..600].contains("from_gray"));
+    // (Its letter is `initial_ink`: the accent's own ink, held 4.5:1 on the accent.)
+    assert!(avatar[..600].contains("initial_ink(&p)") && !avatar[..600].contains("from_gray"));
+    let ink = &views[views.find("fn initial_ink(").unwrap()..];
+    assert!(ink[..300].contains("p.on_accent()") && !ink[..300].contains("from_gray"));
 }
 
 /// The words a tile carries: its text, its quiet text and its accent.

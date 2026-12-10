@@ -567,6 +567,19 @@ impl Stretch {
         self.faces.iter().find(|(i, _)| i == id).and_then(|(_, text)| crate::along::unbase64(text))
     }
 
+    /// Whether play `i` counts in the recap's figures, picks, favourites and sound: heard
+    /// `SKIPPED` or more, or the last one (cut off by the party's end, not skipped). As
+    /// the mix leaves skips out, so do they: a song skipped in ten seconds isn't one of
+    /// the night's songs, nor its artist one of its artists.
+    pub fn counted(&self, i: usize) -> bool {
+        self.plays.get(i).is_some_and(|p| p.heard >= SKIPPED) || (i + 1 == self.plays.len())
+    }
+
+    /// How many plays count (see `counted`).
+    pub fn counted_len(&self) -> usize {
+        (0..self.plays.len()).filter(|&i| self.counted(i)).count()
+    }
+
     /// The party's mix: the songs in the order they played, each once, but for those
     /// skipped (heard under `SKIPPED`, the last one aside); and how many songs had to be
     /// left out, files of someone's that nothing here stood for.
@@ -1464,7 +1477,8 @@ impl Stretch {
         let mut rows: Vec<Row> = ids
             .into_iter()
             .map(|id| {
-                let mine = |p: usize| self.plays.get(p).is_some_and(|p| p.by == id);
+                // (Their picks that were heard, not skipped: see `counted`.)
+                let mine = |p: usize| self.counted(p) && self.plays.get(p).is_some_and(|p| p.by == id);
                 let go_to = {
                     let mut count: Vec<(&str, u64)> = Vec::new();
                     for r in self.reactions.iter().filter(|r| r.from == id) {
@@ -1492,7 +1506,7 @@ impl Stretch {
                 Row {
                     who: Person { id: id.clone(), name: self.name_of(&id) },
                     time_in: counted.then(|| self.time_in.iter().find(|(i, _)| *i == id).map_or(0, |(_, ms)| *ms)).filter(|ms| *ms > 0),
-                    picks: self.plays.iter().filter(|p| p.by == id).count(),
+                    picks: (0..self.plays.len()).filter(|&i| mine(i)).count(),
                     reacts: self.reactions.iter().filter(|r| r.from == id).map(|r| r.n as u64).sum(),
                     go_to,
                     pleaser,
@@ -1504,8 +1518,9 @@ impl Stretch {
     }
 
     fn sound(&self, genres: &[Option<Genres>]) -> Sound {
+        // (Skips left out: see `counted`.)
         let mut artists: Vec<(String, usize)> = Vec::new();
-        for p in &self.plays {
+        for p in self.plays.iter().enumerate().filter(|(i, _)| self.counted(*i)).map(|(_, p)| p) {
             let lead = crate::stats::first_artist(&p.track);
             if lead.is_empty() {
                 continue;
@@ -1522,7 +1537,7 @@ impl Stretch {
         let mut broad: Vec<(String, f32)> = Vec::new();
         let (mut with_style, mut with_genre) = (0usize, 0usize);
         let mut unknown: Vec<&str> = Vec::new();
-        for (i, p) in self.plays.iter().enumerate() {
+        for (i, p) in self.plays.iter().enumerate().filter(|(i, _)| self.counted(*i)) {
             let g = genres.get(i).cloned().flatten();
             let Some(g) = g.filter(|g| !g.styles.is_empty() || !g.genres.is_empty()) else {
                 if !unknown.contains(&p.key.as_str()) {
@@ -1555,14 +1570,14 @@ impl Stretch {
             }
         }
         // (A song whose only names are broad genres has no style either.)
-        let no_style = self.plays.iter().enumerate().filter(|(i, _)| genres.get(*i).cloned().flatten().is_some_and(|g| g.styles.is_empty() && !g.genres.is_empty())).map(|(_, p)| p.key.as_str());
+        let no_style = self.plays.iter().enumerate().filter(|(i, _)| self.counted(*i) && genres.get(*i).cloned().flatten().is_some_and(|g| g.styles.is_empty() && !g.genres.is_empty())).map(|(_, p)| p.key.as_str());
         for key in no_style {
             if !unknown.contains(&key) {
                 unknown.push(key);
             }
         }
         // (One played again has a style if any play of it had.)
-        let styled = |key: &str| self.plays.iter().enumerate().any(|(i, p)| p.key == key && genres.get(i).cloned().flatten().is_some_and(|g| !g.styles.is_empty()));
+        let styled = |key: &str| self.plays.iter().enumerate().any(|(i, p)| self.counted(i) && p.key == key && genres.get(i).cloned().flatten().is_some_and(|g| !g.styles.is_empty()));
         unknown.retain(|key| !styled(key));
         for s in &mut styles {
             s.1 /= with_style.max(1) as f32;
@@ -1578,14 +1593,14 @@ impl Stretch {
     }
 
     fn favourites(&self) -> Favourites {
-        // Each song once, by its first play.
+        // Each song once, by its first play; skips left out (see `counted`).
         let mut songs: Vec<usize> = Vec::new();
-        for (i, p) in self.plays.iter().enumerate() {
+        for (i, p) in self.plays.iter().enumerate().filter(|(i, _)| self.counted(*i)) {
             if !songs.iter().any(|&s| self.plays[s].key == p.key) {
                 songs.push(i);
             }
         }
-        let of = |s: usize| self.plays.iter().enumerate().filter(move |(_, p)| p.key == self.plays[s].key).map(|(i, _)| i);
+        let of = |s: usize| self.plays.iter().enumerate().filter(move |(i, p)| self.counted(*i) && p.key == self.plays[s].key).map(|(i, _)| i);
         let person = |id: &str| Person { id: id.to_owned(), name: self.name_of(id) };
         let mut loved: Option<(usize, u64, Option<String>, usize)> = None;
         for &s in &songs {
@@ -1735,7 +1750,8 @@ mod tests {
         // b2 and d4 skipped; a1 once; e5 last, so kept however short.
         assert_eq!(songs.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["youtube:a1", "youtube:c3", "youtube:e5"]);
         assert_eq!(left, 1);
-        assert_eq!(picks(&log.past[0].stretch), [("Ana".to_owned(), 4), ("Bo".to_owned(), 3), ("You".to_owned(), 1)]);
+        // (Nor are the skips anyone's picks: Ana's a1 and e5, not b2 and d4.)
+        assert_eq!(picks(&log.past[0].stretch), [("Bo".to_owned(), 3), ("Ana".to_owned(), 2), ("You".to_owned(), 1)]);
     }
 
     #[test]
@@ -2251,7 +2267,8 @@ mod tests {
         let mut log = Log::default();
         assert!(!log.like("bo1", "youtube:a1"), "no stretch yet");
         let mut at = 0;
-        play(&mut log, &mut at, "r", &[(song("a1", "host"), 30), (song("b2", "bo1"), 30)]);
+        // (Each heard past a skip's 30 s: see `Stretch::counted`.)
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 40), (song("b2", "bo1"), 40)]);
         assert!(log.like("bo1", "youtube:a1") && log.like("me1", "youtube:a1") && log.like("bo1", "youtube:b2"));
         assert!(!log.like("bo1", "youtube:a1"), "once each");
         assert!(!log.like("bo1", "youtube:zz"), "a song not in it");
@@ -2303,6 +2320,39 @@ mod tests {
         assert_eq!(r.mix().0.len(), 3);
     }
 
+    /// Skips (heard under 30 s, the last song aside) count in none of the recap's
+    /// figures, picks, sound or favourites, as the mix leaves them out: ten seconds of
+    /// a song is not one of the night's songs, nor its artist one of the night's.
+    #[test]
+    fn skips_under_thirty_seconds_count_in_none_of_the_recaps_figures() {
+        let t = |id: &str, artist: &str| Track { uri: format!("youtube:{id}"), name: format!("Song {id}"), artists: artist.into(), ..Default::default() };
+        let play = |id: &str, artist: &str, by: &str, at: u64, secs: u64| Play { key: format!("youtube:{id}"), track: t(id, artist), mix: Some(t(id, artist)), by: by.into(), at, heard: secs * 1000 };
+        let s = Stretch {
+            me: "me1".into(),
+            start: 0,
+            last: 2_000_000,
+            people: vec![("host".into(), "Ana".into()), ("me1".into(), "Me".into())],
+            plays: vec![
+                play("a", "Kept", "host", 0, 200),
+                play("b", "Skipped", "me1", 200_000, 9),
+                play("a", "Kept", "host", 210_000, 200),
+                play("b", "Skipped", "me1", 410_000, 12),
+                play("c", "Last", "me1", 430_000, 20),
+            ],
+            likes: vec![("youtube:b".into(), "host".into())],
+            ..Default::default()
+        };
+        assert_eq!(s.counted_len(), 3, "the two skips out, the last song in");
+        let night = s.night(&[]);
+        let artists: Vec<&str> = night.sound.artists.iter().map(|(a, _)| a.as_str()).collect();
+        assert!(!artists.contains(&"Skipped") && artists.contains(&"Kept"), "{artists:?}");
+        let mine = night.rows.iter().find(|r| r.who.id == "me1").unwrap();
+        assert_eq!(mine.picks, 1, "my two skips aren't picks");
+        // Played again: only the song heard both times, not the one skipped twice.
+        assert_eq!(night.favourites.again.as_ref().map(|(i, n, _)| (s.plays[*i].key.as_str(), *n)), Some(("youtube:a", 2)));
+        assert!(night.favourites.saved.is_empty(), "a song saved but skipped isn't among the favourites");
+    }
+
     #[test]
     fn a_party_started_and_ended_alone_with_nothing_heard_leaves_no_recap() {
         let mut log = Log::default();
@@ -2328,13 +2378,13 @@ mod tests {
     fn a_party_handed_on_counts_its_people_once_and_you_are_one_of_them() {
         let mut log = Log::default();
         let mut at = 1_000_000;
-        // This noobify hosts Bo...
-        for _ in 0..30 {
+        // This noobify hosts Bo (each song heard past a skip's 30 s)...
+        for _ in 0..40 {
             log.step(Some(&seen_as("you123456789", true, ("you123456789", "Me"), &[("you123456789", "Me"), ("bob123456789", "Bo")], song("a1", "you123456789"))), at);
             at += 1000;
         }
         // ...hands the party to Bo (an update), and is back in it as a member.
-        for _ in 0..30 {
+        for _ in 0..40 {
             log.step(Some(&seen_as("you123456789", false, ("bob123456789", "Bo"), &[("bob123456789", "Bo"), ("you123456789", "Me")], song("b2", "bob123456789"))), at);
             at += 1000;
         }
@@ -2352,13 +2402,14 @@ mod tests {
     fn you_are_one_person_all_through_a_stretch_begun_by_ids_of_before() {
         let mut log = Log::default();
         let mut at = 1_000_000;
-        // Begun as a noobify before kept it, by the ids of the party then...
-        for _ in 0..20 {
+        // Begun as a noobify before kept it, by the ids of the party then (each song
+        // heard past a skip's 30 s)...
+        for _ in 0..40 {
             log.step(Some(&seen("r", 2, Some(song("a1", "me1")))), at);
             at += 1000;
         }
         // ...and on by who everyone is.
-        for _ in 0..20 {
+        for _ in 0..40 {
             log.step(Some(&seen_as("you123456789", false, ("ana123456789", "Ana"), &[("ana123456789", "Ana"), ("you123456789", "Me")], song("b2", "you123456789"))), at);
             at += 1000;
         }

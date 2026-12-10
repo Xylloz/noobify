@@ -349,7 +349,7 @@ impl eframe::App for App {
         }
         // No shortcut acts under a window open over the app, wherever it is read (the
         // bars, the theme's switch, `keys`): said here, before any of them.
-        keys::hold(&ctx, shortcuts_held(self.overlay_flags()));
+        keys::hold(&ctx, shortcuts_held(self.overlay_flags(), &ctx));
         // (Before the sign-in page too: it is drawn at the size picked.)
         crate::scale::keep(&ctx, self.mini);
         // What the Discord status may say of browsing: only whether this is Dig or a
@@ -8581,17 +8581,19 @@ fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
         || f.popup_was_open
         || crate::party_log::showing().is_some()
         || crate::member_stats::is_open(ctx)
+        || crate::member_stats::own_is_open(ctx)
         || egui::Popup::is_any_open(ctx)
 }
 
 /// Whether a window is open over the app that keeps the keyboard to itself: a dialog
-/// or a sheet (see `keys::hold`). Not a menu, the queue's drawer, a floating card or
-/// the video filling the screen: Space still pauses under those, as it did.
-fn shortcuts_held(f: OverlayFlags) -> bool {
+/// or a sheet (see `keys::hold`), one's own stats card over the window among them. Not
+/// a menu, the queue's drawer, a floating card or the video filling the screen: Space
+/// still pauses under those, as it did.
+fn shortcuts_held(f: OverlayFlags, ctx: &egui::Context) -> bool {
     // (Every flag named: one added for a new window doesn't build until it is put
     // on one side or the other here.)
     let OverlayFlags { dialog, end_party_ask, local_edit, versions, news, feedback, save_to, download_ask, export_ask, download_fails, shortcuts, video_full: _, popup_was_open: _ } = f;
-    shortcuts || dialog || end_party_ask || local_edit || versions || news || feedback || save_to || download_ask || export_ask || download_fails || crate::party_log::showing().is_some()
+    shortcuts || dialog || end_party_ask || local_edit || versions || news || feedback || save_to || download_ask || export_ask || download_fails || crate::party_log::showing().is_some() || crate::member_stats::own_is_open(ctx)
 }
 
 /// Whether Escape this frame is the queue drawer's to close it: it's open, nothing is
@@ -13008,7 +13010,13 @@ fn avatar(ui: &Ui, rect: Rect, name: &str) {
     let p = pal();
     let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
     ui.painter().circle_filled(rect.center(), rect.width() / 2.0, p.accent);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), p.on_accent());
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), initial_ink(&p));
+}
+
+/// The ink of the letter on someone's mark (the accent's fill): the accent's own, held
+/// to read at 4.5:1 at least (the letter is small; it was 3.94:1 on some themes).
+pub(crate) fn initial_ink(p: &theme::Palette) -> Color32 {
+    theme::reads_on(p.on_accent(), p.accent.to_opaque(), theme::TEXT_CONTRAST)
 }
 
 /// Copies the link that invites a friend to the party (starting one, as its host, if
@@ -13035,8 +13043,13 @@ fn invite(ctx: &egui::Context, hosting: bool) -> String {
 fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, removable: bool) {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    // Their listening stats, by a right click or their picture (see `member_stats`).
+    // Their listening stats, by a click on their row or their picture, or a right
+    // click (see `member_stats`).
     crate::member_stats::row_drawn(ui.ctx(), &m.id, rect);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, p.hover);
+    }
     let menu = |ui: &mut Ui| {
         crate::member_stats::menu_item(ui, m, you);
         if !removable {
@@ -13060,7 +13073,7 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
     crate::entity_menu::context(&resp, menu);
     let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
     let pic = ui.interact(mark, ui.scope_id().with(("member-face", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if pic.clicked() {
+    if pic.clicked() || resp.clicked() {
         crate::member_stats::open(ui.ctx(), m);
     }
     face(ui, mark, &m.name, crate::along::face(&m.id).as_ref());
@@ -13073,7 +13086,8 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
     }
     // The crown after the name, which is cut short to leave it room.
     let crown_w = if host { 20.0 } else { 0.0 };
-    let room = (rect.right() - left - crown_w - 4.0 - if removable { 24.0 } else { 0.0 }).max(20.0);
+    let more_w = member_more_w(removable);
+    let room = (rect.right() - left - crown_w - 4.0 - more_w).max(20.0);
     let text = Rect::from_min_size(pos2(left, name_y - 10.0), vec2(room, 20.0));
     text_in(ui, text, &name, 14.0, p.text);
     if host {
@@ -13081,7 +13095,8 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
         ui.painter().text(pos2(left + w + 6.0, name_y), Align2::LEFT_CENTER, "\u{f01a5}", FontId::proportional(14.0), p.accent2);
     }
     if !m.status.is_empty() {
-        text_in(ui, Rect::from_min_size(pos2(left, status_y - 8.0), vec2(rect.right() - left, 16.0)), &m.status, 12.0, p.dim);
+        // (Short of the host's ⋯ too, as the name is: it ran under it.)
+        text_in(ui, Rect::from_min_size(pos2(left, status_y - 8.0), vec2((rect.right() - left - more_w).max(20.0), 16.0)), &m.status, 12.0, p.dim);
     }
     let what = if host { "the party's host: what they play, everyone hears" } else { "listening along" };
     let hover = match crate::along::status_in_full(&m.status) {
@@ -13089,6 +13104,11 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
         None => format!("{}, {what}", m.name),
     };
     resp.on_hover_text(hover);
+}
+
+/// The room the host's ⋯ takes at the end of a member's row (`removable`: it is there).
+fn member_more_w(removable: bool) -> f32 {
+    if removable { 28.0 } else { 0.0 }
 }
 
 /// The row under a party's list that invites someone, drawn as one more in the list.
@@ -15683,13 +15703,68 @@ mod popups_part2_review_tests {
         assert!(matches!(crate::songs::sticky_menu().close_behavior, egui::PopupCloseBehavior::CloseOnClickOutside));
     }
 
+    /// A party member's row: its status stays clear of the host's ⋯ (it ran 24 points
+    /// under it), and a click anywhere on the row opens their stats card, as a click on
+    /// their picture did.
+    #[test]
+    fn a_party_members_row_keeps_its_status_clear_of_the_more_button_and_opens_their_card() {
+        let m = crate::along::Member { id: "peer-row".into(), name: "Alexandria Ocasio the Third of Her Name".into(), status: "Playing from SoundCloud, a status long enough to reach the end".into(), lead: false, who: String::new() };
+        for width in [220.0f32, 280.0, 340.0] {
+            let texts = crate::poster::guard::drawn(vec2(width, 60.0), |ui| member_row(ui, &m, true, false, true));
+            assert!(texts.iter().any(|t| t.text == crate::songs::MORE), "{width}: the ⋯ is drawn");
+            let over = crate::poster::guard::overlaps(&texts);
+            assert!(over.is_empty(), "{width}: {over:#?}");
+        }
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let screen = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 60.0)));
+        let at = pos2(150.0, 22.0);
+        let press = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert!(!crate::member_stats::is_open(&ctx));
+        for events in [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)]] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ui| member_row(ui, &m, false, false, false));
+            out.textures_delta.clear();
+        }
+        assert!(crate::member_stats::is_open(&ctx), "a click on the row opens the card");
+    }
+
+    /// One's own stats card over the window (Share my stats card, on the Stats page)
+    /// holds Escape and Back (Escape went back a page under it, the Stats page gone
+    /// from behind the card) and every shortcut (Space paused the music under it), as
+    /// a dialog does; closed, they are the app's again.
+    #[test]
+    fn ones_own_stats_card_holds_escape_and_the_shortcuts() {
+        let ctx = egui::Context::default();
+        let none = OverlayFlags::default();
+        assert!(!overlay_is_open(none, &ctx, true) && !shortcuts_held(none, &ctx));
+        crate::member_stats::open_own(&ctx, None);
+        assert!(crate::member_stats::own_is_open(&ctx));
+        assert!(overlay_is_open_above_drawer(none, &ctx), "Escape and Back are the card's");
+        assert!(overlay_is_open(none, &ctx, true) && overlay_is_open(none, &ctx, false));
+        assert!(!drawer_takes_escape(true, none, &ctx), "nor the queue's drawer's under it");
+        assert!(shortcuts_held(none, &ctx), "Space and the rest are held");
+        // As the app says it each frame: Space under the card is no shortcut.
+        let space = egui::RawInput { events: vec![egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }], ..Default::default() };
+        let mut acts = None;
+        let mut out = ctx.run_ui(space, |ui| {
+            keys::hold(ui.ctx(), shortcuts_held(none, ui.ctx()));
+            acts = Some(keys::pressed(ui.ctx()));
+        });
+        out.textures_delta.clear();
+        assert_eq!(acts, Some(Vec::new()), "Space reached the player under the card");
+        // Closed (its own Escape, or a click outside), the app has them back.
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("own-stats-card-open"), false));
+        assert!(!crate::member_stats::own_is_open(&ctx) && !shortcuts_held(none, &ctx) && !overlay_is_open(none, &ctx, true));
+    }
+
     /// Every dialog and sheet keeps the shortcuts from what is under it (`keys::hold`,
     /// said once a frame in `App::ui` and read by every `keys::pressed` and `keys::hit`);
     /// a menu, the video filling the screen and nothing at all don't.
     #[test]
     fn every_dialog_holds_the_shortcuts_and_a_menu_does_not() {
         let none = OverlayFlags::default();
-        assert!(!shortcuts_held(none));
+        let ctx = egui::Context::default();
+        assert!(!shortcuts_held(none, &ctx));
         let windows: [(&str, OverlayFlags); 11] = [
             ("dialog", OverlayFlags { dialog: true, ..none }),
             ("shortcuts", OverlayFlags { shortcuts: true, ..none }),
@@ -15704,20 +15779,20 @@ mod popups_part2_review_tests {
             ("download_fails", OverlayFlags { download_fails: true, ..none }),
         ];
         for (name, f) in windows {
-            assert!(shortcuts_held(f), "shortcuts reached under {name}");
+            assert!(shortcuts_held(f, &ctx), "shortcuts reached under {name}");
         }
-        assert!(!shortcuts_held(OverlayFlags { popup_was_open: true, ..none }));
-        assert!(!shortcuts_held(OverlayFlags { video_full: true, ..none }));
+        assert!(!shortcuts_held(OverlayFlags { popup_was_open: true, ..none }, &ctx));
+        assert!(!shortcuts_held(OverlayFlags { video_full: true, ..none }, &ctx));
         // Every flag is on one side or the other: `shortcuts_held` names them all, with
         // no `..`, so a new one is a build error there until it is decided.
-        let held = &include_str!("views.rs")[include_str!("views.rs").find("fn shortcuts_held(f: OverlayFlags) -> bool {").unwrap()..];
+        let held = &include_str!("views.rs")[include_str!("views.rs").find("fn shortcuts_held(f: OverlayFlags, ctx: &egui::Context) -> bool {").unwrap()..];
         let held = &held[..held.find("\n}\n").unwrap()];
         assert!(held.contains("let OverlayFlags {") && !held.contains(".."));
         // One place says it, before anything reads a key; and only `keys` (which
         // closes the sheet by its own shortcut) reads past it.
         let src = include_str!("views.rs");
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
-        let said = code.find("keys::hold(&ctx, shortcuts_held(self.overlay_flags()));").expect("said each frame");
+        let said = code.find("keys::hold(&ctx, shortcuts_held(self.overlay_flags(), &ctx));").expect("said each frame");
         for read in ["crate::scale::keep(&ctx, self.mini);", "self.top_bar(ui)", "self.player_bar(ui)", "self.keys(&ctx);"] {
             assert!(code.find(read).unwrap() > said, "{read} reads the keys before the hold is said");
         }

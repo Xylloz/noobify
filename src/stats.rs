@@ -952,6 +952,21 @@ pub(crate) fn known_face(artist: &str) -> Option<String> {
     KNOWN.lock().unwrap().as_ref()?.0.get(&artist.to_lowercase())?.as_ref()?.1.clone()
 }
 
+/// Dresses `plays` with what `look_up` already found, asking nothing: so one's own stats
+/// card names the same artists and albums, with the same covers, as the Stats page does
+/// (see `Looks::dress`). Before the page has looked anything up, they are left as logged.
+pub(crate) fn dress_known(plays: &mut [Play]) {
+    let looks = {
+        let known = KNOWN.lock().unwrap();
+        let Some((faces, songs)) = known.as_ref() else { return };
+        Looks {
+            faces: faces.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))).collect(),
+            songs: songs.iter().filter_map(|(k, v)| Some((k.clone(), v.clone()?))).collect(),
+        }
+    };
+    plays.iter_mut().for_each(|p| looks.dress(p));
+}
+
 /// Looks up the artists and songs in the log, the most listened to first. Slow the
 /// first time (it asks the catalogue about each); answers are remembered, so asking
 /// again after a new listen only looks up what is new. Run it off the main thread.
@@ -1057,9 +1072,30 @@ pub(crate) fn offset() -> i64 {
             let off = minutes(&here) - minutes(&utc) + days * 1440;
             (off as f64 / 15.0).round() as i64 * 15 * 60
         }
-        #[cfg(not(windows))]
+        // (The C library's own reckoning of the local zone, summer time and all: as UTC,
+        // every listen on Linux and macOS fell on the wrong hour and, near midnight, day.)
+        #[cfg(unix)]
+        {
+            local_offset_now()
+        }
+        #[cfg(not(any(windows, unix)))]
         0
     })
+}
+
+/// How far the local zone (`TZ`, else the system's) is from UTC now, in seconds.
+#[cfg(unix)]
+fn local_offset_now() -> i64 {
+    // SAFETY: `time` with no pointer only answers; `localtime_r` writes the one `tm`
+    // it is given (zeroed: a plain C struct) and nothing shared.
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+        return 0;
+    }
+    // (Within a day of UTC, on quarter hours: anything else is not a zone.)
+    let off = tm.tm_gmtoff as i64;
+    if off.abs() <= 86_400 { (off as f64 / 900.0).round() as i64 * 900 } else { 0 }
 }
 
 /// The local day a moment falls on (days since 1970).
@@ -1180,8 +1216,9 @@ fn time_name(secs: i64) -> String {
     if twelve_hour() { format!("{}:{min:02} {}", (hour + 11) % 12 + 1, if hour < 12 { "AM" } else { "PM" }) } else { format!("{hour:02}:{min:02}") }
 }
 
+/// "1 play", "12,480 plays": thousands set apart, as everywhere stats are said.
 fn count(n: u32, one: &str) -> String {
-    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+    if n == 1 { format!("1 {one}") } else { format!("{} {one}s", crate::catalog::grouped(n as u64)) }
 }
 
 // ── Adding it up ────────────────────────────────────────────────────────────
@@ -1621,7 +1658,9 @@ fn title(ui: &mut Ui, text: &str, more: Option<&str>) -> bool {
 /// The small label over a figure, and the figure.
 fn fact(ui: &Ui, rect: Rect, label: &str, value: &str) {
     let p = theme::pal();
-    ui.painter().text(rect.left_top(), Align2::LEFT_TOP, label, FontId::proportional(11.5), p.dim);
+    // (Both in the room given, ending in "…" where it is too narrow: "Longest streak"
+    // ran into the next one in a narrow pane.)
+    font_in(ui, Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 15.0)), label, FontId::proportional(11.5), p.dim);
     font_in(ui, Rect::from_min_max(pos2(rect.left(), rect.top() + 17.0), rect.max), value, FontId::new(16.0, theme::bold()), p.text);
 }
 
@@ -1765,6 +1804,14 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
     let p = theme::pal();
     let mut clicked = None;
     let list = rows.next();
+    // Each row's plays and time, at its end: as wide as the widest of them says, and
+    // only where the names keep `TITLE_LEAST` beside it (they were written over by it,
+    // a fixed 150 short of the widest, and starved to a few letters in two columns).
+    // Without the room, they are said on hover.
+    let stat = |item: &Top| format!("{} · {}", count(item.plays, "play"), length(item.ms));
+    let stat_w = items.iter().map(|item| ui.painter().layout_no_wrap(stat(item), FontId::monospace(11.5), p.dim).size().x).fold(0.0, f32::max);
+    let chrome = if round { CHROME / 2.0 } else { CHROME };
+    let room = ranked_stat_room(ui.available_width(), stat_w, chrome);
     for (i, item) in items.iter().enumerate() {
         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
         if !ui.is_rect_visible(row) {
@@ -1778,9 +1825,7 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
         ui.painter().text(pos2(inner.left() + 10.0, inner.center().y), Align2::CENTER_CENTER, (first + i).to_string(), FontId::monospace(12.0), p.dim);
         let art = Rect::from_min_size(pos2(inner.left() + 26.0, inner.top()), vec2(inner.height(), inner.height()));
         cover(ui, art, item.art.as_deref(), if round { inner.height() / 2.0 } else { 5.0 }, &item.name, if round { Kind::Artist } else { Kind::Album });
-        let room = if row.width() > 330.0 { 150.0 } else { 0.0 };
         // (A song's heart and ⋯, or an artist's ⋯, end the row: see `Rows`.)
-        let chrome = if round { CHROME / 2.0 } else { CHROME };
         let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - room - chrome, inner.bottom()));
         if item.sub.is_empty() {
             text_in(ui, words.shrink2(vec2(0.0, 9.0)), &item.name, 13.5, p.text);
@@ -1788,9 +1833,12 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
             text_in(ui, words.with_max_y(inner.center().y), &item.name, 13.5, p.text);
             text_in(ui, words.with_min_y(inner.center().y), &item.sub, 11.5, p.dim);
         }
-        if room > 0.0 {
-            ui.painter().text(inner.right_center() - vec2(chrome, 0.0), Align2::RIGHT_CENTER, format!("{} · {}", count(item.plays, "play"), length(item.ms)), FontId::monospace(11.5), p.dim);
-        }
+        let resp = if room > 0.0 {
+            ui.painter().text(inner.right_center() - vec2(chrome, 0.0), Align2::RIGHT_CENTER, stat(item), FontId::monospace(11.5), p.dim);
+            resp
+        } else {
+            resp.on_hover_text(stat(item))
+        };
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         if round {
             rows.thing(ui, Ranked::Artists, item, (list, i), &resp, chrome_spots(row)[0]);
@@ -1802,6 +1850,20 @@ fn ranked_rows(ui: &mut Ui, items: &[Top], first: usize, most: f32, by_time: boo
         }
     }
     clicked
+}
+
+/// The least a ranked row's names keep beside its plays and time.
+const TITLE_LEAST: f32 = 120.0;
+/// The gap between a ranked row's names and its plays and time.
+const STAT_GAP: f32 = 12.0;
+
+/// How much of a ranked row `width` wide its plays and time take (`stat_w` the widest
+/// of them, `chrome` the heart and ⋯ after them): all they need and a gap, where the
+/// names keep `TITLE_LEAST` beside them; else none, and they are not written.
+fn ranked_stat_room(width: f32, stat_w: f32, chrome: f32) -> f32 {
+    // (The row's padding, its place and its cover before the names: see `ranked_rows`.)
+    let names = width - 16.0 - 26.0 - 38.0 - 10.0 - chrome;
+    if names - stat_w - STAT_GAP >= TITLE_LEAST { stat_w + STAT_GAP } else { 0.0 }
 }
 
 /// Ranked rows in two columns when there is room for them.
@@ -1825,7 +1887,16 @@ fn ranked(ui: &mut Ui, items: &[Top], by_time: bool, round: bool, rows: &mut Row
 fn listen_rows(ui: &mut Ui, heard: &[&Play], today: i64, dated: bool, rows: &mut Rows) -> Option<usize> {
     let p = theme::pal();
     let list = rows.next();
-    let gutter = if dated { 132.0 } else if twelve_hour() { 66.0 } else { 50.0 };
+    let when_of = |play: &Play| {
+        let time = time_name((play.at as i64 + offset()).rem_euclid(86_400));
+        if dated { format!("{}  {time}", match today - day_of(play.at) { 0 => "Today".to_owned(), 1 => "Yesterday".to_owned(), _ => short_day(day_of(play.at), today) }) } else { time }
+    };
+    // The times' column as wide as its widest ("Yesterday  11:45 PM" ran into the
+    // covers in a fixed one), and each listen's length after the song where the song
+    // keeps `TITLE_LEAST` beside it: else said on hover.
+    let wide = |text: String| ui.painter().layout_no_wrap(text, FontId::monospace(11.5), p.dim).size().x;
+    let gutter = heard.iter().map(|play| wide(when_of(play))).fold(0.0, f32::max) + 14.0;
+    let long_w = heard.iter().map(|play| wide(length(play.ms as u64))).fold(0.0, f32::max) + STAT_GAP;
     let mut clicked = None;
     for (i, play) in heard.iter().enumerate() {
         let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
@@ -1836,15 +1907,20 @@ fn listen_rows(ui: &mut Ui, heard: &[&Play], today: i64, dated: bool, rows: &mut
             ui.painter().rect_filled(row, 6.0, p.text.gamma_multiply(0.06));
         }
         let inner = row.shrink2(vec2(8.0, 5.0));
-        let time = time_name((play.at as i64 + offset()).rem_euclid(86_400));
-        let when = if dated { format!("{}  {time}", match today - day_of(play.at) { 0 => "Today".to_owned(), 1 => "Yesterday".to_owned(), _ => short_day(day_of(play.at), today) }) } else { time };
-        ui.painter().text(inner.left_center(), Align2::LEFT_CENTER, when, FontId::monospace(11.5), p.dim);
         let art = Rect::from_min_size(pos2(inner.left() + gutter, inner.top()), vec2(inner.height(), inner.height()));
+        font_in(ui, inner.with_max_x(art.left() - 6.0), &when_of(play), FontId::monospace(11.5), p.dim);
         cover(ui, art, play.art.as_deref(), 4.0, &play.name, Kind::Album);
-        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - 64.0 - CHROME, inner.bottom()));
+        let names = inner.right() - CHROME - art.right() - 10.0;
+        let long_room = if names - long_w >= TITLE_LEAST { long_w } else { 0.0 };
+        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - long_room - CHROME, inner.bottom()));
         text_in(ui, words.with_max_y(inner.center().y), &play.name, 13.0, p.text);
         text_in(ui, words.with_min_y(inner.center().y), &play.artist, 11.5, p.dim);
-        ui.painter().text(inner.right_center() - vec2(CHROME, 0.0), Align2::RIGHT_CENTER, length(play.ms as u64), FontId::monospace(11.5), p.dim);
+        let resp = if long_room > 0.0 {
+            ui.painter().text(inner.right_center() - vec2(CHROME, 0.0), Align2::RIGHT_CENTER, length(play.ms as u64), FontId::monospace(11.5), p.dim);
+            resp
+        } else {
+            resp.on_hover_text(length(play.ms as u64))
+        };
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         rows.song(ui, play, (list, i), &resp);
         if resp.clicked() {
@@ -2001,13 +2077,39 @@ fn average_label(area: Rect, chart: Rect, y: f32, size: egui::Vec2, bars: &[Rect
     if bars.iter().any(|bar| bar.intersects(on_line.expand(2.0))) { Rect::from_min_size(pos2(chart.right() - size.x, area.top()), size) } else { on_line }
 }
 
+/// The room a share's percentage takes at the end of its row.
+const SHARE_PCT: f32 = 44.0;
+
+/// Whether a share's row `width` wide has its note (`note_w` wide) beside its name
+/// (`name_w`), a gap between and the percentage after.
+fn share_row_noted(width: f32, name_w: f32, note_w: f32) -> bool {
+    name_w + 10.0 + note_w + SHARE_PCT <= width
+}
+
+/// Whether the listening clock has the day's parts beside its dial, in a card `width`
+/// wide: on a 12-hour clock, where the dial and the parts' notes ("12 PM – 5 PM") are
+/// wider, only from 475.
+fn clock_beside(width: f32, twelve: bool) -> bool {
+    width >= if twelve { 475.0 } else { 400.0 }
+}
+
 /// A named share of the whole: its name, a note, a percentage and a bar.
 fn share_row(ui: &mut Ui, name: &str, note: &str, share: f32, lead: bool) {
     let p = theme::pal();
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    ui.painter().text(row.left_top() + vec2(0.0, 4.0), Align2::LEFT_TOP, name, FontId::proportional(13.0), p.text);
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    // The note only where it and the name both fit, the name never under it ("Afternoon"
+    // ran into "12 PM – 5 PM" on a 12-hour clock): else the note is said on hover.
+    let wide = |text: &str, font: FontId| ui.painter().layout_no_wrap(text.to_owned(), font, p.dim).size().x;
+    let note_w = wide(note, FontId::monospace(10.5));
+    let noted = share_row_noted(row.width(), wide(name, FontId::proportional(13.0)), note_w);
+    let name_end = if noted { row.right() - SHARE_PCT - note_w - 10.0 } else { row.right() - SHARE_PCT };
+    text_in(ui, Rect::from_min_max(pos2(row.left(), row.top() + 2.0), pos2(name_end, row.top() + 20.0)), name, 13.0, p.text);
     ui.painter().text(row.right_top() + vec2(0.0, 5.0), Align2::RIGHT_TOP, format!("{}%", (share * 100.0).round()), FontId::monospace(12.0), p.text);
-    ui.painter().text(pos2(row.right() - 44.0, row.top() + 6.0), Align2::RIGHT_TOP, note, FontId::monospace(10.5), p.dim);
+    if noted {
+        ui.painter().text(pos2(row.right() - SHARE_PCT, row.top() + 6.0), Align2::RIGHT_TOP, note, FontId::monospace(10.5), p.dim);
+    } else {
+        resp.on_hover_text(note);
+    }
     let track = Rect::from_min_max(pos2(row.left(), row.top() + 26.0), pos2(row.right(), row.top() + 31.0));
     ui.painter().rect_filled(track, 2.5, p.text.gamma_multiply(0.10));
     ui.painter().rect_filled(track.with_max_x(track.left() + track.width() * share), 2.5, if lead { p.accent } else { p.accent.gamma_multiply(0.55) });
@@ -2055,7 +2157,7 @@ fn clock(ui: &mut Ui, hours: &[u32; 24]) {
             share_row(ui, name, &format!("{} – {}", hour_name(*from, true), hour_name(*to, true)), sums[i] as f32 / total as f32, part(peak) == i);
         }
     };
-    if ui.available_width() >= 400.0 {
+    if clock_beside(ui.available_width(), twelve_hour()) {
         ui.horizontal(|ui| {
             dial(ui);
             ui.add_space(14.0);
@@ -2203,6 +2305,352 @@ fn read_for(mut plays: Vec<Play>, looks: &Looks, dress: bool, span: u16, today: 
     }
     let sum = summarise(&plays, looks, span, today);
     (plays, sum)
+}
+
+/// The span of one's own stats card that a span of the page (`App::stats_span`) is,
+/// where the card has it: the last 30 days, or all time. (Others leave it as it was.)
+fn card_span(span: u16) -> Option<crate::stats_card::Span> {
+    match SPANS.get(span as usize).map(|(_, days)| *days) {
+        Some(30) => Some(crate::stats_card::Span::Month),
+        Some(0) => Some(crate::stats_card::Span::AllTime),
+        _ => None,
+    }
+}
+
+/// What the page is drawn from: the summary for its span (`span`, as `App::stats_span`
+/// has it) and day, the listens it was added up from, the years there is listening
+/// from, and what is open on it (see the `App::stats_*` fields).
+struct PageIn<'a> {
+    s: &'a Summary,
+    all: &'a [Play],
+    today: i64,
+    span: u16,
+    years: &'a [u16],
+    open_day: Option<i64>,
+    more: u8,
+    opened: u8,
+    jump: bool,
+}
+
+/// The page, `width` wide: its header, its figures and everything under them. What was
+/// done on it: a thing to do, a span picked, a ranking's "See all" flipped, Import.
+fn page(ui: &mut Ui, width: f32, v: &PageIn, rows: &mut Rows) -> (Option<Todo>, Option<u16>, Option<u8>, Option<()>) {
+    let p = theme::pal();
+    let PageIn { s, all, today, span, years, open_day, more, opened, jump } = *v;
+    let (mut todo, mut pick, mut flip, mut import) = (None, None, None, None);
+    'page: {
+        ui.set_width(width);
+        ui.add_space(6.0);
+        let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
+        // (Import: the same picker as Settings' Import, Spotify's export, its
+        // .zip or its listening history files, among what it takes. Share:
+        // their stats card, to copy or save as a picture.)
+        const LINKS: [&str; 2] = ["Import history…", "Share my stats card"];
+        // In a narrow pane (the library and the queue both open in a small
+        // window) the links go on a row of their own under the title: at the
+        // row's right end they were written over the title's last letters.
+        let wide = |words: &str, font: FontId| ui.painter().layout_no_wrap(words.to_owned(), font, p.text).size().x;
+        let beside = header_beside(width, wide(&name, FontId::new(26.0, theme::bold())), &LINKS.map(|l| wide(l, FontId::proportional(12.5))));
+        let mut links = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
+            if beside {
+                links = Some(header_links(ui, LINKS));
+            }
+        });
+        let [wants_import, wants_share] = links.unwrap_or_else(|| ui.horizontal(|ui| header_links(ui, LINKS)).inner);
+        if wants_import.clicked() {
+            import = Some(());
+        }
+        if wants_share.clicked() {
+            // (Over the span picked here, where the card has it: the last 30 days, or all.)
+            crate::member_stats::open_own(ui.ctx(), card_span(span));
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+            for (i, (name, _)) in SPANS.iter().enumerate() {
+                if chip(ui, name, span as usize == i) {
+                    pick = Some(i as u16);
+                }
+            }
+            // A year of its own for each one there is listening from.
+            if years.len() > 1 || years.first().is_some_and(|y| *y as i64 != civil(today).0) {
+                ui.add_space(8.0);
+                for year in years {
+                    if chip(ui, &year.to_string(), span == *year) {
+                        pick = Some(*year);
+                    }
+                }
+            }
+        });
+        ui.add_space(12.0);
+
+        // The total, how it compares with the time before, and the chart.
+        let cold = s.plays < COLD_START;
+        card(ui, 16, |ui| {
+            // The span's days at the right; under it in a pane too narrow for both,
+            // where the two were written over each other.
+            let days = format!("{} – {}", short_day(s.from, today), short_day(s.to, today));
+            let both = ui.painter().layout_no_wrap("Time listened".to_owned(), FontId::proportional(12.0), p.dim).size().x + 12.0 + ui.painter().layout_no_wrap(days.clone(), FontId::monospace(11.5), p.dim).size().x;
+            let beside = both <= ui.available_width();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Time listened").size(12.0).color(p.dim));
+                if beside {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(days.clone()).size(11.5).monospace().color(p.dim));
+                    });
+                }
+            });
+            if !beside {
+                ui.label(RichText::new(days).size(11.5).monospace().color(p.dim));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(length(s.time)).size(34.0).family(theme::bold()).color(p.text));
+                if let Some(change) = s.delta {
+                    let ink = if change >= 0 { p.accent2 } else { p.dim };
+                    let words = format!("{} {}%  {}", if change >= 0 { "▲" } else { "▼" }, change.abs(), compared_with(span));
+                    ui.add(egui::Label::new(RichText::new(format!(" {words} ")).size(11.5).background_color(ink.gamma_multiply(0.16)).color(if p.light() { p.text } else { ink })).extend());
+                }
+                if !cold && s.days_listened > 0 {
+                    // (Whole, on the next line when it doesn't fit: never broken in two.)
+                    ui.add(egui::Label::new(RichText::new(format!("{} on a day you listen", length(s.time / s.days_listened as u64))).size(12.0).color(p.dim)).extend());
+                }
+            });
+            if cold {
+                ui.add_space(4.0);
+                let why = if all.len() < COLD_START as usize { format!("Your top songs, artists and listening habits show up here after {COLD_START} listens.") } else { "Not many listens in this time yet. Try a longer one.".to_owned() };
+                ui.label(RichText::new(why).size(12.5).color(p.dim));
+            } else {
+                ui.add_space(8.0);
+                bars(ui, &s, open_day, &mut todo);
+            }
+        });
+        if cold {
+            break 'page;
+        }
+
+        // The four figures, in one row or two.
+        ui.add_space(10.0);
+        card(ui, 0, |ui| {
+            let figures = [(s.plays, "plays", "Every listen, newest first"), (s.songs, "songs", "Every song, most played first"), (s.artist_count, "artists", "Every artist, most played first"), (s.streak, "day streak", "The days you listened")];
+            let per = if width >= 560.0 { 4 } else { 2 };
+            let (cell_w, cell_h) = (width / per as f32, 74.0);
+            let (area, _) = ui.allocate_exact_size(vec2(width, cell_h * (4 / per) as f32), Sense::hover());
+            for (i, (figure, what, hint)) in figures.iter().enumerate() {
+                let cell = Rect::from_min_size(area.min + vec2((i % per) as f32 * cell_w, (i / per) as f32 * cell_h), vec2(cell_w, cell_h));
+                let resp = ui.interact(cell, ui.scope_id().with(("figure", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(*hint);
+                let lit = opened == i as u8 + 1;
+                if resp.hovered() || lit {
+                    ui.painter().rect_filled(cell.shrink(3.0), 8.0, p.text.gamma_multiply(if lit { 0.08 } else { 0.05 }));
+                }
+                if i % per > 0 {
+                    ui.painter().vline(cell.left(), cell.y_range().shrink(14.0), Stroke::new(1.0, p.border));
+                }
+                if i >= per {
+                    ui.painter().hline(cell.x_range().shrink(14.0), cell.top(), Stroke::new(1.0, p.border));
+                }
+                let inner = cell.shrink2(vec2(16.0, 13.0));
+                // The figure short of "See all", never under it (a count of five or six
+                // figures ran into it); its thousands set apart, as the card's picture says it.
+                let see = if lit { "Close" } else { "See all" };
+                let see_w = ui.painter().layout_no_wrap(see.to_owned(), FontId::proportional(11.0), p.dim).size().x;
+                font_in(ui, inner.with_max_y(inner.top() + 26.0).with_max_x(inner.right() - see_w - 8.0), &crate::catalog::grouped(*figure as u64), FontId::new(21.0, theme::bold()), if lit { p.accent } else { p.text });
+                let what = if *figure == 1 && *what != "day streak" { what.trim_end_matches('s') } else { what };
+                ui.painter().text(inner.left_bottom(), Align2::LEFT_BOTTOM, what, FontId::proportional(12.0), p.dim);
+                // Says there is a list behind the figure: level with the figure, where
+                // it has room beside even the longest word under it ("day streak").
+                ui.painter().text(pos2(inner.right(), inner.top() + 13.0), Align2::RIGHT_CENTER, see, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { theme::quiet(0.6) });
+                if resp.clicked() {
+                    todo = Some(Todo::Open(i as u8 + 1));
+                }
+            }
+        });
+
+        // What one of the figures counts, opened by clicking it.
+        if opened > 0 {
+            let name = ["Every listen", "Every song", "Every artist", "The days you listened"][(opened as usize - 1).min(3)];
+            if title(ui, name, Some("Close")) {
+                todo = Some(Todo::Open(opened));
+            }
+            match opened {
+                1 => {
+                    let heard: Vec<&Play> = all.iter().rev().filter(|p| (s.from..=s.to).contains(&day_of(p.at))).take(300).collect();
+                    card(ui, 6, |ui| {
+                        if let Some(i) = listen_rows(ui, &heard, today, true, rows) {
+                            todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
+                        }
+                    });
+                    if s.plays > 300 {
+                        ui.label(RichText::new(format!("The newest 300 of {}.", crate::catalog::grouped(s.plays as u64))).size(11.5).color(p.dim));
+                    }
+                }
+                2 => {
+                    if let Some(i) = ranked(ui, &s.tracks, false, false, rows) {
+                        todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
+                    }
+                }
+                3 => {
+                    if let Some(i) = ranked(ui, &s.artists, false, true, rows) {
+                        todo = Some(artist_todo(&s.artists[i]));
+                    }
+                }
+                _ => card(ui, 6, |ui| {
+                    if let Some(day) = day_rows(ui, &s) {
+                        todo = Some(Todo::Day(day, false));
+                    }
+                }),
+            }
+        }
+
+        // One day's listens, opened from the chart or the calendar.
+        if let Some(day) = open_day {
+            let heard: Vec<&Play> = all.iter().filter(|p| day_of(p.at) == day).collect();
+            let total: u64 = heard.iter().map(|p| p.ms as u64).sum();
+            // Opened from below (the busiest day, the calendar): its list is
+            // up here, out of sight, so the page is taken up to it.
+            if jump {
+                ui.scroll_to_cursor(Some(Align::TOP));
+            }
+            if title(ui, &format!("{}  ·  {} · {}", day_title(day, today), count(heard.len() as u32, "play"), length(total)), Some("Close")) {
+                todo = Some(Todo::Day(day, false));
+            }
+            card(ui, 6, |ui| {
+                let shown = &heard[..heard.len().min(200)];
+                if let Some(i) = listen_rows(ui, shown, today, false, rows) {
+                    todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
+                }
+            });
+        }
+
+        // Rankings. Bit 1 of `more` opens all artists, 2 all songs, 4 all albums, 8 all mixes.
+        let see = |bit: u8, many: bool| many.then_some(if more & bit != 0 { "Show less" } else { "See all" });
+        let per = (((width + 14.0) / 138.0).floor() as usize).max(2);
+        if !s.artists.is_empty() {
+            if title(ui, "Top artists", see(1, s.artists.len() > per)) {
+                flip = Some(1);
+            }
+            if let Some(i) = tiles(ui, &s.artists, true, more & 1 != 0, rows) {
+                todo = Some(artist_todo(&s.artists[i]));
+            }
+        }
+        if !s.tracks.is_empty() {
+            let few = if width >= 720.0 { 10 } else { 5 };
+            let mut play_all = false;
+            ui.add_space(24.0);
+            ui.horizontal(|ui| {
+                heading(ui, "Top songs");
+                ui.add_space(4.0);
+                play_all = chip(ui, "Play", false);
+                if see(2, s.tracks.len() > few).is_some_and(|more| link(ui, more)) {
+                    flip = Some(2);
+                }
+            });
+            ui.add_space(8.0);
+            let shown = &s.tracks[..s.tracks.len().min(if more & 2 != 0 { 50 } else { few })];
+            if let Some(i) = ranked(ui, shown, false, false, rows).or(play_all.then_some(0)) {
+                todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
+            }
+        }
+        if !s.mixes.is_empty() {
+            let few = if width >= 720.0 { 4 } else { 3 };
+            if title(ui, "Top mixes and long listens", see(8, s.mixes.len() > few)) {
+                flip = Some(8);
+            }
+            let shown = &s.mixes[..s.mixes.len().min(if more & 8 != 0 { 50 } else { few })];
+            if let Some(i) = ranked(ui, shown, true, false, rows) {
+                todo = Some(Todo::Play(s.mixes.iter().map(|t| t.sample.track()).collect(), i));
+            }
+        }
+        if !s.albums.is_empty() {
+            if title(ui, "Top albums", see(4, s.albums.len() > per)) {
+                flip = Some(4);
+            }
+            if let Some(i) = tiles(ui, &s.albums, false, more & 4 != 0, rows) {
+                todo = Some(album_todo(&s.albums[i]));
+            }
+        }
+
+        // When in the day, and on which days: side by side when there is room.
+        let when = |ui: &mut Ui| {
+            card(ui, 16, |ui| {
+                clock(ui, &s.hours);
+                ui.add_space(10.0);
+                ui.label(RichText::new("By day of the week").size(11.5).color(p.dim));
+                ui.add_space(4.0);
+                week(ui, &s.weekdays);
+            });
+        };
+        let days = |ui: &mut Ui, todo: &mut Option<Todo>| {
+            card(ui, 16, |ui| {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+                let third = row.width() / 3.0;
+                let facts = [("Current streak", count(s.streak, "day")), ("Longest streak", count(s.best_streak, "day")), ("Days listened", crate::catalog::grouped(s.days_listened as u64))];
+                for (i, (label, value)) in facts.iter().enumerate() {
+                    fact(ui, Rect::from_min_size(row.min + vec2(third * i as f32, 0.0), vec2(third - 8.0, row.height())), label, value);
+                }
+                if let Some((day, plays, ms)) = s.busiest {
+                    ui.add_space(12.0);
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                    fact(ui, row, "Busiest day", &format!("{}  ·  {} · {}", day_title(day, today), count(plays, "play"), length(ms)));
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        *todo = Some(Todo::Day(day, true));
+                    }
+                }
+                // The calendar needs a few months to be more than a row of blanks.
+                if s.to - s.from + 1 >= 84 {
+                    ui.add_space(14.0);
+                    calendar(ui, &s, todo);
+                }
+                // Where the listening came from. YouTube and SoundCloud always
+                // have their row; the others once anything was played from them.
+                let total: u64 = s.sources.iter().sum::<u64>().max(1);
+                ui.add_space(14.0);
+                ui.label(RichText::new("Played from").size(11.5).color(p.dim));
+                let most = s.sources.iter().copied().max().unwrap_or(0);
+                for (i, name) in SOURCES.iter().enumerate().filter(|(i, _)| source_shown(*i, &s.ever)) {
+                    let ms = s.sources[i];
+                    share_row(ui, name, &if ms > 0 { length(ms) } else { "Nothing yet".to_owned() }, ms as f32 / total as f32, ms > 0 && ms == most);
+                }
+            });
+        };
+        if width >= 760.0 {
+            ui.add_space(24.0);
+            ui.columns(2, |cols| {
+                heading(&mut cols[0], "When you listen");
+                cols[0].add_space(8.0);
+                when(&mut cols[0]);
+                heading(&mut cols[1], "Your days");
+                cols[1].add_space(8.0);
+                days(&mut cols[1], &mut todo);
+            });
+        } else {
+            title(ui, "When you listen", None);
+            when(ui);
+            title(ui, "Your days", None);
+            days(ui, &mut todo);
+        }
+
+        if s.on_repeat.is_some() || s.new_songs > 0 {
+            title(ui, "Highlights", None);
+            card(ui, 6, |ui| {
+                if let Some((play, times, day)) = &s.on_repeat {
+                    let line = format!("{} · {} times on {}", play.artist, times, short_day(*day, today));
+                    if highlight(ui, "On repeat", Some(play), &play.name, &line) {
+                        todo = Some(Todo::Play(vec![play.track()], 0));
+                    }
+                }
+                if s.new_songs > 0 {
+                    let line = s.best_find.as_ref().map_or("First heard in this time".to_owned(), |b| format!("Best find: {} · {}", b.name, b.artist));
+                    if highlight(ui, "New to you", s.best_find.as_ref(), &count(s.new_songs, "new song"), &line) {
+                        todo = s.best_find.as_ref().map(|best| Todo::Play(vec![best.track()], 0));
+                    }
+                }
+            });
+        }
+        ui.add_space(28.0);
+    }
+    (todo, pick, flip, import)
 }
 
 impl App {
@@ -2380,301 +2828,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_space(side);
                 ui.vertical(|ui| {
-                    ui.set_width(width);
-                    ui.add_space(6.0);
-                    let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
-                    // (Import: the same picker as Settings' Import, Spotify's export, its
-                    // .zip or its listening history files, among what it takes. Share:
-                    // their stats card, to copy or save as a picture.)
-                    const LINKS: [&str; 2] = ["Import Spotify history…", "Share my stats card"];
-                    // In a narrow pane (the library and the queue both open in a small
-                    // window) the links go on a row of their own under the title: at the
-                    // row's right end they were written over the title's last letters.
-                    let wide = |words: &str, font: FontId| ui.painter().layout_no_wrap(words.to_owned(), font, p.text).size().x;
-                    let beside = header_beside(width, wide(&name, FontId::new(26.0, theme::bold())), &LINKS.map(|l| wide(l, FontId::proportional(12.5))));
-                    let mut links = None;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
-                        if beside {
-                            links = Some(header_links(ui, LINKS));
-                        }
-                    });
-                    let [wants_import, wants_share] = links.unwrap_or_else(|| ui.horizontal(|ui| header_links(ui, LINKS)).inner);
-                    if wants_import.clicked() {
-                        import = Some(());
-                    }
-                    if wants_share.clicked() {
-                        crate::member_stats::open_own(ui.ctx());
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                        for (i, (name, _)) in SPANS.iter().enumerate() {
-                            if chip(ui, name, span as usize == i) {
-                                pick = Some(i as u16);
-                            }
-                        }
-                        // A year of its own for each one there is listening from.
-                        if years.len() > 1 || years.first().is_some_and(|y| *y as i64 != civil(today).0) {
-                            ui.add_space(8.0);
-                            for year in &years {
-                                if chip(ui, &year.to_string(), span == *year) {
-                                    pick = Some(*year);
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(12.0);
-
-                    // The total, how it compares with the time before, and the chart.
-                    let cold = s.plays < COLD_START;
-                    card(ui, 16, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Time listened").size(12.0).color(p.dim));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(format!("{} – {}", short_day(s.from, today), short_day(s.to, today))).size(11.5).monospace().color(p.dim));
-                            });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(length(s.time)).size(34.0).family(theme::bold()).color(p.text));
-                            if let Some(change) = s.delta {
-                                let ink = if change >= 0 { p.accent2 } else { p.dim };
-                                let words = format!("{} {}%  {}", if change >= 0 { "▲" } else { "▼" }, change.abs(), compared_with(span));
-                                ui.add(egui::Label::new(RichText::new(format!(" {words} ")).size(11.5).background_color(ink.gamma_multiply(0.16)).color(if p.light() { p.text } else { ink })).extend());
-                            }
-                            if !cold && s.days_listened > 0 {
-                                // (Whole, on the next line when it doesn't fit: never broken in two.)
-                                ui.add(egui::Label::new(RichText::new(format!("{} on a day you listen", length(s.time / s.days_listened as u64))).size(12.0).color(p.dim)).extend());
-                            }
-                        });
-                        if cold {
-                            ui.add_space(4.0);
-                            let why = if all.len() < COLD_START as usize { format!("Your top songs, artists and listening habits show up here after {COLD_START} listens.") } else { "Not many listens in this time yet. Try a longer one.".to_owned() };
-                            ui.label(RichText::new(why).size(12.5).color(p.dim));
-                        } else {
-                            ui.add_space(8.0);
-                            bars(ui, &s, open_day, &mut todo);
-                        }
-                    });
-                    if cold {
-                        return;
-                    }
-
-                    // The four figures, in one row or two.
-                    ui.add_space(10.0);
-                    card(ui, 0, |ui| {
-                        let figures = [(s.plays, "plays", "Every listen, newest first"), (s.songs, "songs", "Every song, most played first"), (s.artist_count, "artists", "Every artist, most played first"), (s.streak, "day streak", "The days you listened")];
-                        let per = if width >= 560.0 { 4 } else { 2 };
-                        let (cell_w, cell_h) = (width / per as f32, 74.0);
-                        let (area, _) = ui.allocate_exact_size(vec2(width, cell_h * (4 / per) as f32), Sense::hover());
-                        for (i, (figure, what, hint)) in figures.iter().enumerate() {
-                            let cell = Rect::from_min_size(area.min + vec2((i % per) as f32 * cell_w, (i / per) as f32 * cell_h), vec2(cell_w, cell_h));
-                            let resp = ui.interact(cell, ui.scope_id().with(("figure", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(*hint);
-                            let lit = opened == i as u8 + 1;
-                            if resp.hovered() || lit {
-                                ui.painter().rect_filled(cell.shrink(3.0), 8.0, p.text.gamma_multiply(if lit { 0.08 } else { 0.05 }));
-                            }
-                            if i % per > 0 {
-                                ui.painter().vline(cell.left(), cell.y_range().shrink(14.0), Stroke::new(1.0, p.border));
-                            }
-                            if i >= per {
-                                ui.painter().hline(cell.x_range().shrink(14.0), cell.top(), Stroke::new(1.0, p.border));
-                            }
-                            let inner = cell.shrink2(vec2(16.0, 13.0));
-                            font_in(ui, inner.with_max_y(inner.top() + 26.0), &figure.to_string(), FontId::new(21.0, theme::bold()), if lit { p.accent } else { p.text });
-                            let what = if *figure == 1 && *what != "day streak" { what.trim_end_matches('s') } else { what };
-                            ui.painter().text(inner.left_bottom(), Align2::LEFT_BOTTOM, what, FontId::proportional(12.0), p.dim);
-                            // Says there is a list behind the figure: level with the figure, where
-                            // it has room beside even the longest word under it ("day streak").
-                            ui.painter().text(pos2(inner.right(), inner.top() + 13.0), Align2::RIGHT_CENTER, if lit { "Close" } else { "See all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { theme::quiet(0.6) });
-                            if resp.clicked() {
-                                todo = Some(Todo::Open(i as u8 + 1));
-                            }
-                        }
-                    });
-
-                    // What one of the figures counts, opened by clicking it.
-                    if opened > 0 {
-                        let name = ["Every listen", "Every song", "Every artist", "The days you listened"][(opened as usize - 1).min(3)];
-                        if title(ui, name, Some("Close")) {
-                            todo = Some(Todo::Open(opened));
-                        }
-                        match opened {
-                            1 => {
-                                let heard: Vec<&Play> = all.iter().rev().filter(|p| (s.from..=s.to).contains(&day_of(p.at))).take(300).collect();
-                                card(ui, 6, |ui| {
-                                    if let Some(i) = listen_rows(ui, &heard, today, true, &mut rows) {
-                                        todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
-                                    }
-                                });
-                                if s.plays > 300 {
-                                    ui.label(RichText::new(format!("The newest 300 of {}.", s.plays)).size(11.5).color(p.dim));
-                                }
-                            }
-                            2 => {
-                                if let Some(i) = ranked(ui, &s.tracks, false, false, &mut rows) {
-                                    todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
-                                }
-                            }
-                            3 => {
-                                if let Some(i) = ranked(ui, &s.artists, false, true, &mut rows) {
-                                    todo = Some(artist_todo(&s.artists[i]));
-                                }
-                            }
-                            _ => card(ui, 6, |ui| {
-                                if let Some(day) = day_rows(ui, &s) {
-                                    todo = Some(Todo::Day(day, false));
-                                }
-                            }),
-                        }
-                    }
-
-                    // One day's listens, opened from the chart or the calendar.
-                    if let Some(day) = open_day {
-                        let heard: Vec<&Play> = all.iter().filter(|p| day_of(p.at) == day).collect();
-                        let total: u64 = heard.iter().map(|p| p.ms as u64).sum();
-                        // Opened from below (the busiest day, the calendar): its list is
-                        // up here, out of sight, so the page is taken up to it.
-                        if jump {
-                            ui.scroll_to_cursor(Some(Align::TOP));
-                        }
-                        if title(ui, &format!("{}  ·  {} · {}", day_title(day, today), count(heard.len() as u32, "play"), length(total)), Some("Close")) {
-                            todo = Some(Todo::Day(day, false));
-                        }
-                        card(ui, 6, |ui| {
-                            let shown = &heard[..heard.len().min(200)];
-                            if let Some(i) = listen_rows(ui, shown, today, false, &mut rows) {
-                                todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
-                            }
-                        });
-                    }
-
-                    // Rankings. Bit 1 of `more` opens all artists, 2 all songs, 4 all albums, 8 all mixes.
-                    let see = |bit: u8, many: bool| many.then_some(if more & bit != 0 { "Show less" } else { "See all" });
-                    let per = (((width + 14.0) / 138.0).floor() as usize).max(2);
-                    if !s.artists.is_empty() {
-                        if title(ui, "Top artists", see(1, s.artists.len() > per)) {
-                            flip = Some(1);
-                        }
-                        if let Some(i) = tiles(ui, &s.artists, true, more & 1 != 0, &mut rows) {
-                            todo = Some(artist_todo(&s.artists[i]));
-                        }
-                    }
-                    if !s.tracks.is_empty() {
-                        let few = if width >= 720.0 { 10 } else { 5 };
-                        let mut play_all = false;
-                        ui.add_space(24.0);
-                        ui.horizontal(|ui| {
-                            heading(ui, "Top songs");
-                            ui.add_space(4.0);
-                            play_all = chip(ui, "Play", false);
-                            if see(2, s.tracks.len() > few).is_some_and(|more| link(ui, more)) {
-                                flip = Some(2);
-                            }
-                        });
-                        ui.add_space(8.0);
-                        let shown = &s.tracks[..s.tracks.len().min(if more & 2 != 0 { 50 } else { few })];
-                        if let Some(i) = ranked(ui, shown, false, false, &mut rows).or(play_all.then_some(0)) {
-                            todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
-                        }
-                    }
-                    if !s.mixes.is_empty() {
-                        let few = if width >= 720.0 { 4 } else { 3 };
-                        if title(ui, "Top mixes and long listens", see(8, s.mixes.len() > few)) {
-                            flip = Some(8);
-                        }
-                        let shown = &s.mixes[..s.mixes.len().min(if more & 8 != 0 { 50 } else { few })];
-                        if let Some(i) = ranked(ui, shown, true, false, &mut rows) {
-                            todo = Some(Todo::Play(s.mixes.iter().map(|t| t.sample.track()).collect(), i));
-                        }
-                    }
-                    if !s.albums.is_empty() {
-                        if title(ui, "Top albums", see(4, s.albums.len() > per)) {
-                            flip = Some(4);
-                        }
-                        if let Some(i) = tiles(ui, &s.albums, false, more & 4 != 0, &mut rows) {
-                            todo = Some(album_todo(&s.albums[i]));
-                        }
-                    }
-
-                    // When in the day, and on which days: side by side when there is room.
-                    let when = |ui: &mut Ui| {
-                        card(ui, 16, |ui| {
-                            clock(ui, &s.hours);
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("By day of the week").size(11.5).color(p.dim));
-                            ui.add_space(4.0);
-                            week(ui, &s.weekdays);
-                        });
-                    };
-                    let days = |ui: &mut Ui, todo: &mut Option<Todo>| {
-                        card(ui, 16, |ui| {
-                            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
-                            let third = row.width() / 3.0;
-                            let facts = [("Current streak", count(s.streak, "day")), ("Longest streak", count(s.best_streak, "day")), ("Days listened", s.days_listened.to_string())];
-                            for (i, (label, value)) in facts.iter().enumerate() {
-                                fact(ui, Rect::from_min_size(row.min + vec2(third * i as f32, 0.0), vec2(third - 8.0, row.height())), label, value);
-                            }
-                            if let Some((day, plays, ms)) = s.busiest {
-                                ui.add_space(12.0);
-                                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-                                fact(ui, row, "Busiest day", &format!("{}  ·  {} · {}", day_title(day, today), count(plays, "play"), length(ms)));
-                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    *todo = Some(Todo::Day(day, true));
-                                }
-                            }
-                            // The calendar needs a few months to be more than a row of blanks.
-                            if s.to - s.from + 1 >= 84 {
-                                ui.add_space(14.0);
-                                calendar(ui, &s, todo);
-                            }
-                            // Where the listening came from. YouTube and SoundCloud always
-                            // have their row; the others once anything was played from them.
-                            let total: u64 = s.sources.iter().sum::<u64>().max(1);
-                            ui.add_space(14.0);
-                            ui.label(RichText::new("Played from").size(11.5).color(p.dim));
-                            let most = s.sources.iter().copied().max().unwrap_or(0);
-                            for (i, name) in SOURCES.iter().enumerate().filter(|(i, _)| source_shown(*i, &s.ever)) {
-                                let ms = s.sources[i];
-                                share_row(ui, name, &if ms > 0 { length(ms) } else { "Nothing yet".to_owned() }, ms as f32 / total as f32, ms > 0 && ms == most);
-                            }
-                        });
-                    };
-                    if width >= 760.0 {
-                        ui.add_space(24.0);
-                        ui.columns(2, |cols| {
-                            heading(&mut cols[0], "When you listen");
-                            cols[0].add_space(8.0);
-                            when(&mut cols[0]);
-                            heading(&mut cols[1], "Your days");
-                            cols[1].add_space(8.0);
-                            days(&mut cols[1], &mut todo);
-                        });
-                    } else {
-                        title(ui, "When you listen", None);
-                        when(ui);
-                        title(ui, "Your days", None);
-                        days(ui, &mut todo);
-                    }
-
-                    if s.on_repeat.is_some() || s.new_songs > 0 {
-                        title(ui, "Highlights", None);
-                        card(ui, 6, |ui| {
-                            if let Some((play, times, day)) = &s.on_repeat {
-                                let line = format!("{} · {} times on {}", play.artist, times, short_day(*day, today));
-                                if highlight(ui, "On repeat", Some(play), &play.name, &line) {
-                                    todo = Some(Todo::Play(vec![play.track()], 0));
-                                }
-                            }
-                            if s.new_songs > 0 {
-                                let line = s.best_find.as_ref().map_or("First heard in this time".to_owned(), |b| format!("Best find: {} · {}", b.name, b.artist));
-                                if highlight(ui, "New to you", s.best_find.as_ref(), &count(s.new_songs, "new song"), &line) {
-                                    todo = s.best_find.as_ref().map(|best| Todo::Play(vec![best.track()], 0));
-                                }
-                            }
-                        });
-                    }
-                    ui.add_space(28.0);
+                    let v = PageIn { s: &s, all: &all, today, span, years: &years, open_day, more, opened, jump };
+                    (todo, pick, flip, import) = page(ui, width, &v, &mut rows);
                 });
             });
         });
@@ -2790,7 +2945,8 @@ mod tests {
         assert_eq!(code.matches("rows.thing(ui, ").count(), 2, "tiles and ranked artists");
         assert!(code.contains("crate::views::song_chrome(ui, &crate::entity_menu::Site::on(crate::entity_menu::Surface::Stats), &t, (self.liked)(&t.uri), self.playlists, id, at)"));
         assert!(code.contains("self.carry_out(&ui.ctx().clone(), picked);"));
-        for list in ["listen_rows(ui, &heard, today, true, &mut rows)", "listen_rows(ui, shown, today, false, &mut rows)", "ranked(ui, &s.tracks, false, false, &mut rows)", "ranked(ui, shown, false, false, &mut rows)", "ranked(ui, shown, true, false, &mut rows)", "tiles(ui, &s.artists, true, more & 1 != 0, &mut rows)", "tiles(ui, &s.albums, false, more & 4 != 0, &mut rows)"] {
+        // (In `page`, which is handed the page's `rows`.)
+        for list in ["listen_rows(ui, &heard, today, true, rows)", "listen_rows(ui, shown, today, false, rows)", "ranked(ui, &s.tracks, false, false, rows)", "ranked(ui, shown, false, false, rows)", "ranked(ui, shown, true, false, rows)", "tiles(ui, &s.artists, true, more & 1 != 0, rows)", "tiles(ui, &s.albums, false, more & 4 != 0, rows)"] {
             assert!(code.contains(list), "{list}");
         }
     }
@@ -2885,6 +3041,107 @@ mod tests {
                 assert!(import.top() >= share.bottom() - 0.5, "{width}: one under the other");
             }
         }
+    }
+
+    /// The page as the demo has it over a year, its figures as a heavy listener's
+    /// (five and six figures, a streak of 1101 days), its rankings' names long.
+    fn heavy_summary(today: i64) -> (Vec<Play>, Summary) {
+        let all = demo();
+        let mut s = summarise(&all, &Looks::default(), 4, today);
+        (s.plays, s.songs, s.artist_count, s.days_listened) = (142_819, 12_480, 4_210, 1_101);
+        (s.streak, s.best_streak) = (1_101, 1_101);
+        for (i, t) in s.tracks.iter_mut().chain(s.artists.iter_mut()).chain(s.albums.iter_mut()).enumerate() {
+            (t.plays, t.ms) = (3_220 + i as u32, 611_640_000);
+            if i % 2 == 0 {
+                t.name = format!("Nunca Es Suficiente (En Vivo Desde El Auditorio Nacional) {i}");
+                t.sub = "Los Ángeles Azules & Natalia Lafourcade".to_owned();
+            }
+        }
+        (all, s)
+    }
+
+    /// The page's texts at 1024 by 680, 1280 by 800 and 1920 by 1080 (and in the panes
+    /// those windows give it with the library, and the queue, open), every list behind
+    /// its figures opened in turn: no two are written over each other. (A ranking's
+    /// "3220 plays · 169 h 54 min" struck through its songs' names at 1920; a five or
+    /// six figure count ran into "See all"; the header's two links were one over the
+    /// other.)
+    #[test]
+    fn no_text_on_the_stats_page_is_written_over_another_at_any_window_size() {
+        let today = day_of(crate::now_secs());
+        let (all, s) = heavy_summary(today);
+        let years = [2026u16, 2025];
+        for window in [1024.0f32, 1280.0, 1920.0] {
+            // (The page's pane: the whole window, less the library, less the queue too.)
+            for pane in [window, window - 260.0, window - 260.0 - 330.0] {
+                let width = 980f32.min(pane - 24.0);
+                for opened in 0..=4u8 {
+                    let v = PageIn { s: &s, all: &all, today, span: 4, years: &years, open_day: s.busiest.map(|b| b.0), more: 0xF, opened, jump: false };
+                    let texts = crate::poster::guard::drawn_whole(pane, |ui| {
+                        let liked = |_: &str| false;
+                        let mut rows = Rows { liked: &liked, playlists: &[], picked: None, go: None, list: 0 };
+                        page(ui, width, &v, &mut rows);
+                    });
+                    assert!(texts.len() > 40, "{window} {pane}: the page was drawn");
+                    let over = crate::poster::guard::overlaps(&texts);
+                    assert!(over.is_empty(), "{window} wide, a pane of {pane}, list {opened} open: {over:#?}");
+                }
+            }
+        }
+    }
+
+    /// A ranking's plays and time are as wide as they say and the names keep at least
+    /// `TITLE_LEAST` beside them, or they are left to the row's hover: never 150 points
+    /// for 186 of words, nor a song's name starved to 56 in two columns of 356.
+    #[test]
+    fn a_rankings_plays_and_time_have_their_room_or_none() {
+        let wide = ranked_stat_room(470.0, 186.0, CHROME);
+        assert_eq!(wide, 186.0 + STAT_GAP);
+        assert!(470.0 - 90.0 - CHROME - wide >= TITLE_LEAST);
+        // Two columns at 720 to 860: the names keep their room, the figures go to hover.
+        for col in [356.0, 380.0, 420.0] {
+            assert_eq!(ranked_stat_room(col, 186.0, CHROME), 0.0, "{col}");
+        }
+        assert!(ranked_stat_room(490.0, 186.0, CHROME / 2.0) > 0.0);
+    }
+
+    /// On a 12-hour clock the day's parts go under the dial below 475 points, and a
+    /// part's note ("12 PM – 5 PM") is written only where its name ("Afternoon") keeps
+    /// clear of it: they ran into each other at a page of 870 to 940.
+    #[test]
+    fn the_clocks_parts_never_write_their_names_over_their_hours() {
+        assert!(!clock_beside(474.0, true) && clock_beside(475.0, true));
+        assert!(clock_beside(400.0, false) && !clock_beside(399.0, false));
+        for width in [120.0f32, 150.0, 184.0, 220.0, 300.0, 420.0] {
+            let texts = crate::poster::guard::drawn(vec2(width, 200.0), |ui| {
+                for (name, note) in [("Morning", "5 AM – 12 PM"), ("Afternoon", "12 PM – 5 PM"), ("Evening", "5 PM – 10 PM"), ("Night", "10 PM – 5 AM")] {
+                    share_row(ui, name, note, 0.25, false);
+                }
+            });
+            let over = crate::poster::guard::overlaps(&texts);
+            assert!(over.is_empty(), "{width}: {over:#?}");
+            assert!(texts.iter().any(|t| t.text.starts_with("Aftern")), "{width}: the name is always there");
+        }
+        assert!(share_row_noted(300.0, 62.0, 78.0) && !share_row_noted(184.0, 62.0, 78.0));
+    }
+
+    /// A day starts at local midnight on Linux and macOS too, not UTC's: the offset is
+    /// the C library's for the zone (`TZ=Asia/Kolkata cargo test` checks the half hour).
+    #[cfg(unix)]
+    #[test]
+    fn the_local_offset_is_the_zones_off_windows_too() {
+        let want = match std::env::var("TZ").as_deref() {
+            Ok("Asia/Kolkata" | ":Asia/Kolkata") => Some(19_800),
+            Ok("UTC" | "UTC0" | ":UTC") => Some(0),
+            Ok("Etc/GMT+5") => Some(-18_000),
+            _ => None,
+        };
+        let got = offset();
+        assert_eq!(got, local_offset_now(), "the offset is the zone's");
+        if let Some(want) = want {
+            assert_eq!(got, want);
+        }
+        assert!(got % 900 == 0 && got.abs() <= 14 * 3600);
     }
 
     /// In a narrow pane (1024 by 680 with the library and the queue open) the page's

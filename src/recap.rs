@@ -79,20 +79,54 @@ fn mark(ui: &Ui, rect: Rect, s: &Stretch, who: &Person) {
     match picture(s, &who.id) {
         Some(pic) => face(ui, rect, &who.name, Some(&pic)),
         None => {
-            let p = pal();
-            let fill = if who.name == "You" { p.accent } else { lively(theme::tint(&who.name)) };
+            let (fill, ink) = mark_colours(&pal(), &who.name);
             ui.painter().circle_filled(rect.center(), rect.width() / 2.0, fill);
             let letter: String = who.name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
-            let ink = theme::on_fill(fill);
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.46, theme::bold()), ink);
         }
     }
 }
 
+/// Someone's mark without a picture, on the theme `p`: its fill (the accent for "You",
+/// else a colour of their name's own) and the ink of its letter, which reads on it at
+/// 4.5:1 at least (it was under that, 3.94:1, on some names' colours).
+fn mark_colours(p: &theme::Palette, name: &str) -> (Color32, Color32) {
+    let fill = if name == "You" { p.accent.to_opaque() } else { lively(p, theme::tint(name)) };
+    (fill, theme::reads_on(theme::on_fill(fill), fill, theme::TEXT_CONTRAST))
+}
+
 /// A placeholder's colour made bolder: `tint` is meant to sit quietly behind an icon.
-fn lively(c: Color32) -> Color32 {
-    let p = pal();
+fn lively(p: &theme::Palette, c: Color32) -> Color32 {
     if p.light() { c.lerp_to_gamma(Color32::from_gray(90), 0.25) } else { c.lerp_to_gamma(Color32::WHITE, 0.22) }
+}
+
+/// The "+N" disc for the people not shown, on the theme `p`: the theme's hover laid over
+/// the card's background (solid, as the card is), and its words held to 4.5:1 on it.
+/// (Made solid by itself, Clear's see-through lavender came out pale, and its words
+/// read at 2:1.)
+fn more_chip(p: &theme::Palette) -> (Color32, Color32) {
+    let fill = theme::over(p.hover, p.bg.to_opaque());
+    (fill, theme::reads_on(p.text, fill, theme::TEXT_CONTRAST))
+}
+
+/// A song's title and, after it in the quieter ink, who it is by, on one line in
+/// `rect`: the title first (cut as `views::title_in` cuts it, leaving the artist room
+/// where it can), then " · " and the artist in what is left, cut short or left out.
+fn song_by(ui: &Ui, rect: Rect, title: &str, by: &str, font: FontId, ink: Color32, by_size: f32, quiet: Color32) {
+    let by = by.trim();
+    if by.is_empty() {
+        crate::views::title_in(ui, rect, title, font, ink);
+        return;
+    }
+    let by_text = format!(" \u{b7} {by}");
+    let by_font = FontId::proportional(by_size);
+    let (title_w, by_w) = (width_of(ui, title, &font), width_of(ui, &by_text, &by_font));
+    let tw = title_w.min((rect.width() - by_w).max(rect.width() * 0.6)).min(rect.width());
+    crate::views::title_in(ui, rect.with_max_x(rect.left() + tw), title, font, ink);
+    let rest = Rect::from_min_max(pos2(rect.left() + tw, rect.top()), rect.max);
+    if rest.width() >= 28.0 {
+        font_in(ui, rest, &by_text, by_font, quiet);
+    }
 }
 
 /// "Jules" for someone, "you" in a sentence.
@@ -471,15 +505,18 @@ impl Card<'_> {
                 did = Some(d);
             }
             self.ends(ui);
-            ui.add_space(16.0);
-            // Whose it is, for a picture passed around.
-            let (foot, _) = ui.allocate_exact_size(vec2(inner, 16.0), Sense::hover());
-            let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), -1);
-            let what = match self.r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                Some(name) => format!("{name} \u{b7} {day}"),
-                None => format!("Listening party \u{b7} {day}"),
-            };
-            crate::poster::footer_mark(ui, foot, &what);
+            // Whose it is, for a picture passed around: on the picture alone (in the
+            // window it sat in the middle of the recap, between the card and the mix).
+            if self.capture {
+                ui.add_space(16.0);
+                let (foot, _) = ui.allocate_exact_size(vec2(inner, 16.0), Sense::hover());
+                let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), -1);
+                let what = match self.r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => format!("{name} \u{b7} {day}"),
+                    None => format!("Listening party \u{b7} {day}"),
+                };
+                crate::poster::footer_mark(ui, foot, &what);
+            }
         });
         ui.add_space(18.0);
         let card = Rect::from_min_max(top, pos2(top.x + self.width, ui.cursor().min.y));
@@ -503,7 +540,9 @@ impl Card<'_> {
         let [ink, quiet] = crate::poster::inks();
         // A named party's name is its headline.
         let name = self.r.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
-        font_in(ui, head.with_max_x(head.right() - 40.0), name.unwrap_or("Party recap"), FontId::new(28.0, theme::bold()), ink);
+        // (Short of its × in the window; its picture has none, and the whole width.)
+        let title_end = if self.capture { head.right() } else { head.right() - 40.0 };
+        font_in(ui, head.with_max_x(title_end), name.unwrap_or("Party recap"), FontId::new(28.0, theme::bold()), ink);
         if !self.capture {
             let x = Rect::from_center_size(pos2(head.right() - 14.0, head.center().y), vec2(30.0, 30.0));
             // (Through `hover`, which draws "Esc" as a keycap rather than a raw tab.)
@@ -517,7 +556,10 @@ impl Card<'_> {
         // Whose party, and when: the only place the recap says its times.
         let we_hosted = s.hosted || s.me == crate::along::HOST || (!s.host_id.is_empty() && s.host_id == s.me);
         let host = if we_hosted { "you".to_owned() } else if s.host.is_empty() { "a friend".to_owned() } else { s.host.clone() };
-        let day = crate::stats::weekday_day(crate::stats::day_of(s.start / 1000), crate::stats::day_of(crate::now_secs()));
+        // Its picture says the date whole, year and all: it is passed around and read on
+        // other days ("Thu Dec 10, 2026"). In the window, this year's go without it.
+        let today = if self.capture { -1 } else { crate::stats::day_of(crate::now_secs()) };
+        let day = crate::stats::weekday_day(crate::stats::day_of(s.start / 1000), today);
         let named = if name.is_some() { "Party recap \u{b7} " } else { "" };
         let (sub, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
         text_in(ui, sub, &format!("{named}Hosted by {host} \u{b7} {day} \u{b7} {} \u{2192} {}", clock(s.start), clock(s.end())), 13.5, quiet);
@@ -549,8 +591,9 @@ impl Card<'_> {
         if more > shown {
             let at = Rect::from_min_size(pos2(x, y - side / 2.0), vec2(side, side));
             ui.painter().circle_filled(at.center(), side / 2.0 + 2.5, p.bg.to_opaque());
-            ui.painter().circle_filled(at.center(), side / 2.0, p.hover.to_opaque());
-            ui.painter().text(at.center(), Align2::CENTER_CENTER, format!("+{}", more - shown), FontId::new(14.0, theme::bold()), p.text);
+            let (fill, ink) = more_chip(&p);
+            ui.painter().circle_filled(at.center(), side / 2.0, fill);
+            ui.painter().text(at.center(), Align2::CENTER_CENTER, format!("+{}", more - shown), FontId::new(14.0, theme::bold()), ink);
             x += step;
         }
         if let Some(at) = crowned {
@@ -571,7 +614,8 @@ impl Card<'_> {
     fn figures(&self, ui: &mut Ui) {
         let p = pal();
         let s = &self.r.stretch;
-        let n = s.plays.len();
+        // (Skips aside, as everywhere on the card: see `Stretch::counted`.)
+        let n = s.counted_len();
         let people = s.people_count();
         let mut figures = Vec::new();
         if n > 0 {
@@ -655,12 +699,16 @@ impl Card<'_> {
             let songs = plural((c.to - c.from) as u64, "song", "songs");
             let sub_at = Rect::from_min_max(pos2(inner.left(), inner.top() + 42.0), pos2(inner.right(), inner.top() + 58.0));
             if c.peak {
+                // "4 songs · the peak", where both fit; else the songs alone, never with
+                // a "·" left hanging after them.
                 let peak = "the peak";
                 let pw = width_of(ui, peak, &FontId::new(11.5, theme::bold()));
                 let sw = width_of(ui, &format!("{songs} \u{b7} "), &FontId::proportional(12.0));
-                text_in(ui, sub_at, &format!("{songs} \u{b7} "), 12.0, p.dim);
                 if sw + pw <= sub_at.width() {
+                    text_in(ui, sub_at.with_max_x(sub_at.left() + sw + 0.5), &format!("{songs} \u{b7} "), 12.0, p.dim);
                     font_in(ui, Rect::from_min_max(pos2(sub_at.left() + sw, sub_at.top()), sub_at.max), peak, FontId::new(11.5, theme::bold()), p.accent);
+                } else {
+                    text_in(ui, sub_at, &songs, 12.0, p.dim);
                 }
             } else {
                 text_in(ui, sub_at, &songs, 12.0, p.dim);
@@ -710,8 +758,19 @@ impl Card<'_> {
             let words = format!("{} \u{b7} {n} in 2 min", clock(at));
             let font = FontId::monospace(11.0);
             let ww = width_of(ui, &words, &font);
-            let (lx, align) = if px + 14.0 + ww <= row.right() { (px + 14.0, Align2::LEFT_CENTER) } else { (px - 14.0, Align2::RIGHT_CENTER) };
-            ui.painter().text(pos2(lx, row.center().y), align, words, font, p.text);
+            let right = px + 14.0 + ww <= row.right();
+            let lx = if right { px + 14.0 } else { px - 14.0 };
+            // And the song that was playing then, where there is room for it.
+            let song = s.plays.iter().rposition(|pl| pl.at <= at).map(|i| s.plays[i].track.name.clone()).filter(|n| !n.trim().is_empty());
+            let room = if right { row.right() - lx } else { lx - row.left() } - ww;
+            let named = song.map(|song| crate::views::fit_title(&format!(" \u{b7} {song}"), room, |t| width_of(ui, t, &FontId::proportional(11.5)))).filter(|t| room >= 60.0 && t.chars().count() > 4);
+            // (Left of the mark, the two end at it; right of it, they start there.)
+            let named_w = named.as_ref().map_or(0.0, |t| width_of(ui, t, &FontId::proportional(11.5)));
+            let words_end = if right { lx + ww } else { lx - named_w };
+            ui.painter().text(pos2(words_end, row.center().y), Align2::RIGHT_CENTER, words, font, p.text);
+            if let Some(named) = named {
+                ui.painter().text(pos2(words_end, row.center().y), Align2::LEFT_CENTER, named, FontId::proportional(11.5), p.dim);
+            }
         }
         let (bar, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
         for (i, c) in chapters.iter().enumerate() {
@@ -765,7 +824,7 @@ impl Card<'_> {
         let picks_r = time_r + picks_w;
         let reacts_r = picks_r + reacts_w;
         let go_c = reacts_r + go_w / 2.0;
-        let pleaser_l = reacts_r + go_w + 6.0;
+        let pleaser_l = reacts_r + go_w + PLEASER_GAP;
         let head_y = panel.top() + 12.0 + 12.0;
         let head = FontId::proportional(11.5);
         let say = |x: f32, align: Align2, text: &str| {
@@ -808,7 +867,7 @@ impl Card<'_> {
                 let right = inner.right();
                 ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, &count, figure.clone(), p.text);
                 crate::reactions::draw(ui, Rect::from_center_size(pos2(right - count_w - 11.0, y), vec2(15.0, 15.0)), emoji);
-                text_in(ui, Rect::from_min_max(pos2(art.right() + 8.0, y - 9.0), pos2(right - count_w - 24.0, y + 9.0)), &play.track.name, 12.5, p.text);
+                song_by(ui, Rect::from_min_max(pos2(art.right() + 8.0, y - 9.0), pos2(right - count_w - 24.0, y + 9.0)), &play.track.name, &play.track.artists, FontId::proportional(12.5), p.text, 11.5, p.dim);
             }
         }
     }
@@ -953,7 +1012,7 @@ impl Card<'_> {
             cover(ui, art, art_of(play).as_deref(), 8.0, &play.track.name, Kind::Album);
             let words = Rect::from_min_max(pos2(art.right() + 11.0, inner.top()), inner.max);
             text_in(ui, Rect::from_min_size(words.min, vec2(words.width(), 16.0)), what, 11.5, p.dim);
-            crate::views::title_in(ui, Rect::from_min_max(pos2(words.left(), words.top() + 18.0), pos2(words.right(), words.top() + 38.0)), &play.track.name, FontId::new(14.5, theme::bold()), p.text);
+            song_by(ui, Rect::from_min_max(pos2(words.left(), words.top() + 18.0), pos2(words.right(), words.top() + 38.0)), &play.track.name, &play.track.artists, FontId::new(14.5, theme::bold()), p.text, 12.5, p.dim);
             let line = Rect::from_min_max(pos2(words.left(), words.top() + 42.0), pos2(words.right(), words.top() + 60.0));
             match sub {
                 Sub::Text(emoji, text) => {
@@ -998,9 +1057,9 @@ impl Card<'_> {
                 let by = format!("by {}", who.len());
                 let by_w = width_of(ui, &by, &FontId::proportional(11.5));
                 let words = Rect::from_min_max(pos2(art.right() + 8.0, row.top()), pos2(x + iw - 12.0, row.bottom()));
-                let name_w = width_of(ui, &play.track.name, &FontId::new(12.5, theme::bold())).min(words.width() - by_w - 6.0).max(0.0);
-                font_in(ui, Rect::from_min_size(words.min, vec2(name_w, words.height())), &play.track.name, FontId::new(12.5, theme::bold()), p.text);
-                text_in(ui, Rect::from_min_max(pos2(words.left() + name_w + 6.0, words.top()), words.max), &by, 11.5, p.dim);
+                let song = Rect::from_min_max(words.min, pos2((words.right() - by_w - 6.0).max(words.left()), words.bottom()));
+                song_by(ui, song, &play.track.name, &play.track.artists, FontId::new(12.5, theme::bold()), p.text, 11.5, p.dim);
+                text_in(ui, Rect::from_min_max(pos2(song.right() + 6.0, words.top()), words.max), &by, 11.5, p.dim);
             }
         }
         did
@@ -1026,7 +1085,7 @@ impl Card<'_> {
             cover(ui, art, art_of(play).as_deref(), 5.0, &play.track.name, Kind::Album);
             let words = Rect::from_min_max(pos2(art.right() + 10.0, half.top()), half.max);
             text_in(ui, words.with_max_y(words.center().y - 1.0), &format!("{what} \u{b7} {}", clock(play.at)), 11.0, p.dim);
-            crate::views::title_in(ui, words.with_min_y(words.center().y + 1.0), &play.track.name, FontId::new(13.0, theme::bold()), p.text);
+            song_by(ui, words.with_min_y(words.center().y + 1.0), &play.track.name, &play.track.artists, FontId::new(13.0, theme::bold()), p.text, 11.5, p.dim);
         }
     }
 }
@@ -1254,8 +1313,14 @@ struct WhoColumns {
 const WHO_SECONDARY_FROM: f32 = 420.0;
 /// The crowd pleaser column only from this card width.
 const WHO_PLEASER_FROM: f32 = 480.0;
-/// The names column never narrower than this, while anything else can go first.
-const WHO_NAME_MIN: f32 = 90.0;
+/// The names column never narrower than this, while anything else can go first: room
+/// for a name of a dozen letters or so after its mark (at 90 the picture's names were
+/// cut to six or seven: "Alexand…").
+const WHO_NAME_MIN: f32 = 136.0;
+/// The crowd pleaser column, made narrower for the names, never narrower than this.
+const PLEASER_LEAST: f32 = 140.0;
+/// The gap before the crowd pleaser column.
+const PLEASER_GAP: f32 = 6.0;
 
 /// "Who was there"'s columns for a card `w` wide (its inside `inner_w`): `timed`,
 /// `reacted` and `pleased` say which have anything in them. The secondary columns go
@@ -1273,9 +1338,11 @@ fn who_columns(w: f32, inner_w: f32, timed: bool, reacted: bool, pleased: bool) 
         go_w: if reacted && secondary { 52.0 } else { 0.0 },
         pleaser_w: if pleased && reacted && secondary && w >= WHO_PLEASER_FROM { (inner_w * 0.36).max(150.0) } else { 0.0 },
     };
-    let rest = |c: &WhoColumns| c.time_w + c.picks_w + c.reacts_w + c.go_w + c.pleaser_w;
-    if inner_w - rest(&c) < WHO_NAME_MIN {
-        c.pleaser_w = 0.0;
+    let rest = |c: &WhoColumns| c.time_w + c.picks_w + c.reacts_w + c.go_w + if c.pleaser_w > 0.0 { c.pleaser_w + PLEASER_GAP } else { 0.0 };
+    // The crowd pleaser first made narrower for the names, down to its least; then gone.
+    if c.pleaser_w > 0.0 && inner_w - rest(&c) < WHO_NAME_MIN {
+        let room = inner_w - rest(&WhoColumns { pleaser_w: 0.0, ..c }) - PLEASER_GAP - WHO_NAME_MIN;
+        c.pleaser_w = if room >= PLEASER_LEAST { room } else { 0.0 };
     }
     if inner_w - rest(&c) < WHO_NAME_MIN {
         (c.reacts_w, c.go_w) = (0.0, 0.0);
@@ -1320,7 +1387,7 @@ fn footer_words(room: f32, has_link: bool, copy: CopyState, width: impl Fn(&str)
         CopyState::Copying => "Copying\u{2026}",
         CopyState::Copied => "Copied!",
         CopyState::Idle if short => "Copy",
-        CopyState::Idle => "Copy image",
+        CopyState::Idle => "Copy PNG",
     };
     let link = |w: &'static str| has_link.then_some(w);
     let ways = [
@@ -1368,9 +1435,15 @@ fn who_was_there_columns_drop_secondary_ones_when_narrow_and_never_go_negative()
     assert_eq!((narrow.time_w, narrow.picks_w, narrow.reacts_w, narrow.go_w, narrow.pleaser_w), (82.0, 48.0, 0.0, 0.0, 0.0));
     let wide = who_columns(480.0, 452.0, true, true, true);
     assert!(wide.reacts_w > 0.0 && wide.go_w > 0.0 && wide.name_w >= WHO_NAME_MIN);
-    // (At 480 the crowd pleaser would leave the names under 90: it goes first.)
+    // (At 480 the crowd pleaser would leave the names under their least: it goes first.)
     assert_eq!(wide.pleaser_w, 0.0);
     assert!(who_columns(640.0, 612.0, true, true, true).pleaser_w > 0.0);
+    // The picture's card (600 points, 524 inside "Who was there"): the crowd pleaser
+    // made narrower, the names keeping their least (they had 97 points, 54 for the
+    // letters once the mark was in).
+    let poster = who_columns(552.0, 524.0, true, true, true);
+    assert!(poster.pleaser_w >= PLEASER_LEAST && poster.name_w >= WHO_NAME_MIN, "{poster:?}");
+    assert!(poster.name_w + poster.time_w + poster.picks_w + poster.reacts_w + poster.go_w + PLEASER_GAP + poster.pleaser_w <= 524.0 + 0.01);
 }
 
 #[cfg(test)]
@@ -1388,7 +1461,7 @@ fn the_recaps_footer_fits_its_width_and_says_what_copying_is_at() {
             }
         }
     }
-    assert_eq!(footer_words(600.0, true, CopyState::Idle, width), FooterWords { copy: "Copy image", save: "Save PNG", close: Some("Close"), link: Some("Copy party link") });
+    assert_eq!(footer_words(600.0, true, CopyState::Idle, width), FooterWords { copy: "Copy PNG", save: "Save PNG", close: Some("Close"), link: Some("Copy party link") });
     assert_eq!(footer_words(600.0, false, CopyState::Copying, width).copy, "Copying\u{2026}");
     assert_eq!(footer_words(260.0, true, CopyState::Copied, width).copy, "Copied!");
     // Narrow: shorter words before anything goes.
@@ -1422,5 +1495,100 @@ fn the_cards_picture_is_laid_out_whole_and_nothing_of_it_is_drawn() {
         assert_eq!(out.pixels_per_point, 1.0);
         let drawn: Vec<Rect> = out.shapes.iter().map(|s| s.shape.visual_bounding_rect()).collect();
         assert!(drawn.iter().all(|b| b.width() < 200.0 && b.height() < 40.0), "something of the card reached the window: {drawn:?}");
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::poster::guard;
+
+    /// A party for the guards: the demo's, its people's names long and of every script.
+    fn party(how: &str) -> Recap {
+        let mut r = party_log::demo(&[], how, 1_765_400_000_000);
+        r.name = Some("東京の夜 Ünïcødé — a name of 48 letters".chars().take(crate::along::MOST_TITLE).collect());
+        r.stretch.host = "Nguyễn Thị Minh Anh".to_owned();
+        for (i, (_, name)) in r.stretch.people.iter_mut().enumerate().skip(1) {
+            *name = ["Alexandria Ocasio", "Сергей Прокофьев", "宇多田ヒカル", "Ólafur Arnalds", "Ελένη Καραΐνδρου"][i % 5].to_owned();
+        }
+        r
+    }
+
+    /// The recap's card as its picture has it (600 points) and in the window (the
+    /// modal, 640 and 420 wide, the tracklist and the mix under it): no two texts
+    /// written over each other, for a party rich in reactions, a crowd, and a small one.
+    #[test]
+    fn no_text_on_the_recap_is_written_over_another_on_its_picture_or_in_the_window() {
+        for how in ["rich", "crowd", "small"] {
+            let r = party(how);
+            let night = night_of(&r);
+            for (width, capture) in [(crate::poster::CARD, true), (WIDEST, false), (420.0, false)] {
+                let texts = guard::drawn_whole(width, |ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    Card { r: &r, night: &night, width, capture }.show(ui);
+                    if !capture {
+                        after_card(ui, &r, width, false);
+                    }
+                });
+                assert!(texts.len() > 20, "{how} {width}: drawn");
+                let over = guard::overlaps(&texts);
+                assert!(over.is_empty(), "{how}, {width} wide, picture {capture}: {over:#?}");
+                // The site's mark is the picture's alone; and the picture never says
+                // "Today", which is wrong the day after it is passed around.
+                assert_eq!(texts.iter().any(|t| t.text == "noobify.xyz"), capture, "{how} {width}");
+                if capture {
+                    assert!(texts.iter().all(|t| !t.text.contains("Today")));
+                }
+            }
+        }
+    }
+
+    /// The picture's date is whole, year and all, beside its times; the window's says
+    /// this year's dates without it.
+    #[test]
+    fn the_recaps_picture_dates_itself_whole() {
+        // A party that ended an hour ago: this year's, whose year the window leaves out.
+        let ago = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 - 3_600_000;
+        let r = party_log::demo(&[], "rich", ago);
+        let night = night_of(&r);
+        let year = crate::stats::civil(crate::stats::day_of(r.stretch.start / 1000)).0.to_string();
+        let texts = guard::drawn_whole(crate::poster::CARD, |ui| {
+            Card { r: &r, night: &night, width: crate::poster::CARD, capture: true }.show(ui);
+        });
+        assert!(texts.iter().any(|t| t.text.contains("Hosted by") && t.text.contains(&year)), "{:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+    }
+
+    /// The "+N" disc for the people not shown, and a mark's letter, read at 4.5:1 at
+    /// least on Clear, Dark and Light (the disc's was 2:1 on Clear; a letter's 3.94).
+    #[test]
+    fn the_more_disc_and_a_marks_letter_read_on_every_theme() {
+        for (name, p) in guard::palettes() {
+            let (fill, ink) = more_chip(&p);
+            assert!(theme::contrast(ink, fill) >= theme::TEXT_CONTRAST, "{name}: +N at {:.2}:1", theme::contrast(ink, fill));
+            for who in ["You", "Jules", "Mara", "Wren", "Nia", "Óscar", "Theo", "Ana", "Bo", "Cy", "Dee", "Eve", "宇多田", "Сергей", "Kay", "Lux"] {
+                let (fill, ink) = mark_colours(&p, who);
+                assert!(theme::contrast(ink, fill) >= theme::TEXT_CONTRAST, "{name}: {who}'s letter at {:.2}:1", theme::contrast(ink, fill));
+            }
+            let ink = crate::views::initial_ink(&p);
+            assert!(theme::contrast(ink, p.accent.to_opaque()) >= theme::TEXT_CONTRAST, "{name}: a picture-less face's letter");
+        }
+    }
+
+    /// The highlights say who a song is by (they said its title alone), and the peak says
+    /// what was playing.
+    #[test]
+    fn the_recaps_highlights_say_who_a_song_is_by() {
+        let r = party("rich");
+        let night = night_of(&r);
+        let texts = guard::drawn_whole(WIDEST, |ui| {
+            Card { r: &r, night: &night, width: WIDEST, capture: false }.show(ui);
+        });
+        let bys = texts.iter().filter(|t| t.text.starts_with(" \u{b7} ")).count();
+        assert!(bys >= 3, "{:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+        // A "·" is never left hanging: whatever ends in one has more written straight after.
+        for t in texts.iter().filter(|t| t.text.trim_end().ends_with('\u{b7}')) {
+            assert!(texts.iter().any(|n| (n.rect.left() - t.rect.right()).abs() < 2.0 && (n.rect.center().y - t.rect.center().y).abs() < 4.0), "{:?} left hanging", t.text);
+        }
     }
 }

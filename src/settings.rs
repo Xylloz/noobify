@@ -722,10 +722,6 @@ struct Has {
     wallpaper: bool,
     /// Some playlist is hidden.
     hidden: bool,
-    /// Stats are shared in parties.
-    sharing: bool,
-    /// The Discord widget is connected.
-    widget: bool,
     /// Spotify is connected.
     spotify: bool,
     discord: bool,
@@ -741,8 +737,6 @@ fn present(row: Row, has: &Has) -> bool {
     match row {
         Row::Wallpaper => has.wallpaper,
         Row::Hidden => has.hidden,
-        Row::Showcase => has.sharing,
-        Row::StatsFields => has.sharing || has.widget,
         Row::SpotifyDevices => has.spotify,
         Row::Discord => has.discord,
         Row::DiscordWidget => has.discord_widget,
@@ -1461,8 +1455,6 @@ impl App {
         Has {
             wallpaper: theme::wallpapered(),
             hidden: !cfg.hidden.is_empty(),
-            sharing: cfg.party_stats.on,
-            widget: discord_widget && crate::discord_link::about().1,
             spotify: !self.no_spotify,
             discord,
             discord_widget,
@@ -2303,14 +2295,13 @@ impl App {
             sub(ui, "Profile");
             card(ui, |ui| self.profile_row(ui, cfg));
         }
-        // What the stats card shows is under "Share stats" while stats are shared in
-        // parties; with only the Discord widget connected, under the widget.
-        let sharing = cfg.party_stats.on;
-        if f.any(&[Row::ShareStats, Row::Showcase, Row::Reactions]) || (sharing && f.shows(Row::StatsFields)) {
+        // What the stats card shows is under "Share stats", shared in parties or not (it
+        // is one's own card's too, and the Discord widget's).
+        if f.any(&[Row::ShareStats, Row::Showcase, Row::StatsFields, Row::Reactions]) {
             sub(ui, "Listening parties");
             card(ui, |ui| self.party_rows(ui, cfg, f));
         }
-        if f.any(&[Row::Spotify, Row::SpotifyDevices, Row::Discord, Row::DiscordWidget, Row::SoundCloud]) || (!sharing && f.shows(Row::StatsFields)) {
+        if f.any(&[Row::Spotify, Row::SpotifyDevices, Row::Discord, Row::DiscordWidget, Row::SoundCloud]) {
             sub(ui, "Services");
             card(ui, |ui| self.service_rows(ui, cfg, f));
         }
@@ -2382,7 +2373,9 @@ impl App {
                 }
             });
         }
-        if sharing {
+        // (Whether or not stats are shared: what the card shows is their own card's too,
+        // over the Stats page and in its picture.)
+        {
             // One of the listener's own playlists: made here, or theirs on Spotify. Its
             // cover only from the web (one picked here is a file of this PC).
             let own: Vec<&crate::api::Card> = self.playlists.iter().filter(|c| c.id != "liked" && crate::library::takes_drops(c, &self.user)).collect();
@@ -2426,7 +2419,7 @@ impl App {
                 }
             }
             if f.shows(Row::StatsFields) {
-                ui.indent("stats fields", |ui| self.stats_fields_row(ui, true));
+                ui.indent("stats fields", |ui| self.stats_fields_row(ui, sharing));
             }
         }
         // (Also under the reaction picker, in a party.)
@@ -2449,7 +2442,8 @@ impl App {
         let about = match (sharing, widget) {
             (true, true) => "On your stats card in parties and your Discord widget. Discord follows within ten minutes.",
             (true, false) => entry(Row::StatsFields).about,
-            _ => "On your Discord widget. A change goes to Discord within ten minutes.",
+            (false, true) => "On your own stats card and your Discord widget. Discord follows within ten minutes.",
+            (false, false) => "On your own stats card and its picture, from the Stats page.",
         };
         let mut flip = false;
         row(ui, entry(Row::StatsFields).title, about, |ui| flip = chip(ui, if self.settings.stats_fields { "Done" } else { "Choose\u{2026}" }, self.settings.stats_fields));
@@ -2510,10 +2504,9 @@ impl App {
             }
         }
         // Stats on the Discord profile, only for those who connect it (see
-        // `discord_link`): under Discord's own row, with what it shows when stats
-        // aren't shared in parties.
-        let fields = !cfg.party_stats.on && f.shows(Row::StatsFields);
-        if f.shows(Row::DiscordWidget) || fields {
+        // `discord_link`): under Discord's own row. (What it shows is chosen under
+        // "Share stats", see `party_rows`.)
+        if f.shows(Row::DiscordWidget) {
             ui.indent("discord widget", |ui| {
                 if f.shows(Row::DiscordWidget) {
                     let (about, connected) = crate::discord_link::about();
@@ -2524,9 +2517,6 @@ impl App {
                         (true, false) => crate::discord_link::connect(),
                         _ => {}
                     }
-                }
-                if fields {
-                    self.stats_fields_row(ui, false);
                 }
             });
         }
@@ -3133,7 +3123,7 @@ mod tests {
 
     /// Everything there (Spotify connected, Discord open, a wallpaper theme…).
     fn all() -> Has {
-        Has { wallpaper: true, hidden: true, sharing: true, widget: true, spotify: true, discord: true, discord_widget: true, update_auto: true, experimental: true, older: true }
+        Has { wallpaper: true, hidden: true, spotify: true, discord: true, discord_widget: true, update_auto: true, experimental: true, older: true }
     }
 
     /// `entry` reads `ROWS` by a row's place, so each must be at its own; and every
@@ -3336,10 +3326,12 @@ mod tests {
         // Last.fm is there with nothing set up at all.
         assert!(present(Row::LastFm, &Has::default()) && Filter::new("", &Has::default()).shows(Row::LastFm));
         let none = Has::default();
-        for row in [Row::Wallpaper, Row::Hidden, Row::Showcase, Row::StatsFields, Row::Discord, Row::DiscordWidget, Row::UpdateAuto, Row::Experimental, Row::Older] {
+        for row in [Row::Wallpaper, Row::Hidden, Row::Discord, Row::DiscordWidget, Row::UpdateAuto, Row::Experimental, Row::Older] {
             assert!(!present(row, &none) && present(row, &all()), "{row:?}");
         }
-        assert!(present(Row::StatsFields, &Has { widget: true, ..none }) && present(Row::StatsFields, &Has { sharing: true, ..none }));
+        // What one's stats card shows is always there: it is their own card's, and its
+        // picture's, shared in parties or not.
+        assert!(present(Row::StatsFields, &none) && present(Row::Showcase, &none));
     }
 
     /// Two switches as one row of chips: every state of the two is one chip, and a
@@ -3537,14 +3529,17 @@ mod tests {
         assert_eq!(page.more_services, None);
     }
 
-    /// What the stats card shows is drawn under "Share stats" while sharing, and under
-    /// the Discord widget otherwise: so its row is there in either case.
+    /// What the stats card shows, and the playlist on it, are under "Share stats"
+    /// whether or not stats are shared in parties: they are one's own card's too (over
+    /// the Stats page, and its picture), and were hidden with sharing off.
     #[test]
-    fn stats_fields_go_under_share_stats_or_the_widget() {
-        let sharing = Has { sharing: true, widget: false, ..all() };
-        assert!(Filter::new("", &sharing).shows(Row::StatsFields) && Filter::new("", &sharing).shows(Row::Showcase));
-        let widget_only = Has { sharing: false, widget: true, ..all() };
-        assert!(Filter::new("", &widget_only).shows(Row::StatsFields) && !Filter::new("", &widget_only).shows(Row::Showcase));
+    fn stats_fields_and_the_showcase_are_there_shared_or_not() {
+        for has in [all(), Has::default()] {
+            assert!(Filter::new("", &has).shows(Row::StatsFields) && Filter::new("", &has).shows(Row::Showcase));
+        }
+        let src = include_str!("settings.rs");
+        let rows = &src[src.find("fn party_rows(").unwrap()..src.find("fn stats_fields_row(").unwrap()];
+        assert!(!rows.contains("if sharing {"), "the card's rows are drawn whatever is shared");
     }
 
     /// Volume normalization's three segments, in order, each its level, and what it says.

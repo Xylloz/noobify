@@ -119,6 +119,24 @@ pub fn inks() -> [Color32; 2] {
     [readable(p.text, bg, MIN_CONTRAST), readable(p.dim, bg, MIN_CONTRAST)]
 }
 
+/// The accent as a card draws it over its wash (a span's tag, a figure's icon): made to
+/// read on the card's background.
+pub fn accent_ink() -> Color32 {
+    accent_ink_of(&pal())
+}
+
+fn accent_ink_of(p: &crate::theme::Palette) -> Color32 {
+    readable(p.accent, p.bg.to_opaque(), MIN_CONTRAST)
+}
+
+/// What a card's wash is held readable for on the theme `p` (see `ambient`): its inks,
+/// and its accent, which is drawn over it too (at 4.17:1 under a bright cover, short of
+/// 4.5, when the wash was held for the inks alone).
+fn wash_inks_of(p: &crate::theme::Palette) -> [Color32; 3] {
+    let bg = p.bg.to_opaque();
+    [readable(p.text, bg, MIN_CONTRAST), readable(p.dim, bg, MIN_CONTRAST), accent_ink_of(p)]
+}
+
 /// A wash made off the UI thread for `key` (a card's own, with the theme's background),
 /// of `covers`: `None` until made, and for a card with no covers to read. While it is
 /// being made, a picture of its card waits for it (see `wait`).
@@ -136,7 +154,7 @@ pub fn ambient_texture(ctx: &egui::Context, key: u64, covers: impl FnOnce() -> V
         made.truncate(11);
         made.insert(0, (key, State::Making));
         let covers = covers();
-        let (ctx, inks) = (ctx.clone(), inks());
+        let (ctx, inks) = (ctx.clone(), wash_inks_of(&p));
         crate::pool::spawn(move || {
             let image = ambient(&covers, p.bg.to_opaque(), p.light(), &inks);
             if let Some((_, s)) = MADE.lock().unwrap().iter_mut().find(|(k, _)| *k == key) {
@@ -167,10 +185,31 @@ pub fn ambient_texture(ctx: &egui::Context, key: u64, covers: impl FnOnce() -> V
 /// fonts don't have of their own), so a row of figures lines up and a figure changing
 /// doesn't shift what is beside it. Laid at `at` by `align`; where it was drawn.
 pub fn figure(ui: &Ui, at: egui::Pos2, align: Align2, text: &str, font: FontId, color: Color32) -> Rect {
+    figure_in(ui, at, align, text, font, color, f32::INFINITY)
+}
+
+/// `figure`, no wider than `most`: its font made smaller as far as it takes (a count
+/// of six figures ran out of its tile), down to two fifths of its size at least.
+pub fn figure_in(ui: &Ui, at: egui::Pos2, align: Align2, text: &str, font: FontId, color: Color32, most: f32) -> Rect {
     let painter = ui.painter();
+    let parts_at = |font: &FontId| {
+        let width_of = |s: String| painter.layout_no_wrap(s, font.clone(), color).size();
+        let cell = ('0'..='9').map(|d| width_of(d.to_string()).x).fold(0.0, f32::max);
+        let parts: Vec<(char, f32)> = text.chars().map(|c| (c, if c.is_ascii_digit() { cell } else { width_of(c.to_string()).x })).collect();
+        parts
+    };
+    let mut font = font;
+    let least = font.size * 0.4;
+    let mut parts = parts_at(&font);
+    for _ in 0..8 {
+        let width: f32 = parts.iter().map(|(_, w)| w).sum();
+        if width <= most || font.size <= least {
+            break;
+        }
+        font.size = (font.size * most / width).floor().max(least);
+        parts = parts_at(&font);
+    }
     let width_of = |s: String| painter.layout_no_wrap(s, font.clone(), color).size();
-    let cell = ('0'..='9').map(|d| width_of(d.to_string()).x).fold(0.0, f32::max);
-    let parts: Vec<(char, f32)> = text.chars().map(|c| (c, if c.is_ascii_digit() { cell } else { width_of(c.to_string()).x })).collect();
     let width: f32 = parts.iter().map(|(_, w)| w).sum();
     let height = width_of("0".into()).y;
     let rect = align.anchor_size(at, vec2(width, height));
@@ -657,6 +696,84 @@ fn golden_stats(variant: &str) -> Draw {
     crate::stats_card::picture(name.to_owned(), pic, card)
 }
 
+/// Layer-2 geometry guards for the cards and pages that are passed around (the Stats
+/// page, a stats card, a party's recap): what a `Ui` drew, laid out headless in one
+/// `Context::run_ui` (no window, no GPU), its texts found among its shapes and checked
+/// for any two written over each other.
+#[cfg(test)]
+pub(crate) mod guard {
+    use eframe::egui::{self, Context, Pos2, Rect, Shape, Ui, epaint::ClippedShape, vec2};
+
+    /// A text as drawn: its words, and where (as laid out, and as cut by its clip).
+    #[derive(Clone, Debug)]
+    pub struct Text {
+        pub text: String,
+        pub rect: Rect,
+    }
+
+    fn collect(s: &Shape, clip: Rect, out: &mut Vec<Text>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+            Shape::Text(t) => {
+                let g = &t.galley;
+                let rect = g.rect.translate(t.pos.to_vec2()).intersect(clip);
+                if rect.width() > 0.0 && rect.height() > 0.0 && !g.text().trim().is_empty() {
+                    out.push(Text { text: g.text().to_owned(), rect });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every visible text among `shapes`.
+    pub fn texts(shapes: &[ClippedShape]) -> Vec<Text> {
+        let mut out = Vec::new();
+        for cs in shapes {
+            collect(&cs.shape, cs.clip_rect, &mut out);
+        }
+        out
+    }
+
+    /// Every two texts written over each other by 1 x 2 points or more.
+    pub fn overlaps(texts: &[Text]) -> Vec<String> {
+        let mut found = Vec::new();
+        for (i, a) in texts.iter().enumerate() {
+            for b in &texts[i + 1..] {
+                let x = a.rect.intersect(b.rect);
+                if x.width() >= 1.0 && x.height() >= 2.0 {
+                    found.push(format!("{:?} {:?} over {:?} {:?}", a.text, a.rect, b.text, b.rect));
+                }
+            }
+        }
+        found
+    }
+
+    /// What `add` draws in a window `size` points big, at one pixel a point, the theme's
+    /// fonts in: its texts, from the third frame (once covers and fonts have settled).
+    pub fn drawn(size: egui::Vec2, mut add: impl FnMut(&mut Ui)) -> Vec<Text> {
+        let ctx = Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut shapes = Vec::new();
+        for frame in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(frame as f64 * 0.1), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| add(ui));
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        texts(&shapes)
+    }
+
+    /// `drawn`, as wide as `width` and as tall as it needs (nothing left out of sight).
+    pub fn drawn_whole(width: f32, add: impl FnMut(&mut Ui)) -> Vec<Text> {
+        drawn(vec2(width, 20_000.0), add)
+    }
+
+    /// The Clear, Dark and Light themes' colours, by name.
+    pub fn palettes() -> Vec<(&'static str, crate::theme::Palette)> {
+        crate::theme::THEMES.iter().filter(|t| ["Clear", "Dark", "Light"].contains(&t.name)).map(|t| (t.name, t.palette.expect("a theme of its own colours"))).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +881,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The accent drawn over a card's wash (the stats card's span tag, its figures'
+    /// icons) reads on every pixel of it at 4.5:1 at least, as its words do, on Clear,
+    /// Dark and Light: the wash is held for it too (`wash_inks_of`). It was held for the
+    /// words alone, and the tag read at 4.17:1 under a bright cover.
+    #[test]
+    fn the_accent_over_a_cards_wash_reads_at_4_5_to_1_on_every_theme() {
+        for (name, p) in guard::palettes() {
+            let inks = wash_inks_of(&p);
+            let accent = accent_ink_of(&p);
+            assert!(inks.contains(&accent), "{name}: the wash is held for the accent");
+            for light_cover in [[255u8, 255, 255], [255, 240, 0], [120, 200, 255], [255, 120, 200], [0, 0, 0], [40, 0, 90]] {
+                let mut strip = image::RgbImage::new(64, 16);
+                for px in strip.pixels_mut() {
+                    *px = image::Rgb(light_cover);
+                }
+                let wash = wash_of(&image::imageops::blur(&strip, 3.0), p.bg.to_opaque(), p.light(), &inks);
+                for px in &wash.pixels {
+                    assert!(contrast(accent, *px) >= MIN_CONTRAST - 0.01, "{name}: the accent {accent:?} over {px:?} at {:.2}:1", contrast(accent, *px));
+                }
+            }
+        }
+    }
+
+    /// A figure too wide for its tile is set smaller until it fits (a count of six
+    /// figures ran out of the stats card's picture's tiles); one that fits is as it was.
+    #[test]
+    fn a_figure_too_wide_for_its_room_is_made_smaller_to_fit() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::new(36.0, crate::theme::bold());
+            let whole = figure(ui, egui::Pos2::ZERO, Align2::LEFT_TOP, "123,456", font.clone(), Color32::WHITE);
+            assert!(whole.width() > 138.0, "six figures at 36 are wider than a tile ({})", whole.width());
+            let fitted = figure_in(ui, egui::Pos2::ZERO, Align2::LEFT_TOP, "123,456", font.clone(), Color32::WHITE, 138.0);
+            assert!(fitted.width() <= 138.0 && fitted.height() < whole.height(), "{fitted:?}");
+            let small = figure_in(ui, egui::Pos2::ZERO, Align2::LEFT_TOP, "12", font, Color32::WHITE, 138.0);
+            assert!(small.height() == whole.height(), "a figure that fits keeps its size");
+        });
+        out.textures_delta.clear();
     }
 }
