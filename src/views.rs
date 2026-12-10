@@ -535,11 +535,18 @@ impl eframe::App for App {
         self.dialog_ui(&ctx);
         self.end_party_ui(&ctx);
         self.recap_ui(&ctx);
+        if let Some(nav) = crate::member_stats::own_ui(&ctx) {
+            self.open(&ctx, nav);
+        }
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
         self.download_ask_ui(&ctx);
         self.export_ask_ui(&ctx);
         self.download_fails_ui(&ctx);
+        // A card's picture asked for (the recap's, a stats card's), made off the screen.
+        if let Some(said) = crate::poster::run(&ctx, self.tx.clone()) {
+            self.toast = Some((std::time::Instant::now(), said));
+        }
         if crate::bank::STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.toast = Some((std::time::Instant::now(), format!("Downloads stopped: noobify leaves {} free on your drive. Free up space and they go on.", gb(crate::bank::reserve()))));
         }
@@ -6472,7 +6479,11 @@ impl App {
             }
             return;
         }
-        let words = ui.painter().text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
+        // Headed by the party's own name, when it has one (see `along::room_name`).
+        let heading = party.as_ref().and_then(|p| p.title.clone()).unwrap_or_else(|| "Listening party".to_owned());
+        let room = Rect::from_min_max(row.min, pos2(close.left() - if in_party { 32.0 } else { 6.0 }, row.max.y));
+        let (drawn, _) = line_in(ui, room, &heading, FontId::new(15.0, theme::bold()), p.text);
+        let words = drawn;
         if in_party {
             let n = crate::along::party_size().min(10);
             let more = Rect::from_center_size(pos2(close.left() - 15.0, row.center().y), vec2(22.0, 22.0));
@@ -6520,7 +6531,10 @@ impl App {
             ui.label(RichText::new("Start a party").strong().family(theme::bold()).size(14.0));
             ui.add_space(4.0);
             ui.label(RichText::new("Friends you invite hear what you play, in time with you, and add songs to the queue. They need noobify; the invite offers it to them.").size(13.0).color(p.dim));
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+            // A name for it, if they like: none needed to start one.
+            party_title_field(ui, "Name it (optional)");
+            ui.add_space(10.0);
             // Offline (see `net`), no party starts: it needs the internet.
             let online = crate::net::up();
             let asked = ui.add_enabled_ui(online, |ui| invite_row(ui, "Invite someone"));
@@ -6780,8 +6794,14 @@ impl App {
             suggested_mark(ui, art);
         }
         let text = Rect::from_min_max(pos2(art.right() + 10.0, row.top() + 10.0), pos2(row.right(), row.bottom() - 10.0));
-        let (top, bottom) = text.split_top_bottom_at_fraction(0.52);
+        let (top, mut bottom) = text.split_top_bottom_at_fraction(0.52);
         title_in(ui, top, &cur.name, FontId::proportional(15.0), p.accent);
+        // In a party, a song a guest queued says who (the host's own say nothing).
+        let by = crate::along::party().map(|party| (crate::along::picked_by(&cur.uri), party)).filter(|(by, party)| *by != party.host.id && *by != crate::along::HOST);
+        if let Some((by, party)) = by {
+            let pill = picker_pill(ui, pos2(bottom.right() - 4.0, bottom.center().y + 1.0), bottom.width() * 0.5, &picker(&by, &party), "now-picked");
+            bottom.max.x = pill.left() - 6.0;
+        }
         if let Some(nav) = credit_links(ui, bottom, &cur, 13.0, usize::MAX - 1) {
             self.open(&ui.ctx().clone(), nav);
         }
@@ -6842,10 +6862,8 @@ impl App {
                     let (t, by) = &room[i];
                     let liked = self.is_liked(&t.uri);
                     let place = Place { queued: steer.then_some(i), party: true, ..Default::default() };
-                    let did = song_row(ui, t, liked, quick, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
-                    if let Some(party) = &party {
-                        added_mark(ui, did.resp.rect, by, party);
-                    }
+                    let picked = party.as_ref().map(|party| picker(by, party));
+                    let did = song_row_picked(ui, t, liked, quick, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick), picked.as_ref());
                     if let Some(a) = did.act(t, liked, &place) {
                         pick = Some(a);
                     }
@@ -6910,12 +6928,10 @@ impl App {
                 let grip = ui.interact(slot, ui.scope_id().with(("queue-grip", r)), Sense::click_and_drag());
                 let liked = liked_of(&t.uri);
                 let place = Place { queued: Some(i), ..Default::default() };
-                let did = song_row(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick));
+                let picked = party.as_ref().map(|party| picker(&crate::along::added_by(&t.uri), party));
+                let did = song_row_picked(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick), picked.as_ref());
                 let row = did.resp.clone();
                 rects.push((r, row.rect));
-                if let Some(party) = &party {
-                    added_mark(ui, row.rect, &crate::along::added_by(&t.uri), party);
-                }
                 if suggested {
                     // (`song_row`'s cover.)
                     suggested_mark(ui, Rect::from_min_size(row.rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0)));
@@ -7383,7 +7399,7 @@ fn font_hover(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> 
 
 /// Paints `text` in one line inside `rect`, ending in "…" when it does not fit. Gives
 /// where it was drawn and whether it was cut short.
-fn line_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> (Rect, bool) {
+pub(crate) fn line_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) -> (Rect, bool) {
     let top = text_top(ui, &font, rect.center().y);
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
@@ -7496,8 +7512,13 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
         (Some(url), _) => {
             // While the picture comes: the card's own colour, not a spinning ring.
             let image = art_image(ui, url, rect).corner_radius(radius).show_loading_spinner(false);
-            if !matches!(image.load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. })) {
+            let poll = image.load_for_size(ui.ctx(), rect.size());
+            if !matches!(poll, Ok(egui::load::TexturePoll::Ready { .. })) {
                 ui.painter().rect_filled(rect, radius, theme::tint(seed).gamma_multiply(0.7));
+            }
+            if matches!(poll, Ok(egui::load::TexturePoll::Pending { .. })) {
+                // (A card's picture waits for it, see `poster::wait`.)
+                crate::poster::wait();
             }
             image.paint_at(ui, rect)
         }
@@ -8908,6 +8929,12 @@ struct RowDid {
 /// as in every song list: the row's own buttons (`quick`, while hovered), the heart and
 /// the ⋯ of the song's menu, which a right-click opens too.
 fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], menu: &mut dyn FnMut(&mut Ui)) -> RowDid {
+    song_row_picked(ui, t, liked, quick, menu, None)
+}
+
+/// `song_row`, in a party's queue: who picked it (`picked`, see `Picker`) on a pill at the
+/// end of its second line.
+fn song_row_picked(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], menu: &mut dyn FnMut(&mut Ui), picked: Option<&Picker>) -> RowDid {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
     let rect = snap(ui, rect);
@@ -8940,8 +8967,13 @@ fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongActi
     let used = if hot { 2 + quick.len() } else if liked { 2 } else { 0 };
     let right = if used == 0 { rect.right() - 6.0 } else { spot(used - 1).left() - 4.0 };
     let text = Rect::from_min_max(pos2(art.right() + 10.0, rect.top() + 6.0), pos2(right, rect.bottom() - 6.0));
-    let (top, bottom) = text.split_top_bottom_at_fraction(0.54);
+    let (top, mut bottom) = text.split_top_bottom_at_fraction(0.54);
     title_in(ui, top, &t.name, FontId::proportional(14.0), p.text);
+    if let Some(picker) = picked {
+        // (Never more than half the line: the artist keeps the rest.)
+        let pill = picker_pill(ui, pos2(bottom.right(), bottom.center().y + 1.0), bottom.width() * 0.5, picker, ("picked", rect.min.y as i32));
+        bottom.max.x = pill.left() - 6.0;
+    }
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
     resp.context_menu(|ui| menu(ui));
     RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, resp }
@@ -10708,6 +10740,10 @@ fn party_settings_ui(ui: &mut Ui) -> Option<String> {
     let p = pal();
     let mut said = None;
     egui::ScrollArea::vertical().id_salt("party-settings").auto_shrink([false, true]).show(ui, |ui| {
+        crate::settings::row_wide(ui, "Party name", "Shown to everyone in it, on its invite page and in Discord. Blank: \u{201c}Listening party\u{201d}.", |ui| {
+            party_title_field(ui, "Listening party");
+        });
+        ui.add_space(10.0);
         let open = crate::along::party_open();
         crate::settings::row(ui, "Everyone can control", "Anyone in the party can skip, pause and change the queue.", |ui| {
             if crate::settings::switch(ui, open) {
@@ -10733,6 +10769,25 @@ fn party_settings_ui(ui: &mut Ui) -> Option<String> {
         ui.label(RichText::new("Links you've already shared will ask first.").size(11.5).color(p.dim));
     });
     said
+}
+
+/// The party's name, for its host to give or change: one line, 48 characters at most,
+/// taken as it is typed (see `along::set_party_title`, which cleans it). While it is
+/// being typed in, what was typed stays as it is (a space at its end, say); otherwise
+/// it shows the name as it is now.
+fn party_title_field(ui: &mut Ui, hint: &str) {
+    let id = egui::Id::unique("party-title-draft");
+    let mut draft: String = ui.data(|d| d.get_temp(id)).unwrap_or_else(|| crate::along::party_title().unwrap_or_default());
+    let edit = egui::TextEdit::singleline(&mut draft).hint_text(hint).char_limit(crate::along::MOST_TITLE).desired_width(ui.available_width().min(320.0)).margin(vec2(8.0, 5.0));
+    let resp = ui.add(edit).on_hover_text("The party's name: up to 48 characters. Leave it blank for none");
+    if resp.changed() {
+        crate::along::set_party_title(&draft);
+    }
+    if resp.has_focus() || resp.changed() {
+        ui.data_mut(|d| d.insert_temp(id, draft));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
 }
 
 /// Who the party's invite link lets in, as its settings word it: straight in (the
@@ -11289,19 +11344,50 @@ fn suggested_mark(ui: &Ui, art: Rect) {
     ui.interact(mark, ui.scope_id().with(("suggested", art.min.y as i32)), Sense::hover()).on_hover_text("Suggested by smart shuffle");
 }
 
-/// Who added a song to the party's queue: their mark on the song's cover in its row
-/// (`row`), and their name on hover.
-fn added_mark(ui: &Ui, row: Rect, by: &str, party: &crate::along::Party) {
-    let p = pal();
-    // (By the id they go by now, or by who they are in the party: one whose songs were
-    // queued as its host before it handed the party on, see `along::take_over`.)
+/// Who in a party picked a song, as its pill says it: "picked by you", "picked by Ana",
+/// and the mark (picture or letter) of the one it names.
+pub(crate) struct Picker {
+    pub words: String,
+    /// Their name and id in the party, for their mark; none for someone no longer there.
+    who: Option<(String, String)>,
+}
+
+/// Who `by` (an id in the party, see `along::added_by`) is to `party`, for a pill.
+/// (By the id they go by now, or by who they are in the party: one whose songs were
+/// queued as its host before it handed the party on, see `along::take_over`.)
+pub(crate) fn picker(by: &str, party: &crate::along::Party) -> Picker {
     let who = if by == party.host.id { Some(&party.host) } else { std::iter::once(&party.host).chain(&party.members).find(|m| m.id == by || (!m.who.is_empty() && m.who == by)) };
-    let name = who.map_or("Someone", |m| m.name.as_str());
-    let words = if by == party.me || who.is_some_and(|m| m.id == party.me) { "Added by you".to_owned() } else if who.is_some() { format!("Added by {name}") } else { "Added by someone no longer here".to_owned() };
-    let mark = Rect::from_center_size(row.min + vec2(5.0 + 40.0 - 2.0, 5.0 + 40.0 - 2.0), vec2(18.0, 18.0));
-    ui.painter().circle_filled(mark.center(), 10.5, p.tile);
-    face(ui, mark, name, crate::along::face(who.map_or(by, |m| m.id.as_str())).as_ref());
-    ui.interact(mark, ui.scope_id().with(("added-by", row.min.y as i32)), Sense::hover()).on_hover_text(words);
+    let words = match who {
+        _ if by == party.me || who.is_some_and(|m| m.id == party.me) => "picked by you".to_owned(),
+        Some(m) => format!("picked by {}", m.name),
+        None => "picked by someone who left".to_owned(),
+    };
+    Picker { words, who: who.map(|m| (m.name.clone(), m.id.clone())) }
+}
+
+/// A "picked by" pill, its right end at `right` (centred on its height), `most` wide at
+/// most (the name cut short to fit, in full on hover). Where it was drawn.
+fn picker_pill(ui: &Ui, right: egui::Pos2, most: f32, picker: &Picker, salt: impl std::hash::Hash + std::fmt::Debug) -> Rect {
+    let p = pal();
+    let font = FontId::proportional(11.0);
+    let side = 14.0;
+    let pad = 7.0;
+    let width = (ui.painter().layout_no_wrap(picker.words.clone(), font.clone(), p.text).size().x + side + 5.0 + 2.0 * pad - 2.0).min(most.max(side + 2.0 * pad));
+    let rect = Rect::from_min_max(pos2(right.x - width, right.y - 9.0), pos2(right.x, right.y + 9.0));
+    ui.painter().rect_filled(rect, 9.0, p.accent.gamma_multiply(0.16));
+    ui.painter().rect_stroke(rect, 9.0, Stroke::new(1.0, p.accent.gamma_multiply(0.3)), egui::StrokeKind::Inside);
+    let mark = Rect::from_center_size(pos2(rect.left() + pad - 3.0 + side / 2.0, rect.center().y), vec2(side, side));
+    match &picker.who {
+        Some((name, id)) => face(ui, mark, name, crate::along::face(id).as_ref()),
+        None => avatar(ui, mark, "?"),
+    }
+    let words = Rect::from_min_max(pos2(mark.right() + 5.0, rect.top()), pos2(rect.right() - pad + 2.0, rect.bottom()));
+    let (_, cut) = line_in(ui, words, &picker.words, font, if p.light() { p.text } else { p.text.gamma_multiply(0.9) });
+    let hover = ui.interact(rect, ui.scope_id().with(salt), Sense::hover());
+    if cut {
+        hover.on_hover_text(&picker.words);
+    }
+    rect
 }
 
 /// Someone's mark: their picture, round, when they have one (see `profile`); else the

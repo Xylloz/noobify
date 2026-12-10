@@ -80,6 +80,10 @@ pub struct Stretch {
     pub people: Vec<(String, String)>,
     /// The most there were at once that weren't named (older noobifys).
     pub unnamed: usize,
+    /// The party's own name, as last seen (see `along::room_name`): kept as it goes, so
+    /// the recap has it however the party ends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// When it began and when this noobify was last seen in it (ms since 1970).
     pub start: u64,
     pub last: u64,
@@ -159,6 +163,8 @@ pub struct Seen {
     pub host_id: String,
     pub people: Vec<(String, String)>,
     pub unnamed: usize,
+    /// The party's own name, if it has one.
+    pub name: Option<String>,
     /// The others' pictures, by their id in it, as this noobify has them now.
     pub faces: Vec<(String, std::sync::Arc<Vec<u8>>)>,
     /// How many others are in it now.
@@ -263,6 +269,11 @@ impl Log {
             now.host_id.clone_from(&s.host_id);
         }
         now.unnamed = now.unnamed.max(s.unnamed);
+        // (Renamed along the way: the last name it had. Never taken away by a moment
+        // that says none, on the way back in.)
+        if s.name.is_some() {
+            now.name.clone_from(&s.name);
+        }
         for (id, name) in &s.people {
             match now.people.iter_mut().find(|(i, _)| i == id) {
                 Some(p) => p.1.clone_from(name),
@@ -427,7 +438,8 @@ impl Log {
         if alone && now.plays.iter().all(|p| p.heard < SKIPPED) {
             return false;
         }
-        self.past.insert(0, Recap { stretch: now, name: crate::along::room_name(), saved: false });
+        let name = now.name.clone().or_else(crate::along::room_name);
+        self.past.insert(0, Recap { stretch: now, name, saved: false });
         self.past.truncate(KEPT);
         true
     }
@@ -871,6 +883,7 @@ fn seen() -> Option<Seen> {
             s.people = std::iter::once(&p.host).chain(&p.members).filter(|m| !m.name.is_empty()).map(|m| (along::who_of(&m.id), m.name.clone())).collect();
             s.faces = std::iter::once(&p.host).chain(&p.members).filter(|m| m.id != p.me).filter_map(|m| Some((along::who_of(&m.id), along::face(&m.id)?))).collect();
             s.unnamed = p.unnamed;
+            s.name = p.title.clone();
         }
         // (An older host says nothing of who is in its party. Nor has the room said
         // anything yet, on the way back into it: who is in it is as last seen.)
@@ -1148,11 +1161,12 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
             // Who reacts how much, and with what: one sends a lot, one hardly ever,
             // most now and then; more in the night's middle, none on a song skipped.
             let habits: [(&str, u64, u32, [&str; 3]); 6] = [
-                ("host", 30, 2, ["hands", "fire", "heart"]),
-                ("me", 38, 2, ["heart", "fire", "notes"]),
-                ("f1", 55, 3, ["fire", "skull", "laugh"]),
-                ("f2", 48, 3, ["heart", "cry", "fire"]),
-                ("f3", 18, 1, ["wow", "fire", "hands"]),
+                ("host", 30, 2, ["headphones", "fire", "heart"]),
+                ("me", 38, 2, ["heart", "fire", "hundred"]),
+                ("f1", 55, 3, ["fire", "skull", "mindblown"]),
+                ("f2", 48, 3, ["heart", "hundred", "fire"]),
+                ("f3", 18, 1, ["mindblown", "fire", "headphones"]),
+                // (One on an older noobify, which sends what it always did.)
                 ("f4", 4, 1, ["laugh", "laugh", "laugh"]),
             ];
             for play in (0..n_plays).filter(|&p| plays[p].heard >= 60_000) {
@@ -1172,7 +1186,7 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
             // The song of the night, picked by the one who loved it most: a burst of fire.
             let anthem = 12;
             if n_plays > anthem {
-                for (from, emoji, n) in [("f2", "fire", 9u32), ("f1", "fire", 6), ("me", "fire", 3), ("host", "hands", 2)] {
+                for (from, emoji, n) in [("f2", "fire", 9u32), ("f1", "fire", 6), ("me", "fire", 3), ("host", "hundred", 2)] {
                     reactions.push(Reacted { play: anthem, from: from.into(), emoji: emoji.into(), n });
                     beat(plays[anthem].at + 70_000, n);
                 }
@@ -1192,7 +1206,7 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
             }
         }
     }
-    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), host_id: String::new(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces, time_in, likes, beats };
+    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), host_id: String::new(), people, unnamed: 0, name: None, start, last: end, plays, reactions, reacts_kept: how != "old", faces, time_in, likes, beats };
     Recap { stretch, name: None, saved: false }
 }
 
@@ -1636,7 +1650,7 @@ mod tests {
 
     fn seen(room: &str, others: usize, song: Option<Song>) -> Seen {
         let people = vec![("host".to_owned(), "Ana".to_owned()), ("me1".to_owned(), "Me".to_owned()), ("bo1".to_owned(), "Bo".to_owned())];
-        Seen { room: room.into(), me: "me1".into(), hosting: false, host: "Ana".into(), host_id: String::new(), people, unnamed: 0, faces: Vec::new(), others, song, playing: true }
+        Seen { room: room.into(), me: "me1".into(), hosting: false, host: "Ana".into(), host_id: String::new(), people, unnamed: 0, name: None, faces: Vec::new(), others, song, playing: true }
     }
 
     /// Plays `songs` one after another for `secs` each, a look every second from `at`.

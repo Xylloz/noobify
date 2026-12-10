@@ -118,84 +118,25 @@ fn width_of(ui: &Ui, text: &str, font: &FontId) -> f32 {
 // ---- The cover backdrop ----
 
 /// The party's covers as the back of its card's top: a few of them side by side,
-/// blurred and pulled towards the theme's background, made off the UI thread. `None`
-/// until made, and for a party with no covers to read.
+/// blurred, pulled towards the theme's background and held where its words read (see
+/// `poster::ambient`), made off the UI thread. `None` until made, and for a party with
+/// no covers to read.
 fn backdrop(ctx: &egui::Context, r: &Recap) -> Option<egui::TextureHandle> {
-    enum State {
-        Making,
-        Made(Option<egui::ColorImage>),
-        Shown(Option<egui::TextureHandle>),
-    }
-    static MADE: Mutex<Vec<((u64, [u8; 4]), State)>> = Mutex::new(Vec::new());
-    let p = pal();
-    let key = (r.id(), p.bg.to_array());
-    let mut made = MADE.lock().unwrap();
-    let Some(at) = made.iter().position(|(k, _)| *k == key) else {
-        made.truncate(7);
-        made.insert(0, (key, State::Making));
+    crate::poster::ambient_texture(ctx, r.id(), || {
         let mut covers: Vec<String> = Vec::new();
         for play in &r.stretch.plays {
             if let Some(art) = art_of(play).filter(|a| !covers.contains(a)) {
                 covers.push(art);
             }
         }
-        let ctx = ctx.clone();
-        crate::pool::spawn(move || {
-            let image = collage(&covers, p.bg, p.light());
-            if let Some((_, s)) = MADE.lock().unwrap().iter_mut().find(|(k, _)| *k == key) {
-                *s = State::Made(image);
-            }
-            ctx.request_repaint();
-        });
-        return None;
-    };
-    let state = &mut made[at].1;
-    if let State::Made(image) = state {
-        let texture = image.take().map(|i| ctx.load_texture(format!("party-recap-{}", key.0), i, egui::TextureOptions::LINEAR));
-        *state = State::Shown(texture);
-    }
-    match state {
-        State::Shown(t) => t.clone(),
-        _ => None,
-    }
-}
-
-/// Up to four covers side by side, blurred into one wash of their colours and pulled
-/// towards `bg`; `None` when none can be read.
-fn collage(covers: &[String], bg: Color32, light: bool) -> Option<egui::ColorImage> {
-    const SIDE: u32 = 96;
-    let pics: Vec<image::RgbImage> = covers
-        .iter()
-        .filter_map(|url| {
-            let bytes = crate::art::picture(url).ok()?;
-            let img = image::load_from_memory(&bytes).ok()?.to_rgb8();
-            Some(image::imageops::resize(&img, SIDE, SIDE, image::imageops::FilterType::Triangle))
-        })
-        .take(4)
-        .collect();
-    if pics.is_empty() {
-        return None;
-    }
-    let mut strip = image::RgbImage::new(SIDE * 4, SIDE);
-    for i in 0..4 {
-        image::imageops::replace(&mut strip, &pics[i % pics.len()], (i as u32 * SIDE) as i64, 0);
-    }
-    let blurred = image::imageops::blur(&strip, 14.0);
-    let keep = if light { 0.42 } else { 0.55 };
-    let base = bg.to_array();
-    let mut pixels = blurred.into_raw();
-    for px in pixels.chunks_exact_mut(3) {
-        for (c, b) in px.iter_mut().zip(base) {
-            *c = (*c as f32 * keep + b as f32 * (1.0 - keep)) as u8;
-        }
-    }
-    Some(egui::ColorImage::from_rgb([(SIDE * 4) as usize, SIDE as usize], &pixels))
+        covers
+    })
 }
 
 /// The wash at the top of the card: `texture` (the covers) or else `colour`, over
 /// `rect`, fading out towards its bottom; its top corners rounded by `round`, as the
 /// card's are.
-fn wash(rect: Rect, round: f32, texture: Option<egui::TextureId>, colour: Color32) -> egui::Shape {
+pub(crate) fn wash(rect: Rect, round: f32, texture: Option<egui::TextureId>, colour: Color32) -> egui::Shape {
     let mut mesh = egui::Mesh::with_texture(texture.unwrap_or_default());
     // (The covers' middle, as wide as the card: their ends are the blur's edges.)
     let uv_w = (rect.width() / rect.height() / 4.0).min(1.0);
@@ -260,19 +201,51 @@ enum Did {
     CopyLink,
 }
 
-/// The card's picture in the making: the card's shapes, tessellated, for the next
-/// painting to draw into a framebuffer of their own, which nobody sees (`take`).
-struct Job {
-    primitives: Vec<egui::ClippedPrimitive>,
-    /// In pixels.
-    size: [u32; 2],
-    pixels_per_point: f32,
+/// What the recap's picture is called (see `poster`).
+const PICTURE: &str = "Recap";
+
+/// The recap for `--poster recap <variant>` (see `poster::golden_start`), as a picture.
+pub(crate) fn golden(songs: &[crate::api::Track], variant: &str) -> crate::poster::Draw {
+    let how = if ["small", "old", "crowd"].contains(&variant) { variant } else { "rich" };
+    let mut r = party_log::demo(songs, if variant == "empty" { "small" } else { how }, crate::now_secs() * 1000);
+    let covers = crate::poster::golden_covers(if matches!(variant, "bright" | "dark") { variant } else { "art" });
+    if variant != "crowd" && !covers.is_empty() {
+        for (i, play) in r.stretch.plays.iter_mut().enumerate() {
+            let mut t = play.mix.clone().unwrap_or_else(|| play.track.clone());
+            t.art = Some(covers[i % covers.len()].clone());
+            play.track.art = None;
+            play.mix = Some(t);
+        }
+    }
+    match variant {
+        "empty" => {
+            r.stretch.plays.clear();
+            r.stretch.reactions.clear();
+            r.stretch.likes.clear();
+            r.stretch.beats.clear();
+            r.name = None;
+        }
+        "unicode" => {
+            r.name = Some("東京の夜 \u{1f319} Ünïcødé — a name of 48 letters".chars().take(crate::along::MOST_TITLE).collect());
+            r.stretch.host = "Nguyễn Thị Minh Anh \u{2661}".to_owned();
+            for (i, (_, name)) in r.stretch.people.iter_mut().enumerate().skip(1) {
+                *name = ["Сергей Прокофьев", "宇多田ヒカル", "Ólafur Arnalds", "ヨルシカ", "Ελένη Καραΐνδρου"][i % 5].to_owned();
+            }
+        }
+        _ => r.name = r.name.or_else(|| Some("Friday night mix".to_owned())),
+    }
+    card_picture(r)
 }
 
-/// The picture asked for, until a painting takes it.
-static JOB: Mutex<Option<Job>> = Mutex::new(None);
-/// The picture made (or why it couldn't be), until the recap hands it on.
-static TAKEN: Mutex<Option<Result<egui::ColorImage, String>>> = Mutex::new(None);
+/// The recap's card as a picture: drawn whole on the card's own background.
+fn card_picture(r: Recap) -> crate::poster::Draw {
+    Box::new(move |ui: &mut Ui| {
+        let back = ui.painter().add(egui::Shape::Noop);
+        let night = night_of(&r);
+        Card { r: &r, night: &night, width: crate::poster::CARD, capture: true }.show(ui);
+        ui.painter().set(back, egui::Shape::rect_filled(ui.min_rect(), 16.0, pal().bg.to_opaque()));
+    })
+}
 
 impl App {
     /// The recap, over the window dimmed, while there is one to show.
@@ -286,16 +259,12 @@ impl App {
         let saved = r.saved || self.playlists.iter().any(|c| c.name == r.mix_name());
         let night = night_of(&r);
         let link = party_log::link(id);
-        // The picture being made, and for what (`Did::CopyImage` or `Did::SavePicture`);
-        // when it was last copied, for the footer's "Copied!".
-        let copying_id = egui::Id::unique("party-recap-copying");
-        let making: Option<Did> = ctx.data(|d| d.get_temp(copying_id)).flatten();
-        let copying = making.is_some();
-        let copied_id = egui::Id::unique("party-recap-copied");
-        let now = ctx.input(|i| i.time);
-        let copied_ago = ctx.data(|d| d.get_temp::<f64>(copied_id)).map(|at| now - at).filter(|ago| (0.0..COPIED_FOR).contains(ago));
-        let copy_state = match (making, copied_ago) {
-            (Some(Did::CopyImage), _) => CopyState::Copying,
+        // The picture being made (see `poster`), and when it was last copied, for the
+        // footer's "Copied!".
+        let copying = crate::poster::making(PICTURE).is_some();
+        let copied_ago = crate::poster::copied_ago(PICTURE).map(|d| d.as_secs_f64()).filter(|ago| *ago < COPIED_FOR);
+        let copy_state = match (crate::poster::making(PICTURE), copied_ago) {
+            (Some(crate::poster::Want::Copy), _) => CopyState::Copying,
             (_, Some(_)) => CopyState::Copied,
             _ => CopyState::Idle,
         };
@@ -365,36 +334,6 @@ impl App {
             did = Some(Did::Close);
         }
 
-        // The card's picture: drawn by the painting, off the screen, and handed on
-        // once made. Nothing of it is drawn on the window.
-        if copying {
-            match TAKEN.lock().unwrap().take() {
-                Some(made) => {
-                    ctx.data_mut(|d| d.remove::<Option<Did>>(copying_id));
-                    let said = match (made, making) {
-                        (Ok(image), Some(Did::SavePicture)) => save_picture(image, self.tx.clone(), ctx.clone()),
-                        (Ok(image), _) => {
-                            ctx.data_mut(|d| d.insert_temp(copied_id, now));
-                            Some(give_picture(ctx, image))
-                        }
-                        (Err(e), _) => {
-                            log::warn!("the recap's picture: {e}");
-                            Some("Couldn't make the recap's picture".to_owned())
-                        }
-                    };
-                    if let Some(said) = said {
-                        self.toast = Some((std::time::Instant::now(), said));
-                    }
-                }
-                None => {
-                    // (Asked of every painting until one takes it: a frame can be
-                    // left unpainted, or its pass discarded.)
-                    ask_painting(ctx, modal.response.layer_id, screen);
-                    ctx.request_repaint();
-                }
-            }
-        }
-
         match did {
             Some(Did::Close) => party_log::show(None),
             Some(Did::Play(i)) => self.play_party(&r.stretch, i),
@@ -403,12 +342,8 @@ impl App {
                 self.open(ctx, Nav::YouTube(mix_link(id)));
             }
             Some(want @ (Did::CopyImage | Did::SavePicture)) if !copying => {
-                *TAKEN.lock().unwrap() = None;
-                *JOB.lock().unwrap() = Some(card_job(ctx, &r, width.max(520.0)));
-                ctx.data_mut(|d| {
-                    d.insert_temp(copying_id, Some(want));
-                    d.remove::<f64>(copied_id);
-                });
+                let want = if want == Did::SavePicture { crate::poster::Want::Save } else { crate::poster::Want::Copy };
+                crate::poster::ask(PICTURE, "Party recap.png", want, card_picture(r.clone()));
                 ctx.request_repaint();
             }
             Some(Did::CopyLink) => {
@@ -441,165 +376,6 @@ impl App {
 
 }
 
-/// The card laid out whole, at `width`, where nothing is drawn of it: on a layer of its
-/// own whose shapes are taken out before the frame ends, tessellated for its picture.
-fn card_job(ctx: &egui::Context, r: &Recap, width: f32) -> Job {
-    let id = egui::Id::unique("party-recap-picture");
-    let layer = egui::LayerId::new(egui::Order::Background, id);
-    let room = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 1.0e6));
-    let mut ui = Ui::new(ctx.clone(), id, egui::UiBuilder::new().layer_id(layer).max_rect(room));
-    ui.set_width(width);
-    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-    let back = ui.painter().add(egui::Shape::Noop);
-    Card { r, night: &night_of(r), width, capture: true }.show(&mut ui);
-    let card = ui.min_rect();
-    ui.painter().set(back, egui::Shape::rect_filled(card, 16.0, pal().bg.to_opaque()));
-    drop(ui);
-    let shapes: Vec<egui::epaint::ClippedShape> = ctx
-        .graphics_mut(|g| std::mem::take(g.entry(layer)))
-        .all_entries()
-        .map(|s| egui::epaint::ClippedShape { clip_rect: s.clip_rect.intersect(card), ..s.clone() })
-        .collect();
-    let pixels_per_point = ctx.pixels_per_point();
-    let size = [(card.right() * pixels_per_point).round() as u32, (card.bottom() * pixels_per_point).round() as u32];
-    Job { primitives: ctx.tessellate(shapes, pixels_per_point), size, pixels_per_point }
-}
-
-/// Asks this frame's painting to make the picture waiting in `JOB`: a callback on the
-/// recap's own layer, a point big, that draws nothing on the window.
-fn ask_painting(ctx: &egui::Context, layer: egui::LayerId, screen: Rect) {
-    if JOB.lock().unwrap().is_none() {
-        return;
-    }
-    let waker = ctx.clone();
-    let callback = eframe::egui_glow::CallbackFn::new(move |_, painter| {
-        let Some(job) = JOB.lock().unwrap().take() else { return };
-        *TAKEN.lock().unwrap() = Some(take(painter, &job));
-        waker.request_repaint();
-    });
-    let rect = Rect::from_min_size(screen.min, vec2(1.0, 1.0));
-    ctx.layer_painter(layer).add(egui::PaintCallback { rect, callback: Arc::new(callback) });
-}
-
-/// Draws a job's card into a framebuffer of its own (see-through around its rounded
-/// corners) and reads it back. It is drawn by a painter of its own, lent the window's
-/// painter's textures (the fonts, the covers, the faces), so it comes out as the window
-/// draws it; the window's framebuffer is bound again after.
-fn take(main: &eframe::egui_glow::Painter, job: &Job) -> Result<egui::ColorImage, String> {
-    use eframe::glow::{self, HasContext};
-    use std::mem::ManuallyDrop;
-    thread_local! {
-        // (Kept for the run and never destroyed: the textures it is lent are the window's.)
-        static OURS: std::cell::RefCell<Option<ManuallyDrop<eframe::egui_glow::Painter>>> = const { std::cell::RefCell::new(None) };
-    }
-    let [w, h] = job.size;
-    if w == 0 || h == 0 || w.max(h) as usize > main.max_texture_side() {
-        return Err(format!("a {w}x{h} picture is more than this GPU draws"));
-    }
-    let gl = main.gl();
-    OURS.with_borrow_mut(|ours| {
-        if ours.is_none() {
-            *ours = Some(ManuallyDrop::new(eframe::egui_glow::Painter::new(gl.clone(), "", None, true).map_err(|e| e.to_string())?));
-        }
-        let ours = ours.as_mut().unwrap();
-        for p in &job.primitives {
-            if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive
-                && let Some(native) = main.texture(mesh.texture_id)
-                && ours.texture(mesh.texture_id) != Some(native)
-            {
-                ours.replace_native_texture(mesh.texture_id, native);
-            }
-        }
-        unsafe {
-            let target = gl.create_texture()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(target));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            gl.bind_texture(glow::TEXTURE_2D, None);
-            let fbo = match gl.create_framebuffer() {
-                Ok(f) => f,
-                Err(e) => {
-                    gl.delete_texture(target);
-                    return Err(e);
-                }
-            };
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(target), 0);
-            let made = if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
-                gl.disable(glow::SCISSOR_TEST);
-                gl.viewport(0, 0, w as i32, h as i32);
-                gl.clear_color(0.0, 0.0, 0.0, 0.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
-                ours.paint_primitives(job.size, job.pixels_per_point, &job.primitives);
-                Ok(ours.read_screen_rgba(job.size))
-            } else {
-                Err("its framebuffer couldn't be made".to_owned())
-            };
-            gl.bind_framebuffer(glow::FRAMEBUFFER, main.intermediate_fbo());
-            gl.delete_framebuffer(fbo);
-            gl.delete_texture(target);
-            made
-        }
-    })
-}
-
-/// The card's picture as a PNG file at `path`.
-fn write_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {
-    let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-    let pic = image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, bytes).ok_or("the picture's size is off")?;
-    pic.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
-}
-
-/// The card's picture saved as a PNG where the listener picks, off the window's
-/// thread (the dialog waits on them), said by a toast once done or cancelled. In a
-/// test run, no dialog: to `recap-picture.png` beside the settings, said at once.
-fn save_picture(image: egui::ColorImage, tx: std::sync::mpsc::Sender<crate::Msg>, ctx: egui::Context) -> Option<String> {
-    if crate::offscreen() {
-        let path = crate::config::dir().join("recap-picture.png");
-        return Some(match write_png(&image, &path) {
-            Ok(()) => "Recap saved as a picture (a test run: beside the settings)".to_owned(),
-            Err(e) => format!("Couldn't save the recap's picture: {e}"),
-        });
-    }
-    crate::pool::spawn(move || {
-        let picked = rfd::FileDialog::new().set_title("Save the party recap as a picture").set_file_name("Party recap.png").add_filter("PNG picture", &["png"]).save_file();
-        let said = match picked {
-            None => "Saving the recap's picture cancelled".to_owned(),
-            Some(mut path) => {
-                if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
-                    path.set_extension("png");
-                }
-                match write_png(&image, &path) {
-                    Ok(()) => format!("Recap saved to {}", path.display()),
-                    Err(e) => {
-                        log::warn!("saving the recap's picture: {e}");
-                        "Couldn't save the recap's picture".to_owned()
-                    }
-                }
-            }
-        };
-        let _ = tx.send(crate::Msg::Toast(said));
-        ctx.request_repaint();
-    });
-    None
-}
-
-/// The card's picture goes on the clipboard; or, in a test run (which never touches
-/// this PC's clipboard), to `recap-picture.png` beside the settings. What to say of it.
-fn give_picture(ctx: &egui::Context, image: egui::ColorImage) -> String {
-    if crate::offscreen() {
-        let path = crate::config::dir().join("recap-picture.png");
-        let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-        let saved = image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, bytes).map(|i| i.save(&path));
-        return match saved {
-            Some(Ok(())) => "Recap copied as a picture (a test run: saved beside the settings)".to_owned(),
-            _ => "Couldn't make the recap's picture".to_owned(),
-        };
-    }
-    ctx.copy_image(image);
-    "Recap copied as a picture: paste it to your friends".to_owned()
-}
 
 /// The recap's card: the part that is copied as a picture.
 struct Card<'a> {
@@ -699,8 +475,11 @@ impl Card<'_> {
             // Whose it is, for a picture passed around.
             let (foot, _) = ui.allocate_exact_size(vec2(inner, 16.0), Sense::hover());
             let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), -1);
-            ui.painter().text(foot.left_center(), Align2::LEFT_CENTER, format!("Listening party \u{b7} {day}"), FontId::proportional(11.0), theme::quiet(0.8));
-            ui.painter().text(foot.right_center(), Align2::RIGHT_CENTER, "noobify", FontId::new(12.0, theme::bold()), p.accent.gamma_multiply(0.9));
+            let what = match self.r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) => format!("{name} \u{b7} {day}"),
+                None => format!("Listening party \u{b7} {day}"),
+            };
+            crate::poster::footer_mark(ui, foot, &what);
         });
         ui.add_space(18.0);
         let card = Rect::from_min_max(top, pos2(top.x + self.width, ui.cursor().min.y));
@@ -720,7 +499,11 @@ impl Card<'_> {
         let w = ui.available_width();
         let mut closed = false;
         let (head, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
-        font_in(ui, head.with_max_x(head.right() - 40.0), "Party recap", FontId::new(28.0, theme::bold()), p.text);
+        // (Over the covers' wash: inks held to read on it, see `poster::ambient`.)
+        let [ink, quiet] = crate::poster::inks();
+        // A named party's name is its headline.
+        let name = self.r.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        font_in(ui, head.with_max_x(head.right() - 40.0), name.unwrap_or("Party recap"), FontId::new(28.0, theme::bold()), ink);
         if !self.capture {
             let x = Rect::from_center_size(pos2(head.right() - 14.0, head.center().y), vec2(30.0, 30.0));
             // (Through `hover`, which draws "Esc" as a keycap rather than a raw tab.)
@@ -735,9 +518,9 @@ impl Card<'_> {
         let we_hosted = s.hosted || s.me == crate::along::HOST || (!s.host_id.is_empty() && s.host_id == s.me);
         let host = if we_hosted { "you".to_owned() } else if s.host.is_empty() { "a friend".to_owned() } else { s.host.clone() };
         let day = crate::stats::weekday_day(crate::stats::day_of(s.start / 1000), crate::stats::day_of(crate::now_secs()));
-        let named = self.r.name.as_ref().filter(|n| !n.trim().is_empty()).map(|n| format!("\u{201c}{}\u{201d} \u{b7} ", n.trim())).unwrap_or_default();
+        let named = if name.is_some() { "Party recap \u{b7} " } else { "" };
         let (sub, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-        text_in(ui, sub, &format!("{named}Hosted by {host} \u{b7} {day} \u{b7} {} \u{2192} {}", clock(s.start), clock(s.end())), 13.5, p.dim);
+        text_in(ui, sub, &format!("{named}Hosted by {host} \u{b7} {day} \u{b7} {} \u{2192} {}", clock(s.start), clock(s.end())), 13.5, quiet);
         ui.add_space(16.0);
 
         // The people, side by side, and how long they were together.
@@ -1112,7 +895,7 @@ impl Card<'_> {
         }
     }
 
-    /// The song most loved, the one played again, and those saved: each only when there
+    /// The song most reacted to, the one played again, and those saved: each only when there
     /// is one. A click plays it.
     fn favourites(&self, ui: &mut Ui) -> Option<Did> {
         let p = pal();
@@ -1125,7 +908,7 @@ impl Card<'_> {
         let mut tiles: Vec<(String, usize, Sub)> = Vec::new();
         if let Some((play, n, emoji, from)) = &f.loved {
             let by = if *from > 1 { format!(" from {from} people") } else { String::new() };
-            tiles.push(("Most loved".to_owned(), *play, Sub::Text(emoji.clone(), format!("{}{by}", plural(*n, "reaction", "reactions")))));
+            tiles.push(("Most reacted".to_owned(), *play, Sub::Text(emoji.clone(), format!("{}{by}", plural(*n, "reaction", "reactions")))));
         }
         if let Some((play, times, by)) = &f.again {
             let times = match times {
@@ -1615,8 +1398,9 @@ fn the_recaps_footer_fits_its_width_and_says_what_copying_is_at() {
 #[cfg(test)]
 #[test]
 fn the_cards_picture_is_laid_out_whole_and_nothing_of_it_is_drawn() {
-    // A window shorter than the card: its picture is still all of it, at full size,
-    // and the frame it is made in draws nothing more than it would have.
+    // A window shorter than the card: its picture is still all of it, 1280 pixels wide
+    // at twice the window's pixels to a point, and the frame it is made in draws
+    // nothing more than it would have, nor is left at the picture's scale.
     let ctx = egui::Context::default();
     theme::install_fonts(&ctx);
     let r = party_log::demo(&[], "rich", 1_700_000_000_000);
@@ -1626,14 +1410,16 @@ fn the_cards_picture_is_laid_out_whole_and_nothing_of_it_is_drawn() {
         let mut job = None;
         let mut out = ctx.run_ui(input, |ui| {
             ui.label("the window");
-            job = Some(card_job(ui.ctx(), &r, 520.0));
+            job = Some(crate::poster::lay_out(ui.ctx(), &card_picture(r.clone())).0);
+            assert_eq!(ui.ctx().pixels_per_point(), 1.0, "the window's scale is given back");
         });
         out.textures_delta.clear();
         let job = job.unwrap();
-        let ppp = out.pixels_per_point;
-        assert_eq!(job.size[0], (520.0 * ppp).round() as u32);
-        assert!(job.size[1] as f32 > 2.0 * screen.height() * ppp, "the card {:?} isn't whole", job.size);
+        assert_eq!(job.size[0], crate::poster::WIDTH_PX);
+        assert_eq!(job.pixels_per_point, crate::poster::SCALE);
+        assert!(job.size[1] as f32 > 2.0 * screen.height() * 2.0, "the card {:?} isn't whole", job.size);
         assert!(!job.primitives.is_empty());
+        assert_eq!(out.pixels_per_point, 1.0);
         let drawn: Vec<Rect> = out.shapes.iter().map(|s| s.shape.visual_bounding_rect()).collect();
         assert!(drawn.iter().all(|b| b.width() < 200.0 && b.height() < 40.0), "something of the card reached the window: {drawn:?}");
     }

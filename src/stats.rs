@@ -2189,6 +2189,10 @@ impl App {
                         if link(ui, "Import Spotify history…") {
                             import = Some(());
                         }
+                        // Their stats card, to copy or save as a picture.
+                        if link(ui, "Share my stats card") {
+                            crate::member_stats::open_own(ui.ctx());
+                        }
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {

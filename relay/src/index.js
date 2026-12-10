@@ -102,6 +102,10 @@ const HEARD_MS = 15_000;
 // Tokens handed to knocks let in, at most, over a party's life.
 const MOST_MEMBERS = 64;
 const NAME = (s) => clean(s, 64);
+// A party's own name, as its host gives it (`{"title": …}`, and in what it plays,
+// `now.party.title`): one line, trimmed, 48 characters at most, nothing invisible in it
+// (the same as noobify's `along::clean_title`). Empty: it has none.
+export const TITLE = (s) => (typeof s === "string" ? clean(s, 48) : "");
 const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", "hello", "move", "drop", "more"]);
 // Who a listener is, as their noobify names itself in its asks (random, its own).
 const BY = /^[A-Za-z0-9_-]{6,40}$/;
@@ -641,6 +645,13 @@ export class Room {
       this.rank(said.heirs.filter((b) => typeof b === "string" && BY.test(b)).slice(0, MOST_LISTENERS));
       return;
     }
+    // The party's own name, for its page (see `look`): kept cleaned on the host's own
+    // connection, as long as it is open, and nowhere else. Blank: it has none now.
+    if (said && typeof said.title === "string") {
+      const title = TITLE(said.title);
+      ws.serializeAttachment({ ...seen, sent, title: title || undefined });
+      return;
+    }
     // The host leaves: the party carries on without them, with the next in line as its
     // host (or ends, when nobody in it can carry it on). On purpose: the room is the
     // next host's from then on, and this one's key no longer takes it back.
@@ -677,6 +688,15 @@ export class Room {
     }
     if (!said || typeof said.now !== "object") {
       return;
+    }
+    // (Its name handed on cleaned, or not at all.)
+    if (isObject(said.now) && isObject(said.now.party) && "title" in said.now.party) {
+      const title = TITLE(said.now.party.title);
+      if (title) {
+        said.now.party.title = title;
+      } else {
+        delete said.now.party.title;
+      }
     }
     this.now = said.now;
     // The song is kept on the host's socket for after a sleep; one too big for that
@@ -1186,6 +1206,9 @@ export class Room {
     const now = await this.current();
     const track = now && isObject(now.track) ? now.track : null;
     const host = now && isObject(now.party) && isObject(now.party.host) && typeof now.party.host.name === "string" ? NAME(now.party.host.name) : "";
+    // Its name: as its host last said it, else as what it plays says it.
+    const told = this.state.getWebSockets("host").map((h) => (h.deserializeAttachment() || {}).title).find((t) => typeof t === "string");
+    const title = TITLE(told !== undefined ? told : now && isObject(now.party) ? now.party.title : "");
     const text = (v, most) => (typeof v === "string" ? clean(v, most) : "");
     const artists = track && Array.isArray(track.artists) ? track.artists.filter((a) => typeof a === "string").join(", ") : track && track.artists;
     const art = track && typeof track.art === "string" && /^https:\/\/[^\s"'<>]{1,500}$/.test(track.art) ? track.art : "";
@@ -1194,6 +1217,7 @@ export class Room {
       here: true,
       size: 1 + this.listeners(),
       ...(host ? { host } : {}),
+      ...(title ? { title } : {}),
       playing: !!now && now.playing === true,
       ...(track && text(track.name, 200)
         ? { song: { uri: typeof track.uri === "string" && /^[a-z]+:[A-Za-z0-9:_-]{1,80}$/.test(track.uri) ? track.uri : "", name: text(track.name, 200), artists: text(artists, 200), ...(art ? { art } : {}) } }

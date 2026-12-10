@@ -226,8 +226,11 @@ export async function partyPage(url, door, live) {
   const song = on && live && live.song && live.song.name ? live.song : null;
   const uri = song && PLAYABLE.test(song.uri || "") ? song.uri : "";
   const host = live && typeof live.host === "string" ? clean(live.host, 32) : "";
+  // The party's own name, when its host gave it one (cleaned again: see `TITLE`).
+  const named = on && live && typeof live.title === "string" ? clean(live.title, 48) : "";
   const size = live && live.here && Number.isInteger(live.size) && live.size > 0 ? Math.min(live.size, 10) : 0;
-  const whose = host ? `${host}'s listening party` : "A listening party";
+  const hosted = host ? `${host}'s listening party` : "A listening party";
+  const whose = named ? `\u201c${named}\u201d, ${host ? `${host}'s listening party` : "a listening party"}` : hosted;
   const title = song ? clean(song.name, 200) : ended ? "This listening party has ended" : none ? "No listening party here right now" : away ? "Its host is away for a moment" : live ? "Picking the next song" : "A listening party";
   const artist = song ? clean(song.artists || "", 200) : "";
   const art = song && song.art && !uri.startsWith("youtube:") && /^https:\/\//.test(song.art) ? song.art : uri ? await cover(uri) : LOGO;
@@ -237,7 +240,9 @@ export async function partyPage(url, door, live) {
       : "Paused"
     : ended
       ? "Party over"
-      : "Listening party";
+      : named
+        ? escape(named) // (the eyebrow is markup: the name in it is text)
+        : "Listening party";
   const about = `${whose}${size ? ` \u00b7 ${size} of 10 in it` : ""}`;
   // (Never the setup itself: the landing page first, where it says what noobify is
   // and how to install it, and its Download is.)

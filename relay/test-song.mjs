@@ -126,6 +126,15 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   const { answer, html } = await page(`/p/${door}?k=${pass}`, on);
   check(answer.status === 200 && html.includes("<h1>Redbone</h1>") && html.includes("Childish Gambino") && html.includes("Playing now"), "party: its page shows the song it plays now");
   check(html.includes("Kay&#39;s listening party · 3 of 10 in it"), "party: its host's name and how many are in it");
+  {
+    const named = await page(`/p/${door}?k=${pass}`, { ...on, title: "Friday\u202e mix \u{1f319}" });
+    check(named.html.includes("\u201cFriday mix \u{1f319}\u201d, Kay&#39;s listening party · 3 of 10 in it"), "party: its own name, cleaned, with its host's");
+    check(named.html.includes("\u201cFriday mix \u{1f319}\u201d, Kay&#39;s listening party on noobify (3/10)"), "party: and so in the link unfurled");
+    const idle = await page(`/p/${door}`, { party: true, here: true, size: 2, host: "Kay", playing: false, title: "<b>Late</b>" });
+    check(idle.html.includes('class="eyebrow">&#60;b&#62;Late&#60;/b&#62;</div>') && !idle.html.includes("<b>Late"), "party: between songs it heads the page, escaped");
+    const away = await page(`/p/${door}`, { party: true, here: false, title: "Late" });
+    check(!away.html.includes("Late"), "party: never while its host is away");
+  }
   check(html.includes('property="og:title" content="Redbone · Childish Gambino"') && html.includes('property="og:description" content="Kay&#39;s listening party on noobify (3/10). Open the link to join and hear it now."'), "party: and so does the link unfurled in a chat");
   const all = links(html);
   check(all.includes(`noobify://along?d=${door}&k=${pass}`) && html.includes(">Open noobify</a>"), "party: a button opens noobify there, with the pass");
