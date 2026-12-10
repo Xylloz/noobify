@@ -579,7 +579,44 @@ fn theme_row(ui: &mut Ui, hint: &str, now: usize) -> Option<usize> {
     // (The shortcut, and whose city Skyline's is, are said on hover.)
     let tip = |at: usize| if names[at] == "Skyline" { concat!("Skyline's city is by catzz.work. ", keys::ctrl!("T"), " for the next theme.").to_owned() } else { concat!(keys::ctrl!("T"), " for the next theme.").to_owned() };
     let mut picked = None;
-    row_chips(ui, entry(Row::Theme).title, hint, &names, |ui| picked = choice_tips(ui, &names, now, tip));
+    row_chips(ui, entry(Row::Theme).title, hint, &names, |ui| picked = if ui.layout().prefer_right_to_left() { choice_tips(ui, &names, now, tip) } else { theme_grid(ui, now, tip) });
+    picked
+}
+
+/// The Theme row's chips under its words, as a grid: every chip as wide as the others
+/// (as many to a row as fit, in rows as full as each other, across all the room), each
+/// with its theme's three colours as dots before its name (`theme::Theme::swatch`:
+/// its background and its two accents). The place of the one clicked, if another.
+fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
+    let p = theme::pal();
+    let names = theme::LISTED.map(|t| theme::theme(t).name);
+    // (A dot, and how far the next starts after it: they overlap, as in the title bar.)
+    let (dot, step, after) = (8.0, 5.0, 6.0);
+    let dots = dot + 2.0 * step + after;
+    let widest = names.iter().map(|n| control_chip_w(ui, n) + dots).fold(0.0, f32::max);
+    let (gap, room) = (ui.spacing().item_spacing, ui.available_width());
+    let per = per_row(&vec![widest; names.len()], gap.x, room);
+    let wide = ((room - gap.x * (per - 1) as f32) / per as f32).floor().max(widest.min(room));
+    let rows = names.len().div_ceil(per);
+    let (area, _) = ui.allocate_exact_size(vec2(room, rows as f32 * CONTROL_HEIGHT + (rows - 1) as f32 * gap.y), Sense::hover());
+    let mut picked = None;
+    for (at, name) in names.iter().enumerate() {
+        let cell = egui::Rect::from_min_size(area.min + vec2((at % per) as f32 * (wide + gap.x), (at / per) as f32 * (CONTROL_HEIGHT + gap.y)), vec2(wide, CONTROL_HEIGHT));
+        let resp = ui.interact(cell, ui.scope_id().with(("theme chip", at)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip(at));
+        let on = at == now;
+        let fill = if on { p.accent } else if resp.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover };
+        ui.painter().rect(cell, CONTROL_RADIUS, fill, egui::Stroke::new(1.0, if on { fill } else { p.border }), egui::StrokeKind::Inside);
+        let ink = if on { p.on_accent() } else { p.text };
+        let mut x = cell.left() + 10.0 + dot / 2.0;
+        for colour in theme::theme(theme::LISTED[at]).swatch {
+            ui.painter().circle(pos2(x, cell.center().y), dot / 2.0, colour, egui::Stroke::new(1.0, ink.gamma_multiply(0.45)));
+            x += step;
+        }
+        ui.painter().text(pos2(cell.left() + 10.0 + dots, cell.center().y), egui::Align2::LEFT_CENTER, *name, egui::FontId::monospace(12.0), ink);
+        if resp.clicked() && !on {
+            picked = Some(at);
+        }
+    }
     picked
 }
 
@@ -4370,6 +4407,11 @@ mod tests {
                                     Some(row) => row.1 += 1,
                                     None => rows.push((p.rect.top(), 1)),
                                 }
+                            }
+                            // And its chips as wide as each other, each with its theme's three dots.
+                            let wide = of_theme.iter().map(|p| p.rect.width()).fold(0.0, f32::max);
+                            if of_theme.iter().any(|p| (p.rect.width() - wide).abs() > 0.01) {
+                                faults.push(format!("{at}: the Theme row's chips are {:?} wide", of_theme.iter().map(|p| p.rect.width()).collect::<Vec<_>>()));
                             }
                             let (most, least) = (rows.iter().map(|r| r.1).max().unwrap_or(0), rows.iter().map(|r| r.1).min().unwrap_or(0));
                             if most - least > 1 {
