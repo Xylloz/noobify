@@ -339,7 +339,7 @@ body{background:var(--bg);color:var(--text);font:16px/1.5 var(--font);-webkit-fo
 .brand{display:flex;align-items:center;gap:9px;min-height:44px;margin:-10px 0;font-weight:600;font-size:15px;color:var(--text);text-decoration:none}
 .brand img{width:24px;height:24px;border-radius:7px}
 .song{display:flex;gap:16px;align-items:center;margin:20px 0 18px}
-.art{position:relative;flex:none;width:112px;height:112px;border-radius:var(--r-tile);overflow:hidden;background:var(--hover);box-shadow:0 0 0 1px var(--border-strong),0 12px 30px rgba(0,0,0,.6)}
+.art{position:relative;flex:none;width:112px;height:112px;border-radius:var(--r-tile);overflow:hidden;background:var(--hover);box-shadow:0 0 0 1px var(--border-strong),0 10px 22px -12px rgba(0,0,0,.6)}
 .art img{width:100%;height:100%;object-fit:cover;display:block}
 .art img.yt{transform:scale(1.34)}
 .eyebrow{display:flex;align-items:center;gap:8px;font:600 12px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent-ink)}

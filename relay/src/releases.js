@@ -228,7 +228,7 @@ footer .wrap{display:flex;gap:4px 20px;flex-wrap:wrap;align-items:center}
 footer p{margin:0 auto 0 0;color:var(--dim);font-size:14px}
 footer a{display:inline-flex;align-items:center;min-height:44px;font:500 14px var(--mono);color:var(--dim)}
 :focus-visible{outline:2px solid var(--accent-2);outline-offset:3px;border-radius:6px}
-@media (max-width:560px){.lead{padding:20px 16px 18px}.rel{padding:16px}.gets .btn{flex:1 1 100%}.nav{order:3;flex-basis:100%;margin:0}.bar-in{padding:4px 0}time{margin-left:0;flex-basis:100%}}
+@media (max-width:560px){.lead{padding:20px 16px 18px}.rel{padding:16px}.gets .btn{flex:1 1 100%}.nav{order:3;flex-basis:100%;margin:0}.bar-in{padding-top:4px;padding-bottom:4px}time{margin-left:0;flex-basis:100%}}
 @media (prefers-reduced-motion:no-preference){.btn{transition:background-color .15s,border-color .15s}}`;
 
 const short = (sum) => `${sum.slice(0, 8)}…${sum.slice(-8)}`;

@@ -91,7 +91,8 @@ b, strong { font-weight: 600; }
   transition: background-color 0.3s, border-color 0.3s;
   border-bottom: 1px solid transparent;
 }
-.bar.scrolled, .page-bar {
+/* (Over Skyline's picture the bar is never clear: bright cloud sits under it.) */
+.bar.scrolled, .page-bar, :root[data-theme="skyline"] .bar {
   background: color-mix(in srgb, var(--bg) 90%, transparent);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
@@ -222,8 +223,7 @@ b, strong { font-weight: 600; }
 }
 :root[data-theme="skyline"] .hero-shade {
   background:
-    linear-gradient(180deg, color-mix(in srgb, var(--bg) 70%, transparent) 0%, transparent 25%),
-    linear-gradient(0deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 88%, transparent) 30%, color-mix(in srgb, var(--bg) 40%, transparent) 70%, transparent 100%);
+    linear-gradient(0deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 90%, transparent) 30%, color-mix(in srgb, var(--bg) 78%, transparent) 100%);
 }
 @media (min-width: 900px) {
   .stage, .stage-still {
@@ -235,8 +235,7 @@ b, strong { font-weight: 600; }
   }
   :root[data-theme="skyline"] .hero-shade {
     background:
-      linear-gradient(180deg, color-mix(in srgb, var(--bg) 60%, transparent) 0%, transparent 18%),
-      linear-gradient(90deg, color-mix(in srgb, var(--bg) 96%, transparent) 0%, color-mix(in srgb, var(--bg) 82%, transparent) 38%, color-mix(in srgb, var(--bg) 10%, transparent) 66%, transparent 100%),
+      linear-gradient(90deg, color-mix(in srgb, var(--bg) 94%, transparent) 0%, color-mix(in srgb, var(--bg) 90%, transparent) 50%, color-mix(in srgb, var(--bg) 55%, transparent) 66%, transparent 86%),
       linear-gradient(0deg, var(--bg) 0%, transparent 32%);
   }
 }
@@ -272,15 +271,9 @@ b, strong { font-weight: 600; }
 .strip svg { flex: none; }
 .plat { margin-top: 18px; font: 400 0.8125rem/1.6 var(--mono); color: var(--dim); }
 .plat b { color: var(--text); font-weight: 500; }
-.ground-credit {
-  position: absolute; right: var(--gutter); bottom: 150px; display: none;
-  font-size: 0.8125rem; color: var(--text);
-}
-.ground-credit a { color: inherit; }
+.ground-credit { display: none; margin-top: 6px; font: 400 0.8125rem/1.6 var(--mono); color: var(--dim); }
+.ground-credit a { color: var(--text); }
 :root[data-theme="skyline"] .ground-credit { display: block; }
-@media (max-width: 899px) {
-  .ground-credit { right: auto; left: var(--gutter); bottom: 132px; }
-}
 
 /* The plate: the app, pulled up over the hero's floor, framed as a window is. */
 .plate { position: relative; z-index: 2; margin-top: -110px; }
