@@ -473,8 +473,8 @@ h2{font-size:14px;color:var(--dim);margin:18px 0 8px;font-weight:700}
 .fig b{display:block;font-size:clamp(18px,5.4vw,24px);font-variant-numeric:tabular-nums;white-space:nowrap}.fig span{color:var(--dim);font-size:14px}
 .rhythm b{font-size:19px}.rhythm span{color:var(--dim);font-size:14px;margin-left:8px}.rhythm svg{display:block;width:100%;height:56px;margin-top:8px}
 ol,ul{list-style:none;padding:0;margin:0}
-.artists{display:flex;gap:10px}.artists li{flex:0 1 calc((100% - 20px) / 3);min-width:0;text-align:center;font-size:15px;overflow-wrap:break-word}
-.artists img{display:block;width:100%;aspect-ratio:1;border-radius:50%;object-fit:cover;background:var(--hover);margin-bottom:6px}.artists .noart{display:block;width:100%;height:auto;aspect-ratio:1;margin-bottom:6px}
+.artists{display:flex;gap:10px;justify-content:center}.artists li{flex:1 1 0;min-width:0;max-width:calc((100% - 20px) / 2);text-align:center;font-size:13px;line-height:1.35;overflow-wrap:break-word}
+.artists img{display:block;width:100%;max-width:120px;aspect-ratio:1;border-radius:50%;object-fit:cover;background:var(--hover);margin:0 auto 6px}.artists .noart{display:block;width:100%;max-width:120px;height:auto;aspect-ratio:1;margin:0 auto 6px}
 .songs li{display:flex;gap:12px;align-items:center;padding:6px 0}
 .songs img{flex:none;width:48px;height:48px;border-radius:8px;object-fit:cover;background:var(--hover)}.songs .noart{flex:none;width:48px;height:48px}
 .songs .w{flex:1;min-width:0}.songs .t{display:block;font-weight:600;overflow-wrap:anywhere}.songs .a{display:block;color:var(--dim);font-size:14px;overflow-wrap:anywhere}
@@ -485,7 +485,8 @@ ol,ul{list-style:none;padding:0;margin:0}
 footer{color:var(--dim);font-size:13px;text-align:center;margin:16px 8px 0}`;
 
 // The page's rules for the browser: nothing runs on it, its styles are its own sheet
-// alone, and pictures come only from the places songs come from (and noobify's logo).
+// alone, and pictures come only from the places songs come from (its logo is drawn in
+// it: see `MARK`).
 export function policy(nonce) {
   const images = [...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
   return `default-src 'none'; img-src ${images}; style-src 'nonce-${nonce}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;

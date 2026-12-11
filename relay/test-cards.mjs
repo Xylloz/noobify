@@ -264,8 +264,8 @@ let id, token;
   const anon = await share({ kind: "recap", card: { ...recap, by: undefined } });
   const [, page] = await pageOf(`/r/${(await anon.json()).id}`);
   check(page.includes(`<meta property="og:title" content="A listening party">`) && !page.includes("Alex"), "unnamed, when they chose not to be");
-  const [, none] = await pageOf(`/c/${said.id}`);
-  check(none === "", "a recap is no page under /c/");
+  const [wrong, none] = await pageOf(`/c/${said.id}`);
+  check(none === "" && wrong.status === 302, `a recap is no page under /c/: ${wrong.status}`);
 }
 
 // Its size and the rate limit.
@@ -359,15 +359,26 @@ let id, token;
   limited.clear();
 }
 
-// Audit: a card and a shared playlist never read or delete each other.
+// Audit: a card and a shared playlist, kept in the same store, never read or delete
+// each other, with each one's own token either way.
 {
   const s = await (await share({ kind: "stats", card })).json();
-  const asList = await ask(`/api/lists/${s.id.slice(0, 10)}`);
-  check(asList.status === 404, `a card's id is no list: ${asList.status}`);
-  const keys = [...env.PLAYLISTS.kept.keys()];
-  check(keys.filter((k) => !k.startsWith("card:")).every((k) => !k.includes(s.id)), "kept under card: alone");
-  const asCard = await ask(`/api/cards/${s.id.slice(0, 10)}`);
-  check(asCard.status === 404, "and a list's id is no card");
+  const listAnswer = await ask("/api/lists", { method: "POST", body: JSON.stringify({ title: "Friday", tracks: [{ u: "youtube:dQw4w9WgXcQ", t: "A song", a: "Someone" }] }), headers: { "content-type": "application/json" } });
+  check(listAnswer.status === 201, `a shared list is kept beside it: ${listAnswer.status}`);
+  const l = await listAnswer.json();
+  check(env.PLAYLISTS.kept.has(l.id) && env.PLAYLISTS.kept.has(`card:${s.id}`), "each under its own key");
+  // Read across: a card's id is no list, a list's is no card.
+  check((await ask(`/api/lists/${s.id}`)).status === 404 && (await ask(`/api/lists/${s.id.slice(0, 10)}`)).status === 404, "a card's id is no list");
+  check((await ask(`/api/cards/${l.id}`)).status === 404 && (await ask(`/c/${l.id}`)).status === 302, "a list's id is no card");
+  // Delete across, with the other's own token: nothing goes.
+  const delList = await ask(`/api/lists/${s.id.slice(0, 10)}`, { method: "DELETE", headers: { "X-Noobify-Delete": s.delete_token } });
+  const delCard = await ask(`/api/cards/${l.id}`, { method: "DELETE", headers: { "X-Noobify-Delete": l.delete_token } });
+  check(delList.status >= 400 && delCard.status >= 400, `deleting across fails: ${delList.status}, ${delCard.status}`);
+  check(env.PLAYLISTS.kept.has(l.id) && env.PLAYLISTS.kept.has(`card:${s.id}`), "and both are still kept");
+  check((await ask(`/api/lists/${l.id}`)).status === 200 && (await ask(`/api/cards/${s.id}`)).status === 200, "and both still read");
+  // The web artist row: as wide as the artists there are, its faces held to a size.
+  const [, html] = await pageOf(`/c/${s.id}`);
+  check(html.includes(".artists li{flex:1 1 0;") && /\.artists img\{[^}]*max-width:120px/.test(html), "one or two artists share the row, faces held to a size");
 }
 
 // Audit: a body with no length said is read only as far as the most a card may be.
