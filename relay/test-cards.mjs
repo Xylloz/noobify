@@ -8,7 +8,7 @@
 // and a relay with nowhere to keep cards:
 //   node test-cards.mjs
 import worker from "./src/index.js";
-import { MOST_BYTES, TTLS, MIDNIGHT, funnel } from "./src/cards.js";
+import { MOST_BYTES, TTLS, MIDNIGHT, funnel, coverOf } from "./src/cards.js";
 
 globalThis.fetch = async () => {
   throw new Error("a card's page asks nothing of anywhere");
@@ -177,6 +177,12 @@ let id, token;
     check(r.status === 400, `not kept: ${what}`);
   }
   check((await share({ kind: "stats", card: { ...card, title: "2026 in music" } })).status === 201, "a year's card is one");
+}
+
+// Covers: from the songs' own places (and any name under them) alone.
+{
+  check(["https://i.scdn.co/image/a", "https://mosaic.scdn.co/640/a", "https://i.ytimg.com/vi/a/hq.jpg", "https://yt3.ggpht.com/a", "https://lh3.googleusercontent.com/a", "https://i1.sndcdn.com/a.jpg", "https://e-cdns-images.dzcdn.net/a.jpg"].every((u) => coverOf(u) === u), "a cover from where songs come from");
+  check(["https://i.scdn.co.evil.example/x", "https://evilscdn.co/x", "http://i.scdn.co/x", "https://a:b@i.scdn.co/x", "https://i.scdn.co:444/x", "javascript:alert(1)", "data:image/png;base64,AA", `https://i.scdn.co/${"a".repeat(400)}`, 7].every((u) => coverOf(u) === undefined), "and from nowhere else");
 }
 
 // How long it is kept: a day, a week, 30 days, and nothing else.

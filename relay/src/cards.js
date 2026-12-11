@@ -53,9 +53,11 @@ const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/bra
 const GET = "https://noobify.xyz/";
 // Where a song plays from that any noobify finds it by (as shared playlists keep them).
 const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
-// The places a cover may come from: the songs' own. Anything else is left out, so a
-// visitor's browser is never sent anywhere a card names.
-const COVER_HOSTS = ["i.scdn.co", "mosaic.scdn.co", "i.ytimg.com", "i1.sndcdn.com", "e-cdns-images.dzcdn.net", "cdn-images.dzcdn.net", "lastfm.freetls.fastly.net", "coverartarchive.org", "is1-ssl.mzstatic.com", "is2-ssl.mzstatic.com", "is3-ssl.mzstatic.com", "is4-ssl.mzstatic.com", "is5-ssl.mzstatic.com"];
+// The places a cover may come from: the songs' own, as noobify itself takes covers
+// from (`along::cover_from_known_place`: these domains and any name under them; held to
+// it by a test there). Anything else is left out, so a visitor's browser is never sent
+// anywhere a card names.
+export const COVER_DOMAINS = ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"];
 // What the card's own words may be: no more than these (anything else isn't a card).
 const TITLES = /^(This week|This month|All-time|(19|20)\d\d in music)$/;
 const PERSONALITIES = ["Night Owl", "Early Bird", "Daytime Listener", "Evening Listener", "Round the Clock"];
@@ -109,7 +111,8 @@ export function coverOf(v) {
   if (typeof v !== "string" || v.length > 300) return undefined;
   try {
     const u = new URL(v);
-    if (u.protocol !== "https:" || u.username || u.password || u.port || !COVER_HOSTS.includes(u.hostname)) return undefined;
+    const host = u.hostname.toLowerCase();
+    if (u.protocol !== "https:" || u.username || u.password || u.port || !COVER_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))) return undefined;
     return u.href;
   } catch {
     return undefined;
@@ -432,7 +435,7 @@ footer{color:var(--dim);font-size:13px;text-align:center;margin:16px 8px 0}`;
 // The page's rules for the browser: nothing runs on it, its styles are its own sheet
 // alone, and pictures come only from the places songs come from (and noobify's logo).
 export function policy(nonce) {
-  const images = ["https://raw.githubusercontent.com", ...COVER_HOSTS.map((h) => `https://${h}`)].join(" ");
+  const images = ["https://raw.githubusercontent.com", ...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
   return `default-src 'none'; img-src ${images}; style-src 'nonce-${nonce}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 }
 
