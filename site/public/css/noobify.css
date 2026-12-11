@@ -363,7 +363,7 @@ kbd {
    them but space. Each spotlight is laid out its own way: lyrics with the window large
    on the right, the party mirrored with a friend's card over it, sources as one window
    with a second over its corner, the cards in a row beside the words. */
-.spots { padding-bottom: 72px; }
+.spots { padding-bottom: 66px; }
 .spots .spots-head { margin-bottom: 0; }
 .spots-head + .spot { margin-top: 48px; }
 .spot { display: grid; gap: 28px; margin-top: 72px; scroll-margin-top: 72px; }
@@ -402,14 +402,21 @@ kbd {
 .demo-stage { position: relative; }
 .demo:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; border-radius: var(--r-tile); }
 .demos .clip { --clip-radius: var(--r-tile); --clip-border: var(--border); }
-/* Pause: over the film's corner, on a dark disc of its own, so it reads on any frame. */
+/* Pause: on the caption row under the film, right-aligned on the theme's line, never
+   over the window. The line is 16.8 px; the 44 px button is centred on it, its overhang
+   below the figure laid out as nothing (it falls in the gap before the next spotlight),
+   and the line sits 16 px under the film so the button clears it. (Those 6 px more
+   than a caption's 10 come off the features' own bottom padding, 72 to 66.) */
+.demos .demo .theme-k { margin-top: 16px; padding-right: 56px; }
 .demo-pause {
-  position: absolute; top: 10px; right: 10px; width: 44px; height: 44px;
+  position: absolute; right: 0; bottom: calc((0.75rem * 1.4 - 44px) / 2); width: 44px; height: 44px;
   display: grid; place-items: center; padding: 0; border-radius: 50%;
-  border: 1px solid rgb(255 255 255 / 0.28); background: rgb(0 0 0 / 0.72); color: #fff; cursor: pointer;
+  border: 1px solid var(--border-strong); background: var(--tile); color: var(--text); cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
+.demo-pause:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; border-radius: 50%; }
 .demo-pause[hidden] { display: none; }
-.demo-pause:hover { background: rgb(0 0 0 / 0.88); }
+.demo-pause:hover { background: var(--hover); border-color: var(--accent); }
 .demo-pause svg { fill: currentColor; }
 .demo-pause .i-play, .demo-pause[aria-pressed="true"] .i-pause { display: none; }
 .demo-pause[aria-pressed="true"] .i-play { display: inline; }

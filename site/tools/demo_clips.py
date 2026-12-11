@@ -16,7 +16,7 @@
 #   NAME.mp4   H.264, for browsers without VP9 (and NAME-m.mp4)
 #   NAME.avif, NAME.webp (and -m): the poster, the clip's own first frame, so the
 #              page's still gives way to its film without a jump.
-# Every file must come in under MOST bytes; the run fails otherwise. `--frames` writes
+# Every file must come in under MOST bytes (600 KB); the run fails otherwise. `--frames` writes
 # each clip's first, middle and last frames, full size, as PNG, to look at.
 #
 # Needs ffmpeg (libx264, libvpx-vp9, libaom-av1) and Pillow. Encodes run under nice with
@@ -26,7 +26,7 @@ from pathlib import Path
 from PIL import Image
 
 SITE = Path(__file__).resolve().parent.parent / 'public'
-MOST = 1_800_000
+MOST = 600_000
 
 # Each demo: what it shows (for the record, never shown), the recording's second it
 # starts at, how long, the crossfade, the crop of the recording (w:h:x:y, or None for

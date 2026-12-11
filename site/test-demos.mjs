@@ -6,7 +6,7 @@
 // - nothing of a film is fetched before the spotlight comes near, and then only the
 //   chosen tab's (a phone's -m file on a phone); a tab left is paused at once;
 // - with reduced motion, and with no script, only the poster: no film fetched or shown;
-// - the pause button holds the film (and fetches nothing new while held), and a page
+// - the pause button sits on the caption row under the film, not over it, and holds the film (and fetches nothing new while held), and a page
 //   out of sight plays nothing;
 // - nothing moves: no layout shift as the page loads, the films come in, or tabs change;
 // - a browser without VP9 WebM gets the MP4.
@@ -183,7 +183,7 @@ await part("pause", async () => {
   await toSpot(page);
   await page.waitForFunction(() => { const v = document.querySelector("#side-watch .demo:not([hidden]) video"); return v && !v.paused; }, null, { timeout: 15000 }).catch(() => {});
   const btn = page.locator("#side-watch .demo-pause");
-  check((await btn.count()) === 1 && (await btn.isVisible()) && (await btn.getAttribute("aria-label"))?.length > 0, "a labelled pause button is shown over the film");
+  check((await btn.count()) === 1 && (await btn.isVisible()) && (await btn.getAttribute("aria-label"))?.length > 0, "a labelled pause button is shown");
   await btn.click();
   await page.waitForTimeout(300);
   check((await btn.getAttribute("aria-pressed")) === "true" && (await page.evaluate(() => document.querySelector("#side-watch .demo:not([hidden]) video").paused)), "pressed, the film stops and the button says so (aria-pressed)");
@@ -251,6 +251,20 @@ for (const [w, h] of [[1440, 900], [390, 844]]) await part(`no shift at ${w}`, a
   const inDemos = shifts.filter((s) => s.nodes.some((n) => /demo|clip|spot/.test(String(n))));
   check(inDemos.length === 0, `${w}: no layout shift in the spotlight (${inDemos.map((s) => `${s.value.toFixed(4)} ${s.nodes.join("+")}`).join("; ") || "none"})`);
   check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${w}: no sideways scroll`);
+  // The pause button: on the caption row under the film, right-aligned, its middle on the
+  // theme's line, clear of the film (the app's window) and of the theme's words.
+  const row = await page.evaluate(() => {
+    const b = document.querySelector("#side-watch .demo-pause").getBoundingClientRect();
+    const shown = document.querySelector("#side-watch .demo:not([hidden])");
+    const clip = shown.querySelector(".clip").getBoundingClientRect();
+    const k = shown.querySelector(".theme-k");
+    const r = document.createRange();
+    r.selectNodeContents(k);
+    const words = r.getBoundingClientRect();
+    const line = k.getBoundingClientRect();
+    return { top: b.top, bottom: b.bottom, left: b.left, right: b.right, mid: (b.top + b.bottom) / 2, clipBottom: clip.bottom, clipRight: clip.right, lineMid: (line.top + line.bottom) / 2, wordsRight: words.right };
+  });
+  check(row.top >= row.clipBottom && Math.abs(row.mid - row.lineMid) <= 2 && Math.abs(row.right - row.clipRight) <= 1 && row.left > row.wordsRight, `${w}: the pause button sits on the caption row, right-aligned, clear of the film and the theme's name (${JSON.stringify(Object.fromEntries(Object.entries(row).map(([k, v]) => [k, Math.round(v * 10) / 10])))})`);
   if (w === 390) {
     const src = (await state(page))[0]?.src || "";
     check(/-m\.(webm|mp4)/.test(src), `390: a phone gets the lighter -m film (${src.replace(/^.*\/demos\//, "")})`);
