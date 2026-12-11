@@ -80,11 +80,16 @@ export function openPrivateSqlite(filePath) {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA secure_delete = ON;");
-  db.exec("PRAGMA busy_timeout = 5000;");
-  // T3 crash-restart guarantee: truncate any leftover WAL frames from a prior crash.
+  // R3-2: non-blocking boot WAL checkpoint (busy_timeout=0) so an external reader
+  // cannot stall boot for 5s; dirty flags start true so the 5s timer retries if busy.
   try {
-    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-  } catch {}
+    db.exec("PRAGMA busy_timeout = 0;");
+    db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+  } catch {
+    // Retried by periodic erasure timer.
+  } finally {
+    db.exec("PRAGMA busy_timeout = 5000;");
+  }
   enforceOwnerOnlyPerms(filePath);
   return db;
 }
@@ -1061,11 +1066,11 @@ class LocalDurableObjectNamespace {
   }
 }
 
-// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API (R2-1):
-// - Never evicts an active blocked entry (count >= limit), so attackers cannot flood away blocks.
-// - At maxKeys, sweeps all expired entries first, then evicts the oldest NOT-blocked entry
-//   (count < limit) so count=1 flood tokens push each other out instead of locking out newcomers.
-// - Only fails closed if every entry in the map is actively blocked.
+// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API (R2-1 + R3-1):
+// - Maintains two expiry-ordered Maps (_unblocked and _blocked) so every insert is O(1)
+//   at 50,000 keys regardless of whether entries are live, expired, or blocked in front.
+// - Never evicts an active blocked entry (count >= limit); refreshes expired keys at the back
+//   so expiry order is strictly preserved and sweepExpired breaks at the first unexpired entry.
 export class BoundedRateLimiter {
   constructor({ name, limit, period, maxKeys = 50_000, nowFn = () => Date.now() }) {
     this.name = name;
@@ -1073,16 +1078,25 @@ export class BoundedRateLimiter {
     this.periodMs = period * 1000;
     this.maxKeys = maxKeys;
     this._now = nowFn;
-    this._buckets = new Map(); // key -> { count, resetAt }
+    this._unblocked = new Map(); // key -> { count, resetAt } (count < limitCount, ordered by resetAt)
+    this._blocked = new Map(); // key -> { count, resetAt } (count >= limitCount, ordered by resetAt)
   }
 
   // Read-only pre-check for server.mjs (never mutates or double-charges honest callers).
   isBlocked({ key }) {
     if (typeof key !== "string" || key.length === 0) return true;
-    const rec = this._buckets.get(key);
+    const rec = this._blocked.get(key);
     if (!rec) return false;
-    if (this._now() >= rec.resetAt) return false;
-    return rec.count >= this.limitCount;
+    return this._now() < rec.resetAt;
+  }
+
+  _sweepMap(map, now, maxScan) {
+    let scanned = 0;
+    for (const [k, v] of map) {
+      if (now < v.resetAt) break; // Maps are ordered by resetAt ascending (R3-1).
+      map.delete(k);
+      if (++scanned >= maxScan) break;
+    }
   }
 
   async limit({ key }) {
@@ -1090,54 +1104,61 @@ export class BoundedRateLimiter {
       return { success: false };
     }
     const now = this._now();
-    let rec = this._buckets.get(key);
-    if (rec && now < rec.resetAt) {
-      if (rec.count >= this.limitCount) {
-        return { success: false };
-      }
-      rec.count++;
+
+    const blk = this._blocked.get(key);
+    if (blk) {
+      if (now < blk.resetAt) return { success: false };
+      this._blocked.delete(key);
+      const next = { count: 1, resetAt: now + this.periodMs };
+      if (this.limitCount <= 1) this._blocked.set(key, next);
+      else this._unblocked.set(key, next);
       return { success: true };
     }
-    if (rec) {
-      // Existing entry expired: refresh slot in place.
-      rec.count = 1;
-      rec.resetAt = now + this.periodMs;
-      return { success: true };
-    }
-    if (this._buckets.size >= this.maxKeys) {
-      this.sweepExpired(now);
-      if (this._buckets.size >= this.maxKeys) {
-        // Evict the oldest entry that is NOT blocked (count < limit).
-        let evicted = false;
-        for (const [k, v] of this._buckets) {
-          if (v.count < this.limitCount) {
-            this._buckets.delete(k);
-            evicted = true;
-            break;
-          }
+
+    const unb = this._unblocked.get(key);
+    if (unb) {
+      if (now < unb.resetAt) {
+        unb.count++;
+        if (unb.count >= this.limitCount) {
+          this._unblocked.delete(key);
+          this._blocked.set(key, unb);
         }
-        if (!evicted) {
-          // Every slot is actively blocked: refuse newcomer without evicting any block.
+        return { success: true };
+      }
+      // Expired: delete and re-insert at back to maintain strict resetAt ordering (R3-1).
+      this._unblocked.delete(key);
+      const next = { count: 1, resetAt: now + this.periodMs };
+      if (this.limitCount <= 1) this._blocked.set(key, next);
+      else this._unblocked.set(key, next);
+      return { success: true };
+    }
+
+    if (this.size >= this.maxKeys) {
+      this._sweepMap(this._blocked, now, 32);
+      this._sweepMap(this._unblocked, now, 32);
+      if (this.size >= this.maxKeys) {
+        // O(1) eviction of oldest unblocked entry; never evicts any blocked entry.
+        const oldestUnblocked = this._unblocked.keys().next().value;
+        if (oldestUnblocked === undefined) {
           return { success: false };
         }
+        this._unblocked.delete(oldestUnblocked);
       }
     }
-    this._buckets.set(key, { count: 1, resetAt: now + this.periodMs });
+
+    const fresh = { count: 1, resetAt: now + this.periodMs };
+    if (this.limitCount <= 1) this._blocked.set(key, fresh);
+    else this._unblocked.set(key, fresh);
     return { success: true };
   }
 
   sweepExpired(now = this._now(), maxScan = Infinity) {
-    let scanned = 0;
-    for (const [k, v] of this._buckets) {
-      if (now >= v.resetAt) {
-        this._buckets.delete(k);
-      }
-      if (++scanned >= maxScan) break;
-    }
+    this._sweepMap(this._blocked, now, maxScan);
+    this._sweepMap(this._unblocked, now, maxScan);
   }
 
   get size() {
-    return this._buckets.size;
+    return this._unblocked.size + this._blocked.size;
   }
 }
 
@@ -1261,11 +1282,10 @@ export async function createNodeRuntime({
     rateLimitSpecs = { ...rateLimitSpecs, ...rateLimitOverrides };
   }
 
-  // T3 + A1 + R2-3: batched WAL truncation with busy_timeout=0 and explicit busy check.
-  // Never blocks the event loop for 5s if an external reader pins the WAL, keeps the
-  // dirty flag set when busy!=0, tracks busy counts for /metrics, and logs repeated failures.
-  let kvDirtyForTruncate = false;
-  let dirDirtyForTruncate = false;
+  // T3 + A1 + R2-3 + R3-2: start dirty flags as true so a busy read across restart
+  // is guaranteed to retry WAL truncation on the periodic timer after boot.
+  let kvDirtyForTruncate = true;
+  let dirDirtyForTruncate = true;
   const erasureStats = {
     busyCount: 0,
     consecutiveBusyKv: 0,
@@ -1539,12 +1559,10 @@ export async function createNodeRuntime({
       if (erasureTimer) clearInterval(erasureTimer);
       clearInterval(limiterSweepTimer);
       alarms.stop();
-      try {
-        kvDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      } catch {}
-      try {
-        dirDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-      } catch {}
+      // R3-2: non-blocking shutdown WAL checkpoints (busy_timeout=0) so an external reader
+      // cannot stall SIGTERM drain for 5s.
+      tryTruncateWal(kvDb, kvDbPath, "kv");
+      tryTruncateWal(dirDb, dirDbPath, "dir");
       try {
         kvDb.close();
       } catch {}
