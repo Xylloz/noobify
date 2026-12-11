@@ -324,7 +324,7 @@ export default {
       if (dir) return dir;
       const mm = await routeMatchmaker(request, env, url);
       if (mm) return mm;
-      const rad = routeRadio(request, env, url);
+      const rad = await routeRadio(request, env, url);
       if (rad) return rad;
       const pub = await routePublicRoom(request, env, url);
       if (pub) return pub;

@@ -371,7 +371,7 @@ export class PublicRoom {
     } else {
       this.cap = spec.defaultCap;
     }
-    if (this.tier === "duet") {
+    if (this.tier === "duet" || this.tier === "radio") {
       this.moderation.setMode("round-robin");
     }
   }

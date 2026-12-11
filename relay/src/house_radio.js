@@ -7,8 +7,9 @@
 // - Supports guest queueing and vote-skip when listeners are inside.
 
 import { DEFAULT_RADIO_MANIFEST } from "./house_radio_manifest.js";
-import { validateTrack, YT_ID_RE } from "./public_room.js";
+import { validateTrack, YT_ID_RE, isAllowedOrigin } from "./public_room.js";
 import { RoomModeration, MAX_TRACK_DURATION_MS } from "./moderation.js";
+import { signInternalAuth, readJsonBody, safeString, checkV060Ready } from "./auth_utils.js";
 
 export const STATION_IDS = Object.freeze(["chill", "house", "hiphop", "citypop", "phonk"]);
 export const MIN_RADIO_TRACK_MS = 10_000;
@@ -23,7 +24,8 @@ function jsonResponse(body, status = 200, headers = {}) {
 export function isPlaceholderTrack(track) {
   if (!track || typeof track !== "object") return true;
   if (track.placeholder === true) return true;
-  if (typeof track.yt_id === "string" && track.yt_id.toUpperCase().startsWith("PLACEHOLDER")) return true;
+  if (typeof track.yt_id === "string" && track.yt_id.toUpperCase().includes("PLACEHOLDER")) return true;
+  if (typeof track.sc_url === "string" && track.sc_url.toUpperCase().includes("PLACEHOLDER")) return true;
   if (typeof track.name === "string" && track.name.toUpperCase().startsWith("PLACEHOLDER")) return true;
   return false;
 }
@@ -96,11 +98,12 @@ export function validateManifest(manifest) {
 }
 
 // Pure deterministic clock-based schedule calculation: O(N) over station tracks, zero I/O.
-export function computeSchedulePosition(tracks, nowMs, epochMs = 0) {
+// `start` is ALWAYS relative to real wall-clock `nowMs` (never shifted into the future by skipOffsetMs!).
+export function computeSchedulePosition(tracks, nowMs, epochMs = 0, skipOffsetMs = 0) {
   let totalMs = 0;
   for (const t of tracks) totalMs += t.duration_ms;
   if (totalMs <= 0) return null;
-  const elapsed = nowMs - epochMs;
+  const elapsed = nowMs + skipOffsetMs - epochMs;
   const offset = ((elapsed % totalMs) + totalMs) % totalMs;
   let cursor = 0;
   for (let i = 0; i < tracks.length; i++) {
@@ -199,7 +202,7 @@ export class HouseRadioStation {
       };
     }
 
-    const pos = computeSchedulePosition(this.manifest.tracks, nowMs + this.scheduleSkipOffsetMs, this.epochMs);
+    const pos = computeSchedulePosition(this.manifest.tracks, nowMs, this.epochMs, this.scheduleSkipOffsetMs);
     return {
       ok: true,
       source: "schedule",
@@ -248,14 +251,14 @@ export class HouseRadioStation {
       this._promoteGuestIfAny(nowMs);
     } else {
       // Advance schedule past the remaining duration of the current scheduled track.
-      const pos = computeSchedulePosition(this.manifest.tracks, nowMs + this.scheduleSkipOffsetMs, this.epochMs);
+      const pos = computeSchedulePosition(this.manifest.tracks, nowMs, this.epochMs, this.scheduleSkipOffsetMs);
       this.scheduleSkipOffsetMs += pos.remaining_ms + 1;
     }
     return { ...res, state: this.currentState(nowMs, activeListeners) };
   }
 }
 
-export function routeRadio(request, env, url) {
+export async function routeRadio(request, env, url) {
   const manifest = env?.RADIO_MANIFEST || DEFAULT_RADIO_MANIFEST;
 
   if (url.pathname === "/api/radio" || url.pathname === "/api/radio/") {
@@ -275,6 +278,51 @@ export function routeRadio(request, env, url) {
       };
     });
     return jsonResponse({ approved: manifest.approved === true, valid: check.ok, stations });
+  }
+
+  // POST /api/radio/<id>/join — wires an approved House Radio station to its live radio PublicRoom
+  // (tier="radio", mode="round-robin") so listeners can queue tracks and vote-skip.
+  const joinMatch = url.pathname.match(/^\/api\/radio\/([a-z]+)\/join$/);
+  if (joinMatch) {
+    if (request.method !== "POST") {
+      return new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
+    }
+    if (!isAllowedOrigin(request, env)) {
+      return jsonResponse({ error: "origin_not_allowed" }, 403);
+    }
+    const ready = checkV060Ready(env);
+    if (!ready.ok) return jsonResponse({ error: ready.reason }, 503);
+    const id = joinMatch[1];
+    const stManifest = (manifest.stations || []).find((s) => s.id === id);
+    if (!stManifest) return jsonResponse({ error: "station_not_found" }, 404);
+    const station = new HouseRadioStation(stManifest, { approved: manifest.approved === true });
+    const started = station.start();
+    if (!started.ok) {
+      return jsonResponse({ error: started.error, station_id: id }, 503);
+    }
+    const parsed = await readJsonBody(request);
+    if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+
+    const door = `radio_${id}_0001`;
+    const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
+    const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true });
+    const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", door, cfgRaw);
+    await stub.fetch(new Request("https://public-room/internal/config", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": cfgSig },
+      body: cfgRaw,
+    }));
+    const joinRaw = JSON.stringify({ role: "listener", name: safeString(parsed.body.name, "Listener") });
+    const joinSig = await signInternalAuth(env.DIRECTORY_SECRET, "internal-join", door, joinRaw);
+    const res = await stub.fetch(new Request("https://public-room/internal/join", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": joinSig },
+      body: joinRaw,
+    }));
+    if (!res.ok) return res;
+    const data = await res.json();
+    const state = station.currentState(Date.now(), 1);
+    return jsonResponse({ ...data, door, station: { id, title: stManifest.title }, now: state.now });
   }
 
   const m = url.pathname.match(/^\/api\/radio\/([a-z]+)$/);
