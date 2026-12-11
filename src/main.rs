@@ -1038,6 +1038,9 @@ struct App {
     /// How far into Theater's backdrop the visualiser is this frame, 0 to 1, eased
     /// (see `paint_wide_viz`): until it is 0, Now Playing leaves its strip to it.
     wide_theater: f32,
+    /// The look the visualiser across the app was last drawn in: turned Off, it fades
+    /// out in it (see `paint_wide_viz`).
+    wide_look: u8,
     /// The visualiser across the app (`Config::viz_wide`).
     viz_wide: bool,
     /// The settings' preview of the visualiser, with a scene of its own so no other
@@ -3610,6 +3613,7 @@ impl App {
             np_strip: None,
             np_theater: false,
             wide_theater: 0.0,
+            wide_look: crate::scenes::OFF,
             viz_wide: config::load().viz_wide,
             viz_previewed: false,
             api: None,

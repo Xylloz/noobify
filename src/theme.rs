@@ -141,6 +141,43 @@ fn lit_tile_now(p: &Palette) -> Color32 {
     tile
 }
 
+/// Theater's glow from the bottom edge at its strongest, as an opacity (see
+/// `views::paint_ambient`: 0.1, and up to 0.3 more with the bass).
+pub const AMBIENT_GLOW_MOST: f32 = 0.4;
+
+/// The most Theater's wash behind the lyrics may cover what is behind it, as an
+/// opacity: the visualiser always shows through it.
+pub const WASH_MOST: f32 = 0.75;
+
+/// Theater's wash behind its lyrics for `p` now (see `Palette::lyric_wash`): over
+/// what is behind its tiles (any ground, where that can be anything), the song's cover
+/// laid over that at `cover`, under its lit tile. Worked out once per palette, ground,
+/// cover and colours.
+pub fn theater_wash(p: &Palette, cover: f32, inks: &[Color32]) -> Color32 {
+    type Kept = (Palette, bool, Color32, [Color32; 3], u32, Vec<Color32>, Color32);
+    static KEPT: RwLock<Option<Kept>> = RwLock::new(None);
+    let any = ANY_GROUND.load(Ordering::Relaxed);
+    let ground = behind_tiles(p);
+    let floor = floor_grounds(p);
+    if let Some((kp, ka, kg, kf, kc, ki, wash)) = &*KEPT.read().unwrap()
+        && *kp == *p
+        && *ka == any
+        && *kg == ground
+        && *kf == floor
+        && *kc == cover.to_bits()
+        && ki.as_slice() == inks
+    {
+        return *wash;
+    }
+    let mut grounds = vec![ground];
+    if any {
+        grounds.extend(any_grounds(p));
+    }
+    let wash = p.lyric_wash(&grounds, cover, WIDE_STRENGTH, lit_tile_now(p), inks);
+    *KEPT.write().unwrap() = Some((*p, any, ground, floor, cover.to_bits(), inks.to_vec(), wash));
+    wash
+}
+
 /// What the tiles of `p` can lie over when it could be anything: every grey and a
 /// spread of colours dark to light, as the theme lays them behind its tiles (a
 /// picture dimmed as `backdrop_of` dims it; Clear's tint over whatever is behind the
@@ -988,21 +1025,66 @@ impl Palette {
         fill(high)
     }
 
+    /// Theater's soft wash behind its lyrics: the background (dark in a dark theme,
+    /// pale in a light one) at the least opacity, `WASH_MOST` at most, that keeps each
+    /// of `inks` 4.5:1 over all that can be behind the lyrics there: any of `grounds`
+    /// (what is behind the tiles), the song's cover laid over it at `cover`, the glow
+    /// from the bottom at up to `AMBIENT_GLOW_MOST`, the visualiser at `strength` (each of
+    /// these anything from black to white, or not there), and `tile` over them.
+    pub fn lyric_wash(&self, grounds: &[Color32], cover: f32, strength: f32, tile: Color32, inks: &[Color32]) -> Color32 {
+        const GREYS: [u8; 6] = [0, 51, 102, 153, 204, 255];
+        let layer = |under: Color32, alpha: f32, grey: Option<u8>| match grey {
+            Some(v) if alpha > 0.0 => over(Color32::from_gray(v).gamma_multiply(alpha), under),
+            _ => under,
+        };
+        let some = || GREYS.iter().map(|v| Some(*v)).chain([None]);
+        let mut unders = std::collections::HashSet::new();
+        for &ground in grounds {
+            let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
+            for c in some() {
+                let covered = layer(ground, cover, c);
+                for g in some() {
+                    let glowing = layer(covered, AMBIENT_GLOW_MOST, g);
+                    for v in some() {
+                        unders.insert(over(tile, layer(glowing, strength, v)));
+                    }
+                }
+            }
+        }
+        let [r, g, b] = [self.bg.r(), self.bg.g(), self.bg.b()];
+        let fill = |alpha: u8| Color32::from_rgba_unmultiplied(r, g, b, alpha);
+        let reads = |wash: Color32| unders.iter().all(|&u| {
+            let under = over(wash, u);
+            inks.iter().all(|&ink| contrast(over(ink, under), under) >= TEXT_CONTRAST)
+        });
+        let most = (WASH_MOST * 255.0).round() as u8;
+        if reads(fill(0)) {
+            return fill(0);
+        }
+        let (mut low, mut high) = (0u8, most);
+        if !reads(fill(most)) {
+            return fill(most);
+        }
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if reads(fill(mid)) { high = mid } else { low = mid }
+        }
+        fill(high)
+    }
+
     /// Whether the words on a `tile` over `ground` stay readable with the visualiser
     /// across the app behind it at `strength`: the words `WIDE_WORDS` and the quiet words
-    /// `WIDE_QUIET`, and the accent (the lyric being sung, in Theater over it) 4.5:1
-    /// (or, where the theme's own tile over `ground` keeps less, as much as it does).
-    /// Measured at its worst: a solid mark in white or black, the
+    /// `WIDE_QUIET` (or, where the theme's own tile over `ground` keeps less, as much
+    /// as it does). Measured at its worst: a solid mark in white or black, the
     /// brightest and darkest a look can draw (a pale or a dark cover's colours, its
     /// highlights), lit up behind every word, so it holds whatever the song is.
     pub fn reads_over(&self, tile: Color32, ground: Color32, strength: f32) -> bool {
         let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
         let alone = over(self.tile, ground);
         let (words, quiet) = (contrast(self.text, alone).min(WIDE_WORDS), contrast(self.dim, alone).min(WIDE_QUIET));
-        let lit = contrast(self.accent, alone).min(TEXT_CONTRAST);
         [Color32::WHITE, Color32::BLACK].into_iter().all(|c| {
             let under = over(tile, over(c.gamma_multiply(strength), ground));
-            contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet && contrast(self.accent, under) >= lit
+            contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet
         })
     }
 }
@@ -2762,38 +2844,89 @@ mod tests {
     }
 
     #[test]
-    fn theater_lyrics_stay_clear_over_the_visualiser_behind_them() {
-        // In Theater the visualiser lies behind Now Playing's lit tile at the strength
-        // it has behind the pages. Over every colour a look can draw there, the line
-        // being sung, its words not sung yet, and the lines beside it keep 4.5:1 in
-        // each of these themes.
-        let wanted = ["Midnight", "Ember", "Dusk", "Sakura", "Skyline", "Moss", "Nord"];
-        let mut seen = 0;
+    fn theater_lyrics_stay_clear_over_everything_behind_them() {
+        // In Theater the lyrics lie on Now Playing's lit tile, over the visualiser at
+        // the strength it has behind the pages, the glow from the bottom, the song's
+        // cover laid faintly over the backdrop, and the backdrop; their wash goes
+        // between. Every colour they are drawn in (the line being sung, its words not
+        // sung yet, each line away down to the faintest) keeps 4.5:1 there in every
+        // theme, with the wash no stronger than `WASH_MOST`.
+        //
+        // At their worst, not as they are: the visualiser as a solid mark of any colour
+        // a look draws (as the pages' tests have it), the cover as one flat colour over
+        // the whole window (black, white, mid grey, or the ground's own: a real cover
+        // is a picture, any part of it any of these), and the glow at its strongest
+        // all the way up (it only reaches the lower part of the window). A line cut
+        // off by the column's edge fades on purpose as it leaves: not counted.
+        let mut weakest = (String::new(), f32::MAX);
         for (name, p, grounds, tile) in lit_themes() {
-            if !wanted.contains(&name.as_str()) {
-                continue;
-            }
-            seen += 1;
+            let cover = crate::views::cover_strength(&p);
+            let inks = crate::views::theater_lyric_inks(&p);
+            let wash = p.lyric_wash(&grounds, cover, WIDE_STRENGTH, tile, &inks);
+            assert!(wash.a() as f32 <= WASH_MOST * 255.0 + 0.5, "{name}: wash {}", wash.a());
+            // (The themes whose ground can be anything: a spread of those grounds.)
+            let step = if grounds.len() > 4 { 5 } else { 1 };
             let mut least = f32::MAX;
-            for ground in grounds {
-                let ink = VizInk::on(over(tile, ground));
-                let mut drawn = vec![ink.glint(), Color32::WHITE, Color32::BLACK];
-                for c in worst_colours(ground) {
-                    let c = ink.color(c);
-                    drawn.extend([c, ink.toward_glint(c, 0.55), ink.toward_glint(c, 1.0)]);
+            for &ground in grounds.iter().step_by(step) {
+                let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
+                let mut covers = vec![ground];
+                if cover > 0.0 {
+                    covers = [ground, Color32::BLACK, Color32::WHITE, Color32::from_gray(119)].iter().map(|&c| over(c.gamma_multiply(cover), ground)).collect();
                 }
-                for c in drawn {
-                    let under = over(tile, over(c.gamma_multiply(WIDE_STRENGTH), ground));
-                    for (what, line) in [("sung", crate::views::lyric_ink(&p, true, 0.0)), ("unsung", crate::views::lyric_unsung(&p)), ("next", crate::views::lyric_ink(&p, false, 1.0))] {
-                        let k = contrast(over(line, under), under);
-                        least = least.min(k);
-                        assert!(k >= 4.5, "{name} on {ground:?} over {c:?}: {what} line {k:.2}:1");
+                for covered in covers {
+                    for glowing in [covered, over(Color32::WHITE.gamma_multiply(AMBIENT_GLOW_MOST), covered), over(Color32::BLACK.gamma_multiply(AMBIENT_GLOW_MOST), covered)] {
+                        let ink = VizInk::on(over(tile, glowing));
+                        let mut drawn = vec![ink.glint(), Color32::WHITE, Color32::BLACK];
+                        for c in worst_colours(glowing) {
+                            let c = ink.color(c);
+                            drawn.extend([c, ink.toward_glint(c, 0.55), ink.toward_glint(c, 1.0)]);
+                        }
+                        for c in drawn.into_iter().map(Some).chain([None]) {
+                            let behind = c.map_or(glowing, |c| over(c.gamma_multiply(WIDE_STRENGTH), glowing));
+                            let under = over(wash, over(tile, behind));
+                            for &line in &inks {
+                                let k = contrast(over(line, under), under);
+                                least = least.min(k);
+                                assert!(k >= 4.5, "{name} on {ground:?} over {c:?}: {line:?} at {k:.2}:1 (wash {})", wash.a());
+                            }
+                        }
                     }
                 }
             }
-            eprintln!("{name}: Theater lyrics at least {least:.2}:1");
+            eprintln!("{name}: wash {} of 255, Theater lyrics at least {least:.2}:1", wash.a());
+            if least < weakest.1 {
+                weakest = (name, least);
+            }
         }
-        assert_eq!(seen, wanted.len());
+        eprintln!("weakest: {} at {:.2}:1", weakest.0, weakest.1);
+    }
+
+    #[test]
+    fn theater_lyrics_cover_every_line_drawn() {
+        // The colours the test above checks are every one Theater draws: the sung line,
+        // its unsung words, and each line further away, down to the least, which is
+        // the unsung words' strength in Theater (no line fainter than that).
+        let p = MIDNIGHT;
+        let inks = crate::views::theater_lyric_inks(&p);
+        assert_eq!(inks[0], p.accent);
+        assert_eq!(inks[1], crate::views::lyric_unsung(&p, crate::views::THEATER_LYRIC_LEAST));
+        for away in 1..40 {
+            let drawn = crate::views::lyric_ink(&p, false, away as f32, crate::views::THEATER_LYRIC_LEAST);
+            assert!(inks.contains(&drawn), "{away}");
+        }
+        assert_eq!(crate::views::lyric_unsung(&p, crate::views::THEATER_LYRIC_LEAST), p.text.gamma_multiply(crate::views::THEATER_LYRIC_LEAST));
+        // Elsewhere the unsung words are as they were.
+        assert_eq!(crate::views::lyric_unsung(&p, crate::views::LYRIC_LEAST), p.text.gamma_multiply(0.62));
+        // Away from Theater, as faint as they always were.
+        assert_eq!(crate::views::lyric_ink(&p, false, 30.0, crate::views::LYRIC_LEAST), p.text.gamma_multiply(0.38));
+    }
+
+    #[test]
+    fn the_lit_tiles_are_as_they_were() {
+        // Theater's lyrics get their own wash; the tiles everywhere are as they were:
+        // Midnight's lit tile 213 of 255 over its black, as before Theater lit them.
+        let midnight = lit_themes().into_iter().find(|t| t.0 == "Midnight").unwrap();
+        assert_eq!(midnight.3.a(), 213);
     }
 
     #[test]
