@@ -173,53 +173,82 @@ const BLEND_MOST: usize = 8;
 /// to tell. Nothing is asked of anyone for it, nor sent: it is the card and this PC.
 pub(crate) fn taste(card: &Card, mine: &[Play], today: i64) -> Option<crate::stats_card::Taste> {
     use crate::lyrics::norm;
-    let tops = card.artists.len().min(3) + card.songs.len().min(3) + card.album.iter().count();
+    // (Their tops each once, by its name made plain, and none whose name is nothing
+    // made plain: a card may say anything.)
+    let mut seen = std::collections::HashSet::new();
+    let their_artists: Vec<&Pick> = card.artists.iter().filter(|a| {
+        let k = norm(&a.name);
+        !k.is_empty() && seen.insert(k)
+    }).take(3).collect();
+    let song_key = |name: &str, by: &str| {
+        let n = norm(name);
+        (!n.is_empty()).then(|| format!("{n}\u{1f}{}", norm(by)))
+    };
+    let mut seen = std::collections::HashSet::new();
+    let their_songs: Vec<&Pick> = card.songs.iter().filter(|s| song_key(&s.name, &s.by).is_some_and(|k| seen.insert(k))).take(3).collect();
+    let their_album = card.album.as_ref().filter(|a| song_key(&a.name, &a.by).is_some());
+    let tops = their_artists.len() + their_songs.len() + their_album.iter().count();
     if mine.len() < TASTE_PLAYS || tops < TASTE_TOPS {
         return None;
     }
     // What this listener plays: their most played artists of the last 90 days, every
-    // artist, song and album ever, all by their names made plain (see `lyrics::norm`).
+    // artist, song and album ever, all by their names made plain (see `lyrics::norm`),
+    // none by a name that is nothing made plain.
     let lately: Vec<&Play> = mine.iter().filter(|p| crate::stats::day_of(p.at) > today - 90).collect();
     let [near, songs_now, _] = crate::stats::tops(&lately, 50);
-    let near: std::collections::HashSet<String> = near.iter().map(|(n, ..)| norm(n)).collect();
-    let artists: std::collections::HashSet<String> = mine.iter().map(|p| norm(&p.artist)).collect();
-    let song_key = |name: &str, by: &str| format!("{}\u{1f}{}", norm(name), norm(by));
-    let songs: std::collections::HashSet<String> = mine.iter().map(|p| song_key(&p.name, &p.artist)).collect();
-    let albums: std::collections::HashSet<String> = mine.iter().filter(|p| !p.album.is_empty()).map(|p| song_key(&p.album, &p.artist)).collect();
-    let artist_score = |name: &str| if near.contains(&norm(name)) { 1.0 } else if artists.contains(&norm(name)) { 0.5 } else { 0.0 };
+    let near: std::collections::HashSet<String> = near.iter().map(|(n, ..)| norm(n)).filter(|k| !k.is_empty()).collect();
+    let artists: std::collections::HashSet<String> = mine.iter().map(|p| norm(&p.artist)).filter(|k| !k.is_empty()).collect();
+    let songs: std::collections::HashSet<String> = mine.iter().filter_map(|p| song_key(&p.name, &p.artist)).collect();
+    let albums: std::collections::HashSet<String> = mine.iter().filter(|p| !p.album.is_empty()).filter_map(|p| song_key(&p.album, &p.artist)).collect();
+    let artist_score = |name: &str| {
+        let k = norm(name);
+        if k.is_empty() {
+            0.0
+        } else if near.contains(&k) {
+            1.0
+        } else if artists.contains(&k) {
+            0.5
+        } else {
+            0.0
+        }
+    };
+    let known = |set: &std::collections::HashSet<String>, name: &str, by: &str| song_key(name, by).is_some_and(|k| set.contains(&k));
 
     // Their tops, the first counting most: 3, 2, 1; their album 2.
     let (mut got, mut all) = (0.0f32, 0.0f32);
     let mut shared = Vec::new();
-    for (i, a) in card.artists.iter().take(3).enumerate() {
+    for (i, a) in their_artists.iter().enumerate() {
         let (w, s) = ((3 - i) as f32, artist_score(&a.name));
         (got, all) = (got + w * s, all + w);
         if s > 0.0 {
             shared.push(a.name.clone());
         }
     }
-    for (i, song) in card.songs.iter().take(3).enumerate() {
+    for (i, song) in their_songs.iter().enumerate() {
         let w = (3 - i) as f32;
-        let s = if songs.contains(&song_key(&song.name, &song.by)) { 1.0 } else { artist_score(&song.by).min(0.5) };
+        let s = if known(&songs, &song.name, &song.by) { 1.0 } else { artist_score(&song.by).min(0.5) };
         (got, all) = (got + w * s, all + w);
     }
-    if let Some(album) = &card.album {
-        (got, all) = (got + if albums.contains(&song_key(&album.name, &album.by)) { 2.0 } else { 0.0 }, all + 2.0);
+    if let Some(album) = their_album {
+        (got, all) = (got + if known(&albums, &album.name, &album.by) { 2.0 } else { 0.0 }, all + 2.0);
     }
     let pct = (got * 100.0 / all).round().clamp(0.0, 100.0) as u8;
 
     // The blend: their songs (as played here, when they are) and this listener's own,
     // one and one: theirs of the artists in common first, else their most played.
     // (The latest play of it, whatever order the listens are in.)
-    let as_played = |name: &str, by: &str| mine.iter().filter(|p| song_key(&p.name, &p.artist) == song_key(name, by)).max_by(|a, b| (a.at, &a.uri).cmp(&(b.at, &b.uri))).map(|p| p.track());
-    let theirs: Vec<crate::api::Track> = card.songs.iter().take(3).map(|s| as_played(&s.name, &s.by).unwrap_or_else(|| crate::stats_card::song_of(s))).collect();
+    let as_played = |name: &str, by: &str| {
+        let key = song_key(name, by)?;
+        mine.iter().filter(|p| song_key(&p.name, &p.artist).as_ref() == Some(&key)).max_by(|a, b| (a.at, &a.uri).cmp(&(b.at, &b.uri))).map(|p| p.track())
+    };
+    let theirs: Vec<crate::api::Track> = their_songs.iter().map(|s| as_played(&s.name, &s.by).unwrap_or_else(|| crate::stats_card::song_of(s))).collect();
     let common: std::collections::HashSet<String> = shared.iter().map(|n| norm(n)).collect();
     let mut own: Vec<(String, String)> = songs_now.iter().filter(|(_, by, _)| common.contains(&norm(by))).map(|(n, by, _)| (n.clone(), by.clone())).collect();
     own.extend(songs_now.iter().map(|(n, by, _)| (n.clone(), by.clone())));
     let mut own = own.into_iter().filter_map(|(n, by)| as_played(&n, &by));
     let mut blend: Vec<crate::api::Track> = Vec::new();
     let mut taken = std::collections::HashSet::new();
-    let mut put = |blend: &mut Vec<crate::api::Track>, t: crate::api::Track| taken.insert(song_key(&t.name, &t.artists)) && {
+    let mut put = |blend: &mut Vec<crate::api::Track>, t: crate::api::Track| taken.insert(song_key(&t.name, &t.artists).unwrap_or_else(|| t.uri.clone())) && {
         blend.push(t);
         true
     };
@@ -234,6 +263,41 @@ pub(crate) fn taste(card: &Card, mine: &[Play], today: i64) -> Option<crate::sta
     blend.truncate(BLEND_MOST);
     Some(crate::stats_card::Taste { pct, artists: shared, blend })
 }
+
+/// How long the same blend, asked again, is taken for the same press (so a double
+/// press, or a second one soon after, queues it once).
+const BLEND_AGAIN: Duration = Duration::from_secs(60);
+
+/// Where a blend goes, and what is said of it: `songs` as Blend queue would queue them,
+/// `guest` saying whether this listener listens along (`Some(host takes songs)`), `last`
+/// the blend last queued and when. A guest's go to the host only as it can take them
+/// (a song known by its name alone can't be: see `can_ask`, the party's own test), none to a host too old
+/// to take any; the same blend again within `BLEND_AGAIN` is not queued twice. What is
+/// said counts what goes, never what was meant to.
+pub(crate) fn blend_to_queue(songs: Vec<crate::api::Track>, guest: Option<bool>, last: &mut Option<(Instant, Vec<String>)>, now: Instant, can_ask: impl Fn(&crate::api::Track) -> bool) -> (Vec<crate::api::Track>, String) {
+    if guest == Some(false) {
+        return (Vec::new(), "Blend queue: this party's host can't take songs from you".to_owned());
+    }
+    let songs: Vec<crate::api::Track> = if guest.is_some() { songs.into_iter().filter(|t| can_ask(t)).collect() } else { songs };
+    if songs.is_empty() {
+        let why = if guest.is_some() { "Blend queue: none of these songs can go to the host yet" } else { "Blend queue: nothing to add" };
+        return (Vec::new(), why.to_owned());
+    }
+    let keys: Vec<String> = songs.iter().map(|t| t.uri.clone()).collect();
+    if let Some((at, before)) = last.as_ref()
+        && *before == keys
+        && now.duration_since(*at) < BLEND_AGAIN
+    {
+        return (Vec::new(), "Blend queue: already added".to_owned());
+    }
+    *last = Some((now, keys));
+    let n = songs.len();
+    let said = if n == 1 { "Blend queue: 1 song added".to_owned() } else { format!("Blend queue: {n} songs added") };
+    (songs, said)
+}
+
+/// The blend last queued, and when (see `blend_to_queue`).
+pub(crate) static LAST_BLEND: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
 
 /// What a member said to this noobify.
 #[derive(Debug, PartialEq)]
@@ -915,9 +979,13 @@ fn own_did(ctx: &egui::Context, did: Did, name: &str, pic: Option<std::sync::Arc
                     let mut plays = if crate::along::demo() { crate::stats::demo() } else { crate::stats::load() };
                     crate::stats::dress_known(&mut plays);
                     let places = crate::web_card::Places::of(&plays);
-                    if let Some(plain) = crate::web_card::stats(&card, None, &places) {
-                        let named = crate::web_card::stats(&card, Some(&name), &places).filter(|_| !name.trim().is_empty()).map(|v| (name.clone(), v));
-                        crate::web_card::offer(crate::web_card::Kind::Stats, plain, named);
+                    match crate::web_card::stats(&card, None, &places) {
+                        Some(plain) => {
+                            let named = crate::web_card::stats(&card, Some(&name), &places).filter(|_| !name.trim().is_empty()).map(|v| (name.clone(), v));
+                            crate::web_card::offer(crate::web_card::Kind::Stats, plain, named);
+                        }
+                        // (Said, not a press that does nothing.)
+                        None => crate::web_card::nothing_to_share(crate::web_card::Kind::Stats),
                     }
                     crate::remote::repaint();
                 });
@@ -1008,6 +1076,39 @@ fn open_at_start(ctx: &egui::Context, party: &crate::along::Party) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blend queue as a party guest: only what the host can take goes, and is counted;
+    /// nothing to a host too old to take songs; nothing twice for a double press.
+    #[test]
+    fn a_blend_queues_what_can_go_and_says_so_once() {
+        use crate::api::Track;
+        let t = |uri: &str| Track { uri: uri.into(), name: uri.into(), ..Default::default() };
+        let can = |t: &Track| !t.uri.starts_with("named:");
+        let blend = vec![t("named:0123456789abcdef"), t("youtube:Gs069dndIYk"), t("named:fedcba9876543210"), t("spotify:track:4uLU6hMCjMI75M1A2tKUQC")];
+        let now = Instant::now();
+        let mut last = None;
+        // A guest: their friend's songs known only by name stay; two go, two said.
+        let (go, said) = blend_to_queue(blend.clone(), Some(true), &mut last, now, can);
+        assert_eq!(go.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["youtube:Gs069dndIYk", "spotify:track:4uLU6hMCjMI75M1A2tKUQC"]);
+        assert_eq!(said, "Blend queue: 2 songs added");
+        // Pressed again at once: nothing more.
+        let (go, said) = blend_to_queue(blend.clone(), Some(true), &mut last, now + Duration::from_millis(300), can);
+        assert!(go.is_empty() && said == "Blend queue: already added", "{said}");
+        // A minute on, it is a new press.
+        let (go, _) = blend_to_queue(blend.clone(), Some(true), &mut last, now + BLEND_AGAIN + Duration::from_secs(1), can);
+        assert_eq!(go.len(), 2);
+        // None that can go: said, not a false count.
+        let (go, said) = blend_to_queue(vec![t("named:0123456789abcdef")], Some(true), &mut None, now, can);
+        assert!(go.is_empty() && said.contains("none of these songs"), "{said}");
+        // A host too old to take songs: nothing, and why.
+        let (go, said) = blend_to_queue(blend.clone(), Some(false), &mut None, now, can);
+        assert!(go.is_empty() && said.contains("can't take songs"), "{said}");
+        // Hosting (or not in a party): all of it, its own queue finds them.
+        let (go, said) = blend_to_queue(blend.clone(), None, &mut None, now, can);
+        assert_eq!((go.len(), said.as_str()), (4, "Blend queue: 4 songs added"));
+        let (_, one) = blend_to_queue(vec![t("youtube:Gs069dndIYk")], None, &mut None, now, can);
+        assert_eq!(one, "Blend queue: 1 song added");
+    }
 
     /// One frame of the app, the party's list drawn in it (`party`) or not.
     fn frame(ctx: &egui::Context, party: Option<&crate::along::Party>) {
@@ -1350,6 +1451,31 @@ mod tests {
     fn their_card() -> Card {
         let p = |name: &str, by: &str| Pick { name: name.into(), by: by.into(), art: None };
         Card { artists: vec![p("Ana", ""), p("Bo", ""), p("Cy", "")], songs: vec![p("Ana song", "Ana"), p("Zed song", "Zed"), p("Bo song", "Bo")], album: Some(p("Ana LP", "Ana")), ..Default::default() }
+    }
+
+    /// A friend's card as anyone may send one: names of nothing but symbols, names
+    /// with nothing in them, and the same artist three times. None of it matches what
+    /// this listener plays by its emptiness, nor counts twice, nor is named twice.
+    #[test]
+    fn a_hostile_card_matches_nothing_by_an_empty_name_nor_counts_one_twice() {
+        let today = crate::stats::day_of(crate::now_secs());
+        let p = |name: &str, by: &str| Pick { name: name.into(), by: by.into(), art: None };
+        // (This listener's own files, some untagged: artists and titles of symbols.)
+        let here = mine(&[("(unknown)", "(track 01)", 8), ("!!!", "???", 4), ("Ana", "Ana song", 6)], today);
+        let symbols = Card { artists: vec![p("!!!", ""), p("", ""), p("???", "")], songs: vec![p("(voice memo)", "!!!"), p("", "")], album: Some(p("[]", "()")), ..Default::default() };
+        match taste(&symbols, &here, today) {
+            None => {}
+            Some(t) => {
+                assert_eq!(t.pct, 0, "matched by nothing: {:?}", t.artists);
+                assert!(t.artists.is_empty(), "{:?}", t.artists);
+            }
+        }
+        let thrice = Card { artists: vec![p("Ana", ""), p("Ana", ""), p("ana", "")], songs: vec![p("Ana song", "Ana"), p("Ana song", "Ana")], ..Default::default() };
+        let t = taste(&thrice, &here, today).expect("one artist and one song: enough");
+        assert_eq!(t.artists, ["Ana"]);
+        assert_eq!(t.blend.iter().filter(|s| s.name == "Ana song").count(), 1);
+        // (An empty name is never a song played here: none of the blend's is one.)
+        assert!(t.blend.iter().all(|s| !crate::lyrics::norm(&s.name).is_empty()), "{:?}", t.blend.iter().map(|s| &s.name).collect::<Vec<_>>());
     }
 
     #[test]

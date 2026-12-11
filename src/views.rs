@@ -7038,11 +7038,16 @@ impl App {
                 Some(Did::Play(song)) => self.play_named(ui.ctx(), song),
                 Some(Did::Album(artist, album)) => self.open_album_named(ui.ctx(), artist, album),
                 // Their songs and this listener's, blended, at the end of the queue.
+                // (What goes, and what is said of it: see `member_stats::blend_to_queue`.)
                 Some(Did::Blend(songs)) => {
                     if let Some(player) = &self.player {
-                        let n = songs.len();
-                        player.enqueue_all(songs);
-                        said = Some(format!("Blend queue: {n} songs added"));
+                        let mut last = crate::member_stats::LAST_BLEND.lock().unwrap();
+                        let (go, words) = crate::member_stats::blend_to_queue(songs, crate::along::host_takes_songs(), &mut last, std::time::Instant::now(), crate::along::can_ask);
+                        drop(last);
+                        if !go.is_empty() {
+                            player.enqueue_all(go);
+                        }
+                        said = Some(words);
                     }
                 }
                 // (The rest is the card's own, done there: see `member_stats::show`.)
