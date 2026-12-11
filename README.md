@@ -6,25 +6,29 @@
 
 <p align="center">
   <b>All your music. One fast, native player.</b><br>
-  A lightweight, open-source music player for Windows (plus native macOS arm64 preview and
-  Linux x86_64 builds), written in Rust. Your own files, YouTube, SoundCloud and your
-  Spotify library in one place: offline, with timed lyrics, music videos, Auto (DJ)
-  crossfade and Discord listening parties. No ads, no account, no tracking.
+  A lightweight, open-source desktop music player written in Rust: Windows first, with a
+  native macOS (Apple Silicon) preview and a Linux x86_64 build. Your own files, YouTube,
+  SoundCloud and your Spotify library in one place: offline, with timed lyrics, music
+  videos, Auto (DJ) crossfade and Discord listening parties. No ads, no account, no
+  analytics.
 </p>
 
 <p align="center">
-  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.5-orange" alt="Version 0.5.5"></a>
+  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.5-606ef5" alt="Version 0.5.5"></a>
   <a href="https://noobify.xyz/download"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11"></a>
+  <a href="https://github.com/Xylloz/noobify-releases/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20preview-555" alt="macOS on Apple Silicon, preview"></a>
+  <a href="https://github.com/Xylloz/noobify-releases/releases/latest"><img src="https://img.shields.io/badge/Linux-x86__64-555" alt="Linux x86_64"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-B7410E?logo=rust" alt="Rust, 2024 edition">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
   <a href="#memory-measured"><img src="https://img.shields.io/badge/idle%20RAM-~51%20MB-2ea44f" alt="About 51 MB of RAM when idle"></a>
-  <a href="https://noobify.xyz"><img src="https://img.shields.io/badge/website-noobify.xyz-8A2BE2" alt="Website: noobify.xyz"></a>
 </p>
 
 <p align="center">
   <a href="https://noobify.xyz/download"><b>Download for Windows</b></a> ·
+  <a href="https://github.com/Xylloz/noobify-releases/releases/latest">macOS &amp; Linux</a> ·
   <a href="https://noobify.xyz">Website</a> ·
   <a href="https://noobify.xyz/releases">Releases</a> ·
+  <a href="#is-it-safe-to-install">Is it safe?</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -32,23 +36,52 @@
   <img src="site/public/img/hero-skyline-1024.png" alt="noobify's Now Playing page in the Skyline theme: the music video beside its timed lyrics, the visualizer under them and the queue on the right" width="880">
 </p>
 
-## Get it
+## Where it runs
 
-**Windows (primary):** **[Download the installer](https://noobify.xyz/download)** (always the
-newest `Noobify-<version>-setup.exe`, with a portable `Noobify-<version>.zip` beside it on
-[noobify.xyz/releases](https://noobify.xyz/releases)). It runs on Windows 10 or 11, 64-bit,
-installs without admin rights, and updates itself from then on, each update checked before
-it's installed.
+| | Status | Get it |
+| --- | --- | --- |
+| **Windows 10 & 11** (64-bit) | The main build. Installs without admin rights and updates itself, each update checked before it's installed. | [Installer](https://noobify.xyz/download) · portable zip on [noobify.xyz/releases](https://noobify.xyz/releases) |
+| **macOS** (Apple Silicon) | Unsigned preview: not notarized by Apple yet, so macOS stops it the first time (System Settings → Privacy & Security → **Open Anyway**). | `Noobify-<version>-macos-arm64.zip` on [GitHub Releases](https://github.com/Xylloz/noobify-releases/releases/latest) |
+| **Linux** (x86_64) | Needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer). | `noobify-<version>-linux-x86_64.tar.gz` on [GitHub Releases](https://github.com/Xylloz/noobify-releases/releases/latest) |
+| **iPhone** | In development. No public build or beta yet, and no date. | Not yet |
+| **On the web** | Coming, not live: listening rooms, one-on-one music roulette ("Two strangers, one aux"), public listening parties, house radios, share and recap cards. | Not yet |
 
-If Windows says "Windows protected your PC", click **More info**, then **Run anyway**:
-noobify isn't code signed yet.
+Every version, and what changed in it, is on [noobify.xyz/releases](https://noobify.xyz/releases)
+and in [CHANGELOG.md](CHANGELOG.md).
 
-**macOS & Linux:** Native builds for Apple Silicon Macs (`Noobify-<version>-macos-arm64.zip`,
-unsigned preview) and Linux x86_64 (`noobify-<version>-linux-x86_64.tar.gz`, glibc 2.39+) are
-published alongside Windows on
-[GitHub Releases](https://github.com/Xylloz/noobify-releases/releases). Every version, and
-what changed in it, is on [noobify.xyz/releases](https://noobify.xyz/releases) and in
-[CHANGELOG.md](CHANGELOG.md).
+## Is it safe to install?
+
+**Why Windows says "Run anyway".** Windows SmartScreen warns about programs that aren't
+signed with a code-signing certificate and that it hasn't seen downloaded many times.
+noobify is a free, open-source project without a certificate yet, so Windows may say
+"Windows protected your PC". That means Windows doesn't know who made the file, not that
+anything was found in it: click **More info**, then **Run anyway**.
+
+You don't have to take our word for it:
+
+1. **Read the source.** All of noobify is in this repository, under the GPL-3.0, including
+   [the release workflow](.github/workflows/release.yml) that builds and publishes each
+   release.
+2. **Check the file's SHA-256.** Each installer's SHA-256 is on
+   [noobify.xyz/releases](https://noobify.xyz/releases), and GitHub lists one beside every
+   file of [each release](https://github.com/Xylloz/noobify-releases/releases/latest).
+   Work out your file's and compare:
+
+   ```
+   # Windows, in PowerShell
+   Get-FileHash .\Noobify-<version>-setup.exe
+   # macOS
+   shasum -a 256 Noobify-<version>-macos-arm64.zip
+   # Linux
+   sha256sum noobify-<version>-linux-x86_64.tar.gz
+   ```
+
+3. **Ask VirusTotal.** On [noobify.xyz/releases](https://noobify.xyz/releases), each
+   installer's SHA-256 links to VirusTotal's page for that file. If VirusTotal hasn't seen
+   it yet, it says so, and you can upload the file there yourself. A few engines can flag a
+   new program just for being unsigned, so read the whole report rather than one line of it.
+
+noobify itself never asks for admin rights, and it checks each update before installing it.
 
 ## Why noobify
 
@@ -145,10 +178,11 @@ song stays explicit under a clean video.
   and while you host a party it has a button to join it.
 - One switch in Settings turns all of it off.
 
-### No ads, no account, no tracking
+### No ads, no account, no analytics
 
-There's no noobify account, and there never will be. No ads, no tracking or third-party
-analytics, in the app or on the website. See [License and privacy](#license-and-privacy).
+There's no noobify account, and there never will be. No ads and no third-party analytics,
+in the app or on the website: nothing reports what you play. See
+[License and privacy](#license-and-privacy).
 
 ### Also in there
 
@@ -172,6 +206,23 @@ analytics, in the app or on the website. See [License and privacy](#license-and-
   codes, and built-in visualisers.
 - Last.fm scrobbling, global hotkeys, media keys and system media controls (Windows SMTC,
   macOS Now Playing, Linux MPRIS).
+
+## How it fits together
+
+- **The app** (`src/`): one Rust program drawn with [egui](https://github.com/emilk/egui).
+  It plays your files, and YouTube and SoundCloud through yt-dlp, ffmpeg and Deno, reads
+  your Spotify library through librespot, and keeps everything it knows in plain files on
+  your computer. Talking to music services goes straight from your computer to them.
+- **The relay** (`relay/`): a small Cloudflare Worker, the one service we run. It passes a
+  listening party's songs between its host and friends (one Durable Object per room, wiped
+  when the party ends), keeps shared playlist links for the time their sharer chose, serves
+  the "Play on noobify" pages, and counts downloads and daily update checks as numbers
+  (see [License and privacy](#license-and-privacy)). The phone sync being built for the
+  iPhone app stores only end-to-end encrypted data the relay can't read
+  ([its protocol](docs/mobile-sync-v2-protocol.md)).
+- **The website** (`site/`): noobify.xyz, static files plus a Worker that hands the
+  relay its paths. Its look, and the relay pages', comes from one token file,
+  `relay/src/brand.js`, whose colours are the app's own themes in `src/theme.rs`.
 
 ## Build from source
 
@@ -248,6 +299,7 @@ git config core.hooksPath .githooks
 | `src/mem.rs`, `jobs.rs` | Memory tracking (`--trace`), background job scheduling |
 | `relay/` | The listen-along relay and the "Play on noobify" page (Cloudflare Worker) |
 | `site/` | noobify.xyz: the website's pages, and the Worker that hands the relay its paths |
+| `relay/src/brand.js` | The website's colours, from `src/theme.rs`: the site's `css/tokens.css` and the relay's pages are made from it |
 | `assets/` | Fonts and the Skyline picture |
 
 ## The relay
@@ -267,6 +319,19 @@ node test.mjs http://127.0.0.1:8787   # a host and two listeners against it
 
 To point a build at a local relay, set `NOOBIFY_RELAY=http://127.0.0.1:8787`.
 
+## The website
+
+```
+node site/tools/serve.mjs             # noobify.xyz on http://localhost:8790, no network
+node site/test-routes.mjs             # what the site hands the relay
+node site/test-brand.mjs              # the look: theme.rs colours, contrast, nothing private
+node site/tools/tokens.mjs            # rewrite css/tokens.css after changing brand.js
+```
+
+`site/tools/shots.mjs` opens every page in every theme at desktop, tablet and phone widths
+in Playwright's Chromium, and checks sideways scrolling, console errors and the contrast of
+the text as it is drawn.
+
 ## Contributing
 
 Issues and pull requests are welcome. Please run `./check.sh` first.
@@ -276,18 +341,18 @@ will notice the change, add a line for it in `CHANGELOG.md` under the next versi
 
 ## License and privacy
 
-**Privacy.** noobify has no account, no ads, no tracking or third-party analytics: nothing
-reports what you play. Your library, playlists, likes, listening stats and settings are
-plain files in `%APPDATA%\noobify` on your PC; uninstall and delete that folder and it's
-all gone. noobify talks to YouTube, Spotify, SoundCloud and the other services it uses
-straight from your PC, and to noobify's downloads to check for updates. The one service we
-run is the small relay for listening parties, which passes the song and who's in the party;
-the room is wiped when it ends. Update checks are counted once per address per day by
-version using a salted hash stored only until the daily 9 AM Eastern rollover (when the
-hashes and salt are deleted); no raw IPs, device IDs, or cross-day history are ever
-stored. The in-app feedback form is opt-in: what you write is
-sent only when you click Send. [noobify.xyz/privacy](https://noobify.xyz/privacy)
-lists everything it talks to.
+**Privacy.** noobify has no account, no ads and no third-party analytics: nothing reports
+what you play. Your library, playlists, likes, listening stats and settings are plain files
+in `%APPDATA%\noobify` on your PC; uninstall and delete that folder and it's all gone.
+noobify talks to YouTube, Spotify, SoundCloud and the other services it uses straight from
+your PC, and to noobify's downloads to check for updates. The one service we run is the
+small relay for listening parties, which passes the song and who's in the party; the room
+is wiped when it ends. Update checks are counted once per address per day by version using
+a salted hash stored only until the daily 9 AM Eastern rollover (when the hashes and salt
+are deleted); no raw IPs, device IDs, or cross-day history are ever stored. Downloads from
+the website are counted as a number. The in-app feedback form is opt-in: what you write is
+sent only when you click Send. [noobify.xyz/privacy](https://noobify.xyz/privacy) lists
+everything it talks to.
 
 **Trademarks.** Noobify is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Spotify AB, Google LLC / YouTube, SoundCloud, Deezer, or Discord Inc.
 All trademarks belong to their respective owners.
