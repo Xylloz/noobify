@@ -473,6 +473,13 @@ export async function createRelayServer(options = {}) {
           refusals: { ...refusals },
           wsHandlerErrors: { ...wsHandlerErrors },
           alarmErrors: runtime.errorCounts.alarm,
+          erasure: {
+            busyCount: runtime.erasureStats.busyCount,
+            consecutiveBusyKv: runtime.erasureStats.consecutiveBusyKv,
+            consecutiveBusyDir: runtime.erasureStats.consecutiveBusyDir,
+            kvDirty: runtime.erasureStats.kvDirty,
+            dirDirty: runtime.erasureStats.dirDirty,
+          },
           eventLoopLagP99Ms: Number.isFinite(lagP99Ms) ? lagP99Ms : 0,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           draining,

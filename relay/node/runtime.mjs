@@ -643,12 +643,13 @@ class SqlStorageAdapter {
 // - Overdue alarms at boot run in the background without blocking server.listen(),
 //   and any persisted room with meta but no alarm row is re-armed on startup.
 class AlarmScheduler {
-  constructor(db, onFire, { nowFn = () => Date.now(), retryBaseMs = DEFAULT_ALARM_RETRY_BASE_MS, onError = null } = {}) {
+  constructor(db, onFire, { nowFn = () => Date.now(), retryBaseMs = DEFAULT_ALARM_RETRY_BASE_MS, onError = null, markErasureDirty = null } = {}) {
     this._db = db;
     this._onFire = onFire;
     this._now = nowFn;
     this._retryBaseMs = retryBaseMs;
     this._onError = onError;
+    this._markErasureDirty = markErasureDirty;
     this._timers = new Map(); // "ns\0id" -> Timeout
     this._attempts = new Map(); // "ns\0id" -> consecutive failure count
     this._running = new Set(); // "ns\0id" currently executing
@@ -693,6 +694,7 @@ class AlarmScheduler {
     const existing = this._stmtGet.get(ns, objId);
     if (existing) {
       this._stmtDel.run(ns, objId);
+      if (this._markErasureDirty) this._markErasureDirty("kv");
     }
   }
 
@@ -711,7 +713,10 @@ class AlarmScheduler {
       // Compare-and-delete only if handler did not re-set alarm to a new timestamp.
       this._attempts.delete(k);
       if (!this._closed) {
-        this._stmtDelIfMatch.run(ns, objId, firedAt);
+        const info = this._stmtDelIfMatch.run(ns, objId, firedAt);
+        if (Number(info?.changes || 0) > 0 && this._markErasureDirty) {
+          this._markErasureDirty("kv");
+        }
       }
     } catch (err) {
       if (this._onError) this._onError(ns, err);
@@ -865,8 +870,10 @@ class DurableObjectHost {
       try {
         return await this.instance.fetch(req);
       } catch (err) {
-        // A7: reset poisoned DO instance on uncaught error when no sockets are attached.
-        if (this.openSocketCount === 0 && this._onPoisoned) this._onPoisoned(this.objectId);
+        // A7 + R2-2: reset poisoned DO instance ONLY when no sockets AND no other queued/in-flight requests exist.
+        if (this.openSocketCount === 0 && this.gate.inFlight === 1 && this._onPoisoned) {
+          this._onPoisoned(this.objectId);
+        }
         throw err;
       }
     });
@@ -915,7 +922,9 @@ class DurableObjectHost {
           await this.instance.alarm();
         }
       } catch (err) {
-        if (this.openSocketCount === 0 && this._onPoisoned) this._onPoisoned(this.objectId);
+        if (this.openSocketCount === 0 && this.gate.inFlight === 1 && this._onPoisoned) {
+          this._onPoisoned(this.objectId);
+        }
         throw err;
       }
     });
@@ -1219,6 +1228,67 @@ export async function createNodeRuntime({
     rateLimitSpecs = { ...rateLimitSpecs, ...rateLimitOverrides };
   }
 
+  // T3 + A1 + R2-3: batched WAL truncation with busy_timeout=0 and explicit busy check.
+  // Never blocks the event loop for 5s if an external reader pins the WAL, keeps the
+  // dirty flag set when busy!=0, tracks busy counts for /metrics, and logs repeated failures.
+  let kvDirtyForTruncate = false;
+  let dirDirtyForTruncate = false;
+  const erasureStats = {
+    busyCount: 0,
+    consecutiveBusyKv: 0,
+    consecutiveBusyDir: 0,
+    get kvDirty() { return kvDirtyForTruncate; },
+    get dirDirty() { return dirDirtyForTruncate; },
+  };
+  const markErasureDirty = (which) => {
+    if (which === "kv") kvDirtyForTruncate = true;
+    else if (which === "dir") dirDirtyForTruncate = true;
+  };
+  const tryTruncateWal = (db, dbPath, label) => {
+    let busy = false;
+    try {
+      db.exec("PRAGMA busy_timeout = 0;");
+      const row = db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get();
+      busy = Number(row?.busy ?? 0) !== 0;
+    } catch {
+      busy = true;
+    } finally {
+      try {
+        db.exec("PRAGMA busy_timeout = 5000;");
+      } catch {}
+    }
+    if (busy) {
+      erasureStats.busyCount++;
+      const cKey = label === "kv" ? "consecutiveBusyKv" : "consecutiveBusyDir";
+      erasureStats[cKey]++;
+      if (erasureStats[cKey] >= 2) {
+        process.stderr.write(`[relay-node] erasure_wal_truncate_busy db=${label} consecutive=${erasureStats[cKey]}\n`);
+      }
+      return false;
+    }
+    if (label === "kv") erasureStats.consecutiveBusyKv = 0;
+    else erasureStats.consecutiveBusyDir = 0;
+    enforceOwnerOnlyPerms(dbPath);
+    return true;
+  };
+  const flushErasureNow = () => {
+    if (kvDirtyForTruncate) {
+      if (tryTruncateWal(kvDb, kvDbPath, "kv")) {
+        kvDirtyForTruncate = false;
+      }
+    }
+    if (dirDirtyForTruncate) {
+      if (tryTruncateWal(dirDb, dirDbPath, "dir")) {
+        dirDirtyForTruncate = false;
+      }
+    }
+  };
+  let erasureTimer = null;
+  if (erasureTruncateMs > 0) {
+    erasureTimer = setInterval(flushErasureNow, erasureTruncateMs);
+    if (typeof erasureTimer.unref === "function") erasureTimer.unref();
+  }
+
   const namespaces = {};
   const errorCounts = { alarm: 0, wsHandler: 0 };
   const alarms = new AlarmScheduler(
@@ -1232,6 +1302,7 @@ export async function createNodeRuntime({
     {
       nowFn,
       retryBaseMs: alarmRetryBaseMs,
+      markErasureDirty,
       onError(ns, err) {
         errorCounts.alarm++;
         if (onRuntimeError) onRuntimeError("alarm", ns, err?.name || "Error");
@@ -1272,40 +1343,6 @@ export async function createNodeRuntime({
     }
   }, 30_000);
   if (typeof limiterSweepTimer.unref === "function") limiterSweepTimer.unref();
-
-  // T3 + A1: batched WAL truncation (flushes deleted data from WAL within <=10s without
-  // stalling the event loop synchronously on every room close or single-key delete).
-  let kvDirtyForTruncate = false;
-  let dirDirtyForTruncate = false;
-  const markErasureDirty = (which) => {
-    if (which === "kv") kvDirtyForTruncate = true;
-    else if (which === "dir") dirDirtyForTruncate = true;
-  };
-  const flushErasureNow = () => {
-    if (kvDirtyForTruncate) {
-      kvDirtyForTruncate = false;
-      try {
-        kvDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        enforceOwnerOnlyPerms(kvDbPath);
-      } catch {
-        kvDirtyForTruncate = true;
-      }
-    }
-    if (dirDirtyForTruncate) {
-      dirDirtyForTruncate = false;
-      try {
-        dirDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        enforceOwnerOnlyPerms(dirDbPath);
-      } catch {
-        dirDirtyForTruncate = true;
-      }
-    }
-  };
-  let erasureTimer = null;
-  if (erasureTruncateMs > 0) {
-    erasureTimer = setInterval(flushErasureNow, erasureTruncateMs);
-    if (typeof erasureTimer.unref === "function") erasureTimer.unref();
-  }
 
   const createKvStorage = (ns, objId) =>
     new TieredKvStorage({
@@ -1413,6 +1450,7 @@ export async function createNodeRuntime({
     makeCtx,
     alarms,
     errorCounts,
+    erasureStats,
     async fetch(request) {
       return await worker.fetch(request, env, makeCtx());
     },
