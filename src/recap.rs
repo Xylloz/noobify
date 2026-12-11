@@ -387,9 +387,10 @@ impl App {
             }
             Some(Did::ShareLink) => {
                 let today = crate::stats::day_of(crate::now_secs());
-                let name = crate::along::my_name();
+                // (Built once: with their name, only when they chose one, it is the same
+                // with "by" besides; see `web_card::with_by`.)
                 if let Some(plain) = crate::web_card::recap(&r, None, today) {
-                    let named = crate::web_card::recap(&r, Some(&name), today).filter(|_| !name.trim().is_empty()).map(|v| (name.clone(), v));
+                    let named = crate::along::my_chosen_name().and_then(|name| crate::web_card::with_by(&plain, &name).map(|v| (name, v)));
                     crate::web_card::offer(crate::web_card::Kind::Recap, plain, named);
                 } else {
                     self.toast = Some((std::time::Instant::now(), "Nothing played in this party yet: there's nothing to share".to_owned()));

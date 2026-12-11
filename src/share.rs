@@ -308,7 +308,9 @@ fn forget(key: &str, now: u64) {
 /// How long until `link` stops working, as Share says it: "23 hours left".
 pub fn time_left(link: &Link, now: u64) -> String {
     let secs = link.expires_at.saturating_sub(now);
-    let (n, unit) = if secs >= 2 * 86_400 { (secs / 86_400, "day") } else if secs >= 2 * 3600 { (secs / 3600, "hour") } else { ((secs / 60).max(1), "minute") };
+    // (Days and hours to the nearest: a link made for 7 days a moment ago has 7 left,
+    // not 6.)
+    let (n, unit) = if secs >= 2 * 86_400 { ((secs + 43_200) / 86_400, "day") } else if secs >= 2 * 3600 { ((secs + 1_800) / 3600, "hour") } else { ((secs / 60).max(1), "minute") };
     format!("{n} {unit}{} left", if n == 1 { "" } else { "s" })
 }
 
@@ -687,6 +689,8 @@ mod tests {
         assert_eq!(Expiry::ALL.map(Expiry::name), ["1 hour", "24 hours", "7 days", "30 days"]);
         assert_eq!(time_left(&link("AbCdEfGh_-", 86_400), 0), "24 hours left");
         assert_eq!(time_left(&link("AbCdEfGh_-", 7 * 86_400), 0), "7 days left");
+        assert_eq!(time_left(&link("AbCdEfGh_-", 7 * 86_400 - 30), 0), "7 days left");
+        assert_eq!(time_left(&link("AbCdEfGh_-", 86_400 - 30), 0), "24 hours left");
         assert_eq!(time_left(&link("AbCdEfGh_-", 90), 0), "1 minute left");
         assert_eq!(time_left(&link("AbCdEfGh_-", 3_600), 0), "60 minutes left");
     }

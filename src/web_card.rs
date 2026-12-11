@@ -110,9 +110,17 @@ pub struct Places {
     artists: HashMap<String, bool>,
 }
 
-/// A name as a card names it (`member_stats::name`), made plain to be matched.
+/// A name as a card names it (`member_stats::name`), in the case `stats::tops` groups
+/// it by: exactly, not made plain (`lyrics::norm` would take "September (Private Demo)"
+/// and "September" for one, and a name of brackets alone for any other such).
 fn key(s: &str) -> String {
-    crate::lyrics::norm(&crate::along::clean(s, 80))
+    crate::along::clean(s, 80).to_lowercase()
+}
+
+/// A song of the listener's own files, or of no known place: a file here (`local:`,
+/// `file:`), someone's file as a party shares it (`private:`), or with no address at all.
+fn own_or_unknown(uri: &str) -> bool {
+    crate::share::own_file(uri) || crate::along::is_private(uri) || uri.trim().is_empty()
 }
 
 impl Places {
@@ -121,7 +129,7 @@ impl Places {
     pub fn of(plays: &[Play]) -> Places {
         let mut places = Places::default();
         for p in plays {
-            let own = crate::share::own_file(&p.uri);
+            let own = own_or_unknown(&p.uri);
             let found = if own {
                 Found::Own
             } else if crate::link::linkable(&p.uri) {
@@ -143,17 +151,24 @@ impl Places {
     }
 
     /// Where a song on a card was played from: `None` when it isn't known here at all.
+    /// (A name with nothing in it is never known: nothing goes by it.)
     fn song(&self, p: &Pick) -> Option<&Found> {
-        self.songs.get(&(key(&p.name), key(&p.by)))
+        let name = key(&p.name);
+        if name.is_empty() {
+            return None;
+        }
+        self.songs.get(&(name, key(&p.by)))
     }
 
     /// Whether an album, or artist, may go: known here, and not only from own files.
     fn album_goes(&self, p: &Pick) -> bool {
-        self.albums.get(&(key(&p.name), key(&p.by))) == Some(&false)
+        let name = key(&p.name);
+        !name.is_empty() && self.albums.get(&(name, key(&p.by))) == Some(&false)
     }
 
     fn artist_goes(&self, name: &str) -> bool {
-        self.artists.get(&key(name)) == Some(&false)
+        let name = key(name);
+        !name.is_empty() && self.artists.get(&name) == Some(&false)
     }
 }
 
@@ -296,7 +311,9 @@ const RECAP_ARTISTS: usize = 5;
 pub fn recap(r: &crate::party_log::Recap, by: Option<&str>, today: i64) -> Option<Value> {
     let s = &r.stretch;
     // (A song of someone's own files, here or theirs, never goes, nor does its artist.)
-    let goes = |p: &crate::party_log::Play| !crate::share::own_file(&p.track.uri) && p.mix.as_ref().is_none_or(|m| !crate::share::own_file(&m.uri)) && !p.track.name.trim().is_empty();
+    // (A file of someone's in the room is `private:` as the party has it, matched to a
+    // song or not: its name is the file's, so it never goes.)
+    let goes = |p: &crate::party_log::Play| !own_or_unknown(&p.track.uri) && p.mix.as_ref().is_none_or(|m| !own_or_unknown(&m.uri)) && !p.track.name.trim().is_empty();
     let counted: Vec<usize> = (0..s.plays.len()).filter(|&i| s.counted(i)).collect();
     if counted.is_empty() {
         return None;
@@ -370,6 +387,17 @@ pub fn recap(r: &crate::party_log::Recap, by: Option<&str>, today: i64) -> Optio
         c.insert("artists".into(), artists.into());
     }
     Some(c.into())
+}
+
+/// A recap as `recap` makes it with its sharer's name (`by`), from the one made
+/// without: `None` for a name with nothing in it once cleaned.
+pub fn with_by(plain: &Value, by: &str) -> Option<Value> {
+    let by = crate::along::clean(by, 40);
+    let mut v = plain.clone();
+    (!by.is_empty()).then(|| {
+        v["by"] = by.into();
+        v
+    })
 }
 
 // ---- What the preview says ----
@@ -473,6 +501,7 @@ pub fn said(kind: Kind, c: &Value) -> Vec<String> {
                 minutes.map(|m| if m >= 120 { format!("{:.1} hours", m as f64 / 60.0) } else { plural(m, "minute", "minutes") }),
                 c["plays"].as_u64().map(|n| plural(n, "song", "songs")),
                 c["people"].as_u64().map(|n| plural(n, "listener", "listeners")),
+                c["reactions"].as_u64().map(|n| plural(n, "reaction", "reactions")),
             ]
             .into_iter()
             .flatten()
@@ -689,9 +718,16 @@ struct Dialog {
     /// A link being deleted, and what came of the last delete.
     deleting: Option<String>,
     note: Option<String>,
+    /// The links of this kind shared before that still work, as read when it opened and
+    /// after each share or delete (not read from disk each frame).
+    before: Vec<(String, Kept)>,
 }
 
 impl Dialog {
+    fn reread(&mut self, now: u64) {
+        self.before = links(self.kind, now);
+    }
+
     fn card(&self) -> &Value {
         match &self.named {
             Some((_, v)) if self.show_name => v,
@@ -704,7 +740,8 @@ static OPEN: Mutex<Option<Dialog>> = Mutex::new(None);
 /// What a worker thread came back with: (the share's or a delete's key, its outcome).
 type Back = Arc<Mutex<Vec<Done>>>;
 enum Done {
-    Shared(Result<Kept, String>),
+    /// A share, by its card's key (`key_of`): one of another card's never lands in this.
+    Shared(String, Result<Kept, String>),
     Deleted(String, Result<(), String>),
 }
 static BACK: std::sync::LazyLock<Back> = std::sync::LazyLock::new(Back::default);
@@ -717,7 +754,26 @@ pub fn offer(kind: Kind, plain: Value, named: Option<(String, Value)>) {
         Some(kept) => At::Shared(kept),
         None => At::Asking,
     };
-    *OPEN.lock().unwrap() = Some(Dialog { kind, plain, named, show_name: false, keep: Keep::default(), at, deleting: None, note: None });
+    let mut d = Dialog { kind, plain, named, show_name: false, keep: Keep::default(), at, deleting: None, note: None, before: Vec::new() };
+    d.reread(now);
+    *OPEN.lock().unwrap() = Some(d);
+}
+
+/// Something to say of a Share link pressed with nothing to share (said as a toast by
+/// `ui`, the next frame).
+static SAID: Mutex<Option<String>> = Mutex::new(None);
+
+/// Share link was pressed, and there is nothing on the card that may go: said so,
+/// not nothing at all.
+pub fn nothing_to_share(kind: Kind) {
+    *SAID.lock().unwrap() = Some(nothing_said(kind).to_owned());
+}
+
+fn nothing_said(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Stats => "Nothing on this card can be shared yet: play some songs from Spotify, YouTube, SoundCloud or Deezer first",
+        Kind::Recap => "Nothing played in this party yet: there's nothing to share",
+    }
 }
 
 /// Whether the share dialog is open (it holds Escape, as any window over the app does).
@@ -740,8 +796,25 @@ enum Act {
 const WIDE: f32 = 400.0;
 /// How tall its preview is at most before it scrolls.
 const PREVIEW_MOST: f32 = 240.0;
+/// Said in the dialog once its link is copied.
+const COPIED: &str = "Link copied: paste it anywhere to share it.";
 /// The smallest words in it.
 const SMALL: f32 = 12.5;
+/// What the dialog leaves of the window's height: its frame's margins, and a little
+/// of the window around it.
+const WINDOW_ROOM: f32 = 2.0 * 20.0 + 24.0;
+/// The rest of the dialog besides its preview, at its tallest (before links shared
+/// before): what the preview leaves room for.
+const BESIDE_PREVIEW: f32 = 340.0;
+
+/// How tall the preview is at most in a window `high` points high: `PREVIEW_MOST`
+/// where there is the room, less in a small window, never under a few lines.
+fn preview_most(high: f32) -> f32 {
+    (high - WINDOW_ROOM - BESIDE_PREVIEW).clamp(96.0, PREVIEW_MOST)
+}
+
+/// How tall the links shared before are at most before they scroll (three rows and a half).
+const BEFORE_MOST: f32 = 120.0;
 
 /// The dialog's insides: what it says, and what was pressed.
 fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> Option<Act> {
@@ -754,11 +827,12 @@ fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> O
         Kind::Recap => "this party's recap",
     };
     ui.label(RichText::new("Share as a link").size(18.0).strong().color(p.text));
+    // ("It works for 7 days", or once made, "It has 6 days left".)
     let keep = match &d.at {
-        At::Shared(k) => crate::share::time_left(&k.link, now),
-        _ => format!("for {}", d.keep.name()),
+        At::Shared(k) => format!("It has {}", crate::share::time_left(&k.link, now)),
+        _ => format!("It works for {}", d.keep.name()),
     };
-    ui.add(egui::Label::new(RichText::new(format!("This makes a public, unlisted page of {what}: anyone with its link can open it, and nothing lists it or leads to it. It works {keep}, then is gone; delete it sooner here with Delete link. noobify.xyz keeps only what is below, never who shared it.")).size(13.0).color(p.dim)).wrap());
+    ui.add(egui::Label::new(RichText::new(format!("This makes a public, unlisted page of {what}: anyone with its link can open it, and nothing lists it or leads to it. {keep}, then is gone; delete it sooner here with Delete link. noobify.xyz keeps only what is below, never who shared it.")).size(13.0).color(p.dim)).wrap());
     // Every word the page will show.
     egui::Frame::new().fill(p.hover).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -798,7 +872,9 @@ fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> O
                 if crate::views::pill_enabled(ui, words, true, online && !sending, "Make the page and copy its link", off).clicked() {
                     act = Some(Act::Make);
                 }
-                if crate::views::pill(ui, "Cancel", false, "Close without sharing anything\tEsc") {
+                // (Not while it is being made: it is made either way, and is then shown here
+                // to copy or delete.)
+                if crate::views::pill_enabled(ui, "Cancel", false, !sending, "Close without sharing anything\tEsc", "The link is being made: wait to copy or delete it").clicked() {
                     act = Some(Act::Close);
                 }
             });
@@ -820,23 +896,26 @@ fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> O
             });
         }
     }
-    // Links of this kind shared before (a card changes from day to day), to delete.
+    // Links of this kind shared before (a card changes from day to day), to delete:
+    // every one of them, the list scrolling past a few.
     let mine = key_of(d.kind, d.card());
-    let before: Vec<(String, Kept)> = links(d.kind, now).into_iter().filter(|(k, _)| *k != mine).take(3).collect();
+    let before: Vec<&(String, Kept)> = d.before.iter().filter(|(k, _)| *k != mine).collect();
     if !before.is_empty() {
         ui.separator();
-        ui.label(RichText::new("Shared before, still working").size(SMALL).color(p.dim));
-        for (key, kept) in before {
-            ui.horizontal(|ui| {
-                let deleting = d.deleting.as_deref() == Some(key.as_str());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::views::pill_enabled(ui, if deleting { "Deleting\u{2026}" } else { "Delete" }, false, !deleting, "Take that page down now", "Deleting\u{2026}").clicked() {
-                        act = Some(Act::Delete(key.clone()));
-                    }
-                    ui.add(egui::Label::new(RichText::new(format!("{} \u{b7} {}", kept.title, crate::share::time_left(&kept.link, now))).size(13.0).color(p.text)).truncate());
+        ui.label(RichText::new(format!("Shared before, still working ({})", before.len())).size(SMALL).color(p.dim));
+        egui::ScrollArea::vertical().id_salt("shared before").max_height(BEFORE_MOST).auto_shrink([false, true]).show(ui, |ui| {
+            for (key, kept) in before {
+                ui.horizontal(|ui| {
+                    let deleting = d.deleting.as_deref() == Some(key.as_str());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::views::pill_enabled(ui, if deleting { "Deleting\u{2026}" } else { "Delete" }, false, !deleting, "Take that page down now", "Deleting\u{2026}").clicked() {
+                            act = Some(Act::Delete(key.clone()));
+                        }
+                        ui.add(egui::Label::new(RichText::new(format!("{} \u{b7} {}", kept.title, crate::share::time_left(&kept.link, now))).size(13.0).color(p.text)).truncate());
+                    });
                 });
-            });
-        }
+            }
+        });
     }
     if let Some(note) = &d.note {
         ui.add(egui::Label::new(RichText::new(note).size(13.0).color(p.dim)).wrap());
@@ -847,34 +926,26 @@ fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> O
 /// The share dialog over the window, while it is open: what the listener does in it
 /// done here, the sharing and deleting on worker threads. A toast to show, if any.
 pub fn ui(ctx: &egui::Context) -> Option<String> {
+    let said = SAID.lock().unwrap().take();
     let mut open = OPEN.lock().unwrap();
-    let d = open.as_mut()?;
+    let Some(d) = open.as_mut() else { return said };
     let now = crate::now_secs();
-    let mut toast = None;
+    let toast = said;
+    // (Copied, said in the dialog: a toast would lie over its buttons.)
     for done in BACK.lock().unwrap().drain(..) {
-        match done {
-            Done::Shared(Ok(kept)) => {
-                ctx.copy_text(kept.link.url.clone());
-                toast = Some("Link copied".to_owned());
-                d.at = At::Shared(kept);
-            }
-            Done::Shared(Err(why)) => d.at = At::Failed(why),
-            Done::Deleted(key, r) => {
-                d.deleting = None;
-                d.note = Some(match r {
-                    Ok(()) => "Deleted: that link no longer works.".to_owned(),
-                    Err(why) => why,
-                });
-                if r_is_this(d, &key) && d.note.as_deref() == Some("Deleted: that link no longer works.") {
-                    d.at = At::Asking;
-                }
-            }
+        if let Some(url) = landed(d, done, now) {
+            ctx.copy_text(url);
+            d.note = Some(COPIED.to_owned());
         }
     }
     let frame = egui::Frame::new().fill(crate::theme::pal().bg.to_opaque()).stroke(egui::Stroke::new(1.0, crate::theme::pal().border)).corner_radius(14.0).inner_margin(egui::Margin::same(20));
     let mut act = None;
+    // (In the smallest window too: its preview as tall as there is room for, see
+    // `preview_most`. A scroll around all of it, around the preview's own, would not
+    // size itself in a modal: it showed the dialog cut short under its preview.)
+    let high = ctx.content_rect().height();
     let modal = egui::Modal::new(egui::Id::unique("web-card-share")).frame(frame).backdrop_color(Color32::from_black_alpha(140)).show(ctx, |ui| {
-        act = body(ui, d, now, crate::net::up(), PREVIEW_MOST);
+        act = body(ui, d, now, crate::net::up(), preview_most(high));
     });
     if modal.should_close() && !matches!(d.at, At::Sending) {
         act = Some(Act::Close);
@@ -889,14 +960,15 @@ pub fn ui(ctx: &egui::Context) -> Option<String> {
             d.at = At::Sending;
             let (kind, card, keep) = (d.kind, d.card().clone(), d.keep);
             crate::pool::spawn(move || {
-                BACK.lock().unwrap().push(Done::Shared(share(kind, &card, keep)));
+                let r = share(kind, &card, keep);
+                BACK.lock().unwrap().push(Done::Shared(key_of(kind, &card), r));
                 crate::remote::repaint();
             });
         }
         Some(Act::Copy) => {
             if let At::Shared(kept) = &d.at {
                 ctx.copy_text(kept.link.url.clone());
-                toast = Some("Link copied".to_owned());
+                d.note = Some(COPIED.to_owned());
             }
         }
         Some(Act::Delete(key)) => {
@@ -914,6 +986,36 @@ pub fn ui(ctx: &egui::Context) -> Option<String> {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
     }
     toast
+}
+
+/// What came back from a worker, put in the dialog: the link to copy, when it is this
+/// card's new one. (A share of a card the dialog isn't of now is in the links shared
+/// before, to copy or delete from there; it never shows as this card's.)
+fn landed(d: &mut Dialog, done: Done, now: u64) -> Option<String> {
+    let mut copy = None;
+    match done {
+        Done::Shared(key, r) if r_is_this(d, &key) => match r {
+            Ok(kept) => {
+                copy = Some(kept.link.url.clone());
+                d.at = At::Shared(kept);
+            }
+            Err(why) => d.at = At::Failed(why),
+        },
+        Done::Shared(..) => {}
+        Done::Deleted(key, r) => {
+            d.deleting = None;
+            let gone = r.is_ok();
+            d.note = Some(match r {
+                Ok(()) => "Deleted: that link no longer works.".to_owned(),
+                Err(why) => why,
+            });
+            if gone && r_is_this(d, &key) {
+                d.at = At::Asking;
+            }
+        }
+    }
+    d.reread(now);
+    copy
 }
 
 /// Whether `key` is the card the dialog is of now.
@@ -1147,10 +1249,11 @@ mod tests {
         assert_eq!(c["artists"], json!([["Earth, Wind & Fire", 2]]));
         assert_eq!(title(Kind::Recap, &c), "A listening party");
         let shown = said(Kind::Recap, &c).join("\n");
-        assert!(shown.contains("3.1 hours \u{b7} 3 songs \u{b7} 3 listeners") && shown.contains("Nobody else"), "{shown}");
+        assert!(shown.contains("3.1 hours \u{b7} 3 songs \u{b7} 3 listeners \u{b7} 7 reactions") && shown.contains("Nobody else"), "{shown}");
         let mut sent = Vec::new();
         words(&c, &mut sent);
-        for w in sent.iter().filter(|w| !["7", "184"].contains(&w.as_str())) {
+        // (Every word sent is shown; its minutes as the hours they are, said above.)
+        for w in sent.iter().filter(|w| w.as_str() != "184") {
             assert!(shown.contains(w.as_str()), "{w:?} is sent but not shown:\n{shown}");
         }
         let named = recap(&r, Some("Alex"), today).unwrap();
@@ -1160,6 +1263,75 @@ mod tests {
         let mut empty = r.clone();
         empty.stretch.plays.clear();
         assert!(recap(&empty, None, today).is_none());
+    }
+
+    /// A party's songs as the party log really keeps them: a file of someone's in the
+    /// room is `private:<16 hex>` (`along::shareable`), matched to a song of the web or
+    /// not; a song with no address at all is no one's to name. None of them goes, nor
+    /// the file's name, nor its artist (a folder, a friend's name).
+    #[test]
+    fn a_recap_never_names_a_file_of_anyones_as_the_party_keeps_it() {
+        use crate::api::Track;
+        use crate::party_log::Play as P;
+        let t = |uri: &str, name: &str, by: &str| Track { uri: uri.into(), name: name.into(), artists: by.into(), duration_ms: 200_000, ..Default::default() };
+        let mut r = recap_of(&[("jo", "Jo"), ("me", "Alex"), ("sam", "Sam")]);
+        let start = r.stretch.start;
+        r.stretch.plays.extend([
+            P { key: "d".into(), track: t("private:0123456789abcdef", "Mixtape for Jo", "Sam"), mix: None, by: "sam".into(), at: start + 600_000, heard: 200_000 },
+            P { key: "e".into(), track: t("private:fedcba9876543210", "voice memo 3", "Kim and the Kitchen"), mix: Some(t("youtube:Gs069dndIYk", "September", "Earth, Wind & Fire")), by: "sam".into(), at: start + 800_000, heard: 200_000 },
+            P { key: "f".into(), track: t("", "Untitled thing", "Priya"), mix: None, by: "jo".into(), at: start + 1_000_000, heard: 200_000 },
+        ]);
+        let today = crate::stats::day_of(start / 1000);
+        let all = recap(&r, None, today).unwrap().to_string();
+        for never in ["Mixtape", "Sam", "voice memo", "Kim", "Kitchen", "private:", "Untitled", "Priya", "0123456789abcdef"] {
+            assert!(!all.contains(never), "{never} in {all}");
+        }
+        // (What may go still does: September, from the web.)
+        assert!(all.contains("September"), "{all}");
+    }
+
+    /// A card's song, album or artist goes only by its own exact name: never because a
+    /// file's name is like one heard from the web (`lyrics::norm` takes "September
+    /// (Private Demo for Sarah)" for "September", and a name of brackets alone for any
+    /// other name of nothing but symbols).
+    #[test]
+    fn a_files_name_like_a_streamed_ones_is_still_the_files() {
+        let plays = vec![
+            play("youtube:Gs069dndIYk", "September", "Earth, Wind & Fire", "The Best Of"),
+            play("local:/home/alex/Music/demos/sept.mp3", "September (Private Demo for Sarah)", "Earth, Wind & Fire", "The Best Of [Home Vinyl Rip]"),
+            play("spotify:track:0DiWol3AO6WpXZgp0goxAV", "One More Time", "Daft Punk", "Discovery"),
+            play("local:/home/alex/Music/rips/omt.flac", "One More Time", "Daft Punk", "Discovery [Home Vinyl Rip]"),
+            play("youtube:abcdefghijk", "!!!", "!!!", ""),
+            play("local:/home/alex/Voice/memo01.m4a", "(voice_memo_01)", "(me)", ""),
+        ];
+        let mut c = card();
+        c.artists = vec![pick("(me)", "", None), pick("Earth, Wind & Fire", "", None)];
+        c.songs = vec![pick("September (Private Demo for Sarah)", "Earth, Wind & Fire", None), pick("(voice_memo_01)", "(me)", None), pick("September", "Earth, Wind & Fire", None)];
+        c.album = Some(pick("Discovery [Home Vinyl Rip]", "Daft Punk", None));
+        c.rich.on_repeat = Some((pick("(voice_memo_01)", "(me)", None), 9, crate::stats::from_civil(2026, 12, 4)));
+        let v = stats(&c, None, &Places::of(&plays)).unwrap();
+        let all = v.to_string();
+        for never in ["Private Demo", "Sarah", "Home Vinyl", "voice_memo", "(me)"] {
+            assert!(!all.contains(never), "{never} in {all}");
+        }
+        assert_eq!(v["songs"], json!([{"t": "September", "a": "Earth, Wind & Fire", "u": "youtube:Gs069dndIYk"}]), "{all}");
+        assert_eq!(v["artists"], json!([{"t": "Earth, Wind & Fire"}]), "{all}");
+    }
+
+    /// A party log's `private:` song in one's own listening log (heard in a party) is
+    /// a file of someone's too.
+    #[test]
+    fn a_private_song_in_ones_own_log_never_goes() {
+        let plays = vec![play("private:0123456789abcdef", "Mixtape for Jo", "Sam", "Sam's tapes"), play("", "No address", "Nobody", "")];
+        let mut c = card();
+        c.artists = vec![pick("Sam", "", None), pick("Nobody", "", None)];
+        c.songs = vec![pick("Mixtape for Jo", "Sam", None), pick("No address", "Nobody", None)];
+        c.album = Some(pick("Sam's tapes", "Sam", None));
+        c.rich.on_repeat = None;
+        let all = stats(&c, None, &Places::of(&plays)).map(|v| v.to_string()).unwrap_or_default();
+        for never in ["Mixtape", "Sam", "Nobody", "No address"] {
+            assert!(!all.contains(never), "{never} in {all}");
+        }
     }
 
     /// A stand-in for noobify.xyz on this PC answering one request: what was asked
@@ -1249,12 +1421,115 @@ mod tests {
     fn dialog(at: At) -> Dialog {
         let plain = stats(&card(), None, &Places::of(&plays())).unwrap();
         let named = stats(&card(), Some("Alex"), &Places::of(&plays())).unwrap();
-        Dialog { kind: Kind::Stats, plain, named: Some(("Alex".into(), named)), show_name: false, keep: Keep::Week, at, deleting: None, note: None }
+        Dialog { kind: Kind::Stats, plain, named: Some(("Alex".into(), named)), show_name: false, keep: Keep::Week, at, deleting: None, note: None, before: Vec::new() }
+    }
+
+    fn kept_at(id: &str, title: &str, days: u64) -> Kept {
+        Kept { link: crate::share::Link { id: id.into(), url: format!("https://noobify.xyz/c/{id}"), expires_at: crate::now_secs() + days * 86_400, delete_token: TOKEN.into() }, title: title.into() }
+    }
+
+    /// In the smallest window noobify has (860 x 540), the dialog fits whole, every
+    /// state of it: its preview shorter, its words as whole and as large.
+    #[test]
+    fn the_dialog_fits_the_smallest_window() {
+        let high = crate::scale::FULL_MIN.y;
+        let link = crate::share::Link { id: "AbCdEfGh_-12".into(), url: "https://noobify.xyz/c/AbCdEfGh_-12".into(), expires_at: crate::now_secs() + 604_800 + 600, delete_token: TOKEN.into() };
+        for (what, at) in [("asking", At::Asking), ("sending", At::Sending), ("failed", At::Failed(NOT_YET.into())), ("shared", At::Shared(Kept { link, title: "This week".into() }))] {
+            let mut d = dialog(at);
+            // (Made, and its link copied: said under it.)
+            if what == "shared" {
+                d.note = Some(COPIED.into());
+            }
+            let shapes = crate::stats_card::probe::shapes(vec2(crate::scale::FULL_MIN.x, 2000.0), |ui| {
+                body(ui, &d, crate::now_secs(), true, preview_most(high));
+            });
+            let bottom = crate::stats_card::probe::bounds(&shapes).iter().map(|r| r.max.y).fold(0.0, f32::max);
+            assert!(bottom <= high - WINDOW_ROOM, "{what}: {bottom} tall, in {high}");
+            let texts = crate::stats_card::probe::texts(&shapes);
+            let all: String = texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+            for words in ["public, unlisted", "Delete link", "7 days"] {
+                assert!(all.contains(words), "{what}: no {words:?} in {all}");
+            }
+            for t in &texts {
+                assert!(t.tall >= SMALL, "{what}: {:?} is too small ({})", t.text, t.tall);
+            }
+        }
+        assert_eq!(preview_most(720.0 + 400.0), PREVIEW_MOST);
+    }
+
+    /// A share that comes back for another card than the dialog is of now lands in no
+    /// one's place: the dialog stays as it is, and the link is among those shared before.
+    /// Its own does land, and is copied.
+    #[test]
+    fn a_share_lands_only_in_its_own_cards_dialog() {
+        let now = crate::now_secs();
+        let mut d = dialog(At::Sending);
+        let other = key_of(Kind::Stats, &json!({"title": "Another card"}));
+        assert_eq!(landed(&mut d, Done::Shared(other, Ok(kept_at("OtherCard_12", "This month", 7))), now), None);
+        assert!(matches!(d.at, At::Sending), "another card's link shown as this one's");
+        let mine = key_of(d.kind, d.card());
+        assert_eq!(landed(&mut d, Done::Shared(mine.clone(), Ok(kept_at("ThisCard_123", "This week", 7))), now).as_deref(), Some("https://noobify.xyz/c/ThisCard_123"));
+        assert!(matches!(&d.at, At::Shared(k) if k.link.id == "ThisCard_123"));
+        let mut failed = dialog(At::Sending);
+        landed(&mut failed, Done::Shared(mine, Err("no".into())), now);
+        assert!(matches!(failed.at, At::Failed(_)));
+    }
+
+    /// While the link is being made, Cancel does nothing: pressing it leaves the dialog
+    /// open, to show the link to copy or delete when it comes.
+    #[test]
+    fn cancel_does_nothing_while_the_link_is_made() {
+        for (at, closes) in [(At::Sending, false), (At::Asking, true)] {
+            let d = dialog(at);
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            let mut cancel = None;
+            let mut acted = Vec::new();
+            for frame in 0..8 {
+                let events = match (frame, cancel) {
+                    (4, Some(at)) => vec![egui::Event::PointerMoved(at)],
+                    (5, Some(at)) => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                    (6, Some(at)) => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                    _ => vec![],
+                };
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDE + 60.0, 1200.0))), time: Some(frame as f64 * 0.1), events, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    if let Some(a) = body(ui, &d, crate::now_secs(), true, PREVIEW_MOST) {
+                        acted.push(a);
+                    }
+                });
+                out.textures_delta.clear();
+                if cancel.is_none() {
+                    cancel = crate::stats_card::probe::texts(&out.shapes).iter().find(|t| t.text == "Cancel").map(|t| t.rect.center());
+                }
+            }
+            assert!(cancel.is_some(), "no Cancel");
+            assert_eq!(acted.contains(&Act::Close), closes, "{acted:?}");
+        }
+    }
+
+    /// Every link shared before that still works can be deleted from the dialog: all
+    /// five here, not the first three; drawn from what the dialog read, not the disk.
+    #[test]
+    fn every_link_shared_before_can_be_deleted() {
+        let mut d = dialog(At::Asking);
+        d.before = (1..=5).map(|i| (format!("stats:{i:016x}"), kept_at(&format!("Before{i:07}"), &format!("Card {i}"), i))).collect();
+        let shapes = crate::stats_card::probe::shapes(vec2(WIDE + 60.0, 3000.0), |ui| {
+            egui::ScrollArea::vertical().max_height(f32::INFINITY).show(ui, |ui| {
+                ui.style_mut().spacing.scroll.floating = false;
+                body(ui, &d, crate::now_secs(), true, f32::INFINITY);
+            });
+        });
+        let texts = crate::stats_card::probe::texts(&shapes);
+        let all: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        assert!(all.iter().any(|t| t.starts_with("Shared before, still working (5)")), "{all:?}");
+        // (The list scrolls past a few: the first rows drawn, the count said whole.)
+        assert!(all.iter().any(|t| t.starts_with("Card 1 ")), "{all:?}");
     }
 
     #[test]
     fn the_dialog_says_what_the_link_is_and_is_whole_and_readable() {
-        let link = crate::share::Link { id: "AbCdEfGh_-12".into(), url: "https://noobify.xyz/c/AbCdEfGh_-12".into(), expires_at: crate::now_secs() + 604_800, delete_token: TOKEN.into() };
+        let link = crate::share::Link { id: "AbCdEfGh_-12".into(), url: "https://noobify.xyz/c/AbCdEfGh_-12".into(), expires_at: crate::now_secs() + 604_800 + 600, delete_token: TOKEN.into() };
         for (what, at, online) in [("asking", At::Asking, true), ("offline", At::Asking, false), ("failed", At::Failed(NOT_YET.into()), true), ("shared", At::Shared(Kept { link, title: "This week".into() }), true)] {
             let d = dialog(at);
             let shapes = crate::stats_card::probe::shapes(vec2(WIDE + 60.0, 900.0), |ui| {

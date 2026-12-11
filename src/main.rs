@@ -7725,6 +7725,10 @@ impl App {
             }
             self.open(ctx, Nav::Search(q));
         }
+        // `--own-card` opens one's own stats card over the window, for pictures of it.
+        if crate::args::all().any(|a| a == "--own-card") {
+            crate::member_stats::open_own(ctx, None);
+        }
         if crate::args::all().any(|a| a == "--stats") {
             // `--stats 3` opens on the fourth span; `--stats-all` shows every ranking in full.
             self.stats_span = crate::args::all().skip_while(|a| a != "--stats").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1);
