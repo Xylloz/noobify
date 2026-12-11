@@ -34,18 +34,22 @@ MOST = 1_800_000
 # x264 and VP9 keep it (lower is closer and larger: what moves costs).
 DEMOS = {
     'theater-midnight': {
+        # Source 149.48-154.98 s of the video: a biker's wheelie in a tunnel, a pack behind, then a running horse.
         'shows': 'Theater mode, Midnight theme: CAN\'T SAY (official video) with its synced lyrics, the visualizer behind the whole window',
-        'in': 0.0, 'secs': 5.5, 'fade': 0.0, 'crop': None,
+        'in': 1.767, 'secs': 5.5, 'fade': 0.0, 'crop': None,
         'size': (1280, 720), 'phone': (854, 480), 'fps': 30, 'crf': (30, 40),
     },
     'video-ember': {
+        # Source 54.60-60.10 s: men in suits and ski masks in an office, him beside one, then a close-up
+        # (starts a shot before the take's own pick, so the close-up is its last 1.5 s, not 2.5).
         'shows': 'Now Playing with the video (Video mode), Ember theme: HIGHEST IN THE ROOM (official video) beside its synced lyrics',
-        'in': 0.0, 'secs': 5.5, 'fade': 0.0, 'crop': None,
+        'in': 0.867, 'secs': 5.5, 'fade': 0.0, 'crop': None,
         'size': (1280, 720), 'phone': (854, 480), 'fps': 30, 'crf': (30, 40),
     },
     'theater-sakura': {
+        # Source 27.61-33.11 s: a man under a huge eclipsed sun by railway tracks, then a lone figure walking the tracks.
         'shows': 'Theater mode, Sakura theme: SICKO MODE (official video) with its synced lyrics, the visualizer behind the whole window',
-        'in': 0.0, 'secs': 5.5, 'fade': 0.0, 'crop': None,
+        'in': 2.433, 'secs': 5.5, 'fade': 0.0, 'crop': None,
         'size': (1280, 720), 'phone': (854, 480), 'fps': 30, 'crf': (30, 40),
     },
 }
