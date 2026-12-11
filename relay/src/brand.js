@@ -204,8 +204,8 @@ export const SHAPE = {
   "r-chip": "6px",
   "r-ctl": "4px",
   "r-card": "14px",
-  font: '"Segoe UI Variable Text", "Segoe UI", "Selawik", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif',
-  "font-display": '"Segoe UI Variable Display", "Segoe UI", "Selawik", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif',
+  font: '"Segoe UI Variable Text", "Segoe UI", "Selawik", "Selawik Fallback", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif',
+  "font-display": '"Segoe UI Variable Display", "Segoe UI", "Selawik", "Selawik Fallback", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif',
   mono: '"JetBrains Mono", "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, monospace',
 };
 const shape = () => Object.entries(SHAPE).map(([k, v]) => `--${k}: ${v};`).join(" ");

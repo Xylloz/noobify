@@ -32,12 +32,19 @@
     if (meta && bg) meta.setAttribute("content", bg);
     // The themes section's readout: this theme's colours, as the page paints them.
     for (const el of document.querySelectorAll("[data-token]")) el.textContent = getComputedStyle(root).getPropertyValue(`--${el.dataset.token}`).trim();
-    // Its window, where the app was filmed in this theme; otherwise none is shown.
-    const frame = document.querySelector("[data-theme-shot]");
-    if (frame) {
-      const shot = frame.querySelector(`[data-shot="${id}"]`);
+    // The app, as captured in this theme. Where it never was, a frame with a fallback
+    // shows that theme's capture and says so; one without shows nothing.
+    for (const frame of document.querySelectorAll("[data-theme-shot]")) {
+      const own = frame.querySelector(`[data-shot="${id}"]`);
+      const back = frame.dataset.fallback;
+      const shot = own || (back && frame.querySelector(`[data-shot="${back}"]`));
       for (const f of frame.querySelectorAll("[data-shot]")) f.hidden = f !== shot;
       frame.hidden = !shot;
+      const note = frame.querySelector("[data-shot-note]");
+      if (note) {
+        note.hidden = !!own || !shot;
+        note.textContent = own || !shot ? "" : `noobify hasn't been captured in ${names[id]} yet, so this is ${names[back]}, the default.`;
+      }
     }
     const credit = document.querySelector("[data-theme-about]");
     if (credit) {

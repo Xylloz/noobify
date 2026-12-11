@@ -134,7 +134,7 @@ const read = (f) => readFileSync(new URL(f, root), "utf8");
   check(/Linux x86_64[^<]*glibc 2\.39/.test(home) && /unsigned preview/.test(home) && /Windows 10 &amp; 11/.test(home), "the platforms as they are: Windows the main build, macOS an unsigned preview, Linux on glibc 2.39+");
   const soon = (home.match(/<ul class="rows soon">([\s\S]*?)<\/ul>/) || [])[1] || "";
   check(soon && (soon.match(/<em>Coming<\/em>/g) || []).length === 4 && !/<a |<button/.test(soon) && !/\d+\s*(listeners|people|rooms)/i.test(soon), "what's coming on the web is marked Coming, with nothing to press and no counts");
-  check(/Update checks are counted once a day per address/.test(home) && /counts downloads and daily update checks/.test(home), "the page says the relay counts update checks and downloads");
+  check(/Update checks are counted once a day per address/.test(home) && /to count downloads and update checks as plain numbers/.test(home), "the page says the relay counts update checks and downloads");
   check(home.includes('href="/download"') && home.includes('href="https://github.com/Xylloz/noobify-releases/releases/latest"') && home.includes('href="https://github.com/Xylloz/noobify"'), "the download, the macOS and Linux files and the source are all linked");
   check(/Get-FileHash/.test(home) && /shasum -a 256/.test(home) && /sha256sum/.test(home) && home.includes('href="/releases"'), "how to check a file's SHA-256, against where the releases publish it");
   check(!/virustotal\.com/i.test(home) && /A few engines can flag a new program just for being unsigned/.test(home), "VirusTotal: no scan claimed on the page, the lookup on /releases, its limits said");

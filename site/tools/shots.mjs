@@ -122,7 +122,7 @@ const BOXES = () => {
       if (q.width < 3 || q.height < 3) continue;
       const x = q.left + scrollX, y = q.top + scrollY;
       if (x + q.width < 0 || y < 0) continue;
-      boxes.push({ x, y, w: q.width, h: q.height, r: col[0], g: col[1], b: col[2], a: col[3] * op, large, text: n.textContent.trim().slice(0, 40), where: el.tagName.toLowerCase() + (el.className && typeof el.className === "string" ? "." + el.className.split(" ")[0] : "") });
+      boxes.push({ x, y, w: q.width, h: q.height, r: col[0], g: col[1], b: col[2], a: col[3] * op, large, hero: !!el.closest(".hero"), text: n.textContent.trim().slice(0, 40), where: el.tagName.toLowerCase() + (el.className && typeof el.className === "string" ? "." + el.className.split(" ")[0] : "") });
     }
   }
   return boxes;
@@ -130,6 +130,98 @@ const BOXES = () => {
 
 const HIDE = `*, *::before, *::after { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; text-decoration-color: transparent !important; caret-color: transparent !important; }`;
 const CALM = `*, *::before, *::after { transition: none !important; animation-play-state: paused !important; }`;
+
+// Pictures that show nothing: a box whose pixels barely vary (a blank, a black frame)
+// is one. `boxes` are every picture and clip that should be seen.
+const BLANK = async ({ shot, boxes }) => {
+  const img = new Image();
+  img.src = shot;
+  await img.decode();
+  const c = document.createElement("canvas");
+  c.width = img.width;
+  c.height = img.height;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(img, 0, 0);
+  return boxes.map((b) => {
+    const x = Math.max(0, Math.floor(b.x)), y = Math.max(0, Math.floor(b.y));
+    const w = Math.min(c.width - x, Math.ceil(b.w)), h = Math.min(c.height - y, Math.ceil(b.h));
+    const d = g.getImageData(x, y, w, h).data;
+    let n = 0, sum = 0, sq = 0;
+    for (let k = 0; k < d.length; k += 16) {
+      const v = 0.2126 * d[k] + 0.7152 * d[k + 1] + 0.0722 * d[k + 2];
+      n++; sum += v; sq += v * v;
+    }
+    const sd = Math.sqrt(Math.max(0, sq / n - (sum / n) ** 2));
+    return { ...b, sd };
+  });
+};
+// Every picture and clip on the page that is shown, and where.
+const MEDIA = () =>
+  [...document.querySelectorAll(".clip, .crop, .mini-shot img, .city img, .art img")]
+    .filter((e) => e.checkVisibility({ visibilityProperty: true }))
+    .map((e) => { const r = e.getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height, what: e.className || e.tagName.toLowerCase(), clip: e.closest("[data-clip]")?.dataset.clip || "" }; })
+    .filter((b) => b.w > 20 && b.h > 20);
+// Everything in: each picture loaded and, where a clip plays, its film on a frame of its
+// own (a clip shows its film once it plays; until then its still).
+const SETTLE = async () => {
+  const until = Date.now() + 20000;
+  const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  for (;;) {
+    const clips = [...document.querySelectorAll(".clip")].filter((c) => c.checkVisibility());
+    const pending = clips.filter((c) => {
+      const img = c.querySelector("img"), v = c.querySelector("video");
+      if (img && !(img.complete && img.naturalWidth > 0)) return true;
+      if (!v || still || !window.__js) return false;
+      return !(c.classList.contains("live") && v.readyState >= 2 && v.currentTime > 0.2);
+    });
+    const imgs = [...document.images].filter((i) => i.checkVisibility() && !i.complete);
+    if ((!pending.length && !imgs.length) || Date.now() > until) {
+      // (Loaded isn't drawn: each picture decoded before the shot.)
+      await Promise.all([...document.images].filter((i) => i.checkVisibility()).map((i) => i.decode().catch(() => {})));
+      return pending.map((c) => c.dataset.clip || c.className);
+    }
+    await wait(150);
+  }
+};
+// The face the browser really drew an element's words in (not the one asked for).
+async function faceOf(page, selector) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("DOM.enable");
+  await cdp.send("CSS.enable");
+  const { root } = await cdp.send("DOM.getDocument", { depth: -1 });
+  const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+  const { fonts } = nodeId ? await cdp.send("CSS.getPlatformFontsForNode", { nodeId }) : { fonts: [] };
+  await cdp.detach();
+  return fonts.map((f) => f.familyName).join(", ") || "none";
+}
+// Pixels that differ between two shots of one layout, inside each box: where the hero's
+// wall lights what sits behind a word.
+const DIFF = async ({ a, b, boxes }) => {
+  const load = async (src) => {
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    const c = document.createElement("canvas");
+    c.width = img.width;
+    c.height = img.height;
+    const g = c.getContext("2d", { willReadFrequently: true });
+    g.drawImage(img, 0, 0);
+    return g;
+  };
+  const [ga, gb] = [await load(a), await load(b)];
+  return boxes.map((x) => {
+    const da = ga.getImageData(Math.floor(x.x), Math.floor(x.y), Math.ceil(x.w), Math.ceil(x.h)).data;
+    const db = gb.getImageData(Math.floor(x.x), Math.floor(x.y), Math.ceil(x.w), Math.ceil(x.h)).data;
+    let lit = 0, n = 0;
+    for (let k = 0; k < da.length; k += 4) {
+      n++;
+      if (Math.max(Math.abs(da[k] - db[k]), Math.abs(da[k + 1] - db[k + 1]), Math.abs(da[k + 2] - db[k + 2])) > 10) lit++;
+    }
+    return { ...x, lit: lit / n };
+  });
+};
+const png = (buf) => `data:image/png;base64,${buf.toString("base64")}`;
 
 // Styles laid on a page without breaking its policy (no inline <style>: a constructed
 // sheet, which CSP leaves alone), so its own refusals still show.
@@ -149,6 +241,7 @@ async function look(path, theme, [w, h], { motion = true } = {}) {
     return route.abort();
   });
   if (theme) await ctx.addInitScript((t) => localStorage.setItem("noobify-theme", t), theme);
+  await ctx.addInitScript(() => (window.__js = true));
   const page = await ctx.newPage();
   const errors = [];
   // (Two the pages mean: the 404 page's own status, and a song or party page opening
@@ -187,23 +280,45 @@ for (const theme of themes) {
       if (SITE.includes(path)) check(wore === theme, `${tag}: wears ${theme}`);
       // The first screen, full size, for the sheet; the whole page too.
       const file = `${name(path)}-${theme}-${size[0]}.png`;
+      // The site's words in Selawik, the face it ships, not a system stand-in.
+      if (SITE.includes(path)) {
+        const face = await faceOf(page, path === "/" ? "h1 > span" : "h1");
+        check(/^Selawik$/.test(face), `${tag}: the headline is drawn in Selawik (${face})`);
+      }
       await page.screenshot({ path: join(OUT, file) });
       shots.push({ file, path, theme, size });
-      if (size[0] !== 768) await page.screenshot({ path: join(OUT, `full-${file}`), fullPage: true });
-      // Contrast, as drawn: in a window as tall as the page, so the shot and the boxes
-      // are of the same layout (a full-page shot otherwise grows the window under it).
+      // The whole page, in a window as tall as it (so the shot and every box below are
+      // of one layout: a full-page shot would grow the window under it), once every
+      // picture is in and every clip that plays is on a frame of its own.
       for (let i = 0; i < 3; i++) {
         const tall = await page.evaluate(() => document.documentElement.scrollHeight);
         await page.setViewportSize({ width: size[0], height: Math.min(tall, 30000) });
         await page.waitForTimeout(150);
       }
+      const late = await page.evaluate(SETTLE);
+      await page.waitForTimeout(200);
+      const whole = await page.screenshot();
+      if (size[0] !== 768) writeFileSync(join(OUT, `full-${file}`), whole);
+      const media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
+      const blank = media.filter((m) => m.sd < 4);
+      check(late.length === 0 && blank.length === 0, `${tag}: all ${media.length} pictures and clips show something${late.length ? "; still loading: " + late.join(", ") : ""}${blank.length ? "; blank: " + blank.map((m) => `${m.clip || m.what} (${m.sd.toFixed(1)})`).join(", ") : ""}`);
       const boxes = await page.evaluate(BOXES);
       await lay(page, HIDE);
       await page.waitForTimeout(60);
       // (The window itself, not a full-page shot: that would resize it once more, and a
       // page that grows with its window, as the 404 page's centring does, would move.)
-      const bare = (await page.screenshot()).toString("base64");
-      const measured = await ruler.evaluate(MEASURE, { shot: `data:image/png;base64,${bare}`, boxes });
+      const bareShot = await page.screenshot();
+      const measured = await ruler.evaluate(MEASURE, { shot: png(bareShot), boxes });
+      // The hero's words off its wall: with the wall taken away nothing behind a word
+      // changes (so no word sits on a lit column).
+      if (path === "/") {
+        const words = boxes.filter((b) => b.hero);
+        await lay(page, ".stage, .stage-still { visibility: hidden !important; }");
+        await page.waitForTimeout(60);
+        const off = await ruler.evaluate(DIFF, { a: png(bareShot), b: png(await page.screenshot()), boxes: words });
+        const on = off.filter((m) => m.lit > 0.005);
+        check(words.length > 5 && on.length === 0, `${tag}: no word of the hero's (${words.length}) sits on its wall${on.length ? "; on it: " + on.map((m) => `"${m.text}" ${(m.lit * 100).toFixed(1)}%`).join("; ") : ""}`);
+      }
       const low = measured.filter((m) => m.ratio < (m.large ? 3 : 4.5));
       check(measured.length > 5 && low.length === 0, `${tag}: all ${measured.length} runs of text read at 4.5:1 (3:1 large) or more as drawn${low.length ? "; under: " + low.slice(0, 6).map((m) => `${m.ratio.toFixed(2)} "${m.text}" ${m.where}`).join("; ") : ""}`);
       report.push({ tag, worst: Math.min(...measured.map((m) => m.ratio)), n: measured.length, low: low.map((m) => ({ ratio: +m.ratio.toFixed(2), text: m.text, where: m.where })) });
@@ -239,6 +354,53 @@ for (const theme of themes) {
   const s = await page.evaluate(() => ({ bg: getComputedStyle(document.body).backgroundColor, still: getComputedStyle(document.querySelector(".stage-still")).display, menu: getComputedStyle(document.querySelector(".theme-menu")).display, h1: document.querySelector("h1").getBoundingClientRect().height }));
   check(s.bg === "rgb(0, 0, 0)" && s.still !== "none" && s.menu === "none" && s.h1 > 40, `without JavaScript: Midnight, the still wall, no theme menu (${JSON.stringify(s)})`);
   await page.screenshot({ path: join(OUT, "home-no-js-1440.png") });
+  await ctx.close();
+}
+// A first visit, nothing cached, the fonts never seen: the headline comes up in
+// Selawik, and nothing jumps when it does (a late font swaps in over a stand-in sized to
+// it). Also over a slow connection, where the font is likeliest late.
+for (const slow of [false, true]) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  await ctx.addInitScript(() => {
+    window.__shift = 0;
+    new PerformanceObserver((l) => {
+      for (const e of l.getEntries()) if (!e.hadRecentInput) window.__shift += e.value;
+    }).observe({ type: "layout-shift", buffered: true });
+  });
+  const page = await ctx.newPage();
+  if (slow) {
+    const cdp = await ctx.newCDPSession(page);
+    await cdp.send("Network.enable");
+    await cdp.send("Network.emulateNetworkConditions", { offline: false, latency: 300, downloadThroughput: (1.6 * 1024 * 1024) / 8, uploadThroughput: (750 * 1024) / 8 });
+  }
+  await page.goto(ORIGIN + "/", { waitUntil: "load", timeout: 120000 });
+  const f = await page.evaluate(async () => {
+    await document.fonts.ready;
+    return { regular: document.fonts.check('400 16px "Selawik"'), semibold: document.fonts.check('600 16px "Selawik"'), mono: document.fonts.check('500 13px "JetBrains Mono"'), shift: window.__shift, preloaded: [...document.querySelectorAll('link[rel="preload"][as="font"]')].length };
+  });
+  const face = await faceOf(page, "h1 > span");
+  const kicker = await faceOf(page, ".kicker span");
+  check(f.regular && f.semibold && f.mono && face === "Selawik" && kicker === "JetBrains Mono" && f.preloaded === 3 && f.shift < 0.05, `a cold first visit${slow ? " on a slow connection" : ""} draws the headline in Selawik and the kicker in JetBrains Mono, without a jump (${JSON.stringify({ ...f, shift: +f.shift.toFixed(4), face, kicker })})`);
+  if (!slow) await page.screenshot({ path: join(OUT, "home-cold-1440.png") });
+  await ctx.close();
+}
+// Without script, and with less motion: every picture still shows (the stills), none blank.
+for (const mode of ["no script", "less motion"]) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, javaScriptEnabled: mode !== "no script", reducedMotion: mode === "less motion" ? "reduce" : "no-preference" });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  for (let i = 0; i < 3; i++) {
+    const tall = await page.evaluate(() => document.documentElement.scrollHeight);
+    await page.setViewportSize({ width: 1440, height: tall });
+    await page.waitForTimeout(400);
+  }
+  await page.waitForLoadState("networkidle");
+  const late = await page.evaluate(SETTLE);
+  const whole = await page.screenshot();
+  const media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
+  const blank = media.filter((m) => m.sd < 4);
+  check(media.length > 10 && late.length === 0 && blank.length === 0, `${mode}: all ${media.length} pictures show a still${blank.length ? "; blank: " + blank.map((m) => m.clip || m.what).join(", ") : ""}${late.length ? "; not in: " + late.join(", ") : ""}`);
+  writeFileSync(join(OUT, `full-home-${mode.replace(" ", "-")}-1440.png`), whole);
   await ctx.close();
 }
 // No flash: a theme picked before is on <html> before the first paint (set by the
@@ -295,7 +457,7 @@ for (const theme of themes) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await ctx.newPage();
   await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
-  const ids = await page.evaluate(() => ["top", "features", "memory", "compare", "themes", "privacy", "faq", "download", "platforms", "verify"].filter((id) => !document.getElementById(id)));
+  const ids = await page.evaluate(() => ["top", "cover-h", "features", "memory", "native", "for", "compare", "themes", "privacy", "faq", "download", "platforms", "verify"].filter((id) => !document.getElementById(id)));
   check(ids.length === 0, `the home page's anchors old and new are all there${ids.length ? ": missing " + ids : ""}`);
   const hrefs = await page.evaluate(() => [...new Set([...document.querySelectorAll("a[href^='/'], a[href^='#']")].map((a) => a.getAttribute("href")))]);
   for (const href of hrefs) {

@@ -28,6 +28,9 @@
 <meta name="twitter:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
 <meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
 <meta name="twitter:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
+<link rel="preload" href="/fonts/selawik.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik-semibold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/css/tokens.css">
 <link rel="stylesheet" href="/css/noobify.css">
 <link rel="stylesheet" href="/css/clips.css">
@@ -156,7 +159,7 @@
 
 <!-- The hero: the theme's ground, with the app's Stage visualiser standing in it (a
      still without script; played by /js/noobify.js), and Skyline's city when it's worn. -->
-<section class="hero" id="top" aria-labelledby="hero-h">
+<section class="hero" id="top" aria-labelledby="cover-h">
   <div class="ground" aria-hidden="true">
     <picture class="city">
       <source type="image/avif" srcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" sizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
@@ -172,7 +175,7 @@
   <div class="hero-shade" aria-hidden="true"></div>
   <div class="wrap hero-copy">
     <p class="kicker"><i aria-hidden="true"></i><span><b>noobify 0.5.5</b> · free &amp; open source desktop music player</span></p>
-    <h1 id="hero-h">All your music. One fast, <em>native</em> player.</h1>
+    <h1 id="cover-h"><span>All your music.</span> <span>One fast, <em>native</em> player.</span></h1>
     <p class="lede">Play your own files alongside Spotify, YouTube and SoundCloud in one library on your disk. Synced lyrics, official music videos and free Discord listening parties, in a native app with no ads and no account.</p>
     <div class="cta">
       <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
@@ -187,7 +190,7 @@
       <li>No ads</li>
       <li>~51 MB RAM idle</li>
     </ul>
-    <p class="plat"><b>Windows 10 &amp; 11</b> · macOS Apple Silicon <span>(preview)</span> · Linux x86_64 · iPhone app in development</p>
+    <p class="plat"><b>Windows 10 &amp; 11</b> · macOS Apple Silicon <span>(preview)</span> · Linux x86_64 · <span class="nw">iPhone app in development</span></p>
     <p class="ground-credit">Skyline's city is by <a href="https://catzz.work">catzz.work</a></p>
   </div>
 </section>
@@ -195,17 +198,43 @@
 <!-- The app itself, pulled up over the hero's floor. -->
 <section class="plate" aria-label="noobify playing a song">
   <div class="wrap">
-    <figure class="plate-fig">
+    <!-- The app in the theme the page wears, where it has been captured: Midnight's
+         Home, Ember's Now Playing, Skyline filmed. Any other theme shows Midnight's,
+         and says so (see /js/noobify.js). -->
+    <figure class="plate-fig" data-theme-shot data-fallback="midnight">
+      <div class="plate-shot" data-shot="midnight">
+        <div class="clip clip-still">
+          <picture>
+            <source type="image/avif" srcset="/img/theme-midnight-640.avif 640w, /img/theme-midnight-1024.avif 1024w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/theme-midnight-640.webp 640w, /img/theme-midnight-1024.webp 1024w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <img src="/img/theme-midnight-1024.png" width="1600" height="1000" decoding="async" fetchpriority="high" alt="noobify's Home in the Midnight theme: your library down the left, Recently played and New from artists you love in the middle, the queue on the right.">
+          </picture>
+        </div>
+        <p class="cap">noobify's Home, in Midnight: the theme this page wears.</p>
+      </div>
+      <div class="plate-shot" data-shot="ember" hidden>
+        <div class="clip clip-still">
+          <picture>
+            <source type="image/avif" srcset="/img/hero-ember-640.avif 640w, /img/hero-ember-1024.avif 1024w, /img/hero-ember-1600.avif 1600w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/hero-ember-640.webp 640w, /img/hero-ember-1024.webp 1024w, /img/hero-ember-1600.webp 1600w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <img src="/img/hero-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Now Playing in the Ember theme: the official music video beside its synced lyrics, the visualizer under them and the queue on the right.">
+          </picture>
+        </div>
+        <p class="cap">Now Playing, in Ember: the video beside its lyrics, the visualizer under them.</p>
+      </div>
+      <div class="plate-shot" data-shot="skyline" hidden>
       <div class="clip clip-hero" data-clip="hero" data-tone="dark">
         <picture>
           <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/hero-dark-m.avif?v=8">
           <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/hero-dark-m.webp?v=8">
           <source type="image/avif" srcset="/img/clips/hero-dark.avif?v=8">
-          <img src="/img/clips/hero-dark.webp?v=8" width="1600" height="1000" decoding="async" alt="noobify's Now Playing page in the Skyline theme: The Less I Know The Better by Tame Impala, its cover beside its lyrics, the line being sung lit in amber, the Aurora visualizer under them and the listening party's queue on the right, as noodle asks to listen along. Filmed, the lyrics' timing opens under Sync, then the playlist on repeat with the visualizer carrying on behind it and a link to share it, then the party's panel with everyone in it, and Now Playing again.">
+          <img src="/img/clips/hero-dark.webp?v=8" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Now Playing page in the Skyline theme: The Less I Know The Better by Tame Impala, its cover beside its lyrics, the line being sung lit in amber, the Aurora visualizer under them and the listening party's queue on the right, as noodle asks to listen along. Filmed, the lyrics' timing opens under Sync, then the playlist on repeat with the visualizer carrying on behind it and a link to share it, then the party's panel with everyone in it, and Now Playing again.">
         </picture>
         <video muted loop playsinline autoplay preload="none" aria-hidden="true" tabindex="-1"></video>
       </div>
-      <figcaption>Now Playing, in the Skyline theme: the lyrics in time beside the cover, the visualizer under them.</figcaption>
+        <p class="cap">Now Playing, in Skyline: the lyrics in time beside the cover, the visualizer under them.</p>
+      </div>
+      <p class="cap" data-shot-note hidden></p>
     </figure>
     <p class="sources"><span class="sources-k">Plays from</span><span>Your files</span><span>Spotify</span><span>YouTube</span><span>SoundCloud</span></p>
   </div>
@@ -218,11 +247,6 @@
       <h2 id="memory-h">Under 100 MB, every day.</h2>
       <p>Measured in Windows Task Manager (private working set): about 51 MB with nothing playing (under 8% of Spotify sitting idle on its homepage) and under 100 MB while it plays music. A music video takes decode and frame memory only while you're watching it, and gives it back when you stop. Pages still open on the next frame (~14 ms).</p>
     </header>
-    <div class="bench-kpis">
-      <div class="kpi"><p class="kpi-k">Everyday in Task Manager</p><p class="kpi-v">&lt;100<small>MB</small></p><p class="kpi-c">1 process · ~51–95 MB idle or playing music</p></div>
-      <div class="kpi"><p class="kpi-k">Watching a 1080p video</p><p class="kpi-v">&lt; half</p><p class="kpi-c">~280–300 MB only while you watch, vs. Spotify's 656 MB idle · back to ~61 MB on stop</p></div>
-      <div class="kpi"><p class="kpi-k">Page &amp; library loads</p><p class="kpi-v">~14<small>ms</small></p><p class="kpi-c">next-frame UI · 2,400-song library in ~30 ms</p></div>
-    </div>
     <div class="chart">
       <h3 class="chart-h" id="memory-chart-h">Task Manager, private working set</h3>
       <ul class="bench-rows" aria-labelledby="memory-chart-h">
@@ -234,7 +258,15 @@
           <li class="bench-row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no w-spotify"></span></span><span class="row-v">656 MB</span></li>
       </ul>
       <div class="axis" aria-hidden="true"><span></span><span><span>0</span><span>328 MB (half of Spotify idle)</span><span>656 MB</span></span><span></span></div>
-      <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. After five 1080p music videos in a row, noobify settles back to about 61 MB.</p>
+      <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. After five 1080p music videos in a row, noobify settles back to about 61 MB. Settings shows the memory noobify is using, the same figure Task Manager gives.</p>
+    </div>
+    <div class="native" id="native">
+      <h3 class="spec-h">A real app, not a browser tab</h3>
+      <dl class="spec-list">
+        <div><dt>Spotify's desktop app</dt><dd>A web page running on its own copy of Chromium, the engine inside Chrome.</dd></div>
+        <div><dt>YouTube Music</dt><dd>No native Windows app. Even "installed", it's the website running in your browser.</dd></div>
+        <div><dt>noobify</dt><dd>One program, written in Rust, that draws its own window. No browser engine comes with it, so your RAM stays with your game, and pages are drawn whole the moment you click.</dd></div>
+      </dl>
     </div>
   </div>
 </section>
@@ -248,6 +280,8 @@
 
     <div class="bento">
 
+      <!-- The speed clips. Each number is measured in the filmed run itself, from
+           the click to the frame that shows the result (or to the first sound). -->
       <div class="row r-pair r-media">
         <article class="tile t-lib reveal">
           <div class="tile-copy">
@@ -265,6 +299,25 @@
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>
         </article>
+        <article class="tile t-speed reveal">
+          <div class="tile-copy">
+            <p class="tag">Speed</p>
+            <h3>Faster than you can blink.</h3>
+            <p>Pages open on the next frame (~14 ms). A 2,400-song library opens in ~30 ms. Local and saved songs start playing in ~60 ms. No spinners, no grey skeletons — just instant playback.</p>
+          </div>
+          <div class="clip clip-speed" data-clip="speed">
+            <picture>
+              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/speed-dark-m.avif?v=8">
+              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/speed-dark-m.webp?v=8">
+              <source type="image/avif" srcset="/img/clips/speed-dark.avif?v=8">
+              <img src="/img/clips/speed-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="A long-time listener's library: Liked Songs, all 2,415, opening in about 30 ms, a playlist in about 14, a song saved for offline playing about 60 ms after the double-click and an MP3 from the drive about 60 ms after, then Home, Now Playing and Settings in 12 to 16 ms each, every time shown as it happens.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+      </div>
+
+      <div class="row r-trio r-media">
         <article class="tile t-lyrics reveal">
           <div class="tile-copy">
             <p class="tag">Lyrics &amp; video</p>
@@ -281,14 +334,12 @@
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>
         </article>
-      </div>
-
-      <div class="row r-one">
-        <article class="tile t-party reveal">
+        <article class="tile t-party reveal" id="for">
           <div class="tile-copy">
             <p class="tag">Listening parties</p>
             <h3>Press play together.</h3>
             <p>Send a link and listen in sync with up to 10 friends. One shared queue, live reactions, and a chaptered recap card when the night ends. Friends need only noobify: no noobify account required.</p>
+            <p>With Discord open, your profile shows the song, its cover and how far in you are, and a party gives your status a button to join it. One switch in Settings turns it off.</p>
           </div>
           <div class="clip clip-party" data-clip="party">
             <picture>
@@ -296,25 +347,6 @@
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/party-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/party-dark.avif?v=8">
               <img src="/img/clips/party-dark.webp?v=8" width="856" height="780" loading="lazy" decoding="async" alt="The listening party panel: rae hosting jas, Wren and M1LO, tobiii playing from SoundCloud, noodle, in last, still getting the song ready, their reactions floating up beside them. Then jas's listening this month: 31 hours, 605 songs, a 26-day streak, Tyler, The Creator at the top.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <div class="row r-pair r-media">
-        <article class="tile t-dig reveal">
-          <div class="tile-copy">
-            <p class="tag">Crates</p>
-            <h3>Music you'd never have found.</h3>
-            <p>More than 150 crates with real covers, each one scene from one place and time — from 1970s Nigerian afrobeat to Seoul's hip-hop today. Dig endlessly or browse by sound, place and era, with the less-played songs first.</p>
-          </div>
-          <div class="clip clip-dig" data-clip="dig">
-            <picture>
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/dig-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/dig-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/dig-dark.avif?v=8">
-              <img src="/img/clips/dig-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="Crates, playing: its filters by mode, sound, place, time and depth, Jazz and the 1970s picked; then its crates by sound, scrolled from Funk & soul through Jazz to Hip-hop, each crate with where and when its music is from.">
             </picture>
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>
@@ -331,6 +363,61 @@
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/search-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/search-dark.avif?v=8">
               <img src="/img/clips/search-dark.webp?v=8" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis scott into noobify's search: his artist card at the top, then his songs in one list, each marked with where it plays from, Spotify, YouTube or SoundCloud, with a chip for each source that keeps the list to it.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+      </div>
+
+      <!-- The music video clip, in Theater mode: two runs on a home connection (dark,
+           then light an hour later), the song never played before in that profile. Each
+           caption is its own run's number, from the double-click to the first frame of
+           the video on screen; the wait before it plays at 4x, marked so. -->
+      <div class="row r-trio r-media">
+        <article class="tile t-dig reveal">
+          <div class="tile-copy">
+            <p class="tag">Crates</p>
+            <h3>Music you'd never have found.</h3>
+            <p>More than 150 crates with real covers, each one scene from one place and time — from 1970s Nigerian afrobeat to Seoul's hip-hop today. Dig endlessly or browse by sound, place and era, with the less-played songs first.</p>
+          </div>
+          <div class="clip clip-dig" data-clip="dig">
+            <picture>
+              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/dig-dark-m.avif?v=8">
+              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/dig-dark-m.webp?v=8">
+              <source type="image/avif" srcset="/img/clips/dig-dark.avif?v=8">
+              <img src="/img/clips/dig-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="Crates, playing: its filters by mode, sound, place, time and depth, Jazz and the 1970s picked; then its crates by sound, scrolled from Funk & soul through Jazz to Hip-hop, each crate with where and when its music is from.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+        <article class="tile t-radio reveal">
+          <div class="tile-copy">
+            <p class="tag">Song radio</p>
+            <h3>It never runs out.</h3>
+            <p>Start a radio from any song, artist, album or playlist, your Liked Songs or a crate. More songs like it keep coming as you listen. When you like where it went, save the whole list as a playlist in one go.</p>
+          </div>
+          <div class="clip clip-radio" data-clip="radio">
+            <picture>
+              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/radio-dark-m.avif?v=8">
+              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/radio-dark-m.webp?v=8">
+              <source type="image/avif" srcset="/img/clips/radio-dark.avif?v=8">
+              <img src="/img/clips/radio-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="The playlist on repeat, playing: a song radio opened from Redbone's menu and played, the queue beside it filling with the radio's songs, its list scrolled through, then back to the playlist.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+        <article class="tile t-video reveal">
+          <div class="tile-copy">
+            <p class="tag">Music videos</p>
+            <h3>The video finds you.</h3>
+            <p>Play a song and noobify automatically finds its official music video and locks it to the studio track — lyrics on the side, Theater mode one click away. Switch Theater off and the visualizer comes right back underneath.</p>
+          </div>
+          <div class="clip clip-video" data-clip="video">
+            <picture>
+              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/video-dark-m.avif?v=8">
+              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/video-dark-m.webp?v=8">
+              <source type="image/avif" srcset="/img/clips/video-dark.avif?v=8">
+              <img src="/img/clips/video-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="Feel Good Inc. by Gorillaz double-clicked in Liked Songs, never played before: Now Playing opens with its synced lyrics, and 10 to 12 seconds later its official music video, found on YouTube and lined up with the song, fills Theater mode beside the lyrics; with Theater switched off the video sits beside the lyrics over the visualizer.">
             </picture>
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>
@@ -370,44 +457,7 @@
         </article>
       </div>
 
-      <div class="row r-one">
-        <article class="tile t-radio reveal">
-          <div class="tile-copy">
-            <p class="tag">Song radio</p>
-            <h3>It never runs out.</h3>
-            <p>Start a radio from any song, artist, album or playlist, your Liked Songs or a crate. More songs like it keep coming as you listen. When you like where it went, save the whole list as a playlist in one go.</p>
-          </div>
-          <div class="clip clip-radio" data-clip="radio">
-            <picture>
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/radio-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/radio-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/radio-dark.avif?v=8">
-              <img src="/img/clips/radio-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="The playlist on repeat, playing: a song radio opened from Redbone's menu and played, the queue beside it filling with the radio's songs, its list scrolled through, then back to the playlist.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <!-- The speed clips. Each number is measured in the filmed run itself, from
-           the click to the frame that shows the result (or to the first sound). -->
-      <div class="row r-pair r-media">
-        <article class="tile t-speed reveal">
-          <div class="tile-copy">
-            <p class="tag">Speed</p>
-            <h3>Faster than you can blink.</h3>
-            <p>Pages open on the next frame (~14 ms). A 2,400-song library opens in ~30 ms. All of it at about 51 MB idle, under 8% of the ~656 MB Spotify Desktop uses sitting on its homepage; even decoding a 1080p music video (~280–300 MB), noobify uses less than half of that. Local and saved songs start playing in ~60 ms. No spinners, no grey skeletons — just instant playback.</p>
-          </div>
-          <div class="clip clip-speed" data-clip="speed">
-            <picture>
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/speed-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/speed-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/speed-dark.avif?v=8">
-              <img src="/img/clips/speed-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="A long-time listener's library: Liked Songs, all 2,415, opening in about 30 ms, a playlist in about 14, a song saved for offline playing about 60 ms after the double-click and an MP3 from the drive about 60 ms after, then Home, Now Playing and Settings in 12 to 16 ms each, every time shown as it happens.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
+      <div class="row r-pair">
         <article class="tile t-speed-net reveal">
           <div class="tile-copy">
             <p class="tag">Online</p>
@@ -424,38 +474,11 @@
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>
         </article>
-      </div>
-
-      <!-- The music video clip, in Theater mode: two runs on a home connection (dark,
-           then light an hour later), the song never played before in that profile. Each
-           caption is its own run's number, from the double-click to the first frame of
-           the video on screen; the wait before it plays at 4x, marked so. -->
-      <div class="row r-one">
-        <article class="tile t-video reveal">
-          <div class="tile-copy">
-            <p class="tag">Music videos</p>
-            <h3>The video finds you.</h3>
-            <p>Play a song and noobify automatically finds its official music video and locks it to the studio track — lyrics on the side, Theater mode one click away. Switch Theater off and the visualizer comes right back underneath.</p>
-            <p>A 1080p video takes decode and frame memory only while you're watching it, around 280–300 MB. Stop the video and noobify gives it back, down under 100 MB again (about 61 MB after five videos in a row): no browser tab left open behind it, no video engine kept running.</p>
-          </div>
-          <div class="clip clip-video" data-clip="video">
-            <picture>
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/video-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/video-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/video-dark.avif?v=8">
-              <img src="/img/clips/video-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="Feel Good Inc. by Gorillaz double-clicked in Liked Songs, never played before: Now Playing opens with its synced lyrics, and 10 to 12 seconds later its official music video, found on YouTube and lined up with the song, fills Theater mode beside the lyrics; with Theater switched off the video sits beside the lyrics over the visualizer.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <div class="row r-pair">
         <article class="tile t-disk reveal">
           <div class="tile-copy">
             <p class="tag">Local first</p>
             <h3>On your disk, not ours.</h3>
-            <p>Your files play from where they are. Point noobify at your music folders and it keeps up with them as files come and go. Songs you've played from YouTube and SoundCloud are kept on your disk too, so replays start at once and work offline.</p>
+            <p>Your files play from where they are. Point noobify at your music folders and each becomes a playlist that keeps up as files come and go. Edit a title, artist or cover in noobify and the file itself is never changed; rename or move it and it stays in its playlists. Songs you've played from YouTube and SoundCloud are kept on your disk too, so replays start at once and work offline. Pick Use it offline and nothing is looked up or downloaded.</p>
           </div>
           <div class="files">
             <p><code>%APPDATA%\noobify\</code></p>
@@ -471,6 +494,9 @@
             </dl>
           </div>
         </article>
+      </div>
+
+      <div class="row r-trio">
         <article class="tile t-foryou reveal">
           <div class="tile-copy">
             <p class="tag">Discovery</p>
@@ -485,14 +511,11 @@
             <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
           </dl>
         </article>
-      </div>
-
-      <div class="row r-pair">
         <article class="tile t-mini reveal">
           <div class="tile-copy">
             <p class="tag">Mini player</p>
             <h3>Out of the way, on top.</h3>
-            <p>A small window that stays over the others. Media keys, Windows' media panel and the lock screen all work too.</p>
+            <p>A small window that stays over the others: pin it to a second monitor or a corner of the screen while you play. Media keys, Windows' media panel and the lock screen all work too.</p>
           </div>
           <picture class="mini-shot">
             <source type="image/avif" srcset="/img/mini-420.avif">
@@ -504,7 +527,7 @@
           <div class="tile-copy">
             <p class="tag">Keyboard first</p>
             <h3>Hands stay on the keys.</h3>
-            <p>Play, search and get around without the mouse. Play, skip and volume work from any other app too, on keys you can change.</p>
+            <p>Play, search and get around without the mouse. Play, skip and volume work from any other app too, in-game included, on Ctrl+Alt+F6 to F11 or keys you choose: no alt-tab, no overlay.</p>
           </div>
           <ul class="rows keys" aria-label="Some shortcuts">
             <li><span class="k"><kbd>Space</kbd></span><span>Play or pause</span></li>
@@ -541,100 +564,6 @@
     </div>
   </div>
 </section>
-
-<section class="sec sec-alt" id="native" aria-labelledby="native-h">
-  <div class="wrap">
-    <header class="sec-head reveal">
-      <h2 id="native-h">A real app, not a browser tab</h2>
-      <p>Most music players on a PC are web pages. noobify isn't one, and you can feel it.</p>
-    </header>
-    <div class="trio">
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">Native</p>
-          <h3>No browser inside.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Spotify's desktop app</dt><dd>It's a web page running on its own copy of Chromium, the engine inside Chrome.</dd></div>
-          <div><dt>YouTube Music</dt><dd>No native Windows app. Even "installed", it's the website running in your browser.</dd></div>
-          <div><dt>noobify</dt><dd>One program, written in Rust, that draws its own window. No browser engine comes with it.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">Light</p>
-          <h3>Your RAM is for your game.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Under 100 MB</dt><dd>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music.</dd></div>
-          <div><dt>Nothing to carry</dt><dd>Every Chromium-based player brings a whole browser engine into memory. noobify brings none.</dd></div>
-          <div><dt>One app, not three tabs</dt><dd>Your files, Spotify, YouTube and SoundCloud play in the same window. There's no tab to keep open for each.</dd></div>
-          <div><dt>Check it yourself</dt><dd>Settings shows the memory noobify is using, the same figure Task Manager gives. Check it any time.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">Fast</p>
-          <h3>Open instantly.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>No spinners</dt><dd>Pages are drawn whole the moment you click. There's nothing to watch load.</dd></div>
-          <div><dt>Your own music</dt><dd>Files and saved songs start the moment you press play.</dd></div>
-          <div><dt>Every time</dt><dd>It isn't a first-run trick. The speed clip measures each one as it happens.</dd></div>
-        </dl>
-      </article>
-    </div>
-  </div>
-</section>
-
-<section class="sec" id="for" aria-labelledby="for-h">
-  <div class="wrap">
-    <header class="sec-head reveal">
-      <h2 id="for-h">Made for how you listen</h2>
-      <p>One player, whether your music is a folder of FLACs, a Spotify library or a Discord call full of friends.</p>
-    </header>
-    <div class="trio">
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">On Discord</p>
-          <h3>Your friends can hear it too.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Your song on your profile</dt><dd>With Discord open, your profile shows what you're playing: the song, its cover and how far in you are. One switch in Settings turns it off.</dd></div>
-          <div><dt>Join, from Discord</dt><dd>Host a listening party and your status gets a button to join it. Friends ask to join from there, and you let them in.</dd></div>
-          <div><dt>Free for everyone in it</dt><dd>Up to 10 people, with one queue, reactions and a recap at the end. Friends need only noobify, no noobify account.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">For collectors</p>
-          <h3>Your files, treated properly.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Music folders</dt><dd>Point noobify at your folders. Each becomes a playlist and keeps up as files come and go.</dd></div>
-          <div><dt>Never touched</dt><dd>Files play from where they are. Edit a title, artist or cover in noobify and the file itself is never changed.</dd></div>
-          <div><dt>Moved isn't lost</dt><dd>Rename or move a file and noobify knows it's the same song. It stays in its playlists.</dd></div>
-          <div><dt>Fully offline</dt><dd>Pick Use it offline and nothing is looked up or downloaded.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">While you play</p>
-          <h3>Music that stays out of your game.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Light on your game</dt><dd>No browser engine running beside your game, so the RAM stays with it.</dd></div>
-          <div><dt>Hotkeys in-game</dt><dd>Play, skip and volume without leaving your game, on Ctrl+Alt+F6 to F11 or keys you choose. No alt-tab, no overlay.</dd></div>
-          <div><dt>Pinned mini player</dt><dd>Pin it to a second monitor or a corner of the screen, and it stays on top while you play.</dd></div>
-        </dl>
-      </article>
-    </div>
-  </div>
-</section>
-
-<div class="wrap">
-  <blockquote class="pull reveal"><p>A library in someone else's cloud can change overnight. One on your disk can't.</p></blockquote>
-</div>
 
 <section class="sec" id="platforms" aria-labelledby="platforms-h">
   <div class="wrap">
@@ -830,24 +759,7 @@
           <div><i class="rc-accent" aria-hidden="true"></i><span><dt>accent</dt><dd data-token="accent">#606ef5</dd></span></div>
           <div><i class="rc-accent-2" aria-hidden="true"></i><span><dt>accent 2</dt><dd data-token="accent-2">#7aa2ff</dd></span></div>
         </dl>
-        <figure class="theme-frame" data-theme-shot>
-        <picture data-shot="midnight">
-          <source type="image/avif" srcset="/img/theme-midnight-640.avif 640w, /img/theme-midnight-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/theme-midnight-640.webp 640w, /img/theme-midnight-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <img src="/img/theme-midnight-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Midnight theme.">
-        </picture>
-        <picture data-shot="ember" hidden>
-          <source type="image/avif" srcset="/img/theme-ember-640.avif 640w, /img/theme-ember-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/theme-ember-640.webp 640w, /img/theme-ember-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <img src="/img/theme-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Ember theme.">
-        </picture>
-        <picture data-shot="skyline" hidden>
-          <source type="image/avif" srcset="/img/theme-skyline-640.avif 640w, /img/theme-skyline-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/theme-skyline-640.webp 640w, /img/theme-skyline-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <img src="/img/theme-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Skyline theme.">
-        </picture>
-          <figcaption aria-live="polite"><span data-theme-about>Midnight: Pure black, deep blue.</span> The app, in it.</figcaption>
-        </figure>
+        <p class="theme-about" aria-live="polite"><span data-theme-about>Midnight: Pure black, deep blue.</span> The app at the top of the page wears it where it has been captured.</p>
       </div>
     </div>
   </div>
@@ -922,8 +834,6 @@
           <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over. noobify only reads your Spotify account and never changes anything in it.</p>
         </details>
-      </div>
-      <div class="tile faq-col reveal">
         <details>
           <summary>Is it safe to install?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>The installer comes straight from <a class="link" href="/download">noobify's own downloads</a>, its source is public, and you can check the file you got against the SHA-256 each release publishes. Every update is checked before it's installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>. <a class="link" href="#verify">What the warning means, and how to check the file</a>.</p>
@@ -932,6 +842,8 @@
           <summary>Does it run on a Mac or Linux?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>Windows 10 or 11 (64-bit) is the main build, and the one that updates itself. Native builds for Apple Silicon Macs (an unsigned preview) and for Linux x86_64 (glibc 2.39 or later) are published beside it on <a class="link" href="https://github.com/Xylloz/noobify-releases/releases/latest">GitHub</a>. The Clear theme needs Windows 11.</p>
         </details>
+      </div>
+      <div class="tile faq-col reveal">
         <details>
           <summary>Is there a phone app?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>Not yet. An iPhone app is in development, with no public build and no date yet. Until then noobify is for your computer.</p>
@@ -1014,12 +926,6 @@ sha256sum noobify-&lt;version&gt;-linux-x86_64.tar.gz</code>
           </ol>
         </div>
       </details>
-    </div>
-    <div class="worries">
-      <article class="worry reveal"><h3>No account</h3><p>There is no noobify account, and there never will be. Signing in to Spotify is optional, and noobify only reads it.</p></article>
-      <article class="worry reveal"><h3>No ads, no analytics</h3><p>Nothing reports what you play, in the app or on this site. The relay counts downloads and daily update checks as numbers; <a href="/privacy">the privacy page</a> says exactly how.</p></article>
-      <article class="worry reveal"><h3>Your library, on your disk</h3><p>Playlists, likes, stats and settings are plain files on your PC. The phone sync being built for the iPhone app is end-to-end encrypted.</p></article>
-      <article class="worry reveal"><h3>Free, and open</h3><p>No paid tier and no ads. The code is GPL-3.0, so it stays open: anyone can read it, build it and keep it going.</p></article>
     </div>
   </div>
 </section>

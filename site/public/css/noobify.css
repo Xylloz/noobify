@@ -11,19 +11,42 @@
    app's Stage visualiser, a wall of light in rows (src/scenes.rs), played by the
    page (see /js/noobify.js), standing still without script or motion. */
 
+/* The fonts are preloaded by each page's head, so on a first visit they're normally in
+   before the first paint. If one is late the text shows in "Selawik Fallback" (the
+   system's Arial or Liberation Sans, scaled to Selawik's width and line), so the swap
+   moves nothing: measured in Chromium, Selawik sets a line at 92.1% of Arial's width
+   (90.2% at 600) with ascent 0.89 and descent 0.22. */
 @font-face {
   font-family: "Selawik";
   src: local("Selawik"), url("/fonts/selawik.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
-  font-display: optional;
+  font-display: swap;
 }
 @font-face {
   font-family: "Selawik";
   src: local("Selawik Semibold"), url("/fonts/selawik-semibold.woff2") format("woff2");
   font-weight: 600 700;
   font-style: normal;
-  font-display: optional;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Selawik Fallback";
+  src: local("Arial"), local("Liberation Sans"), local("Helvetica");
+  font-weight: 400;
+  size-adjust: 92.1%;
+  ascent-override: 96.6%;
+  descent-override: 23.9%;
+  line-gap-override: 0%;
+}
+@font-face {
+  font-family: "Selawik Fallback";
+  src: local("Arial Bold"), local("Arial"), local("Liberation Sans Bold"), local("Liberation Sans"), local("Helvetica");
+  font-weight: 600 700;
+  size-adjust: 90.2%;
+  ascent-override: 98.7%;
+  descent-override: 24.4%;
+  line-gap-override: 0%;
 }
 @font-face {
   font-family: "JetBrains Mono";
@@ -186,7 +209,7 @@ b, strong { font-weight: 600; }
    moment), with script a <canvas> plays over it. */
 .hero {
   position: relative; isolation: isolate; overflow: hidden;
-  min-height: clamp(660px, 100svh, 980px);
+  min-height: clamp(640px, 90svh, 900px);
   display: flex; flex-direction: column; justify-content: center;
   padding: calc(var(--bar-h) + 56px) 0 190px;
 }
@@ -223,14 +246,16 @@ b, strong { font-weight: 600; }
 }
 :root[data-theme="skyline"] .hero-shade {
   background:
-    linear-gradient(0deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 90%, transparent) 30%, color-mix(in srgb, var(--bg) 78%, transparent) 100%);
+    linear-gradient(0deg, var(--bg) 0%, color-mix(in srgb, var(--bg) 90%, transparent) 30%, color-mix(in srgb, var(--bg) 84%, transparent) 100%);
 }
 @media (min-width: 900px) {
   .stage, .stage-still {
-    width: 56%; height: 78%;
-    -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 46%), linear-gradient(180deg, transparent 0%, #000 30%);
+    /* Right of the words, never under them: the wall starts past the text column's
+       right edge (the strip and platform line wrap inside 40rem) and fades in. */
+    width: 44%; height: 78%;
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 40%), linear-gradient(180deg, transparent 0%, #000 30%);
     -webkit-mask-composite: source-in;
-    mask-image: linear-gradient(90deg, transparent 0%, #000 46%), linear-gradient(180deg, transparent 0%, #000 30%);
+    mask-image: linear-gradient(90deg, transparent 0%, #000 40%), linear-gradient(180deg, transparent 0%, #000 30%);
     mask-composite: intersect;
   }
   :root[data-theme="skyline"] .hero-shade {
@@ -238,6 +263,11 @@ b, strong { font-weight: 600; }
       linear-gradient(90deg, color-mix(in srgb, var(--bg) 94%, transparent) 0%, color-mix(in srgb, var(--bg) 90%, transparent) 50%, color-mix(in srgb, var(--bg) 55%, transparent) 66%, transparent 86%),
       linear-gradient(0deg, var(--bg) 0%, transparent 32%);
   }
+}
+/* A tablet: the wall a band of its own under the words, not behind them. */
+@media (min-width: 600px) and (max-width: 899px) {
+  .hero { padding-bottom: 320px; }
+  .stage, .stage-still { height: 280px; }
 }
 :root[data-theme="skyline"] .stage, :root[data-theme="skyline"] .stage-still { opacity: 0.55; }
 
@@ -253,13 +283,14 @@ b, strong { font-weight: 600; }
   margin-top: 16px;
   font: 650 clamp(2.5rem, 6vw, 4.6rem)/1.03 var(--font-display);
   letter-spacing: -0.03em;
-  max-width: 15ch;
 }
+/* Two lines from a tablet up, broken after "music."; on a phone the second wraps too. */
+.hero h1 > span { display: block; }
 .hero h1 em { font-style: normal; color: var(--accent-ink); }
 .lede { margin-top: 20px; max-width: 35em; font-size: clamp(1.05rem, 1.4vw, 1.15rem); line-height: 1.6; color: var(--text); opacity: 0.92; }
 .cta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
 /* The trust strip: what to know before downloading, each a fact you can check. */
-.strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 24px; }
+.strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 24px; max-width: 40rem; }
 .strip li, .strip a {
   display: inline-flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 10px;
   border-radius: var(--r-chip); border: 1px solid var(--border-strong);
@@ -269,8 +300,9 @@ b, strong { font-weight: 600; }
 .strip li:has(> a) { padding: 0; border: 0; background: none; }
 .strip a:hover { border-color: var(--accent); }
 .strip svg { flex: none; }
-.plat { margin-top: 18px; font: 400 0.8125rem/1.6 var(--mono); color: var(--dim); }
+.plat { margin-top: 18px; max-width: 40rem; font: 400 0.8125rem/1.6 var(--mono); color: var(--dim); }
 .plat b { color: var(--text); font-weight: 500; }
+.plat .nw { white-space: nowrap; }
 .ground-credit { display: none; margin-top: 6px; font: 400 0.8125rem/1.6 var(--mono); color: var(--dim); }
 .ground-credit a { color: var(--text); }
 :root[data-theme="skyline"] .ground-credit { display: block; }
@@ -283,8 +315,10 @@ b, strong { font-weight: 600; }
   --clip-shadow: 0 40px 90px -30px rgba(0, 0, 0, 0.85), 0 0 0 1px var(--border-strong), 0 0 120px -40px var(--glow);
   border-width: 0;
 }
-figcaption { margin-top: 12px; font-size: 0.875rem; color: var(--dim); line-height: 1.5; }
-.plate-fig figcaption { max-width: var(--measure); }
+figcaption, .plate-fig .cap { margin-top: 12px; font-size: 0.875rem; color: var(--dim); line-height: 1.5; }
+.plate-fig .cap { max-width: var(--measure); }
+/* A still of the app, the same shape as the filmed one. */
+.clip-still { --ar: 1600 / 1000; }
 @media (min-width: 900px) { .plate { margin-top: -170px; } }
 
 /* Where songs come from: the app's chips. */
@@ -293,10 +327,10 @@ figcaption { margin-top: 12px; font-size: 0.875rem; color: var(--dim); line-heig
 .sources .sources-k { background: none; padding-inline: 0 6px; color: var(--dim); }
 
 /* Sections: one headline, one line under it, the same rhythm every time. */
-.sec { padding: 72px 0; }
+.sec { padding: 56px 0; }
 .sec-alt { background: var(--bg-alt); border-block: 1px solid var(--border); }
-@media (min-width: 1024px) { .sec { padding: 104px 0; } }
-.sec-head { max-width: 46rem; margin-bottom: 40px; }
+@media (min-width: 1024px) { .sec { padding: 64px 0; } }
+.sec-head { max-width: 46rem; margin-bottom: 24px; }
 .sec-head h2 { font: 600 clamp(1.75rem, 3vw, 2.25rem)/1.2 var(--font-display); letter-spacing: -0.015em; }
 .sec-head p { margin-top: 12px; max-width: var(--measure); font-size: 1.0625rem; color: var(--dim); }
 
@@ -364,46 +398,33 @@ kbd {
 @media (min-width: 720px) {
   /* Side by side: the row's two lines (words, then picture) shared by both tiles. */
   .r-pair { grid-template-columns: var(--cols, minmax(0, 1fr) minmax(0, 1fr)); grid-template-rows: auto auto; }
-  .r-pair > .tile { grid-row: span 2; grid-template-rows: subgrid; gap: 0; }
+  .r-pair > .tile, .r-trio > .tile { grid-row: span 2; grid-template-rows: subgrid; gap: 0; }
   .r-media > .tile > .clip, .r-media > .tile > .crop { align-self: start; }
   /* Widths in proportion to the pictures' shapes, so their heights match. */
-  .r-pair:has(.t-lib) { --cols: minmax(0, 1.778fr) minmax(0, 1.475fr); }
-  .r-pair:has(.t-dig) { --cols: minmax(0, 1.778fr) minmax(0, 1.007fr); }
   .r-pair:has(.t-viz) { --cols: minmax(0, 2.192fr) minmax(0, 2.093fr); }
-
-  /* A tile across the row: its words beside what it shows. */
-  .r-one > .tile { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); grid-template-rows: auto; }
-  .r-one > .tile > .tile-copy { align-self: center; padding: 32px; }
-  .r-one > .t-party > .clip { border-width: 0 0 0 1px; }
-}
-@media (min-width: 720px) and (max-width: 1079px) {
-  /* The party's and the radio's clips need the width: under their words. */
-  .r-one > .t-party, .r-one > .t-radio { grid-template-columns: minmax(0, 1fr); }
-  .r-one > .t-party > .tile-copy, .r-one > .t-radio > .tile-copy { align-self: start; padding: var(--pad) var(--pad) 20px; }
-  .r-one > .t-party > .clip { border-width: 1px 0 0; }
+  /* Three to a row: two across on a tablet, the third under them. */
+  .r-trio { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: auto auto auto auto; }
+  /* Online speed's clip beside the disk tile's listing: the clip sets the height. */
+  .r-pair:has(.t-speed-net) > .tile > .clip { align-self: start; }
 }
 @media (min-width: 1080px) {
-  .r-one > .t-party { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); }
-  .r-one > .tile > .tile-copy { padding: 40px; }
-  /* The radio: its words over its figures, the clip beside both. */
-  .r-one > .t-radio { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); }
-  .t-radio > .tile-copy { grid-area: 1 / 1; }
-  .t-radio > .clip { grid-area: 1 / 2; align-self: center; border-width: 0 0 0 1px; }
+  .r-trio { grid-template-columns: var(--cols, repeat(3, minmax(0, 1fr))); grid-template-rows: auto auto; }
+  /* Lyrics, party and search: widths in their pictures' proportions, heights alike. */
+  .r-trio:has(.t-party) { --cols: minmax(0, 1.475fr) minmax(0, 1.096fr) minmax(0, 1.007fr); }
 }
 
 /* The little things: a spec sheet, headed as Settings heads a section. */
-.spec { margin-top: 64px; }
+.spec { margin-top: 40px; }
+/* Memory's "a real app" lines, set as the spec sheet is. */
+.native { margin-top: 32px; }
 .spec-h { font: 700 0.75rem/1.2 var(--font); letter-spacing: 0.04em; text-transform: uppercase; color: var(--accent-ink); padding-bottom: 10px; border-bottom: 1px solid var(--border); }
 .spec-list { display: grid; grid-template-columns: 1fr; column-gap: 40px; }
 .spec-list div { display: grid; align-content: start; gap: 2px; padding: 14px 0; border-bottom: 1px solid var(--border); }
 .spec-list dt { font-weight: 600; font-size: 0.9375rem; }
 .spec-list dd { color: var(--dim); font-size: 0.875rem; }
 @media (min-width: 720px) { .spec-list { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (min-width: 1080px) { .spec-list { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 1080px) { .spec-list { grid-template-columns: repeat(3, minmax(0, 1fr)); } #features .spec-list { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
 
-/* One line between what it does and how it compares. */
-.pull { margin: 0 auto; max-width: 40rem; text-align: center; padding: 72px 0; }
-.pull p { font: 600 clamp(1.375rem, 2.6vw, 1.75rem)/1.35 var(--font-display); letter-spacing: -0.01em; text-wrap: balance; }
 
 /* Comparison: Settings' rows, one question to a line, with noobify's answers in a tile
    of their own down the middle, as a view sits in the app. Each answer is said in
@@ -411,7 +432,7 @@ kbd {
    cost_tag): green for yes, amber for a catch, red for no. On a phone the table keeps
    noobify and one other, picked with the app's chips. */
 .compare { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; line-height: 1.45; }
-.compare th, .compare td { padding: 16px 20px; text-align: left; vertical-align: top; font-weight: 400; }
+.compare th, .compare td { padding: 12px 18px; text-align: left; vertical-align: top; font-weight: 400; }
 .compare thead th { padding-top: 18px; padding-bottom: 14px; vertical-align: bottom; font-weight: 600; }
 .th-sub { display: block; margin-top: 2px; font-size: 0.8125rem; font-weight: 400; color: var(--dim); }
 .us-name { display: flex; align-items: center; gap: 8px; }
@@ -495,9 +516,9 @@ kbd {
 
 /* Themes: the seven this page can wear, as the app lists its rows; the one worn lit.
    Picking one repaints the whole page, as Ctrl+T does in the app. Beside them, the
-   theme's colours as src/theme.rs has them, and the app in it where there's a still. */
-.themes { display: grid; gap: 20px; }
-.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 168px), 1fr)); gap: 6px; }
+   theme's colours as src/theme.rs has them. (The app in it is the plate up top.) */
+.themes { display: grid; gap: 16px; }
+.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr)); gap: 6px; }
 .swatches button { grid-template-rows: auto auto; min-height: 56px; padding: 8px 12px; border-color: var(--border); background: var(--tile); }
 .swatches button .sw { grid-row: 1 / 3; }
 .swatches button[aria-pressed="true"] { border-color: var(--accent); background: var(--hover); }
@@ -508,22 +529,15 @@ kbd {
 .swatches { display: none; }
 .js .swatches { display: grid; }
 .readout {
-  display: grid; gap: 1px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  display: grid; gap: 1px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   background: var(--border); border: 1px solid var(--border); border-radius: var(--r-tile); overflow: hidden;
 }
 .readout div { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: var(--tile); }
 .readout i { flex: none; width: 18px; height: 18px; border-radius: var(--r-ctl); background: var(--c); box-shadow: inset 0 0 0 1px rgba(140, 140, 150, 0.45); }
 .readout dt { font: 500 0.75rem/1.2 var(--mono); color: var(--dim); }
 .readout dd { font: 600 0.875rem/1.3 var(--mono); color: var(--text); }
-.theme-frame img { width: 100%; border-radius: var(--r-tile); box-shadow: 0 0 0 1px var(--border); }
-.theme-frame figcaption { max-width: var(--measure); }
-.theme-side { display: grid; gap: 16px; align-content: start; }
-@media (min-width: 1080px) {
-  .themes { grid-template-columns: 248px minmax(0, 1fr); align-items: start; gap: 24px; }
-  .js .swatches { grid-template-columns: 1fr; gap: 2px; padding: 6px; background: var(--tile); border: 1px solid var(--border); border-radius: var(--r-tile); }
-  .swatches button { border-color: transparent; background: none; }
-  .swatches button[aria-pressed="true"] { background: var(--hover); border-color: transparent; box-shadow: inset 3px 0 0 var(--accent); }
-}
+.theme-side { display: grid; gap: 12px; align-content: start; }
+.theme-about { font-size: 0.875rem; color: var(--dim); }
 
 /* Where it runs: three tiles, what is out now and what is coming, said as plainly. */
 .state {
@@ -627,19 +641,13 @@ kbd {
 .steps h3 { font: 600 0.9875rem/1.35 var(--font); }
 .steps p { color: var(--dim); font-size: 0.875rem; }
 .steps p + p { margin-top: 6px; }
-.steps a, .verify-body a, .worry a { color: var(--accent-2-ink); }
+.steps a, .verify-body a { color: var(--accent-2-ink); }
 .cmd {
   display: block; margin-top: 8px; padding: 10px 12px; overflow-x: auto;
   border-radius: var(--r-ctl); border: 1px solid var(--border); background: var(--bg);
   font: 500 0.8125rem/1.5 var(--mono); color: var(--text); white-space: pre;
 }
 .cmd .c { color: var(--dim); }
-.worries { display: grid; gap: calc(var(--gap) * 2); margin-top: calc(var(--gap) * 2); }
-@media (min-width: 720px) { .worries { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (min-width: 1080px) { .worries { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-.worry { padding: 18px 20px 20px; border-radius: var(--r-tile); border: 1px solid var(--border); background: var(--tile); }
-.worry h3 { font: 600 1rem/1.35 var(--font-display); }
-.worry p { margin-top: 6px; color: var(--dim); font-size: 0.875rem; }
 
 /* A page of words (privacy) and the page that isn't there (404). */
 .page { padding: 56px 0 96px; }
@@ -721,7 +729,6 @@ kbd {
 @media (max-width: 599px) {
   .sec { padding: 56px 0; }
   .sec-head { margin-bottom: 28px; }
-  .pull { padding: 48px 0; }
 
   /* The bar and the buttons: noobify can't be installed on a phone, so the first
      offer is to send the page to a PC; the download stays, a step quieter. */
@@ -745,7 +752,7 @@ kbd {
   /* Features: one feature to a card, its film first and across the card's whole width
      (the clips are the desktop's frame, landscape), then its words, close under it. */
   .bento, .row { gap: 12px; }
-  .r-media > .tile > .clip, .r-one > .tile > .clip, .t-stats > .crop { order: -1; border-width: 0 0 1px; border-top: 0; border-bottom: 1px solid var(--border); }
+  .r-media > .tile > .clip, .t-stats > .crop { order: -1; border-width: 0 0 1px; border-top: 0; border-bottom: 1px solid var(--border); }
   .tile-copy { padding: 16px 16px 18px; }
   .tile h3 { font-size: 1.125rem; }
   .tile-copy > p { margin-top: 4px; }
