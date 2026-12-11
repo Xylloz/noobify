@@ -676,6 +676,7 @@ fn golden_stats(variant: &str) -> Draw {
         streak: Some(12),
         since: Some(today - 800),
         list: Some(pick("Late night drives", "", 2)),
+        ..Default::default()
     };
     let (name, card) = match variant {
         "empty" => ("Kay", Card::default()),

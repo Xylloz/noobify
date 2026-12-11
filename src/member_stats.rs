@@ -85,16 +85,21 @@ fn pick(name_of: &str, by: &str, art: Option<&str>) -> Pick {
     Pick { name: name(name_of), by: name(by), art: art_to_share(art) }
 }
 
-/// The card of the listens in `plays` (in the order they were played) over `span` (the
-/// last 30 days, today among them, or all of them), `today` being a local day as
-/// `stats::day_of` counts them: only what `shown` says of `ITEMS`, and the playlist
-/// showcased. (The streak and the first listen are the same in either.)
+/// The card of the listens in `plays` (in the order they were played) over `span` (this
+/// week, the last 30 days, this year, or all of them: see `Span::days`), `today` being
+/// a local day as `stats::day_of` counts them: only what `shown` says of `ITEMS`, and
+/// the playlist showcased. (The streak and the first listen are the same in each.)
 fn summary(plays: &[Play], today: i64, shown: impl Fn(&str) -> bool, showcase: Option<&Showcase>, span: Span) -> Card {
+    summary_with(plays, today, shown, showcase, span, &crate::stats::Lookups::kept())
+}
+
+/// `summary`, each listen's day told by `look` (a test's own zone), with what one's own
+/// card tells besides (`stats::rich`: never sent, see `Card::rich`).
+fn summary_with(plays: &[Play], today: i64, shown: impl Fn(&str) -> bool, showcase: Option<&Showcase>, span: Span, look: &crate::stats::Lookups) -> Card {
     let f = crate::discord_link::figures(plays, &[], today);
-    let picked: Vec<&Play> = match span {
-        Span::Month => plays.iter().filter(|p| (today - 29..=today).contains(&crate::stats::day_of(p.at))).collect(),
-        Span::AllTime => plays.iter().filter(|p| crate::stats::day_of(p.at) <= today).collect(),
-    };
+    let first = plays.iter().map(|p| (p.at as i64 + (look.offset_at)(p.at)).div_euclid(86_400)).min();
+    let (from, to) = span.days(today, first);
+    let picked = crate::stats::in_days(plays, from, to, look);
     let [artists, songs, _] = crate::stats::tops(&picked, 3);
     let [_, _, album] = crate::stats::favourites(&picked);
     let ms: u64 = picked.iter().map(|p| p.ms as u64).sum();
@@ -109,7 +114,23 @@ fn summary(plays: &[Play], today: i64, shown: impl Fn(&str) -> bool, showcase: O
         streak: has("streak_days").map(|_| f.streak_days),
         since: has("listening_since").and(f.listening_since),
         list: showcase.filter(|s| !s.name.trim().is_empty()).map(|s| pick(&s.name, "", s.art.as_deref())),
+        today,
+        rich: cleaned(crate::stats::rich(plays, from, to, today, look)),
     }
+}
+
+/// What one's own card tells besides, its songs named and pictured as a card's are
+/// (`pick`): names cut short, covers only from the web.
+fn cleaned(mut rich: crate::stats_card::Rich) -> crate::stats_card::Rich {
+    let tidy = |p: &mut Pick| *p = pick(&p.name, &p.by, p.art.as_deref());
+    if let Some((p, ..)) = rich.on_repeat.as_mut() {
+        tidy(p);
+    }
+    if let Some((p, _)) = rich.find.as_mut() {
+        tidy(p);
+    }
+    rich.styles = rich.styles.iter().map(|s| name(s)).filter(|s| !s.is_empty()).collect();
+    rich
 }
 
 /// The answer that carries `card`, within `MOST_BYTES`: covers are left off, the
@@ -163,6 +184,7 @@ fn parse(v: &Value) -> Option<Heard> {
                 // (From noobify's first year on, and not after tomorrow.)
                 since: card.since.filter(|d| (19_000..=crate::stats::day_of(crate::now_secs()) + 1).contains(d)),
                 list: card.list.as_ref().filter(|p| named(p)).map(clean),
+                ..Default::default()
             })))
         }
         _ => None,
@@ -869,12 +891,15 @@ mod tests {
                 let frame = frames[0];
                 assert!(frame.top() >= 0.0 && frame.bottom() <= 680.0, "{what}: the card {frame:?} doesn't fit a window 680 high");
                 // The span: beside the heading, at the card's right.
-                let (heading, month, ever) = (at(Span::Month.label()), at("30d"), at("All-Time"));
-                for pick in [month, ever] {
+                // (Each of the four, in order: this week, 30 days, this year, all time.)
+                let heading = at(Span::Month.label());
+                let cells: Vec<&probe::Text> = ["Week", "30d", "Year", "All"].iter().map(|w| texts.iter().find(|t| t.text == *w).unwrap_or_else(|| panic!("{what}: no {w:?} on the switch"))).collect();
+                for pick in &cells {
                     assert!((pick.rect.center().y - heading.rect.center().y).abs() <= 3.0, "{what}: {:?} isn't on the heading's line {:?}", pick.rect, heading.rect);
                     assert!(pick.whole, "{what}: {:?} is cut", pick.text);
                 }
-                assert!(month.rect.right() < ever.rect.left() && heading.rect.right() < month.rect.left(), "{what}");
+                assert!(cells.windows(2).all(|w| w[0].rect.right() < w[1].rect.left()) && heading.rect.right() < cells[0].rect.left(), "{what}");
+                let ever = cells[3];
                 assert!((frame.right() - 14.0 - ever.rect.right()).abs() <= 14.0, "{what}: the span {:?} isn't at the card's right {frame:?}", ever.rect);
                 // The accent is one button's: the picture's copy.
                 let (copy, save) = (at("Copy PNG"), at("Save PNG"));
@@ -1069,12 +1094,47 @@ mod tests {
         assert!(fit(ever)["card"].get("span").is_none());
     }
 
+    /// This week is Monday on, this year January on; and what one's own card tells
+    /// besides (its rhythm, where it was played from, its sound) never goes to a friend.
+    #[test]
+    fn a_card_covers_this_week_and_this_year_and_its_rich_parts_stay_with_its_owner() {
+        let utc = crate::stats::Lookups { offset_at: &|_| 0, kinds: &|_| Some([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]), styles: &|_| Vec::new() };
+        // Thursday 10 December 2026: Monday was the 7th.
+        let today = crate::stats::from_civil(2026, 12, 10);
+        let at = |day: i64, h: u64| (day * 86_400) as u64 + h * 3600;
+        let mut all = Vec::new();
+        // 30 plays this week (Monday to today), 10 last Sunday, 5 last December.
+        for k in 0..30 {
+            all.push(play(at(today - (k % 4), 1 + (k % 3) as u64), &format!("Week {k}"), "Ana", Some("https://i.scdn.co/image/Ana")));
+        }
+        for k in 0..10 {
+            all.push(play(at(today - 4, 12) + k * 60, "Sunday", "Bo", None));
+        }
+        for k in 0..5 {
+            all.push(play(at(today - 360, 12) + k * 60, "Last year", "Cy", None));
+        }
+        all.sort_by_key(|p| p.at);
+        let card = |span| summary_with(&all, today, |_| true, None, span, &utc);
+        assert_eq!(card(Span::Week).plays, Some(30));
+        assert_eq!(card(Span::Month).plays, Some(40));
+        assert_eq!(card(Span::Year).plays, Some(40));
+        assert_eq!(card(Span::AllTime).plays, Some(45));
+        assert_eq!(card(Span::Year).title(), "2026 in music");
+        let week = card(Span::Week);
+        assert_eq!(week.rich.rhythm.map(|r| r.who), Some(crate::stats_card::Personality::NightOwl));
+        assert_eq!(week.rich.dna, [("Electronic", 100)]);
+        let sent = fit(week.clone()).to_string();
+        for never in ["rhythm", "sources", "Night", "Electronic", "rich", "today", "dna"] {
+            assert!(!sent.contains(never), "{never} went to a friend: {sent}");
+        }
+    }
+
     #[test]
     fn an_answer_fits_well_within_one_message() {
         let long = |c: char| c.to_string().repeat(80);
         let art = format!("https://i.scdn.co/image/{}", "a".repeat(270));
         let p = || Pick { name: long('n'), by: long('b'), art: Some(art.clone()) };
-        let card = Card { artists: vec![p(), p(), p()], songs: vec![p(), p(), p()], album: Some(p()), list: Some(p()), hours: Some(12.5), plays: Some(300), streak: Some(4), since: Some(19_800), span: Span::Month };
+        let card = Card { artists: vec![p(), p(), p()], songs: vec![p(), p(), p()], album: Some(p()), list: Some(p()), hours: Some(12.5), plays: Some(300), streak: Some(4), since: Some(19_800), span: Span::Month, ..Default::default() };
         let v = fit(card.clone());
         assert!(v.to_string().len() <= MOST_BYTES);
         let back: Card = serde_json::from_value(v["card"].clone()).unwrap();

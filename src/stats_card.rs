@@ -41,6 +41,14 @@ pub struct Card {
     /// The playlist they show off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list: Option<Pick>,
+    /// The day it was made (local, days since 1970): what "This week" and "2026 in
+    /// music" are of. Never sent.
+    #[serde(skip)]
+    pub today: i64,
+    /// What one's own card tells besides (see `Rich`). Never sent to a friend: a
+    /// friend's card is what their Settings say they show, and no more.
+    #[serde(skip)]
+    pub rich: Rich,
 }
 
 /// An artist, song, album or playlist on the card: its name, who it is by (nothing for
@@ -58,35 +66,193 @@ pub struct Pick {
 /// The listening a card covers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Span {
+    /// This week: Monday to today, local time (on a Sunday, the whole week: its recap).
+    Week,
     /// The last 30 days, today among them.
     #[default]
     Month,
+    /// This calendar year, to today: "2026 in music".
+    Year,
     AllTime,
 }
 
 impl Span {
+    /// Every span one's own card can cover, in the order its switch shows them.
+    pub const ALL: [Span; 4] = [Span::Week, Span::Month, Span::Year, Span::AllTime];
+
     /// As the card's heading over its figures says it.
     pub fn label(self) -> &'static str {
         match self {
+            Span::Week => "This week",
             Span::Month => "This month (30d)",
+            Span::Year => "This year",
             Span::AllTime => "All-Time",
         }
     }
 
-    /// As one's own card's switch between the two says it, beside that heading.
+    /// As one's own card's switch says it, beside that heading.
     fn short(self) -> &'static str {
         match self {
+            Span::Week => "Week",
             Span::Month => "30d",
-            Span::AllTime => "All-Time",
+            Span::Year => "Year",
+            Span::AllTime => "All",
         }
+    }
+
+    /// The first and last local day (since 1970) it covers on `today`, `first` being
+    /// the day of the first listen there is (for all time).
+    pub fn days(self, today: i64, first: Option<i64>) -> (i64, i64) {
+        let from = match self {
+            Span::Week => today - crate::stats::weekday(today) as i64,
+            Span::Month => today - 29,
+            Span::Year => crate::stats::from_civil(crate::stats::civil(today).0, 1, 1),
+            // (A brand-new listener's all time is today alone.)
+            Span::AllTime => first.unwrap_or(today).min(today),
+        };
+        (from, today)
     }
 }
 
 impl Card {
     /// Whether there is nothing on it: they show nothing, or have listened to nothing.
+    /// (What it tells besides, `rich`, is told only beside what it shows: a card that
+    /// shows nothing tells nothing.)
     pub fn is_empty(&self) -> bool {
-        *self == Card { span: self.span, ..Card::default() }
+        *self == Card { span: self.span, today: self.today, rich: self.rich.clone(), ..Card::default() }
     }
+
+    /// The card's title as a picture of it says it large: "This week", "This month",
+    /// "2026 in music" (never another company's name for a year's recap), "All-time".
+    pub fn title(&self) -> String {
+        match self.span {
+            Span::Week => "This week".to_owned(),
+            Span::Month => "This month".to_owned(),
+            Span::Year => format!("{} in music", crate::stats::civil(self.today).0),
+            Span::AllTime => "All-time".to_owned(),
+        }
+    }
+}
+
+// ---- What one's own card tells besides ----
+
+/// What one's own card tells besides its figures and tops, each only where there is
+/// enough listening for it to be true (see each one's rules, in `stats::rich`):
+/// nothing here is ever a claim made of a handful of plays.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rich {
+    /// When in the day they listen.
+    pub rhythm: Option<Rhythm>,
+    /// Where it was played from, by share of the time listened: (place, percent), the
+    /// most first, three at most. A file of their own is "Local files", never named.
+    pub sources: Vec<(&'static str, u8)>,
+    /// The song played most in one day, three times or more: it, how often, the day.
+    pub on_repeat: Option<(Pick, u32, i64)>,
+    /// The song first heard in the span played most (twice or more), and how many
+    /// songs were first heard in it.
+    pub find: Option<(Pick, u32)>,
+    /// The longest run of days in a row in the span, when longer than the streak now.
+    pub best_streak: Option<u32>,
+    /// The largest round count of plays and of hours reached: "1,000 plays".
+    pub milestones: Vec<String>,
+    /// The families of sound they play (`dig::FAMILIES`), by share of the time whose
+    /// sound is known here: (family, percent), the most first, three at most.
+    pub dna: Vec<(&'static str, u8)>,
+    /// The fine styles kept here of what they play most ("Deep House"), three at most.
+    pub styles: Vec<String>,
+    /// How much of the time listened has a known sound, in percent (what the sound
+    /// is told from: see `stats::rich`).
+    pub coverage: u8,
+}
+
+/// When in the day someone listens: their plays by the local hour each began in, what
+/// that makes them, and the hour they play most in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rhythm {
+    pub hours: [u32; 24],
+    pub who: Personality,
+    pub peak: usize,
+}
+
+/// What the hours someone listens in make them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Personality {
+    /// Most of it from 11 PM to 5 AM.
+    NightOwl,
+    /// From 5 AM to 11 AM.
+    EarlyBird,
+    /// From 11 AM to 5 PM.
+    Daytime,
+    /// From 5 PM to 11 PM.
+    Evening,
+    /// No part of the day has most of it.
+    AllDay,
+}
+
+impl Personality {
+    pub fn name(self) -> &'static str {
+        match self {
+            Personality::NightOwl => "Night Owl",
+            Personality::EarlyBird => "Early Bird",
+            Personality::Daytime => "Daytime Listener",
+            Personality::Evening => "Evening Listener",
+            Personality::AllDay => "Round the Clock",
+        }
+    }
+}
+
+/// The fewest plays, and days with any, that a rhythm is told from: fewer is no rhythm.
+pub const RHYTHM_PLAYS: u32 = 20;
+pub const RHYTHM_DAYS: u32 = 3;
+/// The share of the plays a part of the day must have to name someone by it.
+pub const RHYTHM_MOST: f32 = 0.40;
+
+impl Rhythm {
+    /// The rhythm of plays by local hour (`hours`) over `days` days with any: `None`
+    /// for fewer than `RHYTHM_PLAYS` plays or `RHYTHM_DAYS` days.
+    pub fn of(hours: [u32; 24], days: u32) -> Option<Rhythm> {
+        let plays: u32 = hours.iter().sum();
+        if plays < RHYTHM_PLAYS || days < RHYTHM_DAYS {
+            return None;
+        }
+        // The day in four parts of six hours, from 11 PM, 5 AM, 11 AM and 5 PM.
+        let parts = [23usize, 5, 11, 17].map(|start| (0..6).map(|k| hours[(start + k) % 24]).sum::<u32>());
+        let most = *parts.iter().max().expect("four parts");
+        let who = if parts.iter().filter(|p| **p == most).count() > 1 || (most as f32) < RHYTHM_MOST * plays as f32 {
+            Personality::AllDay
+        } else {
+            [Personality::NightOwl, Personality::EarlyBird, Personality::Daytime, Personality::Evening][parts.iter().position(|p| *p == most).expect("the most")]
+        };
+        // The hour played most; of those tied, the one with most around it, then the earliest.
+        let around = |h: usize| hours[(h + 23) % 24] + hours[(h + 1) % 24];
+        let peak = (0..24).max_by(|a, b| (hours[*a], around(*a)).cmp(&(hours[*b], around(*b))).then(b.cmp(a))).expect("24 hours");
+        Some(Rhythm { hours, who, peak })
+    }
+}
+
+/// The places as `Rich::sources` says them, shares of the time: "58% YouTube · 24%
+/// Local files · 18% SoundCloud".
+pub fn sources_said(sources: &[(&str, u8)]) -> String {
+    sources.iter().map(|(place, pct)| format!("{pct}% {place}")).collect::<Vec<_>>().join(" \u{b7} ")
+}
+
+/// Whole percents of `parts` that add up to 100 (the largest remainders rounded up),
+/// in their order; all 0 when they add up to nothing.
+pub fn percents(parts: &[u64]) -> Vec<u8> {
+    let total: u64 = parts.iter().sum();
+    if total == 0 {
+        return vec![0; parts.len()];
+    }
+    let exact: Vec<(u64, u64)> = parts.iter().map(|p| ((p * 100) / total, (p * 100) % total)).collect();
+    let mut out: Vec<u8> = exact.iter().map(|(whole, _)| *whole as u8).collect();
+    let short = 100 - exact.iter().map(|(whole, _)| whole).sum::<u64>();
+    // The largest remainders get the points left over (of those tied, the first).
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by(|a, b| exact[*b].1.cmp(&exact[*a].1).then(a.cmp(b)));
+    for i in order.into_iter().take(short as usize) {
+        out[i] += 1;
+    }
+    out
 }
 
 /// Whose card it is: their name and picture, as the party knows them; and whether it is
@@ -311,9 +477,11 @@ fn note(ui: &mut Ui, icon: &str, title: &str, sub: &str, button: Option<&str>) -
 pub(crate) fn empty_note(span: Span, own: bool) -> &'static str {
     match (own, span) {
         (true, Span::AllTime) => "Play some music and your stats show up here",
+        (true, Span::Week) => "Nothing played this week yet",
         (true, Span::Month) => "Nothing played in the last 30 days yet",
+        (true, Span::Year) => "Nothing played this year yet",
         (false, Span::AllTime) => "No listening they share yet",
-        (false, Span::Month) => "No listening they share this month",
+        (false, _) => "No listening they share this month",
     }
 }
 
@@ -328,7 +496,7 @@ pub(crate) fn streak_said(n: u32) -> String {
 fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool, switch: bool) -> Option<Did> {
     let p = pal();
     let mut did = None;
-    let empty = card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() });
+    let empty = card.is_empty() || *card == (Card { since: card.since, ..Card { span: card.span, today: card.today, rich: card.rich.clone(), ..Default::default() } });
     // (The span's heading is there for its switch too, whatever the card shows: an
     // empty month is left for all time by it.)
     if switch || (!empty && (card.hours.is_some() || card.plays.is_some())) {
@@ -483,7 +651,7 @@ fn span_switch(ui: &mut Ui, line: Rect, span: Span) -> Option<Span> {
     let font = FontId::proportional(11.0);
     let inset = 2.0;
     let tall = SWITCH_TALL - 2.0 * inset;
-    let spans = [Span::Month, Span::AllTime];
+    let spans = Span::ALL;
     let wide = spans.map(|s| ui.painter().layout_no_wrap(s.short().to_owned(), font.clone(), p.text).size().x + 16.0);
     let track = Rect::from_min_max(pos2(line.right() - wide.iter().sum::<f32>() - 2.0 * inset, line.center().y - tall / 2.0 - inset), pos2(line.right(), line.center().y + tall / 2.0 + inset));
     ui.painter().rect_filled(track, track.height() / 2.0, p.hover.gamma_multiply(0.55));
@@ -494,7 +662,9 @@ fn span_switch(ui: &mut Ui, line: Rect, span: Span) -> Option<Span> {
         left += wide;
         let on = s == span;
         let resp = ui.interact(cell, ui.scope_id().with(("card-span", s.short())), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(match s {
+            Span::Week => "This week, from Monday",
             Span::Month => "The last 30 days",
+            Span::Year => "This year, from January 1",
             Span::AllTime => "All your listening",
         });
         if on {
@@ -668,7 +838,7 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     line_in(ui, words.with_max_x(head.right()).with_min_y(head.center().y + 6.0), &since, FontId::proportional(15.0), quiet);
     at(ui, 22.0);
 
-    let empty = card.is_empty() || *card == (Card { since: card.since, span: card.span, ..Default::default() });
+    let empty = card.is_empty() || *card == (Card { since: card.since, ..Card { span: card.span, today: card.today, rich: card.rich.clone(), ..Default::default() } });
     if empty {
         let well = at(ui, 120.0);
         ui.painter().rect_filled(well, 14.0, p.hover.gamma_multiply(0.55));
@@ -911,6 +1081,7 @@ pub(crate) mod probe {
             streak: Some(streak),
             since: Some(19_500),
             list: Some(pick("Late nights", "")),
+            ..Default::default()
         }
     }
 }
@@ -956,6 +1127,7 @@ mod tests {
             streak: Some(1101),
             since: Some(19_500),
             list: Some(pick("Late night drives — a playlist with an extremely long name that has to be cut", "")),
+            ..Default::default()
         }
     }
 
@@ -1019,14 +1191,14 @@ mod tests {
         }
     }
 
-    /// On one's own card the span's switch (30d | All-Time) keeps clear of the figures
+    /// On one's own card the span's switch (Week | 30d | Year | All) keeps clear of the figures
     /// under it: 8 points at least between its track and the tiles (there were about
     /// 2: the track, taller than the heading's line, hung under it onto "Streak"), as
     /// "Top artists" and "Top songs" have under theirs. And it stays on the heading's line.
     #[test]
     fn the_span_switch_keeps_clear_of_the_figures_under_it() {
         for width in [330.0, 340.0] {
-            for span in [Span::Month, Span::AllTime] {
+            for span in Span::ALL {
                 let card = Card { span, ..probe::full_card(23) };
                 let shapes = probe::shapes(vec2(width, 2000.0), |ui| {
                     ui.set_width(width);
@@ -1047,7 +1219,7 @@ mod tests {
                         .min_by(|a, b| a.area().total_cmp(&b.area()))
                         .unwrap_or_else(|| panic!("{width}: nothing drawn around {inside:?}"))
                 };
-                let track = around(&[at("30d"), at("All-Time")]);
+                let track = around(&[at("Week"), at("30d"), at("Year"), at("All")]);
                 assert!((track.height() - SWITCH_TALL).abs() <= 0.01, "{width} {span:?}: the track {track:?}");
                 for name in ["Listened", "Plays", "Streak"] {
                     let tile = around(&[at(name)]);
@@ -1124,5 +1296,110 @@ mod tests {
         assert!((slots[2] + 120.0 - 536.0).abs() < 0.01, "{slots:?}");
         assert!(((slots[1] - 168.0) - (slots[2] - slots[1] - 120.0)).abs() < 0.01, "even gaps: {slots:?}");
         assert!((spotlight_slots(536.0, 168.0, 120.0, 1)[0] - 184.0).abs() < 0.01);
+    }
+}
+
+/// The spans, a card's title, and the rules of what one's own card tells besides: none
+/// of it said of too little listening.
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    use crate::stats::from_civil;
+
+    #[test]
+    fn each_span_covers_its_days_and_a_week_starts_on_monday() {
+        // Thursday 10 December 2026.
+        let today = from_civil(2026, 12, 10);
+        assert_eq!(Span::Week.days(today, None), (from_civil(2026, 12, 7), today));
+        assert_eq!(Span::Month.days(today, None), (today - 29, today));
+        assert_eq!(Span::Year.days(today, None), (from_civil(2026, 1, 1), today));
+        assert_eq!(Span::AllTime.days(today, Some(today - 900)), (today - 900, today));
+        // A brand-new listener's all time is today alone.
+        assert_eq!(Span::AllTime.days(today, None), (today, today));
+        // The week's edge: Sunday is the last of its week, Monday the first of the next.
+        let (sunday, monday) = (from_civil(2026, 12, 13), from_civil(2026, 12, 14));
+        assert_eq!(Span::Week.days(sunday, None), (from_civil(2026, 12, 7), sunday));
+        assert_eq!(Span::Week.days(monday, None), (monday, monday));
+        // On New Year's Day, the year is that day alone.
+        let first = from_civil(2027, 1, 1);
+        assert_eq!(Span::Year.days(first, None), (first, first));
+    }
+
+    #[test]
+    fn a_years_card_is_that_year_in_music_never_wrapped() {
+        let today = from_civil(2026, 12, 10);
+        let title = |span| Card { span, today, ..Default::default() }.title();
+        assert_eq!(title(Span::Year), "2026 in music");
+        assert_eq!(title(Span::Week), "This week");
+        assert_eq!(title(Span::Month), "This month");
+        assert_eq!(title(Span::AllTime), "All-time");
+        let src = include_str!("stats_card.rs");
+        let code = &src[..src.find("mod rich_tests").unwrap()];
+        assert!(!code.contains(concat!("Wrap", "ped")), "another company's campaign name");
+    }
+
+    #[test]
+    fn percents_add_up_to_a_hundred_by_largest_remainders() {
+        assert_eq!(percents(&[58, 24, 18]), [58, 24, 18]);
+        assert_eq!(percents(&[1, 1, 1]), [34, 33, 33]);
+        assert_eq!(percents(&[2, 1]), [67, 33]);
+        assert_eq!(percents(&[0, 0]), [0, 0]);
+        assert_eq!(percents(&[]), Vec::<u8>::new());
+        assert_eq!(percents(&[5]), [100]);
+        for parts in [[7u64, 13, 29, 51], [1, 1, 1, 997], [333, 333, 334, 0]] {
+            assert_eq!(percents(&parts).iter().map(|p| *p as u32).sum::<u32>(), 100, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn where_it_was_played_from_is_said_by_share() {
+        assert_eq!(sources_said(&[("YouTube", 58), ("Local files", 24), ("SoundCloud", 18)]), "58% YouTube \u{b7} 24% Local files \u{b7} 18% SoundCloud");
+        assert_eq!(sources_said(&[("Spotify", 100)]), "100% Spotify");
+        assert_eq!(sources_said(&[]), "");
+    }
+
+    fn hours_at(at: &[(usize, u32)]) -> [u32; 24] {
+        let mut h = [0; 24];
+        for (hour, n) in at {
+            h[*hour] += n;
+        }
+        h
+    }
+
+    #[test]
+    fn no_rhythm_is_told_of_a_few_plays() {
+        // Two plays at 2 AM are no night owl, nor are 19 over many days, nor 40 in two days.
+        assert_eq!(Rhythm::of(hours_at(&[(2, 2)]), 2), None);
+        assert_eq!(Rhythm::of(hours_at(&[(2, 19)]), 10), None);
+        assert_eq!(Rhythm::of(hours_at(&[(2, 40)]), 2), None);
+        assert_eq!(Rhythm::of([0; 24], 0), None);
+        assert!(Rhythm::of(hours_at(&[(2, 20)]), 3).is_some());
+    }
+
+    #[test]
+    fn the_part_of_the_day_with_most_of_the_plays_names_the_listener() {
+        let who = |at: &[(usize, u32)]| Rhythm::of(hours_at(at), 10).unwrap().who;
+        assert_eq!(who(&[(23, 10), (1, 10), (14, 5)]), Personality::NightOwl);
+        assert_eq!(who(&[(4, 12), (16, 8)]), Personality::NightOwl);
+        assert_eq!(who(&[(6, 15), (9, 10), (20, 5)]), Personality::EarlyBird);
+        assert_eq!(who(&[(12, 15), (16, 10), (20, 5)]), Personality::Daytime);
+        assert_eq!(who(&[(17, 10), (22, 12), (9, 5)]), Personality::Evening);
+        // Spread over the day: nobody's owl.
+        assert_eq!(who(&[(2, 6), (8, 6), (14, 6), (20, 6)]), Personality::AllDay);
+        // Two parts tied at the most: neither names them.
+        assert_eq!(who(&[(1, 12), (13, 12)]), Personality::AllDay);
+        assert_eq!(Personality::NightOwl.name(), "Night Owl");
+    }
+
+    #[test]
+    fn the_peak_is_the_hour_played_most_and_a_tie_goes_by_the_hours_around_it() {
+        let peak = |at: &[(usize, u32)]| Rhythm::of(hours_at(at), 10).unwrap().peak;
+        assert_eq!(peak(&[(23, 15), (22, 5), (9, 3)]), 23);
+        // 9 and 21 tied: 21 has more around it.
+        assert_eq!(peak(&[(9, 10), (21, 10), (22, 4)]), 21);
+        // Tied all round: the earlier.
+        assert_eq!(peak(&[(9, 10), (21, 10)]), 9);
+        // Around midnight, the hours either side of it count (23 beside 0).
+        assert_eq!(peak(&[(0, 10), (12, 10), (23, 3)]), 0);
     }
 }

@@ -1086,19 +1086,41 @@ pub(crate) fn offset() -> i64 {
 /// How far the local zone (`TZ`, else the system's) is from UTC now, in seconds.
 #[cfg(unix)]
 fn local_offset_now() -> i64 {
-    // SAFETY: `time` with no pointer only answers; `localtime_r` writes the one `tm`
-    // it is given (zeroed: a plain C struct) and nothing shared.
+    // SAFETY: `time` with no pointer only answers.
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     if now == -1 {
         return 0;
     }
+    local_offset_of(now)
+}
+
+/// How far the local zone was from UTC at the moment `at` (s since 1970): its summer
+/// time then, not now. (A listen of July's, read in December, is at its own hour.)
+#[cfg(unix)]
+fn local_offset_of(at: libc::time_t) -> i64 {
+    // SAFETY: `localtime_r` writes the one `tm` it is given (zeroed: a plain C struct)
+    // and nothing shared.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&now, &mut tm) }.is_null() {
+    if unsafe { libc::localtime_r(&at, &mut tm) }.is_null() {
         return 0;
     }
     // (Within 14 hours of UTC, on quarter hours: anything else is not a zone.)
     let off = tm.tm_gmtoff as i64;
     if off.abs() <= 14 * 3600 { (off as f64 / 900.0).round() as i64 * 900 } else { 0 }
+}
+
+/// How far this computer's clock was from UTC at the moment `at`, summer time and all
+/// (see `local_offset_of`); off Unix, as it is now (`offset`).
+pub(crate) fn offset_at(at: u64) -> i64 {
+    #[cfg(unix)]
+    {
+        local_offset_of(at.min(i64::MAX as u64) as libc::time_t)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = at;
+        offset()
+    }
 }
 
 /// The local day a moment falls on (days since 1970).
@@ -1143,7 +1165,7 @@ pub(crate) fn from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// 0 Monday … 6 Sunday.
-fn weekday(day: i64) -> usize {
+pub(crate) fn weekday(day: i64) -> usize {
     (day + 3).rem_euclid(7) as usize
 }
 
@@ -1205,7 +1227,7 @@ fn twelve_hour() -> bool {
 }
 
 /// An hour of the day: "2 PM", or "14:00" (`short`: "14") on a 24-hour PC.
-fn hour_name(hour: usize, short: bool) -> String {
+pub(crate) fn hour_name(hour: usize, short: bool) -> String {
     match (twelve_hour(), short) {
         (true, _) => format!("{} {}", (hour + 11) % 12 + 1, if hour % 24 < 12 { "AM" } else { "PM" }),
         (false, true) => format!("{:02}", hour % 24),
@@ -1490,6 +1512,201 @@ fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
         new_songs,
         best_find,
     }
+}
+
+// ── A card's rich parts ─────────────────────────────────────────────────────
+
+/// What `rich` reads besides the listens, each kept here and never asked of anyone
+/// (so a test gives its own): how far the clock was from UTC at a moment (`offset_at`),
+/// the families of sound a listen is known to be of (see `sound_of`), and the fine
+/// styles kept of an artist (`genres::of_artist`).
+pub(crate) struct Lookups<'a> {
+    pub offset_at: &'a dyn Fn(u64) -> i64,
+    pub kinds: &'a dyn Fn(&Play) -> Option<[f32; 7]>,
+    pub styles: &'a dyn Fn(&str) -> Vec<(String, f32)>,
+}
+
+impl Lookups<'static> {
+    /// What this PC keeps: its own clock and zone, the families of sound and styles
+    /// worked out here already. Nothing is looked up for it.
+    pub(crate) fn kept() -> Lookups<'static> {
+        Lookups { offset_at: &offset_at, kinds: &sound_of, styles: &styles_kept }
+    }
+}
+
+/// The families of sound a listen is known to be of here, never looked up: its
+/// artist's as worked out already (`dig::artist_families_known`, which noobify works
+/// out for each artist as their songs play), else from the styles and genres kept of
+/// the artist (Discogs', looked up for party songs alone), else from a file's own
+/// genre tag. `None` when nothing here says.
+pub(crate) fn sound_of(p: &Play) -> Option<[f32; 7]> {
+    let known = |k: [f32; 7]| (k.iter().sum::<f32>() > 0.0).then_some(k);
+    if let Some(k) = crate::dig::artist_families_known(&p.artist).and_then(known) {
+        return Some(k);
+    }
+    if let Some(g) = crate::genres::of_artist(&p.artist) {
+        let words: Vec<&str> = g.styles.iter().chain(&g.genres).map(|(n, _)| n.as_str()).collect();
+        if let Some(k) = known(crate::dig::families_in(&words.join(" \u{b7} "))) {
+            return Some(k);
+        }
+    }
+    // (A file's own genre tag: read here, and only its words go anywhere.)
+    let tag = crate::local::is_local(&p.uri).then(|| crate::local::entry(&p.uri)).flatten().map(|e| e.genre).unwrap_or_default();
+    known(crate::dig::families_in(&tag))
+}
+
+fn styles_kept(artist: &str) -> Vec<(String, f32)> {
+    crate::genres::of_artist(artist).map(|g| g.styles).unwrap_or_default()
+}
+
+/// The local day and hour a moment is at, `off` seconds from UTC.
+fn local_day(at: u64, off: i64) -> i64 {
+    (at as i64 + off).div_euclid(86_400)
+}
+
+fn local_hour(at: u64, off: i64) -> usize {
+    ((at as i64 + off).rem_euclid(86_400) / 3600) as usize
+}
+
+/// The listens of `all` on the local days `from` to `to`, each day and hour told by
+/// the zone's offset at its own moment (`look.offset_at`): a listen that began before
+/// midnight is of the day and hour it began in.
+pub(crate) fn in_days<'a>(all: &'a [Play], from: i64, to: i64, look: &Lookups) -> Vec<&'a Play> {
+    all.iter().filter(|p| (from..=to).contains(&local_day(p.at, (look.offset_at)(p.at)))).collect()
+}
+
+/// Where each listen was played from, as a card says it (`Play::source`): a file of
+/// the listener's own is "Local files", and nothing more of it.
+const SOURCES_SAID: [&str; SOURCES.len()] = ["Spotify", "YouTube", "SoundCloud", "Local files", "Catalogue"];
+
+/// The least listening where it was played from is told of: ten minutes, five plays.
+const SOURCES_MS: u64 = 600_000;
+const SOURCES_PLAYS: u32 = 5;
+/// The least listening whose sound is known for the card to tell its sound: ten
+/// listens, and this share of the time.
+const SOUND_PLAYS: u32 = 10;
+const SOUND_KNOWN: f32 = 0.3;
+/// The round counts of plays and hours a card says were reached.
+const PLAYS_REACHED: [u64; 8] = [100, 500, 1_000, 5_000, 10_000, 25_000, 50_000, 100_000];
+const HOURS_REACHED: [u64; 8] = [10, 50, 100, 250, 500, 1_000, 2_500, 5_000];
+
+/// The most of `parts` by their share, as whole percents adding up to 100 over all of
+/// them (`stats_card::percents`), three at most, each 1% or more and the most first.
+fn shares(parts: &[(&'static str, u64)]) -> Vec<(&'static str, u8)> {
+    let pct = crate::stats_card::percents(&parts.iter().map(|(_, n)| *n).collect::<Vec<_>>());
+    let mut out: Vec<(&'static str, u8)> = parts.iter().zip(pct).map(|((name, _), p)| (*name, p)).filter(|(_, p)| *p >= 1).collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.truncate(3);
+    out
+}
+
+/// What one's own card tells besides its figures, of the listens of `all` on the local
+/// days `from` to `to` (`today` among them, or before), each only where there is
+/// enough for it to be true (see `stats_card::Rich`).
+pub(crate) fn rich(all: &[Play], from: i64, to: i64, today: i64, look: &Lookups) -> crate::stats_card::Rich {
+    use crate::stats_card::{Pick, Rhythm, Rich};
+    let day = |p: &Play| local_day(p.at, (look.offset_at)(p.at));
+    let plays = in_days(all, from, to, look);
+    if plays.is_empty() {
+        return Rich::default();
+    }
+    let pick = |p: &Play| Pick { name: p.name.clone(), by: p.artist.clone(), art: p.art.clone() };
+
+    // When in the day: each listen at the hour it began, in the zone as it was then.
+    let mut hours = [0u32; 24];
+    let mut days: BTreeMap<i64, (u32, u64)> = BTreeMap::new();
+    for p in &plays {
+        hours[local_hour(p.at, (look.offset_at)(p.at))] += 1;
+        let d = days.entry(day(p)).or_default();
+        (d.0, d.1) = (d.0 + 1, d.1 + p.ms as u64);
+    }
+    let rhythm = Rhythm::of(hours, days.len() as u32);
+
+    // Where from, by time, of the listens that say where they are from.
+    let mut from_ms = [0u64; SOURCES.len()];
+    let mut said = 0;
+    for p in &plays {
+        if let Some(i) = p.source() {
+            from_ms[i] += p.ms as u64;
+            said += 1;
+        }
+    }
+    let sources = if said >= SOURCES_PLAYS && from_ms.iter().sum::<u64>() >= SOURCES_MS { shares(&SOURCES_SAID.iter().copied().zip(from_ms).collect::<Vec<_>>()) } else { Vec::new() };
+
+    // The song played most in one day, three times or more (of those tied, the latest).
+    let mut per_day: HashMap<(i64, String), (u32, &Play)> = HashMap::new();
+    for p in &plays {
+        per_day.entry((day(p), p.song())).or_insert((0, p)).0 += 1;
+    }
+    let on_repeat = per_day.into_iter().filter(|(_, v)| v.0 >= 3).max_by(|(ka, a), (kb, b)| (a.0, ka.0).cmp(&(b.0, kb.0)).then(kb.1.cmp(&ka.1))).map(|((d, _), (n, p))| (pick(p), n, d));
+
+    // A find: a song first heard in the span, played most there, twice or more. Only
+    // where the log reaches back before the span: else everything would be new.
+    let first = all.iter().map(day).min().unwrap_or(from);
+    let find = (first < from)
+        .then(|| {
+            let old: HashSet<String> = all.iter().filter(|p| day(p) < from).map(Play::song).collect();
+            let fresh: Vec<&Play> = plays.iter().copied().filter(|p| !old.contains(&p.song())).collect();
+            let found = top(&fresh, usize::MAX, |p| Some((p.name.clone(), p.artist.clone())));
+            let new = found.len() as u32;
+            let best = found.into_iter().filter(|t| t.plays >= 2).max_by(|a, b| (a.plays, a.ms).cmp(&(b.plays, b.ms)).then(b.name.cmp(&a.name)))?;
+            Some((pick(&best.sample), new))
+        })
+        .flatten();
+
+    // The longest run of days in the span, said when longer than the one now.
+    let (now, best) = streaks(&days, today);
+    let best_streak = (best >= 3 && best > now).then_some(best);
+
+    // The round counts reached.
+    let played = plays.len() as u64;
+    let heard_h = plays.iter().map(|p| p.ms as u64).sum::<u64>() / 3_600_000;
+    let mut milestones = Vec::new();
+    if let Some(n) = PLAYS_REACHED.iter().rev().find(|n| played >= **n) {
+        milestones.push(format!("{} plays", crate::catalog::grouped(*n)));
+    }
+    if let Some(n) = HOURS_REACHED.iter().rev().find(|n| heard_h >= **n) {
+        milestones.push(format!("{} hours", crate::catalog::grouped(*n)));
+    }
+
+    // The sound: each listen's families (as kept here), by its time, an artist read once.
+    let mut kinds_of: HashMap<String, Option<[f32; 7]>> = HashMap::new();
+    let (mut family_ms, mut known_ms, mut known_plays, mut all_ms) = ([0f64; 7], 0u64, 0u32, 0u64);
+    for p in &plays {
+        all_ms += p.ms as u64;
+        let key = if crate::local::is_local(&p.uri) { p.uri.clone() } else { p.artist.to_lowercase() };
+        let Some(kinds) = *kinds_of.entry(key).or_insert_with(|| (look.kinds)(p)) else { continue };
+        let sum: f32 = kinds.iter().map(|k| k.max(0.0)).sum();
+        if sum <= 0.0 {
+            continue;
+        }
+        for (f, k) in family_ms.iter_mut().zip(kinds) {
+            *f += p.ms as f64 * (k.max(0.0) / sum) as f64;
+        }
+        known_ms += p.ms as u64;
+        known_plays += 1;
+    }
+    let known = all_ms > 0 && known_plays >= SOUND_PLAYS && known_ms as f32 >= SOUND_KNOWN * all_ms as f32;
+    let (dna, coverage) = if known {
+        let parts: Vec<(&'static str, u64)> = crate::dig::FAMILIES.iter().copied().zip(family_ms.map(|ms| ms.round() as u64)).collect();
+        (shares(&parts).into_iter().filter(|(_, p)| *p >= 5).collect(), ((known_ms * 100) / all_ms) as u8)
+    } else {
+        (Vec::new(), 0)
+    };
+    // The fine styles of the artists played most, from what is kept of them, by time.
+    let mut styles: Vec<(String, f64)> = Vec::new();
+    if known {
+        for a in top(&plays, 10, |p| (!p.artist.is_empty()).then(|| (p.artist.clone(), String::new()))) {
+            for (name, share) in (look.styles)(&a.name) {
+                match styles.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    Some(s) => s.1 += a.ms as f64 * share as f64,
+                    None => styles.push((name, a.ms as f64 * share as f64)),
+                }
+            }
+        }
+        styles.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+    Rich { rhythm, sources, on_repeat, find, best_streak, milestones, dna, styles: styles.into_iter().take(3).map(|(n, _)| n).collect(), coverage }
 }
 
 // ── The page's pieces ───────────────────────────────────────────────────────
@@ -4010,5 +4227,202 @@ mod tests {
             println!("bench_300k: taste_seed first {taste_cold_ms:.1} ms; again {taste_warm_ms:.3} ms");
             println!("bench_300k: cold read split: read {read_ms:.1} ms, parse {parse_ms:.1} ms, sort {sort_ms:.1} ms, tidy {tidy_ms:.1} ms, leads {leads_ms:.1} ms");
         });
+    }
+}
+
+/// A card's rich parts (`rich`): each only where there is enough listening for it, a
+/// listen's day and hour its own (summer time and all), nothing looked up.
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    use crate::stats_card::{Personality, Pick};
+
+    /// Thursday 10 December 2026, and the moment `h` hours into it, local time `off`
+    /// seconds from UTC.
+    fn today() -> i64 {
+        from_civil(2026, 12, 10)
+    }
+    fn at(day: i64, h: f64, off: i64) -> u64 {
+        (day * 86_400 + (h * 3600.0) as i64 - off) as u64
+    }
+    fn play(at: u64, name: &str, artist: &str, uri: &str) -> Play {
+        Play { at, ms: 200_000, dur: 200_000, uri: uri.into(), name: name.into(), artist: artist.into(), album: format!("{artist} LP"), ..Default::default() }
+    }
+    fn utc() -> Lookups<'static> {
+        Lookups { offset_at: &|_| 0, kinds: &|_| None, styles: &|_| Vec::new() }
+    }
+
+    #[test]
+    fn a_brand_new_listener_and_one_play_claim_nothing() {
+        let r = rich(&[], today() - 29, today(), today(), &utc());
+        assert_eq!(r, crate::stats_card::Rich::default());
+        let one = [play(at(today(), 2.0, 0), "Song", "Ana", "youtube:abcdefghijk")];
+        let r = rich(&one, today() - 29, today(), today(), &utc());
+        assert!(r.rhythm.is_none() && r.sources.is_empty() && r.on_repeat.is_none() && r.find.is_none());
+        assert!(r.best_streak.is_none() && r.milestones.is_empty() && r.dna.is_empty() && r.styles.is_empty());
+    }
+
+    #[test]
+    fn a_listen_that_began_before_midnight_is_of_that_day_and_hour() {
+        // 23:58 on Sunday the 13th, heard on past midnight into Monday.
+        let sunday = from_civil(2026, 12, 13);
+        let late = Play { ms: 600_000, ..play(at(sunday, 23.0 + 58.0 / 60.0, 0), "Late", "Ana", "youtube:abcdefghijk") };
+        let look = utc();
+        assert_eq!(in_days(std::slice::from_ref(&late), sunday, sunday, &look).len(), 1);
+        assert!(in_days(std::slice::from_ref(&late), sunday + 1, sunday + 1, &look).is_empty());
+        // So Monday's week has none of it, and Sunday's has it.
+        let (from, to) = crate::stats_card::Span::Week.days(sunday + 1, None);
+        assert!(in_days(std::slice::from_ref(&late), from, to, &look).is_empty());
+        let (from, to) = crate::stats_card::Span::Week.days(sunday, None);
+        assert_eq!(in_days(std::slice::from_ref(&late), from, to, &look).len(), 1);
+    }
+
+    #[test]
+    fn each_listen_is_at_its_own_hour_across_summer_time_and_zones() {
+        // A zone an hour ahead in summer (before day `switch`), on UTC after: 30 nights
+        // at 23:30 local, half in summer, half in winter, all at 23 local.
+        let switch = today() - 15;
+        let dst = move |at: u64| if (at as i64).div_euclid(86_400) < switch { 3600 } else { 0 };
+        let look = Lookups { offset_at: &dst, kinds: &|_| None, styles: &|_| Vec::new() };
+        let plays: Vec<Play> = (0..30).map(|k| today() - 29 + k).map(|d| play(at(d, 23.5, dst((d * 86_400) as u64)), "Night", "Ana", "youtube:abcdefghijk")).collect();
+        let r = rich(&plays, today() - 29, today(), today(), &look);
+        let rhythm = r.rhythm.expect("30 plays over 30 days");
+        assert_eq!(rhythm.hours[23], 30, "{:?}", rhythm.hours);
+        assert_eq!((rhythm.peak, rhythm.who), (23, Personality::NightOwl));
+        // Read with UTC alone, the summer ones would fall on the hour after, 00:30
+        // of the next day: the rhythm is the zone's own.
+        let as_utc = rich(&plays, today() - 29, today(), today(), &utc());
+        assert_ne!(as_utc.rhythm.unwrap().hours[23], 30);
+        // Far east and far west: the same listening at 8 AM local is an early bird.
+        for off in [14 * 3600, -12 * 3600, 5 * 3600 + 1800] {
+            let o = move |_: u64| off;
+            let look = Lookups { offset_at: &o, kinds: &|_| None, styles: &|_| Vec::new() };
+            let plays: Vec<Play> = (0..25).map(|k| play(at(today() - (k % 5), 8.25, off), "Up", "Bo", "youtube:abcdefghijk")).collect();
+            let r = rich(&plays, today() - 29, today(), today(), &look);
+            assert_eq!(r.rhythm.map(|r| (r.peak, r.who)), Some((8, Personality::EarlyBird)), "{off}");
+        }
+    }
+
+    #[test]
+    fn where_it_was_played_from_is_by_time_and_a_local_file_is_never_named() {
+        let mut plays = Vec::new();
+        for k in 0..58 {
+            plays.push(play(at(today() - (k % 20), 12.0, 0), &format!("Y{k}"), "Ana", "youtube:abcdefghijk"));
+        }
+        for k in 0..24 {
+            plays.push(play(at(today() - (k % 20), 13.0, 0), &format!("L{k}"), "Bo", "local:C:/Users/me/Music/Secret Folder/track.flac"));
+        }
+        for k in 0..18 {
+            plays.push(play(at(today() - (k % 20), 14.0, 0), &format!("S{k}"), "Cy", "soundcloud:tracks:123"));
+        }
+        // A listen that says where it is from by nothing is left out of the shares.
+        plays.push(play(at(today(), 15.0, 0), "Who knows", "Dee", "import:9"));
+        let r = rich(&plays, today() - 29, today(), today(), &utc());
+        assert_eq!(r.sources, [("YouTube", 58), ("Local files", 24), ("SoundCloud", 18)]);
+        assert_eq!(crate::stats_card::sources_said(&r.sources), "58% YouTube \u{b7} 24% Local files \u{b7} 18% SoundCloud");
+        let said = format!("{r:?}");
+        assert!(!said.contains("Secret") && !said.contains("flac") && !said.contains("C:/"), "{said}");
+        // Too little listening (under ten minutes, or five plays) says nothing of it.
+        let r = rich(&plays[..4], today() - 29, today(), today(), &utc());
+        assert!(r.sources.is_empty());
+        // Without any local files there is no "Local files", nor a 0% of anything.
+        let r = rich(&plays[..58], today() - 29, today(), today(), &utc());
+        assert_eq!(r.sources, [("YouTube", 100)]);
+    }
+
+    #[test]
+    fn the_song_on_repeat_is_three_plays_in_a_day_and_a_tie_goes_to_the_latest() {
+        let mut plays = Vec::new();
+        for (day, n, name) in [(today() - 6, 9, "Nine"), (today() - 3, 9, "Also nine"), (today() - 1, 2, "Two")] {
+            for k in 0..n {
+                plays.push(play(at(day, 10.0 + k as f64 * 0.1, 0), name, "Ana", "youtube:abcdefghijk"));
+            }
+        }
+        let r = rich(&plays, today() - 29, today(), today(), &utc());
+        let (song, times, day) = r.on_repeat.expect("nine in a day");
+        assert_eq!((song.name.as_str(), times, day), ("Also nine", 9, today() - 3));
+        // Twice in a day is nothing on repeat.
+        let r = rich(&plays[18..], today() - 29, today(), today(), &utc());
+        assert!(r.on_repeat.is_none());
+    }
+
+    #[test]
+    fn a_find_is_a_song_first_heard_in_the_span_played_twice_or_more() {
+        let old = play(at(today() - 60, 12.0, 0), "Old", "Ana", "youtube:abcdefghijk");
+        let mut plays = vec![old.clone(), play(at(today() - 2, 12.0, 0), "Old", "Ana", "youtube:abcdefghijk")];
+        for k in 0..4 {
+            plays.push(play(at(today() - 1, 12.0 + k as f64, 0), "New love", "Bo", "youtube:bbbbbbbbbbb"));
+        }
+        plays.push(play(at(today(), 9.0, 0), "Once", "Cy", "youtube:ccccccccccc"));
+        let r = rich(&plays, today() - 29, today(), today(), &utc());
+        let (find, new) = r.find.expect("a find");
+        assert_eq!((find, new), (Pick { name: "New love".into(), by: "Bo".into(), art: None }, 2));
+        // A find played once is no find; and all time has nothing older to be new against.
+        let r = rich(&[old.clone(), plays[6].clone()], today() - 29, today(), today(), &utc());
+        assert!(r.find.is_none());
+        let r = rich(&plays, today() - 60, today(), today(), &utc());
+        assert!(r.find.is_none());
+    }
+
+    #[test]
+    fn the_best_streak_is_said_only_when_longer_than_the_one_now_and_milestones_are_round() {
+        // Eight days in a row three weeks back, then today alone.
+        let mut plays: Vec<Play> = (0..8).map(|k| play(at(today() - 25 + k, 12.0, 0), "S", "Ana", "youtube:abcdefghijk")).collect();
+        plays.push(play(at(today(), 12.0, 0), "S", "Ana", "youtube:abcdefghijk"));
+        let r = rich(&plays, today() - 29, today(), today(), &utc());
+        assert_eq!(r.best_streak, Some(8));
+        // A best that is the streak now, or under three days, isn't said.
+        let r = rich(&plays[..2], today() - 29, today(), today(), &utc());
+        assert_eq!(r.best_streak, None);
+        assert!(r.milestones.is_empty());
+        // 1,000 plays and 100 hours: each said at its largest round count reached.
+        let lots: Vec<Play> = (0..1_050).map(|k| Play { ms: 400_000, ..play(at(today() - (k % 300), 12.0, 0), "S", "Ana", "youtube:abcdefghijk") }).collect();
+        let r = rich(&lots, today() - 400, today(), today(), &utc());
+        assert_eq!(r.milestones, ["1,000 plays", "100 hours"]);
+        // 99 plays is no milestone.
+        let r = rich(&lots[..99], today() - 400, today(), today(), &utc());
+        assert!(r.milestones.iter().all(|m| !m.contains("plays")), "{:?}", r.milestones);
+    }
+
+    #[test]
+    fn the_sound_is_told_only_from_what_is_kept_and_only_when_most_of_it_is_known() {
+        // Ana is electronic, Bo hip-hop, Cy unknown.
+        let kinds = |p: &Play| match p.artist.as_str() {
+            "Ana" => Some([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            "Bo" => Some([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            _ => None,
+        };
+        let styles = |a: &str| if a == "Ana" { vec![("Deep House".to_owned(), 0.7), ("Techno".to_owned(), 0.3)] } else { Vec::new() };
+        let look = Lookups { offset_at: &|_| 0, kinds: &kinds, styles: &styles };
+        let mut plays = Vec::new();
+        for (artist, n) in [("Ana", 30), ("Bo", 10), ("Cy", 10)] {
+            for k in 0..n {
+                plays.push(play(at(today() - (k % 10), 12.0, 0), &format!("{artist}{k}"), artist, "youtube:abcdefghijk"));
+            }
+        }
+        let r = rich(&plays, today() - 29, today(), today(), &look);
+        assert_eq!(r.dna, [("Electronic", 75), ("Hip-hop", 25)]);
+        assert_eq!(r.coverage, 80);
+        assert_eq!(r.styles, ["Deep House", "Techno"]);
+        // Mostly unknown: no sound is told (Cy alone is known of nothing).
+        let r = rich(&plays[40..], today() - 29, today(), today(), &look);
+        assert!(r.dna.is_empty() && r.coverage == 0);
+        // Fewer than ten listens known: nothing either.
+        let r = rich(&plays[..9], today() - 29, today(), today(), &look);
+        assert!(r.dna.is_empty());
+    }
+
+    /// What the card's sound is told from is what this PC keeps: `rich` reads it only
+    /// through its lookups, and what it is given in the app looks nothing up.
+    #[test]
+    fn the_sound_looks_nothing_up() {
+        let src = include_str!("stats.rs");
+        let from = src.find("// ── A card's rich parts").unwrap();
+        let to = src.find("// ── The page's pieces").unwrap();
+        let code = &src[from..to];
+        for asking in ["artist_families(", "genres::heard", "http::", "ureq", "spawn", "discogs"] {
+            assert!(!code.contains(asking), "the card's sound asks something: {asking}");
+        }
+        assert!(code.contains("artist_families_known(") && code.contains("genres::of_artist("));
     }
 }
