@@ -1,0 +1,18 @@
+# Example Caddy reverse-proxy config for DNS-only (Gray-Cloud) TLS on live.noobify.xyz.
+#
+# IMPORTANT:
+# - The Node.js relay MUST listen on loopback only (HOST=127.0.0.1, PORT=8787) and MUST
+#   never be bound to a public interface when TRUST_CF_PROXY=1 is set.
+# - Keep TRUST_CF_PROXY=1 in noobify-live.service. Caddy overwrites CF-Connecting-IP with
+#   the real client peer ({remote_host}) on every request so clients cannot spoof their IP
+#   to bypass per-address rate limits, bans, or concurrent-socket caps.
+# - Block /api/admin/* here so admin routes are never internet-reachable.
+
+live.noobify.xyz {
+	@admin path /api/admin /api/admin/*
+	respond @admin 404
+
+	reverse_proxy 127.0.0.1:8787 {
+		header_up CF-Connecting-IP {remote_host}
+	}
+}

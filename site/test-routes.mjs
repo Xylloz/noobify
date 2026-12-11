@@ -245,7 +245,7 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
 
   // Every address the site's own text files name is on a public host it means to name:
   // nothing staging or internal slips in.
-  const hosts = new Set(["noobify.xyz", "downloads.noobify.xyz", "github.com", "catzz.work", "www.gnu.org", "openfontlicense.org", "scripts.sil.org", "schema.org", "www.sitemaps.org", "www.w3.org", "www.cloudflare.com"]);
+  const hosts = new Set(["noobify.xyz", "downloads.noobify.xyz", "live.noobify.xyz", "github.com", "catzz.work", "www.gnu.org", "openfontlicense.org", "scripts.sil.org", "schema.org", "www.sitemaps.org", "www.w3.org", "www.cloudflare.com"]);
   const textual = /\.(html|txt|xml|css|js|json|webmanifest|svg)$|\/_headers$/;
   const files = readdirSync(here("./public/"), { recursive: true }).map((f) => `./public/${String(f).replace(/\\/g, "/")}`).filter((f) => textual.test(f));
   const strays = files.flatMap((f) => [...read(f).matchAll(/https?:\/\/([a-z0-9.-]+)/gi)].map((m) => m[1].toLowerCase()).filter((h) => !hosts.has(h)).map((h) => `${f}: ${h}`));

@@ -96,7 +96,18 @@
       <li><b>No addresses:</b> the relay keeps nothing of anyone's IP address. To stop floods, Cloudflare counts how often one address opens rooms or asks to join, and forgets it within a minute.</li>
       <li><b>Names are only what people say:</b> nothing checks a name. A request to join is shown to the host as "Someone who says they are" and the name, and the host decides who comes in.</li>
     </ul>
-    <p>Cloudflare runs the servers the relay, this website and noobify's downloads are on, and handles the connections to them under <a class="link" href="https://www.cloudflare.com/privacypolicy/">its own privacy policy</a>.</p>
+    <p>Cloudflare runs the servers the private-party relay, this website and noobify's downloads are on, and handles the connections to them under <a class="link" href="https://www.cloudflare.com/privacypolicy/">its own privacy policy</a>.</p>
+
+    <h2>Public rooms, the matchmaker and house radio</h2>
+    <p>Public rooms, the stranger matchmaker, 24/7 house radio and public room chat are off by default. If and when they are turned on, they run on a separate Linux server we host at live.noobify.xyz (reached through Cloudflare or direct TLS), apart from the Cloudflare relay above. Here is everything that server handles and stores:</p>
+    <ul>
+      <li><b>Public rooms and house radio:</b> a room's title, vibe tag, listener count, queue, playback state, reactions and the names people choose while they are in it. Listed rooms appear in the public directory while open. When everyone leaves, a room closes after a short grace period (30 seconds for a normal room, 10 minutes for a radio station) and its room data is wiped.</li>
+      <li><b>Public chat (off by default):</b> if room chat is turned on, messages are forwarded to people in the room in memory only. Chat text is never written to disk or logged, and chat can be switched off immediately across all rooms.</li>
+      <li><b>The matchmaker ("Two strangers, one aux"):</b> pairs two waiting listeners by vibe in memory and puts them in an unlisted two-person room. No listening history is saved. After a match, a short-lived receipt (30 minutes) lets either person block the other; a block is kept for 24 hours so you aren't paired again, then deleted.</li>
+      <li><b>What the Linux server stores on disk:</b> two local SQLite databases hold active room listings, hashed room host keys, moderation records (bans, mutes and reports for active rooms), matchmaker receipts and 24-hour blocks, and daily rotating salts. It never writes raw IP addresses, chat messages or user accounts to disk or logs. Deleted rows are overwritten in place and cleared from the database write-ahead log automatically.</li>
+      <li><b>Addresses and abuse limits:</b> to enforce rate limits, concurrent-connection caps, bans, mutes, reports and match blocks, the server computes ephemeral keyed hashes of your network address (per IPv4 address or IPv6 /64, and per IPv6 /48 for flood caps). Rate-limit counters stay in memory and expire within minutes; matchmaker block salts rotate daily and unused salts are deleted after their receipts and blocks expire.</li>
+      <li><b>Optional room pseudonyms:</b> if a room uses optional keypair pseudonyms, the server checks a 30-second challenge in memory and only sees a derived tag for that room, never an account.</li>
+    </ul>
 
     <h2>Shared song pages</h2>
     <p>When you share a song or a party from noobify, the link opens a page made entirely from what's in the link: the song's name and where it's from. Nothing about you or the person opening it is kept.</p>

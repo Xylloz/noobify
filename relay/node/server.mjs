@@ -13,12 +13,16 @@ import {
   createNodeRuntime,
   DEFAULT_MAX_BUFFERED_BYTES,
   DEFAULT_MAX_GLOBAL_BUFFERED_BYTES,
+  DEFAULT_MAX_OBJECT_QUEUE,
+  DEFAULT_MAX_SOCKET_QUEUE,
 } from "./runtime.mjs";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_LISTEN_BACKLOG = 4096;
 export const DEFAULT_MAX_CONCURRENT_SOCKETS = 8000;
+export const DEFAULT_MAX_SOCKETS_PER_IP = 24;
+export const DEFAULT_MAX_SOCKETS_PER_48 = 96;
 export const DEFAULT_MAX_RSS_MB = 2500;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024;
 export const DEFAULT_MAX_HTTP_BODY_BYTES = 64 * 1024;
@@ -173,6 +177,10 @@ export async function createRelayServer(options = {}) {
   }
 
   const maxConcurrentSockets = Number(options.maxConcurrentSockets ?? env.MAX_CONCURRENT_SOCKETS ?? DEFAULT_MAX_CONCURRENT_SOCKETS);
+  const maxSocketsPerIp = Number(options.maxSocketsPerIp ?? env.MAX_SOCKETS_PER_IP ?? DEFAULT_MAX_SOCKETS_PER_IP);
+  const maxSocketsPer48 = Number(options.maxSocketsPer48 ?? env.MAX_SOCKETS_PER_48 ?? DEFAULT_MAX_SOCKETS_PER_48);
+  const maxObjectQueue = Number(options.maxObjectQueue ?? env.MAX_OBJECT_QUEUE ?? DEFAULT_MAX_OBJECT_QUEUE);
+  const maxSocketQueue = Number(options.maxSocketQueue ?? env.MAX_SOCKET_QUEUE ?? DEFAULT_MAX_SOCKET_QUEUE);
   const maxRssMb = Number(options.maxRssMb ?? env.MAX_RSS_MB ?? DEFAULT_MAX_RSS_MB);
   const maxFrameBytes = Number(options.maxFrameBytes ?? env.MAX_FRAME_BYTES ?? DEFAULT_MAX_FRAME_BYTES);
   const maxBufferedBytes = Number(options.maxBufferedBytes ?? env.MAX_BUFFERED_BYTES ?? DEFAULT_MAX_BUFFERED_BYTES);
@@ -232,6 +240,8 @@ export async function createRelayServer(options = {}) {
     useJsonAttachments: options.useJsonAttachments === true,
     rateLimitMaxKeys: options.rateLimitMaxKeys,
     rateLimitOverrides: options.rateLimitOverrides,
+    maxObjectQueue,
+    maxSocketQueue,
     onStorageWrite: options.onStorageWrite,
     _disableOrderingGateForTest: options._disableOrderingGateForTest === true,
   });
@@ -242,6 +252,8 @@ export async function createRelayServer(options = {}) {
   let drainPromise = null;
 
   const activeSockets = new Set(); // ws instances
+  const socketsByIp = new Map(); // normalized IPv4 or IPv6 /64 -> concurrent count
+  const socketsBy48 = new Map(); // normalized IPv6 /48 -> concurrent count (only when distinct from /64)
   const slowSockets = new Set(); // RelayWebSocket instances with bufferedAmount > 0 (O(1) when healthy)
   const globalBudget = {
     maxTotalBytes: maxGlobalBufferedBytes,
@@ -284,12 +296,14 @@ export async function createRelayServer(options = {}) {
   };
   const refusals = {
     maxSockets: 0,
+    perIpSockets: 0,
     maxRss: 0,
     draining: 0,
     untrustedProxy: 0,
     badOrigin: 0,
     slowReader: 0,
     badUpgrade: 0,
+    queueOverflow: 0,
   };
   const wsHandlerErrors = { message: 0, close: 0, error: 0 };
   const logOperationalError = (scope, err) => {
@@ -338,6 +352,40 @@ export async function createRelayServer(options = {}) {
       return { ok: false, status: 503, error: "loopback_proxy_untrusted" };
     }
     return { ok: true, ip: peer };
+  }
+
+  function reserveAddressSlot(clientIp) {
+    const ipKey = normalizeIp(clientIp);
+    const p48Key = normalizeIpForReport(clientIp);
+    const has48 = p48Key !== ipKey;
+    const curIp = socketsByIp.get(ipKey) || 0;
+    if (curIp >= maxSocketsPerIp) {
+      refusals.perIpSockets++;
+      return { ok: false, error: "too_many_sockets_per_ip" };
+    }
+    const cur48 = has48 ? socketsBy48.get(p48Key) || 0 : 0;
+    if (has48 && cur48 >= maxSocketsPer48) {
+      refusals.perIpSockets++;
+      return { ok: false, error: "too_many_sockets_per_subnet" };
+    }
+    socketsByIp.set(ipKey, curIp + 1);
+    if (has48) socketsBy48.set(p48Key, cur48 + 1);
+    let released = false;
+    return {
+      ok: true,
+      release() {
+        if (released) return;
+        released = true;
+        const nextIp = (socketsByIp.get(ipKey) || 1) - 1;
+        if (nextIp <= 0) socketsByIp.delete(ipKey);
+        else socketsByIp.set(ipKey, nextIp);
+        if (has48) {
+          const next48 = (socketsBy48.get(p48Key) || 1) - 1;
+          if (next48 <= 0) socketsBy48.delete(p48Key);
+          else socketsBy48.set(p48Key, next48);
+        }
+      },
+    };
   }
 
   function checkAdmission() {
@@ -496,6 +544,8 @@ export async function createRelayServer(options = {}) {
         const lagP99Ms = Math.round((elMonitor.percentile(99) / 1e6) * 100) / 100;
         writeJsonResponse(res, 200, {
           sockets: activeSockets.size,
+          socketsByIpSize: socketsByIp.size,
+          socketsBy48Size: socketsBy48.size,
           rooms: rtMetrics.rooms,
           publicRooms: rtMetrics.publicRooms,
           privateRooms: rtMetrics.privateRooms,
@@ -670,133 +720,155 @@ export async function createRelayServer(options = {}) {
         return;
       }
 
-      // 4. Dispatch upgrade request through relay/src worker.
-      const workerReq = buildWorkerRequest(req, ipRes.ip, null);
-      const workerRes = await runtime.fetch(workerReq);
-
-      if (workerRes.status !== 101 || !workerRes.webSocket || !workerRes.webSocket._peer) {
-        if (!socketClosed && !socket.destroyed) {
-          const text = await workerRes.text().catch(() => "");
-          const extra = {};
-          workerRes.headers.forEach((v, k) => {
-            extra[k] = v;
-          });
-          const lines = [
-            `HTTP/1.1 ${workerRes.status} Error`,
-            `Content-Length: ${Buffer.byteLength(text)}`,
-            "Connection: close",
-          ];
-          for (const [k, v] of Object.entries(extra)) {
-            if (k.toLowerCase() === "content-length" || k.toLowerCase() === "connection") continue;
-            lines.push(`${k}: ${v}`);
-          }
-          socket.write(lines.join("\r\n") + "\r\n\r\n" + text);
-          socket.destroy();
-        }
-        return;
-      }
-
-      const relayWs = workerRes.webSocket._peer;
-      const doHost = relayWs._doHost;
-      const cleanupGhost = (code, reason) => {
-        relayWs.close(code, reason);
-        if (doHost) {
-          doHost.dispatchWebSocketClose(relayWs, code, reason, false).catch((err) => logOperationalError("close", err));
-        }
-      };
-
-      // T5: if client dropped during async worker.fetch, clean up the accepted DO socket immediately.
-      if (socketClosed || socket.destroyed) {
-        cleanupGhost(1006, "aborted_upgrade");
-        return;
-      }
-
-      // Re-check admission in case limits tripped while worker.fetch was running.
-      const adm2 = checkAdmission();
-      if (!adm2.ok) {
-        cleanupGhost(1013, "overloaded");
-        writeRawUpgradeError(socket, 503, "Service Unavailable", { error: adm2.error }, { "Retry-After": "15" });
+      // T1: per-IP (/64 or IPv4) and per-/48 concurrent socket cap across rooms.
+      const addrSlot = reserveAddressSlot(ipRes.ip);
+      if (!addrSlot.ok) {
+        writeRawUpgradeError(socket, 429, "Too Many Requests", { error: addrSlot.error }, { "Retry-After": "15" });
         return;
       }
 
       let upgraded = false;
       try {
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          upgraded = true;
-          ws._isAlive = true;
-          activeSockets.add(ws);
-          ws.on("pong", () => {
-            ws._isAlive = true;
-          });
+        // 4. Dispatch upgrade request through relay/src worker.
+        const workerReq = buildWorkerRequest(req, ipRes.ip, null);
+        const workerRes = await runtime.fetch(workerReq);
 
-          relayWs._attachTransport(
-            {
-              send(data) {
-                if (ws.readyState === 1) ws.send(data);
-              },
-              close(code, reason) {
-                if (ws.readyState === 0 || ws.readyState === 1) {
-                  ws.close(code, reason);
-                }
-              },
-              terminate(code, reason) {
-                try {
-                  ws.close(code, reason);
-                } catch {}
-                ws.terminate();
-              },
-              getBufferedAmount() {
-                return ws.bufferedAmount || 0;
-              },
-            },
-            {
-              maxBufferedBytes,
-              globalBudget,
-              onSlowClose() {
-                refusals.slowReader++;
-              },
-            },
-          );
-
-          let closed = false;
-          const handleClose = (code, reasonBuf) => {
-            if (closed) return;
-            closed = true;
-            activeSockets.delete(ws);
-            const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf || "");
-            if (doHost) {
-              doHost.dispatchWebSocketClose(relayWs, code || 1006, reason, code === 1000).catch((err) => logOperationalError("close", err));
+        if (workerRes.status !== 101 || !workerRes.webSocket || !workerRes.webSocket._peer) {
+          if (!socketClosed && !socket.destroyed) {
+            const text = await workerRes.text().catch(() => "");
+            const extra = {};
+            workerRes.headers.forEach((v, k) => {
+              extra[k] = v;
+            });
+            const lines = [
+              `HTTP/1.1 ${workerRes.status} Error`,
+              `Content-Length: ${Buffer.byteLength(text)}`,
+              "Connection: close",
+            ];
+            for (const [k, v] of Object.entries(extra)) {
+              if (k.toLowerCase() === "content-length" || k.toLowerCase() === "connection") continue;
+              lines.push(`${k}: ${v}`);
             }
-          };
+            socket.write(lines.join("\r\n") + "\r\n\r\n" + text);
+            socket.destroy();
+          }
+          return;
+        }
 
-          ws.on("message", (data, isBinary) => {
+        const relayWs = workerRes.webSocket._peer;
+        const doHost = relayWs._doHost;
+        const cleanupGhost = (code, reason) => {
+          relayWs.close(code, reason);
+          if (doHost) {
+            doHost.dispatchWebSocketClose(relayWs, code, reason, false).catch((err) => logOperationalError("close", err));
+          }
+        };
+
+        // T5: if client dropped during async worker.fetch, clean up the accepted DO socket immediately.
+        if (socketClosed || socket.destroyed) {
+          cleanupGhost(1006, "aborted_upgrade");
+          return;
+        }
+
+        // Re-check admission in case limits tripped while worker.fetch was running.
+        const adm2 = checkAdmission();
+        if (!adm2.ok) {
+          cleanupGhost(1013, "overloaded");
+          writeRawUpgradeError(socket, 503, "Service Unavailable", { error: adm2.error }, { "Retry-After": "15" });
+          return;
+        }
+
+        try {
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            upgraded = true;
             ws._isAlive = true;
-            if (!doHost) return;
-            const msg = isBinary
-              ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-              : data.toString("utf8");
-            doHost.dispatchWebSocketMessage(relayWs, msg).catch((err) => logOperationalError("message", err));
-          });
+            activeSockets.add(ws);
+            ws.on("pong", () => {
+              ws._isAlive = true;
+            });
 
-          ws.on("close", handleClose);
+            relayWs._attachTransport(
+              {
+                send(data) {
+                  if (ws.readyState === 1) ws.send(data);
+                },
+                close(code, reason) {
+                  if (ws.readyState === 0 || ws.readyState === 1) {
+                    ws.close(code, reason);
+                  }
+                },
+                terminate(code, reason) {
+                  try {
+                    ws.close(code, reason);
+                  } catch {}
+                  ws.terminate();
+                },
+                getBufferedAmount() {
+                  return ws.bufferedAmount || 0;
+                },
+              },
+              {
+                maxBufferedBytes,
+                globalBudget,
+                onSlowClose() {
+                  refusals.slowReader++;
+                },
+              },
+            );
 
-          ws.on("error", (err) => {
-            if (closed) return;
-            closed = true;
-            activeSockets.delete(ws);
-            if (doHost) {
-              doHost.dispatchWebSocketError(relayWs, err).catch((e) => logOperationalError("error", e));
-            }
+            let closed = false;
+            const handleClose = (code, reasonBuf) => {
+              if (closed) return;
+              closed = true;
+              activeSockets.delete(ws);
+              addrSlot.release();
+              const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf || "");
+              if (doHost) {
+                doHost.dispatchWebSocketClose(relayWs, code || 1006, reason, code === 1000).catch((err) => logOperationalError("close", err));
+              }
+            };
+
+            ws.on("message", (data, isBinary) => {
+              ws._isAlive = true;
+              if (!doHost) return;
+              const msg = isBinary
+                ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+                : data.toString("utf8");
+              doHost
+                .dispatchWebSocketMessage(relayWs, msg)
+                .then((res) => {
+                  if (res && res.dropped && (res.reason === "frame_flood" || res.reason === "queue_overflow")) {
+                    refusals.queueOverflow++;
+                  }
+                })
+                .catch((err) => logOperationalError("message", err));
+            });
+
+            ws.on("close", handleClose);
+
+            ws.on("error", (err) => {
+              if (closed) return;
+              closed = true;
+              activeSockets.delete(ws);
+              addrSlot.release();
+              if (doHost) {
+                doHost.dispatchWebSocketError(relayWs, err).catch((e) => logOperationalError("error", e));
+              }
+            });
           });
-        });
-      } catch {
-        if (!upgraded) cleanupGhost(1006, "upgrade_failed");
-        try { socket.destroy(); } catch {}
-        return;
-      }
-      // If wss.handleUpgrade rejected synchronously without invoking the callback, clean up the DO socket.
-      if (!upgraded) {
-        cleanupGhost(1006, "upgrade_rejected");
+        } catch {
+          if (!upgraded) cleanupGhost(1006, "upgrade_failed");
+          try { socket.destroy(); } catch {}
+          return;
+        }
+        // If wss.handleUpgrade rejected synchronously without invoking the callback, clean up the DO socket.
+        if (!upgraded) {
+          cleanupGhost(1006, "upgrade_rejected");
+        }
+      } finally {
+        if (!upgraded) {
+          addrSlot.release();
+        }
       }
     } catch {
       try {

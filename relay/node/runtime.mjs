@@ -308,20 +308,34 @@ export class RelayWebSocket {
 //   while in flight and re-acquires it on return, preventing AB-BA deadlocks and freezes.
 const activeDoContext = new AsyncLocalStorage();
 
+export const DEFAULT_MAX_OBJECT_QUEUE = 256;
+export const DEFAULT_MAX_SOCKET_QUEUE = 64;
+
+export class ObjectQueueOverflowError extends Error {
+  constructor(message = "object_queue_overflow") {
+    super(message);
+    this.name = "ObjectQueueOverflowError";
+  }
+}
+
 class ObjectGate {
-  constructor(bypass = false) {
+  constructor(bypass = false, maxQueue = DEFAULT_MAX_OBJECT_QUEUE) {
     this.bypass = bypass;
+    this.maxQueue = maxQueue;
     this.locked = false;
     this.queue = [];
     this.blockDepth = 0;
     this.inFlight = 0;
   }
 
-  acquire() {
+  acquire(bounded = false) {
     if (this.bypass) return Promise.resolve();
     if (!this.locked) {
       this.locked = true;
       return Promise.resolve();
+    }
+    if (bounded && this.queue.length >= this.maxQueue) {
+      return Promise.reject(new ObjectQueueOverflowError());
     }
     return new Promise((resolve) => {
       this.queue.push(resolve);
@@ -338,9 +352,14 @@ class ObjectGate {
     }
   }
 
-  async run(host, fn) {
+  async run(host, fn, { bounded = false } = {}) {
     this.inFlight++;
-    await this.acquire();
+    try {
+      await this.acquire(bounded);
+    } catch (err) {
+      this.inFlight--;
+      throw err;
+    }
     const ev = { host, held: !this.bypass, ended: false, reacquirePromise: null };
     try {
       return await activeDoContext.run(ev, fn);
@@ -850,10 +869,22 @@ class AlarmScheduler {
 
 // Host container for a single Durable Object instance.
 class DurableObjectHost {
-  constructor({ namespace, objectId, Cls, env, storage, bypassGate = false, onPoisoned = null }) {
+  constructor({
+    namespace,
+    objectId,
+    Cls,
+    env,
+    storage,
+    bypassGate = false,
+    maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
+    maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
+    onPoisoned = null,
+  }) {
     this.namespace = namespace;
     this.objectId = objectId;
-    this.gate = new ObjectGate(bypassGate);
+    this.gate = new ObjectGate(bypassGate, maxObjectQueue);
+    this.maxSocketQueue = maxSocketQueue;
+    this._socketPending = new Map(); // RelayWebSocket -> queued message count
     this.sockets = new Set(); // RelayWebSocket
     this.lastActivityAt = Date.now();
     this.storage = storage;
@@ -926,18 +957,54 @@ class DurableObjectHost {
   }
 
   async dispatchWebSocketMessage(ws, message) {
+    if (ws.readyState === 3) return { dropped: true, reason: "closed" };
+    const pending = this._socketPending.get(ws) || 0;
+    const dropOverflow = (reason) => {
+      try {
+        ws.close(1008, reason);
+      } catch {}
+      try {
+        ws._transport?.terminate?.(1008, reason);
+      } catch {}
+      return { dropped: true, reason };
+    };
+    if (pending >= this.maxSocketQueue) {
+      return dropOverflow("frame_flood");
+    }
+    if (!this.gate.bypass && this.gate.locked && this.gate.queue.length >= this.gate.maxQueue) {
+      return dropOverflow("queue_overflow");
+    }
+    this._socketPending.set(ws, pending + 1);
     this.touch();
-    return await this.gate.run(this, async () => {
-      this.touch();
-      if (typeof this.instance.webSocketMessage === "function") {
-        await this.instance.webSocketMessage(ws, message);
+    try {
+      await this.gate.run(
+        this,
+        async () => {
+          if (ws.readyState === 3) return;
+          this.touch();
+          if (typeof this.instance.webSocketMessage === "function") {
+            await this.instance.webSocketMessage(ws, message);
+          }
+        },
+        { bounded: true },
+      );
+      return { dropped: false };
+    } catch (err) {
+      if (err instanceof ObjectQueueOverflowError) {
+        return dropOverflow("queue_overflow");
       }
-    });
+      throw err;
+    } finally {
+      const left = (this._socketPending.get(ws) || 1) - 1;
+      if (left <= 0) this._socketPending.delete(ws);
+      else this._socketPending.set(ws, left);
+    }
   }
 
   async dispatchWebSocketClose(ws, code, reason, wasClean) {
     this.touch();
     this.sockets.delete(ws);
+    this._socketPending.delete(ws);
     ws.readyState = 3;
     return await this.gate.run(this, async () => {
       this.touch();
@@ -950,6 +1017,7 @@ class DurableObjectHost {
   async dispatchWebSocketError(ws, error) {
     this.touch();
     this.sockets.delete(ws);
+    this._socketPending.delete(ws);
     ws.readyState = 3;
     return await this.gate.run(this, async () => {
       this.touch();
@@ -979,12 +1047,22 @@ class DurableObjectHost {
 
 // Durable Object Namespace binding (env.PUBLIC_ROOMS, env.DIRECTORY, env.MATCHMAKER, env.ROOMS, env.STATS).
 class LocalDurableObjectNamespace {
-  constructor({ name, Cls, getEnv, createStorage, bypassGate = false }) {
+  constructor({
+    name,
+    Cls,
+    getEnv,
+    createStorage,
+    bypassGate = false,
+    maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
+    maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
+  }) {
     this.name = name;
     this._Cls = Cls;
     this._getEnv = getEnv;
     this._createStorage = createStorage;
     this._bypassGate = bypassGate;
+    this._maxObjectQueue = maxObjectQueue;
+    this._maxSocketQueue = maxSocketQueue;
     this._hosts = new Map(); // objectId -> DurableObjectHost
   }
 
@@ -1013,6 +1091,8 @@ class LocalDurableObjectNamespace {
         env: this._getEnv(),
         storage,
         bypassGate: this._bypassGate,
+        maxObjectQueue: this._maxObjectQueue,
+        maxSocketQueue: this._maxSocketQueue,
         onPoisoned: (id) => {
           if (this._hosts.get(id) === host) this._hosts.delete(id);
         },
@@ -1247,6 +1327,8 @@ export async function createNodeRuntime({
   useJsonAttachments = false,
   rateLimitMaxKeys = 50_000,
   rateLimitOverrides = null,
+  maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
+  maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
   onStorageWrite = null,
   onRuntimeError = null,
   _disableOrderingGateForTest = false,
@@ -1453,6 +1535,8 @@ export async function createNodeRuntime({
     getEnv,
     createStorage: createKvStorage,
     bypassGate: _disableOrderingGateForTest,
+    maxObjectQueue,
+    maxSocketQueue,
   });
   namespaces.DIRECTORY = new LocalDurableObjectNamespace({
     name: "DIRECTORY",

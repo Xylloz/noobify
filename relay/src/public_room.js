@@ -62,6 +62,8 @@ export const MAX_FRAME_BYTES = 8 * 1024;
 export const MAX_NOW_BYTES = 7600;
 export const MAX_CHAT_CHARS = 240;
 export const MAX_CHAT_HISTORY = 50;
+export const FRAME_FLOOD_STRIKE_LIMIT = 10;
+export const FRAME_FLOOD_WINDOW_MS = 10_000;
 export const EMPTY_GRACE_MS = 30_000;
 export const NEVER_JOINED_TTL_MS = 5 * 60_000;
 // R4-B7: hard cap on total time an empty room may stay alive regardless of ticket mints.
@@ -300,6 +302,7 @@ export class PublicRoom {
     this.chatKilledAt = 0;
     this.chatHistory = [];
     this.authingSockets = new WeakSet();
+    this.frameStrikes = new Map();
     this.moderation = new RoomModeration({ trackValidator: validateTrack });
     this.pseudonym = new RoomPseudonym({ relayOrigin: this.env?.RELAY_ORIGIN });
     this.ended = false;
@@ -1091,8 +1094,28 @@ export class PublicRoom {
     const frameRes = takeBucketToken(seen.rlFrame, 20, 10, now, 1);
     this._patchAttachment(ws, { rlFrame: frameRes.state });
     if (!frameRes.allowed) {
+      const prev = this.frameStrikes.get(ws);
+      const strikes = prev && now - prev.at <= FRAME_FLOOD_WINDOW_MS ? prev.count + 1 : 1;
+      this.frameStrikes.set(ws, { count: strikes, at: now });
+      if (strikes >= FRAME_FLOOD_STRIKE_LIMIT) {
+        this.frameStrikes.delete(ws);
+        try {
+          ws.send(JSON.stringify({ error: "rate_limited", scope: "frame", closing: true }));
+        } catch {}
+        try {
+          ws.close(1008, "frame_flood");
+        } catch {}
+        await this.webSocketClose(ws);
+        return;
+      }
       ws.send(JSON.stringify({ error: "rate_limited", scope: "frame" }));
       return;
+    }
+    if (this.frameStrikes.size > 0) {
+      const prev = this.frameStrikes.get(ws);
+      if (prev && now - prev.at > FRAME_FLOOD_WINDOW_MS) {
+        this.frameStrikes.delete(ws);
+      }
     }
 
     if (isPlainObject(msg.roster_sync)) {
@@ -1378,6 +1401,7 @@ export class PublicRoom {
 
   async webSocketClose(ws) {
     await this.ensureLoaded();
+    this.frameStrikes.delete(ws);
     const seen = ws.deserializeAttachment() || {};
     if (seen.closed) return;
     ws.serializeAttachment({ closed: true });
