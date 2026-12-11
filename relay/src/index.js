@@ -78,6 +78,7 @@ import { routeDirectory } from "./directory.js";
 export { Directory } from "./directory.js";
 import { routeMatchmaker } from "./matchmaker.js";
 export { Matchmaker } from "./matchmaker.js";
+import { routeRadio } from "./house_radio.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -308,6 +309,8 @@ export default {
       if (dir) return dir;
       const mm = await routeMatchmaker(request, env, url);
       if (mm) return mm;
+      const rad = routeRadio(request, env, url);
+      if (rad) return rad;
       const pub = await routePublicRoom(request, env, url);
       if (pub) return pub;
     }
