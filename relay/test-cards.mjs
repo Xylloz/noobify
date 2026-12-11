@@ -110,6 +110,13 @@ let id, token;
   check(!html.includes("/home/") && !html.includes("Le Freak.flac"), "never a file's name or folder");
   check(!html.includes(token) && !html.includes("delete_hash"), "never its token");
   check(html.includes("Evening Listener") && html.includes("Peak 8 PM") && html.includes(`<span class="nb">70% Spotify</span> · <span class="nb">30% Local files</span>`) && html.includes("Funk &#38; soul"), "its rhythm, where from, its sound");
+  // (No cover: the app's placeholder, a person or a note on its own tint, not a bare square.)
+  check(!html.includes(`<span class="noart"></span>`), "no cover is never an empty square");
+  const chic = html.match(/<li><svg class="noart"[^>]*>(.*?)<\/svg><span>Chic<\/span>/);
+  check(!!chic && /<circle/.test(chic[1]) && /class="person"/.test(chic[1]), "an artist without a picture: a person on a circle");
+  const freak = html.match(/<li><svg class="noart"[^>]*>(.*?)<\/svg><span class="w"><span class="t">Le Freak/);
+  check(!!freak && /class="note"/.test(freak[1]) && /<rect/.test(freak[1]), "a song without a cover: a note on a square");
+  check(!/<svg class="noart"[^>]*>[^<]*(Chic|Freak)/.test(html), "the placeholder carries no words of its own");
   check(html.includes("9× on Dec 4"), "and what was on repeat");
   const [, none] = await pageOf(`/r/${id}`);
   check(none === "", "a stats card is no page under /r/");

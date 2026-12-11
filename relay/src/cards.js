@@ -333,9 +333,26 @@ export function funnel(env) {
 
 const bar = (pct, colour) => `<svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true"><rect width="100" height="6" rx="3" fill="${MIDNIGHT.hover}"/><rect width="${Math.max(3, pct)}" height="6" rx="3" fill="${colour}"/></svg>`;
 
+// No cover: as the app draws one (`views::cover`), a person or a note on a quiet tint
+// picked by the name, drawn in the page itself (an SVG: nothing fetched, nothing styled
+// inline, so the page's rules hold).
+const TINTS = ["#4a5530", "#3d3160", "#2c5258", "#552d55", "#30543a", "#5a3434", "#2f3f63", "#5a4a2c"];
+function tintOf(seed) {
+  let h = 0;
+  for (const c of String(seed)) h = (h * 31 + c.codePointAt(0)) >>> 0;
+  return TINTS[h % TINTS.length];
+}
+const NOTE = `<g class="note" fill="${MIDNIGHT.text}" fill-opacity="0.55"><ellipse cx="18.5" cy="32.5" rx="4.6" ry="3.7"/><ellipse cx="31.5" cy="29.5" rx="4.6" ry="3.7"/><path d="M20.8 32.5V16.4l15 -3.4v16.5h-2.4V16l-10.2 2.3v14.2z"/></g>`;
+const PERSON = `<g class="person" fill="${MIDNIGHT.text}" fill-opacity="0.55"><circle cx="24" cy="19" r="6.5"/><path d="M12.5 36c0-6.4 5.2-10 11.5-10s11.5 3.6 11.5 10z"/></g>`;
+function noArt(seed, artist) {
+  const tint = tintOf(seed);
+  const back = artist ? `<circle cx="24" cy="24" r="24" fill="${tint}"/>` : `<rect width="48" height="48" rx="8" fill="${tint}"/>`;
+  return `<svg class="noart" viewBox="0 0 48 48" aria-hidden="true">${back}${artist ? PERSON : NOTE}</svg>`;
+}
+
 function songRow(s) {
   const link = playLink(s);
-  const art = s.art ? `<img src="${escape(s.art)}" alt="" referrerpolicy="no-referrer">` : `<span class="noart"></span>`;
+  const art = s.art ? `<img src="${escape(s.art)}" alt="" referrerpolicy="no-referrer">` : noArt(s.t, false);
   const words = `<span class="t">${escape(s.t)}</span>${s.a ? `<span class="a">${escape(s.a)}</span>` : ""}`;
   return `<li>${art}<span class="w">${words}</span>${link ? `<a class="play" href="${escape(link)}" aria-label="${escape(`Play ${s.t} in noobify`)}">Play</a>` : ""}</li>`;
 }
@@ -353,7 +370,7 @@ function statsBody(c) {
     const bars = c.rhythm.hours.map((h, i) => `<rect x="${i * 10 + 1}" y="${40 - Math.max(2, (h / most) * 40)}" width="8" height="${Math.max(2, (h / most) * 40)}" rx="2" fill="${i === c.rhythm.peak ? MIDNIGHT.accent : "#3a3c44"}"/>`).join("");
     parts.push(`<h2>Listening rhythm</h2><div class="rhythm"><b>${escape(c.rhythm.who)}</b><span>Peak ${hourName(c.rhythm.peak)}</span><svg viewBox="0 0 240 40" preserveAspectRatio="none" aria-hidden="true">${bars}</svg></div>`);
   }
-  if (c.artists) parts.push(`<h2>Top artists</h2><ol class="artists">${c.artists.map((a) => `<li>${a.art ? `<img src="${escape(a.art)}" alt="" referrerpolicy="no-referrer">` : `<span class="noart"></span>`}<span>${escape(a.t)}</span></li>`).join("")}</ol>`);
+  if (c.artists) parts.push(`<h2>Top artists</h2><ol class="artists">${c.artists.map((a) => `<li>${a.art ? `<img src="${escape(a.art)}" alt="" referrerpolicy="no-referrer">` : noArt(a.t, true)}<span>${escape(a.t)}</span></li>`).join("")}</ol>`);
   if (c.songs) parts.push(`<h2>Top songs</h2><ol class="songs">${c.songs.map(songRow).join("")}</ol>`);
   if (c.album) parts.push(`<h2>Top album</h2><ol class="songs">${songRow(c.album)}</ol>`);
   if (c.repeat) parts.push(`<h2>On repeat</h2><ol class="songs">${songRow({ ...c.repeat, a: `${c.repeat.a ? `${c.repeat.a} · ` : ""}${c.repeat.times}× on ${c.repeat.day}` })}</ol>`);
@@ -422,9 +439,9 @@ h2{font-size:14px;color:var(--dim);margin:18px 0 8px;font-weight:700}
 .rhythm b{font-size:19px}.rhythm span{color:var(--dim);font-size:14px;margin-left:8px}.rhythm svg{display:block;width:100%;height:56px;margin-top:8px}
 ol,ul{list-style:none;padding:0;margin:0}
 .artists{display:flex;gap:10px}.artists li{flex:0 1 calc((100% - 20px) / 3);min-width:0;text-align:center;font-size:15px;overflow-wrap:break-word}
-.artists img,.artists .noart{display:block;width:100%;aspect-ratio:1;border-radius:50%;object-fit:cover;background:var(--hover);margin-bottom:6px}
+.artists img{display:block;width:100%;aspect-ratio:1;border-radius:50%;object-fit:cover;background:var(--hover);margin-bottom:6px}.artists .noart{display:block;width:100%;height:auto;aspect-ratio:1;margin-bottom:6px}
 .songs li{display:flex;gap:12px;align-items:center;padding:6px 0}
-.songs img,.songs .noart{flex:none;width:48px;height:48px;border-radius:8px;object-fit:cover;background:var(--hover)}
+.songs img{flex:none;width:48px;height:48px;border-radius:8px;object-fit:cover;background:var(--hover)}.songs .noart{flex:none;width:48px;height:48px}
 .songs .w{flex:1;min-width:0}.songs .t{display:block;font-weight:600;overflow-wrap:anywhere}.songs .a{display:block;color:var(--dim);font-size:14px;overflow-wrap:anywhere}
 .play{flex:none;color:var(--a2);font-weight:600;font-size:14px;text-decoration:none;padding:10px 4px;min-height:44px;display:flex;align-items:center}
 .said{margin:0}.nb{display:inline-block;max-width:100%;overflow-wrap:anywhere}.quiet{color:var(--dim);font-size:14px;margin:8px 0 0}
