@@ -20,6 +20,7 @@ export const MAX_DELETE_BATCH_KEYS = 128;
 export const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
 export const DEFAULT_IDLE_TTL_MS = 120_000;
 export const DEFAULT_IDLE_SWEEP_MS = 30_000;
+export const DEFAULT_ERASURE_TRUNCATE_MS = 5_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 // Keys that stay strictly in memory and are never written to SQLite.
@@ -75,7 +76,12 @@ export function openPrivateSqlite(filePath) {
   const db = new DatabaseSync(filePath);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec("PRAGMA secure_delete = ON;");
   db.exec("PRAGMA busy_timeout = 5000;");
+  // T3 crash-restart guarantee: truncate any leftover WAL frames from a prior crash.
+  try {
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  } catch {}
   enforceOwnerOnlyPerms(filePath);
   return db;
 }
@@ -343,14 +349,21 @@ export class DurableObjectId {
 }
 
 // SQLite-backed + memory-tiered KV storage for a single Durable Object.
+// Atomicity note (Cloudflare difference #2): multi-key put(entries) and delete(keys[])
+// execute inside a single synchronous SQLite transaction (BEGIN IMMEDIATE..COMMIT).
+// Single-key calls inside one DO event are serialized by ObjectGate; because cross-DO
+// fetches may yield the gate to another DO sharing kv.sqlite, we do not hold an open
+// SQLite transaction across awaits. Every persisted key (meta, mod:salt, ban:*, mute:*,
+// x:*, key, owner) is independently valid if a crash occurs between separate puts.
 class TieredKvStorage {
-  constructor({ db, dbPath, namespace, objectId, alarmScheduler, onWrite }) {
+  constructor({ db, dbPath, namespace, objectId, alarmScheduler, onWrite, markErasureDirty }) {
     this._db = db;
     this._dbPath = dbPath;
     this._ns = namespace;
     this._id = objectId;
     this._alarms = alarmScheduler;
     this._onWrite = onWrite || null;
+    this._markErasureDirty = markErasureDirty || null;
     this._mem = new Map();
     this._persisted = new Map(); // key -> cloned object/value
     this._persistedJson = new Map(); // key -> last JSON written to SQLite (for write-on-change)
@@ -360,6 +373,20 @@ class TieredKvStorage {
     this._stmtPut = db.prepare("INSERT OR REPLACE INTO do_kv (ns, obj_id, k, v) VALUES (?, ?, ?, ?)");
     this._stmtDelOne = db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ? AND k = ?");
     this._stmtDelAll = db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ?");
+  }
+
+  _runInTx(fn) {
+    this._db.exec("BEGIN IMMEDIATE;");
+    try {
+      const res = fn();
+      this._db.exec("COMMIT;");
+      return res;
+    } catch (err) {
+      try {
+        this._db.exec("ROLLBACK;");
+      } catch {}
+      throw err;
+    }
   }
 
   _ensureHydrated() {
@@ -401,8 +428,14 @@ class TieredKvStorage {
     this._ensureHydrated();
     if (typeof keyOrEntries === "object" && keyOrEntries !== null && !Array.isArray(keyOrEntries)) {
       const entries = Object.entries(keyOrEntries);
-      for (let i = 0; i < entries.length; i++) {
-        this._putOne(entries[i][0], entries[i][1]);
+      if (entries.length > 1) {
+        this._runInTx(() => {
+          for (let i = 0; i < entries.length; i++) {
+            this._putOne(entries[i][0], entries[i][1]);
+          }
+        });
+      } else if (entries.length === 1) {
+        this._putOne(entries[0][0], entries[0][1]);
       }
       return;
     }
@@ -415,13 +448,18 @@ class TieredKvStorage {
       return;
     }
     const json = JSON.stringify(value);
-    if (this._persistedJson.get(key) === json) {
+    const prevJson = this._persistedJson.get(key);
+    if (prevJson === json) {
       // Unchanged: skip SQLite write.
       return;
     }
     this._stmtPut.run(this._ns, this._id, key, json);
     this._persistedJson.set(key, json);
     this._persisted.set(key, cloneValue(value));
+    // Overwriting an existing key (e.g. salt rotation) leaves old bytes in WAL until truncated.
+    if (prevJson !== undefined && this._markErasureDirty) {
+      this._markErasureDirty("kv");
+    }
     if (this._onWrite) this._onWrite("kv_put", key);
   }
 
@@ -431,11 +469,16 @@ class TieredKvStorage {
       if (keyOrKeys.length > MAX_DELETE_BATCH_KEYS) {
         throw new Error(`Cannot delete more than ${MAX_DELETE_BATCH_KEYS} keys at once`);
       }
-      let deleted = 0;
-      for (let i = 0; i < keyOrKeys.length; i++) {
-        if (this._deleteOne(keyOrKeys[i])) deleted++;
+      if (keyOrKeys.length > 1) {
+        return this._runInTx(() => {
+          let deleted = 0;
+          for (let i = 0; i < keyOrKeys.length; i++) {
+            if (this._deleteOne(keyOrKeys[i])) deleted++;
+          }
+          return deleted;
+        });
       }
-      return deleted;
+      return keyOrKeys.length === 1 && this._deleteOne(keyOrKeys[0]) ? 1 : 0;
     }
     return this._deleteOne(keyOrKeys);
   }
@@ -448,6 +491,7 @@ class TieredKvStorage {
     this._persistedJson.delete(key);
     if (existed) {
       this._stmtDelOne.run(this._ns, this._id, key);
+      if (this._markErasureDirty) this._markErasureDirty("kv");
       if (this._onWrite) this._onWrite("kv_delete", key);
     }
     return existed;
@@ -461,14 +505,10 @@ class TieredKvStorage {
     this._persistedJson.clear();
     if (hadPersisted) {
       this._stmtDelAll.run(this._ns, this._id);
-      // Erasure guarantee: truncate WAL so deleted room bans and address hashes
-      // are immediately erased from both the main DB and the WAL file.
-      try {
-        this._db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-        enforceOwnerOnlyPerms(this._dbPath);
-      } catch {
-        // Checkpoint may defer if another statement is busy; shutdown always truncates.
-      }
+      // T3 + A1: secure_delete=ON zeroes pages in kv.sqlite immediately; batched WAL
+      // truncation flushes and truncates kv.sqlite-wal within <=10s without blocking
+      // the event loop per room close.
+      if (this._markErasureDirty) this._markErasureDirty("kv");
       if (this._onWrite) this._onWrite("kv_deleteAll", "*");
     }
   }
@@ -514,9 +554,10 @@ class TieredKvStorage {
 
 // SQLite storage.sql adapter for SQLite-backed Durable Objects (Directory).
 class SqlStorageAdapter {
-  constructor({ db, onWrite }) {
+  constructor({ db, onWrite, markErasureDirty }) {
     this._db = db;
     this._onWrite = onWrite || null;
+    this._markErasureDirty = markErasureDirty || null;
     this._stmtCache = new Map();
   }
 
@@ -551,6 +592,10 @@ class SqlStorageAdapter {
     }
     const info = stmt.run(...bindings);
     const changes = Number(info?.changes ?? 0);
+    // Mark directory WAL dirty for batched truncation whenever rows are deleted or overwritten.
+    if (changes > 0 && this._markErasureDirty && (upper.startsWith("DELETE") || upper.startsWith("UPDATE") || upper.startsWith("REPLACE") || upper.startsWith("INSERT"))) {
+      this._markErasureDirty("dir");
+    }
     if (this._onWrite) this._onWrite("sql_write", query.slice(0, 48), changes);
     return {
       toArray: () => [],
@@ -1025,6 +1070,7 @@ export async function createNodeRuntime({
   wranglerTomlPath,
   idleTtlMs = DEFAULT_IDLE_TTL_MS,
   idleSweepMs = DEFAULT_IDLE_SWEEP_MS,
+  erasureTruncateMs = DEFAULT_ERASURE_TRUNCATE_MS,
   useJsonAttachments = false,
   rateLimitMaxKeys = 50_000,
   rateLimitOverrides = null,
@@ -1110,6 +1156,40 @@ export async function createNodeRuntime({
   if (!env.PLAYLISTS) env.PLAYLISTS = new LocalKVNamespace();
   if (!env.SYNC) env.SYNC = new LocalKVNamespace();
 
+  // T3 + A1: batched WAL truncation (flushes deleted data from WAL within <=10s without
+  // stalling the event loop synchronously on every room close or single-key delete).
+  let kvDirtyForTruncate = false;
+  let dirDirtyForTruncate = false;
+  const markErasureDirty = (which) => {
+    if (which === "kv") kvDirtyForTruncate = true;
+    else if (which === "dir") dirDirtyForTruncate = true;
+  };
+  const flushErasureNow = () => {
+    if (kvDirtyForTruncate) {
+      kvDirtyForTruncate = false;
+      try {
+        kvDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        enforceOwnerOnlyPerms(kvDbPath);
+      } catch {
+        kvDirtyForTruncate = true;
+      }
+    }
+    if (dirDirtyForTruncate) {
+      dirDirtyForTruncate = false;
+      try {
+        dirDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        enforceOwnerOnlyPerms(dirDbPath);
+      } catch {
+        dirDirtyForTruncate = true;
+      }
+    }
+  };
+  let erasureTimer = null;
+  if (erasureTruncateMs > 0) {
+    erasureTimer = setInterval(flushErasureNow, erasureTruncateMs);
+    if (typeof erasureTimer.unref === "function") erasureTimer.unref();
+  }
+
   const createKvStorage = (ns, objId) =>
     new TieredKvStorage({
       db: kvDb,
@@ -1118,10 +1198,11 @@ export async function createNodeRuntime({
       objectId: objId,
       alarmScheduler: alarms,
       onWrite: onStorageWrite,
+      markErasureDirty,
     });
 
   const createDirectoryStorage = (ns, objId) => {
-    const sqlAdapter = new SqlStorageAdapter({ db: dirDb, onWrite: onStorageWrite });
+    const sqlAdapter = new SqlStorageAdapter({ db: dirDb, onWrite: onStorageWrite, markErasureDirty });
     return {
       sql: sqlAdapter,
       getAlarm: async () => alarms.getAlarm(ns, objId),
@@ -1257,10 +1338,12 @@ export async function createNodeRuntime({
         new Promise((r) => setTimeout(r, timeoutMs)),
       ]);
     },
+    flushErasureNow,
     checkpointAndClose() {
       if (closed) return;
       closed = true;
       if (idleTimer) clearInterval(idleTimer);
+      if (erasureTimer) clearInterval(erasureTimer);
       alarms.stop();
       try {
         kvDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");

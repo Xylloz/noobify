@@ -280,33 +280,86 @@ await test("T3", "raw byte scan of .sqlite, -wal, -shm is clean after single-key
 
     wsH.send(JSON.stringify({ mod: { action: "unmute", targetId: gw.self.id } }));
     await wait(80);
+    srv.runtime.flushErasureNow();
+    const unmuteLeaks = rawScanDir(dir, [muteHash]);
+    assert.deepEqual(unmuteLeaks, [], `T3 RAW BYTE LEAK after single-key unmute: ${JSON.stringify(unmuteLeaks)}`);
 
-    // Ban -> capture ban hash -> close room (whole-room deleteAll)
+    // Ban -> capture ban hash -> real closeRoom() (delists from Directory + deleteAll)
     wsH.send(JSON.stringify({ mod: { action: "ban", targetId: gw.self.id } }));
     await wait(80);
     const banRow = srv.runtime.kvDb.prepare("SELECT k FROM do_kv WHERE ns = 'PUBLIC_ROOMS' AND obj_id = ? AND k LIKE 'ban:%'").get(door);
     assert.ok(banRow, "ban must exist");
     const banHash = banRow.k.slice("ban:".length);
 
-    // Close room cleanly
     const pubHost = srv.runtime.namespaces.PUBLIC_ROOMS._getOrCreateHost(door);
-    await pubHost.storage.deleteAlarm();
-    await pubHost.storage.deleteAll();
+    await pubHost.gate.run(pubHost, () => pubHost.instance.closeRoom("test_close"));
 
-    // Flush batched WAL truncation (or wait up to 5s)
-    if (typeof srv.runtime.flushErasureNow === "function") {
-      srv.runtime.flushErasureNow();
-    } else {
-      await wait(100);
-    }
+    // Directory match_blocks + salt delete check
+    const dirHost = srv.runtime.namespaces.DIRECTORY._getOrCreateHost("global");
+    const fakeSalt = "UniqueMatchBlockSaltValue987654321";
+    const fakePair = "UniqueMatchPairKey1234567890abcdef";
+    dirHost.storage.sql.exec(
+      "INSERT OR REPLACE INTO match_block_salts (salt_id, salt, created_at, expires_at, idle_at) VALUES (?, ?, ?, ?, ?)",
+      999, fakeSalt, Date.now() - 20000, Date.now() - 10000, Date.now() - 10000,
+    );
+    dirHost.storage.sql.exec(
+      "INSERT OR REPLACE INTO match_blocks (pair_key, blocker_hash, salt_id, expires_at) VALUES (?, ?, ?, ?)",
+      fakePair, "UniqueBlockerHash111111111111", 999, Date.now() - 10000,
+    );
+    await dirHost.dispatchAlarm();
 
-    const leaks = rawScanDir(dir, [banHash, muteHash, saltVal, "UniqueSecretRoomTitleXYZ"]);
-    assert.deepEqual(leaks, [], `T3 RAW BYTE LEAK after room close: ${JSON.stringify(leaks)}`);
+    // Flush batched WAL truncation (runs automatically every 5s in prod, <=10s deadline)
+    srv.runtime.flushErasureNow();
+
+    const leaks = rawScanDir(dir, [
+      banHash,
+      muteHash,
+      saltVal,
+      "UniqueSecretRoomTitleXYZ",
+      fakeSalt,
+      fakePair,
+      "UniqueBlockerHash111111111111",
+    ]);
+    assert.deepEqual(leaks, [], `T3 RAW BYTE LEAK after room close & Directory prune: ${JSON.stringify(leaks)}`);
 
     wsH.close();
     wsG.close();
   } finally {
     await srv.shutdown({ sendReconnect: false });
+    rmDir(dir);
+  }
+});
+
+// T3 crash-restart (kill -9 mid-write/delete + restart)
+await test("T3-crash", "kill -9 after delete followed by restart erases deleted bytes from WAL and DB on boot", async () => {
+  const dir = makeTempDir();
+  const secretNeedle = "CrashTestDeletedSecretHash99999999";
+  // Child writes and deletes a key WITHOUT flushing WAL, then gets SIGKILLed!
+  const child = spawn(process.execPath, [
+    "-e",
+    `import(${JSON.stringify(path.join(__dirname, "runtime.mjs"))}).then(async ({ createNodeRuntime }) => {
+      const rt = await createNodeRuntime({ dataDir: ${JSON.stringify(dir)}, erasureTruncateMs: 0, envVars: {} });
+      const h = rt.namespaces.PUBLIC_ROOMS._getOrCreateHost("pub_crash0000000001");
+      await h.storage.put("ban:test", ${JSON.stringify(secretNeedle)});
+      await h.storage.delete("ban:test");
+      process.stdout.write("READY\\n");
+      setInterval(() => {}, 1000);
+    });`,
+  ], { stdio: ["ignore", "pipe", "pipe"] });
+  await new Promise((resolve, reject) => {
+    child.stdout.on("data", (d) => { if (d.toString().includes("READY")) resolve(); });
+    child.once("exit", (c) => reject(new Error(`child exited early: ${c}`)));
+  });
+  child.kill("SIGKILL");
+  await new Promise((r) => child.once("exit", r));
+
+  // Restart runtime on the same dataDir -> boot checkpoint truncates WAL!
+  const rt2 = await createNodeRuntime({ dataDir: dir, envVars: {} });
+  try {
+    const leaks = rawScanDir(dir, [secretNeedle]);
+    assert.deepEqual(leaks, [], `T3-crash leak after kill -9 + restart: ${JSON.stringify(leaks)}`);
+  } finally {
+    rt2.checkpointAndClose();
     rmDir(dir);
   }
 });
