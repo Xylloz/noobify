@@ -76,6 +76,8 @@ import { routePublicRoom } from "./public_room.js";
 export { PublicRoom } from "./public_room.js";
 import { routeDirectory } from "./directory.js";
 export { Directory } from "./directory.js";
+import { routeMatchmaker } from "./matchmaker.js";
+export { Matchmaker } from "./matchmaker.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -304,6 +306,8 @@ export default {
     if (env && env.PUBLIC_ROOMS_ENABLED === "1") {
       const dir = await routeDirectory(request, env, ctx, url);
       if (dir) return dir;
+      const mm = await routeMatchmaker(request, env, url);
+      if (mm) return mm;
       const pub = await routePublicRoom(request, env, url);
       if (pub) return pub;
     }
