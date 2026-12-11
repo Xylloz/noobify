@@ -10,7 +10,7 @@
   native macOS (Apple Silicon) preview and a Linux x86_64 build. Your own files, YouTube,
   SoundCloud and your Spotify library in one place: offline, with timed lyrics, music
   videos, Auto (DJ) crossfade and Discord listening parties. No ads, no account, no
-  analytics.
+  third-party analytics.
 </p>
 
 <p align="center">
@@ -178,7 +178,7 @@ song stays explicit under a clean video.
   and while you host a party it has a button to join it.
 - One switch in Settings turns all of it off.
 
-### No ads, no account, no analytics
+### No ads, no account, no third-party analytics
 
 There's no noobify account, and there never will be. No ads and no third-party analytics,
 in the app or on the website: nothing reports what you play. See
@@ -186,7 +186,7 @@ in the app or on the website: nothing reports what you play. See
 
 ### Also in there
 
-- **Crates**: over 150 scene crates by sound, place and era with real covers, plus Discogs
+- **Crates**: 122 scene crates, each from one place and time, by sound, place and era with real covers, plus Discogs
   records sorted by how few people own them. For You suggests songs from what you actually
   play.
 - **Crossfade, Auto (DJ), Playlist Mix & Flow shuffle**: blend songs with Fade, Bass Swap,
@@ -196,8 +196,10 @@ in the app or on the website: nothing reports what you play. See
   **Settings → Library**, export playlists to resumable portable folders (MP3, original
   audio or WAV with `.m3u8`), and import Apple Music, CSV, M3U, exported folders or your
   Spotify streaming history.
-- **Listening stats**: time listened, top artists and songs, every play and streaks, all
-  counted locally.
+- **Listening stats**: time listened, top artists and songs, every play, streaks and your
+  listening rhythm, all counted on your PC. Save your week, month or year as a poster, or
+  share it as an unlisted web card that ends after a day, a week or 30 days. In a party,
+  a friend's card shows your taste match and blends a queue of both.
 - Paste any Spotify, YouTube or SoundCloud playlist link to open it.
 - Chapters for long mixes, and downloads as MP3 or WAV.
 - **11 themes & Theme colors**: Desktop (follows your wallpaper, including Wallpaper Engine
@@ -215,7 +217,7 @@ in the app or on the website: nothing reports what you play. See
   your computer. Talking to music services goes straight from your computer to them.
 - **The relay** (`relay/`): a small Cloudflare Worker, the one service we run. It passes a
   listening party's songs between its host and friends (one Durable Object per room, wiped
-  when the party ends), keeps shared playlist links for the time their sharer chose, serves
+  when the party ends), keeps shared playlist links and stats and recap cards for the time their sharer chose, serves
   the "Play on noobify" pages, and counts downloads and daily update checks as numbers
   (see [License and privacy](#license-and-privacy)). The phone sync being built for the
   iPhone app stores only end-to-end encrypted data the relay can't read
@@ -355,7 +357,9 @@ small relay for listening parties, which passes the song and who's in the party;
 is wiped when it ends. Update checks are counted once per address per day by version using
 a salted hash stored only until the daily 9 AM Eastern rollover (when the hashes and salt
 are deleted); no raw IPs, device IDs, or cross-day history are ever stored. Downloads from
-the website are counted as a number. The in-app feedback form is opt-in: what you write is
+the website are counted as a number. A playlist, stats card or party recap you share is
+kept at an unlisted link only for the time you chose, and you can delete it early; a
+linked phone's library is kept only end-to-end encrypted. The in-app feedback form is opt-in: what you write is
 sent only when you click Send. [noobify.xyz/privacy](https://noobify.xyz/privacy) lists
 everything it talks to.
 

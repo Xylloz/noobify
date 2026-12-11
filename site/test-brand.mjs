@@ -147,6 +147,13 @@ const read = (f) => readFileSync(new URL(f, root), "utf8");
   check(/Get-FileHash/.test(home) && /shasum -a 256/.test(home) && /sha256sum/.test(home) && home.includes('href="/releases"'), "how to check a file's SHA-256, against where the releases publish it");
   check(!/virustotal\.com/i.test(home) && /A few engines can flag a new program just for being unsigned/.test(home), "VirusTotal: no scan claimed on the page, the lookup on /releases, its limits said");
   check(home.includes('id="verify"') && home.includes('href="#verify"'), "the warning's explanation is linked from the hero and beside the download");
+  // Everything the app sends that the relay keeps, on the privacy page: shared stats cards
+  // and recaps (relay/src/cards.js: /c/ and /r/, a day to 30 days, Delete link), a linked
+  // phone's sealed library (relay/src/sync.js, 30 days after the last change), a friend's
+  // stats in a party, and NetEase beside LRCLIB for lyrics (src/netease.rs).
+  const privacy = read("site/public/privacy.html");
+  check(/\/c\/…/.test(privacy) && /\/r\/…/.test(privacy) && /24 hours, 7 days[^.]*30 days/.test(privacy) && /Delete link/.test(privacy), "the privacy page says what a shared stats card or recap holds, for how long, and how to delete it");
+  check(/Link Phone/.test(privacy) && /30 days after the last change/.test(privacy) && /opens your stats card/.test(privacy) && /NetEase/.test(privacy), "the privacy page names the phone sync, stats shown in a party, and NetEase's lyrics");
 }
 
 // ---- Nothing private in what's public. ----------------------------------------------------

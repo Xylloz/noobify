@@ -43,7 +43,7 @@
       const note = frame.querySelector("[data-shot-note]");
       if (note) {
         note.hidden = !!own || !shot;
-        note.textContent = own || !shot ? "" : `noobify hasn't been captured in ${names[id]} yet, so this is ${names[back]}, the default.`;
+        note.textContent = own || !shot ? "" : `This picture is in ${names[back]}. ${names[id]} is in the app pictures further down.`;
       }
     }
     const credit = document.querySelector("[data-theme-about]");

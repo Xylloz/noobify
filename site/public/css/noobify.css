@@ -322,9 +322,6 @@ figcaption, .plate-fig .cap { margin-top: 12px; font-size: 0.875rem; color: var(
 @media (min-width: 900px) { .plate { margin-top: -170px; } }
 
 /* Where songs come from: the app's chips. */
-.sources { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 32px; font-size: 0.875rem; }
-.sources span { padding: 5px 10px; border-radius: var(--r-chip); background: var(--hover); color: var(--text); }
-.sources .sources-k { background: none; padding-inline: 0 6px; color: var(--dim); }
 
 /* Sections: one headline, one line under it, the same rhythm every time. */
 .sec { padding: 56px 0; }
@@ -363,9 +360,9 @@ kbd {
 
 /* Features: four spotlights, the app in a theme of its own in each. A heading, at most
    three callouts (a mono label over one sentence), and the pictures; nothing between
-   them but space. Each spotlight is laid out its own way (see DESIGN in the round's
-   notes): lyrics with the picture large on the right, the party mirrored, sources as a
-   staggered pair under the words, the cards in a row beside them. */
+   them but space. Each spotlight is laid out its own way: lyrics with the window large
+   on the right, the party mirrored with a friend's card over it, sources as one window
+   with a second over its corner, the cards in a row beside the words. */
 .spots { padding-bottom: 72px; }
 .spots .spots-head { margin-bottom: 0; }
 .spots-head + .spot { margin-top: 48px; }
@@ -695,17 +692,15 @@ kbd {
 /* A phone: the type a step up, so nothing that's read is under 14 px and the reading
    is at 16; tap targets at 44 px; a row's buttons across the whole width. */
 @media (max-width: 599px) {
-  .tag, .spec-h { font-size: 0.8125rem; }
+  .tag { font-size: 0.8125rem; }
     .cta .btn { flex: 1 1 auto; }
   code { font-size: 0.9em; }
   kbd { font-size: 0.8125rem; min-height: 30px; }
   figcaption { font-size: 0.9375rem; }
-  .sources { font-size: 0.9375rem; }
   .tile-copy > p { font-size: 1rem; }
   .tile-copy .aside { font-size: 0.875rem; }
-  .rows dt, .spec-list dt { font-size: 1rem; }
-  .rows dd, .spec-list dd, .files p, .files dl div { font-size: 0.9375rem; }
-  .keys li { font-size: 1rem; }
+  .rows dt { font-size: 1rem; }
+  .rows dd { font-size: 0.9375rem; }
   .compare { font-size: 1rem; }
   .compare small, .cmp-foot { font-size: 0.875rem; }
   .vs legend { font-size: 0.9375rem; }
@@ -752,34 +747,12 @@ kbd {
   .strip { margin-top: 18px; gap: 6px; }
   .strip li, .strip a { font-size: 0.8125rem; min-height: 36px; }
 
-  /* Features: one feature to a card, its film first and across the card's whole width
-     (the clips are the desktop's frame, landscape), then its words, close under it. */
-  .bento, .row { gap: 12px; }
-  .r-media > .tile > .clip, .t-stats > .crop { order: -1; border-width: 0 0 1px; border-top: 0; border-bottom: 1px solid var(--border); }
   .tile-copy { padding: 16px 16px 18px; }
   .tile h3 { font-size: 1.125rem; }
   .tile-copy > p { margin-top: 4px; }
   .tag { margin-bottom: 6px; }
-  .rows, .files { padding: 0 16px 16px; }
+  .rows { padding: 0 16px 16px; }
   .rows > div, .rows > li { padding: 10px 0; }
-  .mini-shot { margin: 0 16px 16px; }
-  /* The shortcuts as four keys in a square, not a table to read down. */
-  .rows.keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .rows.keys > li {
-    display: grid; align-content: start; gap: 6px; padding: 10px 12px;
-    border: 1px solid var(--border); border-radius: var(--r-chip); background: var(--hover);
-  }
-  .keys .k { min-width: 0; flex-wrap: wrap; }
-  .keys li > span:last-child { font-size: 0.9375rem; line-height: 1.3; }
-
-  /* The little things: short cards, two to a row, the name over its line. */
-  .spec { margin-top: 40px; }
-  .spec-h { margin-bottom: 12px; }
-  .spec-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .spec-list div { padding: 12px; border: 1px solid var(--border); border-radius: var(--r-tile); background: var(--tile); }
-  .spec-list dt { font-size: 0.9375rem; line-height: 1.3; }
-  .spec-list dd { font-size: 0.875rem; line-height: 1.45; margin-top: 2px; }
-
   /* How it compares: a matrix to take in at a glance. A row to each question, the
      question then noobify's answer then the other's, each a mark (a tick, a dash for a
      catch, a cross) and a few words; the longer word on noobify's answer folded under
@@ -880,7 +853,6 @@ kbd {
   .page { padding-top: 36px; }
 }
 @media (max-width: 359px) {
-  .spec-list { grid-template-columns: minmax(0, 1fr); }
   .get-spec { grid-template-columns: minmax(0, 1fr); }
   .vs label { padding: 0 6px; font-size: 0.8125rem; }
 }
