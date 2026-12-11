@@ -38,7 +38,7 @@ import {
   isPlainObject,
   safeString,
   safeSetAlarm,
-  checkRouteRateLimit,
+  checkLayeredRateLimit,
 } from "./auth_utils.js";
 
 export { randomToken, sha256Hex };
@@ -53,7 +53,10 @@ export const TICKET_TTL_MS = 30_000;
 export const AUTH_TIMEOUT_MS = 5_000;
 export const MAX_UNAUTH_SOCKETS = 128;
 export const MAX_UNAUTH_PER_IP = 36;
+export const MAX_UNAUTH_PER_48 = 36;
 export const MAX_SEATS_PER_IP = 32;
+export const MAX_SEATS_PER_48 = 32;
+export const ACTIVE_REFRESH_INTERVAL_MS = 60 * 60_000;
 export const REACT_BATCH_MS = 500;
 export const MAX_FRAME_BYTES = 8 * 1024;
 export const MAX_NOW_BYTES = 7600;
@@ -285,6 +288,7 @@ export class PublicRoom {
     this.emptyDeadline = null;
     this.emptySince = null;
     this.hideSynced = true;
+    this.lastActiveRefreshAt = 0;
     this.lastHeartbeatAt = 0;
     this.lastHeartbeatAttemptAt = 0;
     this.heartbeatFailures = 0;
@@ -333,6 +337,7 @@ export class PublicRoom {
       this.emptyDeadline = typeof meta.emptyDeadline === "number" ? meta.emptyDeadline : null;
       this.emptySince = typeof meta.emptySince === "number" ? meta.emptySince : null;
       this.hideSynced = meta.hideSynced !== false;
+      this.lastActiveRefreshAt = typeof meta.lastActiveRefreshAt === "number" ? meta.lastActiveRefreshAt : 0;
       this.lastHeartbeatAt = typeof meta.lastHeartbeatAt === "number" ? meta.lastHeartbeatAt : 0;
       this.lastHeartbeatAttemptAt = typeof meta.lastHeartbeatAttemptAt === "number" ? meta.lastHeartbeatAttemptAt : 0;
       this.heartbeatFailures = typeof meta.heartbeatFailures === "number" ? meta.heartbeatFailures : 0;
@@ -370,6 +375,7 @@ export class PublicRoom {
       emptyDeadline: this.emptyDeadline,
       emptySince: this.emptySince,
       hideSynced: this.hideSynced,
+      lastActiveRefreshAt: this.lastActiveRefreshAt,
       lastHeartbeatAt: this.lastHeartbeatAt,
       lastHeartbeatAttemptAt: this.lastHeartbeatAttemptAt,
       heartbeatFailures: this.heartbeatFailures,
@@ -774,10 +780,13 @@ export class PublicRoom {
       if (b.door && DOOR_ID.test(b.door)) this.door = b.door;
       if (b.tier) this.configureTier(b.tier, b.cap);
       if (this.tier === "radio") {
-        // Blocker 7 fix: reset ended AND clear stale emptyDeadline so warm radio stations never self-wipe!
-        this.ended = false;
+        // Blocker 7 + R5-FU3: reset ended & stale emptyDeadline on restart, but preserve
+        // emptySince while already empty so periodic joins cannot keep an empty station alive forever!
+        if (this.ended) {
+          this.ended = false;
+          this.emptySince = null;
+        }
         this.emptyDeadline = null;
-        this.emptySince = null;
         if (Array.isArray(b.tracks)) {
           this.radioTracks = b.tracks;
           this.radioEpochMs = typeof b.epoch_ms === "number" ? b.epoch_ms : 0;
@@ -802,8 +811,14 @@ export class PublicRoom {
           await this.persistNow();
         }
       }
-      if (this.emptyDeadline === null && this.authedSockets().length === 0) {
-        this.emptyDeadline = now + NEVER_JOINED_TTL_MS;
+      if (this.authedSockets().length === 0) {
+        if (this.emptySince === null) this.emptySince = now;
+        const hardCap = this.emptySince + MAX_EMPTY_LIFETIME_MS;
+        if (this.emptyDeadline === null) {
+          this.emptyDeadline = Math.min(now + NEVER_JOINED_TTL_MS, hardCap);
+        } else if (this.emptyDeadline > hardCap) {
+          this.emptyDeadline = hardCap;
+        }
       }
       await this.saveMeta();
       await this.persistModState();
@@ -975,12 +990,19 @@ export class PublicRoom {
         return jsonResponse({ error: "too_many_pending" }, 429);
       }
       const normIp = clientIpFromRequest(request);
+      const rawIpHeader = request.headers.get("CF-Connecting-IP") || "";
       const ipHmac = await this._preKeyIp(normIp, "ws-ip");
-      const repHmac = await this._preKeyIp(normalizeIpForReport(normIp), "ws-rep");
+      const repHmac = await this._preKeyIp(normalizeIpForReport(rawIpHeader), "ws-rep");
       const ipKey = ipHmac.slice(0, 16);
+      const repKey = repHmac.slice(0, 16);
       const sameIpPending = pending.filter((s) => (s.deserializeAttachment() || {}).ipKey === ipKey).length;
       if (sameIpPending >= MAX_UNAUTH_PER_IP) {
         return jsonResponse({ error: "too_many_pending_from_ip" }, 429);
+      }
+      // R5-B3b: also cap pending sockets per /48 so 4 /64s in one home /48 cannot fill the 128 global cap!
+      const same48Pending = pending.filter((s) => (s.deserializeAttachment() || {}).repKey === repKey).length;
+      if (same48Pending >= MAX_UNAUTH_PER_48) {
+        return jsonResponse({ error: "too_many_pending_from_prefix" }, 429);
       }
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -989,6 +1011,7 @@ export class PublicRoom {
         authed: false,
         at: now,
         ipKey,
+        repKey,
         ipHmac,
         repHmac,
       });
@@ -1180,14 +1203,23 @@ export class PublicRoom {
       ws.close(4008, "room full");
       return;
     }
-    // R4-B2b: cap seats per address hash (32) so 30 honest classmates behind one NAT can join,
-    // while one abuser at one IP cannot fill a 50-seat room or a 500-seat radio station!
+    // R4-B2b + R5-B3a: cap seats per /64 (32) AND per /48 (32 for rooms, 10% for 500-seat radio)
+    // so 30 honest classmates behind one NAT can join while 1 home /48 cannot fill a room or radio!
     if (ipHash && rec.role !== "host") {
       const sameIpSeats = authedNow.filter((s) => s.deserializeAttachment()?.ipHash === ipHash).length;
       if (sameIpSeats >= MAX_SEATS_PER_IP) {
         ws.send(JSON.stringify({ error: "ip_seat_cap" }));
         ws.close(4008, "ip seat cap");
         return;
+      }
+      if (reportHash) {
+        const max48Seats = this.tier === "radio" ? Math.max(32, Math.floor(this.cap * 0.1)) : MAX_SEATS_PER_48;
+        const same48Seats = authedNow.filter((s) => s.deserializeAttachment()?.reportHash === reportHash).length;
+        if (same48Seats >= max48Seats) {
+          ws.send(JSON.stringify({ error: "prefix_seat_cap" }));
+          ws.close(4008, "prefix seat cap");
+          return;
+        }
       }
     }
 
@@ -1306,7 +1338,18 @@ export class PublicRoom {
       return;
     }
     const rlCopy = { rlChat: (ws.deserializeAttachment() || seen).rlChat };
-    const tok = this.moderation.takeChatToken(seen.id, now, rlCopy, seen.ipHash);
+    const authedForChat = this.authedSockets();
+    const sameIpSeated = seen.ipHash
+      ? authedForChat.filter((s) => s.deserializeAttachment()?.ipHash === seen.ipHash).length
+      : 1;
+    const same48Seated = seen.reportHash
+      ? authedForChat.filter((s) => s.deserializeAttachment()?.reportHash === seen.reportHash).length
+      : sameIpSeated;
+    const tok = this.moderation.takeChatToken(seen.id, now, rlCopy, seen.ipHash, {
+      sameIpSeated,
+      same48Seated,
+      reportHash: seen.reportHash,
+    });
     this._patchAttachment(ws, { rlChat: rlCopy.rlChat });
     if (!tok.ok) {
       ws.send(JSON.stringify({ error: tok.error }));
@@ -1429,6 +1472,12 @@ export class PublicRoom {
       if (this.moderation.reviewPending && !this.hideSynced) {
         await this.hideForReviewInDirectory();
       }
+      // R5-FU2: refresh active_rooms hourly even for quiet unlisted rooms & duets so chat-kill fan-out never misses them!
+      if (!this.listed && now - this.lastActiveRefreshAt >= ACTIVE_REFRESH_INTERVAL_MS) {
+        this.lastActiveRefreshAt = now;
+        await this.saveMeta();
+        await this.registerActiveInDirectory(true, now);
+      }
       await this.heartbeatDirectory(now);
     } else if (!occupied && !this.ended) {
       if (this.emptySince === null) {
@@ -1479,7 +1528,8 @@ export async function routePublicRoom(request, env, url) {
       return jsonResponse({ error: "origin_not_allowed" }, 403);
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "OPENS", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "ROOMS_CREATE", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const parsed = await readJsonBody(request);
@@ -1521,7 +1571,8 @@ export async function routePublicRoom(request, env, url) {
     const door = joinMatch[1];
     if (!DOOR_ID.test(door)) return jsonResponse({ error: "bad_room" }, 400);
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "ROOMS_JOIN", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const parsed = await readJsonBody(request);
@@ -1541,7 +1592,8 @@ export async function routePublicRoom(request, env, url) {
     const door = wsMatch[1];
     if (!DOOR_ID.test(door)) return jsonResponse({ error: "bad_room" }, 400);
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "ROOMS_JOIN", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));

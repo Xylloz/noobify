@@ -55,11 +55,13 @@ const CONFUSABLES = new Map([
 
 const SLUR_SET = new Set(SLUR_ROOTS);
 const ALL_BLOCKED_SET = new Set([...SLUR_ROOTS, ...PROFANITY_ROOTS]);
-const SUFFIXES = ["ing", "ers", "ies", "ed", "er", "es", "ez", "s", "z", "y", "in"];
+const SUFFIXES = ["ing", "ers", "ies", "ed", "er", "es", "ez", "ry", "s", "z", "y", "in"];
 
 const CLEAN_PHRASES = [
   /\bcripple\s+creek\b/gi,
   /\bvan\s+dyke\b/gi,
+  /\bdoo\s+wop\b/gi,
+  /\bdago\s+red\b/gi,
 ];
 
 const CLEAN_ALLOWLIST = new Set([
@@ -148,6 +150,14 @@ function checkTextAgainstSet(text, rootSet, { joinSpacedLetters = true } = {}) {
     if (stripped && stripped !== w && matchesRootSet(foldConfusables(stripped), rootSet)) return true;
   }
   if (joinSpacedLetters) {
+    // Catch dotted/underscored splits within a word (e.g. "n.igger", "f_ag") in names & chat.
+    const spaceTokens = folded.split(/\s+/).filter(Boolean);
+    for (const st of spaceTokens) {
+      if (/[._-]/.test(st)) {
+        const joined = st.replace(/[^a-z0-9]/g, "");
+        if (joined.length >= 4 && matchesRootSet(joined, rootSet)) return true;
+      }
+    }
     // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k").
     // Disabled for track titles/artists so e.g. "Prelude in F, A, G" is never false-positived!
     let run = "";
@@ -241,8 +251,10 @@ export class RoomModeration {
     this.delisted = false;
     this.onDelist = options.onDelist || null;
     this.chatBucket = new TokenBucket(options.chatBurst || 5, options.chatRate || 0.75);
-    // R4-B2c: per-address-hash chat bucket so reconnecting cannot reset chat rate limits!
-    this.ipChatBucket = new TokenBucket(options.ipChatBurst || 8, options.ipChatRate || 1.5);
+    // R5-B2: dynamic per-address (/64) and per-/48 chat bucket states scaled by seated members,
+    // checked AFTER the individual socket bucket so spammer refusals never drain housemates!
+    this.ipChatStates = new Map();
+    this.p48ChatStates = new Map();
     this.reactBucket = new TokenBucket(options.reactBurst || 8, options.reactRate || 4);
     this.pendingPressure = 0;
     this.trackValidator = options.trackValidator || null;
@@ -363,24 +375,33 @@ export class RoomModeration {
     return { ok: true, text };
   }
 
-  // Synchronous chat token consumption (Blocker 8 fix: called BEFORE awaiting Directory!).
-  // Enforces BOTH per-socket bucket and per-address-hash bucket (R4-B2c) so reconnecting
-  // never resets the chat limit for an abuser.
-  takeChatToken(memberId, now, wsAttachment = null, ipHash = null) {
+  // Synchronous chat token consumption (called BEFORE awaiting Directory!).
+  // R5-B2 3-tier order: (1) individual socket bucket FIRST (so refused spam from 1 spammer
+  // never drains housemates' bucket), (2) per-IP (/64) bucket scaled by seated members at that IP,
+  // (3) per-/48 bucket scaled by seated members at that /48 (capped at 32x).
+  takeChatToken(memberId, now, wsAttachment = null, ipHash = null, opts = {}) {
     if (this.pendingPressure >= MAX_BACKPRESSURE_PENDING) {
       return { ok: false, error: "backpressure" };
-    }
-    if (ipHash && !this.ipChatBucket.take(ipHash, now, 1)) {
-      return { ok: false, error: "rate_limited" };
     }
     if (wsAttachment) {
       const res = takeBucketToken(wsAttachment.rlChat, 5, 0.75, now, 1);
       wsAttachment.rlChat = res.state;
       if (!res.allowed) return { ok: false, error: "rate_limited" };
-      return { ok: true };
-    }
-    if (!this.chatBucket.take(memberId, now, 1)) {
+    } else if (!this.chatBucket.take(memberId, now, 1)) {
       return { ok: false, error: "rate_limited" };
+    }
+    if (ipHash) {
+      const seats = Math.max(1, Math.min(32, Number(opts.sameIpSeated) || 1));
+      const ipRes = takeBucketToken(this.ipChatStates.get(ipHash), 5 * seats, 0.75 * seats, now, 1);
+      this.ipChatStates.set(ipHash, ipRes.state);
+      if (!ipRes.allowed) return { ok: false, error: "rate_limited" };
+    }
+    const p48 = opts.reportHash;
+    if (p48 && p48 !== ipHash) {
+      const seats48 = Math.max(1, Math.min(32, Number(opts.same48Seated) || 1));
+      const p48Res = takeBucketToken(this.p48ChatStates.get(p48), 5 * seats48, 0.75 * seats48, now, 1);
+      this.p48ChatStates.set(p48, p48Res.state);
+      if (!p48Res.allowed) return { ok: false, error: "rate_limited" };
     }
     return { ok: true };
   }

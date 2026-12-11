@@ -8,8 +8,8 @@ export const SLUR_ROOTS = [
   "d2V0YmFjaw==", "a2lrZQ==", "Y2hpbms=", "dHJhbm55", "c3BpYw==",
   "Y29vbg==", "Z29vaw==", "ZHlrZQ==", "Y3JpcHBsZQ==",
   "amFw", "cGFraQ==", "YmVhbmVy", "cmFnaGVhZA==", "dG93ZWxoZWFk",
-  "ZGFya3k=", "amlnYWJvbw==", "c2xhbnRleWU=", "aGVlYg==", "c3Bhem0=",
-  "c3Bheg==", "d29w", "ZGFnbw==",
+  "ZGFya3k=", "amlnYWJvbw==", "c2xhbnRleWU=", "aGVlYg==",
+  "d29w", "ZGFnbw==", "c2FuZG5pZ2dlcg==", "ZGFya2ll", "c3BpY2s=",
 ].map((b) => atob(b));
 
 export const PROFANITY_ROOTS = [

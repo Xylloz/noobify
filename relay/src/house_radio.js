@@ -9,7 +9,7 @@
 import { DEFAULT_RADIO_MANIFEST } from "./house_radio_manifest.js";
 import { validateTrack, YT_ID_RE, isAllowedOrigin } from "./public_room.js";
 import { RoomModeration, MAX_TRACK_DURATION_MS } from "./moderation.js";
-import { signInternalAuth, readJsonBody, safeString, checkV060Ready, clientIpFromRequest, checkRouteRateLimit } from "./auth_utils.js";
+import { signInternalAuth, readJsonBody, safeString, checkV060Ready, clientIpFromRequest, normalizeIpForReport, checkLayeredRateLimit } from "./auth_utils.js";
 
 export const STATION_IDS = Object.freeze(["chill", "house", "hiphop", "citypop", "phonk"]);
 export const MIN_RADIO_TRACK_MS = 10_000;
@@ -291,7 +291,8 @@ export async function routeRadio(request, env, url) {
       return jsonResponse({ error: "origin_not_allowed" }, 403);
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "RADIO_JOIN", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "RADIO_JOIN", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const ready = checkV060Ready(env);

@@ -27,7 +27,7 @@ import {
   jsonResponse,
   safeString,
   safeSetAlarm,
-  checkRouteRateLimit,
+  checkLayeredRateLimit,
 } from "./auth_utils.js";
 
 export const VIBES = Object.freeze(["anything", "chill", "hiphop", "house", "citypop", "phonk", "rock"]);
@@ -683,19 +683,41 @@ export async function routeMatchmaker(request, env, url) {
   if (parsed && !parsed.ok) {
     return jsonResponse({ error: parsed.error }, parsed.status);
   }
-  // R4-B1a: key status/leave/block rate limiting on queue_token or match_receipt when present
-  // so 30 honest people behind one NAT polling every 2s never lock each other out!
-  const limiterBinding = (action === "status" || action === "leave") ? "MATCH_STATUS" : "MATCH_ENQUEUE";
+  // R5-B1: 3-tier rate limiting (1) caller token limit, (2) per-IP limit sized for 30 users,
+  // (3) per-/48 prefix limit for IPv6. A caller-supplied random token NEVER decides alone!
   const ip = clientIpFromRequest(request);
-  let rateKey = ip;
-  if (parsed && parsed.body) {
-    if ((action === "status" || action === "leave") && TOKEN_RE.test(safeString(parsed.body.queue_token))) {
-      rateKey = `tok:${parsed.body.queue_token}`;
-    } else if (action === "block" && TOKEN_RE.test(safeString(parsed.body.match_receipt || parsed.body.queue_token))) {
-      rateKey = `blk:${parsed.body.match_receipt || parsed.body.queue_token}`;
-    }
+  const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+  let allowed = false;
+  if (action === "status" || action === "leave") {
+    const tok = parsed?.body && TOKEN_RE.test(safeString(parsed.body.queue_token))
+      ? `tok:${parsed.body.queue_token}`
+      : null;
+    allowed = await checkLayeredRateLimit(env, {
+      tokenBinding: tok ? "MATCH_STATUS" : null,
+      tokenKey: tok,
+      ipBinding: "MATCH_STATUS_IP",
+      ipKey: ip,
+      prefix48Key: p48,
+    });
+  } else if (action === "block") {
+    const rKey = parsed?.body && TOKEN_RE.test(safeString(parsed.body.match_receipt || parsed.body.queue_token))
+      ? `blk:${parsed.body.match_receipt || parsed.body.queue_token}`
+      : null;
+    allowed = await checkLayeredRateLimit(env, {
+      tokenBinding: rKey ? "MATCH_ENQUEUE" : null,
+      tokenKey: rKey,
+      ipBinding: "MATCH_BLOCK_IP",
+      ipKey: ip,
+      prefix48Key: p48,
+    });
+  } else {
+    allowed = await checkLayeredRateLimit(env, {
+      ipBinding: "MATCH_ENQUEUE",
+      ipKey: ip,
+      prefix48Key: p48,
+    });
   }
-  if (!(await checkRouteRateLimit(env, limiterBinding, rateKey))) {
+  if (!allowed) {
     return jsonResponse({ error: "rate_limited" }, 429);
   }
   const stub = env.MATCHMAKER.get(env.MATCHMAKER.idFromName(`vibe:${vibe}`));

@@ -88,7 +88,7 @@ async function connectWs(env, door, ticket, ip = "198.51.100.2") {
   const { env } = await makeFullEnv({
     ROOMS_LIST: makeWindowLimiter(2),
     ROOMS_JOIN: makeWindowLimiter(2),
-    OPENS: makeWindowLimiter(2),
+    ROOMS_CREATE: makeWindowLimiter(2),
     MATCH_ENQUEUE: makeWindowLimiter(2),
     MATCH_STATUS: makeWindowLimiter(2),
     RADIO_JOIN: makeWindowLimiter(2),

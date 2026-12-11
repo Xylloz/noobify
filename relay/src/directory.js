@@ -19,12 +19,13 @@ import {
   signInternalAuth,
   verifyInternalAuth,
   clientIpFromRequest,
+  normalizeIpForReport,
   readJsonBody,
   jsonResponse,
   randomToken,
   safeString,
   safeSetAlarm,
-  checkRouteRateLimit,
+  checkLayeredRateLimit,
 } from "./auth_utils.js";
 
 export const DIRECTORY_NAME = "global";
@@ -38,8 +39,10 @@ export const REVIEW_HIDE_TTL_MS = 60 * 60_000;
 export const MATCH_BLOCK_TTL_MS = 24 * 3600_000;
 // Match receipts live at most 30 minutes (R4-B4: never 24h when nobody blocks!).
 export const MATCH_RECEIPT_TTL_MS = 30 * 60_000;
+// R5-B4: unused salt erased 2 minutes after its last receipt expires (strict choice).
+export const SALT_IDLE_GRACE_MS = 2 * 60_000;
 export const ACTIVE_ROOM_TTL_MS = 2 * 3600_000;
-export const MAX_BLOCKS_PER_USER = 250;
+export const MAX_BLOCKS_PER_USER = 500;
 export const MAX_TOTAL_BLOCKS = 100_000;
 export const QUICK_JOIN_MIN_LISTENERS = 2;
 export const QUICK_JOIN_MAX_FILL_RATIO = 0.8;
@@ -149,7 +152,8 @@ export class Directory {
         salt_id INTEGER PRIMARY KEY AUTOINCREMENT,
         salt TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        idle_at INTEGER NOT NULL DEFAULT 0
       )
     `);
     this.sql.exec(`
@@ -191,12 +195,13 @@ export class Directory {
     this.sql.exec("DELETE FROM match_blocks WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM match_receipts WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM active_rooms WHERE updated_at < ?", now - ACTIVE_ROOM_TTL_MS);
-    // Erase expired salts no longer referenced by any live block or live receipt!
+    // Erase expired OR idle-past-grace salts no longer referenced by any live block or live receipt!
     this.sql.exec(
       `DELETE FROM match_block_salts
-       WHERE expires_at <= ?
+       WHERE (expires_at <= ? OR (idle_at > 0 AND idle_at <= ?))
          AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_blocks)
          AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_receipts)`,
+      now,
       now,
     );
   }
@@ -210,9 +215,9 @@ export class Directory {
     ).toArray()[0];
     const r2 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM delist_tombstones WHERE expires_at > ?", now).toArray()[0];
     const r3 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_blocks WHERE expires_at > ?", now).toArray()[0];
-    // Blocker 1 fix: ONLY consider future expires_at for salts! Expired salts still referenced by
-    // live blocks/receipts will be pruned when those blocks/receipts expire (r3/r5), never looping!
+    // Blocker 1 + R5-B4 fix: ONLY consider future expires_at / idle_at for salts!
     const r4 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_block_salts WHERE expires_at > ?", now).toArray()[0];
+    const r7 = this.sql.exec("SELECT MIN(idle_at) AS min_exp FROM match_block_salts WHERE idle_at > ?", now).toArray()[0];
     const r5 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_receipts WHERE expires_at > ?", now).toArray()[0];
     const r6 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM room_hides WHERE expires_at > ?", now).toArray()[0];
 
@@ -228,6 +233,7 @@ export class Directory {
     if (r4?.min_exp != null) due.push(Number(r4.min_exp) + 1);
     if (r5?.min_exp != null) due.push(Number(r5.min_exp) + 1);
     if (r6?.min_exp != null) due.push(Number(r6.min_exp) + 1);
+    if (r7?.min_exp != null) due.push(Number(r7.min_exp) + 1);
     if (due.length > 0) {
       await safeSetAlarm(this.state.storage, Math.min(...due), now, 1000);
     } else {
@@ -262,15 +268,23 @@ export class Directory {
     if (!active) {
       const salt = randomToken(32);
       const exp = now + ttl; // rotation derived from the single MATCH_BLOCK_TTL_MS constant!
+      const idleAt = now + SALT_IDLE_GRACE_MS;
       this.sql.exec(
-        "INSERT INTO match_block_salts (salt, created_at, expires_at) VALUES (?, ?, ?)",
+        "INSERT INTO match_block_salts (salt, created_at, expires_at, idle_at) VALUES (?, ?, ?, ?)",
         salt,
         now,
         exp,
+        idleAt,
       );
       active = this.sql.exec(
         "SELECT salt_id, salt, expires_at FROM match_block_salts ORDER BY salt_id DESC LIMIT 1",
       ).toArray()[0];
+    } else {
+      this.sql.exec(
+        "UPDATE match_block_salts SET idle_at = MAX(idle_at, ?) WHERE salt_id = ?",
+        now + SALT_IDLE_GRACE_MS,
+        Number(active.salt_id),
+      );
     }
     const allLive = this.sql.exec(
       `SELECT salt_id, salt, expires_at FROM match_block_salts
@@ -434,6 +448,12 @@ export class Directory {
       if (typeof my_hash !== "string" || typeof peer_hash !== "string" || typeof peer_match_id !== "string" || !Number.isInteger(salt_id)) {
         return jsonResponse({ error: "invalid_receipt" }, 400);
       }
+      this.pruneStale(now);
+      // R5-B4: refuse receipts naming an already-erased salt!
+      const saltRow = this.sql.exec("SELECT salt_id FROM match_block_salts WHERE salt_id = ?", salt_id).toArray()[0];
+      if (!saltRow) {
+        return jsonResponse({ error: "salt_expired" }, 409);
+      }
       const receiptId = randomToken(32);
       // R4-B4: receipts expire in at most 30 minutes on their own schedule (never 24h!).
       const exp = now + Math.min(ttl, MATCH_RECEIPT_TTL_MS);
@@ -445,6 +465,12 @@ export class Directory {
         peer_match_id,
         salt_id,
         exp,
+      );
+      // R5-B4: unused salt will be erased 2 minutes after this receipt expires if no block is made!
+      this.sql.exec(
+        "UPDATE match_block_salts SET idle_at = MAX(idle_at, ?) WHERE salt_id = ?",
+        exp + SALT_IDLE_GRACE_MS,
+        salt_id,
       );
       await this.scheduleAlarm(now);
       return jsonResponse({ ok: true, receipt_id: receiptId, expires_at: exp });
@@ -830,7 +856,8 @@ export async function routeDirectory(request, env, ctx, url) {
       return new Response("GET or POST only\n", { status: 405, headers: { allow: "GET, POST" } });
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "OWNER_ADMIN", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "OWNER_ADMIN", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const authCheck = checkOwnerBearer(request, env);
@@ -877,7 +904,8 @@ export async function routeDirectory(request, env, ctx, url) {
       return new Response("GET or POST only\n", { status: 405, headers: { allow: "GET, POST" } });
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "OWNER_ADMIN", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "OWNER_ADMIN", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const authCheck = checkOwnerBearer(request, env);
@@ -932,7 +960,8 @@ export async function routeDirectory(request, env, ctx, url) {
       if (hit) return hit;
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "ROOMS_LIST", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "ROOMS_LIST", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
 
@@ -963,7 +992,8 @@ export async function routeDirectory(request, env, ctx, url) {
       return new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {
+    const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
+    if (!(await checkLayeredRateLimit(env, { ipBinding: "ROOMS_JOIN", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const parsed = await readJsonBody(request);

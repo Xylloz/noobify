@@ -188,9 +188,11 @@ export function clientIpFromRequest(request) {
 export const REQUIRED_V060_LIMITERS = [
   "ROOMS_LIST",
   "ROOMS_JOIN",
-  "OPENS",
+  "ROOMS_CREATE",
   "MATCH_ENQUEUE",
   "MATCH_STATUS",
+  "MATCH_STATUS_IP",
+  "MATCH_BLOCK_IP",
   "RADIO_JOIN",
   "OWNER_ADMIN",
 ];
@@ -271,6 +273,20 @@ export async function checkRouteRateLimit(env, bindingName, key) {
   } catch {
     return false;
   }
+}
+
+// 3-tier rate limit helper (R5-B1): checks (1) caller token/user limit first when supplied,
+// (2) per-address limit (sized for 30 honest users), and (3) per-/48 prefix limit for IPv6.
+// A caller-supplied token NEVER decides alone!
+export async function checkLayeredRateLimit(env, { tokenBinding, tokenKey, ipBinding, ipKey, prefix48Key }) {
+  if (tokenBinding && tokenKey) {
+    if (!(await checkRouteRateLimit(env, tokenBinding, tokenKey))) return false;
+  }
+  if (!(await checkRouteRateLimit(env, ipBinding, ipKey))) return false;
+  if (prefix48Key && prefix48Key !== ipKey) {
+    if (!(await checkRouteRateLimit(env, ipBinding, `p48:${prefix48Key}`))) return false;
+  }
+  return true;
 }
 
 export function jsonResponse(body, status = 200, headers = {}) {
