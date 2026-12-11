@@ -510,9 +510,46 @@ fn demo_answer() -> Option<Got> {
             let plays = demo_friend_plays();
             let mut card = summary(&plays, crate::stats::day_of(crate::now_secs()), |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }), Span::Month);
             dress_demo(&mut card, &plays);
+            // (As a friend's card comes: what one's own tells besides is never sent.)
+            card.rich = Default::default();
             Some(Got::Card(card))
         }
     }
+}
+
+/// `--poster member`: a friend's card in the demo's party as it shows here, with how
+/// much of their taste is this listener's (see `taste`), as a picture for a test run.
+pub(crate) fn golden() -> crate::poster::Draw {
+    let plays = demo_friend_plays();
+    let today = crate::stats::day_of(crate::now_secs());
+    let mut card = summary(&plays, today, |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }), Span::Month);
+    dress_demo(&mut card, &plays);
+    // (What a friend's card holds as it comes: never what one's own tells besides.)
+    card.rich = Default::default();
+    // (This listener plays some of the same, not all: none of one of their artists.)
+    let theirs = card.artists.last().map(|a| a.name.clone()).unwrap_or_default();
+    let mut mine: Vec<Play> = crate::stats::demo().into_iter().filter(|p| p.artist != theirs).collect();
+    crate::stats::dress_known(&mut mine);
+    let taste = taste(&card, &mine, today);
+    Box::new(move |ui: &mut Ui| {
+        let back = ui.painter().add(egui::Shape::Noop);
+        let width = ui.available_width();
+        let top = ui.cursor().min;
+        let side = ((width - 340.0) / 2.0).max(16.0);
+        ui.add_space(24.0);
+        ui.horizontal_top(|ui| {
+            ui.add_space(side);
+            ui.vertical(|ui| {
+                ui.set_width(340.0);
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let who = Who { name: "Sam", pic: None, own: false };
+                crate::stats_card::show_matched(ui, &who, &Body::Card(&card), taste.as_ref());
+            });
+        });
+        ui.add_space(24.0);
+        let all = egui::Rect::from_min_max(top, egui::pos2(top.x + width, ui.cursor().min.y));
+        ui.painter().set(back, egui::Shape::rect_filled(all, 0.0, crate::theme::pal().bg.to_opaque()));
+    })
 }
 
 /// A demo friend's listening: the demo's, as someone who listens most of the day

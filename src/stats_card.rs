@@ -206,6 +206,9 @@ pub const RHYTHM_PLAYS: u32 = 20;
 pub const RHYTHM_DAYS: u32 = 3;
 /// The share of the plays a part of the day must have to name someone by it.
 pub const RHYTHM_MOST: f32 = 0.40;
+/// The share two parts side by side must have together to name someone by the one
+/// their peak is in, when no part leads (see `Rhythm::of`).
+pub const RHYTHM_PAIR: f32 = 0.60;
 
 impl Rhythm {
     /// The rhythm of plays by local hour (`hours`) over `days` days with any: `None`
@@ -218,14 +221,25 @@ impl Rhythm {
         // The day in four parts of six hours, from 11 PM, 5 AM, 11 AM and 5 PM.
         let parts = [23usize, 5, 11, 17].map(|start| (0..6).map(|k| hours[(start + k) % 24]).sum::<u32>());
         let most = *parts.iter().max().expect("four parts");
-        let who = if parts.iter().filter(|p| **p == most).count() > 1 || (most as f32) < RHYTHM_MOST * plays as f32 {
-            Personality::AllDay
-        } else {
-            [Personality::NightOwl, Personality::EarlyBird, Personality::Daytime, Personality::Evening][parts.iter().position(|p| *p == most).expect("the most")]
-        };
         // The hour played most; of those tied, the one with most around it, then the earliest.
         let around = |h: usize| hours[(h + 23) % 24] + hours[(h + 1) % 24];
         let peak = (0..24).max_by(|a, b| (hours[*a], around(*a)).cmp(&(hours[*b], around(*b))).then(b.cmp(a))).expect("24 hours");
+        let names = [Personality::NightOwl, Personality::EarlyBird, Personality::Daytime, Personality::Evening];
+        let leads = parts.iter().filter(|p| **p == most).count() == 1 && (most as f32) >= RHYTHM_MOST * plays as f32;
+        // Two parts side by side holding most of it (the evening running into the night),
+        // tied or neither at 40%: the part their peak is in, not "Round the Clock".
+        let mut ranked = [0usize, 1, 2, 3];
+        ranked.sort_by(|a, b| parts[*b].cmp(&parts[*a]).then(a.cmp(b)));
+        let (first, second) = (ranked[0], ranked[1]);
+        let side_by_side = (first + 4 - second) % 4 == 1 || (second + 4 - first) % 4 == 1;
+        let peak_part = (peak + 1) % 24 / 6;
+        let who = if leads {
+            names[parts.iter().position(|p| *p == most).expect("the most")]
+        } else if side_by_side && parts[ranked[2]] < parts[second] && ((parts[first] + parts[second]) as f32) >= RHYTHM_PAIR * plays as f32 && (peak_part == first || peak_part == second) {
+            names[peak_part]
+        } else {
+            Personality::AllDay
+        };
         Some(Rhythm { hours, who, peak })
     }
 }
@@ -512,6 +526,33 @@ const MATCHED: f32 = 58.0;
 /// What this listener and a friend have in common, in a well over the friend's figures:
 /// the share, the artists both play, and the blend to queue. The blend, when its
 /// button was pressed.
+#[cfg(test)]
+#[test]
+fn what_both_play_is_named_as_far_as_it_fits() {
+    let names: Vec<String> = ["Vela", "Mono Harbor", "The Lamplighters"].map(String::from).to_vec();
+    let within = |most: usize| move |line: &str| line.chars().count() <= most;
+    assert_eq!(both_play(&names, within(80)), "In common: Vela, Mono Harbor, The Lamplighters");
+    assert_eq!(both_play(&names, within(40)), "In common: Vela, Mono Harbor and 1 more");
+    assert_eq!(both_play(&names, within(30)), "In common: Vela and 2 more");
+    assert_eq!(both_play(&names, within(10)), "3 artists in common");
+    assert_eq!(both_play(&names[..1], within(10)), "1 artist in common");
+    assert_eq!(both_play(&[], within(10)), "No artist in common yet");
+}
+
+/// What a friend's card says they and this listener both play, whole in the room
+/// `fits` says: every name, or as many as fit and how many more, or only how many.
+fn both_play(names: &[String], fits: impl Fn(&str) -> bool) -> String {
+    if names.is_empty() {
+        return "No artist in common yet".to_owned();
+    }
+    let n = names.len();
+    (1..=n)
+        .rev()
+        .map(|k| format!("In common: {}{}", names[..k].join(", "), if k < n { format!(" and {} more", n - k) } else { String::new() }))
+        .find(|line| fits(line))
+        .unwrap_or_else(|| if n == 1 { "1 artist in common".to_owned() } else { format!("{n} artists in common") })
+}
+
 fn matched(ui: &mut Ui, who: &Who, taste: &Taste) -> Option<Vec<crate::api::Track>> {
     let p = pal();
     ui.add_space(4.0);
@@ -524,10 +565,8 @@ fn matched(ui: &mut Ui, who: &Who, taste: &Taste) -> Option<Vec<crate::api::Trac
     let pct = format!("{}%", taste.pct);
     let drawn = crate::poster::figure(ui, pos2(words.left(), words.top() + 10.0), Align2::LEFT_CENTER, &pct, FontId::new(19.0, theme::bold()), p.accent);
     text_in(ui, Rect::from_min_max(pos2(drawn.right() + 6.0, words.top() + 1.0), pos2(words.right(), words.top() + 19.0)), "taste match", 12.0, p.dim);
-    let both = match taste.artists.as_slice() {
-        [] => "No artist in common yet".to_owned(),
-        names => format!("You both play {}", names.join(", ")),
-    };
+    let room = words.width();
+    let both = both_play(&taste.artists, |line| ui.painter().layout_no_wrap(line.to_owned(), FontId::proportional(11.5), p.text).size().x <= room);
     text_in(ui, Rect::from_min_max(pos2(words.left(), words.bottom() - 16.0), words.max), &both, 11.5, p.text);
     let mut place = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(inner.right() - button_w, inner.top()), inner.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
     let hint = format!("Queue {} songs: {}'s top songs and yours, one and one", taste.blend.len(), first_word(who.name));
@@ -1211,12 +1250,14 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
     if let Some(rhythm) = rhythm {
         side.push(Part {
             tall: head_tall + 78.0 * k,
-            keep: 8,
+            keep: 7,
             draw: Box::new(move |ui, rect| {
                 heading(ui, rect, "Listening rhythm");
                 let row = rect.with_min_y(rect.top() + head_tall);
-                let words = row.with_max_x(row.left() + (row.width() * 0.42).min(220.0 * k));
-                line_in(ui, words.with_max_y(row.center().y + 2.0), rhythm.who.name(), bold(24.0), ink);
+                let words = row.with_max_x(row.left() + (row.width() * 0.5).min(280.0 * k));
+                // ("Round the Clock" whole, smaller if it must be, never cut.)
+                let size = fit_size(ui, rhythm.who.name(), 24.0 * k, 17.0 * k, words.width());
+                line_in(ui, words.with_max_y(row.center().y + 2.0), rhythm.who.name(), FontId::new(size, theme::bold()), ink);
                 line_in(ui, words.with_min_y(row.center().y + 6.0), &peak_said(rhythm.peak), font(16.0), quiet);
                 hour_bars(ui, Rect::from_min_max(pos2(words.right() + 12.0, row.top() + 4.0), row.max - vec2(0.0, 4.0)), &rhythm.hours, rhythm.peak, accent, quiet.gamma_multiply(0.45));
             }),
@@ -1225,14 +1266,16 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
     // The tops: the top artists side by side, then the songs.
     if !card.artists.is_empty() && !wide {
         let artists = &card.artists;
+        // (A post's shape has the least room down it: smaller faces, so the tops stay.)
+        let face_side = if format == Format::Portrait { 92.0 } else { 118.0 } * k;
         parts.push(Part {
-            tall: head_tall + 118.0 * k + 28.0 * k,
-            keep: 6,
+            tall: head_tall + face_side + 28.0 * k,
+            keep: 8,
             draw: Box::new(move |ui, rect| {
                 heading(ui, rect, "Top artists");
                 let row = rect.with_min_y(rect.top() + head_tall);
                 let shown = artists.len().min(3);
-                let side = (118.0 * k).min((row.width() - 24.0) / 3.0);
+                let side = face_side.min((row.width() - 24.0) / 3.0);
                 let slots = spotlight_slots(row.width(), side, side, shown);
                 for (i, a) in artists.iter().take(shown).enumerate() {
                     let art = Rect::from_min_size(pos2(row.left() + slots[i], row.top()), vec2(side, side));
@@ -1253,7 +1296,7 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
         let side = if wide { &mut right } else { &mut parts };
         side.push(Part {
             tall: head_tall + n as f32 * 52.0 * k,
-            keep: 5,
+            keep: 6,
             draw: Box::new(move |ui, rect| {
                 heading(ui, rect, "Top songs");
                 for (i, s) in songs.iter().take(n).enumerate() {
@@ -1272,7 +1315,7 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
         let said = sources_said(shares);
         side.push(Part {
             tall: head_tall + 14.0 * k + 2.0 * 22.0 * k,
-            keep: 7,
+            keep: 5,
             draw: Box::new(move |ui, rect| {
                 heading(ui, rect, "Played from");
                 let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + head_tall), vec2(rect.width(), 8.0 * k));
@@ -1722,7 +1765,14 @@ mod taste_drawn_tests {
     #[test]
     fn a_friends_card_says_what_both_play_and_offers_a_blend() {
         for width in [330.0, 340.0] {
-            for (artists, line) in [(vec!["Ana", "Bo"], "You both play Ana, Bo"), (vec![], "No artist in common yet")] {
+            for (artists, line) in [
+                (vec!["Ana", "Bo"], "In common: Ana, Bo"),
+                (vec![], "No artist in common yet"),
+                // Too long to name all: as many as fit, then how many more, or how many;
+                // never cut (see `both_play`).
+                (vec!["Vela", "Mono Harbor", "The Lamplighters"], ""),
+                (vec!["Los Ángeles Azules & Natalia Lafourcade", "Bo"], "2 artists in common"),
+            ] {
                 let card = probe::full_card(23);
                 let t = taste(&artists);
                 let shapes = probe::shapes(vec2(width, 2000.0), |ui| {
@@ -1731,9 +1781,11 @@ mod taste_drawn_tests {
                 });
                 let texts = probe::texts(&shapes);
                 let all: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
-                for said in ["taste match", line, "Blend queue"] {
+                for said in ["taste match", line, "Blend queue"].into_iter().filter(|s| !s.is_empty()) {
                     assert!(texts.iter().any(|t| t.text == said && t.whole), "{width}: {said:?} isn't whole among {all:?}");
                 }
+                let both = texts.iter().find(|t| t.text.starts_with("In common") || t.text.ends_with("in common") || t.text.starts_with("No artist")).expect("what both play");
+                assert!(both.whole && !both.text.contains('\u{2026}'), "{width}: {:?} is cut", both.text);
                 // "72%" as figures, digit by digit.
                 assert!(texts.iter().any(|t| t.text == "%"), "{all:?}");
                 assert!(probe::overlaps(&texts).is_empty(), "{width}: {:#?}", probe::overlaps(&texts));
@@ -2127,8 +2179,16 @@ mod rich_tests {
         assert_eq!(who(&[(17, 10), (22, 12), (9, 5)]), Personality::Evening);
         // Spread over the day: nobody's owl.
         assert_eq!(who(&[(2, 6), (8, 6), (14, 6), (20, 6)]), Personality::AllDay);
-        // Two parts tied at the most: neither names them.
+        // Two opposite parts tied at the most (the small hours and the afternoon):
+        // neither names them.
         assert_eq!(who(&[(1, 12), (13, 12)]), Personality::AllDay);
+        // Two parts side by side with most of it (the evening into the night), tied or
+        // neither at 40%: the one their peak is in, never "Round the Clock" for someone
+        // who never listens before 5 PM.
+        assert_eq!(who(&[(8, 2), (12, 3), (17, 4), (19, 6), (20, 8), (21, 11), (22, 16), (23, 21), (0, 14), (1, 7), (2, 3)]), Personality::NightOwl);
+        assert_eq!(who(&[(18, 9), (21, 10), (23, 9), (2, 9), (9, 6), (14, 7)]), Personality::Evening);
+        // And spread over three parts, none leading: round the clock.
+        assert_eq!(who(&[(7, 9), (13, 9), (19, 9), (1, 3)]), Personality::AllDay);
         assert_eq!(Personality::NightOwl.name(), "Night Owl");
     }
 
@@ -2249,6 +2309,25 @@ mod format_tests {
                             assert!(!texts.iter().any(|t| t.text.contains(never)), "{at}: {never}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Whatever their listening makes them, it is written whole (never "Round the C…"),
+    /// and a post's shape and a story's keep their top artists; a story its top songs
+    /// too (a post's has no room for them beside its rhythm at a size a phone reads).
+    #[test]
+    fn every_personality_is_written_whole_and_the_tops_stay() {
+        for who in [Personality::NightOwl, Personality::EarlyBird, Personality::Daytime, Personality::Evening, Personality::AllDay] {
+            let mut card = Card { span: Span::Week, ..probe::rich_card(12) };
+            card.rich.rhythm.as_mut().unwrap().who = who;
+            for format in [Format::Portrait, Format::Story] {
+                let (_, texts) = drawn(&card, "Kay", format, &Skin::Theme("Midnight"));
+                let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                let tops: &[&str] = if format == Format::Story { &["Top artists", "Top songs"] } else { &["Top artists"] };
+                for whole in std::iter::once(who.name()).chain(tops.iter().copied()) {
+                    assert!(texts.iter().any(|t| t.text == whole && t.whole), "{format:?} {}: {whole:?} isn't whole among {said:?}", who.name());
                 }
             }
         }

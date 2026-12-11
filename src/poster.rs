@@ -785,6 +785,7 @@ pub fn golden_start(songs: &[crate::api::Track]) {
     let (what, draw): (&'static str, Draw) = match card.as_str() {
         "recap" => ("Recap", crate::recap::golden(songs, &variant)),
         "stats" => ("Stats card", golden_stats(&variant, format)),
+        "member" => ("Member card", crate::member_stats::golden()),
         _ => return,
     };
     *GOLDEN.lock().unwrap() = Some(Golden { since: Instant::now(), what, draw: Some(draw), made });
