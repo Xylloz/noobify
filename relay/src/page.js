@@ -24,10 +24,12 @@
 // and the party as it is now.
 
 import { clean } from "./clean.js";
+import { COVER_DOMAINS, coverOf } from "./cards.js";
 import { rootVars } from "./brand.js";
 import { SHELL_CSS, bar, boot, foot } from "./shell.js";
 
-export const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
+export const LOGO = "https://noobify.xyz/icon-512.png";
+const IMG_SRC = ["https://noobify.xyz", ...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
 // What noobify is and how to install it (the download page's README).
 export const GET = "https://noobify.xyz/";
 
@@ -84,7 +86,7 @@ export async function cover(uri) {
       const answer = await fetch(url, { cf: { cacheTtl: 86400, cacheEverything: true }, signal: AbortSignal.timeout(2500) });
       if (!answer.ok) return null;
       const art = pick(await answer.json());
-      return typeof art === "string" && art.startsWith("https://") ? art : null;
+      return coverOf(art) || null;
     } catch {
       return null;
     }
@@ -210,7 +212,7 @@ async function songPage(url, shared, live) {
   const open = uri ? `noobify://play?u=${encodeURIComponent(uri)}${song}` : "";
   const along = ROOM_ID.test(door) ? `noobify://along?d=${door}${song}` : "";
   // (The party's song's own cover, as its room has it, but for a YouTube upload's.)
-  const art = now && now.art && !uri.startsWith("youtube:") ? now.art : uri ? await cover(uri) : LOGO;
+  const art = now && now.art && !uri.startsWith("youtube:") ? coverOf(now.art) || LOGO : uri ? await cover(uri) : LOGO;
   const [web, service] = onTheWeb(uri, title, artist);
   const where = shared
     ? `<p class="label">Listen on</p>
@@ -298,7 +300,7 @@ export async function partyPage(url, door, live) {
   const under = ended || none ? "" : named ? hosted : "";
   const title = song ? clean(song.name, 200) : ended ? "This listening party has ended" : none ? "No listening party here right now" : away ? "Its host is away for a moment" : live ? "Picking the next song" : "A listening party";
   const artist = song ? clean(song.artists || "", 200) : "";
-  const art = song && song.art && !uri.startsWith("youtube:") && /^https:\/\//.test(song.art) ? song.art : uri ? await cover(uri) : LOGO;
+  const art = song && song.art && !uri.startsWith("youtube:") ? coverOf(song.art) || LOGO : uri ? await cover(uri) : LOGO;
   // What the relay knows, and only that: the song and whether it plays; how many are in.
   const pills = [song ? (live.playing ? pill("live", "Live") : pill("paused", "Paused")) : "", size ? pill("count", `${size} of 10 in it`) : ""].join("");
   // With no song to show: why, at rest.
@@ -468,8 +470,9 @@ footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width
 // its one script (by its `nonce`), and nothing more: nothing put into it can run, load
 // or send anything, it is never shown inside another page, and where it leads is never
 // told where it came from (its address names the friend's room).
-export function respond(html, nonce, cache) {
-  const csp = `default-src 'none'; img-src https:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+export function respond(html, nonce, cache, styleHash = null) {
+  const styleSrc = styleHash ? `'${styleHash}'` : "'unsafe-inline'";
+  const csp = `default-src 'none'; img-src ${IMG_SRC}; style-src ${styleSrc}; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",

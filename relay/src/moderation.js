@@ -265,8 +265,6 @@ export class RoomModeration {
       mode: this.mode,
       queue: this.queue,
       lastPlayedRound: this.lastPlayedRound,
-      skipVotes: [...this.skipVotes.entries()],
-      skipTrackKey: this.skipTrackKey,
       reports: [...this.reports.entries()],
       reviewPending: this.reviewPending,
       reviewExpiresAt: this.reviewExpiresAt,
@@ -281,8 +279,8 @@ export class RoomModeration {
     if (typeof data.lastPlayedRound === "number" && Number.isFinite(data.lastPlayedRound)) {
       this.lastPlayedRound = data.lastPlayedRound;
     }
-    this.skipVotes = new Map(Array.isArray(data.skipVotes) ? data.skipVotes : []);
-    this.skipTrackKey = safeString(data.skipTrackKey);
+    this.skipVotes = new Map();
+    this.skipTrackKey = "";
     this.reports = new Map();
     if (Array.isArray(data.reports)) {
       for (const entry of data.reports) {

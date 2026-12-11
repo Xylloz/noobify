@@ -302,7 +302,7 @@ ${open && link ? `<script nonce="${nonce}">if (${DESKTOP}) location.href = ${JSO
       "content-type": "text/html; charset=utf-8",
       // The code is the listener's alone: never kept by a cache, never passed on.
       "cache-control": "no-store",
-      "content-security-policy": `default-src 'none'; img-src https://raw.githubusercontent.com; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+      "content-security-policy": `default-src 'none'; img-src https://noobify.xyz; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",
       "referrer-policy": "no-referrer",

@@ -33,7 +33,7 @@ Environment=HOST=127.0.0.1
 Environment=PORT=8787
 Environment=TRUST_CF_PROXY=1
 Environment=DATA_DIR=/var/lib/noobify-live
-Environment=PUBLIC_ROOMS_ENABLED=1
+Environment=PUBLIC_ROOMS_ENABLED=0
 Environment=PUBLIC_CHAT_ENABLED=0
 Environment=MAX_CONCURRENT_SOCKETS=8000
 Environment=MAX_RSS_MB=2500

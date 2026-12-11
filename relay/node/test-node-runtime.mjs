@@ -202,11 +202,11 @@ await test("strips spoofed CF-Connecting-IP when TRUST_CF_PROXY is off (even wit
   });
   const { port } = await srv.start();
   try {
-    // Rotate spoofed CF-Connecting-IP on every request; since header is stripped,
-    // all requests share 127.0.0.1 and hit the limit of 2 on the 3rd request!
-    const r1 = await fetch(`http://127.0.0.1:${port}/api/rooms`, { headers: { "CF-Connecting-IP": "198.51.100.1" } });
-    const r2 = await fetch(`http://127.0.0.1:${port}/api/rooms`, { headers: { "CF-Connecting-IP": "198.51.100.2" } });
-    const r3 = await fetch(`http://127.0.0.1:${port}/api/rooms`, { headers: { "CF-Connecting-IP": "198.51.100.3" } });
+    // Rotate spoofed CF-Connecting-IP on every request across distinct canonical cache keys;
+    // since header is stripped, all requests share 127.0.0.1 and hit the limit of 2 on the 3rd request!
+    const r1 = await fetch(`http://127.0.0.1:${port}/api/rooms?tag=chill`, { headers: { "CF-Connecting-IP": "198.51.100.1" } });
+    const r2 = await fetch(`http://127.0.0.1:${port}/api/rooms?tag=house`, { headers: { "CF-Connecting-IP": "198.51.100.2" } });
+    const r3 = await fetch(`http://127.0.0.1:${port}/api/rooms?tag=focus`, { headers: { "CF-Connecting-IP": "198.51.100.3" } });
     assert.equal(r1.status, 200);
     assert.equal(r2.status, 200);
     assert.equal(r3.status, 429, "spoofed CF-Connecting-IP must not bypass rate limit");
@@ -848,7 +848,9 @@ await test("attachments: zero-JSON clone isolation and 2048-byte limit enforced"
   orig.nested.a = 999; // mutating original after serialize must not affect stored
   const read1 = ws.deserializeAttachment();
   assert.equal(read1.nested.a, 1);
-  read1.nested.a = 777; // mutating returned object must not affect stored
+  assert.throws(() => {
+    read1.nested.a = 777; // mutating frozen returned object must throw and not affect stored
+  }, TypeError);
   const read2 = ws.deserializeAttachment();
   assert.equal(read2.nested.a, 1);
 

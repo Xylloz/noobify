@@ -49,6 +49,15 @@ export const TTL = 604800;
 // What a card's link is under, by its kind.
 export const KINDS = { stats: "c", recap: "r" };
 
+// C-03: keep no-store for /c, /r and /l behind one named constant until privacy-page
+// deletion semantics are decided.
+export const SHARE_PAGE_CACHE_CONTROL = "no-store";
+
+export async function styleHashOf(cssBody) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(cssBody));
+  return `sha256-${btoa(String.fromCharCode(...new Uint8Array(digest)))}`;
+}
+
 // noobify's own picture for an unfurl with no cover, from its own site (a crawler's ask,
 // not a visitor's); on the page the logo is drawn in it (`MARK`): fetched from no one.
 const LOGO = "https://noobify.xyz/icon-512.png";
@@ -248,10 +257,10 @@ async function allowed(env, request) {
   }
 }
 
-// A request's body as text, read no further than `most` bytes: `null` past them (a
+// A request's body as bytes, read no further than `most` bytes: `null` past them (a
 // body that says no length is held to it as it comes, not read whole first).
-async function upTo(request, most) {
-  if (!request.body) return "";
+export async function upToBytes(request, most) {
+  if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const parts = [];
   let got = 0;
@@ -271,7 +280,13 @@ async function upTo(request, most) {
     all.set(p, at);
     at += p.byteLength;
   }
-  return new TextDecoder().decode(all);
+  return all;
+}
+
+// A request's body as text, read no further than `most` bytes: `null` past them.
+export async function upTo(request, most) {
+  const all = await upToBytes(request, most);
+  return all === null ? null : new TextDecoder().decode(all);
 }
 
 export async function createCard(request, env, url) {
@@ -467,7 +482,7 @@ body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-syste
 .brand svg{width:22px;height:22px;flex:none}
 .eyebrow{color:var(--accent2);font-weight:600;font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:8px 0 0}
 h1{font-size:28px;line-height:1.2;margin:4px 0 2px;overflow-wrap:anywhere}
-.sub{color:var(--dim);margin:0 0 14px}
+.sub{color:var(--dim);margin:0 0 14px;overflow-wrap:anywhere}
 h2{font-size:14px;color:var(--dim);margin:18px 0 8px;font-weight:700}
 .figs{display:flex;flex-wrap:wrap;gap:8px}.fig{flex:1 1 0;min-width:max-content;background:var(--hover);border-radius:12px;padding:10px 12px}
 .fig b{display:block;font-size:clamp(18px,5.4vw,24px);font-variant-numeric:tabular-nums;white-space:nowrap}.fig span{color:var(--dim);font-size:14px}
@@ -485,11 +500,19 @@ ol,ul{list-style:none;padding:0;margin:0}
 footer{color:var(--dim);font-size:13px;text-align:center;margin:16px 8px 0}`;
 
 // The page's rules for the browser: nothing runs on it, its styles are its own sheet
-// alone, and pictures come only from the places songs come from (its logo is drawn in
-// it: see `MARK`).
-export function policy(nonce) {
+// alone (matched by SHA-256 hash instead of a per-request nonce), and pictures come only
+// from the places songs come from (its logo is drawn in it: see `MARK`).
+let _cardStyleHashPromise = null;
+export function cardStyleHash() {
+  if (!_cardStyleHashPromise) {
+    _cardStyleHashPromise = styleHashOf(`\n${look()}\n`);
+  }
+  return _cardStyleHashPromise;
+}
+
+export function policy(styleHash) {
   const images = [...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
-  return `default-src 'none'; img-src ${images}; style-src 'nonce-${nonce}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  return `default-src 'none'; img-src ${images}; style-src '${styleHash}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 }
 
 export async function cardPage(request, env, url, under, id) {
@@ -499,7 +522,7 @@ export async function cardPage(request, env, url, under, id) {
   const card = c.card;
   const { title, line } = heading(c.kind, card);
   const art = (card.album && card.album.art) || (card.artists && (card.artists.find((a) => a.art) || {}).art) || (card.songs && (card.songs.find((s) => s.art) || {}).art) || LOGO;
-  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  const styleHash = await cardStyleHash();
   const cta = funnel(env);
   const page = new URL(`/${under}/${id}`, url).href;
   const eyebrow = c.kind === "stats" ? (card.since ? `Listening since ${card.since}` : "Listening stats") : card.day ? `A listening party · ${card.day}` : "A listening party";
@@ -519,7 +542,7 @@ export async function cardPage(request, env, url, under, id) {
 <meta name="twitter:title" content="${escape(title)}">
 <meta name="twitter:description" content="${escape(line)}">
 <meta name="theme-color" content="${MIDNIGHT.bg}">
-<style nonce="${nonce}">
+<style>
 ${look()}
 </style></head><body>
 <div class="wrap">
@@ -534,11 +557,12 @@ ${body}
 <footer>Shared from noobify, the free music player for Windows, macOS and Linux. This link is unlisted and stops working ${inTime(c.expires_at - Date.now() / 1000)}, or sooner if its sharer deletes it.</footer>
 </div>
 </body></html>`;
+  const isCacheableMethod = request.method === "GET" || request.method === "HEAD";
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-      "content-security-policy": policy(nonce),
+      "cache-control": isCacheableMethod ? SHARE_PAGE_CACHE_CONTROL : "no-store",
+      "content-security-policy": policy(styleHash),
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",
       "referrer-policy": "no-referrer",

@@ -21,7 +21,7 @@
 
 import { RoomModeration, sanitizePlainText, containsBlockedWord, containsSlur, takeBucketToken } from "./moderation.js";
 import { RoomPseudonym } from "./pseudonym.js";
-import { DIRECTORY_NAME, KNOWN_TAGS } from "./directory.js";
+import { DIRECTORY_NAME, KNOWN_TAGS, getSharedChatState } from "./directory.js";
 import {
   MIN_SECRET_LEN,
   randomToken,
@@ -62,6 +62,8 @@ export const MAX_FRAME_BYTES = 8 * 1024;
 export const MAX_NOW_BYTES = 7600;
 export const MAX_CHAT_CHARS = 240;
 export const MAX_CHAT_HISTORY = 50;
+export const FRAME_FLOOD_STRIKE_LIMIT = 10;
+export const FRAME_FLOOD_WINDOW_MS = 10_000;
 export const EMPTY_GRACE_MS = 30_000;
 export const NEVER_JOINED_TTL_MS = 5 * 60_000;
 // R4-B7: hard cap on total time an empty room may stay alive regardless of ticket mints.
@@ -90,6 +92,38 @@ export const ALLOWED_ART_HOSTS = new Set([
 const DEFAULT_ORIGINS = new Set(["https://noobify.xyz", "https://www.noobify.xyz"]);
 const VALID_ROLES = new Set(["host", "cohost", "listener", "stranger"]);
 const ENCODER = new TextEncoder();
+const DIRECT_DO_CALL = Symbol.for("noobify.directDoCall");
+
+// Build one shared RFC 6455 unmasked server->client FIN+text frame Buffer per broadcast
+// so broadcasting to N sockets avoids re-framing N times.
+function buildWsTextFrame(payloadBuf) {
+  const len = payloadBuf.length;
+  let headerLen;
+  if (len < 126) headerLen = 2;
+  else if (len < 65536) headerLen = 4;
+  else headerLen = 10;
+  const frame = Buffer.allocUnsafe(headerLen + len);
+  frame[0] = 0x81; // FIN | text opcode
+  if (len < 126) {
+    frame[1] = len;
+  } else if (len < 65536) {
+    frame[1] = 126;
+    frame[2] = (len >> 8) & 0xff;
+    frame[3] = len & 0xff;
+  } else {
+    frame[1] = 127;
+    frame[2] = 0;
+    frame[3] = 0;
+    frame[4] = 0;
+    frame[5] = 0;
+    frame[6] = (len >>> 24) & 0xff;
+    frame[7] = (len >>> 16) & 0xff;
+    frame[8] = (len >>> 8) & 0xff;
+    frame[9] = len & 0xff;
+  }
+  payloadBuf.copy(frame, headerLen);
+  return frame;
+}
 
 export function isAllowedOrigin(request, env) {
   const origin = request.headers.get("Origin");
@@ -298,8 +332,11 @@ export class PublicRoom {
     this.reactFlushDue = null;
     this.chatKilled = false;
     this.chatKilledAt = 0;
+    this._chatStatusSynced = false;
     this.chatHistory = [];
     this.authingSockets = new WeakSet();
+    this.frameStrikes = new Map();
+    this._authedSet = null;
     this.moderation = new RoomModeration({ trackValidator: validateTrack });
     this.pseudonym = new RoomPseudonym({ relayOrigin: this.env?.RELAY_ORIGIN });
     this.ended = false;
@@ -354,10 +391,8 @@ export class PublicRoom {
     if (!this.door && door && DOOR_ID.test(door)) this.door = door;
   }
 
-  async saveMeta() {
-    // Advisory fix: never rewrite storage rows after room closed!
-    if (this.ended && this.tier !== "radio") return;
-    await this.state.storage.put("meta", {
+  _metaRecord() {
+    return {
       door: this.door,
       tier: this.tier,
       cap: this.cap,
@@ -375,11 +410,13 @@ export class PublicRoom {
       emptyDeadline: this.emptyDeadline,
       emptySince: this.emptySince,
       hideSynced: this.hideSynced,
-      lastActiveRefreshAt: this.lastActiveRefreshAt,
-      lastHeartbeatAt: this.lastHeartbeatAt,
-      lastHeartbeatAttemptAt: this.lastHeartbeatAttemptAt,
-      heartbeatFailures: this.heartbeatFailures,
-    });
+    };
+  }
+
+  async saveMeta() {
+    // Advisory fix: never rewrite storage rows after room closed!
+    if (this.ended && this.tier !== "radio") return;
+    await this.state.storage.put("meta", this._metaRecord());
   }
 
   async persistNow() {
@@ -404,22 +441,30 @@ export class PublicRoom {
     ws.serializeAttachment({ ...fresh, ...patch });
   }
 
-  // Strictly fail-closed chat check; also recovers automatically if room missed an un-kill
-  // fan-out (when Directory shows chat_killed === false with updated_at > local chatKilledAt).
+  // Strictly fail-closed chat check; uses pushed/shared in-process state on Node to avoid
+  // per-message Directory RPCs, while still stopping chat immediately everywhere (including
+  // rooms loaded later or whose push failed) and recovering on restore.
   async isChatEnabled(now = Date.now()) {
     if (this.env?.PUBLIC_CHAT_ENABLED !== "1") return false;
     if (!this.env?.DIRECTORY) return false;
     const secret = this.env.DIRECTORY_SECRET || "";
     if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) return false;
+
     try {
-      const sig = await signInternalAuth(secret, "chat-status", "global", "", now);
-      const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-      const res = await stub.fetch(new Request("https://directory/internal/chat-status", {
-        method: "GET",
-        headers: { "X-Noobify-Room-Auth": sig },
-      }));
-      if (!res.ok) return false;
-      const data = await res.json();
+      let data;
+      const shared = getSharedChatState(this.env.DIRECTORY);
+      if (shared && (shared.killed || this._chatStatusSynced)) {
+        data = { chat_killed: shared.killed, missing: false, updated_at: shared.updatedAt };
+      } else {
+        const sig = await signInternalAuth(secret, "chat-status", "global", "", now);
+        const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+        const res = await stub.fetch(new Request("https://directory/internal/chat-status", {
+          method: "GET",
+          headers: { "X-Noobify-Room-Auth": sig },
+        }));
+        if (!res.ok) return false;
+        data = await res.json();
+      }
       if (data.missing === true || data.chat_killed !== false) return false;
       if (this.chatKilled) {
         // Recover if relay-wide restore happened strictly after our local kill!
@@ -431,6 +476,7 @@ export class PublicRoom {
           return false;
         }
       }
+      this._chatStatusSynced = true;
       return true;
     } catch {
       return false;
@@ -440,6 +486,7 @@ export class PublicRoom {
   async setChatKilled(killed, now = Date.now()) {
     this.chatKilled = !!killed;
     this.chatKilledAt = this.chatKilled ? now : 0;
+    this._chatStatusSynced = true;
     await this.saveMeta();
     if (this.chatKilled) {
       this.chatHistory.length = 0;
@@ -460,6 +507,20 @@ export class PublicRoom {
     }
   }
 
+  _ensureAuthedSet() {
+    if (this._authedSet === null) {
+      this._authedSet = new Set();
+      for (const ws of this.state.getWebSockets("conn")) {
+        if (ws.readyState !== 1) continue;
+        const a = ws.deserializeAttachment() || {};
+        if (a.authed === true && !a.closed) {
+          this._authedSet.add(ws);
+        }
+      }
+    }
+    return this._authedSet;
+  }
+
   allSockets() {
     return this.state
       .getWebSockets("conn")
@@ -467,11 +528,33 @@ export class PublicRoom {
   }
 
   authedSockets() {
-    return this.allSockets().filter((ws) => (ws.deserializeAttachment() || {}).authed === true);
+    const set = this._ensureAuthedSet();
+    const conns = this.state.getWebSockets("conn");
+    if (conns.length !== set.size) {
+      const connSet = new Set(conns);
+      for (const ws of set) {
+        if (!connSet.has(ws) || ws.readyState !== 1) set.delete(ws);
+      }
+      for (const ws of conns) {
+        if (ws.readyState !== 1 || set.has(ws)) continue;
+        const a = ws.deserializeAttachment() || {};
+        if (a.authed === true && !a.closed) set.add(ws);
+      }
+    }
+    const out = [];
+    for (const ws of set) {
+      if (ws.readyState !== 1) {
+        set.delete(ws);
+        continue;
+      }
+      out.push(ws);
+    }
+    return out;
   }
 
   unauthSockets() {
-    return this.allSockets().filter((ws) => (ws.deserializeAttachment() || {}).authed !== true);
+    const set = this._ensureAuthedSet();
+    return this.allSockets().filter((ws) => !set.has(ws));
   }
 
   rosterList() {
@@ -490,11 +573,27 @@ export class PublicRoom {
   }
 
   broadcastAuthed(payload, except = null) {
+    const set = this._ensureAuthedSet();
+    if (set.size === 0) return;
     const wire = JSON.stringify(payload);
-    for (const ws of this.authedSockets()) {
+    let wireBuf = null;
+    let preFramed = null;
+    for (const ws of set) {
       if (ws === except) continue;
+      if (ws.readyState !== 1) {
+        set.delete(ws);
+        continue;
+      }
       try {
-        ws.send(wire);
+        if (ws._acceptsUtf8Buffer === true && typeof Buffer !== "undefined") {
+          if (wireBuf === null) {
+            wireBuf = Buffer.from(wire, "utf8");
+            preFramed = buildWsTextFrame(wireBuf);
+          }
+          ws.send(wireBuf, preFramed);
+        } else {
+          ws.send(wire);
+        }
       } catch {}
     }
   }
@@ -514,16 +613,63 @@ export class PublicRoom {
 
   async registerActiveInDirectory(active, now = Date.now()) {
     if (!this.door || !this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) return;
-    const raw = JSON.stringify({ door: this.door, active });
     try {
-      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "active-room", this.door, raw, now);
       const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      if (typeof stub[DIRECT_DO_CALL] === "function") {
+        await stub[DIRECT_DO_CALL]("directRegisterActiveRoom", this.door, active, now);
+        return;
+      }
+      const raw = JSON.stringify({ door: this.door, active });
+      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "active-room", this.door, raw, now);
       await stub.fetch(new Request("https://directory/internal/active-room", {
         method: "POST",
         headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
         body: raw,
       }));
     } catch {}
+  }
+
+  // Direct in-process duet init (reachable ONLY via Symbol.for("noobify.directDoCall") on Node):
+  // keeps every name/door check intact, batches meta + mod:state + memory tickets in one put().
+  async directInitDuetPair({ door, nameA, nameB, now = Date.now(), skipDirectoryRegister = false }) {
+    await this.ensureLoaded(door || "");
+    const checkA = this.moderation.filterName(safeString(nameA, "Stranger"));
+    const checkB = this.moderation.filterName(safeString(nameB, "Stranger"));
+    if (!checkA.ok || !checkB.ok) {
+      return { ok: false, status: 400, error: "blocked_name" };
+    }
+    if (door && DOOR_ID.test(door)) this.door = door;
+    this.configureTier("duet", 2);
+    this.listed = false;
+    this.created = true;
+    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;
+    const exp = now + TICKET_TTL_MS;
+    const tA = randomToken(32);
+    const tB = randomToken(32);
+    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);
+    const putBatch = {
+      meta: this._metaRecord(),
+      "mod:state": this.moderation.exportState(),
+      ["tk:" + hA]: { room: this.door, role: "stranger", name: checkA.text, memberId: randomToken(12), exp, createdAt: now },
+      ["tk:" + hB]: { room: this.door, role: "stranger", name: checkB.text, memberId: randomToken(12), exp, createdAt: now },
+    };
+    const alarmAt = Math.max(now + 1000, exp + 1);
+    if (typeof this.state.storage.putAndSetAlarm === "function") {
+      await this.state.storage.putAndSetAlarm(putBatch, alarmAt);
+    } else {
+      await this.state.storage.put(putBatch);
+      await safeSetAlarm(this.state.storage, exp + 1, now, 1000);
+    }
+    if (!skipDirectoryRegister) {
+      await this.registerActiveInDirectory(true, now);
+    }
+    return {
+      ok: true,
+      door: this.door,
+      a_ticket: tA,
+      b_ticket: tB,
+      expires_at: exp,
+    };
   }
 
   _nextHeartbeatIntervalMs() {
@@ -541,7 +687,6 @@ export class PublicRoom {
 
     if (!this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) {
       this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
-      await this.saveMeta();
       return;
     }
     const listeners = this.authedSockets().length;
@@ -574,7 +719,6 @@ export class PublicRoom {
     } catch {
       this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
     }
-    await this.saveMeta();
   }
 
   async hideForReviewInDirectory() {
@@ -621,7 +765,6 @@ export class PublicRoom {
         this.now = nextNow;
         this.moderation.bindTrack(this.currentTrackKey());
         await this.persistNow();
-        await this.persistModState();
         this.broadcastAuthed({ skip: { reason, next: null }, now: this.now, queue: [] });
         await this.scheduleAlarm();
         return;
@@ -841,6 +984,10 @@ export class PublicRoom {
       const nameCheck = this.moderation.filterName(safeString(b.name, "Stranger"));
       if (!nameCheck.ok) return jsonResponse({ error: nameCheck.error }, 400);
       if (this.authedSockets().length >= this.cap) {
+        if (this.tier === "radio" && TIERS.radio.overflow) {
+          const ov = await this._prepareRadioOverflow(secret, now);
+          if (ov) return jsonResponse(ov, 200);
+        }
         return jsonResponse({ error: "room_full", cap: this.cap }, 429);
       }
       const tk = await this._mintTicket({ role, name: nameCheck.text, now });
@@ -917,13 +1064,8 @@ export class PublicRoom {
       const currentCount = this.authedSockets().length;
       if (currentCount >= this.cap) {
         if (this.tier === "radio" && TIERS.radio.overflow) {
-          const copyMatch = /-overflow-(\d+)$/.exec(this.door || "");
-          const nextCopy = copyMatch ? Number(copyMatch[1]) + 1 : 1;
-          return jsonResponse({
-            overflow: true,
-            redirect_door: overflowDoor(this.door || "radio", nextCopy),
-            cap: this.cap,
-          }, 200);
+          const ov = await this._prepareRadioOverflow(secret, now);
+          if (ov) return jsonResponse(ov, 200);
         }
         return jsonResponse({ error: "room_full", cap: this.cap }, 429);
       }
@@ -1022,10 +1164,76 @@ export class PublicRoom {
     return jsonResponse({ error: "not_found" }, 404);
   }
 
+  async _prepareRadioOverflow(secret, now) {
+    const copyMatch = /-overflow-(\d+)$/.exec(this.door || "");
+    const nextCopy = copyMatch ? Number(copyMatch[1]) + 1 : 1;
+    if (nextCopy > 10) return null;
+    const nextDoor = overflowDoor(this.door || "radio", nextCopy);
+    if (this.env?.PUBLIC_ROOMS && typeof secret === "string" && secret.length >= MIN_SECRET_LEN) {
+      try {
+        const ovPayload = {
+          door: nextDoor,
+          tier: "radio",
+          cap: this.cap,
+          title: this.title,
+          tag: this.tag,
+          listed: false,
+          ...(Array.isArray(this.radioTracks) ? { tracks: this.radioTracks, epoch_ms: this.radioEpochMs } : {}),
+          ...(this.now ? { now: this.now } : {}),
+        };
+        const ovRaw = JSON.stringify(ovPayload);
+        const ovSig = await signInternalAuth(secret, "config", nextDoor, ovRaw, now);
+        const ovStub = this.env.PUBLIC_ROOMS.get(this.env.PUBLIC_ROOMS.idFromName(nextDoor));
+        await ovStub.fetch(new Request("https://public-room/internal/config", {
+          method: "POST",
+          headers: { "content-type": "application/json", "X-Noobify-Door": nextDoor, "X-Noobify-Room-Auth": ovSig },
+          body: ovRaw,
+        }));
+      } catch {}
+    }
+    return {
+      overflow: true,
+      redirect_door: nextDoor,
+      cap: this.cap,
+    };
+  }
+
   async webSocketMessage(ws, message) {
     await this.ensureLoaded();
     const seen = ws.deserializeAttachment() || {};
     if (seen.closed) return;
+
+    const now = Date.now();
+    // B3: charge per-socket general frame token bucket & strike counter BEFORE JSON parsing,
+    // non-object checks, or auth dispatch so malformed-frame floods are disconnected too.
+    const frameRes = takeBucketToken(seen.rlFrame, 20, 10, now, 1);
+    this._patchAttachment(ws, { rlFrame: frameRes.state });
+    if (!frameRes.allowed) {
+      const prev = this.frameStrikes.get(ws);
+      const strikes = prev && now - prev.at <= FRAME_FLOOD_WINDOW_MS ? prev.count + 1 : 1;
+      this.frameStrikes.set(ws, { count: strikes, at: now });
+      if (strikes >= FRAME_FLOOD_STRIKE_LIMIT) {
+        this.frameStrikes.delete(ws);
+        try {
+          ws.send(JSON.stringify({ error: "rate_limited", scope: "frame", closing: true }));
+        } catch {}
+        try {
+          ws.close(1008, "frame_flood");
+        } catch {}
+        await this.webSocketClose(ws);
+        return;
+      }
+      try {
+        ws.send(JSON.stringify({ error: "rate_limited", scope: "frame" }));
+      } catch {}
+      return;
+    }
+    if (this.frameStrikes.size > 0) {
+      const prev = this.frameStrikes.get(ws);
+      if (prev && now - prev.at > FRAME_FLOOD_WINDOW_MS) {
+        this.frameStrikes.delete(ws);
+      }
+    }
 
     if (typeof message !== "string" || ENCODER.encode(message).byteLength > MAX_FRAME_BYTES) {
       try {
@@ -1049,8 +1257,6 @@ export class PublicRoom {
       } catch {}
       return;
     }
-
-    const now = Date.now();
 
     if (!seen.authed) {
       if (now - (seen.at || 0) >= AUTH_TIMEOUT_MS) {
@@ -1087,14 +1293,6 @@ export class PublicRoom {
       await this.advanceTrack("track_ended", now);
     }
 
-    // Per-socket general frame token bucket (synchronous before any await!).
-    const frameRes = takeBucketToken(seen.rlFrame, 20, 10, now, 1);
-    this._patchAttachment(ws, { rlFrame: frameRes.state });
-    if (!frameRes.allowed) {
-      ws.send(JSON.stringify({ error: "rate_limited", scope: "frame" }));
-      return;
-    }
-
     if (isPlainObject(msg.roster_sync)) {
       ws.send(JSON.stringify({
         roster: { seq: this.rosterSeq, full: true, members: this.rosterList() },
@@ -1126,6 +1324,7 @@ export class PublicRoom {
       }
       const sameTrack = this.now?.track?.name === checked.now.track?.name && this.now?.by;
       const ownerId = sameTrack ? this.now.by : seen.id;
+      const prevHostPaused = this.hostPaused;
       if (seen.role === "host" || seen.role === "cohost") {
         this.hostPaused = !checked.now.playing;
       }
@@ -1138,9 +1337,10 @@ export class PublicRoom {
       };
       this.now = nextNow;
       this.moderation.bindTrack(this.currentTrackKey());
-      await this.saveMeta();
+      if (this.hostPaused !== prevHostPaused) {
+        await this.saveMeta();
+      }
       await this.persistNow();
-      await this.persistModState();
       this.broadcastAuthed({ now: this.now });
       await this.heartbeatDirectory(now);
       await this.scheduleAlarm();
@@ -1248,10 +1448,11 @@ export class PublicRoom {
       joinedAt: now,
       ipHash,
       reportHash,
-      rlFrame: null,
+      rlFrame: (ws.deserializeAttachment() || seen).rlFrame || null,
       rlChat: null,
       rlReact: null,
     });
+    this._ensureAuthedSet().add(ws);
 
     if (this.emptyDeadline !== null || this.emptySince !== null) {
       this.emptyDeadline = null;
@@ -1378,6 +1579,8 @@ export class PublicRoom {
 
   async webSocketClose(ws) {
     await this.ensureLoaded();
+    this.frameStrikes.delete(ws);
+    if (this._authedSet) this._authedSet.delete(ws);
     const seen = ws.deserializeAttachment() || {};
     if (seen.closed) return;
     ws.serializeAttachment({ closed: true });
@@ -1442,8 +1645,15 @@ export class PublicRoom {
     }
     const occupied = this.authedSockets().length > 0;
     if (occupied && !this.ended) {
-      const nextHb = (this.lastHeartbeatAttemptAt || now) + this._nextHeartbeatIntervalMs();
-      due.push(Math.max(now + 1000, nextHb));
+      if (this.listed) {
+        if (!this.lastHeartbeatAttemptAt) this.lastHeartbeatAttemptAt = now;
+        const nextHb = this.lastHeartbeatAttemptAt + this._nextHeartbeatIntervalMs();
+        due.push(Math.max(now + 1000, nextHb));
+      } else {
+        if (!this.lastActiveRefreshAt) this.lastActiveRefreshAt = now;
+        const nextRefresh = this.lastActiveRefreshAt + ACTIVE_REFRESH_INTERVAL_MS;
+        due.push(Math.max(now + 1000, nextRefresh));
+      }
     }
     if (this.emptyDeadline !== null && !occupied && !this.ended) {
       due.push(Math.max(now + 1000, this.emptyDeadline));
@@ -1475,7 +1685,6 @@ export class PublicRoom {
       // R5-FU2: refresh active_rooms hourly even for quiet unlisted rooms & duets so chat-kill fan-out never misses them!
       if (!this.listed && now - this.lastActiveRefreshAt >= ACTIVE_REFRESH_INTERVAL_MS) {
         this.lastActiveRefreshAt = now;
-        await this.saveMeta();
         await this.registerActiveInDirectory(true, now);
       }
       await this.heartbeatDirectory(now);
@@ -1498,10 +1707,14 @@ export class PublicRoom {
     await this.ensureLoaded();
     const isRadio = this.tier === "radio";
     this.ended = !isRadio;
-    // Blocker 7 fix: always clear emptyDeadline so a warm radio station never self-wipes on next join!
+    // Blocker 7 + Round 6 item 1 fix: always clear emptyDeadline AND emptySince so a
+    // warm radio station never thinks its 10-minute empty cap already elapsed on next join!
     this.emptyDeadline = null;
+    this.emptySince = null;
     this.chatHistory.length = 0;
     this.pendingReacts = Object.create(null);
+    this.frameStrikes.clear();
+    if (this._authedSet) this._authedSet.clear();
     if (this.reactFlushTimer) {
       clearTimeout(this.reactFlushTimer);
       this.reactFlushTimer = null;

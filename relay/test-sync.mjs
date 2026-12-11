@@ -153,6 +153,96 @@ check(!env.SYNC.notBytes, "always read back as bytes");
   check(bare.status === 503, "a relay without SYNC says so");
 }
 
+// P1-2: streamed body cap, auth/If-Match before reading body, and second If-Match check at write.
+{
+  // Prepare rev 1 on a fresh id.
+  const raceId = "a".repeat(32);
+  check((await put(sealed(60, 1), {}, raceId)).status === 201, "P1-2: seed sync rev 1");
+
+  // Wrong token must reject BEFORE reading any stream bytes.
+  let pulledBadTok = 0;
+  const badTokStream = new ReadableStream({
+    pull(c) {
+      pulledBadTok++;
+      c.enqueue(new Uint8Array(64).fill(2));
+      c.close();
+    },
+  }, { highWaterMark: 0 });
+  const rBadTok = await ask(`/api/sync/${raceId}`, { method: "PUT", body: badTokStream, duplex: "half", headers: { "X-Sync-Write-Token": other, "If-Match": '"1"' } });
+  check(rBadTok.status === 403 && pulledBadTok === 0, `P1-2: wrong token rejects 403 before reading body (pulled=${pulledBadTok})`);
+
+  // Stale If-Match must reject BEFORE reading any stream bytes.
+  let pulledStale = 0;
+  const staleStream = new ReadableStream({
+    pull(c) {
+      pulledStale++;
+      c.enqueue(new Uint8Array(64).fill(2));
+      c.close();
+    },
+  }, { highWaterMark: 0 });
+  const rStale = await ask(`/api/sync/${raceId}`, { method: "PUT", body: staleStream, duplex: "half", headers: { "X-Sync-Write-Token": token, "If-Match": '"0"' } });
+  check(rStale.status === 409 && pulledStale === 0, `P1-2: stale If-Match rejects 409 before reading body (pulled=${pulledStale})`);
+
+  // Missing If-Match must reject 428 BEFORE reading any stream bytes.
+  let pulledNoMatch = 0;
+  const noMatchStream = new ReadableStream({
+    pull(c) {
+      pulledNoMatch++;
+      c.enqueue(new Uint8Array(64).fill(2));
+      c.close();
+    },
+  }, { highWaterMark: 0 });
+  const rNoMatch = await ask(`/api/sync/${raceId}`, { method: "PUT", body: noMatchStream, duplex: "half", headers: { "X-Sync-Write-Token": token } });
+  check(rNoMatch.status === 428 && pulledNoMatch === 0, `P1-2: missing If-Match rejects 428 before reading body (pulled=${pulledNoMatch})`);
+
+  // Endless chunked body without Content-Length stops reading past MOST_BYTES.
+  let readBytes = 0;
+  let cancelled = false;
+  const bigChunk = new Uint8Array(64 * 1024).fill(3);
+  const endless = new ReadableStream({
+    pull(c) {
+      readBytes += bigChunk.byteLength;
+      c.enqueue(bigChunk);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const rBig = await ask(`/api/sync/${raceId}`, { method: "PUT", body: endless, duplex: "half", headers: { "X-Sync-Write-Token": token, "If-Match": '"1"' } });
+  check(rBig.status === 413 && cancelled && readBytes <= MOST_BYTES + 128 * 1024, `P1-2: endless streamed sync stops at 413 (read ${readBytes}, cancelled=${cancelled})`);
+
+  // Slow upload: while streaming with If-Match "1", a concurrent PUT advances rev to 2.
+  // The second If-Match check at write time must reject the slow upload with 409 and preserve rev 2!
+  let releaseSecondChunk;
+  const secondGate = new Promise((r) => (releaseSecondChunk = r));
+  let step = 0;
+  const slowStream = new ReadableStream({
+    async pull(c) {
+      if (step === 0) {
+        step = 1;
+        c.enqueue(sealed(32, 4));
+      } else if (step === 1) {
+        step = 2;
+        await secondGate;
+        c.enqueue(sealed(32, 4));
+        c.close();
+      }
+    },
+  });
+  const slowPut = ask(`/api/sync/${raceId}`, { method: "PUT", body: slowStream, duplex: "half", headers: { "X-Sync-Write-Token": token, "If-Match": '"1"' } });
+  // Wait a tick so slowPut passes the pre-check and begins reading chunk 1.
+  await new Promise((r) => setTimeout(r, 15));
+  const fastPut = await put(sealed(64, 9), { "If-Match": '"1"' }, raceId);
+  check(fastPut.status === 200 && fastPut.headers.get("etag") === '"2"', "P1-2: concurrent fast PUT advances rev to 2");
+  releaseSecondChunk();
+  const slowRes = await slowPut;
+  check(slowRes.status === 409 && slowRes.headers.get("etag") === '"2"', "P1-2: slow upload rejected with 409 at write time");
+  const finalRead = await ask(`/api/sync/${raceId}`);
+  const finalBytes = new Uint8Array(await finalRead.arrayBuffer());
+  check(finalRead.headers.get("etag") === '"2"' && finalBytes[0] === 9, "P1-2: newer rev 2 was not overwritten by slow upload");
+  env.SYNC.kept.delete(raceId);
+}
+
 // Nothing logged: the handler never writes to the console.
 {
   const said = [];

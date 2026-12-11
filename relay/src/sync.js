@@ -35,6 +35,8 @@ const TOKEN = /^[0-9a-f]{64}$/;
 export const MOST_BYTES = 1024 * 1024;
 export const LEAST_BYTES = 12 + 16;
 // How long a library is kept after its last write: 30 days.
+import { upToBytes } from "./cards.js";
+
 export const KEEP = 30 * 86400;
 
 const headers = (more = {}) => ({ "cache-control": "no-store", "x-content-type-options": "nosniff", ...more });
@@ -110,25 +112,35 @@ export async function sync(request, env, id) {
   // PUT.
   const said = Number(request.headers.get("content-length") || 0);
   if (said > MOST_BYTES) return json({ error: "too big" }, 413);
+  const asked = named(request.headers.get("If-Match"));
+  const checkWrite = (existing) => {
+    if (existing) {
+      if (!same(hash, existing.wh)) return json({ error: "not yours" }, 403);
+      if (!asked) return json({ error: "If-Match is needed", rev: existing.rev }, 428, { etag: etag(existing.rev) });
+      if (!asked.includes(String(existing.rev)) && !asked.includes("*")) return json({ error: "stale revision", rev: existing.rev }, 409, { etag: etag(existing.rev) });
+    } else if (asked && !asked.includes("0") && !asked.includes("*")) {
+      // (Written over a revision that isn't kept any more: expired, or deleted.)
+      return json({ error: "stale revision", rev: 0 }, 409);
+    }
+    return null;
+  };
+  // Verify write token and If-Match before buffering the upload body.
+  const before = await kept(env, id);
+  const preErr = checkWrite(before);
+  if (preErr) return preErr;
   let bytes;
   try {
-    bytes = await request.arrayBuffer();
+    bytes = await upToBytes(request, MOST_BYTES);
   } catch {
     return json({ error: "unreadable" }, 400);
   }
-  if (bytes.byteLength > MOST_BYTES) return json({ error: "too big" }, 413);
+  if (bytes === null) return json({ error: "too big" }, 413);
   if (bytes.byteLength < LEAST_BYTES) return json({ error: "not a sealed library" }, 400);
+  // Re-check write token and If-Match right before writing so a slow upload cannot overwrite a newer revision.
   const library = await kept(env, id);
-  const asked = named(request.headers.get("If-Match"));
-  if (library) {
-    if (!same(hash, library.wh)) return json({ error: "not yours" }, 403);
-    if (!asked) return json({ error: "If-Match is needed", rev: library.rev }, 428, { etag: etag(library.rev) });
-    if (!asked.includes(String(library.rev)) && !asked.includes("*")) return json({ error: "stale revision", rev: library.rev }, 409, { etag: etag(library.rev) });
-  } else if (asked && !asked.includes("0") && !asked.includes("*")) {
-    // (Written over a revision that isn't kept any more: expired, or deleted.)
-    return json({ error: "stale revision", rev: 0 }, 409);
-  }
+  const postErr = checkWrite(library);
+  if (postErr) return postErr;
   const rev = (library ? library.rev : 0) + 1;
-  await env.SYNC.put(id, bytes, { expirationTtl: KEEP, metadata: { rev, wh: hash } });
+  await env.SYNC.put(id, bytes.buffer, { expirationTtl: KEEP, metadata: { rev, wh: hash } });
   return json({ rev }, library ? 200 : 201, { etag: etag(rev) });
 }

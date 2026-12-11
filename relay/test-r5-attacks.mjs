@@ -268,17 +268,23 @@ async function connectWs(env, door, ticket, ip) {
     ],
   };
   const { env: rEnv, advanceRoom: advRad } = await makeFullEnv({ RADIO_MANIFEST: manifest });
-  for (let i = 0; i < 30; i++) {
+  let wipedBy10m = false;
+  for (let i = 0; i < 25; i++) {
     await worker.fetch(new Request("https://relay.example/api/radio/chill/join", {
       method: "POST",
       headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": `198.51.210.${(i % 250) + 1}` },
       body: JSON.stringify({ name: `G${i}` }),
     }), rEnv);
     await advRad("radio_chill_0001", 25_000, addNow);
+    const inst = rEnv.PUBLIC_ROOMS._inst("radio_chill_0001");
+    if (inst && (await inst.state.storage.list()).size === 0) {
+      wipedBy10m = true;
+      break;
+    }
   }
   const radInst = rEnv.PUBLIC_ROOMS._inst("radio_chill_0001");
   const radKeys = (await radInst.state.storage.list()).size;
-  check(radKeys === 0, `R5-FU3: empty radio station hits 10-min hard cap despite periodic joins (storage keys=${radKeys})`);
+  check(wipedBy10m && radKeys === 0, `R5-FU3: empty radio station hits 10-min hard cap despite periodic joins (wipedBy10m=${wipedBy10m}, storage keys=${radKeys})`);
 
   // R5-FU4: Owner approve lifts permanent owner removal (delist -> approve -> room visible again)
   {

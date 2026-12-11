@@ -9,16 +9,36 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { constantTimeEqual, MIN_SECRET_LEN, normalizeIp, normalizeIpForReport } from "../src/auth_utils.js";
+import { getCachedRoomsBuffer } from "../src/directory.js";
 import {
   createNodeRuntime,
   DEFAULT_MAX_BUFFERED_BYTES,
   DEFAULT_MAX_GLOBAL_BUFFERED_BYTES,
+  DEFAULT_MAX_OBJECT_QUEUE,
+  DEFAULT_MAX_SOCKET_QUEUE,
+  DEFAULT_MAX_IP_QUEUE,
 } from "./runtime.mjs";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_LISTEN_BACKLOG = 4096;
 export const DEFAULT_MAX_CONCURRENT_SOCKETS = 8000;
+export const DEFAULT_MAX_SOCKETS_PER_IP = 48;
+export const DEFAULT_MAX_SOCKETS_PER_48 = 128;
+
+export function parsePositiveInt(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "string" && raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+export function parseNonNegativeInt(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "string" && raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
 export const DEFAULT_MAX_RSS_MB = 2500;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024;
 export const DEFAULT_MAX_HTTP_BODY_BYTES = 64 * 1024;
@@ -163,7 +183,7 @@ function readNodeRequestBody(req, maxBytes) {
 export async function createRelayServer(options = {}) {
   const env = options.env || process.env;
   const host = options.host ?? env.HOST ?? DEFAULT_HOST;
-  const port = options.port !== undefined ? Number(options.port) : Number(env.PORT ?? DEFAULT_PORT);
+  const port = parseNonNegativeInt(options.port ?? env.PORT, DEFAULT_PORT);
   const trustCfProxy = (options.trustCfProxy ?? env.TRUST_CF_PROXY) === "1" || options.trustCfProxy === true;
   const allowLoopbackDirect = (options.allowLoopbackDirect ?? env.ALLOW_LOOPBACK_DIRECT) === "1" || options.allowLoopbackDirect === true;
 
@@ -172,16 +192,21 @@ export async function createRelayServer(options = {}) {
     throw new Error("Refusing to start: TRUST_CF_PROXY=1 requires a loopback bind address (127.0.0.1 or ::1)");
   }
 
-  const maxConcurrentSockets = Number(options.maxConcurrentSockets ?? env.MAX_CONCURRENT_SOCKETS ?? DEFAULT_MAX_CONCURRENT_SOCKETS);
-  const maxRssMb = Number(options.maxRssMb ?? env.MAX_RSS_MB ?? DEFAULT_MAX_RSS_MB);
-  const maxFrameBytes = Number(options.maxFrameBytes ?? env.MAX_FRAME_BYTES ?? DEFAULT_MAX_FRAME_BYTES);
-  const maxBufferedBytes = Number(options.maxBufferedBytes ?? env.MAX_BUFFERED_BYTES ?? DEFAULT_MAX_BUFFERED_BYTES);
-  const maxGlobalBufferedBytes = Number(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES ?? DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);
-  const listenBacklog = Number(options.listenBacklog ?? env.LISTEN_BACKLOG ?? DEFAULT_LISTEN_BACKLOG);
-  const drainMs = Number(options.drainMs ?? env.DRAIN_MS ?? DEFAULT_DRAIN_MS);
-  const hardShutdownMs = Number(options.hardShutdownMs ?? env.HARD_SHUTDOWN_MS ?? DEFAULT_HARD_SHUTDOWN_MS);
-  const wsPingIntervalMs = Number(options.wsPingIntervalMs ?? env.WS_PING_INTERVAL_MS ?? DEFAULT_WS_PING_INTERVAL_MS);
-  const reconnectJitterMs = Number(options.reconnectJitterMs ?? DEFAULT_RECONNECT_JITTER_MS);
+  const maxConcurrentSockets = parsePositiveInt(options.maxConcurrentSockets ?? env.MAX_CONCURRENT_SOCKETS, DEFAULT_MAX_CONCURRENT_SOCKETS);
+  const maxSocketsPerIp = parsePositiveInt(options.maxSocketsPerIp ?? env.MAX_SOCKETS_PER_IP, DEFAULT_MAX_SOCKETS_PER_IP);
+  const maxSocketsPer48 = parsePositiveInt(options.maxSocketsPer48 ?? env.MAX_SOCKETS_PER_48, DEFAULT_MAX_SOCKETS_PER_48);
+  const maxObjectQueue = parsePositiveInt(options.maxObjectQueue ?? env.MAX_OBJECT_QUEUE, DEFAULT_MAX_OBJECT_QUEUE);
+  const maxSocketQueue = parsePositiveInt(options.maxSocketQueue ?? env.MAX_SOCKET_QUEUE, DEFAULT_MAX_SOCKET_QUEUE);
+  const maxIpQueue = parsePositiveInt(options.maxIpQueue ?? env.MAX_IP_QUEUE, DEFAULT_MAX_IP_QUEUE);
+  const maxRssMb = parsePositiveInt(options.maxRssMb ?? env.MAX_RSS_MB, DEFAULT_MAX_RSS_MB);
+  const maxFrameBytes = parsePositiveInt(options.maxFrameBytes ?? env.MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
+  const maxBufferedBytes = parsePositiveInt(options.maxBufferedBytes ?? env.MAX_BUFFERED_BYTES, DEFAULT_MAX_BUFFERED_BYTES);
+  const maxGlobalBufferedBytes = parsePositiveInt(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES, DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);
+  const listenBacklog = parsePositiveInt(options.listenBacklog ?? env.LISTEN_BACKLOG, DEFAULT_LISTEN_BACKLOG);
+  const drainMs = parseNonNegativeInt(options.drainMs ?? env.DRAIN_MS, DEFAULT_DRAIN_MS);
+  const hardShutdownMs = parsePositiveInt(options.hardShutdownMs ?? env.HARD_SHUTDOWN_MS, DEFAULT_HARD_SHUTDOWN_MS);
+  const wsPingIntervalMs = parseNonNegativeInt(options.wsPingIntervalMs ?? env.WS_PING_INTERVAL_MS, DEFAULT_WS_PING_INTERVAL_MS);
+  const reconnectJitterMs = parseNonNegativeInt(options.reconnectJitterMs, DEFAULT_RECONNECT_JITTER_MS);
 
   // A5: require explicit DATA_DIR instead of falling back to a predictable /tmp path.
   const dataDir = options.dataDir || env.DATA_DIR || "";
@@ -232,6 +257,9 @@ export async function createRelayServer(options = {}) {
     useJsonAttachments: options.useJsonAttachments === true,
     rateLimitMaxKeys: options.rateLimitMaxKeys,
     rateLimitOverrides: options.rateLimitOverrides,
+    maxObjectQueue,
+    maxSocketQueue,
+    maxIpQueue,
     onStorageWrite: options.onStorageWrite,
     _disableOrderingGateForTest: options._disableOrderingGateForTest === true,
   });
@@ -242,6 +270,8 @@ export async function createRelayServer(options = {}) {
   let drainPromise = null;
 
   const activeSockets = new Set(); // ws instances
+  const socketsByIp = new Map(); // normalized IPv4 or IPv6 /64 -> concurrent count
+  const socketsBy48 = new Map(); // normalized IPv6 /48 -> concurrent count (only when distinct from /64)
   const slowSockets = new Set(); // RelayWebSocket instances with bufferedAmount > 0 (O(1) when healthy)
   const globalBudget = {
     maxTotalBytes: maxGlobalBufferedBytes,
@@ -284,12 +314,14 @@ export async function createRelayServer(options = {}) {
   };
   const refusals = {
     maxSockets: 0,
+    perIpSockets: 0,
     maxRss: 0,
     draining: 0,
     untrustedProxy: 0,
     badOrigin: 0,
     slowReader: 0,
     badUpgrade: 0,
+    queueOverflow: 0,
   };
   const wsHandlerErrors = { message: 0, close: 0, error: 0 };
   const logOperationalError = (scope, err) => {
@@ -338,6 +370,40 @@ export async function createRelayServer(options = {}) {
       return { ok: false, status: 503, error: "loopback_proxy_untrusted" };
     }
     return { ok: true, ip: peer };
+  }
+
+  function reserveAddressSlot(clientIp) {
+    const ipKey = normalizeIp(clientIp);
+    const p48Key = normalizeIpForReport(clientIp);
+    const has48 = p48Key !== ipKey;
+    const curIp = socketsByIp.get(ipKey) || 0;
+    if (curIp >= maxSocketsPerIp) {
+      refusals.perIpSockets++;
+      return { ok: false, error: "too_many_sockets_per_ip" };
+    }
+    const cur48 = has48 ? socketsBy48.get(p48Key) || 0 : 0;
+    if (has48 && cur48 >= maxSocketsPer48) {
+      refusals.perIpSockets++;
+      return { ok: false, error: "too_many_sockets_per_subnet" };
+    }
+    socketsByIp.set(ipKey, curIp + 1);
+    if (has48) socketsBy48.set(p48Key, cur48 + 1);
+    let released = false;
+    return {
+      ok: true,
+      release() {
+        if (released) return;
+        released = true;
+        const nextIp = (socketsByIp.get(ipKey) || 1) - 1;
+        if (nextIp <= 0) socketsByIp.delete(ipKey);
+        else socketsByIp.set(ipKey, nextIp);
+        if (has48) {
+          const next48 = (socketsBy48.get(p48Key) || 1) - 1;
+          if (next48 <= 0) socketsBy48.delete(p48Key);
+          else socketsBy48.set(p48Key, next48);
+        }
+      },
+    };
   }
 
   function checkAdmission() {
@@ -417,12 +483,21 @@ export async function createRelayServer(options = {}) {
     perMessageDeflate: false,
   });
 
-  // Periodic WebSocket ping/pong liveness check for idle/dead sockets.
+  // C-11: staggered WebSocket ping/pong liveness check across 10 buckets (spreads 8K-10K
+  // pings evenly over wsPingIntervalMs instead of one synchronous 30s burst).
+  const PING_BUCKETS = 10;
+  const pingBuckets = Array.from({ length: PING_BUCKETS }, () => new Set());
+  let nextPingBucket = 0;
+  let currentPingBucket = 0;
   let pingTimer = null;
   if (wsPingIntervalMs > 0) {
+    const tickMs = Math.max(10, Math.floor(wsPingIntervalMs / PING_BUCKETS));
     pingTimer = setInterval(() => {
-      for (const ws of activeSockets) {
+      const bucket = pingBuckets[currentPingBucket];
+      currentPingBucket = (currentPingBucket + 1) % PING_BUCKETS;
+      for (const ws of bucket) {
         if (ws._isAlive === false) {
+          bucket.delete(ws);
           try {
             ws.terminate();
           } catch {}
@@ -433,7 +508,7 @@ export async function createRelayServer(options = {}) {
           ws.ping();
         } catch {}
       }
-    }, wsPingIntervalMs);
+    }, tickMs);
     if (typeof pingTimer.unref === "function") pingTimer.unref();
   }
 
@@ -496,6 +571,8 @@ export async function createRelayServer(options = {}) {
         const lagP99Ms = Math.round((elMonitor.percentile(99) / 1e6) * 100) / 100;
         writeJsonResponse(res, 200, {
           sockets: activeSockets.size,
+          socketsByIpSize: socketsByIp.size,
+          socketsBy48Size: socketsBy48.size,
           rooms: rtMetrics.rooms,
           publicRooms: rtMetrics.publicRooms,
           privateRooms: rtMetrics.privateRooms,
@@ -570,6 +647,29 @@ export async function createRelayServer(options = {}) {
       if (isPreBlockedByIp(pathname, method, ipRes.ip)) {
         writeJsonResponse(res, 429, { error: "rate_limited" }, early429Headers);
         return;
+      }
+
+      // Fast-path GET /api/rooms: serve ready-made UTF-8 Buffer directly after address
+      // rate-limit, CORS, and route checks, avoiding Request/Response/Headers plumbing.
+      if (
+        method === "GET" &&
+        (pathname === "/api/rooms" || pathname === "/api/rooms/") &&
+        runtime.env.PUBLIC_ROOMS_ENABLED === "1"
+      ) {
+        const cached = getCachedRoomsBuffer(runtime.env.DIRECTORY, parsedUrl);
+        if (cached && cached.headers) {
+          let hdrs = cached.headers;
+          if (originAllowed) {
+            hdrs = cached.originHeaders.get(origin);
+            if (!hdrs) {
+              hdrs = { ...cached.headers, "access-control-allow-origin": origin, vary: "Origin" };
+              cached.originHeaders.set(origin, hdrs);
+            }
+          }
+          res.writeHead(200, hdrs);
+          res.end(cached.buf);
+          return;
+        }
       }
 
       let bodyBuf = null;
@@ -670,133 +770,179 @@ export async function createRelayServer(options = {}) {
         return;
       }
 
-      // 4. Dispatch upgrade request through relay/src worker.
-      const workerReq = buildWorkerRequest(req, ipRes.ip, null);
-      const workerRes = await runtime.fetch(workerReq);
-
-      if (workerRes.status !== 101 || !workerRes.webSocket || !workerRes.webSocket._peer) {
-        if (!socketClosed && !socket.destroyed) {
-          const text = await workerRes.text().catch(() => "");
-          const extra = {};
-          workerRes.headers.forEach((v, k) => {
-            extra[k] = v;
-          });
-          const lines = [
-            `HTTP/1.1 ${workerRes.status} Error`,
-            `Content-Length: ${Buffer.byteLength(text)}`,
-            "Connection: close",
-          ];
-          for (const [k, v] of Object.entries(extra)) {
-            if (k.toLowerCase() === "content-length" || k.toLowerCase() === "connection") continue;
-            lines.push(`${k}: ${v}`);
-          }
-          socket.write(lines.join("\r\n") + "\r\n\r\n" + text);
-          socket.destroy();
-        }
-        return;
-      }
-
-      const relayWs = workerRes.webSocket._peer;
-      const doHost = relayWs._doHost;
-      const cleanupGhost = (code, reason) => {
-        relayWs.close(code, reason);
-        if (doHost) {
-          doHost.dispatchWebSocketClose(relayWs, code, reason, false).catch((err) => logOperationalError("close", err));
-        }
-      };
-
-      // T5: if client dropped during async worker.fetch, clean up the accepted DO socket immediately.
-      if (socketClosed || socket.destroyed) {
-        cleanupGhost(1006, "aborted_upgrade");
-        return;
-      }
-
-      // Re-check admission in case limits tripped while worker.fetch was running.
-      const adm2 = checkAdmission();
-      if (!adm2.ok) {
-        cleanupGhost(1013, "overloaded");
-        writeRawUpgradeError(socket, 503, "Service Unavailable", { error: adm2.error }, { "Retry-After": "15" });
+      // T1: per-IP (/64 or IPv4) and per-/48 concurrent socket cap across rooms.
+      const addrSlot = reserveAddressSlot(ipRes.ip);
+      if (!addrSlot.ok) {
+        writeRawUpgradeError(socket, 429, "Too Many Requests", { error: addrSlot.error }, { "Retry-After": "15" });
         return;
       }
 
       let upgraded = false;
       try {
-        wss.handleUpgrade(req, socket, head, (ws) => {
-          upgraded = true;
-          ws._isAlive = true;
-          activeSockets.add(ws);
-          ws.on("pong", () => {
-            ws._isAlive = true;
-          });
+        // 4. Dispatch upgrade request through relay/src worker.
+        const workerReq = buildWorkerRequest(req, ipRes.ip, null);
+        const workerRes = await runtime.fetch(workerReq);
 
-          relayWs._attachTransport(
-            {
-              send(data) {
-                if (ws.readyState === 1) ws.send(data);
-              },
-              close(code, reason) {
-                if (ws.readyState === 0 || ws.readyState === 1) {
-                  ws.close(code, reason);
-                }
-              },
-              terminate(code, reason) {
-                try {
-                  ws.close(code, reason);
-                } catch {}
-                ws.terminate();
-              },
-              getBufferedAmount() {
-                return ws.bufferedAmount || 0;
-              },
-            },
-            {
-              maxBufferedBytes,
-              globalBudget,
-              onSlowClose() {
-                refusals.slowReader++;
-              },
-            },
-          );
-
-          let closed = false;
-          const handleClose = (code, reasonBuf) => {
-            if (closed) return;
-            closed = true;
-            activeSockets.delete(ws);
-            const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf || "");
-            if (doHost) {
-              doHost.dispatchWebSocketClose(relayWs, code || 1006, reason, code === 1000).catch((err) => logOperationalError("close", err));
+        if (workerRes.status !== 101 || !workerRes.webSocket || !workerRes.webSocket._peer) {
+          if (!socketClosed && !socket.destroyed) {
+            const text = await workerRes.text().catch(() => "");
+            const extra = {};
+            workerRes.headers.forEach((v, k) => {
+              extra[k] = v;
+            });
+            const lines = [
+              `HTTP/1.1 ${workerRes.status} Error`,
+              `Content-Length: ${Buffer.byteLength(text)}`,
+              "Connection: close",
+            ];
+            for (const [k, v] of Object.entries(extra)) {
+              if (k.toLowerCase() === "content-length" || k.toLowerCase() === "connection") continue;
+              lines.push(`${k}: ${v}`);
             }
-          };
+            socket.write(lines.join("\r\n") + "\r\n\r\n" + text);
+            socket.destroy();
+          }
+          return;
+        }
 
-          ws.on("message", (data, isBinary) => {
+        const relayWs = workerRes.webSocket._peer;
+        relayWs._clientIpKey = normalizeIp(ipRes.ip);
+        const doHost = relayWs._doHost;
+        const cleanupGhost = (code, reason) => {
+          relayWs.close(code, reason);
+          if (doHost) {
+            doHost.dispatchWebSocketClose(relayWs, code, reason, false).catch((err) => logOperationalError("close", err));
+          }
+        };
+
+        // T5: if client dropped during async worker.fetch, clean up the accepted DO socket immediately.
+        if (socketClosed || socket.destroyed) {
+          cleanupGhost(1006, "aborted_upgrade");
+          return;
+        }
+
+        // Re-check admission in case limits tripped while worker.fetch was running.
+        const adm2 = checkAdmission();
+        if (!adm2.ok) {
+          cleanupGhost(1013, "overloaded");
+          writeRawUpgradeError(socket, 503, "Service Unavailable", { error: adm2.error }, { "Retry-After": "15" });
+          return;
+        }
+
+        try {
+          wss.handleUpgrade(req, socket, head, (ws) => {
+            upgraded = true;
             ws._isAlive = true;
-            if (!doHost) return;
-            const msg = isBinary
-              ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-              : data.toString("utf8");
-            doHost.dispatchWebSocketMessage(relayWs, msg).catch((err) => logOperationalError("message", err));
-          });
+            const myPingBucket = pingBuckets[nextPingBucket];
+            nextPingBucket = (nextPingBucket + 1) % PING_BUCKETS;
+            myPingBucket.add(ws);
+            activeSockets.add(ws);
+            ws.on("pong", () => {
+              ws._isAlive = true;
+            });
 
-          ws.on("close", handleClose);
+            relayWs._attachTransport(
+              {
+                send(data, preFramed) {
+                  if (ws.readyState === 1) {
+                    if (
+                      preFramed &&
+                      Buffer.isBuffer(preFramed) &&
+                      ws._socket &&
+                      ws._socket.writable &&
+                      !ws._extensions?.["permessage-deflate"] &&
+                      !(ws._sender && ws._sender._bufferedBytes > 0)
+                    ) {
+                      const sock = ws._socket;
+                      sock.cork();
+                      sock.write(preFramed);
+                      sock.uncork();
+                    } else if (Buffer.isBuffer(data)) {
+                      ws.send(data, { binary: false });
+                    } else {
+                      ws.send(data);
+                    }
+                  }
+                },
+                close(code, reason) {
+                  if (ws.readyState === 0 || ws.readyState === 1) {
+                    ws.close(code, reason);
+                  }
+                },
+                terminate(code, reason) {
+                  try {
+                    ws.close(code, reason);
+                  } catch {}
+                  ws.terminate();
+                },
+                getBufferedAmount() {
+                  return ws.bufferedAmount || 0;
+                },
+              },
+              {
+                maxBufferedBytes,
+                globalBudget,
+                onSlowClose() {
+                  refusals.slowReader++;
+                },
+              },
+            );
 
-          ws.on("error", (err) => {
-            if (closed) return;
-            closed = true;
-            activeSockets.delete(ws);
-            if (doHost) {
-              doHost.dispatchWebSocketError(relayWs, err).catch((e) => logOperationalError("error", e));
-            }
+            let closed = false;
+            const handleClose = (code, reasonBuf) => {
+              if (closed) return;
+              closed = true;
+              myPingBucket.delete(ws);
+              activeSockets.delete(ws);
+              addrSlot.release();
+              const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf || "");
+              if (doHost) {
+                doHost.dispatchWebSocketClose(relayWs, code || 1006, reason, code === 1000).catch((err) => logOperationalError("close", err));
+              }
+            };
+
+            ws.on("message", (data, isBinary) => {
+              ws._isAlive = true;
+              if (!doHost) return;
+              const msg = isBinary
+                ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+                : data.toString("utf8");
+              doHost
+                .dispatchWebSocketMessage(relayWs, msg)
+                .then((res) => {
+                  if (res && res.dropped && (res.reason === "frame_flood" || res.reason === "queue_overflow")) {
+                    refusals.queueOverflow++;
+                  }
+                })
+                .catch((err) => logOperationalError("message", err));
+            });
+
+            ws.on("close", handleClose);
+
+            ws.on("error", (err) => {
+              if (closed) return;
+              closed = true;
+              myPingBucket.delete(ws);
+              activeSockets.delete(ws);
+              addrSlot.release();
+              if (doHost) {
+                doHost.dispatchWebSocketError(relayWs, err).catch((e) => logOperationalError("error", e));
+              }
+            });
           });
-        });
-      } catch {
-        if (!upgraded) cleanupGhost(1006, "upgrade_failed");
-        try { socket.destroy(); } catch {}
-        return;
-      }
-      // If wss.handleUpgrade rejected synchronously without invoking the callback, clean up the DO socket.
-      if (!upgraded) {
-        cleanupGhost(1006, "upgrade_rejected");
+        } catch {
+          if (!upgraded) cleanupGhost(1006, "upgrade_failed");
+          try { socket.destroy(); } catch {}
+          return;
+        }
+        // If wss.handleUpgrade rejected synchronously without invoking the callback, clean up the DO socket.
+        if (!upgraded) {
+          cleanupGhost(1006, "upgrade_rejected");
+        }
+      } finally {
+        if (!upgraded) {
+          addrSlot.release();
+        }
       }
     } catch {
       try {

@@ -3,6 +3,18 @@
 
 const ENCODER = new TextEncoder();
 
+// C-07: use synchronous node:crypto.createHmac / createHash on Node.js (avoids libuv WebCrypto
+// threadpool jobPromise overhead) while keeping WebCrypto on Cloudflare Workers.
+let _nodeCreateHmac = null;
+let _nodeCreateHash = null;
+if (typeof process !== "undefined" && process.versions?.node) {
+  try {
+    const mod = await import("node:crypto");
+    if (typeof mod.createHmac === "function") _nodeCreateHmac = mod.createHmac;
+    if (typeof mod.createHash === "function") _nodeCreateHash = mod.createHash;
+  } catch {}
+}
+
 export const MIN_SECRET_LEN = 32;
 export const MAX_JSON_BODY_BYTES = 4096;
 
@@ -14,15 +26,34 @@ export function safeString(v, fallback = "") {
   return typeof v === "string" ? v : fallback;
 }
 
+const TOKEN_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+let _randPool = null;
+let _randPoolPos = 0;
+
 export function randomToken(len = 32) {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  let bytes;
+  let offset = 0;
+  if (len <= 256) {
+    if (!_randPool || _randPoolPos + len > _randPool.length) {
+      if (!_randPool) _randPool = new Uint8Array(4096);
+      crypto.getRandomValues(_randPool);
+      _randPoolPos = 0;
+    }
+    bytes = _randPool;
+    offset = _randPoolPos;
+    _randPoolPos += len;
+  } else {
+    bytes = crypto.getRandomValues(new Uint8Array(len));
+  }
   let out = "";
-  for (let i = 0; i < bytes.length; i++) out += alphabet[bytes[i] & 63];
+  for (let i = 0; i < len; i++) out += TOKEN_ALPHABET[bytes[offset + i] & 63];
   return out;
 }
 
 export async function sha256Hex(text) {
+  if (_nodeCreateHash) {
+    return _nodeCreateHash("sha256").update(String(text)).digest("hex");
+  }
   const digest = await crypto.subtle.digest("SHA-256", ENCODER.encode(String(text)));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -58,6 +89,9 @@ async function getHmacKey(secret) {
 export async function hmacSha256Hex(secret, message) {
   if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) {
     throw new Error("internal_secret_too_short");
+  }
+  if (_nodeCreateHmac) {
+    return _nodeCreateHmac("sha256", secret).update(String(message)).digest("hex");
   }
   const key = await getHmacKey(secret);
   const sig = await crypto.subtle.sign("HMAC", key, ENCODER.encode(String(message)));
@@ -156,6 +190,9 @@ export function normalizeIp(raw) {
   if (!ip) return "missing";
   if (ip === "missing" || ip.startsWith("v4:") || ip.startsWith("v6:") || ip.startsWith("v6r:")) {
     return ip;
+  }
+  if (ip.indexOf(":") === -1) {
+    return `v4:${ip}`;
   }
   const v4Dotted = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
   if (v4Dotted) return `v4:${v4Dotted[1]}`;

@@ -30,6 +30,66 @@ import {
 
 export const DIRECTORY_NAME = "global";
 export const DIRECTORY_CACHE_TTL_S = 5;
+export const DIRECTORY_CACHE_TTL_MS = DIRECTORY_CACHE_TTL_S * 1000;
+export const PRUNE_STALE_INTERVAL_MS = 5_000;
+const MAX_ROOMS_CACHE_ENTRIES = 256;
+
+// C-02: per-Directory-binding 5 s pre-serialized, single-flight cache for GET /api/rooms
+// (works on both Node.js and Cloudflare Workers) with instant invalidation on delist/hide/close/unlist.
+const _roomsCacheByDir = new WeakMap();
+function getRoomsCacheState(dirBinding) {
+  if (!dirBinding || typeof dirBinding !== "object") return null;
+  let state = _roomsCacheByDir.get(dirBinding);
+  if (!state) {
+    state = { entries: new Map(), inFlight: new Map(), version: 0 };
+    _roomsCacheByDir.set(dirBinding, state);
+  }
+  return state;
+}
+
+export function invalidateRoomsCache(dirBinding) {
+  const state = getRoomsCacheState(dirBinding);
+  if (!state) return;
+  state.version++;
+  state.entries.clear();
+}
+
+const DEFAULT_ROOMS_CACHE_KEY = `?sort=momentum&limit=20&offset=0`;
+
+export function getCachedRoomsBuffer(dirBinding, parsedUrl, nowMs = Date.now()) {
+  const memCache = getRoomsCacheState(dirBinding);
+  if (!memCache || memCache.entries.size === 0) return null;
+  const cacheStr = !parsedUrl || !parsedUrl.search
+    ? DEFAULT_ROOMS_CACHE_KEY
+    : (normalizeRoomsCacheUrl(parsedUrl).url.search || "?");
+  const hit = memCache.entries.get(cacheStr);
+  if (!hit) return null;
+  if (nowMs >= hit.expiresAt) {
+    memCache.entries.delete(cacheStr);
+    return null;
+  }
+  if (!hit.buf) return null;
+  return {
+    buf: hit.buf,
+    headers: hit.headers,
+    originHeaders: hit.originHeaders,
+    cacheControl: `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+  };
+}
+
+// C-07: in-process shared chat-kill state keyed by env.DIRECTORY binding.
+// Updated on every Directory /internal/chat-status and /internal/chat-kill so rooms on
+// Node avoid per-message Directory RPCs while still refusing chat immediately on kill,
+// on failed push, or when a room loads later.
+const _dirChatState = new WeakMap();
+export function getSharedChatState(dirBinding) {
+  if (!dirBinding || typeof dirBinding !== "object") return null;
+  return _dirChatState.get(dirBinding) || null;
+}
+export function setSharedChatState(dirBinding, killed, updatedAt) {
+  if (!dirBinding || typeof dirBinding !== "object") return;
+  _dirChatState.set(dirBinding, { killed: !!killed, updatedAt: Number(updatedAt) || 0 });
+}
 export const HEARTBEAT_TIMEOUT_MS = 60_000;
 export const SILENT_TIMEOUT_MS = 10 * 60_000;
 export const DELIST_TOMBSTONE_MS = 24 * 3600_000;
@@ -179,9 +239,15 @@ export class Directory {
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_match_receipts_exp ON match_receipts(expires_at)");
     this._initialized = true;
+    this._lastPruneAt = 0;
+    this._nextAlarmAt = null;
   }
 
-  pruneStale(now) {
+  pruneStale(now, { force = false } = {}) {
+    if (!force && this._lastPruneAt > 0 && now >= this._lastPruneAt && now - this._lastPruneAt < PRUNE_STALE_INTERVAL_MS) {
+      return false;
+    }
+    this._lastPruneAt = now;
     const hbCutoff = now - HEARTBEAT_TIMEOUT_MS;
     const silentCutoff = now - SILENT_TIMEOUT_MS;
     this.sql.exec(
@@ -204,12 +270,13 @@ export class Directory {
       now,
       now,
     );
+    return true;
   }
 
   async scheduleAlarm(now) {
-    // Advisory fix: prune any already-expired rows first so another route can NEVER cancel
-    // the alarm while expired block/receipt rows remain!
-    this.pruneStale(now);
+    // B5: always force-prune expired rows before computing the next alarm so a throttled
+    // pruneStale can never leave expired receipts/blocks behind with no alarm armed!
+    this.pruneStale(now, { force: true });
     const r1 = this.sql.exec(
       "SELECT MIN(last_heartbeat) AS min_hb, MIN(CASE WHEN playing = 0 THEN last_playing_at ELSE NULL END) AS min_silent FROM rooms",
     ).toArray()[0];
@@ -235,9 +302,12 @@ export class Directory {
     if (r6?.min_exp != null) due.push(Number(r6.min_exp) + 1);
     if (r7?.min_exp != null) due.push(Number(r7.min_exp) + 1);
     if (due.length > 0) {
-      await safeSetAlarm(this.state.storage, Math.min(...due), now, 1000);
+      const nextAt = Math.max(now + 1000, Math.min(...due));
+      await safeSetAlarm(this.state.storage, nextAt, now, 1000);
+      this._nextAlarmAt = nextAt;
     } else {
       await this.state.storage.deleteAlarm();
+      this._nextAlarmAt = null;
     }
   }
 
@@ -254,6 +324,9 @@ export class Directory {
       String(value),
       now,
     );
+    if (key === "chat_killed") {
+      setSharedChatState(this.env?.DIRECTORY, String(value) !== "0", now);
+    }
   }
 
   // Returns { active, salts } where `salts` includes the active salt PLUS any older salts
@@ -290,7 +363,9 @@ export class Directory {
       `SELECT salt_id, salt, expires_at FROM match_block_salts
        WHERE expires_at > ?
           OR salt_id IN (SELECT DISTINCT salt_id FROM match_blocks WHERE expires_at > ?)
+          OR salt_id IN (SELECT DISTINCT salt_id FROM match_receipts WHERE expires_at > ?)
        ORDER BY salt_id DESC`,
+      now,
       now,
       now,
     ).toArray();
@@ -337,9 +412,12 @@ export class Directory {
       }
       const row = this.getSetting("chat_killed");
       if (!row) {
+        setSharedChatState(this.env?.DIRECTORY, true, 0);
         return jsonResponse({ chat_killed: true, missing: true, updated_at: 0 });
       }
-      return jsonResponse({ chat_killed: row.value !== "0", missing: false, updated_at: row.updatedAt });
+      const killed = row.value !== "0";
+      setSharedChatState(this.env?.DIRECTORY, killed, row.updatedAt);
+      return jsonResponse({ chat_killed: killed, missing: false, updated_at: row.updatedAt });
     }
 
     // Internal relay-wide chat kill switch toggle + returns ALL active doors (listed, unlisted, duets).
@@ -352,6 +430,7 @@ export class Directory {
       }
       const disabled = parsed.body.disabled !== false;
       this.setSetting("chat_killed", disabled ? "1" : "0", now);
+      setSharedChatState(this.env?.DIRECTORY, disabled, now);
       const doorsSet = new Set([
         ...this.sql.exec("SELECT door FROM rooms").toArray().map((r) => r.door),
         ...this.sql.exec("SELECT door FROM active_rooms").toArray().map((r) => r.door),
@@ -414,6 +493,7 @@ export class Directory {
           now,
         );
       }
+      invalidateRoomsCache(this.env?.DIRECTORY);
       await this.scheduleAlarm(now);
       return jsonResponse({ ok: true, door, action });
     }
@@ -448,7 +528,6 @@ export class Directory {
       if (typeof my_hash !== "string" || typeof peer_hash !== "string" || typeof peer_match_id !== "string" || !Number.isInteger(salt_id)) {
         return jsonResponse({ error: "invalid_receipt" }, 400);
       }
-      this.pruneStale(now);
       // R5-B4: refuse receipts naming an already-erased salt!
       const saltRow = this.sql.exec("SELECT salt_id FROM match_block_salts WHERE salt_id = ?", salt_id).toArray()[0];
       if (!saltRow) {
@@ -472,7 +551,10 @@ export class Directory {
         exp + SALT_IDLE_GRACE_MS,
         salt_id,
       );
-      await this.scheduleAlarm(now);
+      // Only re-scan scheduleAlarm if no earlier future alarm is already armed.
+      if (this._nextAlarmAt === null || this._nextAlarmAt <= now || exp + 1 < this._nextAlarmAt) {
+        await this.scheduleAlarm(now);
+      }
       return jsonResponse({ ok: true, receipt_id: receiptId, expires_at: exp });
     }
 
@@ -595,6 +677,7 @@ export class Directory {
       const tomb = this.sql.exec("SELECT 1 AS hit FROM delist_tombstones WHERE door = ? AND (expires_at = 0 OR expires_at > ?)", door, now).toArray()[0];
       if (tomb) {
         this.sql.exec("DELETE FROM rooms WHERE door = ?", door);
+        invalidateRoomsCache(this.env?.DIRECTORY);
         return jsonResponse({ ok: true, door, delisted: true });
       }
       // Refresh active_rooms heartbeat timestamp so live rooms stay on the kill fan-out list.
@@ -623,6 +706,7 @@ export class Directory {
       const lastPlayingAt = playing ? now : (existing ? Number(existing.last_playing_at) : now);
       if (existing && !playing && now - lastPlayingAt > SILENT_TIMEOUT_MS) {
         this.sql.exec("DELETE FROM rooms WHERE door = ?", door);
+        invalidateRoomsCache(this.env?.DIRECTORY);
         await this.scheduleAlarm(now);
         return jsonResponse({ ok: true, door, dropped: "silent_timeout" });
       }
@@ -644,6 +728,7 @@ export class Directory {
            last_playing_at = excluded.last_playing_at`,
         door, title, tag, tier, listeners, cap, playing, momentum, trackName, createdAt, now, lastPlayingAt, delisted,
       );
+      if (!existing) invalidateRoomsCache(this.env?.DIRECTORY);
       await this.scheduleAlarm(now);
       return jsonResponse({ ok: true, door, delisted: delisted === 1 });
     }
@@ -666,6 +751,7 @@ export class Directory {
         now,
         exp,
       );
+      invalidateRoomsCache(this.env?.DIRECTORY);
       await this.scheduleAlarm(now);
       return jsonResponse({ ok: true, review_pending: true, expires_at: exp });
     }
@@ -694,6 +780,7 @@ export class Directory {
           now,
         );
       }
+      invalidateRoomsCache(this.env?.DIRECTORY);
       await this.scheduleAlarm(now);
       return jsonResponse({ ok: true });
     }
@@ -799,8 +886,141 @@ export class Directory {
   async alarm() {
     this.ensureSchema();
     const now = Date.now();
-    this.pruneStale(now);
+    this._nextAlarmAt = null;
+    this.pruneStale(now, { force: true });
+    invalidateRoomsCache(this.env?.DIRECTORY);
     await this.scheduleAlarm(now);
+  }
+
+  // Direct in-process methods (reachable ONLY via Symbol.for("noobify.directDoCall") on Node
+  // DO stubs, never from external HTTP/WS): keep every validation and pruning check intact
+  // while avoiding internal HTTP Request/Response/JSON/HMAC round-trips on the hot path.
+  async directGetLiveSalts(now = Date.now()) {
+    this.ensureSchema();
+    this.pruneStale(now);
+    const live = this.getLiveBlockSalts(now);
+    const saltIdleAt = live.active ? now + SALT_IDLE_GRACE_MS : null;
+    if (
+      this._nextAlarmAt === null ||
+      this._nextAlarmAt <= now ||
+      (saltIdleAt !== null && saltIdleAt + 1 < this._nextAlarmAt)
+    ) {
+      await this.scheduleAlarm(now);
+    }
+    return live;
+  }
+
+  directCheckBlockedPairs(pairKeys, now = Date.now()) {
+    this.ensureSchema();
+    const keys = Array.isArray(pairKeys)
+      ? pairKeys.filter((k) => typeof k === "string" && k.length > 0 && k.length <= 140)
+      : [];
+    const blocked = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const row = this.sql.exec("SELECT 1 AS hit FROM match_blocks WHERE pair_key = ? AND expires_at > ?", k, now).toArray()[0];
+      if (row) blocked.push(k);
+    }
+    return blocked;
+  }
+
+  directRegisterActiveRoom(door, active, now = Date.now()) {
+    this.ensureSchema();
+    const d = safeString(door);
+    if (!DOOR_ID.test(d)) return { ok: false, status: 400, error: "bad_door" };
+    if (active === false) {
+      this.sql.exec("DELETE FROM active_rooms WHERE door = ?", d);
+    } else {
+      this.sql.exec(
+        `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+         ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+        d,
+        now,
+      );
+    }
+    return { ok: true };
+  }
+
+  async directStoreMatchReceipts(items, now = Date.now(), activeDoor = null) {
+    this.ensureSchema();
+    const ttl = getBlockTtlMs(this.env);
+    if (ttl <= 0) {
+      if (activeDoor && DOOR_ID.test(activeDoor)) {
+        this.sql.exec(
+          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+          activeDoor,
+          now,
+        );
+      }
+      return { ok: true, session_only: true, receipt_ids: items.map(() => randomToken(32)) };
+    }
+    this.pruneStale(now);
+    if (!Array.isArray(items) || items.length === 0) {
+      return { ok: false, status: 400, error: "invalid_receipt" };
+    }
+    const exp = now + Math.min(ttl, MATCH_RECEIPT_TTL_MS);
+    const checkedSalts = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (
+        !it ||
+        typeof it.my_hash !== "string" ||
+        typeof it.peer_hash !== "string" ||
+        typeof it.peer_match_id !== "string" ||
+        !Number.isInteger(it.salt_id)
+      ) {
+        return { ok: false, status: 400, error: "invalid_receipt" };
+      }
+      if (!checkedSalts.has(it.salt_id)) {
+        const saltRow = this.sql.exec("SELECT salt_id FROM match_block_salts WHERE salt_id = ?", it.salt_id).toArray()[0];
+        if (!saltRow) {
+          return { ok: false, status: 409, error: "salt_expired" };
+        }
+        checkedSalts.add(it.salt_id);
+      }
+    }
+    const receiptIds = [];
+    const writeAll = () => {
+      if (activeDoor && DOOR_ID.test(activeDoor)) {
+        this.sql.exec(
+          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+          activeDoor,
+          now,
+        );
+      }
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const receiptId = randomToken(32);
+        receiptIds.push(receiptId);
+        this.sql.exec(
+          "INSERT INTO match_receipts (receipt_id, my_hash, peer_hash, peer_match_id, salt_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+          receiptId,
+          it.my_hash,
+          it.peer_hash,
+          it.peer_match_id,
+          it.salt_id,
+          exp,
+        );
+      }
+      for (const sid of checkedSalts) {
+        this.sql.exec(
+          "UPDATE match_block_salts SET idle_at = MAX(idle_at, ?) WHERE salt_id = ?",
+          exp + SALT_IDLE_GRACE_MS,
+          sid,
+        );
+      }
+    };
+    if (typeof this.sql.transaction === "function") {
+      this.sql.transaction(writeAll);
+    } else {
+      writeAll();
+    }
+    if (this._nextAlarmAt === null || this._nextAlarmAt <= now || exp + 1 < this._nextAlarmAt) {
+      await this.scheduleAlarm(now);
+    }
+    return { ok: true, receipt_ids: receiptIds, expires_at: exp };
   }
 }
 
@@ -946,8 +1166,8 @@ export async function routeDirectory(request, env, ctx, url) {
     return res;
   }
 
-  // GET /api/rooms (5 s Cache API edge TTL checked BEFORE ROOMS_LIST rate limiter so
-  // 30 honest users behind one NAT refreshing the cached lobby never get locked out!)
+  // GET /api/rooms (5 s pre-serialized, single-flight in-memory cache + Cloudflare Cache API
+  // checked BEFORE ROOMS_LIST rate limiter so 30 honest users behind one NAT never get locked out!)
   if (url.pathname === "/api/rooms" || url.pathname === "/api/rooms/") {
     if (request.method !== "GET") {
       return new Response("GET only\n", { status: 405, headers: { allow: "GET" } });
@@ -959,31 +1179,123 @@ export async function routeDirectory(request, env, ctx, url) {
       const hit = await cache.match(cacheKey);
       if (hit) return hit;
     }
+    const cacheStr = canonUrl.search || "?";
+    const memCache = cache ? null : getRoomsCacheState(env.DIRECTORY);
+    const nowMs = Date.now();
+    if (memCache) {
+      const hit = memCache.entries.get(cacheStr);
+      if (hit && nowMs < hit.expiresAt) {
+        return new Response(hit.body, {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+      if (hit) memCache.entries.delete(cacheStr);
+    }
+
+    // Single-flight deduplication: concurrent misses for the same canonical query share one build.
+    if (memCache && memCache.inFlight.has(cacheStr)) {
+      const shared = await memCache.inFlight.get(cacheStr);
+      if (shared.ok) {
+        return new Response(shared.body, {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+      return shared.res.clone();
+    }
+
     const ip = clientIpFromRequest(request);
     const p48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
     if (!(await checkLayeredRateLimit(env, { ipBinding: "ROOMS_LIST", ipKey: ip, prefix48Key: p48 }))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
 
-    let res;
-    if (unknownTag) {
-      res = jsonResponse(
-        { rooms: [], total: 0, limit, offset, has_more: false },
-        200,
-        { "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}` },
-      );
-    } else {
-      const stub = env.DIRECTORY.get(env.DIRECTORY.idFromName(DIRECTORY_NAME));
-      const target = new URL("https://directory/rooms");
-      target.search = canonUrl.search;
-      res = await stub.fetch(new Request(target.toString(), { method: "GET" }));
+    const startVersion = memCache ? memCache.version : 0;
+    const buildPromise = (async () => {
+      let res;
+      if (unknownTag) {
+        res = jsonResponse(
+          { rooms: [], total: 0, limit, offset, has_more: false },
+          200,
+          { "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}` },
+        );
+      } else {
+        const stub = env.DIRECTORY.get(env.DIRECTORY.idFromName(DIRECTORY_NAME));
+        const target = new URL("https://directory/rooms");
+        target.search = canonUrl.search;
+        res = await stub.fetch(new Request(target.toString(), { method: "GET" }));
+      }
+      if (res.status !== 200) {
+        // Failed builds are NEVER cached.
+        return { ok: false, res };
+      }
+      const body = await res.text();
+      if (memCache && memCache.version === startVersion) {
+        if (memCache.entries.size >= MAX_ROOMS_CACHE_ENTRIES) {
+          const oldest = memCache.entries.keys().next().value;
+          if (oldest !== undefined) memCache.entries.delete(oldest);
+        }
+        const buf = typeof Buffer !== "undefined" ? Buffer.from(body, "utf8") : null;
+        const headers = buf
+          ? {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+              "x-content-type-options": "nosniff",
+              "content-length": String(buf.length),
+            }
+          : null;
+        memCache.entries.set(cacheStr, {
+          body,
+          buf,
+          headers,
+          originHeaders: new Map(),
+          expiresAt: Date.now() + DIRECTORY_CACHE_TTL_MS,
+        });
+      }
+      if (cache) {
+        const cacheRes = new Response(body, {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+            "x-content-type-options": "nosniff",
+          },
+        });
+        const putPromise = cache.put(cacheKey, cacheRes);
+        if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(putPromise);
+        else await putPromise;
+      }
+      return { ok: true, body };
+    })();
+
+    if (memCache) memCache.inFlight.set(cacheStr, buildPromise);
+    try {
+      const built = await buildPromise;
+      if (built.ok) {
+        return new Response(built.body, {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }
+      return built.res;
+    } finally {
+      if (memCache && memCache.inFlight.get(cacheStr) === buildPromise) {
+        memCache.inFlight.delete(cacheStr);
+      }
     }
-    if (cache && res.status === 200) {
-      const putPromise = cache.put(cacheKey, res.clone());
-      if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(putPromise);
-      else await putPromise;
-    }
-    return res;
   }
 
   // POST /api/rooms/quick-join (dedicated ROOMS_JOIN rate limiter + 4 KB cap)

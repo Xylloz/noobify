@@ -308,29 +308,45 @@ export async function routeRadio(request, env, url) {
     const parsed = await readJsonBody(request);
     if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
 
-    const door = `radio_${id}_0001`;
+    const baseDoor = `radio_${id}_0001`;
+    let targetDoor = baseDoor;
     const state = station.currentState(Date.now(), 1);
-    const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
-    const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now, tracks: stManifest.tracks, epoch_ms: 0 });
-    const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", door, cfgRaw);
-    const cfgRes = await stub.fetch(new Request("https://public-room/internal/config", {
-      method: "POST",
-      headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": cfgSig },
-      body: cfgRaw,
-    }));
-    if (!cfgRes || !cfgRes.ok) {
-      return jsonResponse({ error: "station_config_failed", status: cfgRes?.status || 500 }, 503);
-    }
     const joinRaw = JSON.stringify({ role: "listener", name: safeString(parsed.body.name, "Listener") });
-    const joinSig = await signInternalAuth(env.DIRECTORY_SECRET, "internal-join", door, joinRaw);
-    const res = await stub.fetch(new Request("https://public-room/internal/join", {
-      method: "POST",
-      headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": joinSig },
-      body: joinRaw,
-    }));
-    if (!res.ok) return res;
-    const data = await res.json();
-    return jsonResponse({ ...data, door, station: { id, title: stManifest.title }, now: state.now });
+    for (let hop = 0; hop <= 10; hop++) {
+      const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(targetDoor));
+      if (hop === 0) {
+        const cfgRaw = JSON.stringify({ door: targetDoor, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now, tracks: stManifest.tracks, epoch_ms: 0 });
+        const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", targetDoor, cfgRaw);
+        const cfgRes = await stub.fetch(new Request("https://public-room/internal/config", {
+          method: "POST",
+          headers: { "content-type": "application/json", "X-Noobify-Door": targetDoor, "X-Noobify-Room-Auth": cfgSig },
+          body: cfgRaw,
+        }));
+        if (!cfgRes || !cfgRes.ok) {
+          return jsonResponse({ error: "station_config_failed", status: cfgRes?.status || 500 }, 503);
+        }
+      }
+      const joinSig = await signInternalAuth(env.DIRECTORY_SECRET, "internal-join", targetDoor, joinRaw);
+      const res = await stub.fetch(new Request("https://public-room/internal/join", {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Noobify-Door": targetDoor, "X-Noobify-Room-Auth": joinSig },
+        body: joinRaw,
+      }));
+      if (!res.ok) return res;
+      const data = await res.json();
+      if (data.overflow === true && typeof data.redirect_door === "string" && hop < 10) {
+        targetDoor = data.redirect_door;
+        continue;
+      }
+      return jsonResponse({
+        ...data,
+        door: targetDoor,
+        ...(targetDoor !== baseDoor ? { overflow_from: baseDoor } : {}),
+        station: { id, title: stManifest.title },
+        now: state.now,
+      });
+    }
+    return jsonResponse({ error: "room_full", cap: 500 }, 429);
   }
 
   const m = url.pathname.match(/^\/api\/radio\/([a-z]+)$/);

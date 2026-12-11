@@ -3,7 +3,7 @@
 // then kept as permanent regression tests that MUST PASS after Round 4 fixes.
 //   node relay/test-r4-attacks.mjs
 
-import { makeFullEnv, TEST_OWNER_SECRET } from "./test-v060-harness.mjs";
+import { makeFullEnv, TEST_DIR_SECRET, TEST_OWNER_SECRET } from "./test-v060-harness.mjs";
 import worker from "./src/index.js";
 import { checkV060Ready, checkRouteRateLimit } from "./src/auth_utils.js";
 import { containsSlur, containsBlockedWord } from "./src/moderation.js";
@@ -255,20 +255,20 @@ async function connectWs(env, door, ticket, ip) {
 
   await receiptReachedP;
 
-  // R4-B3a: Partner A polls /status during in-flight pairing -> MUST return "matching", NOT "not_queued"!
-  const stRes = await (await worker.fetch(new Request("https://relay.example/api/match/rock/status", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
-    body: JSON.stringify({ queue_token: eA.queue_token }),
-  }), env)).json();
+  // R4-B3a & R4-B3b: Partner A polls /status then leaves during in-flight pairing.
+  const [stRes, lvRes] = await Promise.all([
+    worker.fetch(new Request("https://relay.example/api/match/rock/status", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify({ queue_token: eA.queue_token }),
+    }), env).then((r) => r.json()),
+    worker.fetch(new Request("https://relay.example/api/match/rock/leave", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify({ queue_token: eA.queue_token }),
+    }), env).then((r) => r.json()),
+  ]);
   check(stRes.status === "matching" || stRes.status === "waiting", `R4-B3a: status during in-flight pairing is matching (got ${stRes.status})`);
-
-  // R4-B3b: Partner A leaves during in-flight receipt step -> MUST return removed:true and NOT match Bob to Alice!
-  const lvRes = await (await worker.fetch(new Request("https://relay.example/api/match/rock/leave", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
-    body: JSON.stringify({ queue_token: eA.queue_token }),
-  }), env)).json();
   releaseReceipt();
   const bData = await (await bPromise).json();
   check(lvRes.removed === true && bData.status === "waiting", `R4-B3b: leave during receipt step cancels match (removed=${lvRes.removed}, bob=${bData.status})`);
@@ -468,6 +468,68 @@ async function connectWs(env, door, ticket, ip) {
   const hostRejoin = await joinRoom(env, door, { name: "Host", host_key }, houseIp);
   const hostWs = hostRejoin.status === 200 ? await connectWs(env, door, hostRejoin.data.ticket, houseIp) : { ws: null };
   check(bannedGuest.status === 403 && hostRejoin.status === 200 && hostWs.ws?.got[0]?.authed === true, `R4-ADV1: host with valid host_key not locked out by housemate ban (guest=${bannedGuest.status}, join=${hostRejoin.status}, authed=${hostWs.ws?.got[0]?.authed})`);
+
+  // R134: per-IP seat cap (32) holds on radio tier (where /48 cap is 50) -> 33rd seat from same IP refused!
+  {
+    const { env: envRad } = await makeFullEnv();
+    const radioDoor = "radio_r134_00001";
+    const { signInternalAuth } = await import("./src/auth_utils.js");
+    const cfgRaw = JSON.stringify({
+      door: radioDoor,
+      tier: "radio",
+      cap: 500,
+      title: "Radio Cap Test",
+      tag: "chill",
+      listed: false,
+      radio_tracks: [{ name: "T1", artists: "A", duration_ms: 120_000, yt_id: "testTrack01" }],
+      epoch_ms: 0,
+    });
+    const cfgSig = await signInternalAuth(TEST_DIR_SECRET, "config", radioDoor, cfgRaw, fakeNow);
+    await envRad.PUBLIC_ROOMS.get(envRad.PUBLIC_ROOMS.idFromName(radioDoor)).fetch(new Request("https://public-room/internal/config", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Noobify-Door": radioDoor, "X-Noobify-Room-Auth": cfgSig },
+      body: cfgRaw,
+    }));
+    const radioIp = "203.0.113.134";
+    for (let i = 0; i < 32; i++) {
+      const j = await joinRoom(envRad, radioDoor, { name: `Fan${i}` }, radioIp);
+      await connectWs(envRad, radioDoor, j.data.ticket, radioIp);
+    }
+    const j33 = await joinRoom(envRad, radioDoor, { name: "Fan33" }, radioIp);
+    const ws33 = await connectWs(envRad, radioDoor, j33.data.ticket, radioIp);
+    check(ws33.ws.got.some((m) => m.error === "ip_seat_cap"), `R134: 33rd radio seat from one IP refused by per-IP seat cap (got ${JSON.stringify(ws33.ws.got)})`);
+  }
+
+  // R138: per-/64 chat bucket stops a reconnecting /64 even when 10 other /64s in the same /48 give the /48 a large budget!
+  {
+    const { env: envChat } = await makeFullEnv({ PUBLIC_CHAT_ENABLED: "1" });
+    await worker.fetch(new Request("https://relay.example/api/admin/chat-kill", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TEST_OWNER_SECRET}`, "content-type": "application/json" },
+      body: JSON.stringify({ disabled: false }),
+    }), envChat);
+    const cr = await createRoom(envChat, { title: "IPv6 Chat", tag: "chill", name: "Host" }, "198.51.100.138");
+    const door = cr.data.door;
+    await connectWs(envChat, door, cr.data.ticket, "198.51.100.138");
+    // Seat 10 listeners on other /64s of 2001:db8:1380::/48 so /48 chat bucket has 50 burst.
+    for (let i = 1; i <= 10; i++) {
+      const ip = `2001:db8:1380:${i}::1`;
+      const j = await joinRoom(envChat, door, { name: `Peer${i}` }, ip);
+      await connectWs(envChat, door, j.data.ticket, ip);
+    }
+    // Single attacker on 2001:db8:1380:99::1 (1 seat on its /64 -> burst 5) reconnects and sends 6 messages.
+    const spamIp = "2001:db8:1380:99::1";
+    const j1 = await joinRoom(envChat, door, { name: "Spam1" }, spamIp);
+    const s1 = await connectWs(envChat, door, j1.data.ticket, spamIp);
+    for (let i = 0; i < 5; i++) {
+      await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ chat: { text: `msg ${i}` } }));
+    }
+    await s1.inst.room.webSocketClose(s1.ws);
+    const j2 = await joinRoom(envChat, door, { name: "Spam2" }, spamIp);
+    const s2 = await connectWs(envChat, door, j2.data.ticket, spamIp);
+    await s2.inst.room.webSocketMessage(s2.ws, JSON.stringify({ chat: { text: "msg 6 after reconnect" } }));
+    check(s2.ws.got.some((m) => m.error === "rate_limited"), `R138: per-/64 chat bucket blocks reconnecting spammer despite large /48 budget (got ${JSON.stringify(s2.ws.got.at(-1))})`);
+  }
 
   // ADV-2: Owner delist stays permanently until owner restores (survives 25h+)!
   const { env: env2, advanceDir: advDir2 } = await makeFullEnv();

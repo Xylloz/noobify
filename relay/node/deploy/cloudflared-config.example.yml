@@ -3,8 +3,10 @@
 # over the outbound Cloudflare Tunnel to 127.0.0.1:8787.
 #
 # Notes:
-# - keepAliveTimeout (90s) stays below Node's keepAliveTimeout (100s) to avoid 502s (T6).
-# - Raise cloudflared's systemd LimitNOFILE=65536 (e.g. via drop-in) to match the relay (A6).
+# - keepAliveTimeout (90s) stays below Node's keepAliveTimeout (100s) to avoid 502s.
+# - Install cloudflared-limits.conf as /etc/systemd/system/cloudflared.service.d/limits.conf
+#   so cloudflared has LimitNOFILE=65536 to match the relay.
+# - /api/admin/* is blocked at the tunnel so admin routes are never internet-reachable.
 #
 # Replace TUNNEL_UUID and credentials-file with your own Cloudflare Tunnel values.
 
@@ -12,6 +14,9 @@ tunnel: 00000000-0000-0000-0000-000000000000
 credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
 
 ingress:
+  - hostname: live.noobify.xyz
+    path: ^/api/admin(/.*)?$
+    service: http_status:404
   - hostname: live.noobify.xyz
     service: http://127.0.0.1:8787
     originRequest:

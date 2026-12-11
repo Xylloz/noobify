@@ -159,8 +159,7 @@ export async function makeFullEnv(overrides = {}) {
     } else if (kind === "room") {
       proxy._inst = (id) => {
         const key = typeof id === "object" && id?.name ? id.name : String(id);
-        const h = nsObj._hosts.get(key);
-        if (!h) return undefined;
+        const h = nsObj._getOrCreateHost(key);
         const socketsProxy = new Proxy([], {
           get(_t, prop) {
             const arr = [...h.sockets].map((ws) => ({ ws, tags: ws._tags || [] }));

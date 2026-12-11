@@ -273,6 +273,160 @@ const MUTATIONS = [
     find: "if (erasureStats[cKey] >= 2 && (lastBusyLogAt === 0 || now - lastBusyLogAt >= 60_000)) {",
     replace: "if (erasureStats[cKey] >= 2) {",
   },
+  // === Round 2 B4 + direct* DO checks + idle salt alarm mutations ===
+  {
+    name: "B4 subtract closed socket pending immediately on eviction (no closed-address shielding)",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    args: ["--only=B4-d,B4-h"],
+    find: "  _subtractSocketPending(ws) {\n    const prev = this._socketPending.get(ws) || 0;\n    if (prev <= 0) return 0;",
+    replace: "  _subtractSocketPending(ws) {\n    return 0;\n    const prev = this._socketPending.get(ws) || 0;",
+  },
+  {
+    name: "B4 per-IP cap only evicts high-pending sockets (spares 0-pending NAT bystanders)",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    args: ["--only=B4-a,B4-b"],
+    find: "          if (cnt > HIGH_SOCKET_PENDING) high.push([s, cnt]);",
+    replace: "          high.push([s, cnt]);",
+  },
+  {
+    name: "B4 room overflow ranks open sockets by per-socket pending",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    args: ["--only=B4-c"],
+    find: "        if (s.readyState !== 3 && cnt > worstWsCount) {",
+    replace: "        if (false && s.readyState !== 3 && cnt > worstWsCount) {",
+  },
+  {
+    name: "R2-1 directGetLiveSalts pulls alarm forward to 2-min salt idle_at",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: "      (saltIdleAt !== null && saltIdleAt + 1 < this._nextAlarmAt)",
+    replace: "      false",
+  },
+  {
+    name: "R2-2 directEnqueue enforces Origin allowlist",
+    file: "../src/matchmaker.js",
+    suite: "test-speed-paths.mjs",
+    find: "  async directEnqueue(request, parsed) {\n    const now = Date.now();\n    this.pruneMemory(now);\n    if (!isAllowedOrigin(request, this.env)) {",
+    replace: "  async directEnqueue(request, parsed) {\n    const now = Date.now();\n    this.pruneMemory(now);\n    if (false) {",
+  },
+  {
+    name: "R2-2 directInitDuetPair enforces filterName blocked_name check",
+    file: "../src/public_room.js",
+    suite: "test-speed-paths.mjs",
+    find: '    if (!checkA.ok || !checkB.ok) {\n      return { ok: false, status: 400, error: "blocked_name" };',
+    replace: '    if (false) {\n      return { ok: false, status: 400, error: "blocked_name" };',
+  },
+  {
+    name: "R2-2 directStoreMatchReceipts enforces 409 salt_expired",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '        if (!saltRow) {\n          return { ok: false, status: 409, error: "salt_expired" };',
+    replace: '        if (false) {\n          return { ok: false, status: 409, error: "salt_expired" };',
+  },
+  {
+    name: "R2-2 directCheckBlockedPairs enforces 140-char pair_key size cap",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '      ? pairKeys.filter((k) => typeof k === "string" && k.length > 0 && k.length <= 140)',
+    replace: '      ? pairKeys.filter((k) => typeof k === "string" && k.length > 0)',
+  },
+  // === Round 3 B4 threshold, room-close accounting, 9 direct* gaps, and 2 unsafe-parse limit mutations ===
+  {
+    name: "R3-B4 room overflow never closes sockets with <= HIGH_SOCKET_PENDING (no closing >=1 queued)",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    args: ["--only=B4-f,B4-g"],
+    find: "      if (!worstWs || worstWsCount <= HIGH_SOCKET_PENDING) {",
+    replace: "      if (!worstWs || worstWsCount <= 0) {",
+  },
+  {
+    name: "R3-acct room-initiated RelayWebSocket.close subtracts pending immediately",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    args: ["--only=B4-h"],
+    find: '    this._closedByServer = true;\n    if (this._doHost && typeof this._doHost._forgetSocketTracking === "function") {\n      this._doHost._forgetSocketTracking(this);\n    }\n    const safeCode =',
+    replace: '    this._closedByServer = true;\n    const safeCode =',
+  },
+  {
+    name: "R3-gap1 directStoreMatchReceipts enforces integer salt_id type",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: "        !Number.isInteger(it.salt_id)",
+    replace: "        false",
+  },
+  {
+    name: "R3-gap2 directStoreMatchReceipts enforces string peer_hash type",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '        typeof it.peer_hash !== "string" ||',
+    replace: "        false ||",
+  },
+  {
+    name: "R3-gap3 directStoreMatchReceipts validates activeDoor format before active_rooms insert",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: "      if (activeDoor && DOOR_ID.test(activeDoor)) {\n        this.sql.exec(\n          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)\n           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,\n          activeDoor,\n          now,\n        );\n      }\n      for (let i = 0; i < items.length; i++) {",
+    replace: "      if (activeDoor) {\n        this.sql.exec(\n          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)\n           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,\n          activeDoor,\n          now,\n        );\n      }\n      for (let i = 0; i < items.length; i++) {",
+  },
+  {
+    name: "R3-gap4 directStoreMatchReceipts extends salt idle_at for live receipts",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '      for (const sid of checkedSalts) {\n        this.sql.exec(\n          "UPDATE match_block_salts SET idle_at = MAX(idle_at, ?) WHERE salt_id = ?",\n          exp + SALT_IDLE_GRACE_MS,\n          sid,\n        );\n      }',
+    replace: "      // skipped salt idle_at extension",
+  },
+  {
+    name: "R3-gap5 directStoreMatchReceipts prunes expired rows via pruneStale",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: "    this.pruneStale(now);\n    if (!Array.isArray(items) || items.length === 0) {",
+    replace: "    // skipped pruneStale\n    if (!Array.isArray(items) || items.length === 0) {",
+  },
+  {
+    name: "R3-gap6 directCheckBlockedPairs filters expired blocks (expires_at > now)",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '    for (let i = 0; i < keys.length; i++) {\n      const k = keys[i];\n      const row = this.sql.exec("SELECT 1 AS hit FROM match_blocks WHERE pair_key = ? AND expires_at > ?", k, now).toArray()[0];',
+    replace: '    for (let i = 0; i < keys.length; i++) {\n      const k = keys[i];\n      const row = this.sql.exec("SELECT 1 AS hit FROM match_blocks WHERE pair_key = ? AND ? >= 0", k, now).toArray()[0];',
+  },
+  {
+    name: "R3-gap7 directEnqueue enforces _isReady (503 not_configured)",
+    file: "../src/matchmaker.js",
+    suite: "test-speed-paths.mjs",
+    find: '    if (!this._isReady()) {\n      return jsonResponse({ error: "not_configured" }, 503);\n    }\n    return await this._handleEnqueue(request, parsed, now);',
+    replace: "    return await this._handleEnqueue(request, parsed, now);",
+  },
+  {
+    name: "R3-gap8 directInitDuetPair enforces second name (checkB) filterName check",
+    file: "../src/public_room.js",
+    suite: "test-speed-paths.mjs",
+    find: '    if (!checkA.ok || !checkB.ok) {\n      return { ok: false, status: 400, error: "blocked_name" };',
+    replace: '    if (!checkA.ok) {\n      return { ok: false, status: 400, error: "blocked_name" };',
+  },
+  {
+    name: "R3-gap9 directInitDuetPair validates duet door format (DOOR_ID.test)",
+    file: "../src/public_room.js",
+    suite: "test-speed-paths.mjs",
+    find: "    if (door && DOOR_ID.test(door)) this.door = door;\n    this.configureTier(\"duet\", 2);\n    this.listed = false;\n    this.created = true;\n    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;\n    const exp = now + TICKET_TTL_MS;\n    const tA = randomToken(32);\n    const tB = randomToken(32);\n    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);\n    const putBatch =",
+    replace: "    if (door) this.door = door;\n    this.configureTier(\"duet\", 2);\n    this.listed = false;\n    this.created = true;\n    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;\n    const exp = now + TICKET_TTL_MS;\n    const tA = randomToken(32);\n    const tB = randomToken(32);\n    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);\n    const putBatch =",
+  },
+  {
+    name: "R3-parse1 maxFrameBytes uses parsePositiveInt (empty/NaN cannot disable 16KB frame cap)",
+    file: "server.mjs",
+    suite: "test-speed-paths.mjs",
+    find: "const maxFrameBytes = parsePositiveInt(options.maxFrameBytes ?? env.MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);",
+    replace: "const maxFrameBytes = Number(options.maxFrameBytes ?? env.MAX_FRAME_BYTES ?? DEFAULT_MAX_FRAME_BYTES);",
+  },
+  {
+    name: "R3-parse2 maxGlobalBufferedBytes uses parsePositiveInt (NaN cannot disable global buffer cap)",
+    file: "server.mjs",
+    suite: "test-speed-paths.mjs",
+    find: "const maxGlobalBufferedBytes = parsePositiveInt(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES, DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);",
+    replace: "const maxGlobalBufferedBytes = Number(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES ?? DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);",
+  },
 ];
 
 let killed = 0;
@@ -282,12 +436,26 @@ for (const mut of MUTATIONS) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "noobify-mut-"));
   const tmpNode = path.join(tmpRoot, "node");
   fs.mkdirSync(tmpNode, { recursive: true });
-  fs.symlinkSync(path.join(relayDir, "src"), path.join(tmpRoot, "src"));
+  if (mut.file.startsWith("../src/")) {
+    const tmpSrc = path.join(tmpRoot, "src");
+    fs.cpSync(path.join(relayDir, "src"), tmpSrc, { recursive: true });
+    const relSrc = mut.file.slice("../src/".length);
+    const srcTarget = path.join(tmpSrc, relSrc);
+    let content = fs.readFileSync(srcTarget, "utf8");
+    if (!content.includes(mut.find)) {
+      console.error(`ERROR: mutation target not found in ${mut.file}: ${mut.name}`);
+      process.exit(2);
+    }
+    content = content.replace(mut.find, mut.replace);
+    fs.writeFileSync(srcTarget, content, "utf8");
+  } else {
+    fs.symlinkSync(path.join(relayDir, "src"), path.join(tmpRoot, "src"));
+  }
   fs.symlinkSync(path.join(relayDir, "wrangler.toml"), path.join(tmpRoot, "wrangler.toml"));
   fs.symlinkSync(path.join(__dirname, "node_modules"), path.join(tmpNode, "node_modules"));
   fs.symlinkSync(path.join(__dirname, "deploy"), path.join(tmpNode, "deploy"));
 
-  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "test-audit-r3.mjs", "package.json"]) {
+  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "test-audit-r3.mjs", "test-round2-b4.mjs", "test-speed-paths.mjs", "package.json"]) {
     let content = fs.readFileSync(path.join(__dirname, f), "utf8");
     if (f === mut.file) {
       if (!content.includes(mut.find)) {

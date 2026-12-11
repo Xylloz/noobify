@@ -200,14 +200,28 @@ await test("A1", "early 429 includes exact CORS + Connection: close; re-checks a
     });
     assert.equal(radRes.status, 200, `A1: free GET /api/radio must not be blocked by RADIO_JOIN (got ${radRes.status})`);
 
-    // IPv6 /48 pre-check blocks distinct /64s in same /48 once /48 is blocked
-    const v6a = "2001:db8:cafe:1::1";
+    // IPv6 /48 pre-check blocks distinct /64s in same /48 BEFORE worker dispatch (Connection: close!)
     const v6b = "2001:db8:cafe:2::1";
     for (let i = 0; i < 60; i++) await srv.runtime.env.ROOMS_LIST.limit({ key: "p48:v6r:2001:0db8:cafe::/48" });
-    const v6Res = await fetch(`http://127.0.0.1:${port}/api/rooms`, {
-      headers: { "CF-Connecting-IP": v6b },
+    const v6Res = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/api/rooms?tag=chill",
+          method: "GET",
+          headers: { "CF-Connecting-IP": v6b },
+        },
+        (res) => {
+          res.resume();
+          res.on("end", () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+        },
+      );
+      req.on("error", reject);
+      req.end();
     });
     assert.equal(v6Res.status, 429, "A1/A3: IPv6 /48 pre-check must reject other /64 in blocked /48");
+    assert.equal(v6Res.connection, "close", "A1: IPv6 /48 pre-check must reject early with Connection: close before worker dispatch");
   } finally {
     await srv.shutdown({ sendReconnect: false });
     rmDir(dir);
