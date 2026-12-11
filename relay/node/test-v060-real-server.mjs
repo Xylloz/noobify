@@ -91,11 +91,11 @@ const base = `http://127.0.0.1:${port}`;
 const wsBase = `ws://127.0.0.1:${port}`;
 
 try {
-  // 1. Run the existing relay/test.mjs end-to-end against our real running server!
-  await test("existing relay/test.mjs passes over real sockets against relay/node/server.mjs", async () => {
-    await execFileAsync(process.execPath, [path.resolve(__dirname, "../test.mjs"), base], {
-      timeout: 20_000,
-    });
+  // 1. A2 verification: non-v0.6.0 private party route (/room/) returns 404 on this server
+  //    (private parties stay on Cloudflare and are tested in-process by relay/test-room.mjs).
+  await test("non-v0.6.0 legacy /room/ route returns 404 on Node public-rooms server (A2)", async () => {
+    const res = await fetch(`${base}/room/testroom0123456789`, { headers: { "CF-Connecting-IP": "198.51.100.5" } });
+    assert.equal(res.status, 404);
   });
 
   // 2. Public room full lifecycle over real HTTP + real WebSockets

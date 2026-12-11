@@ -495,21 +495,22 @@ await test("restart persistence: bans, host keys, owner removals, settings, over
   const banKey = persistedKeys.find((k) => k.startsWith("ban:"));
   const banHash = banKey.slice("ban:".length);
 
-  // Private Room: open as host with key, add listener, remove listener (x:<by>)
+  // Verify private Room host key & owner removal (x:<by>) persistence via runtime.fetch (in-process; /room/ is 404 on HTTP server per A2)
   const privDoor = "priv" + randomBytes(10).toString("hex");
   const privKey = "hkey" + randomBytes(12).toString("hex");
   const privTok = "ptok" + randomBytes(12).toString("hex");
-  const privHost = await openWs(`ws://127.0.0.1:${port}/room/${privDoor}?as=host&key=${privKey}&token=${privTok}`, { "CF-Connecting-IP": "198.51.100.20" });
-  const privLis = await openWs(`ws://127.0.0.1:${port}/room/${privDoor}?as=listener&token=${privTok}&by=badmember1`, { "CF-Connecting-IP": "198.51.100.21" });
-  await wait(80);
-  privHost.send(JSON.stringify({ remove: "badmember1" }));
-  await wait(80);
+  const pH = await srv.runtime.fetch(new Request(`http://127.0.0.1/room/${privDoor}?as=host&key=${privKey}&token=${privTok}`, { headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.100.20" } }));
+  assert.equal(pH.status, 101);
+  const pL = await srv.runtime.fetch(new Request(`http://127.0.0.1/room/${privDoor}?as=listener&token=${privTok}&by=badmember1`, { headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.100.21" } }));
+  assert.equal(pL.status, 101);
+  const pHostObj = srv.runtime.namespaces.ROOMS._hosts.get(privDoor);
+  await pHostObj.dispatchWebSocketMessage(pH.webSocket._peer, JSON.stringify({ remove: "badmember1" }));
 
   // Flip chat-kill via owner admin (persisted in Directory SQLite settings)
   const killRes = await fetch(`http://127.0.0.1:${port}/api/admin/chat-kill`, {
     method: "POST",
     headers: { "content-type": "application/json", Authorization: `Bearer ${OWNER_SECRET}`, "CF-Connecting-IP": "198.51.100.1" },
-    body: JSON.stringify({ killed: true }),
+    body: JSON.stringify({ disabled: true }),
   });
   assert.equal(killRes.status, 200);
 
@@ -523,8 +524,6 @@ await test("restart persistence: bans, host keys, owner removals, settings, over
   // Shut down server #1 cleanly
   wsHost.close();
   wsGuest.close();
-  privHost.close();
-  privLis.close();
   await srv.shutdown({ sendReconnect: false });
 
   // Boot #2 on the SAME dataDir: verify persistence!
@@ -539,17 +538,11 @@ await test("restart persistence: bans, host keys, owner removals, settings, over
     });
     assert.equal(bannedRetry.status, 403, "banned user must stay banned after restart");
 
-    // 2. Private room host key & owner removal (x:badmember1) survived restart!
-    await assert.rejects(
-      () => openWs(`ws://127.0.0.1:${port}/room/${privDoor}?as=host&key=wrongkey0123456789abcdef`, { "CF-Connecting-IP": "198.51.100.22" }),
-      (err) => err.status === 403,
-      "wrong host key must still be rejected after restart",
-    );
-    await assert.rejects(
-      () => openWs(`ws://127.0.0.1:${port}/room/${privDoor}?as=listener&token=${privTok}&by=badmember1`, { "CF-Connecting-IP": "198.51.100.21" }),
-      (err) => err.status === 403,
-      "removed member must stay blocked after restart",
-    );
+    // 2. Private room host key & owner removal (x:badmember1) survived restart (in-process runtime check)
+    const badHost = await srv.runtime.fetch(new Request(`http://127.0.0.1/room/${privDoor}?as=host&key=wrongkey0123456789abcdef`, { headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.100.22" } }));
+    assert.equal(badHost.status, 403, "wrong host key must still be rejected after restart");
+    const badMem = await srv.runtime.fetch(new Request(`http://127.0.0.1/room/${privDoor}?as=listener&token=${privTok}&by=badmember1`, { headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.100.21" } }));
+    assert.equal(badMem.status, 403, "removed member must stay blocked after restart");
 
     // 3. Directory chat_killed setting survived restart!
     const chatRow = srv.runtime.dirDb.prepare("SELECT v FROM settings WHERE k = 'chat_killed'").get();
@@ -560,6 +553,7 @@ await test("restart persistence: bans, host keys, owner removals, settings, over
     const pubHost = srv.runtime.namespaces.PUBLIC_ROOMS._getOrCreateHost(door);
     await pubHost.storage.deleteAlarm();
     await pubHost.storage.deleteAll();
+    srv.runtime.flushErasureNow();
     const remain = srv.runtime.kvDb.prepare("SELECT COUNT(*) AS c FROM do_kv WHERE ns = 'PUBLIC_ROOMS' AND obj_id = ?").get(door);
     assert.equal(Number(remain.c), 0, "all persisted room rows must be deleted");
     const walPath = srv.runtime.kvDbPath + "-wal";
@@ -570,7 +564,6 @@ await test("restart persistence: bans, host keys, owner removals, settings, over
     }
 
     // 5. Overdue alarm fires on restart!
-    // Schedule an overdue alarm directly in do_alarms for a test room, restart, and verify alarm() ran.
     const overdueDoor = "pub_" + randomBytes(8).toString("hex");
     srv.runtime.kvDb.prepare("INSERT OR REPLACE INTO do_kv (ns, obj_id, k, v) VALUES (?, ?, ?, ?)").run(
       "PUBLIC_ROOMS",
@@ -587,9 +580,10 @@ await test("restart persistence: bans, host keys, owner removals, settings, over
     await srv.shutdown({ sendReconnect: false });
   }
 
-  // Boot #3: overdue alarm fires on start and cleans up overdueDoor!
+  // Boot #3: overdue alarm fires asynchronously on start and cleans up overdueDoor!
   srv = await createRelayServer(baseOpts());
   await srv.start();
+  await wait(150);
   try {
     const overdueRows = srv.runtime.kvDb.prepare("SELECT COUNT(*) AS c FROM do_kv WHERE ns = 'PUBLIC_ROOMS' AND obj_id = ?").get(
       srv.runtime.kvDb.prepare("SELECT obj_id FROM do_kv WHERE ns = 'PUBLIC_ROOMS' LIMIT 1").get()?.obj_id || "__none__",
@@ -650,21 +644,37 @@ await test("MAX_CONCURRENT_SOCKETS refuses new WS with 503 + Retry-After: 15 wit
   });
   const { port } = await srv.start();
   try {
-    const door = "cap" + randomBytes(10).toString("hex");
-    const key = "key" + randomBytes(12).toString("hex");
-    const tok = "tok" + randomBytes(12).toString("hex");
-    const ws1 = await openWs(`ws://127.0.0.1:${port}/room/${door}?as=host&key=${key}&token=${tok}`);
-    const ws2 = await openWs(`ws://127.0.0.1:${port}/room/${door}?as=listener&token=${tok}`);
+    const cr = await fetch(`http://127.0.0.1:${port}/api/rooms/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Cap Room", tag: "chill", name: "Host" }),
+    });
+    const created = await cr.json();
+    const door = created.door;
+    const jr = await fetch(`http://127.0.0.1:${port}/api/rooms/${door}/join`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Guest" }),
+    });
+    const joined = await jr.json();
+
+    const ws1 = await openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`);
+    ws1.send(JSON.stringify({ auth: { ticket: created.ticket } }));
+    await waitForMsg(ws1, (m) => m.authed === true);
+
+    const ws2 = await openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`);
+    ws2.send(JSON.stringify({ auth: { ticket: joined.ticket } }));
+    await waitForMsg(ws2, (m) => m.authed === true);
     assert.equal(srv.activeSockets.size, 2);
 
     // 3rd connection refused with 503 + Retry-After: 15 + JSON
     await assert.rejects(
-      () => openWs(`ws://127.0.0.1:${port}/room/${door}?as=listener&token=${tok}`),
+      () => openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`),
       (err) => err.status === 503 && err.headers["retry-after"] === "15" && JSON.parse(err.body).error === "max_sockets",
     );
 
     // Existing sockets still work!
-    ws1.send(JSON.stringify({ now: { track: { uri: "youtube:abc", name: "Still Alive" }, start: 0, playing: true } }));
+    ws1.send(JSON.stringify({ now: { track: { uri: "youtube:dQw4w9WgXcQ", name: "Still Alive", artist: "A", dur: 120 }, start: 0, playing: true } }));
     const got = await waitForMsg(ws2, (m) => m.now?.track?.name === "Still Alive");
     assert.equal(got.now.track.name, "Still Alive");
 
@@ -689,14 +699,17 @@ await test("MAX_RSS_MB refuses new WS with 503 + Retry-After: 15 without affecti
   });
   const { port } = await srv.start();
   try {
-    const door = "rss" + randomBytes(10).toString("hex");
-    const key = "key" + randomBytes(12).toString("hex");
-    const tok = "tok" + randomBytes(12).toString("hex");
-    const ws1 = await openWs(`ws://127.0.0.1:${port}/room/${door}?as=host&key=${key}&token=${tok}`);
+    const cr = await fetch(`http://127.0.0.1:${port}/api/rooms/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Rss Room", tag: "chill", name: "Host" }),
+    });
+    const { door } = await cr.json();
+    const ws1 = await openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`);
 
     fakeRss = 600; // Exceed MAX_RSS_MB
     await assert.rejects(
-      () => openWs(`ws://127.0.0.1:${port}/room/${door}?as=listener&token=${tok}`),
+      () => openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`),
       (err) => err.status === 503 && err.headers["retry-after"] === "15" && JSON.parse(err.body).error === "max_rss",
     );
     assert.equal(ws1.readyState, 1, "existing socket unaffected by RSS refusal");
@@ -749,9 +762,13 @@ await test("frame size bound rejects oversized frame and ping receives pong", as
   });
   const { port } = await srv.start();
   try {
-    const door = "frm" + randomBytes(10).toString("hex");
-    const key = "key" + randomBytes(12).toString("hex");
-    const ws = await openWs(`ws://127.0.0.1:${port}/room/${door}?as=host&key=${key}`);
+    const cr = await fetch(`http://127.0.0.1:${port}/api/rooms/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "Frame Room", tag: "chill", name: "Host" }),
+    });
+    const { door } = await cr.json();
+    const ws = await openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`);
 
     // Ping -> Pong
     const ponged = await new Promise((resolve) => {
@@ -786,15 +803,19 @@ await test("SIGTERM drain stops new upgrades, sends reconnect jitterMs:8000, clo
     workerEnv: { PUBLIC_ROOMS_ENABLED: "1", DIRECTORY_SECRET: DIR_SECRET, OWNER_SECRET },
   });
   const { port } = await srv.start();
-  const door = "sig" + randomBytes(10).toString("hex");
-  const key = "key" + randomBytes(12).toString("hex");
-  const ws = await openWs(`ws://127.0.0.1:${port}/room/${door}?as=host&key=${key}`);
+  const cr = await fetch(`http://127.0.0.1:${port}/api/rooms/create`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ title: "Sig Room", tag: "chill", name: "Host" }),
+  });
+  const { door } = await cr.json();
+  const ws = await openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`);
 
   const closePromise = new Promise((resolve) => ws.once("close", (code) => resolve(code)));
   const shutPromise = srv.shutdown({ sendReconnect: true });
 
   // While draining, new upgrades must be refused with 503 + Retry-After: 15
-  const refusedDuringDrain = await openWs(`ws://127.0.0.1:${port}/room/${door}?as=listener`).then(
+  const refusedDuringDrain = await openWs(`ws://127.0.0.1:${port}/api/rooms/${door}/ws`).then(
     () => null,
     (err) => err,
   );

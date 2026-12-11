@@ -5,12 +5,13 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
-import { createRelayServer } from "./server.mjs";
+import { createRelayServer, DEFAULT_KEEP_ALIVE_TIMEOUT_MS } from "./server.mjs";
 import { BoundedRateLimiter, createNodeRuntime, RelayWebSocket } from "./runtime.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -377,6 +378,8 @@ await test("T4", "throwing alarm retains row and retries; slow overdue alarm doe
   try {
     const door = "pub_alarmretry0001";
     const host = rt.namespaces.PUBLIC_ROOMS._getOrCreateHost(door);
+    // Keep a socket attached so A7 poisoned-DO eviction does not replace our monkey-patched instance.
+    host.state.acceptWebSocket(new RelayWebSocket(), ["conn"]);
     let attempts = 0;
     host.instance.alarm = async () => {
       attempts++;
@@ -471,10 +474,24 @@ await test("T5", "broken upgrades leave zero ghost sockets and non-v0.6.0 routes
     });
 
     // 2. Normal HTTP request with Upgrade: websocket but NO Connection: Upgrade
-    const badHttp = await fetch(`http://127.0.0.1:${port}/api/rooms/${door}/ws`, {
-      headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.140.4" },
+    const badHttpStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: `/api/rooms/${door}/ws`,
+          method: "GET",
+          headers: { Upgrade: "websocket", "CF-Connecting-IP": "198.51.140.4" },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", reject);
+      req.end();
     });
-    assert.ok(badHttp.status === 400 || badHttp.status === 426, `expected 400/426, got ${badHttp.status}`);
+    assert.ok(badHttpStatus === 400 || badHttpStatus === 426, `expected 400/426, got ${badHttpStatus}`);
 
     await wait(50);
     const host = srv.runtime.namespaces.PUBLIC_ROOMS._hosts.get(door);
@@ -489,12 +506,10 @@ await test("T5", "broken upgrades leave zero ghost sockets and non-v0.6.0 routes
 // T6 + T7 + A10: Deploy templates & Node keepAliveTimeout checks
 // ---------------------------------------------------------------------------
 await test("T6", "Node keepAliveTimeout exceeds cloudflared keepAliveTimeout", async () => {
-  const serverSrc = fs.readFileSync(path.join(__dirname, "server.mjs"), "utf8");
   const cfYml = fs.readFileSync(path.join(__dirname, "deploy/cloudflared-config.example.yml"), "utf8");
-  const nodeKaMatch = /keepAliveTimeout\s*=\s*(\d[\d_]*)/.exec(serverSrc);
   const cfKaMatch = /keepAliveTimeout:\s*(\d+)s/.exec(cfYml);
-  assert.ok(nodeKaMatch && cfKaMatch, "both keepAliveTimeout values must be configured");
-  const nodeKaSec = Number(nodeKaMatch[1].replace(/_/g, "")) / 1000;
+  assert.ok(cfKaMatch, "cloudflared keepAliveTimeout must be configured");
+  const nodeKaSec = DEFAULT_KEEP_ALIVE_TIMEOUT_MS / 1000;
   const cfKaSec = Number(cfKaMatch[1]);
   assert.ok(nodeKaSec > cfKaSec, `T6 mismatch: Node keepAliveTimeout (${nodeKaSec}s) must exceed cloudflared (${cfKaSec}s)`);
 });

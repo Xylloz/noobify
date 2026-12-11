@@ -18,9 +18,12 @@ import { DatabaseSync } from "node:sqlite";
 export const MAX_ATTACHMENT_BYTES = 2048;
 export const MAX_DELETE_BATCH_KEYS = 128;
 export const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
+export const DEFAULT_MAX_PREATTACH_BYTES = 64 * 1024;
+export const DEFAULT_MAX_GLOBAL_BUFFERED_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_IDLE_TTL_MS = 120_000;
 export const DEFAULT_IDLE_SWEEP_MS = 30_000;
 export const DEFAULT_ERASURE_TRUNCATE_MS = 5_000;
+export const DEFAULT_ALARM_RETRY_BASE_MS = 500;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 // Keys that stay strictly in memory and are never written to SQLite.
@@ -138,30 +141,41 @@ export function installWorkersGlobals(options = {}) {
 
 // Server-side Hibernatable WebSocket adapter bridging relay/src DOs to ws or uWebSockets.js.
 export class RelayWebSocket {
-  constructor({ useJsonAttachments = false, peer = null, maxBufferedBytes = DEFAULT_MAX_BUFFERED_BYTES } = {}) {
+  constructor({
+    useJsonAttachments = false,
+    peer = null,
+    maxBufferedBytes = DEFAULT_MAX_BUFFERED_BYTES,
+    maxPreAttachBytes = DEFAULT_MAX_PREATTACH_BYTES,
+    globalBudget = null,
+  } = {}) {
     this.readyState = 1; // OPEN
     this._peer = peer;
     this._transport = null; // { send(data), close(code, reason), getBufferedAmount(), terminate() }
     this._preAttachQueue = [];
+    this._preAttachBytes = 0;
+    this._maxPreAttachBytes = maxPreAttachBytes;
     this._pendingClose = null;
     this._useJsonAttachments = useJsonAttachments;
     this._attachmentObj = null;
     this._attachmentJson = null;
     this._maxBufferedBytes = maxBufferedBytes;
+    this._globalBudget = globalBudget;
     this._closedByServer = false;
     this._onSlowClose = null;
     this._tags = [];
   }
 
-  _attachTransport(transport, { maxBufferedBytes, onSlowClose } = {}) {
+  _attachTransport(transport, { maxBufferedBytes, globalBudget, onSlowClose } = {}) {
     if (typeof maxBufferedBytes === "number" && maxBufferedBytes > 0) {
       this._maxBufferedBytes = maxBufferedBytes;
     }
+    if (globalBudget) this._globalBudget = globalBudget;
     this._onSlowClose = onSlowClose || null;
     this._transport = transport;
     if (this._preAttachQueue.length > 0) {
       const queued = this._preAttachQueue;
       this._preAttachQueue = [];
+      this._preAttachBytes = 0;
       for (let i = 0; i < queued.length; i++) {
         if (this.readyState !== 1) break;
         this._sendToTransport(queued[i]);
@@ -181,8 +195,14 @@ export class RelayWebSocket {
     if (!this._transport) return;
     const buffered = this._transport.getBufferedAmount();
     const payloadBytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : (data?.byteLength || 0);
-    if (buffered + payloadBytes > this._maxBufferedBytes) {
-      // Slow reader backpressure protection: close instead of growing heap unbounded.
+    const overPerSocket = buffered + payloadBytes > this._maxBufferedBytes;
+    const overGlobal = Boolean(
+      this._globalBudget &&
+      buffered > 0 &&
+      this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes,
+    );
+    if (overPerSocket || overGlobal) {
+      // Slow reader backpressure protection (per-socket + A4 global byte budget).
       this.readyState = 3;
       this._closedByServer = true;
       if (this._onSlowClose) this._onSlowClose(this);
@@ -203,6 +223,13 @@ export class RelayWebSocket {
       throw new Error("WebSocket is not open");
     }
     if (!this._transport) {
+      // T5: cap pre-attach queue bytes so an unattached socket can never grow memory unbounded.
+      const payloadBytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : (data?.byteLength || 0);
+      if (this._preAttachBytes + payloadBytes > this._maxPreAttachBytes) {
+        this.close(1008, "preattach_overflow");
+        return;
+      }
+      this._preAttachBytes += payloadBytes;
       this._preAttachQueue.push(data);
       return;
     }
@@ -609,18 +636,35 @@ class SqlStorageAdapter {
   }
 }
 
-// Persistent alarm scheduler backed by SQLite do_alarms table.
+// Persistent alarm scheduler backed by SQLite do_alarms table (T4):
+// - Keeps the SQLite row until the handler succeeds, then compare-and-deletes on
+//   alarm_ms so any new alarm set inside the handler is preserved.
+// - Retries throwing alarms with exponential backoff (never drops an alarm).
+// - Overdue alarms at boot run in the background without blocking server.listen(),
+//   and any persisted room with meta but no alarm row is re-armed on startup.
 class AlarmScheduler {
-  constructor(db, onFire) {
+  constructor(db, onFire, { nowFn = () => Date.now(), retryBaseMs = DEFAULT_ALARM_RETRY_BASE_MS, onError = null } = {}) {
     this._db = db;
     this._onFire = onFire;
+    this._now = nowFn;
+    this._retryBaseMs = retryBaseMs;
+    this._onError = onError;
     this._timers = new Map(); // "ns\0id" -> Timeout
+    this._attempts = new Map(); // "ns\0id" -> consecutive failure count
+    this._running = new Set(); // "ns\0id" currently executing
     this._closed = false;
 
     this._stmtGet = db.prepare("SELECT alarm_ms FROM do_alarms WHERE ns = ? AND obj_id = ?");
     this._stmtSet = db.prepare("INSERT OR REPLACE INTO do_alarms (ns, obj_id, alarm_ms) VALUES (?, ?, ?)");
     this._stmtDel = db.prepare("DELETE FROM do_alarms WHERE ns = ? AND obj_id = ?");
+    this._stmtDelIfMatch = db.prepare("DELETE FROM do_alarms WHERE ns = ? AND obj_id = ? AND alarm_ms = ?");
     this._stmtAll = db.prepare("SELECT ns, obj_id, alarm_ms FROM do_alarms ORDER BY alarm_ms ASC");
+    this._stmtOrphanRooms = db.prepare(
+      `SELECT DISTINCT kv.ns, kv.obj_id
+       FROM do_kv kv
+       LEFT JOIN do_alarms a ON a.ns = kv.ns AND a.obj_id = kv.obj_id
+       WHERE kv.ns = 'PUBLIC_ROOMS' AND kv.k = 'meta' AND a.alarm_ms IS NULL`,
+    );
   }
 
   _key(ns, objId) {
@@ -634,6 +678,7 @@ class AlarmScheduler {
 
   setAlarm(ns, objId, alarmMs) {
     this._stmtSet.run(ns, objId, alarmMs);
+    this._attempts.delete(this._key(ns, objId));
     this._scheduleTimer(ns, objId, alarmMs);
   }
 
@@ -644,67 +689,105 @@ class AlarmScheduler {
       clearTimeout(prev);
       this._timers.delete(k);
     }
+    this._attempts.delete(k);
     const existing = this._stmtGet.get(ns, objId);
     if (existing) {
       this._stmtDel.run(ns, objId);
     }
   }
 
-  _scheduleTimer(ns, objId, alarmMs) {
+  async _executeAlarm(ns, objId) {
+    const k = this._key(ns, objId);
+    if (this._closed || this._running.has(k)) return;
+    const firedAt = this.getAlarm(ns, objId);
+    if (firedAt === null) return;
+    if (firedAt > this._now() + 5) {
+      this._scheduleTimer(ns, objId, firedAt);
+      return;
+    }
+    this._running.add(k);
+    try {
+      await this._onFire(ns, objId);
+      // Compare-and-delete only if handler did not re-set alarm to a new timestamp.
+      this._attempts.delete(k);
+      if (!this._closed) {
+        this._stmtDelIfMatch.run(ns, objId, firedAt);
+      }
+    } catch (err) {
+      if (this._onError) this._onError(ns, err);
+      if (!this._closed) {
+        const failCount = (this._attempts.get(k) || 0) + 1;
+        this._attempts.set(k, failCount);
+        const backoff = Math.min(60_000, this._retryBaseMs * (2 ** Math.min(failCount - 1, 6)));
+        this._scheduleDelay(ns, objId, backoff);
+      }
+    } finally {
+      this._running.delete(k);
+    }
+  }
+
+  _scheduleDelay(ns, objId, delayMs) {
     if (this._closed) return;
     const k = this._key(ns, objId);
     const prev = this._timers.get(k);
     if (prev) clearTimeout(prev);
-
-    const delay = Math.max(0, alarmMs - Date.now());
-    if (delay > MAX_TIMEOUT_MS) {
-      const t = setTimeout(() => {
-        this._timers.delete(k);
-        const current = this.getAlarm(ns, objId);
-        if (current !== null) this._scheduleTimer(ns, objId, current);
-      }, MAX_TIMEOUT_MS);
-      if (typeof t.unref === "function") t.unref();
-      this._timers.set(k, t);
-      return;
-    }
-
+    const clamped = Math.max(0, Math.min(MAX_TIMEOUT_MS, Math.floor(delayMs)));
     const t = setTimeout(() => {
       this._timers.delete(k);
       if (this._closed) return;
       const current = this.getAlarm(ns, objId);
-      if (current === null || current > Date.now() + 5) {
-        if (current !== null) this._scheduleTimer(ns, objId, current);
+      if (current === null) return;
+      if (current > this._now() + 5) {
+        this._scheduleTimer(ns, objId, current);
         return;
       }
-      // Clear alarm before invoking alarm(), matching Cloudflare semantics.
-      this._stmtDel.run(ns, objId);
-      Promise.resolve(this._onFire(ns, objId)).catch(() => {});
-    }, delay);
+      this._executeAlarm(ns, objId).catch(() => {});
+    }, clamped);
     if (typeof t.unref === "function") t.unref();
     this._timers.set(k, t);
   }
 
-  async startAndFireOverdue() {
+  _scheduleTimer(ns, objId, alarmMs) {
+    if (this._closed) return;
+    const delay = Math.max(0, alarmMs - this._now());
+    this._scheduleDelay(ns, objId, delay);
+  }
+
+  // Re-arm any orphaned public rooms with persisted meta but no alarm, schedule future alarms,
+  // and fire overdue alarms asynchronously so slow alarms never block server.listen().
+  startBackground() {
+    const now = this._now();
+    const orphans = this._stmtOrphanRooms.all();
+    for (let i = 0; i < orphans.length; i++) {
+      this._stmtSet.run(orphans[i].ns, orphans[i].obj_id, now);
+    }
     const rows = this._stmtAll.all();
-    const now = Date.now();
-    const overdue = [];
+    let overdueCount = 0;
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       if (Number(row.alarm_ms) <= now) {
-        this._stmtDel.run(row.ns, row.obj_id);
-        overdue.push(row);
+        overdueCount++;
+        this._scheduleDelay(row.ns, row.obj_id, 0);
       } else {
         this._scheduleTimer(row.ns, row.obj_id, Number(row.alarm_ms));
       }
     }
-    for (let i = 0; i < overdue.length; i++) {
-      try {
-        await this._onFire(overdue[i].ns, overdue[i].obj_id);
-      } catch {
-        // Individual overdue alarm failure must not prevent other alarms from firing.
+    return overdueCount;
+  }
+
+  // Synchronous helper for controlled-clock tests to advance & fire all due alarms.
+  async fireDueNow() {
+    let fired = 0;
+    const now = this._now();
+    const rows = this._stmtAll.all();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (Number(row.alarm_ms) <= now) {
+        await this._executeAlarm(row.ns, row.obj_id);
+        fired++;
       }
     }
-    return overdue.length;
+    return fired;
   }
 
   stop() {
@@ -716,13 +799,14 @@ class AlarmScheduler {
 
 // Host container for a single Durable Object instance.
 class DurableObjectHost {
-  constructor({ namespace, objectId, Cls, env, storage, bypassGate = false }) {
+  constructor({ namespace, objectId, Cls, env, storage, bypassGate = false, onPoisoned = null }) {
     this.namespace = namespace;
     this.objectId = objectId;
     this.gate = new ObjectGate(bypassGate);
-    this.sockets = new Set(); // { ws: RelayWebSocket, tags: string[] }
+    this.sockets = new Set(); // RelayWebSocket
     this.lastActivityAt = Date.now();
     this.storage = storage;
+    this._onPoisoned = onPoisoned;
 
     const host = this;
     this.state = {
@@ -778,7 +862,13 @@ class DurableObjectHost {
     const req = typeof request === "string" ? new Request(request) : request;
     return await this.gate.run(this, async () => {
       this.touch();
-      return await this.instance.fetch(req);
+      try {
+        return await this.instance.fetch(req);
+      } catch (err) {
+        // A7: reset poisoned DO instance on uncaught error when no sockets are attached.
+        if (this.openSocketCount === 0 && this._onPoisoned) this._onPoisoned(this.objectId);
+        throw err;
+      }
     });
   }
 
@@ -820,8 +910,13 @@ class DurableObjectHost {
     this.touch();
     return await this.gate.run(this, async () => {
       this.touch();
-      if (typeof this.instance.alarm === "function") {
-        await this.instance.alarm();
+      try {
+        if (typeof this.instance.alarm === "function") {
+          await this.instance.alarm();
+        }
+      } catch (err) {
+        if (this.openSocketCount === 0 && this._onPoisoned) this._onPoisoned(this.objectId);
+        throw err;
       }
     });
   }
@@ -863,6 +958,9 @@ class LocalDurableObjectNamespace {
         env: this._getEnv(),
         storage,
         bypassGate: this._bypassGate,
+        onPoisoned: (id) => {
+          if (this._hosts.get(id) === host) this._hosts.delete(id);
+        },
       });
       this._hosts.set(objectId, host);
     }
@@ -925,13 +1023,16 @@ class LocalDurableObjectNamespace {
   }
 }
 
-// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API.
+// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API (A3):
+// - Never evicts an active (unexpired) entry, so attackers cannot flood away their own block.
+// - At maxKeys, sweeps expired entries; if still full, fails closed (refuses newcomers).
 export class BoundedRateLimiter {
-  constructor({ name, limit, period, maxKeys = 50_000 }) {
+  constructor({ name, limit, period, maxKeys = 50_000, nowFn = () => Date.now() }) {
     this.name = name;
     this.limitCount = limit;
     this.periodMs = period * 1000;
     this.maxKeys = maxKeys;
+    this._now = nowFn;
     this._buckets = new Map(); // key -> { count, resetAt }
   }
 
@@ -939,37 +1040,39 @@ export class BoundedRateLimiter {
     if (typeof key !== "string" || key.length === 0) {
       return { success: false };
     }
-    const now = Date.now();
+    const now = this._now();
     let rec = this._buckets.get(key);
-    if (!rec || now >= rec.resetAt) {
-      if (rec) this._buckets.delete(key);
-      if (this._buckets.size >= this.maxKeys) {
-        this._evict(now);
+    if (rec && now < rec.resetAt) {
+      if (rec.count >= this.limitCount) {
+        return { success: false };
       }
-      rec = { count: 1, resetAt: now + this.periodMs };
-      this._buckets.set(key, rec);
+      rec.count++;
       return { success: true };
     }
-    if (rec.count >= this.limitCount) {
-      return { success: false };
+    if (rec) {
+      // Existing entry expired: reuse slot cleanly.
+      rec.count = 1;
+      rec.resetAt = now + this.periodMs;
+      return { success: true };
     }
-    rec.count++;
+    if (this._buckets.size >= this.maxKeys) {
+      this.sweepExpired(now, 256);
+      if (this._buckets.size >= this.maxKeys) {
+        // A3: full limiter refuses newcomers and never evicts active limits.
+        return { success: false };
+      }
+    }
+    this._buckets.set(key, { count: 1, resetAt: now + this.periodMs });
     return { success: true };
   }
 
-  _evict(now) {
-    // First remove expired entries (bounded scan), then evict oldest if still at cap.
+  sweepExpired(now = this._now(), maxScan = Infinity) {
     let scanned = 0;
     for (const [k, v] of this._buckets) {
       if (now >= v.resetAt) {
         this._buckets.delete(k);
       }
-      if (++scanned >= 256 && this._buckets.size < this.maxKeys) return;
-    }
-    while (this._buckets.size >= this.maxKeys) {
-      const oldest = this._buckets.keys().next().value;
-      if (oldest === undefined) break;
-      this._buckets.delete(oldest);
+      if (++scanned >= maxScan) break;
     }
   }
 
@@ -1035,35 +1138,6 @@ export const DEFAULT_RATE_LIMITS = {
   OWNER_ADMIN: { limit: 30, period: 60 },
 };
 
-// Lightweight bounded in-memory KV namespace for legacy PLAYLISTS / SYNC bindings.
-class LocalKVNamespace {
-  constructor(maxKeys = 10_000) {
-    this._map = new Map();
-    this._maxKeys = maxKeys;
-  }
-  async get(key, type) {
-    const rec = this._map.get(key);
-    if (!rec) return null;
-    if (rec.exp && Date.now() >= rec.exp) {
-      this._map.delete(key);
-      return null;
-    }
-    if (type === "json") return JSON.parse(rec.val);
-    return rec.val;
-  }
-  async put(key, value, opts = {}) {
-    if (this._map.size >= this._maxKeys && !this._map.has(key)) {
-      const oldest = this._map.keys().next().value;
-      if (oldest !== undefined) this._map.delete(oldest);
-    }
-    const exp = opts.expirationTtl ? Date.now() + opts.expirationTtl * 1000 : null;
-    this._map.set(key, { val: String(value), exp });
-  }
-  async delete(key) {
-    this._map.delete(key);
-  }
-}
-
 export async function createNodeRuntime({
   dataDir,
   envVars = {},
@@ -1071,10 +1145,13 @@ export async function createNodeRuntime({
   idleTtlMs = DEFAULT_IDLE_TTL_MS,
   idleSweepMs = DEFAULT_IDLE_SWEEP_MS,
   erasureTruncateMs = DEFAULT_ERASURE_TRUNCATE_MS,
+  alarmRetryBaseMs = DEFAULT_ALARM_RETRY_BASE_MS,
+  nowFn = () => Date.now(),
   useJsonAttachments = false,
   rateLimitMaxKeys = 50_000,
   rateLimitOverrides = null,
   onStorageWrite = null,
+  onRuntimeError = null,
   _disableOrderingGateForTest = false,
 } = {}) {
   if (!dataDir) {
@@ -1121,12 +1198,24 @@ export async function createNodeRuntime({
   }
 
   const namespaces = {};
-  const alarms = new AlarmScheduler(kvDb, async (ns, objId) => {
-    const nsObj = namespaces[ns];
-    if (!nsObj) return;
-    const host = nsObj._getOrCreateHost(objId);
-    await host.dispatchAlarm();
-  });
+  const errorCounts = { alarm: 0, wsHandler: 0 };
+  const alarms = new AlarmScheduler(
+    kvDb,
+    async (ns, objId) => {
+      const nsObj = namespaces[ns];
+      if (!nsObj) return;
+      const host = nsObj._getOrCreateHost(objId);
+      await host.dispatchAlarm();
+    },
+    {
+      nowFn,
+      retryBaseMs: alarmRetryBaseMs,
+      onError(ns, err) {
+        errorCounts.alarm++;
+        if (onRuntimeError) onRuntimeError("alarm", ns, err?.name || "Error");
+      },
+    },
+  );
 
   const env = { ...envVars };
 
@@ -1147,14 +1236,20 @@ export async function createNodeRuntime({
       limit: spec.limit,
       period: spec.period,
       maxKeys: rateLimitMaxKeys,
+      nowFn,
     });
     limiters[name] = lim;
     env[name] = lim;
   }
 
-  // Optional KV bindings for legacy routes.
-  if (!env.PLAYLISTS) env.PLAYLISTS = new LocalKVNamespace();
-  if (!env.SYNC) env.SYNC = new LocalKVNamespace();
+  // Periodic background sweep of expired rate-limiter keys (A3).
+  const limiterSweepTimer = setInterval(() => {
+    const now = nowFn();
+    for (const lim of Object.values(limiters)) {
+      if (typeof lim.sweepExpired === "function") lim.sweepExpired(now);
+    }
+  }, 30_000);
+  if (typeof limiterSweepTimer.unref === "function") limiterSweepTimer.unref();
 
   // T3 + A1: batched WAL truncation (flushes deleted data from WAL within <=10s without
   // stalling the event loop synchronously on every room close or single-key delete).
@@ -1294,11 +1389,16 @@ export async function createNodeRuntime({
     kvDbPath,
     dirDbPath,
     makeCtx,
+    alarms,
+    errorCounts,
     async fetch(request) {
       return await worker.fetch(request, env, makeCtx());
     },
-    async startAlarms() {
-      return await alarms.startAndFireOverdue();
+    startAlarms() {
+      return alarms.startBackground();
+    },
+    async fireDueAlarms() {
+      return await alarms.fireDueNow();
     },
     sweepIdle(ttlMs = idleTtlMs, now = Date.now()) {
       let total = 0;
@@ -1344,6 +1444,7 @@ export async function createNodeRuntime({
       closed = true;
       if (idleTimer) clearInterval(idleTimer);
       if (erasureTimer) clearInterval(erasureTimer);
+      clearInterval(limiterSweepTimer);
       alarms.stop();
       try {
         kvDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
