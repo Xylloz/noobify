@@ -577,10 +577,22 @@ fn matched(ui: &mut Ui, who: &Who, taste: &Taste) -> Option<Vec<crate::api::Trac
     let both = both_play(&taste.artists, |line| ui.painter().layout_no_wrap(line.to_owned(), FontId::proportional(11.5), p.text).size().x <= room);
     text_in(ui, Rect::from_min_max(pos2(words.left(), words.bottom() - 16.0), words.max), &both, 11.5, p.text);
     let mut place = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(inner.right() - button_w, inner.top()), inner.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    let hint = format!("Queue {} songs: {}'s top songs and yours, one and one", taste.blend.len(), first_word(who.name));
+    // (As many as would go: a party guest's only those the host can take.)
+    let goes = crate::member_stats::blend_goes(&taste.blend, crate::along::host_takes_songs(), crate::along::can_ask);
+    let hint = blend_hint(goes, first_word(who.name), crate::along::host_takes_songs().is_some());
     let pressed = crate::views::pill_enabled(&mut place, button, false, taste.blend.len() >= 2, &hint, "Not enough songs to blend yet").clicked();
     ui.add_space(2.0);
     pressed.then(|| taste.blend.clone())
+}
+
+/// What Blend queue says it does, under the pointer: as many songs as would go.
+fn blend_hint(goes: usize, whose: &str, guest: bool) -> String {
+    match goes {
+        0 if guest => "None of these songs can go to the host yet".to_owned(),
+        0 => "Nothing to blend yet".to_owned(),
+        1 => format!("Queue 1 song: {whose}'s top songs and yours"),
+        n => format!("Queue {n} songs: {whose}'s top songs and yours, one and one"),
+    }
 }
 
 /// The first word of a name.
@@ -2325,6 +2337,17 @@ mod rich_tests {
         // And spread over three parts, none leading: round the clock.
         assert_eq!(who(&[(7, 9), (13, 9), (19, 9), (1, 3)]), Personality::AllDay);
         assert_eq!(Personality::NightOwl.name(), "Night Owl");
+    }
+
+    /// Blend queue says under the pointer what it would do: a guest's count of what can
+    /// go to the host, not of all the blend.
+    #[test]
+    fn blend_queue_says_what_would_go() {
+        assert_eq!(blend_hint(0, "Sam", true), "None of these songs can go to the host yet");
+        assert_eq!(blend_hint(1, "Sam", true), "Queue 1 song: Sam's top songs and yours");
+        assert_eq!(blend_hint(4, "Sam", false), "Queue 4 songs: Sam's top songs and yours, one and one");
+        let src = include_str!("stats_card.rs");
+        assert!(!src.contains(&["taste.blend.len()", ", first_word"].concat()), "the hint counts all the blend");
     }
 
     /// Hours said alike on the card, its picture and its link: 9.96 is "10", not "10.0".

@@ -296,6 +296,16 @@ pub(crate) fn blend_to_queue(songs: Vec<crate::api::Track>, guest: Option<bool>,
     (songs, said)
 }
 
+/// How many of `songs` a blend would queue (see `blend_to_queue`): all of them, but a
+/// guest's only those the host can take, and none to a host too old to take any.
+pub(crate) fn blend_goes(songs: &[crate::api::Track], guest: Option<bool>, can_ask: impl Fn(&crate::api::Track) -> bool) -> usize {
+    match guest {
+        None => songs.len(),
+        Some(false) => 0,
+        Some(true) => songs.iter().filter(|t| can_ask(t)).count(),
+    }
+}
+
 /// The blend last queued, and when (see `blend_to_queue`).
 pub(crate) static LAST_BLEND: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
 
@@ -1108,6 +1118,31 @@ mod tests {
         assert_eq!((go.len(), said.as_str()), (4, "Blend queue: 4 songs added"));
         let (_, one) = blend_to_queue(vec![t("youtube:Gs069dndIYk")], None, &mut None, now, can);
         assert_eq!(one, "Blend queue: 1 song added");
+        // What it says it would queue is what it queues.
+        assert_eq!(blend_goes(&blend, Some(true), can), 2);
+        assert_eq!(blend_goes(&blend, Some(false), can), 0);
+        assert_eq!(blend_goes(&blend, None, can), 4);
+    }
+
+    /// The party's own test of what a host can take, as Blend queue uses it: a song a
+    /// friend's card names alone (`named:`) can't go; one from the web, or someone's file
+    /// as the party knows it, can.
+    #[test]
+    fn a_guests_blend_goes_by_the_partys_own_test() {
+        use crate::api::Track;
+        let song = |uri: &str, name: &str| Track { uri: uri.into(), name: name.into(), artists: "Vela".into(), duration_ms: 200_000, ..Default::default() };
+        let named = crate::stats_card::song_of(&Pick { name: "Paper Lanterns".into(), by: "The Lamplighters".into(), art: None });
+        assert!(crate::resolve::is_named(&named.uri));
+        let blend = vec![named, song("youtube:Gs069dndIYk", "Low Tide"), song("private:0123456789abcdef", "A tape")];
+        let (go, said) = blend_to_queue(blend.clone(), Some(true), &mut None, Instant::now(), crate::along::can_ask);
+        assert_eq!(go.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Low Tide", "A tape"]);
+        assert_eq!(said, "Blend queue: 2 songs added");
+        assert_eq!(blend_goes(&blend, Some(true), crate::along::can_ask), 2);
+        // (The host plays a song named alone: it is looked for by artist and title.)
+        match crate::youtube::source_for(&blend[0], true) {
+            Some(crate::youtube::Source::Match(query, ..)) => assert_eq!(query, "The Lamplighters - Paper Lanterns"),
+            _ => panic!("a song named alone isn't looked for"),
+        }
     }
 
     /// One frame of the app, the party's list drawn in it (`party`) or not.
