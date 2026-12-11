@@ -128,10 +128,10 @@ function makeTestApprovedManifest() {
   const g2 = { id: "g2", name: "Bob", role: "listener", ipHash: "h2" };
 
   // Empty station rejects guest queue.
-  check(!st.enqueueGuest(g1, { name: "Guest Song", duration_ms: 90_000, yt_id: "guestTrack1" }, fakeNow, 0).ok, "empty station does not accept guest queue");
+  check(!(await st.enqueueGuest(g1, { name: "Guest Song", duration_ms: 90_000, yt_id: "guestTrack1" }, fakeNow, 0)).ok, "empty station does not accept guest queue");
 
   // With 2 listeners inside: guest queues a track -> plays guest track!
-  const q1 = st.enqueueGuest(g1, { name: "Guest Song 1", duration_ms: 90_000, yt_id: "guestTrack1" }, fakeNow, 2);
+  const q1 = await st.enqueueGuest(g1, { name: "Guest Song 1", duration_ms: 90_000, yt_id: "guestTrack1" }, fakeNow, 2);
   check(q1.ok, "guest can enqueue track when listeners are inside");
   const cur1 = st.currentState(fakeNow, 2);
   check(cur1.source === "guest_queue" && cur1.now.track.name === "Guest Song 1", "station plays guest queued track");

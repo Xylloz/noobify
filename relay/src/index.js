@@ -79,6 +79,7 @@ export { Directory } from "./directory.js";
 import { routeMatchmaker } from "./matchmaker.js";
 export { Matchmaker } from "./matchmaker.js";
 import { routeRadio } from "./house_radio.js";
+import { checkV060Ready, jsonResponse } from "./auth_utils.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -305,6 +306,20 @@ export default {
       return await discord(request, env, url);
     }
     if (env && env.PUBLIC_ROOMS_ENABLED === "1") {
+      // One readiness gate for all v0.6.0 public routes (except /api/radio which has its own
+      // placeholder-manifest gate): fail closed with 503 if any binding or secret (< 32 chars) is missing.
+      const isV060Path =
+        url.pathname === "/api/rooms" ||
+        url.pathname === "/api/rooms/" ||
+        url.pathname.startsWith("/api/rooms/") ||
+        url.pathname.startsWith("/api/match/") ||
+        url.pathname === "/api/admin/chat-kill";
+      if (isV060Path) {
+        const ready = checkV060Ready(env);
+        if (!ready.ok) {
+          return jsonResponse({ error: ready.reason }, 503);
+        }
+      }
       const dir = await routeDirectory(request, env, ctx, url);
       if (dir) return dir;
       const mm = await routeMatchmaker(request, env, url);

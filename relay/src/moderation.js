@@ -1,16 +1,28 @@
 // Public room moderation and queue engine:
-// - Queue modes: host-dj, round-robin (strict 1-per-person rotation), open.
-// - 10-minute track duration cap (unknown duration rejected for guests) and per-user quota.
-// - Vote-skip: ceil(active * 0.5) unique voters; users behind one address share a vote.
-// - Ephemeral salted IP-hash bans (IPv6 normalized to /64) stored in DO storage so they
-//   survive hibernation, and wiped completely when the room closes. Never logs or returns
-//   any address or hash.
-// - Mute, co-host promotion/demotion, anti-weaponized room reports (unique IP hashes).
-// - Name & chat filtering building on clean.js (RTL, zero-width, confusables, XSS, profanity).
-// - Token buckets for chat & reactions + backpressure shedding.
+// - Queue modes: host-dj, round-robin (fair last-played-round rotation), open.
+// - Duet tier rules: both strangers may set now and queue; skipping own track passes
+//   alone; skipping the other person's track requires both votes.
+// - 10-minute track duration cap (unknown duration rejected) and per-user quota.
+// - Vote-skip bound to current track; ceil(active * 0.5) unique voters in non-duet rooms
+//   with shared-address dedup; broadcasts only when vote count changes.
+// - Ephemeral salted IP-hash bans & mutes (IPv4-mapped IPv6 normalized, IPv6 /64) in DO
+//   storage (survive hibernation, wiped on closeRoom). Never logs/returns IPs or hashes.
+// - Anti-weaponized reports requiring dwell time in room + unique address hashes, wired
+//   to Directory delist.
+// - Name & chat filtering on clean.js (RTL, zero-width, confusables, XSS, word-boundary
+//   profanity filter without Scunthorpe false positives like "Peacock" or "bass hits").
 
 import { clean } from "./clean.js";
-import { validateTrack, MAX_CHAT_CHARS, sha256Hex, randomToken } from "./public_room.js";
+import {
+  normalizeIp,
+  ipv6Slash64,
+  sha256Hex,
+  randomToken,
+  isPlainObject,
+  safeString,
+} from "./auth_utils.js";
+
+export { normalizeIp, ipv6Slash64 };
 
 export const QUEUE_MODES = new Set(["host-dj", "round-robin", "open"]);
 export const MAX_TRACK_DURATION_MS = 10 * 60 * 1000; // 10 minutes
@@ -18,12 +30,14 @@ export const MAX_QUEUE_PER_USER = 2;
 export const MAX_QUEUE_TOTAL = 50;
 export const REPORT_MIN_UNIQUE = 3;
 export const REPORT_RATIO = 0.25;
+export const REPORT_MIN_DWELL_MS = 30_000;
 export const MAX_BACKPRESSURE_PENDING = 200;
+export const MAX_CHAT_CHARS = 240;
 
 const STORAGE_SALT_KEY = "mod:salt";
 const STORAGE_BAN_PREFIX = "ban:";
+const STORAGE_MUTE_PREFIX = "mute:";
 
-// Common Latin lookalikes (Cyrillic/Greek) mapped to ASCII for filter matching only.
 const CONFUSABLES = new Map([
   ["\u0430", "a"], ["\u0435", "e"], ["\u043e", "o"], ["\u0440", "p"],
   ["\u0441", "c"], ["\u0443", "y"], ["\u0445", "x"], ["\u0456", "i"],
@@ -32,53 +46,18 @@ const CONFUSABLES = new Map([
   ["\u03b9", "i"], ["\u03ba", "k"], ["\u03bd", "v"], ["\u03c4", "t"],
 ]);
 
-// Compact blocked-word list (encoded as base64 tokens so source stays clean).
-const BLOCKED_TOKENS = [
+const BLOCKED_SET = new Set([
   "ZnVjaw==", "c2hpdA==", "Yml0Y2g=", "Y3VudA==", "YXNzaG9sZQ==",
   "YmFzdGFyZA==", "c2x1dA==", "d2hvcmU=", "ZGljaw==", "Y29jaw==",
   "cHVzc3k=", "ZmFn", "bmlnZ2Vy", "bmlnZ2E=", "cmV0YXJk",
-].map((b) => atob(b));
-
-export function normalizeIp(raw) {
-  if (typeof raw !== "string") return "";
-  const ip = raw.trim().toLowerCase();
-  if (!ip) return "";
-  // IPv4-mapped IPv6 (e.g. ::ffff:203.0.113.5) -> treat as IPv4
-  const v4Mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
-  if (v4Mapped) return `v4:${v4Mapped[1]}`;
-  if (ip.includes(":")) {
-    return `v6:${ipv6Slash64(ip)}`;
-  }
-  return `v4:${ip}`;
-}
-
-export function ipv6Slash64(ip) {
-  // Strip zone id if any.
-  const noZone = ip.split("%")[0];
-  const halves = noZone.split("::");
-  let groups = [];
-  if (halves.length === 1) {
-    groups = halves[0].split(":");
-  } else if (halves.length === 2) {
-    const left = halves[0] ? halves[0].split(":") : [];
-    const right = halves[1] ? halves[1].split(":") : [];
-    const missing = Math.max(0, 8 - left.length - right.length);
-    groups = left.concat(Array(missing).fill("0"), right);
-  } else {
-    return noZone;
-  }
-  const first4 = groups.slice(0, 4).map((g) => (g || "0").padStart(4, "0").slice(-4));
-  while (first4.length < 4) first4.push("0000");
-  return first4.join(":") + "::/64";
-}
+].map((b) => atob(b)));
 
 export function foldConfusables(text) {
-  const nfkc = String(text || "").normalize("NFKC").toLowerCase();
+  const nfkc = safeString(text).normalize("NFKC").toLowerCase();
   let out = "";
   for (const ch of nfkc) {
     out += CONFUSABLES.get(ch) || ch;
   }
-  // Strip diacritics and fold common leet substitutions for matching.
   return out
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -90,27 +69,36 @@ export function foldConfusables(text) {
     .replace(/7/g, "t");
 }
 
+// Word-boundary profanity check: avoids Scunthorpe false positives ("Peacock",
+// "bass hits", "love this hit") while catching leet, confusables, repeated letters,
+// and single-letter separated evasion (e.g. "f.u.c.k" or "f u c k").
 export function containsBlockedWord(text) {
   const folded = foldConfusables(text);
-  // Check both spaced words and collapsed alpha runs (catches f.u.c.k / f_u_c_k).
-  const words = folded.split(/[^a-z]+/).filter(Boolean);
-  for (const w of words) {
+  // 1. Check whole tokens split on non-alpha boundaries (never substring-matching inside words).
+  const rawTokens = folded.split(/[^a-z]+/).filter(Boolean);
+  for (const w of rawTokens) {
     const dedup = w.replace(/(.)\1{2,}/g, "$1");
-    for (const bad of BLOCKED_TOKENS) {
-      if (w === bad || dedup === bad) return true;
-    }
+    if (BLOCKED_SET.has(w) || BLOCKED_SET.has(dedup)) return true;
   }
-  const squashed = folded.replace(/[^a-z]/g, "");
-  for (const bad of BLOCKED_TOKENS) {
-    if (bad.length >= 4 && squashed.includes(bad)) return true;
+  // 2. Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k" -> "fuck").
+  let run = "";
+  for (let i = 0; i <= rawTokens.length; i++) {
+    const tok = rawTokens[i];
+    if (tok && tok.length === 1) {
+      run += tok;
+    } else {
+      if (run.length >= 3) {
+        const dedup = run.replace(/(.)\1{2,}/g, "$1");
+        if (BLOCKED_SET.has(run) || BLOCKED_SET.has(dedup)) return true;
+      }
+      run = "";
+    }
   }
   return false;
 }
 
 export function sanitizePlainText(raw, maxLen) {
-  // Build on clean.js (strips RTL overrides, zero-width, control, private-use).
-  let text = clean(raw, maxLen * 2);
-  // Strip HTML tags and dangerous URI schemes to neutralize XSS payloads.
+  let text = clean(safeString(raw), maxLen * 2);
   text = text.replace(/<[^>]*>/g, "");
   text = text.replace(/[<>]/g, "");
   text = text.replace(/javascript\s*:/gi, "");
@@ -118,26 +106,35 @@ export function sanitizePlainText(raw, maxLen) {
   return clean(text, maxLen);
 }
 
+// Stateless token bucket helper operating on plain JSON-serializable state so buckets
+// can be stored in WebSocket attachments and survive Durable Object hibernation.
+export function takeBucketToken(state, capacity, refillPerSec, now, cost = 1) {
+  const ratePerMs = refillPerSec / 1000;
+  let tokens = capacity;
+  let last = now;
+  if (state && typeof state.t === "number" && typeof state.l === "number") {
+    const elapsed = Math.max(0, now - state.l);
+    tokens = Math.min(capacity, state.t + elapsed * ratePerMs);
+    last = now;
+  }
+  if (tokens < cost) {
+    return { allowed: false, state: { t: Math.round(tokens * 100) / 100, l: last } };
+  }
+  tokens -= cost;
+  return { allowed: true, state: { t: Math.round(tokens * 100) / 100, l: last } };
+}
+
 export class TokenBucket {
   constructor(capacity, refillRatePerSec) {
     this.capacity = capacity;
-    this.refillRatePerMs = refillRatePerSec / 1000;
+    this.refillRatePerSec = refillRatePerSec;
     this.buckets = new Map();
   }
 
   take(key, now, cost = 1) {
-    let b = this.buckets.get(key);
-    if (!b) {
-      b = { tokens: this.capacity, last: now };
-      this.buckets.set(key, b);
-    } else {
-      const elapsed = Math.max(0, now - b.last);
-      b.tokens = Math.min(this.capacity, b.tokens + elapsed * this.refillRatePerMs);
-      b.last = now;
-    }
-    if (b.tokens < cost) return false;
-    b.tokens -= cost;
-    return true;
+    const res = takeBucketToken(this.buckets.get(key), this.capacity, this.refillRatePerSec, now, cost);
+    this.buckets.set(key, res.state);
+    return res.allowed;
   }
 
   delete(key) {
@@ -151,20 +148,47 @@ export class RoomModeration {
     this.maxDurationMs = options.maxDurationMs || MAX_TRACK_DURATION_MS;
     this.maxPerUser = options.maxPerUser || MAX_QUEUE_PER_USER;
     this.maxQueueTotal = options.maxQueueTotal || MAX_QUEUE_TOTAL;
+    this.reportMinDwellMs = options.reportMinDwellMs ?? REPORT_MIN_DWELL_MS;
     this.queue = []; // { id, track, by, byName, round, addedAt }
-    this.roundCounters = new Map(); // memberId -> next round index for round-robin
-    this.muted = new Set(); // memberId
+    this.lastPlayedRound = 0;
     this.skipVotes = new Map(); // voterKey -> memberId
-    this.reports = new Set(); // reporterKey (salted IP hash or memberId fallback)
+    this.skipTrackKey = "";
+    this.reports = new Set(); // unique reporter ipHash
     this.delisted = false;
     this.onDelist = options.onDelist || null;
     this.chatBucket = new TokenBucket(options.chatBurst || 5, options.chatRate || 0.75);
     this.reactBucket = new TokenBucket(options.reactBurst || 8, options.reactRate || 4);
     this.pendingPressure = 0;
+    this.trackValidator = options.trackValidator || null;
   }
 
-  // Per-room random salt stored in DO storage so salted IP bans survive hibernation,
-  // and are completely wiped by state.storage.deleteAll() when the room closes.
+  exportState() {
+    return {
+      mode: this.mode,
+      queue: this.queue,
+      lastPlayedRound: this.lastPlayedRound,
+      skipVotes: [...this.skipVotes.entries()],
+      skipTrackKey: this.skipTrackKey,
+      reports: [...this.reports],
+      delisted: this.delisted,
+    };
+  }
+
+  importState(data) {
+    if (!isPlainObject(data)) return;
+    if (QUEUE_MODES.has(data.mode)) this.mode = data.mode;
+    if (Array.isArray(data.queue)) this.queue = data.queue;
+    if (typeof data.lastPlayedRound === "number" && Number.isFinite(data.lastPlayedRound)) {
+      this.lastPlayedRound = data.lastPlayedRound;
+    }
+    this.skipVotes = new Map(Array.isArray(data.skipVotes) ? data.skipVotes : []);
+    this.skipTrackKey = safeString(data.skipTrackKey);
+    this.reports = new Set(Array.isArray(data.reports) ? data.reports : []);
+    this.delisted = data.delisted === true;
+  }
+
+  // Per-room random salt stored in DO storage so salted IP bans & mutes survive
+  // hibernation, and are wiped completely by state.storage.deleteAll() on room close.
   async getOrCreateSalt(storage) {
     let salt = await storage.get(STORAGE_SALT_KEY);
     if (!salt) {
@@ -176,8 +200,15 @@ export class RoomModeration {
 
   async hashIp(storage, rawIp) {
     const norm = normalizeIp(rawIp);
-    if (!norm) return null;
     const salt = await this.getOrCreateSalt(storage);
+    return await sha256Hex(`${salt}\0${norm}`);
+  }
+
+  // Read-only IP hash (does NOT write salt if room has no salt yet — keeps unauth /ws write-free).
+  async hashIpReadOnly(storage, rawIp) {
+    const salt = await storage.get(STORAGE_SALT_KEY);
+    if (!salt) return null;
+    const norm = normalizeIp(rawIp);
     return await sha256Hex(`${salt}\0${norm}`);
   }
 
@@ -192,29 +223,42 @@ export class RoomModeration {
   }
 
   async isIpBanned(storage, rawIp) {
-    const salt = await storage.get(STORAGE_SALT_KEY);
-    if (!salt) return false;
-    const norm = normalizeIp(rawIp);
-    if (!norm) return false;
-    const h = await sha256Hex(`${salt}\0${norm}`);
+    const h = await this.hashIpReadOnly(storage, rawIp);
+    if (!h) return false;
     return await this.isHashBanned(storage, h);
   }
 
+  async setMuteIpHash(storage, ipHash, muted) {
+    if (!ipHash) return;
+    if (muted) await storage.put(STORAGE_MUTE_PREFIX + ipHash, true);
+    else await storage.delete(STORAGE_MUTE_PREFIX + ipHash);
+  }
+
+  async isHashMuted(storage, ipHash) {
+    if (!ipHash) return false;
+    return (await storage.get(STORAGE_MUTE_PREFIX + ipHash)) === true;
+  }
+
   filterName(raw) {
+    if (typeof raw !== "string") return { ok: false, error: "invalid_name" };
     const text = sanitizePlainText(raw, 32);
     if (!text) return { ok: false, error: "invalid_name" };
     if (containsBlockedWord(text)) return { ok: false, error: "blocked_name" };
     return { ok: true, text };
   }
 
-  checkChat(member, rawText, now) {
+  async checkChat(member, rawText, now, storage = null, wsAttachment = null) {
     if (this.pendingPressure >= MAX_BACKPRESSURE_PENDING) {
       return { ok: false, error: "backpressure" };
     }
-    if (this.muted.has(member.id)) {
+    if (storage && member.ipHash && (await this.isHashMuted(storage, member.ipHash))) {
       return { ok: false, error: "muted" };
     }
-    if (!this.chatBucket.take(member.id, now, 1)) {
+    if (wsAttachment) {
+      const res = takeBucketToken(wsAttachment.rlChat, 5, 0.75, now, 1);
+      wsAttachment.rlChat = res.state;
+      if (!res.allowed) return { ok: false, error: "rate_limited" };
+    } else if (!this.chatBucket.take(member.id, now, 1)) {
       return { ok: false, error: "rate_limited" };
     }
     if (typeof rawText !== "string") {
@@ -228,8 +272,13 @@ export class RoomModeration {
     return { ok: true, text };
   }
 
-  allowReaction(memberId, now) {
+  allowReaction(memberId, now, wsAttachment = null) {
     if (this.pendingPressure >= MAX_BACKPRESSURE_PENDING) return false;
+    if (wsAttachment) {
+      const res = takeBucketToken(wsAttachment.rlReact, 8, 4, now, 1);
+      wsAttachment.rlReact = res.state;
+      return res.allowed;
+    }
     return this.reactBucket.take(memberId, now, 1);
   }
 
@@ -239,18 +288,26 @@ export class RoomModeration {
     return true;
   }
 
-  enqueue(member, track, now) {
-    const isStaff = member.role === "host" || member.role === "cohost";
-    if (this.muted.has(member.id)) {
+  bindTrack(trackKey) {
+    const k = safeString(trackKey);
+    if (k !== this.skipTrackKey) {
+      this.skipTrackKey = k;
+      this.skipVotes.clear();
+    }
+  }
+
+  async enqueue(member, track, now, { storage = null, tier = "room", validateTrackFn = null } = {}) {
+    const isStaff = member.role === "host" || member.role === "cohost" || (tier === "duet" && member.role === "stranger");
+    if (storage && member.ipHash && (await this.isHashMuted(storage, member.ipHash))) {
       return { ok: false, error: "muted" };
     }
     if (this.mode === "host-dj" && !isStaff) {
       return { ok: false, error: "host_dj_only" };
     }
-    const checked = validateTrack(track);
+    const validator = validateTrackFn || this.trackValidator;
+    const checked = validator ? validator(track) : { ok: isPlainObject(track) && typeof track.name === "string", track };
     if (!checked.ok) return checked;
 
-    // 10-minute cap and unknown-length handling: guests must supply a known positive duration <= 10 min.
     const dur = checked.track.duration_ms;
     if (dur === undefined || dur === null || dur <= 0) {
       return { ok: false, error: "duration_required" };
@@ -258,13 +315,11 @@ export class RoomModeration {
     if (dur > this.maxDurationMs) {
       return { ok: false, error: "track_too_long" };
     }
-
     if (this.queue.length >= this.maxQueueTotal) {
       return { ok: false, error: "queue_full" };
     }
-
     const userCount = this.queue.filter((q) => q.by === member.id).length;
-    if (!isStaff && userCount >= this.maxPerUser) {
+    if (member.role !== "host" && member.role !== "cohost" && userCount >= this.maxPerUser) {
       return { ok: false, error: "queue_quota" };
     }
 
@@ -277,10 +332,13 @@ export class RoomModeration {
     };
 
     if (this.mode === "round-robin") {
-      // Strict one-per-person rotation: assign each user's k-th queued track to round k,
-      // then keep queue ordered by (round, addedAt, insertion order).
+      // Fair round-robin using lastPlayedRound: a guest whose queue emptied starts at
+      // lastPlayedRound + 1 (not 0, which would jump ahead, and not starved behind heavy
+      // queuers who are at lastPlayedRound + 2..N).
       const activeRounds = this.queue.filter((q) => q.by === member.id).map((q) => q.round);
-      const nextRound = activeRounds.length === 0 ? 0 : Math.max(...activeRounds) + 1;
+      const nextRound = activeRounds.length === 0
+        ? this.lastPlayedRound + 1
+        : Math.max(...activeRounds) + 1;
       item.round = nextRound;
       this.queue.push(item);
       this.queue.sort((a, b) => (a.round - b.round) || (a.addedAt - b.addedAt));
@@ -294,119 +352,165 @@ export class RoomModeration {
 
   dequeueNext() {
     const next = this.queue.shift() || null;
+    if (next && typeof next.round === "number" && next.round > this.lastPlayedRound) {
+      this.lastPlayedRound = next.round;
+    }
     this.skipVotes.clear();
     return next;
   }
 
-  voterKey(member) {
-    // People behind one address share a vote.
+  voterKey(member, tier = "room") {
+    // In a duet, each stranger is an individual seat; in public rooms, same-address shares a vote.
+    if (tier === "duet") return `id:${member.id}`;
     return member.ipHash ? `ip:${member.ipHash}` : `id:${member.id}`;
   }
 
-  voteSkip(member, activeCount) {
+  voteSkip(member, activeCount, { tier = "room", currentTrackOwnerId = null, trackKey = "" } = {}) {
+    if (trackKey) this.bindTrack(trackKey);
+
+    // Duet skip rules (signed off):
+    // - Anyone may skip their own track alone.
+    // - Skipping the other person's track requires both votes (2/2, or 1 if alone).
+    if (tier === "duet") {
+      if (currentTrackOwnerId && currentTrackOwnerId === member.id) {
+        this.skipVotes.clear();
+        return { ok: true, changed: true, duplicate: false, votes: 1, needed: 1, skipped: true };
+      }
+      const needed = Math.max(1, Math.min(2, activeCount));
+      const key = this.voterKey(member, "duet");
+      if (this.skipVotes.has(key)) {
+        return { ok: true, changed: false, duplicate: true, votes: this.skipVotes.size, needed, skipped: false };
+      }
+      this.skipVotes.set(key, member.id);
+      const skipped = this.skipVotes.size >= needed;
+      if (skipped) this.skipVotes.clear();
+      return { ok: true, changed: true, duplicate: false, votes: skipped ? needed : this.skipVotes.size, needed, skipped };
+    }
+
     if (this.mode === "host-dj" && member.role !== "host" && member.role !== "cohost") {
       return { ok: false, error: "vote_skip_disabled" };
     }
-    const key = this.voterKey(member);
+    const key = this.voterKey(member, tier);
+    const needed = Math.ceil(Math.max(1, activeCount) * 0.5);
     if (this.skipVotes.has(key)) {
-      return { ok: true, duplicate: true, votes: this.skipVotes.size, needed: Math.ceil(Math.max(1, activeCount) * 0.5), skipped: false };
+      return { ok: true, changed: false, duplicate: true, votes: this.skipVotes.size, needed, skipped: false };
     }
     this.skipVotes.set(key, member.id);
-    const needed = Math.ceil(Math.max(1, activeCount) * 0.5);
     const skipped = this.skipVotes.size >= needed;
-    if (skipped) {
-      this.skipVotes.clear();
-    }
-    return { ok: true, duplicate: false, votes: skipped ? needed : this.skipVotes.size, needed, skipped };
+    if (skipped) this.skipVotes.clear();
+    return { ok: true, changed: true, duplicate: false, votes: skipped ? needed : this.skipVotes.size, needed, skipped };
   }
 
-  recomputeSkipAfterLeave(member, remainingActiveCount) {
-    // Remove vote if the leaver cast it (and no other active member shares that key).
+  recomputeSkipAfterLeave(member, remainingActiveCount, { tier = "room" } = {}) {
+    let removed = false;
     for (const [k, voterId] of this.skipVotes) {
-      if (voterId === member.id) this.skipVotes.delete(k);
+      if (voterId === member.id) {
+        this.skipVotes.delete(k);
+        removed = true;
+      }
     }
+    const needed = tier === "duet"
+      ? Math.max(1, Math.min(2, remainingActiveCount))
+      : Math.ceil(Math.max(1, remainingActiveCount) * 0.5);
     if (remainingActiveCount <= 0 || this.skipVotes.size === 0) {
-      return { skipped: false, votes: this.skipVotes.size, needed: Math.ceil(Math.max(1, remainingActiveCount) * 0.5) };
+      return { skipped: false, changed: removed, votes: this.skipVotes.size, needed };
     }
-    const needed = Math.ceil(remainingActiveCount * 0.5);
     if (this.skipVotes.size >= needed) {
       this.skipVotes.clear();
-      return { skipped: true, votes: needed, needed };
+      return { skipped: true, changed: true, votes: needed, needed };
     }
-    return { skipped: false, votes: this.skipVotes.size, needed };
+    return { skipped: false, changed: removed, votes: this.skipVotes.size, needed };
   }
 
-  reportRoom(member, activeCount) {
-    // Anti-weaponization: deduplicated by salted IP hash so one address cannot spam
-    // reports to delist a room; requires at least REPORT_MIN_UNIQUE unique reporters.
+  reportRoom(member, activeCount, now) {
+    // Require minimum dwell time in the room so drive-by bots cannot instantly delist.
+    if (this.reportMinDwellMs > 0 && now - (member.joinedAt || 0) < this.reportMinDwellMs) {
+      return { ok: false, error: "report_too_soon" };
+    }
     const key = member.ipHash ? `ip:${member.ipHash}` : `id:${member.id}`;
     if (this.reports.has(key)) {
       return { ok: true, duplicate: true, reports: this.reports.size, delisted: this.delisted };
     }
     this.reports.add(key);
     const threshold = Math.max(REPORT_MIN_UNIQUE, Math.ceil(activeCount * REPORT_RATIO));
+    let newlyDelisted = false;
     if (!this.delisted && this.reports.size >= threshold) {
       this.delisted = true;
+      newlyDelisted = true;
       if (typeof this.onDelist === "function") {
         this.onDelist();
       }
     }
-    return { ok: true, duplicate: false, reports: this.reports.size, threshold, delisted: this.delisted };
+    return { ok: true, duplicate: false, reports: this.reports.size, threshold, delisted: this.delisted, newlyDelisted };
   }
 
-  onLeave(room, seen) {
+  async onLeave(room, seen) {
     this.chatBucket.delete(seen.id);
     this.reactBucket.delete(seen.id);
     const remaining = room.authedSockets().length;
-    const res = this.recomputeSkipAfterLeave(seen, remaining);
+    const res = this.recomputeSkipAfterLeave(seen, remaining, { tier: room.tier });
+    if (res.changed) await room.persistModState();
     if (res.skipped) {
-      const next = this.dequeueNext();
-      room.broadcastAuthed({ skip: { reason: "vote_skip", next } });
+      await room.advanceTrack("vote_skip", Date.now());
     }
   }
 
-  async handleMessage(room, ws, seen, msg, now) {
-    // Queue submission: { queue_add: { track } }
-    if (msg.queue_add && typeof msg.queue_add === "object") {
-      const res = this.enqueue(seen, msg.queue_add.track, now);
+  async handleMessage(room, ws, seen, msg, now, validateTrackFn) {
+    if (isPlainObject(msg.queue_add)) {
+      const res = await this.enqueue(seen, msg.queue_add.track, now, {
+        storage: room.state.storage,
+        tier: room.tier,
+        validateTrackFn,
+      });
       if (!res.ok) {
         ws.send(JSON.stringify({ error: res.error }));
         return true;
       }
+      await room.persistModState();
       room.broadcastAuthed({ queue: this.queue });
       return true;
     }
 
-    // Vote skip: { vote_skip: true }
     if (msg.vote_skip === true) {
       const active = room.authedSockets().length;
-      const res = this.voteSkip(seen, active);
+      const trackKey = room.currentTrackKey();
+      const ownerId = room.now?.by || null;
+      const res = this.voteSkip(seen, active, {
+        tier: room.tier,
+        currentTrackOwnerId: ownerId,
+        trackKey,
+      });
       if (!res.ok) {
         ws.send(JSON.stringify({ error: res.error }));
         return true;
       }
+      if (res.changed) await room.persistModState();
       if (res.skipped) {
-        const next = this.dequeueNext();
-        room.broadcastAuthed({ skip: { reason: "vote_skip", next }, queue: this.queue });
-      } else {
+        await room.advanceTrack("vote_skip", now);
+      } else if (res.changed) {
+        // Broadcast only when the vote count actually changed (prevents duplicate rebroadcast spam).
         room.broadcastAuthed({ vote_skip: { votes: res.votes, needed: res.needed } });
       }
       return true;
     }
 
-    // Report room: { report: { reason? } }
-    if (msg.report && typeof msg.report === "object") {
+    if (isPlainObject(msg.report)) {
       const active = room.authedSockets().length;
-      const res = this.reportRoom(seen, active);
+      const res = this.reportRoom(seen, active, now);
+      if (!res.ok) {
+        ws.send(JSON.stringify({ error: res.error }));
+        return true;
+      }
+      await room.persistModState();
       ws.send(JSON.stringify({ reported: true, delisted: res.delisted }));
-      if (res.delisted) {
+      if (res.newlyDelisted) {
+        await room.delistInDirectory(false);
         room.broadcastAuthed({ room_delisted: true });
       }
       return true;
     }
 
-    // Moderation actions: { mod: { action: "mode"|"mute"|"unmute"|"ban"|"cohost", ... } }
-    if (msg.mod && typeof msg.mod === "object") {
+    if (isPlainObject(msg.mod)) {
       const isHost = seen.role === "host";
       const isStaff = isHost || seen.role === "cohost";
       if (!isStaff) {
@@ -419,14 +523,25 @@ export class RoomModeration {
           ws.send(JSON.stringify({ error: isHost ? "invalid_mode" : "forbidden" }));
           return true;
         }
+        await room.persistModState();
         room.broadcastAuthed({ mode: this.mode });
         return true;
       }
       if (action === "mute" || action === "unmute") {
         if (typeof targetId !== "string") return true;
-        if (action === "mute") this.muted.add(targetId);
-        else this.muted.delete(targetId);
-        room.broadcastAuthed({ mod_event: { action, targetId } });
+        for (const s of room.authedSockets()) {
+          const a = s.deserializeAttachment() || {};
+          if (a.id !== targetId) continue;
+          if (a.role === "host") {
+            ws.send(JSON.stringify({ error: "cannot_mute_host" }));
+            return true;
+          }
+          if (a.ipHash) {
+            await this.setMuteIpHash(room.state.storage, a.ipHash, action === "mute");
+          }
+          room.broadcastAuthed({ mod_event: { action, targetId } });
+          return true;
+        }
         return true;
       }
       if (action === "cohost") {
@@ -438,10 +553,23 @@ export class RoomModeration {
           const a = s.deserializeAttachment() || {};
           if (a.id === targetId && a.role !== "host") {
             const newRole = msg.mod.enabled === false ? "listener" : "cohost";
+            // Preserve pseudonym and all other attachment fields across role change!
             s.serializeAttachment({ ...a, role: newRole });
             room.rosterSeq += 1;
+            await room.persistRosterSeq();
             room.broadcastAuthed({
-              roster: { seq: room.rosterSeq, prev: room.rosterSeq - 1, delta: { update: [{ id: a.id, name: a.name, role: newRole }] } },
+              roster: {
+                seq: room.rosterSeq,
+                prev: room.rosterSeq - 1,
+                delta: {
+                  update: [{
+                    id: a.id,
+                    name: a.name,
+                    role: newRole,
+                    ...(a.pseudonym ? { pseudonym: a.pseudonym } : {}),
+                  }],
+                },
+              },
             });
           }
         }
@@ -449,6 +577,7 @@ export class RoomModeration {
       }
       if (action === "ban") {
         if (typeof targetId !== "string") return true;
+        let targetIpHash = null;
         for (const s of room.authedSockets()) {
           const a = s.deserializeAttachment() || {};
           if (a.id !== targetId) continue;
@@ -456,15 +585,24 @@ export class RoomModeration {
             ws.send(JSON.stringify({ error: "cannot_ban_host" }));
             return true;
           }
-          if (a.ipHash) {
-            await this.banIpHash(room.state.storage, a.ipHash);
+          targetIpHash = a.ipHash || null;
+          break;
+        }
+        if (targetIpHash) {
+          await this.banIpHash(room.state.storage, targetIpHash);
+        }
+        // Close the target AND every other open socket from the same banned address!
+        for (const s of room.allSockets()) {
+          const a = s.deserializeAttachment() || {};
+          const sameUser = a.id === targetId;
+          const sameIp = targetIpHash && (a.ipHash === targetIpHash || a.pendingIp === targetIpHash);
+          if ((sameUser || sameIp) && a.role !== "host") {
+            try {
+              s.send(JSON.stringify({ banned: true }));
+              s.close(4003, "banned");
+            } catch {}
+            await room.webSocketClose(s);
           }
-          // Never send or log IP or hash.
-          try {
-            s.send(JSON.stringify({ banned: true }));
-            s.close(4003, "banned");
-          } catch {}
-          await room.webSocketClose(s);
         }
         return true;
       }

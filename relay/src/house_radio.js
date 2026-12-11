@@ -229,10 +229,10 @@ export class HouseRadioStation {
     return true;
   }
 
-  enqueueGuest(member, track, nowMs, activeListeners) {
+  async enqueueGuest(member, track, nowMs, activeListeners) {
     if (!this.started) return { ok: false, error: "station_not_started" };
     if (activeListeners <= 0) return { ok: false, error: "station_empty" };
-    return this.moderation.enqueue(member, track, nowMs);
+    return await this.moderation.enqueue(member, track, nowMs, { validateTrackFn: validateTrack });
   }
 
   voteSkip(member, activeListeners, nowMs) {

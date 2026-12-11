@@ -1,66 +1,16 @@
 // Optional Ed25519 pseudonym proof tests (WebCrypto Ed25519 + HKDF-SHA256, no network):
-// - Server challenge is single-use, bound to (relay, room, member_id, nonce, expiry).
-// - Verified with WebCrypto Ed25519; updates roster with verified pseudonym.
-// - Per-room HKDF derivation produces unlinkable Ed25519 public keys across rooms A & B.
-// - Replay, expired challenge, wrong room, wrong relay, tampered sig, and forbidden
-//   seed/root_seed fields are all rejected.
 //   node relay/test-pseudonym.mjs
 
 import { createPrivateKey, createPublicKey, hkdfSync, sign as nodeSign } from "node:crypto";
-
-class FakeSocket {
-  constructor() {
-    this.got = [];
-    this.readyState = 1;
-    this.kept = null;
-  }
-  send(s) {
-    if (this.readyState !== 1) throw new Error("closed");
-    this.got.push(JSON.parse(s));
-  }
-  close(code = 1000) {
-    this.readyState = 3;
-    this.code = code;
-  }
-  serializeAttachment(v) {
-    this.kept = JSON.stringify(v);
-  }
-  deserializeAttachment() {
-    return this.kept ? JSON.parse(this.kept) : null;
-  }
-}
-
-globalThis.WebSocketPair = class {
-  constructor() {
-    return { 0: new FakeSocket(), 1: new FakeSocket() };
-  }
-};
-
-const NativeResponse = globalThis.Response;
-globalThis.Response = class TestResponse {
-  constructor(body, init = {}) {
-    if (init.status === 101) {
-      this.status = 101;
-      this.headers = new Headers(init.headers || {});
-      this.webSocket = init.webSocket;
-      return;
-    }
-    return new NativeResponse(body, init);
-  }
-  static json(data, init) {
-    return NativeResponse.json(data, init);
-  }
-};
-
-const worker = (await import("./src/index.js")).default;
-const { PublicRoom } = await import("./src/public_room.js");
-const {
+import { makeFullEnv } from "./test-v060-harness.mjs";
+import worker from "./src/index.js";
+import {
   PSEUDONYM_CONTRACT,
   CHALLENGE_TTL_MS,
   RoomPseudonym,
   base64UrlEncode,
   canonicalChallengeMessage,
-} = await import("./src/pseudonym.js");
+} from "./src/pseudonym.js";
 
 let passed = 0;
 let failed = 0;
@@ -77,8 +27,6 @@ const check = (ok, what) => {
 let fakeNow = 1_700_000_000_000;
 Date.now = () => fakeNow;
 
-// Client-side per-room Ed25519 key derivation strictly following PSEUDONYM_CONTRACT.
-// (PKCS#8 DER prefix for a raw 32-byte Ed25519 private seed is fixed 16 bytes.)
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
 function deriveRoomIdentity(rootSeedBytes, relayOrigin, door) {
   const info = `${PSEUDONYM_CONTRACT.roomInfoPrefix}${relayOrigin}:${door}`;
@@ -98,49 +46,34 @@ function deriveRoomIdentity(rootSeedBytes, relayOrigin, door) {
   };
 }
 
-function makeEnv(relayOrigin = "https://noobify.xyz") {
-  const instances = new Map();
-  const env = { PUBLIC_ROOMS_ENABLED: "1", RELAY_ORIGIN: relayOrigin };
-  const makeDO = () => {
-    const sockets = [];
-    const map = new Map();
-    const state = {
-      storage: {
-        get: async (k) => map.get(k),
-        put: async (k, v) => void map.set(k, v),
-        delete: async (k) => void (Array.isArray(k) ? k : [k]).forEach((x) => map.delete(x)),
-        deleteAll: async () => void map.clear(),
-        list: async ({ prefix = "" } = {}) => new Map([...map].filter(([k]) => k.startsWith(prefix))),
-        setAlarm: async () => {},
-        deleteAlarm: async () => {},
-      },
-      acceptWebSocket: (ws, tags) => sockets.push({ ws, tags }),
-      getWebSockets: (tag) => sockets.filter((s) => (!tag || s.tags.includes(tag)) && s.ws.readyState !== 3).map((s) => s.ws),
-    };
-    return { room: new PublicRoom(state, env), sockets };
-  };
-  env.PUBLIC_ROOMS = {
-    idFromName: (name) => name,
-    get: (id) => {
-      if (!instances.has(id)) instances.set(id, makeDO());
-      return instances.get(id).room;
-    },
-    _inst: (id) => instances.get(id),
-  };
-  return env;
+async function createAndJoin(env, name = "Host") {
+  const cr = await worker.fetch(new Request("https://relay.example/api/rooms/create", {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.100.1" },
+    body: JSON.stringify({ title: "Pseudo Room", name }),
+  }), env);
+  const { door, ticket } = await cr.json();
+  const inst = env.PUBLIC_ROOMS._inst(door);
+  const before = inst.sockets.length;
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/ws`, {
+    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.100.1" },
+  }), env);
+  const ws = inst.sockets[before].ws;
+  await inst.room.webSocketMessage(ws, JSON.stringify({ auth: { ticket } }));
+  return { door, ws, inst, id: ws.got[0].self.id };
 }
 
-async function joinRoom(env, door, name = "Listener") {
+async function joinListener(env, door, name = "Signer", ip = "198.51.100.2") {
   const jr = await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/join`, {
     method: "POST",
-    headers: { "content-type": "application/json", Origin: "https://noobify.xyz" },
-    body: JSON.stringify({ role: "listener", name }),
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": ip },
+    body: JSON.stringify({ name }),
   }), env);
   const { ticket } = await jr.json();
   const inst = env.PUBLIC_ROOMS._inst(door);
   const before = inst.sockets.length;
   await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/ws`, {
-    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz" },
+    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz", "CF-Connecting-IP": ip },
   }), env);
   const ws = inst.sockets[before].ws;
   await inst.room.webSocketMessage(ws, JSON.stringify({ auth: { ticket } }));
@@ -160,71 +93,74 @@ async function joinRoom(env, door, name = "Listener") {
   check(idA.pubkeyB64 === idA2.pubkeyB64, "per-room derivation is deterministic for the same room");
 }
 
-// 2. End-to-end WebCrypto Ed25519 challenge-response in PublicRoom + replay rejection.
+// 2. End-to-end WebCrypto Ed25519 challenge-response SURVIVING HIBERNATION + replay rejection.
 {
-  const env = makeEnv("https://noobify.xyz");
-  const door = "room_pseudo_001";
-  const peer = await joinRoom(env, door, "Peer");
-  const user = await joinRoom(env, door, "Signer");
+  const { env } = await makeFullEnv({ RELAY_ORIGIN: "https://noobify.xyz" });
+  const peer = await createAndJoin(env, "Peer");
+  const user = await joinListener(env, peer.door, "Signer");
   const rootSeed = Buffer.from("fedcba9876543210fedcba9876543210", "hex");
-  const identity = deriveRoomIdentity(rootSeed, "https://noobify.xyz", door);
+  const identity = deriveRoomIdentity(rootSeed, "https://noobify.xyz", peer.door);
 
-  // Request challenge.
   await user.inst.room.webSocketMessage(user.ws, JSON.stringify({ pseudonym_challenge: {} }));
   const chMsg = user.ws.got.at(-1)?.pseudonym_challenge;
-  check(chMsg && chMsg.room === door && chMsg.relay === "https://noobify.xyz" && chMsg.member_id === user.id, "server issues room-, relay-, and member-bound challenge");
+  check(chMsg && chMsg.room === peer.door && chMsg.relay === "https://noobify.xyz" && chMsg.member_id === user.id, "server issues room-, relay-, and member-bound challenge");
 
-  // Sign canonical challenge message and submit proof.
+  // Evict PublicRoom between challenge issue and proof submission -> challenge survives in DO storage!
+  const revived = env.PUBLIC_ROOMS._evict(peer.door);
+
   const sig = identity.sign(chMsg.message);
-  await user.inst.room.webSocketMessage(user.ws, JSON.stringify({
+  await revived.webSocketMessage(user.ws, JSON.stringify({
     pseudonym_proof: { nonce: chMsg.nonce, pubkey: identity.pubkeyB64, sig },
   }));
   const verified = user.ws.got.find((m) => m.pseudonym_verified);
-  check(verified && verified.pseudonym_verified.pubkey === identity.pubkeyB64 && verified.pseudonym_verified.fingerprint.length === 16, "WebCrypto Ed25519 verifies valid pseudonym proof");
+  check(verified && verified.pseudonym_verified.pubkey === identity.pubkeyB64 && verified.pseudonym_verified.fingerprint.length === 16, "WebCrypto Ed25519 verifies valid pseudonym proof after hibernation");
 
-  // Roster delta updates peer with verified pseudonym.
   const peerUpdate = peer.ws.got.find((m) => m.roster?.delta?.update?.[0]?.pseudonym?.pubkey === identity.pubkeyB64);
   check(!!peerUpdate, "verified pseudonym propagates via roster delta");
 
-  // Single-use: replaying the same proof fails!
-  await user.inst.room.webSocketMessage(user.ws, JSON.stringify({
+  // Replay rejected.
+  await revived.webSocketMessage(user.ws, JSON.stringify({
     pseudonym_proof: { nonce: chMsg.nonce, pubkey: identity.pubkeyB64, sig },
   }));
   check(user.ws.got.at(-1)?.error === "no_active_challenge", "challenge is strictly single-use (replay rejected)");
 }
 
-// 3. Adversarial checks: wrong room, wrong relay, tampered sig, expiry, forbidden root_seed.
+// 3. Adversarial checks: wrong room, wrong relay, tampered sig, expiry, forbidden root_seed, non-canonical base64url.
 {
   const rootSeed = Buffer.from("11223344556677889900aabbccddeeff", "hex");
   const p = new RoomPseudonym({ relayOrigin: "https://noobify.xyz" });
   const id = deriveRoomIdentity(rootSeed, "https://noobify.xyz", "room_guard_001");
 
-  // Forbidden secret field rejected immediately.
-  const ch0 = p.issueChallenge("room_guard_001", "m1", fakeNow);
+  const ch0 = await p.issueChallenge("room_guard_001", "m1", fakeNow);
   const withSeed = await p.verifyProof("room_guard_001", "m1", { nonce: ch0.nonce, pubkey: id.pubkeyB64, sig: id.sign(ch0.message), root_seed: "leaked" }, fakeNow);
   check(!withSeed.ok && withSeed.error === "secret_material_forbidden", "server rejects any proof payload containing root_seed or secret fields");
 
-  // Wrong room binding rejected.
-  const ch1 = p.issueChallenge("room_guard_001", "m1", fakeNow);
+  const ch1 = await p.issueChallenge("room_guard_001", "m1", fakeNow);
   const wrongRoom = await p.verifyProof("room_other_002", "m1", { nonce: ch1.nonce, pubkey: id.pubkeyB64, sig: id.sign(ch1.message) }, fakeNow);
   check(!wrongRoom.ok && wrongRoom.error === "challenge_mismatch", "challenge bound to room A fails in room B");
 
-  // Wrong relay origin signed -> signature fails verification.
-  const ch2 = p.issueChallenge("room_guard_001", "m1", fakeNow);
+  const ch2 = await p.issueChallenge("room_guard_001", "m1", fakeNow);
   const evilMsg = canonicalChallengeMessage({ relay: "https://evil.example", room: "room_guard_001", memberId: "m1", nonce: ch2.nonce, exp: ch2.expires_at });
   const wrongRelay = await p.verifyProof("room_guard_001", "m1", { nonce: ch2.nonce, pubkey: id.pubkeyB64, sig: id.sign(evilMsg) }, fakeNow);
   check(!wrongRelay.ok && wrongRelay.error === "bad_signature", "signature bound to different relay origin fails verification");
 
-  // Expired challenge rejected.
-  const ch3 = p.issueChallenge("room_guard_001", "m1", fakeNow);
+  const ch3 = await p.issueChallenge("room_guard_001", "m1", fakeNow);
   const expired = await p.verifyProof("room_guard_001", "m1", { nonce: ch3.nonce, pubkey: id.pubkeyB64, sig: id.sign(ch3.message) }, fakeNow + CHALLENGE_TTL_MS + 1);
   check(!expired.ok && expired.error === "challenge_expired", "expired challenge is rejected");
 
-  // Tampered signature rejected.
-  const ch4 = p.issueChallenge("room_guard_001", "m1", fakeNow);
+  const ch4 = await p.issueChallenge("room_guard_001", "m1", fakeNow);
   const badSig = base64UrlEncode(new Uint8Array(64).fill(7));
   const tampered = await p.verifyProof("room_guard_001", "m1", { nonce: ch4.nonce, pubkey: id.pubkeyB64, sig: badSig }, fakeNow);
   check(!tampered.ok && tampered.error === "bad_signature", "tampered Ed25519 signature is rejected");
+
+  // Non-canonical base64url pubkey (flipping unused trailing bit in last char of 43-char base64url).
+  const ch5 = await p.issueChallenge("room_guard_001", "m1", fakeNow);
+  const lastChar = id.pubkeyB64[42];
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const nonCanonLast = alphabet[alphabet.indexOf(lastChar) ^ 1];
+  const nonCanonPub = id.pubkeyB64.slice(0, 42) + nonCanonLast;
+  const nonCanonRes = await p.verifyProof("room_guard_001", "m1", { nonce: ch5.nonce, pubkey: nonCanonPub, sig: id.sign(ch5.message) }, fakeNow);
+  check(!nonCanonRes.ok && nonCanonRes.error === "invalid_pubkey", "non-canonical base64url pubkey rejected");
 }
 
 console.log(`\npseudonym: ${passed} passed, ${failed} failed`);
