@@ -164,8 +164,8 @@ time{color:var(--dim);font-size:14px;margin-left:auto}
 .gets{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin:22px 0 0}
 .gets a{display:grid;align-content:center;gap:2px;min-height:64px;padding:10px 16px;border-radius:var(--r-tile);text-decoration:none;font:600 15px/1.3 var(--font);color:var(--text);background:var(--hover);border:1px solid var(--border-strong);justify-content:start}
 .gets a:hover{border-color:var(--accent)}
-.gets a.btn{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
-.gets a.btn:hover{background:color-mix(in srgb,var(--accent) 86%,#fff)}
+.gets a.btn:not(.btn-ghost){background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.gets a.btn:not(.btn-ghost):hover{background:color-mix(in srgb,var(--accent) 86%,#fff)}
 .gets .os{font:500 12px var(--mono)}
 .gets small{font:500 12px var(--mono)}
 /* Where it came from: its tag on GitHub, its SHA-256, VirusTotal's page for it. */

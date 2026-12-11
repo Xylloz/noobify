@@ -275,7 +275,10 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const WORKERS_DEV_ONLY = ["/api/stats", "/api/stats/sync"];
   const DOWNLOADS_ONLY = ["/latest.json", "/latest-experimental.json"];
   const SITE_OWNED = ["/"];
-  const nonSite = new Set([...WORKERS_DEV_ONLY, ...DOWNLOADS_ONLY, ...SITE_OWNED]);
+  // Public rooms on the web are Coming: their routes answer only where PUBLIC_ROOMS_ENABLED
+  // is set, so the site doesn't forward them until they launch.
+  const PUBLIC_ROOMS_GATED = ["/api/rooms", "/api/rooms/", "/api/rooms/*", "/api/match/*", "/api/admin/chat-kill", "/api/admin/room-review"];
+  const nonSite = new Set([...WORKERS_DEV_ONLY, ...DOWNLOADS_ONLY, ...SITE_OWNED, ...PUBLIC_ROOMS_GATED]);
 
   const matchesList = (route, list) =>
     list.some((p) => {

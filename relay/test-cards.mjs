@@ -103,7 +103,7 @@ let id, token;
   check(html.includes(`<meta property="og:title" content="Alex&#39;s week">`), "its unfurl titled with its sharer's chosen name");
   check(/<meta property="og:description" content="12 hours · 318 plays · Evening Listener · top artist Earth, Wind &#38; Fire\.">/.test(html), "and said in a line");
   check(html.includes(`<meta property="og:image" content="https://i.scdn.co/image/ab67">`), "with a cover for a picture");
-  check(html.includes(`<meta name="theme-color" content="#000000">`) && html.includes(`--bg:${MIDNIGHT.bg}`) && html.includes(`--a1:${MIDNIGHT.accent}`), "in Midnight");
+  check(html.includes(`<meta name="theme-color" content="#000000">`) && html.includes(`--bg:${MIDNIGHT.bg}`) && html.includes(`--accent:${MIDNIGHT.accent}`), "in Midnight");
   check(html.includes("noobify://play?u&#61;spotify%3Atrack%3A4uLU6hMCjMI75M1A2tKUQC&#38;t&#61;Let&#39;s%20Groove&#38;a&#61;Earth%2C%20Wind%20%26%20Fire"), "a song plays in noobify by its own link");
   check((html.match(/noobify:\/\/play/g) || []).length === 2, "only for songs any noobify plays (the top one, and on repeat)");
   check(html.includes(`href="https://noobify.xyz/">Get noobify</a>`), "its way to noobify: Get noobify");
