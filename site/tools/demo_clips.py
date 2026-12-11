@@ -40,10 +40,11 @@ DEMOS = {
         'size': (1280, 720), 'phone': (854, 480), 'fps': 30, 'crf': (30, 40),
     },
     'video-ember': {
-        # Source 54.60-60.10 s: men in suits and ski masks in an office, him beside one, then a close-up
-        # (starts a shot before the take's own pick, so the close-up is its last 1.5 s, not 2.5).
+        # Source 53.16-58.63 s: an office of men in suits and coloured ski masks, him in a skull
+        # jacket facing them, the office wide, then him beside the man in the orange mask; it ends
+        # on the cut before the close-up (which no frame of it shows).
         'shows': 'Now Playing with the video (Video mode), Ember theme: HIGHEST IN THE ROOM (official video) beside its synced lyrics',
-        'in': 0.867, 'secs': 5.5, 'fade': 0.0, 'crop': None,
+        'in': 4.0, 'secs': 5.5, 'fade': 0.0, 'crop': None,
         'size': (1280, 720), 'phone': (854, 480), 'fps': 30, 'crf': (30, 40),
     },
     'theater-sakura': {
