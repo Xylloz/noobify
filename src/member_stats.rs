@@ -869,6 +869,23 @@ fn own_did(ctx: &egui::Context, did: Did, name: &str, pic: Option<std::sync::Arc
                 ctx.request_repaint();
             }
         }
+        Did::ShareLink => {
+            if let Some(card) = card {
+                // (Where its songs were played from is read from the log off the window's
+                // thread: nothing of it goes but what the preview shows.)
+                let (card, name) = (card.clone(), name.to_owned());
+                crate::pool::spawn(move || {
+                    let mut plays = if crate::along::demo() { crate::stats::demo() } else { crate::stats::load() };
+                    crate::stats::dress_known(&mut plays);
+                    let places = crate::web_card::Places::of(&plays);
+                    if let Some(plain) = crate::web_card::stats(&card, None, &places) {
+                        let named = crate::web_card::stats(&card, Some(&name), &places).filter(|_| !name.trim().is_empty()).map(|v| (name.clone(), v));
+                        crate::web_card::offer(crate::web_card::Kind::Stats, plain, named);
+                    }
+                    crate::remote::repaint();
+                });
+            }
+        }
         Did::Format(format) => ctx.data_mut(|d| {
             let made = crate::poster::Made { format, ..own_made_in(d) };
             d.insert_temp(made_id(), made);

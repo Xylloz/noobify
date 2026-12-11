@@ -314,6 +314,8 @@ pub enum Did {
     Skin(crate::poster::Skin),
     /// On a friend's card: their songs and this listener's, blended, to queue.
     Blend(Vec<crate::api::Track>),
+    /// On one's own card: shared as a link of its own (see `web_card`), after a preview.
+    ShareLink,
 }
 
 /// What this listener and a friend have in common, worked out here from the friend's
@@ -1002,6 +1004,9 @@ fn footer(ui: &mut Ui, tools: &Tools, edge: egui::Rangef) -> Option<Did> {
         }
         if crate::views::pill_enabled(ui, save, false, !busy, "Save your stats card as a PNG file", "Making the picture\u{2026}").clicked() {
             did = Some(Did::Picture(Want::Save));
+        }
+        if crate::views::pill_enabled(ui, "Share link", false, !busy, "Share your card as a page with a link of its own: you see all it shows first", "Making the picture\u{2026}").clicked() {
+            did = Some(Did::ShareLink);
         }
         // The shape and the colours the picture is made in, in a menu of its own at
         // the row's end (on a line of their own, the card was no longer whole in a

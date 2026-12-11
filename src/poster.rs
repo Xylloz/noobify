@@ -996,10 +996,12 @@ mod tests {
         let card = crate::stats_card::Card { plays: Some(3), ..Default::default() };
         for format in Format::ALL {
             let mut job = None;
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let made = Made { format, skin: Skin::Theme("Dusk") };
                 job = Some(lay_out_as(ui.ctx(), &crate::stats_card::picture_as("Kay".into(), None, card.clone(), format), &made).0);
             });
+            // (Nothing is drawn of it here: the font's picture it would hand over is let go.)
+            out.textures_delta.clear();
             let job = job.unwrap();
             match format.pixels() {
                 Some(px) => assert_eq!(job.size, px, "{format:?}"),

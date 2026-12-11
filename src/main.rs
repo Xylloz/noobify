@@ -23,6 +23,7 @@ mod ratelimit_e2e;
 mod profile;
 mod link;
 mod share;
+mod web_card;
 mod qr;
 mod sync;
 mod export;
