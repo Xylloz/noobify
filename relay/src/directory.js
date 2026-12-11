@@ -217,6 +217,7 @@ export class Directory {
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_match_receipts_exp ON match_receipts(expires_at)");
     this._initialized = true;
     this._lastPruneAt = 0;
+    this._nextAlarmAt = null;
   }
 
   pruneStale(now, { force = false } = {}) {
@@ -250,9 +251,9 @@ export class Directory {
   }
 
   async scheduleAlarm(now) {
-    // Advisory fix: prune any already-expired rows first so another route can NEVER cancel
-    // the alarm while expired block/receipt rows remain!
-    this.pruneStale(now);
+    // B5: always force-prune expired rows before computing the next alarm so a throttled
+    // pruneStale can never leave expired receipts/blocks behind with no alarm armed!
+    this.pruneStale(now, { force: true });
     const r1 = this.sql.exec(
       "SELECT MIN(last_heartbeat) AS min_hb, MIN(CASE WHEN playing = 0 THEN last_playing_at ELSE NULL END) AS min_silent FROM rooms",
     ).toArray()[0];
@@ -278,9 +279,12 @@ export class Directory {
     if (r6?.min_exp != null) due.push(Number(r6.min_exp) + 1);
     if (r7?.min_exp != null) due.push(Number(r7.min_exp) + 1);
     if (due.length > 0) {
-      await safeSetAlarm(this.state.storage, Math.min(...due), now, 1000);
+      const nextAt = Math.max(now + 1000, Math.min(...due));
+      await safeSetAlarm(this.state.storage, nextAt, now, 1000);
+      this._nextAlarmAt = nextAt;
     } else {
       await this.state.storage.deleteAlarm();
+      this._nextAlarmAt = null;
     }
   }
 
@@ -524,7 +528,10 @@ export class Directory {
         exp + SALT_IDLE_GRACE_MS,
         salt_id,
       );
-      await this.scheduleAlarm(now);
+      // Only re-scan scheduleAlarm if no earlier future alarm is already armed.
+      if (this._nextAlarmAt === null || this._nextAlarmAt <= now || exp + 1 < this._nextAlarmAt) {
+        await this.scheduleAlarm(now);
+      }
       return jsonResponse({ ok: true, receipt_id: receiptId, expires_at: exp });
     }
 
@@ -856,6 +863,7 @@ export class Directory {
   async alarm() {
     this.ensureSchema();
     const now = Date.now();
+    this._nextAlarmAt = null;
     this.pruneStale(now, { force: true });
     invalidateRoomsCache(this.env?.DIRECTORY);
     await this.scheduleAlarm(now);

@@ -102,8 +102,8 @@ async function getMetrics(base) {
 }
 
 // ---- T1: per-IP (/64 or IPv4) and per-/48 concurrent socket caps ----
-check(DEFAULT_MAX_SOCKETS_PER_IP === 24, "T1: DEFAULT_MAX_SOCKETS_PER_IP is 24");
-check(DEFAULT_MAX_SOCKETS_PER_48 === 96, "T1: DEFAULT_MAX_SOCKETS_PER_48 is 96");
+check(DEFAULT_MAX_SOCKETS_PER_IP === 48, "T1: DEFAULT_MAX_SOCKETS_PER_IP is 48");
+check(DEFAULT_MAX_SOCKETS_PER_48 === 128, "T1: DEFAULT_MAX_SOCKETS_PER_48 is 128");
 
 {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "noobify-g2-t1-"));
@@ -337,8 +337,13 @@ check(DEFAULT_MAX_SOCKETS_PER_48 === 96, "T1: DEFAULT_MAX_SOCKETS_PER_48 is 96")
       privacy.includes("house radio") &&
       privacy.includes("SQLite") &&
       privacy.includes("off by default") &&
-      privacy.includes("keyed hashes"),
-    "T3: privacy.html covers public rooms, matchmaker, radio, and Linux SQLite server",
+      privacy.includes("30-second grace period") &&
+      privacy.includes("normalized network addresses") &&
+      privacy.includes("keyed hashes") &&
+      privacy.includes("owner-delist tombstones") &&
+      privacy.includes("requester display names") &&
+      privacy.includes("pseudonym public key"),
+    "T3/B2: privacy.html accurately covers public rooms, matchmaker, radio, Linux SQLite server, and in-memory vs disk IP handling",
   );
 
   const headers = readNorm("../../site/public/_headers");

@@ -329,6 +329,7 @@ const activeDoContext = new AsyncLocalStorage();
 
 export const DEFAULT_MAX_OBJECT_QUEUE = 256;
 export const DEFAULT_MAX_SOCKET_QUEUE = 64;
+export const DEFAULT_MAX_IP_QUEUE = 128;
 
 export class ObjectQueueOverflowError extends Error {
   constructor(message = "object_queue_overflow") {
@@ -907,6 +908,7 @@ class DurableObjectHost {
     bypassGate = false,
     maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
     maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
+    maxIpQueue = DEFAULT_MAX_IP_QUEUE,
     onPoisoned = null,
     onMaybeUnload = null,
     hasPendingAlarm = null,
@@ -915,7 +917,10 @@ class DurableObjectHost {
     this.objectId = objectId;
     this.gate = new ObjectGate(bypassGate, maxObjectQueue);
     this.maxSocketQueue = maxSocketQueue;
+    this.maxIpQueue = maxIpQueue;
     this._socketPending = new Map(); // RelayWebSocket -> queued message count
+    this._ipPending = new Map(); // normalized client IP/64 -> total queued message count across sockets
+    this._ipSockets = new Map(); // normalized client IP/64 -> Set<RelayWebSocket>
     this.sockets = new Set(); // RelayWebSocket
     this.lastActivityAt = Date.now();
     this.storage = storage;
@@ -989,25 +994,91 @@ class DurableObjectHost {
     });
   }
 
+  _evictSocket(targetWs, reason) {
+    try {
+      targetWs.close(1008, reason);
+    } catch {}
+    try {
+      targetWs._transport?.terminate?.(1008, reason);
+    } catch {}
+  }
+
+  // B4: on per-room queue overflow, evict the highest-pending flooding address (or socket),
+  // NEVER closing low-pending honest listeners! Returns true if `incomingWs` itself was evicted.
+  _evictTopFlooder(incomingWs, reason) {
+    let worstIp = null;
+    let worstIpCount = 0;
+    for (const [ip, cnt] of this._ipPending) {
+      if (cnt > worstIpCount) {
+        worstIpCount = cnt;
+        worstIp = ip;
+      }
+    }
+    let evictedIncoming = false;
+    if (worstIp && worstIpCount > 8) {
+      const socks = this._ipSockets.get(worstIp);
+      if (socks && socks.size > 0) {
+        for (const s of [...socks]) {
+          if (s === incomingWs) evictedIncoming = true;
+          this._evictSocket(s, reason);
+        }
+        return evictedIncoming;
+      }
+    }
+    let worstWs = null;
+    let worstWsCount = 0;
+    for (const [s, cnt] of this._socketPending) {
+      if (s.readyState !== 3 && cnt > worstWsCount) {
+        worstWsCount = cnt;
+        worstWs = s;
+      }
+    }
+    if (worstWs && worstWsCount > 2) {
+      if (worstWs === incomingWs) evictedIncoming = true;
+      this._evictSocket(worstWs, reason);
+      return evictedIncoming;
+    }
+    return false;
+  }
+
   async dispatchWebSocketMessage(ws, message) {
     if (ws.readyState === 3) return { dropped: true, reason: "closed" };
+    const ipKey = ws._clientIpKey || null;
     const pending = this._socketPending.get(ws) || 0;
-    const dropOverflow = (reason) => {
-      try {
-        ws.close(1008, reason);
-      } catch {}
-      try {
-        ws._transport?.terminate?.(1008, reason);
-      } catch {}
-      return { dropped: true, reason };
-    };
+    const ipPending = ipKey ? (this._ipPending.get(ipKey) || 0) : 0;
+
     if (pending >= this.maxSocketQueue) {
-      return dropOverflow("frame_flood");
+      this._evictSocket(ws, "frame_flood");
+      return { dropped: true, reason: "frame_flood" };
+    }
+    if (ipKey && ipPending >= this.maxIpQueue) {
+      const socks = this._ipSockets.get(ipKey);
+      if (socks) {
+        for (const s of [...socks]) this._evictSocket(s, "frame_flood");
+      } else {
+        this._evictSocket(ws, "frame_flood");
+      }
+      return { dropped: true, reason: "frame_flood" };
     }
     if (!this.gate.bypass && this.gate.locked && this.gate.queue.length >= this.gate.maxQueue) {
-      return dropOverflow("queue_overflow");
+      const wasSelf = this._evictTopFlooder(ws, "queue_overflow");
+      if (wasSelf || ws.readyState === 3) {
+        return { dropped: true, reason: "queue_overflow" };
+      }
+      // Honest low-pending listener: never disconnect it; allow its frame onto the gate
+      // while the evicted flooder's queued callbacks drain immediately as no-ops.
     }
+
     this._socketPending.set(ws, pending + 1);
+    if (ipKey) {
+      this._ipPending.set(ipKey, ipPending + 1);
+      let set = this._ipSockets.get(ipKey);
+      if (!set) {
+        set = new Set();
+        this._ipSockets.set(ipKey, set);
+      }
+      set.add(ws);
+    }
     this.touch();
     try {
       await this.gate.run(
@@ -1019,25 +1090,37 @@ class DurableObjectHost {
             await this.instance.webSocketMessage(ws, message);
           }
         },
-        { bounded: true },
+        { bounded: false },
       );
       return { dropped: false };
-    } catch (err) {
-      if (err instanceof ObjectQueueOverflowError) {
-        return dropOverflow("queue_overflow");
-      }
-      throw err;
     } finally {
       const left = (this._socketPending.get(ws) || 1) - 1;
       if (left <= 0) this._socketPending.delete(ws);
       else this._socketPending.set(ws, left);
+      if (ipKey) {
+        const ipLeft = (this._ipPending.get(ipKey) || 1) - 1;
+        if (ipLeft <= 0) this._ipPending.delete(ipKey);
+        else this._ipPending.set(ipKey, ipLeft);
+      }
+    }
+  }
+
+  _forgetSocketTracking(ws) {
+    this._socketPending.delete(ws);
+    const ipKey = ws._clientIpKey || null;
+    if (ipKey) {
+      const set = this._ipSockets.get(ipKey);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) this._ipSockets.delete(ipKey);
+      }
     }
   }
 
   async dispatchWebSocketClose(ws, code, reason, wasClean) {
     this.touch();
     this.sockets.delete(ws);
-    this._socketPending.delete(ws);
+    this._forgetSocketTracking(ws);
     ws.readyState = 3;
     return await this.gate.run(this, async () => {
       this.touch();
@@ -1050,7 +1133,7 @@ class DurableObjectHost {
   async dispatchWebSocketError(ws, error) {
     this.touch();
     this.sockets.delete(ws);
-    this._socketPending.delete(ws);
+    this._forgetSocketTracking(ws);
     ws.readyState = 3;
     return await this.gate.run(this, async () => {
       this.touch();
@@ -1100,6 +1183,7 @@ class LocalDurableObjectNamespace {
     bypassGate = false,
     maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
     maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
+    maxIpQueue = DEFAULT_MAX_IP_QUEUE,
     alarmScheduler = null,
   }) {
     this.name = name;
@@ -1109,6 +1193,7 @@ class LocalDurableObjectNamespace {
     this._bypassGate = bypassGate;
     this._maxObjectQueue = maxObjectQueue;
     this._maxSocketQueue = maxSocketQueue;
+    this._maxIpQueue = maxIpQueue;
     this._alarmScheduler = alarmScheduler;
     this._hosts = new Map(); // objectId -> DurableObjectHost
   }
@@ -1140,6 +1225,7 @@ class LocalDurableObjectNamespace {
         bypassGate: this._bypassGate,
         maxObjectQueue: this._maxObjectQueue,
         maxSocketQueue: this._maxSocketQueue,
+        maxIpQueue: this._maxIpQueue,
         onPoisoned: (id) => {
           if (this._hosts.get(id) === host) this._hosts.delete(id);
         },
@@ -1382,6 +1468,7 @@ export async function createNodeRuntime({
   rateLimitOverrides = null,
   maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
   maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
+  maxIpQueue = DEFAULT_MAX_IP_QUEUE,
   onStorageWrite = null,
   onRuntimeError = null,
   _disableOrderingGateForTest = false,
@@ -1615,6 +1702,7 @@ export async function createNodeRuntime({
     bypassGate: _disableOrderingGateForTest,
     maxObjectQueue,
     maxSocketQueue,
+    maxIpQueue,
     alarmScheduler: alarms,
   });
   namespaces.DIRECTORY = new LocalDurableObjectNamespace({

@@ -45,14 +45,19 @@ const check = (ok, what) => {
     ["Vietnamese (NFC)", "Tiếng Việt — Nguyễn Đặng Phương"],
     ["Vietnamese (NFD)", "Tie\u0302\u0301ng Vie\u0323\u0302t"],
     ["Thai", "ผู้หญิง น้ำ สวัสดีครับ"],
-    ["Hindi", "नमस्ते हिंदी संगीत कृष्ण"],
-    ["Arabic", "مَرْحَبًا بِكُمْ فِي الشَّمْسِ"],
-    ["Hebrew", "שָׁלוֹם בְּרֵאשִׁית"],
+    ["Hindi", "नमस्ते हिंदी संगीत कृष्ण ज़िंदगी ज़िंदा"],
+    ["Hindi (decomposed nukta+vowel+anusvara)", "ज\u093C\u093F\u0902दगी ज\u093C\u093F\u0902दा"],
+    ["Burmese", "ကျောင်း"],
+    ["Arabic", "مَرْحَبًا بِكُمْ فِي الشَّمْسِ ٱللَّٰهِ"],
+    ["Hebrew", "שָׁלוֹם בְּרֵאשִׁית שַּׁבָּת"],
+    ["Tibetan", "སྤྱོད"],
     ["Emoji ZWJ + variation + keycap", "👨‍👩‍👧‍👦 👍🏽 ❤️ 1️⃣ 🎵"],
   ];
   for (const [lang, text] of samples) {
-    check(clean(text, 120) === text, `G4: ${lang} preserved unharmed`);
+    check(clean(text, 120) === text, `G4/B1: ${lang} preserved unharmed`);
   }
+  const nonLatinSpam = "क" + "\u093C".repeat(10);
+  check(clean(nonLatinSpam, 64) === "क" + "\u093C".repeat(5), "B1: non-Latin combining mark spam capped at 5");
 
   // Card text also cuts Zalgo to 2 combining marks.
   const card = tidyStats({
@@ -202,7 +207,10 @@ const check = (ok, what) => {
     title: "Overflow Radio",
     tag: "chill",
     listed: false,
-    radio_tracks: [{ name: "T1", artists: "A", duration_ms: 120_000, yt_id: "testTrack01" }],
+    tracks: [
+      { name: "T1", artists: "A", duration_ms: 120_000, yt_id: "testTrack01" },
+      { name: "T2", artists: "B", duration_ms: 120_000, yt_id: "testTrack02" },
+    ],
     epoch_ms: 0,
   });
   const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", radioDoor, cfgRaw);
@@ -232,7 +240,58 @@ const check = (ok, what) => {
     body: JSON.stringify({ name: "Listener501" }),
   }), env);
   const joinOvData = await joinOv.json();
-  check(joinOv.status === 200 && typeof joinOvData.ticket === "string" && joinOvData.tier === "radio", `G4: joining redirect_door succeeds with radio ticket (status=${joinOv.status})`);
+  const ovInst = env.PUBLIC_ROOMS._inst(ovData.redirect_door);
+  check(
+    joinOv.status === 200 &&
+      typeof joinOvData.ticket === "string" &&
+      joinOvData.tier === "radio" &&
+      Array.isArray(ovInst?.room?.radioTracks) &&
+      ovInst.room.radioTracks.length === 2,
+    `G4: joining redirect_door succeeds with radio ticket and populated tracks (status=${joinOv.status}, tracks=${ovInst?.room?.radioTracks?.length})`,
+  );
+
+  // POST /api/radio/<id>/join at 500 listeners also overflows and returns a valid overflow ticket!
+  const { env: envRadApi } = await makeFullEnv({
+    PUBLIC_ROOMS_ENABLED: "1",
+    RADIO_MANIFEST: {
+      approved: true,
+      epoch_ms: 0,
+      stations: [
+        { id: "chill", title: "Chill", tag: "chill", tracks: [{ name: "T1", artists: "A", duration_ms: 60_000, yt_id: "testTrack01" }, { name: "T2", artists: "B", duration_ms: 60_000, yt_id: "testTrack02" }] },
+        { id: "house", title: "House", tag: "house", tracks: [{ name: "T2", artists: "A", duration_ms: 60_000, yt_id: "testTrack02" }] },
+        { id: "hiphop", title: "Hip-Hop", tag: "hiphop", tracks: [{ name: "T3", artists: "A", duration_ms: 60_000, yt_id: "testTrack03" }] },
+        { id: "citypop", title: "City Pop", tag: "citypop", tracks: [{ name: "T4", artists: "A", duration_ms: 60_000, yt_id: "testTrack04" }] },
+        { id: "phonk", title: "Phonk", tag: "phonk", tracks: [{ name: "T5", artists: "A", duration_ms: 60_000, yt_id: "testTrack05" }] },
+      ],
+    },
+  });
+  // Seed primary radio_chill_0001 with 500 listeners.
+  await worker.fetch(new Request("https://relay.example/api/radio/chill/join", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.60" },
+    body: JSON.stringify({ name: "Seed" }),
+  }), envRadApi);
+  const primInst = envRadApi.PUBLIC_ROOMS._inst("radio_chill_0001");
+  for (let i = 0; i < 500; i++) {
+    const s = new FakeSocket();
+    s.serializeAttachment({ authed: true, id: `r${i}`, name: `R${i}`, role: "listener" });
+    primInst.sockets.push({ ws: s, tags: ["conn"] });
+  }
+  const radOvJoin = await worker.fetch(new Request("https://relay.example/api/radio/chill/join", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.61" },
+    body: JSON.stringify({ name: "Over501" }),
+  }), envRadApi);
+  const radOvData = await radOvJoin.json();
+  const radOvInst = envRadApi.PUBLIC_ROOMS._inst(radOvData.door);
+  check(
+    radOvJoin.status === 200 &&
+      radOvData.door === "radio_chill_0001-overflow-1" &&
+      typeof radOvData.ticket === "string" &&
+      Array.isArray(radOvInst?.room?.radioTracks) &&
+      radOvInst.room.radioTracks.length === 2,
+    `G4: POST /api/radio/chill/join at 500 overflows to overflow-1 with ticket and 2 tracks (status=${radOvJoin.status}, door=${radOvData.door})`,
+  );
 }
 
 console.log(`\nhardening-g4: ${passed} passed, ${failed} failed`);

@@ -897,6 +897,10 @@ export class PublicRoom {
       const nameCheck = this.moderation.filterName(safeString(b.name, "Stranger"));
       if (!nameCheck.ok) return jsonResponse({ error: nameCheck.error }, 400);
       if (this.authedSockets().length >= this.cap) {
+        if (this.tier === "radio" && TIERS.radio.overflow) {
+          const ov = await this._prepareRadioOverflow(secret, now);
+          if (ov) return jsonResponse(ov, 200);
+        }
         return jsonResponse({ error: "room_full", cap: this.cap }, 429);
       }
       const tk = await this._mintTicket({ role, name: nameCheck.text, now });
@@ -973,39 +977,8 @@ export class PublicRoom {
       const currentCount = this.authedSockets().length;
       if (currentCount >= this.cap) {
         if (this.tier === "radio" && TIERS.radio.overflow) {
-          const copyMatch = /-overflow-(\d+)$/.exec(this.door || "");
-          const nextCopy = copyMatch ? Number(copyMatch[1]) + 1 : 1;
-          if (nextCopy <= 10) {
-            const nextDoor = overflowDoor(this.door || "radio", nextCopy);
-            // Lazily configure the overflow room so the client can join it immediately.
-            if (this.env?.PUBLIC_ROOMS && typeof secret === "string" && secret.length >= MIN_SECRET_LEN) {
-              try {
-                const ovPayload = {
-                  door: nextDoor,
-                  tier: "radio",
-                  cap: this.cap,
-                  title: this.title,
-                  tag: this.tag,
-                  listed: false,
-                  ...(Array.isArray(this.radioTracks) ? { radio_tracks: this.radioTracks, epoch_ms: this.radioEpochMs } : {}),
-                  ...(this.now ? { now: this.now } : {}),
-                };
-                const ovRaw = JSON.stringify(ovPayload);
-                const ovSig = await signInternalAuth(secret, "config", nextDoor, ovRaw, now);
-                const ovStub = this.env.PUBLIC_ROOMS.get(this.env.PUBLIC_ROOMS.idFromName(nextDoor));
-                await ovStub.fetch(new Request("https://public-room/internal/config", {
-                  method: "POST",
-                  headers: { "content-type": "application/json", "X-Noobify-Door": nextDoor, "X-Noobify-Room-Auth": ovSig },
-                  body: ovRaw,
-                }));
-              } catch {}
-            }
-            return jsonResponse({
-              overflow: true,
-              redirect_door: nextDoor,
-              cap: this.cap,
-            }, 200);
-          }
+          const ov = await this._prepareRadioOverflow(secret, now);
+          if (ov) return jsonResponse(ov, 200);
         }
         return jsonResponse({ error: "room_full", cap: this.cap }, 429);
       }
@@ -1104,10 +1077,76 @@ export class PublicRoom {
     return jsonResponse({ error: "not_found" }, 404);
   }
 
+  async _prepareRadioOverflow(secret, now) {
+    const copyMatch = /-overflow-(\d+)$/.exec(this.door || "");
+    const nextCopy = copyMatch ? Number(copyMatch[1]) + 1 : 1;
+    if (nextCopy > 10) return null;
+    const nextDoor = overflowDoor(this.door || "radio", nextCopy);
+    if (this.env?.PUBLIC_ROOMS && typeof secret === "string" && secret.length >= MIN_SECRET_LEN) {
+      try {
+        const ovPayload = {
+          door: nextDoor,
+          tier: "radio",
+          cap: this.cap,
+          title: this.title,
+          tag: this.tag,
+          listed: false,
+          ...(Array.isArray(this.radioTracks) ? { tracks: this.radioTracks, epoch_ms: this.radioEpochMs } : {}),
+          ...(this.now ? { now: this.now } : {}),
+        };
+        const ovRaw = JSON.stringify(ovPayload);
+        const ovSig = await signInternalAuth(secret, "config", nextDoor, ovRaw, now);
+        const ovStub = this.env.PUBLIC_ROOMS.get(this.env.PUBLIC_ROOMS.idFromName(nextDoor));
+        await ovStub.fetch(new Request("https://public-room/internal/config", {
+          method: "POST",
+          headers: { "content-type": "application/json", "X-Noobify-Door": nextDoor, "X-Noobify-Room-Auth": ovSig },
+          body: ovRaw,
+        }));
+      } catch {}
+    }
+    return {
+      overflow: true,
+      redirect_door: nextDoor,
+      cap: this.cap,
+    };
+  }
+
   async webSocketMessage(ws, message) {
     await this.ensureLoaded();
     const seen = ws.deserializeAttachment() || {};
     if (seen.closed) return;
+
+    const now = Date.now();
+    // B3: charge per-socket general frame token bucket & strike counter BEFORE JSON parsing,
+    // non-object checks, or auth dispatch so malformed-frame floods are disconnected too.
+    const frameRes = takeBucketToken(seen.rlFrame, 20, 10, now, 1);
+    this._patchAttachment(ws, { rlFrame: frameRes.state });
+    if (!frameRes.allowed) {
+      const prev = this.frameStrikes.get(ws);
+      const strikes = prev && now - prev.at <= FRAME_FLOOD_WINDOW_MS ? prev.count + 1 : 1;
+      this.frameStrikes.set(ws, { count: strikes, at: now });
+      if (strikes >= FRAME_FLOOD_STRIKE_LIMIT) {
+        this.frameStrikes.delete(ws);
+        try {
+          ws.send(JSON.stringify({ error: "rate_limited", scope: "frame", closing: true }));
+        } catch {}
+        try {
+          ws.close(1008, "frame_flood");
+        } catch {}
+        await this.webSocketClose(ws);
+        return;
+      }
+      try {
+        ws.send(JSON.stringify({ error: "rate_limited", scope: "frame" }));
+      } catch {}
+      return;
+    }
+    if (this.frameStrikes.size > 0) {
+      const prev = this.frameStrikes.get(ws);
+      if (prev && now - prev.at > FRAME_FLOOD_WINDOW_MS) {
+        this.frameStrikes.delete(ws);
+      }
+    }
 
     if (typeof message !== "string" || ENCODER.encode(message).byteLength > MAX_FRAME_BYTES) {
       try {
@@ -1131,8 +1170,6 @@ export class PublicRoom {
       } catch {}
       return;
     }
-
-    const now = Date.now();
 
     if (!seen.authed) {
       if (now - (seen.at || 0) >= AUTH_TIMEOUT_MS) {
@@ -1167,34 +1204,6 @@ export class PublicRoom {
 
     if (this.now?.playing && this.now.trackEndsAt && now >= this.now.trackEndsAt) {
       await this.advanceTrack("track_ended", now);
-    }
-
-    // Per-socket general frame token bucket (synchronous before any await!).
-    const frameRes = takeBucketToken(seen.rlFrame, 20, 10, now, 1);
-    this._patchAttachment(ws, { rlFrame: frameRes.state });
-    if (!frameRes.allowed) {
-      const prev = this.frameStrikes.get(ws);
-      const strikes = prev && now - prev.at <= FRAME_FLOOD_WINDOW_MS ? prev.count + 1 : 1;
-      this.frameStrikes.set(ws, { count: strikes, at: now });
-      if (strikes >= FRAME_FLOOD_STRIKE_LIMIT) {
-        this.frameStrikes.delete(ws);
-        try {
-          ws.send(JSON.stringify({ error: "rate_limited", scope: "frame", closing: true }));
-        } catch {}
-        try {
-          ws.close(1008, "frame_flood");
-        } catch {}
-        await this.webSocketClose(ws);
-        return;
-      }
-      ws.send(JSON.stringify({ error: "rate_limited", scope: "frame" }));
-      return;
-    }
-    if (this.frameStrikes.size > 0) {
-      const prev = this.frameStrikes.get(ws);
-      if (prev && now - prev.at > FRAME_FLOOD_WINDOW_MS) {
-        this.frameStrikes.delete(ws);
-      }
     }
 
     if (isPlainObject(msg.roster_sync)) {
@@ -1352,7 +1361,7 @@ export class PublicRoom {
       joinedAt: now,
       ipHash,
       reportHash,
-      rlFrame: null,
+      rlFrame: (ws.deserializeAttachment() || seen).rlFrame || null,
       rlChat: null,
       rlReact: null,
     });

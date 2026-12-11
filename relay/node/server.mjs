@@ -15,14 +15,22 @@ import {
   DEFAULT_MAX_GLOBAL_BUFFERED_BYTES,
   DEFAULT_MAX_OBJECT_QUEUE,
   DEFAULT_MAX_SOCKET_QUEUE,
+  DEFAULT_MAX_IP_QUEUE,
 } from "./runtime.mjs";
 
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_PORT = 8787;
 export const DEFAULT_LISTEN_BACKLOG = 4096;
 export const DEFAULT_MAX_CONCURRENT_SOCKETS = 8000;
-export const DEFAULT_MAX_SOCKETS_PER_IP = 24;
-export const DEFAULT_MAX_SOCKETS_PER_48 = 96;
+export const DEFAULT_MAX_SOCKETS_PER_IP = 48;
+export const DEFAULT_MAX_SOCKETS_PER_48 = 128;
+
+export function parsePositiveInt(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "string" && raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
 export const DEFAULT_MAX_RSS_MB = 2500;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024;
 export const DEFAULT_MAX_HTTP_BODY_BYTES = 64 * 1024;
@@ -176,12 +184,13 @@ export async function createRelayServer(options = {}) {
     throw new Error("Refusing to start: TRUST_CF_PROXY=1 requires a loopback bind address (127.0.0.1 or ::1)");
   }
 
-  const maxConcurrentSockets = Number(options.maxConcurrentSockets ?? env.MAX_CONCURRENT_SOCKETS ?? DEFAULT_MAX_CONCURRENT_SOCKETS);
-  const maxSocketsPerIp = Number(options.maxSocketsPerIp ?? env.MAX_SOCKETS_PER_IP ?? DEFAULT_MAX_SOCKETS_PER_IP);
-  const maxSocketsPer48 = Number(options.maxSocketsPer48 ?? env.MAX_SOCKETS_PER_48 ?? DEFAULT_MAX_SOCKETS_PER_48);
-  const maxObjectQueue = Number(options.maxObjectQueue ?? env.MAX_OBJECT_QUEUE ?? DEFAULT_MAX_OBJECT_QUEUE);
-  const maxSocketQueue = Number(options.maxSocketQueue ?? env.MAX_SOCKET_QUEUE ?? DEFAULT_MAX_SOCKET_QUEUE);
-  const maxRssMb = Number(options.maxRssMb ?? env.MAX_RSS_MB ?? DEFAULT_MAX_RSS_MB);
+  const maxConcurrentSockets = parsePositiveInt(options.maxConcurrentSockets ?? env.MAX_CONCURRENT_SOCKETS, DEFAULT_MAX_CONCURRENT_SOCKETS);
+  const maxSocketsPerIp = parsePositiveInt(options.maxSocketsPerIp ?? env.MAX_SOCKETS_PER_IP, DEFAULT_MAX_SOCKETS_PER_IP);
+  const maxSocketsPer48 = parsePositiveInt(options.maxSocketsPer48 ?? env.MAX_SOCKETS_PER_48, DEFAULT_MAX_SOCKETS_PER_48);
+  const maxObjectQueue = parsePositiveInt(options.maxObjectQueue ?? env.MAX_OBJECT_QUEUE, DEFAULT_MAX_OBJECT_QUEUE);
+  const maxSocketQueue = parsePositiveInt(options.maxSocketQueue ?? env.MAX_SOCKET_QUEUE, DEFAULT_MAX_SOCKET_QUEUE);
+  const maxIpQueue = parsePositiveInt(options.maxIpQueue ?? env.MAX_IP_QUEUE, DEFAULT_MAX_IP_QUEUE);
+  const maxRssMb = parsePositiveInt(options.maxRssMb ?? env.MAX_RSS_MB, DEFAULT_MAX_RSS_MB);
   const maxFrameBytes = Number(options.maxFrameBytes ?? env.MAX_FRAME_BYTES ?? DEFAULT_MAX_FRAME_BYTES);
   const maxBufferedBytes = Number(options.maxBufferedBytes ?? env.MAX_BUFFERED_BYTES ?? DEFAULT_MAX_BUFFERED_BYTES);
   const maxGlobalBufferedBytes = Number(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES ?? DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);
@@ -242,6 +251,7 @@ export async function createRelayServer(options = {}) {
     rateLimitOverrides: options.rateLimitOverrides,
     maxObjectQueue,
     maxSocketQueue,
+    maxIpQueue,
     onStorageWrite: options.onStorageWrite,
     _disableOrderingGateForTest: options._disableOrderingGateForTest === true,
   });
@@ -765,6 +775,7 @@ export async function createRelayServer(options = {}) {
         }
 
         const relayWs = workerRes.webSocket._peer;
+        relayWs._clientIpKey = normalizeIp(ipRes.ip);
         const doHost = relayWs._doHost;
         const cleanupGhost = (code, reason) => {
           relayWs.close(code, reason);
