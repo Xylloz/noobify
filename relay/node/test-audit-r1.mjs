@@ -212,37 +212,73 @@ await test("T2", "200 rapid TCP ECONNRESET resets mid-WS-upgrade do not crash re
     });
     const { door } = await cr.json();
 
-    // Fire 200 RSTs at staggered offsets mid-upgrade
+    // Fire 400 concurrent upgrades + RSTs (distinct IPs) so ObjectGate queues upgrades while RSTs arrive!
     const key = randomBytes(16).toString("base64");
-    for (let i = 0; i < 200; i++) {
-      if (exitedCode !== null) break;
-      await new Promise((resolve) => {
-        const sock = net.connect(port, "127.0.0.1", () => {
-          sock.write(
-            `GET /api/rooms/${door}/ws HTTP/1.1\r\n` +
-            `Host: 127.0.0.1:${port}\r\n` +
-            `Upgrade: websocket\r\n` +
-            `Connection: Upgrade\r\n` +
-            `Sec-WebSocket-Key: ${key}\r\n` +
-            `Sec-WebSocket-Version: 13\r\n` +
-            `CF-Connecting-IP: 198.51.121.${(i % 200) + 1}\r\n\r\n`,
-          );
-          setTimeout(() => {
-            try {
-              sock.resetAndDestroy();
-            } catch {
-              sock.destroy();
-            }
-            resolve();
-          }, i % 5);
-        });
-        sock.on("error", () => resolve());
+    await Promise.all(Array.from({ length: 400 }, (_, i) => new Promise((resolve) => {
+      const sock = net.connect(port, "127.0.0.1", () => {
+        const reset = () => {
+          try {
+            sock.resetAndDestroy();
+          } catch {
+            sock.destroy();
+          }
+          resolve();
+        };
+        const ip = `198.51.${121 + Math.floor(i / 200)}.${(i % 200) + 1}`;
+        sock.write(
+          `GET /api/rooms/${door}/ws HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          `Upgrade: websocket\r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n` +
+          `CF-Connecting-IP: ${ip}\r\n\r\n`,
+          () => {
+            if (i % 5 === 0) reset();
+            else setTimeout(reset, i % 5);
+          },
+        );
       });
-    }
+      sock.on("error", () => resolve());
+    })));
     await wait(100);
     assert.equal(exitedCode, null, `T2 CRASH: server exited with code ${exitedCode}: ${stderr}`);
     const hz = await fetch(`http://127.0.0.1:${port}/healthz`);
     assert.equal(hz.status, 200);
+
+    // Also prove deterministically that the upgrade handler attaches a socket "error" listener
+    // synchronously BEFORE any await (so ECONNRESET mid-upgrade can never become uncaught).
+    const dir2 = makeTempDir();
+    const srv2 = await createRelayServer({
+      port: 0,
+      dataDir: dir2,
+      trustCfProxy: true,
+      workerEnv: { PUBLIC_ROOMS_ENABLED: "1", DIRECTORY_SECRET: DIR_SECRET, OWNER_SECRET },
+    });
+    try {
+      const { EventEmitter } = await import("node:events");
+      const fakeSock = new EventEmitter();
+      fakeSock.destroyed = false;
+      fakeSock.write = () => {};
+      fakeSock.destroy = () => { fakeSock.destroyed = true; };
+      const fakeReq = {
+        method: "GET",
+        url: `/api/rooms/${door}/ws`,
+        headers: {
+          upgrade: "websocket",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": key,
+          "cf-connecting-ip": "198.51.125.1",
+        },
+        socket: { remoteAddress: "127.0.0.1" },
+      };
+      srv2.server.emit("upgrade", fakeReq, fakeSock, Buffer.alloc(0));
+      assert.ok(fakeSock.listenerCount("error") >= 1, "T2: upgrade handler must attach socket error listener before await");
+      fakeSock.emit("error", Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }));
+    } finally {
+      await srv2.shutdown({ sendReconnect: false });
+      rmDir(dir2);
+    }
   } finally {
     if (exitedCode === null) {
       child.kill("SIGTERM");
@@ -497,7 +533,7 @@ await test("T5", "broken upgrades leave zero ghost sockets and non-v0.6.0 routes
       sock.on("error", () => resolve(data));
       setTimeout(() => { sock.destroy(); resolve(data); }, 500);
     });
-    assert.ok(rawResp.startsWith("HTTP/1.1 400"), `T5: malformed upgrade must return 400 before DO dispatch, got ${rawResp.slice(0, 40)}`);
+    assert.ok(rawResp.startsWith("HTTP/1.1 400") && rawResp.includes("bad_websocket_handshake"), `T5: malformed upgrade must return 400 bad_websocket_handshake before DO dispatch, got ${rawResp.slice(0, 80)}`);
 
     // 2. Normal HTTP request with Upgrade: websocket but NO Connection: Upgrade
     const badHttpStatus = await new Promise((resolve, reject) => {

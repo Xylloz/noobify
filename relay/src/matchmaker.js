@@ -466,11 +466,26 @@ export class Matchmaker {
 
         let aReceiptId;
         let bReceiptId;
+        const sharedSaltId = entry.saltId;
+        let finalPartnerHash = partner.ipHash;
         if (!this.cancelledInFlight.has(partner.queueToken)) {
           try {
+            // Round 6 item 2 fix: always hash both users under ONE shared salt so a salt
+            // rotation between two waiters never mixes hashes from different salts!
+            let partnerHashForShared = partner.saltId === sharedSaltId
+              ? partner.ipHash
+              : partner.hashesBySalt?.[sharedSaltId] || null;
+            if (!partnerHashForShared && sharedSaltId != null && sharedSaltId !== 0) {
+              const { salts } = await this._getLiveSalts(now);
+              const sharedSaltObj = salts.find((s) => s.salt_id === sharedSaltId);
+              if (sharedSaltObj) {
+                partnerHashForShared = await hmacSha256Hex(this.env.DIRECTORY_SECRET, `mb:${sharedSaltObj.salt}\0${partner.normIp}`);
+              }
+            }
+            if (partnerHashForShared) finalPartnerHash = partnerHashForShared;
             [aReceiptId, bReceiptId] = await Promise.all([
-              this._storeOpaqueReceipt(partner.ipHash, entry.ipHash, aPeerMatchId, partner.saltId, now),
-              this._storeOpaqueReceipt(entry.ipHash, partner.ipHash, bPeerMatchId, entry.saltId, now),
+              this._storeOpaqueReceipt(finalPartnerHash, entry.ipHash, aPeerMatchId, sharedSaltId, now),
+              this._storeOpaqueReceipt(entry.ipHash, finalPartnerHash, bPeerMatchId, sharedSaltId, now),
             ]);
           } catch {
             this.inFlight.delete(partner.queueToken);
@@ -506,21 +521,21 @@ export class Matchmaker {
         }
         this.cancelledInFlight.delete(entry.queueToken);
 
-        this.recentPairs.set(pairKey(partner.ipHash, entry.ipHash), now + REPAIR_COOLDOWN_MS);
+        this.recentPairs.set(pairKey(finalPartnerHash, entry.ipHash), now + REPAIR_COOLDOWN_MS);
         this.matchReceipts.set(partner.queueToken, {
           receiptId: aReceiptId,
           peerMatchId: aPeerMatchId,
-          myIpHash: partner.ipHash,
+          myIpHash: finalPartnerHash,
           peerIpHash: entry.ipHash,
-          saltId: partner.saltId,
+          saltId: sharedSaltId,
           at: now,
         });
         this.matchReceipts.set(entry.queueToken, {
           receiptId: bReceiptId,
           peerMatchId: bPeerMatchId,
           myIpHash: entry.ipHash,
-          peerIpHash: partner.ipHash,
-          saltId: entry.saltId,
+          peerIpHash: finalPartnerHash,
+          saltId: sharedSaltId,
           at: now,
         });
 

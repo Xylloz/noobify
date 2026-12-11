@@ -414,43 +414,22 @@ export class PublicRoom {
     const secret = this.env.DIRECTORY_SECRET || "";
     if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) return false;
 
-    const shared = getSharedChatState(this.env.DIRECTORY);
-    if (shared) {
-      if (shared.killed) {
-        if (!this.chatKilled) {
-          this.chatKilled = true;
-          this.chatKilledAt = shared.updatedAt || now;
-        }
-        this._chatStatusSynced = true;
-        return false;
-      }
-      if (this._chatStatusSynced) {
-        if (this.chatKilled) {
-          if (shared.updatedAt > this.chatKilledAt) {
-            this.chatKilled = false;
-            this.chatKilledAt = 0;
-            await this.saveMeta();
-          } else {
-            return false;
-          }
-        }
-        return true;
-      }
-    }
-
     try {
-      const sig = await signInternalAuth(secret, "chat-status", "global", "", now);
-      const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-      const res = await stub.fetch(new Request("https://directory/internal/chat-status", {
-        method: "GET",
-        headers: { "X-Noobify-Room-Auth": sig },
-      }));
-      if (!res.ok) return false;
-      const data = await res.json();
-      if (data.missing === true || data.chat_killed !== false) {
-        this._chatStatusSynced = true;
-        return false;
+      let data;
+      const shared = getSharedChatState(this.env.DIRECTORY);
+      if (shared && (shared.killed || this._chatStatusSynced)) {
+        data = { chat_killed: shared.killed, missing: false, updated_at: shared.updatedAt };
+      } else {
+        const sig = await signInternalAuth(secret, "chat-status", "global", "", now);
+        const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+        const res = await stub.fetch(new Request("https://directory/internal/chat-status", {
+          method: "GET",
+          headers: { "X-Noobify-Room-Auth": sig },
+        }));
+        if (!res.ok) return false;
+        data = await res.json();
       }
+      if (data.missing === true || data.chat_killed !== false) return false;
       if (this.chatKilled) {
         // Recover if relay-wide restore happened strictly after our local kill!
         if (typeof data.updated_at === "number" && data.updated_at > this.chatKilledAt) {
@@ -515,7 +494,11 @@ export class PublicRoom {
   authedSockets() {
     const set = this._ensureAuthedSet();
     const conns = this.state.getWebSockets("conn");
-    if (conns.length > set.size) {
+    if (conns.length !== set.size) {
+      const connSet = new Set(conns);
+      for (const ws of set) {
+        if (!connSet.has(ws) || ws.readyState !== 1) set.delete(ws);
+      }
       for (const ws of conns) {
         if (ws.readyState !== 1 || set.has(ws)) continue;
         const a = ws.deserializeAttachment() || {};
@@ -992,11 +975,37 @@ export class PublicRoom {
         if (this.tier === "radio" && TIERS.radio.overflow) {
           const copyMatch = /-overflow-(\d+)$/.exec(this.door || "");
           const nextCopy = copyMatch ? Number(copyMatch[1]) + 1 : 1;
-          return jsonResponse({
-            overflow: true,
-            redirect_door: overflowDoor(this.door || "radio", nextCopy),
-            cap: this.cap,
-          }, 200);
+          if (nextCopy <= 10) {
+            const nextDoor = overflowDoor(this.door || "radio", nextCopy);
+            // Lazily configure the overflow room so the client can join it immediately.
+            if (this.env?.PUBLIC_ROOMS && typeof secret === "string" && secret.length >= MIN_SECRET_LEN) {
+              try {
+                const ovPayload = {
+                  door: nextDoor,
+                  tier: "radio",
+                  cap: this.cap,
+                  title: this.title,
+                  tag: this.tag,
+                  listed: false,
+                  ...(Array.isArray(this.radioTracks) ? { radio_tracks: this.radioTracks, epoch_ms: this.radioEpochMs } : {}),
+                  ...(this.now ? { now: this.now } : {}),
+                };
+                const ovRaw = JSON.stringify(ovPayload);
+                const ovSig = await signInternalAuth(secret, "config", nextDoor, ovRaw, now);
+                const ovStub = this.env.PUBLIC_ROOMS.get(this.env.PUBLIC_ROOMS.idFromName(nextDoor));
+                await ovStub.fetch(new Request("https://public-room/internal/config", {
+                  method: "POST",
+                  headers: { "content-type": "application/json", "X-Noobify-Door": nextDoor, "X-Noobify-Room-Auth": ovSig },
+                  body: ovRaw,
+                }));
+              } catch {}
+            }
+            return jsonResponse({
+              overflow: true,
+              redirect_door: nextDoor,
+              cap: this.cap,
+            }, 200);
+          }
         }
         return jsonResponse({ error: "room_full", cap: this.cap }, 429);
       }
@@ -1602,8 +1611,10 @@ export class PublicRoom {
     await this.ensureLoaded();
     const isRadio = this.tier === "radio";
     this.ended = !isRadio;
-    // Blocker 7 fix: always clear emptyDeadline so a warm radio station never self-wipes on next join!
+    // Blocker 7 + Round 6 item 1 fix: always clear emptyDeadline AND emptySince so a
+    // warm radio station never thinks its 10-minute empty cap already elapsed on next join!
     this.emptyDeadline = null;
+    this.emptySince = null;
     this.chatHistory.length = 0;
     this.pendingReacts = Object.create(null);
     this.frameStrikes.clear();

@@ -241,9 +241,11 @@ await test("B1", "alarm rescheduled while its own handler is running still fires
     h.instance.alarm = async () => {
       runs++;
       if (runs === 1) {
-        // Re-arm alarm to "now" while handler is still executing!
-        await h.storage.setAlarm(Date.now());
-        await wait(60);
+        // Re-arm alarm to "now" while handler is still executing, and wait long enough
+        // for the 0ms timer to fire and bounce off `_running.has(k)` so ONLY the finally
+        // block can reschedule it!
+        await h.storage.setAlarm(Date.now() - 10);
+        await wait(120);
       }
     };
     await h.storage.setAlarm(Date.now() + 10);
@@ -330,6 +332,26 @@ await test("B3-B5", "crafted Host header cannot bypass A2 route filter and 404 r
       req.end();
     });
     assert.notEqual(res.status, 426, "B3: crafted Host header bypassed A2 filter to reach /room/");
+
+    // B3: invalid Host header must NOT crash URL parsing in buildWorkerRequest (must ignore Host header).
+    const resBadHost = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          path: "/api/rooms",
+          method: "GET",
+          headers: { Host: "evil.example:notaport", "CF-Connecting-IP": "198.51.220.3" },
+        },
+        (r) => {
+          r.resume();
+          r.on("end", () => resolve({ status: r.statusCode }));
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(resBadHost.status, 200, `B3: invalid Host header must be ignored via dummy host, got ${resBadHost.status}`);
 
     // B5: 404 route must include Connection: close
     const res404 = await new Promise((resolve, reject) => {

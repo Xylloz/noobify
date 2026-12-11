@@ -336,7 +336,9 @@ export class Directory {
       `SELECT salt_id, salt, expires_at FROM match_block_salts
        WHERE expires_at > ?
           OR salt_id IN (SELECT DISTINCT salt_id FROM match_blocks WHERE expires_at > ?)
+          OR salt_id IN (SELECT DISTINCT salt_id FROM match_receipts WHERE expires_at > ?)
        ORDER BY salt_id DESC`,
+      now,
       now,
       now,
     ).toArray();

@@ -482,7 +482,7 @@ body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-syste
 .brand svg{width:22px;height:22px;flex:none}
 .eyebrow{color:var(--accent2);font-weight:600;font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:8px 0 0}
 h1{font-size:28px;line-height:1.2;margin:4px 0 2px;overflow-wrap:anywhere}
-.sub{color:var(--dim);margin:0 0 14px}
+.sub{color:var(--dim);margin:0 0 14px;overflow-wrap:anywhere}
 h2{font-size:14px;color:var(--dim);margin:18px 0 8px;font-weight:700}
 .figs{display:flex;flex-wrap:wrap;gap:8px}.fig{flex:1 1 0;min-width:max-content;background:var(--hover);border-radius:12px;padding:10px 12px}
 .fig b{display:block;font-size:clamp(18px,5.4vw,24px);font-variant-numeric:tabular-nums;white-space:nowrap}.fig span{color:var(--dim);font-size:14px}

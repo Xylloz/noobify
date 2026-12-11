@@ -365,6 +365,29 @@ async function joinListener(env, door, name, ip) {
   const rjd = await rj.json();
   check(rj.status === 200 && rjd.door === "radio_chill_0001" && typeof rjd.ticket === "string", "Adv: POST /api/radio/<id>/join wires approved station to real PublicRoom");
 
+  // R46: per-IP pending WebSocket cap (36) returns too_many_pending_from_ip on 37th unauth socket.
+  {
+    const { env: envPend } = await makeFullEnv();
+    const cr = await worker.fetch(new Request("https://relay.example/api/rooms/create", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.80" },
+      body: JSON.stringify({ title: "Pending Cap", tag: "chill", name: "Host" }),
+    }), envPend);
+    const { door } = await cr.json();
+    const attackerIp = "203.0.113.88";
+    for (let i = 0; i < 36; i++) {
+      const r = await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/ws`, {
+        headers: { Upgrade: "websocket", ...ORIGIN, "CF-Connecting-IP": attackerIp },
+      }), envPend);
+      if (r.status !== 101) break;
+    }
+    const over = await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/ws`, {
+      headers: { Upgrade: "websocket", ...ORIGIN, "CF-Connecting-IP": attackerIp },
+    }), envPend);
+    const overBody = await over.json().catch(() => ({}));
+    check(over.status === 429 && overBody.error === "too_many_pending_from_ip", `R46: 37th unauth WS from same IP gets 429 too_many_pending_from_ip (got ${over.status} ${overBody.error})`);
+  }
+
   // Auto-advance queue at track end!
   const { env: envAdv, advanceRoom } = await makeFullEnv();
   const host = await createAndJoin(envAdv, "Auto Advance", "198.51.100.1");
