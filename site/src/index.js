@@ -22,4 +22,4 @@ export default {
 // Intentionally NOT forwarded on noobify.xyz: /api/stats and /api/stats/sync (owner-only
 // on the relay's workers.dev host), and /latest.json and /latest-experimental.json
 // (routed directly to the relay on downloads.noobify.xyz; see relay/wrangler.toml).
-const RELAY_PATHS = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/api/sync/*", "/api/feedback", "/l/*"];
+const RELAY_PATHS = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/api/sync/*", "/api/feedback", "/l/*", "/api/cards", "/api/cards/*", "/c/*", "/r/*"];
