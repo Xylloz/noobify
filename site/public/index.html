@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>noobify: all your music, one quiet player</title>
-<meta name="description" content="A free, open-source music player for Windows, native and written in Rust. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no tracking.">
+<meta name="description" content="A free, open-source music player, native and written in Rust: Windows first, with macOS (Apple Silicon, preview) and Linux builds. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no analytics.">
 <link rel="canonical" href="https://noobify.xyz/">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0b0d15">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:site_name" content="noobify">
 <meta property="og:url" content="https://noobify.xyz/">
 <meta property="og:title" content="noobify: all your music in one free player">
-<meta property="og:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. No account, no cloud, no tracking. Free.">
+<meta property="og:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
 <meta property="og:image" content="https://noobify.xyz/img/og.jpg">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
@@ -25,14 +25,15 @@
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="noobify: all your music in one free player">
-<meta name="twitter:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. No account, no cloud, no tracking. Free.">
+<meta name="twitter:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
 <meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
 <meta name="twitter:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
-<link rel="preload" as="image" type="image/avif" imagesrcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" imagesizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/noobify.css">
 <link rel="stylesheet" href="/css/clips.css">
 <link rel="stylesheet" href="/css/bench.css">
-<link rel="stylesheet" href="/v/d/d.css">
-<script src="/v/d/d.js"></script>
+<script src="/js/theme.js"></script>
+<script src="/js/noobify.js" defer></script>
 <script src="/js/clips.js" defer></script>
 <script src="/js/send.js" defer></script>
 <!-- For search engines and AI search: what noobify is, and the FAQ below word for word
@@ -44,9 +45,9 @@
     {
       "@type": "SoftwareApplication",
       "name": "Noobify",
-      "description": "A lightweight, open-source music player for Windows, native and written in Rust. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no tracking.",
+      "description": "A lightweight, open-source desktop music player, native and written in Rust: Windows first, with an unsigned macOS (Apple Silicon) preview and a Linux x86_64 build. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no analytics.",
       "softwareVersion": "0.5.5",
-      "operatingSystem": "Windows 10, Windows 11",
+      "operatingSystem": "Windows 10, Windows 11, macOS (Apple Silicon, preview), Linux (x86_64, glibc 2.39+)",
       "applicationCategory": "MultimediaApplication",
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
       "url": "https://noobify.xyz",
@@ -91,6 +92,16 @@
         },
         {
           "@type": "Question",
+          "name": "Does it run on a Mac or Linux?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Windows 10 or 11 (64-bit) is the main build, and the one that updates itself. Native builds for Apple Silicon Macs (an unsigned preview) and for Linux x86_64 (glibc 2.39 or later) are published beside it on GitHub. The Clear theme needs Windows 11." }
+        },
+        {
+          "@type": "Question",
+          "name": "Is there a phone app?",
+          "acceptedAnswer": { "@type": "Answer", "text": "Not yet. An iPhone app is in development, with no public build and no date yet. Until then noobify is for your computer." }
+        },
+        {
+          "@type": "Question",
           "name": "Is it open source?",
           "acceptedAnswer": { "@type": "Answer", "text": "Yes. noobify is written in Rust and licensed under the GNU GPL, version 3. The source is on GitHub." }
         }
@@ -108,59 +119,80 @@
     <symbol id="i-chev" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 5.5h18v10.5H3zM9 20h6M12 16v4"/></symbol>
     <symbol id="i-win" viewBox="0 0 24 24"><path fill="currentColor" d="M3 5.5 10.5 4.4v7.1H3zm0 13L10.5 19.6v-7.1H3zm8.4 1.2L21 21v-8.5h-9.6zm0-15.4v7.2H21V3z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3 4.5 6v5.5c0 4.6 3.1 8.2 7.5 9.5 4.4-1.3 7.5-4.9 7.5-9.5V6zM8.5 12l2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M3.5 7.5 12 3l8.5 4.5v9L12 21l-8.5-4.5zM3.5 7.5 12 12l8.5-4.5M12 12v9"/></symbol>
   </defs>
 </svg>
 
 <header class="bar" id="bar">
   <div class="wrap bar-in">
-    <a class="brand" href="#top" aria-label="noobify, back to the top"><img src="/favicon.svg" width="28" height="28" alt=""><span>noob<span class="ify">ify</span></span></a>
+    <a class="brand" href="#top" aria-label="noobify, back to the top"><svg class="logo" viewBox="0 0 100 100" width="28" height="28" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-bar" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-bar"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-bar)"/><rect width="100" height="100" rx="27" fill="url(#ll-bar)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-bar)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
     <nav class="bar-nav" aria-label="Sections">
       <a href="#features">Features</a>
       <a href="#memory">Memory</a>
-      <a href="#compare">Compare</a>
+      <a href="#platforms">Platforms</a>
       <a href="#themes">Themes</a>
-      <a href="#privacy">Privacy</a>
+      <a href="#verify">Is it safe?</a>
       <a href="#faq">FAQ</a>
     </nav>
+    <details class="theme-menu">
+      <summary aria-label="Theme for this page"><span class="sw sw-now" aria-hidden="true"></span><span data-theme-name>Midnight</span></summary>
+      <div class="theme-list" role="group" aria-label="Paint this page in a theme">
+          <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
+          <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span>Ember</span></button>
+          <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span>Sakura</span></button>
+          <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span>Moss</span></button>
+          <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span>Nord</span></button>
+          <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight."><span class="sw sw-skyline" aria-hidden="true"></span><span>Skyline</span></button>
+      </div>
+    </details>
     <a class="btn btn-sm dl" href="/download">Download</a>
   </div>
 </header>
 
 <main id="main">
 
-<!-- The cover: Skyline's city at night, the theme's own picture, with its windows lit. -->
-<section class="cover night" id="top" aria-labelledby="cover-h">
-  <div class="sky" aria-hidden="true">
-    <picture>
+<!-- The hero: the theme's ground, with the app's Stage visualiser standing in it (a
+     still without script; played by /js/noobify.js), and Skyline's city when it's worn. -->
+<section class="hero" id="top" aria-labelledby="hero-h">
+  <div class="ground" aria-hidden="true">
+    <picture class="city">
       <source type="image/avif" srcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" sizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
       <source type="image/webp" srcset="/img/vb-skyline-960.webp 960w, /img/vb-skyline-1440.webp 1440w, /img/vb-skyline-1920.webp 1920w" sizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
-      <img src="/img/vb-skyline-1440.jpg" width="1920" height="1080" alt="" fetchpriority="high">
+      <img src="/img/vb-skyline-1440.jpg" width="1920" height="1080" alt="" loading="lazy" decoding="async">
     </picture>
-    <span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span>
+    <canvas class="stage"></canvas>
+    <svg class="stage-still" viewBox="0 0 960 400" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
+<defs><linearGradient id="st-g" gradientUnits="userSpaceOnUse" x1="0" y1="352" x2="0" y2="16"><stop class="lo" offset="0" stop-opacity=".55"/><stop class="lo" offset=".45" stop-opacity=".85"/><stop class="hi" offset="1"/></linearGradient><linearGradient id="st-f" x1="0" y1="0" x2="0" y2="1"><stop class="lo" offset="0" stop-opacity=".35"/><stop class="lo" offset="1" stop-opacity="0"/></linearGradient><pattern id="st-r" width="8" height="14" patternUnits="userSpaceOnUse" y="2"><rect class="rule" width="8" height="4"/></pattern></defs>
+<g fill="url(#st-g)"><rect x="0" y="268.7" width="16.1" height="83.3"/><rect x="20.1" y="280.2" width="16.1" height="71.8"/><rect x="40.2" y="307" width="16.1" height="45"/><rect x="60.3" y="281.2" width="16.1" height="70.8"/><rect x="80.3" y="252.8" width="16.1" height="99.2"/><rect x="100.4" y="276.8" width="16.1" height="75.2"/><rect x="120.5" y="289" width="16.1" height="63"/><rect x="140.6" y="250.7" width="16.1" height="101.3"/><rect x="160.7" y="236.1" width="16.1" height="115.9"/><rect x="180.8" y="264.5" width="16.1" height="87.5"/><rect x="200.8" y="256.8" width="16.1" height="95.2"/><rect x="220.9" y="213.7" width="16.1" height="138.3"/><rect x="241" y="214.2" width="16.1" height="137.8"/><rect x="261.1" y="236.9" width="16.1" height="115.1"/><rect x="281.2" y="208.1" width="16.1" height="143.9"/><rect x="301.3" y="168.1" width="16.1" height="183.9"/><rect x="321.3" y="179.8" width="16.1" height="172.2"/><rect x="341.4" y="186.6" width="16.1" height="165.4"/><rect x="361.5" y="139.7" width="16.1" height="212.3"/><rect x="381.6" y="108.1" width="16.1" height="243.9"/><rect x="401.7" y="122.3" width="16.1" height="229.7"/><rect x="421.8" y="105.1" width="16.1" height="246.9"/><rect x="441.8" y="45.5" width="16.1" height="306.5"/><rect x="461.9" y="29.4" width="16.1" height="322.6"/><rect x="482" y="29.4" width="16.1" height="322.6"/><rect x="502.1" y="45.5" width="16.1" height="306.5"/><rect x="522.2" y="105.1" width="16.1" height="246.9"/><rect x="542.3" y="122.3" width="16.1" height="229.7"/><rect x="562.3" y="108.1" width="16.1" height="243.9"/><rect x="582.4" y="139.7" width="16.1" height="212.3"/><rect x="602.5" y="186.6" width="16.1" height="165.4"/><rect x="622.6" y="179.8" width="16.1" height="172.2"/><rect x="642.7" y="168.1" width="16.1" height="183.9"/><rect x="662.8" y="208.1" width="16.1" height="143.9"/><rect x="682.8" y="236.9" width="16.1" height="115.1"/><rect x="702.9" y="214.2" width="16.1" height="137.8"/><rect x="723" y="213.7" width="16.1" height="138.3"/><rect x="743.1" y="256.8" width="16.1" height="95.2"/><rect x="763.2" y="264.5" width="16.1" height="87.5"/><rect x="783.3" y="236.1" width="16.1" height="115.9"/><rect x="803.3" y="250.7" width="16.1" height="101.3"/><rect x="823.4" y="289" width="16.1" height="63"/><rect x="843.5" y="276.8" width="16.1" height="75.2"/><rect x="863.6" y="252.8" width="16.1" height="99.2"/><rect x="883.7" y="281.2" width="16.1" height="70.8"/><rect x="903.8" y="307" width="16.1" height="45"/><rect x="923.8" y="280.2" width="16.1" height="71.8"/><rect x="943.9" y="268.7" width="16.1" height="83.3"/></g><rect class="rules" width="960" height="352" fill="url(#st-r)"/><g fill="url(#st-g)" opacity=".9"><rect x="0" y="254.7" width="16.1" height="3"/><rect x="20.1" y="266.2" width="16.1" height="3"/><rect x="40.2" y="293" width="16.1" height="3"/><rect x="60.3" y="267.2" width="16.1" height="3"/><rect x="80.3" y="238.8" width="16.1" height="3"/><rect x="100.4" y="262.8" width="16.1" height="3"/><rect x="120.5" y="275" width="16.1" height="3"/><rect x="140.6" y="236.7" width="16.1" height="3"/><rect x="160.7" y="222.1" width="16.1" height="3"/><rect x="180.8" y="250.5" width="16.1" height="3"/><rect x="200.8" y="242.8" width="16.1" height="3"/><rect x="220.9" y="199.7" width="16.1" height="3"/><rect x="241" y="200.2" width="16.1" height="3"/><rect x="261.1" y="222.9" width="16.1" height="3"/><rect x="281.2" y="194.1" width="16.1" height="3"/><rect x="301.3" y="154.1" width="16.1" height="3"/><rect x="321.3" y="165.8" width="16.1" height="3"/><rect x="341.4" y="172.6" width="16.1" height="3"/><rect x="361.5" y="125.7" width="16.1" height="3"/><rect x="381.6" y="94.1" width="16.1" height="3"/><rect x="401.7" y="108.3" width="16.1" height="3"/><rect x="421.8" y="91.1" width="16.1" height="3"/><rect x="441.8" y="31.5" width="16.1" height="3"/><rect x="461.9" y="16" width="16.1" height="3"/><rect x="482" y="16" width="16.1" height="3"/><rect x="502.1" y="31.5" width="16.1" height="3"/><rect x="522.2" y="91.1" width="16.1" height="3"/><rect x="542.3" y="108.3" width="16.1" height="3"/><rect x="562.3" y="94.1" width="16.1" height="3"/><rect x="582.4" y="125.7" width="16.1" height="3"/><rect x="602.5" y="172.6" width="16.1" height="3"/><rect x="622.6" y="165.8" width="16.1" height="3"/><rect x="642.7" y="154.1" width="16.1" height="3"/><rect x="662.8" y="194.1" width="16.1" height="3"/><rect x="682.8" y="222.9" width="16.1" height="3"/><rect x="702.9" y="200.2" width="16.1" height="3"/><rect x="723" y="199.7" width="16.1" height="3"/><rect x="743.1" y="242.8" width="16.1" height="3"/><rect x="763.2" y="250.5" width="16.1" height="3"/><rect x="783.3" y="222.1" width="16.1" height="3"/><rect x="803.3" y="236.7" width="16.1" height="3"/><rect x="823.4" y="275" width="16.1" height="3"/><rect x="843.5" y="262.8" width="16.1" height="3"/><rect x="863.6" y="238.8" width="16.1" height="3"/><rect x="883.7" y="267.2" width="16.1" height="3"/><rect x="903.8" y="293" width="16.1" height="3"/><rect x="923.8" y="266.2" width="16.1" height="3"/><rect x="943.9" y="254.7" width="16.1" height="3"/></g><g fill="url(#st-f)"><rect x="0" y="354" width="16.1" height="13.3"/><rect x="20.1" y="354" width="16.1" height="11.5"/><rect x="40.2" y="354" width="16.1" height="7.2"/><rect x="60.3" y="354" width="16.1" height="11.3"/><rect x="80.3" y="354" width="16.1" height="15.9"/><rect x="100.4" y="354" width="16.1" height="12"/><rect x="120.5" y="354" width="16.1" height="10.1"/><rect x="140.6" y="354" width="16.1" height="16.2"/><rect x="160.7" y="354" width="16.1" height="18.6"/><rect x="180.8" y="354" width="16.1" height="14"/><rect x="200.8" y="354" width="16.1" height="15.2"/><rect x="220.9" y="354" width="16.1" height="22.1"/><rect x="241" y="354" width="16.1" height="22"/><rect x="261.1" y="354" width="16.1" height="18.4"/><rect x="281.2" y="354" width="16.1" height="23"/><rect x="301.3" y="354" width="16.1" height="29.4"/><rect x="321.3" y="354" width="16.1" height="27.6"/><rect x="341.4" y="354" width="16.1" height="26.5"/><rect x="361.5" y="354" width="16.1" height="34"/><rect x="381.6" y="354" width="16.1" height="39"/><rect x="401.7" y="354" width="16.1" height="36.8"/><rect x="421.8" y="354" width="16.1" height="39.5"/><rect x="441.8" y="354" width="16.1" height="46"/><rect x="461.9" y="354" width="16.1" height="46"/><rect x="482" y="354" width="16.1" height="46"/><rect x="502.1" y="354" width="16.1" height="46"/><rect x="522.2" y="354" width="16.1" height="39.5"/><rect x="542.3" y="354" width="16.1" height="36.8"/><rect x="562.3" y="354" width="16.1" height="39"/><rect x="582.4" y="354" width="16.1" height="34"/><rect x="602.5" y="354" width="16.1" height="26.5"/><rect x="622.6" y="354" width="16.1" height="27.6"/><rect x="642.7" y="354" width="16.1" height="29.4"/><rect x="662.8" y="354" width="16.1" height="23"/><rect x="682.8" y="354" width="16.1" height="18.4"/><rect x="702.9" y="354" width="16.1" height="22"/><rect x="723" y="354" width="16.1" height="22.1"/><rect x="743.1" y="354" width="16.1" height="15.2"/><rect x="763.2" y="354" width="16.1" height="14"/><rect x="783.3" y="354" width="16.1" height="18.6"/><rect x="803.3" y="354" width="16.1" height="16.2"/><rect x="823.4" y="354" width="16.1" height="10.1"/><rect x="843.5" y="354" width="16.1" height="12"/><rect x="863.6" y="354" width="16.1" height="15.9"/><rect x="883.7" y="354" width="16.1" height="11.3"/><rect x="903.8" y="354" width="16.1" height="7.2"/><rect x="923.8" y="354" width="16.1" height="11.5"/><rect x="943.9" y="354" width="16.1" height="13.3"/></g>
+</svg>
   </div>
-  <div class="cover-shade" aria-hidden="true"></div>
-  <div class="wrap cover-copy">
-    <p class="kicker">A free music player for Windows</p>
-    <h1 id="cover-h">All your music. One fast, native player.</h1>
-    <p class="lede">Play your own files alongside Spotify, YouTube, and SoundCloud in one library. Synced lyrics, official music videos, and free Discord listening parties — all in a fast native Windows app with no ads, no account, and no tracking.</p>
+  <div class="hero-shade" aria-hidden="true"></div>
+  <div class="wrap hero-copy">
+    <p class="kicker"><i aria-hidden="true"></i><span><b>noobify 0.5.5</b> · free &amp; open source desktop music player</span></p>
+    <h1 id="hero-h">All your music. One fast, <em>native</em> player.</h1>
+    <p class="lede">Play your own files alongside Spotify, YouTube and SoundCloud in one library on your disk. Synced lyrics, official music videos and free Discord listening parties, in a native app with no ads and no account.</p>
     <div class="cta">
       <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
       <a class="btn btn-lg dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
-      <a class="btn btn-quiet" href="/releases">What's new</a>
+      <a class="btn btn-lg btn-quiet" href="#platforms">macOS &amp; Linux</a>
     </div>
     <p class="sent" role="status"></p>
-    <ul class="cover-notes" aria-label="In short">
-      <li>Free, no ads</li>
-      <li>No account, ever</li>
-      <li>Plays offline</li>
-      <li>~51 MB RAM · ~14 ms pages</li>
-      <li>Open source, GPL-3.0</li>
+    <ul class="strip" aria-label="Before you download">
+      <li><a href="https://github.com/Xylloz/noobify"><svg aria-hidden="true" width="16" height="16"><use href="#i-code"/></svg>Source on GitHub · GPL-3.0</a></li>
+      <li><a href="#verify"><svg aria-hidden="true" width="16" height="16"><use href="#i-check"/></svg>Why Windows warns, and how to check</a></li>
+      <li>No account</li>
+      <li>No ads</li>
+      <li>~51 MB RAM idle</li>
     </ul>
+    <p class="plat"><b>Windows 10 &amp; 11</b> · macOS Apple Silicon <span>(preview)</span> · Linux x86_64 · iPhone app in development</p>
   </div>
-  <p class="cover-credit">Cover: Skyline's city, by <a href="https://catzz.work">catzz.work</a></p>
+  <p class="ground-credit">Skyline's city is by <a href="https://catzz.work">catzz.work</a></p>
 </section>
 
-<!-- The app itself, pulled up over the cover's edge like a cover photo. -->
+<!-- The app itself, pulled up over the hero's floor. -->
 <section class="plate" aria-label="noobify playing a song">
   <div class="wrap">
     <figure class="plate-fig">
@@ -194,12 +226,12 @@
     <div class="chart">
       <h3 class="chart-h" id="memory-chart-h">Task Manager, private working set</h3>
       <ul class="bench-rows" aria-labelledby="memory-chart-h">
-          <li class="bench-row"><span class="row-l"><b>noobify — idle</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes" style="--w:7.7%"></span></span><span class="row-v">51 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>noobify — 5 hours running</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes" style="--w:11.5%"></span></span><span class="row-v">75 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>Chrome — blank tab</b><span class="badge">14 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-dim" style="--w:22.9%"></span></span><span class="row-v">150 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>noobify — active 1080p music video</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-acc" style="--w:45.7%"></span></span><span class="row-v">~280–300 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>Chrome — paused YouTube watch page</b><span class="badge">13 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:83.0%"></span></span><span class="row-v">544 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:100%"></span></span><span class="row-v">656 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>noobify — idle</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes w-idle"></span></span><span class="row-v">51 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>noobify — 5 hours running</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes w-5h"></span></span><span class="row-v">75 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>Chrome — blank tab</b><span class="badge">14 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-dim w-chrome"></span></span><span class="row-v">150 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>noobify — active 1080p music video</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-acc w-video"></span></span><span class="row-v">~280–300 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>Chrome — paused YouTube watch page</b><span class="badge">13 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no w-yt"></span></span><span class="row-v">544 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no w-spotify"></span></span><span class="row-v">656 MB</span></li>
       </ul>
       <div class="axis" aria-hidden="true"><span></span><span><span>0</span><span>328 MB (half of Spotify idle)</span><span>656 MB</span></span><span></span></div>
       <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. After five 1080p music videos in a row, noobify settles back to about 61 MB.</p>
@@ -225,10 +257,6 @@
           </div>
           <div class="clip clip-library" data-clip="library">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/library-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/library-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/library-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/library-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/library-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/library-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/library-dark.avif?v=8">
@@ -245,10 +273,6 @@
           </div>
           <div class="clip clip-lyrics" data-clip="lyrics">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/lyrics-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/lyrics-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/lyrics-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/lyrics-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/lyrics-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/lyrics-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/lyrics-dark.avif?v=8">
@@ -268,10 +292,6 @@
           </div>
           <div class="clip clip-party" data-clip="party">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/party-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/party-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/party-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/party-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/party-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/party-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/party-dark.avif?v=8">
@@ -291,10 +311,6 @@
           </div>
           <div class="clip clip-dig" data-clip="dig">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/dig-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/dig-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/dig-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/dig-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/dig-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/dig-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/dig-dark.avif?v=8">
@@ -311,10 +327,6 @@
           </div>
           <div class="clip clip-search" data-clip="search">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/search-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/search-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/search-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/search-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/search-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/search-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/search-dark.avif?v=8">
@@ -334,10 +346,6 @@
           </div>
           <div class="clip clip-viz" data-clip="viz">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/viz-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/viz-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/viz-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/viz-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/viz-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/viz-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/viz-dark.avif?v=8">
@@ -371,10 +379,6 @@
           </div>
           <div class="clip clip-radio" data-clip="radio">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/radio-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/radio-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/radio-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/radio-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/radio-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/radio-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/radio-dark.avif?v=8">
@@ -396,10 +400,6 @@
           </div>
           <div class="clip clip-speed" data-clip="speed">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/speed-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/speed-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/speed-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/speed-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/speed-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/speed-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/speed-dark.avif?v=8">
@@ -416,10 +416,6 @@
           </div>
           <div class="clip clip-speed-net" data-clip="speed-net">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/speed-net-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/speed-net-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/speed-net-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/speed-net-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/speed-net-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/speed-net-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/speed-net-dark.avif?v=8">
@@ -444,10 +440,6 @@
           </div>
           <div class="clip clip-video" data-clip="video">
             <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/video-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/video-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/video-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/video-light.webp?v=8">
               <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/video-dark-m.avif?v=8">
               <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/video-dark-m.webp?v=8">
               <source type="image/avif" srcset="/img/clips/video-dark.avif?v=8">
@@ -644,11 +636,64 @@
   <blockquote class="pull reveal"><p>A library in someone else's cloud can change overnight. One on your disk can't.</p></blockquote>
 </div>
 
+<section class="sec" id="platforms" aria-labelledby="platforms-h">
+  <div class="wrap">
+    <header class="sec-head reveal">
+      <h2 id="platforms-h">Where it runs, and what's coming</h2>
+      <p>noobify is a desktop app today, Windows first. Here is exactly what is out, what is a preview, and what is still being built.</p>
+    </header>
+    <div class="trio">
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="state state-now">Out now</p>
+          <h3>noobify for your computer</h3>
+          <p>Free and open source under the GPL-3.0. One native program, with no browser engine inside.</p>
+        </div>
+        <dl class="rows">
+          <div class="os"><dt>Windows 10 &amp; 11 <small>64-bit · the main build</small></dt><dd>An installer that needs no admin rights and keeps noobify up to date, each update checked before it's installed. A portable zip too, on <a href="/releases">Releases</a>.</dd></div>
+          <div class="os"><dt>macOS <small>Apple Silicon · unsigned preview</small></dt><dd>A zip on GitHub. It isn't notarized by Apple yet, so macOS stops it the first time: open System Settings, Privacy &amp; Security, and click Open Anyway.</dd></div>
+          <div class="os"><dt>Linux <small>x86_64 · glibc 2.39+</small></dt><dd>A .tar.gz on GitHub, for Ubuntu 24.04, Debian 13, Fedora 40 or anything newer.</dd></div>
+        </dl>
+        <div class="plat-foot">
+          <a class="btn dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
+          <a class="btn btn-quiet" href="https://github.com/Xylloz/noobify-releases/releases/latest"><svg aria-hidden="true" width="18" height="18"><use href="#i-box"/></svg>macOS &amp; Linux files</a>
+        </div>
+      </article>
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="state state-dev">In development</p>
+          <h3>An iPhone app</h3>
+          <p>Being built now. There is no public build or beta yet, and no date to promise.</p>
+        </div>
+        <dl class="rows">
+          <div><dt>Your library, from your PC</dt><dd>Your playlists and liked songs will come over from noobify on your computer.</dd></div>
+          <div><dt>Sealed on the way</dt><dd>The sync is built end-to-end encrypted: our relay only ever holds a sealed copy it can't read, forgotten 30 days after the last change.</dd></div>
+          <div><dt>Still no account</dt><dd>The phone pairs with your PC by scanning a QR code, not by signing up.</dd></div>
+        </dl>
+      </article>
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="state state-soon">Coming</p>
+          <h3>noobify on the web</h3>
+          <p>Music with other people, in a browser. None of this is live yet.</p>
+        </div>
+        <ul class="rows soon">
+          <li><b>Two strangers, one aux</b><span>Paired with someone new, taking turns on the songs.</span><em>Coming</em></li>
+          <li><b>Public listening parties</b><span>Rooms anyone can drop into and listen along.</span><em>Coming</em></li>
+          <li><b>House radios</b><span>Hand-picked stations that keep playing.</span><em>Coming</em></li>
+          <li><b>Share and recap cards</b><span>A song, a party or your month, as a card to send.</span><em>Coming</em></li>
+        </ul>
+        <p class="fine">Listening parties with friends already work in the desktop app, with a link and over Discord.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
 <section class="sec sec-alt" id="compare" aria-labelledby="compare-h">
   <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="compare-h">How it compares</h2>
-      <p>How noobify stacks up against Spotify, YouTube Music, and local players on Windows.</p>
+      <p>How noobify stacks up against Spotify, YouTube Music, and local players, on Windows.</p>
     </header>
     <div class="cmp reveal">
       <fieldset class="vs">
@@ -665,7 +710,7 @@
         <thead>
           <tr>
             <td></td>
-            <th scope="col" class="us"><span class="us-name"><img src="/favicon.svg" width="20" height="20" alt="">noobify</span><span class="th-sub">Free, for Windows</span></th>
+            <th scope="col" class="us"><span class="us-name"><img src="/favicon.svg" width="20" height="20" alt="">noobify</span><span class="th-sub">Free, desktop</span></th>
             <th scope="col" data-col="spotify">Spotify<span class="th-sub">Desktop app</span></th>
             <th scope="col" data-col="ytm">YouTube Music<span class="th-sub">Web / desktop</span></th>
             <th scope="col" data-col="local">Local player<span class="th-sub">Any plain one</span></th>
@@ -741,11 +786,11 @@
             <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually none</span></td>
           </tr>
           <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no tracking. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no analytics. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
           </tr>
           <tr>
             <th scope="row">Phone apps</th>
-            <td class="us"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, desktop only</span></td>
+            <td class="us"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>iPhone app in development</span><small>Not out yet, and no date. noobify is a desktop app today.</small></td>
             <td data-col="spotify"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
@@ -763,27 +808,47 @@
 <section class="sec" id="themes" aria-labelledby="themes-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <h2 id="themes-h">Eleven themes, plus your own colors</h2>
-      <p>Eleven built-in themes — including Desktop (tinted from your wallpaper, Wallpaper Engine included), Clear (frosted glass on Windows 11), and four mood palettes (Dusk, Sakura, Moss, Nord) — plus Theme colors in Settings to customize any accent or slot. Ctrl+T steps through them.</p>
+      <h2 id="themes-h">Eleven themes in the app. Seven paint this page.</h2>
+      <p>The app has eleven built-in themes, including Desktop (tinted from your wallpaper, Wallpaper Engine included) and Clear (frosted glass on Windows 11), plus Theme colors in Settings for any accent you like. Ctrl+T steps through them. Pick one of these seven and this whole site wears it, in the app's own colours.</p>
     </header>
-    <div class="themes reveal" data-themes>
-      <div class="swatches" role="group" aria-label="Pick a theme to preview">
-        <button type="button" aria-pressed="true" data-shot="theme-skyline" class="sw-skyline" data-cap="Skyline: a city at dusk behind the window, with amber highlights. City by catzz.work."><i aria-hidden="true"></i><span class="sw-n">Skyline</span><span class="sw-d">City at dusk, amber</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-desktop" class="sw-desktop" data-cap="Desktop, tinted from a blurred wallpaper behind it."><i aria-hidden="true"></i><span class="sw-n">Desktop</span><span class="sw-d">Tinted from your wallpaper</span></button>
-        <button type="button" aria-pressed="false" data-shot="hero-clear" class="sw-clear" data-cap="Clear: frosted glass over whatever is behind the window. Needs Windows 11."><i aria-hidden="true"></i><span class="sw-n">Clear</span><span class="sw-d">Frosted glass, Windows 11</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-midnight" class="sw-midnight" data-cap="Midnight: pure black with deep blue."><i aria-hidden="true"></i><span class="sw-n">Midnight</span><span class="sw-d">Pure black, deep blue</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-ember" class="sw-ember" data-cap="Ember: charcoal warmed by firelight."><i aria-hidden="true"></i><span class="sw-n">Ember</span><span class="sw-d">Charcoal and firelight</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-dark" class="sw-dark" data-cap="Dark: near black with green highlights."><i aria-hidden="true"></i><span class="sw-n">Dark</span><span class="sw-d">Near black, green</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-light" class="sw-light" data-cap="Light: warm paper white with red highlights."><i aria-hidden="true"></i><span class="sw-n">Light</span><span class="sw-d">Warm paper, red</span></button>
+    <div class="themes reveal">
+      <div class="swatches" role="group" aria-label="Paint this page in a theme">
+        <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span class="sw-n">Midnight</span><span class="sw-d">Pure black, deep blue</span></button>
+        <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span class="sw-n">Dusk</span><span class="sw-d">Indigo slate, terracotta</span></button>
+        <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span class="sw-n">Ember</span><span class="sw-d">Charcoal and firelight</span></button>
+        <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span class="sw-n">Sakura</span><span class="sw-d">Plum, blossom pink</span></button>
+        <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span class="sw-n">Moss</span><span class="sw-d">Forest floor, jade</span></button>
+        <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span class="sw-n">Nord</span><span class="sw-d">Arctic slate, frost</span></button>
+        <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight. City by catzz.work."><span class="sw sw-skyline" aria-hidden="true"></span><span class="sw-n">Skyline</span><span class="sw-d">City at night, lamplight</span></button>
       </div>
-      <figure class="theme-frame">
-        <picture>
+      <p class="no-js-note">With JavaScript on, the seven themes here repaint the page. Without it, it stays in Midnight.</p>
+      <div class="theme-side">
+        <dl class="readout" aria-label="The colours of the theme this page wears, from the app">
+          <div><i class="rc-bg" aria-hidden="true"></i><span><dt>ground</dt><dd data-token="bg">#000000</dd></span></div>
+          <div><i class="rc-text" aria-hidden="true"></i><span><dt>text</dt><dd data-token="text">#dddee2</dd></span></div>
+          <div><i class="rc-dim" aria-hidden="true"></i><span><dt>dim</dt><dd data-token="dim">#80838c</dd></span></div>
+          <div><i class="rc-accent" aria-hidden="true"></i><span><dt>accent</dt><dd data-token="accent">#606ef5</dd></span></div>
+          <div><i class="rc-accent-2" aria-hidden="true"></i><span><dt>accent 2</dt><dd data-token="accent-2">#7aa2ff</dd></span></div>
+        </dl>
+        <figure class="theme-frame" data-theme-shot>
+        <picture data-shot="midnight">
+          <source type="image/avif" srcset="/img/theme-midnight-640.avif 640w, /img/theme-midnight-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
+          <source type="image/webp" srcset="/img/theme-midnight-640.webp 640w, /img/theme-midnight-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
+          <img src="/img/theme-midnight-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Midnight theme.">
+        </picture>
+        <picture data-shot="ember" hidden>
+          <source type="image/avif" srcset="/img/theme-ember-640.avif 640w, /img/theme-ember-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
+          <source type="image/webp" srcset="/img/theme-ember-640.webp 640w, /img/theme-ember-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
+          <img src="/img/theme-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Ember theme.">
+        </picture>
+        <picture data-shot="skyline" hidden>
           <source type="image/avif" srcset="/img/theme-skyline-640.avif 640w, /img/theme-skyline-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
           <source type="image/webp" srcset="/img/theme-skyline-640.webp 640w, /img/theme-skyline-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
           <img src="/img/theme-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Skyline theme.">
         </picture>
-        <figcaption aria-live="polite">Skyline: a city at dusk behind the window, with amber highlights. City by catzz.work.</figcaption>
-      </figure>
+          <figcaption aria-live="polite"><span data-theme-about>Midnight: Pure black, deep blue.</span> The app, in it.</figcaption>
+        </figure>
+      </div>
     </div>
   </div>
 </section>
@@ -792,7 +857,7 @@
   <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="privacy-h">Nothing about you is kept</h2>
-      <p>Everything noobify knows stays on your PC. The one thing we run is a small relay for listening parties.</p>
+      <p>Everything noobify knows stays on your PC. The one thing we run is a small relay: for listening parties and shared links, and to count downloads and update checks as plain numbers.</p>
     </header>
     <div class="trio">
       <article class="tile p-tile reveal">
@@ -825,6 +890,7 @@
         <dl class="rows">
           <div><dt>Songs, lyrics and covers</dt><dd>Fetched directly from YouTube, Spotify, SoundCloud and the other services it uses. Nothing passes through us.</dd></div>
           <div><dt>Listening parties</dt><dd>The relay passes the song and who's in the party. The room is wiped when it ends, and no addresses are kept.</dd></div>
+          <div><dt>Counted, as numbers</dt><dd>Update checks are counted once a day per address by version, through a salted hash deleted at the day's end, and downloads as a total.</dd></div>
         </dl>
         <p class="p-foot"><a class="link" href="/privacy">Everything it talks to, and what the relay keeps</a></p>
       </article>
@@ -860,11 +926,15 @@
       <div class="tile faq-col reveal">
         <details>
           <summary>Is it safe to install?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>The installer comes straight from <a class="link" href="/download">noobify's own downloads</a>. Every update is checked before it's installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>.</p>
+          <p>The installer comes straight from <a class="link" href="/download">noobify's own downloads</a>, its source is public, and you can check the file you got against the SHA-256 each release publishes. Every update is checked before it's installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>. <a class="link" href="#verify">What the warning means, and how to check the file</a>.</p>
         </details>
         <details>
-          <summary>Is it Windows only?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Windows 10 or 11 (64-bit) is the primary release with automatic updates. Native builds for Apple Silicon Macs (unsigned preview) and Linux x86_64 are also published alongside Windows on GitHub. The Clear theme needs Windows 11.</p>
+          <summary>Does it run on a Mac or Linux?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Windows 10 or 11 (64-bit) is the main build, and the one that updates itself. Native builds for Apple Silicon Macs (an unsigned preview) and for Linux x86_64 (glibc 2.39 or later) are published beside it on <a class="link" href="https://github.com/Xylloz/noobify-releases/releases/latest">GitHub</a>. The Clear theme needs Windows 11.</p>
+        </details>
+        <details>
+          <summary>Is there a phone app?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Not yet. An iPhone app is in development, with no public build and no date yet. Until then noobify is for your computer.</p>
         </details>
         <details>
           <summary>What data do you keep?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -895,35 +965,61 @@
   </div>
 </section>
 
-<!-- Last call: back out on the balcony, in a window of its own. -->
+<!-- Get it, and before you run it: an honest word about Windows' warning, and how to
+     check the file yourself. -->
 <section class="get" id="download" aria-labelledby="get-h">
   <div class="wrap">
-    <div class="get-card night reveal">
-      <div class="get-sky" aria-hidden="true">
-        <picture>
-          <source type="image/avif" srcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" sizes="(min-width: 1240px) 1200px, 100vw">
-          <source type="image/webp" srcset="/img/vb-skyline-960.webp 960w, /img/vb-skyline-1440.webp 1440w, /img/vb-skyline-1920.webp 1920w" sizes="(min-width: 1240px) 1200px, 100vw">
-          <img src="/img/vb-skyline-1440.jpg" width="1920" height="1080" alt="" loading="lazy" decoding="async">
-        </picture>
-      </div>
-      <div class="get-main">
-        <img class="get-logo" src="/favicon.svg" width="56" height="56" alt="">
+    <div class="get-grid">
+      <div class="get-card reveal">
+        <svg class="logo get-logo" viewBox="0 0 100 100" width="48" height="48" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-get" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-get" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-get"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-get)"/><rect width="100" height="100" rx="27" fill="url(#ll-get)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-get)"/><path d="M32 32.5V70M68 50v20"/></g></svg>
         <h2 id="get-h">Get noobify</h2>
-        <p>Free for Windows. Open the installer, press play, and it keeps itself up to date from then on.</p>
+        <p>Free, for Windows first. Open the installer, press play, and it keeps itself up to date from then on.</p>
         <div class="cta">
           <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
           <a class="btn btn-lg dl" href="/download"><svg width="18" height="18" aria-hidden="true"><use href="#i-win"/></svg>Download for Windows</a>
           <a class="btn btn-quiet btn-lg" href="/releases">What's new</a>
         </div>
         <p class="sent" role="status"></p>
+        <dl class="get-spec">
+          <div><dt>Windows</dt><dd>10 or 11, 64-bit · no admin rights</dd></div>
+          <div><dt>Updates</dt><dd>By itself, each one checked first</dd></div>
+          <div><dt>macOS · Linux</dt><dd><a href="https://github.com/Xylloz/noobify-releases/releases/latest">Apple Silicon preview · x86_64</a></dd></div>
+          <div><dt>Source</dt><dd><a href="https://github.com/Xylloz/noobify">GitHub · GPL-3.0</a></dd></div>
+        </dl>
       </div>
-      <dl class="get-spec">
-        <div><dt>Runs on</dt><dd>Windows 10 or 11, 64-bit · plus macOS arm64 (preview) &amp; Linux x86_64 builds</dd></div>
-        <div><dt>Costs</dt><dd>Nothing: no ads, no account</dd></div>
-        <div><dt>Installs</dt><dd>Without admin rights</dd></div>
-        <div><dt>Updates</dt><dd>By itself, each one checked first</dd></div>
-        <div class="get-warn"><dt>If Windows warns you</dt><dd>noobify isn't code signed yet. Click <b>More info</b>, then <b>Run anyway</b>.</dd></div>
-      </dl>
+      <details class="verify reveal" id="verify" open>
+        <summary>Why Windows says "Run anyway", and how to check it yourself<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+        <div class="verify-body">
+          <p>Windows shows <b>"Windows protected your PC"</b> for programs that aren't signed with a code-signing certificate and that it hasn't seen downloaded many times. noobify is a small, free, open-source project without a certificate yet, so Windows can't tell who made it. That is all the warning says: it doesn't mean anything was found in the file. Click <b>More info</b>, then <b>Run anyway</b>.</p>
+          <p>You don't have to take our word for it. Three things you can check:</p>
+          <ol class="steps">
+            <li>
+              <h3>Read the source</h3>
+              <p>All of noobify is public on <a href="https://github.com/Xylloz/noobify">GitHub</a> under the GPL-3.0, including <a href="https://github.com/Xylloz/noobify/blob/main/.github/workflows/release.yml">the workflow that builds and publishes each release</a>.</p>
+            </li>
+            <li>
+              <h3>Check the file's SHA-256</h3>
+              <p>Every installer's SHA-256 is on <a href="/releases">noobify.xyz/releases</a>, and GitHub shows one beside every file of <a href="https://github.com/Xylloz/noobify-releases/releases/latest">each release</a>. Work out your file's and compare the two:</p>
+              <code class="cmd"><span class="c"># Windows, in PowerShell</span>
+Get-FileHash .\Noobify-&lt;version&gt;-setup.exe
+<span class="c"># macOS</span>
+shasum -a 256 Noobify-&lt;version&gt;-macos-arm64.zip
+<span class="c"># Linux</span>
+sha256sum noobify-&lt;version&gt;-linux-x86_64.tar.gz</code>
+            </li>
+            <li>
+              <h3>Ask VirusTotal</h3>
+              <p>On <a href="/releases">noobify.xyz/releases</a> each installer's SHA-256 links to VirusTotal's page for that file. If VirusTotal hasn't seen it yet, it says so, and you can upload the file there yourself. A few engines can flag a new program just for being unsigned, so read the whole report, not one line of it.</p>
+            </li>
+          </ol>
+        </div>
+      </details>
+    </div>
+    <div class="worries">
+      <article class="worry reveal"><h3>No account</h3><p>There is no noobify account, and there never will be. Signing in to Spotify is optional, and noobify only reads it.</p></article>
+      <article class="worry reveal"><h3>No ads, no analytics</h3><p>Nothing reports what you play, in the app or on this site. The relay counts downloads and daily update checks as numbers; <a href="/privacy">the privacy page</a> says exactly how.</p></article>
+      <article class="worry reveal"><h3>Your library, on your disk</h3><p>Playlists, likes, stats and settings are plain files on your PC. The phone sync being built for the iPhone app is end-to-end encrypted.</p></article>
+      <article class="worry reveal"><h3>Free, and open</h3><p>No paid tier and no ads. The code is GPL-3.0, so it stays open: anyone can read it, build it and keep it going.</p></article>
     </div>
   </div>
 </section>
@@ -933,8 +1029,8 @@
 <footer class="foot">
   <div class="wrap foot-in">
     <div class="foot-brand">
-      <a class="brand" href="#top"><img src="/favicon.svg" width="24" height="24" alt=""><span>noob<span class="ify">ify</span></span></a>
-      <p>A free, open-source, local-first music player for Windows.</p>
+      <a class="brand" href="#top"><svg class="logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+      <p>A free, open-source, local-first music player. Windows first; macOS and Linux builds too.</p>
     </div>
     <nav class="foot-nav" aria-label="More">
       <div>
@@ -942,12 +1038,14 @@
         <ul>
           <li><a href="/download">Download</a></li>
           <li><a href="/releases">Releases</a></li>
+          <li><a href="https://github.com/Xylloz/noobify-releases/releases/latest">macOS &amp; Linux files</a></li>
           <li><a href="https://github.com/Xylloz/noobify">Source code</a></li>
         </ul>
       </div>
       <div>
         <p class="tag">Help</p>
         <ul>
+          <li><a href="#verify">Is it safe?</a></li>
           <li><a href="https://github.com/Xylloz/noobify/issues">Report a problem</a></li>
           <li><a href="/privacy">Privacy</a></li>
         </ul>

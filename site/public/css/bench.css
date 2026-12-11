@@ -1,4 +1,4 @@
-/* Memory & speed benchmark section. Tokens come from /v/d/d.css; nothing here is hard-coded colour. */
+/* Memory & speed benchmark section. Tokens come from /css/tokens.css; nothing here is hard-coded colour. */
 .bench .bench-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
 .bench .kpi, .bench .chart { background: var(--tile); border: 1px solid var(--border); border-radius: var(--r-tile); }
 .bench .kpi { padding: var(--pad); min-width: 0; }
@@ -38,3 +38,12 @@
 
 
 #memory { scroll-margin-top: 72px; }
+
+/* Each bar's length, as a share of Spotify Desktop's 656 MB (a class each: the site's
+   policy runs no inline style). */
+.bench .w-idle { --w: 7.7%; }
+.bench .w-5h { --w: 11.5%; }
+.bench .w-chrome { --w: 22.9%; }
+.bench .w-video { --w: 45.7%; }
+.bench .w-yt { --w: 83%; }
+.bench .w-spotify { --w: 100%; }

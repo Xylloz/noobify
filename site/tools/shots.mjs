@@ -1,0 +1,335 @@
+// The site and the relay's pages, looked at in a real browser (Playwright's Chromium),
+// with no network: every theme at a desktop, a tablet and a phone width. Fails when
+//   - a page scrolls sideways (scrollWidth > innerWidth),
+//   - the browser says anything went wrong (a console error: a script's, or the
+//     page's own policy refusing something),
+//   - any text drawn reads under 4.5:1 (3:1 for large text) against what is drawn
+//     behind it: measured on the pixels, every glyph box's background as painted with
+//     the words taken away, over gradients, pictures and the hero's wall too,
+//   - an old link no longer leads anywhere,
+// and writes every shot, full size, and a contact sheet of them to OUT:
+//   PLAYWRIGHT=/path/to/node_modules/playwright OUT=/tmp/shots node site/tools/shots.mjs
+// (PLAYWRIGHT: where the playwright package is, when it isn't installed here;
+// CHROMIUM: a Chromium to run instead of Playwright's own.)
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createRequire } from "node:module";
+import { serve } from "./serve.mjs";
+import { IDS } from "../../relay/src/brand.js";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
+const OUT = process.env.OUT || "/tmp/noobify-shots";
+mkdirSync(OUT, { recursive: true });
+// (Any free port.)
+const server = await serve(0);
+const ORIGIN = `http://localhost:${server.address().port}`;
+const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+// The pixels are read on a blank page of their own (a page's policy wouldn't load them).
+const ruler = await (await browser.newContext()).newPage();
+
+let failed = 0;
+const check = (ok, what) => {
+  console.log(ok ? "ok  " : "FAIL", what);
+  if (!ok) failed++;
+};
+
+// A shared playlist, for its page.
+const made = await (await fetch(`${ORIGIN}/api/lists`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "Friday night", ttl: 86400, tracks: [{ u: "youtube:dQw4w9WgXcQ", t: "Never Gonna Give You Up", a: "Rick Astley" }, { u: "youtube:9bZkp7q19f0", t: "Gangnam Style", a: "PSY" }, { u: "youtube:kJQP7kiw5Fk", t: "Despacito", a: "Luis Fonsi" }] }) })).json();
+
+const SITE = ["/", "/privacy", "/nope"];
+const RELAY = ["/releases", "/discord/connect", "/p/AbCdEfGhIjKlMnOpQr", `/l/${made.id}`, "/song?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna%20Give%20You%20Up&a=Rick%20Astley"];
+const SIZES = [[1440, 900], [768, 1024], [390, 844]];
+const name = (path) => (path === "/" ? "home" : path.replace(/^\//, "").replace(/[^A-Za-z0-9]+/g, "-").slice(0, 24));
+
+// Every pixel's contrast with the words drawn on it, in the page itself: `shot` is
+// the page with every word made see-through, `boxes` where each run of words is.
+const MEASURE = async ({ shot, boxes }) => {
+  const img = new Image();
+  img.src = shot;
+  await img.decode();
+  const c = document.createElement("canvas");
+  c.width = img.width;
+  c.height = img.height;
+  const g = c.getContext("2d", { willReadFrequently: true });
+  g.drawImage(img, 0, 0);
+  const lin = (v) => ((v /= 255) <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+  const lum = (r, gg, b) => 0.2126 * lin(r) + 0.7152 * lin(gg) + 0.0722 * lin(b);
+  const out = [];
+  for (const b of boxes) {
+    const x = Math.max(0, Math.floor(b.x)), y = Math.max(0, Math.floor(b.y));
+    const w = Math.min(c.width - x, Math.ceil(b.w)), h = Math.min(c.height - y, Math.ceil(b.h));
+    if (w < 2 || h < 2) continue;
+    const d = g.getImageData(x, y, w, h).data;
+    const ratios = [];
+    // (Every second pixel each way: plenty, and a quarter of the work.)
+    for (let j = 0; j < h; j += 2) for (let i = 0; i < w; i += 2) {
+      const k = (j * w + i) * 4;
+      const [r, gg, bb] = [d[k], d[k + 1], d[k + 2]];
+      // The words' colour as drawn: their own over this pixel, at their alpha.
+      const a = b.a;
+      const t = [b.r * a + r * (1 - a), b.g * a + gg * (1 - a), b.b * a + bb * (1 - a)];
+      const L1 = lum(...t), L2 = lum(r, gg, bb);
+      ratios.push((Math.max(L1, L2) + 0.05) / (Math.min(L1, L2) + 0.05));
+    }
+    ratios.sort((p, q) => p - q);
+    // The worst of it, past the odd stray pixel (the 3rd percentile).
+    out.push({ ...b, ratio: ratios[Math.floor(ratios.length * 0.03)] });
+  }
+  return out;
+};
+
+// Where the words are, and their colour as drawn (alpha times every ancestor's opacity).
+const BOXES = () => {
+  const parse = (v) => {
+    let m = /rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/.exec(v);
+    if (m) return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+    m = /color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)/.exec(v);
+    if (m) return [m[1] * 255, m[2] * 255, m[3] * 255, m[4] === undefined ? 1 : +m[4]];
+    return null;
+  };
+  const boxes = [];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    if (!n.textContent.trim()) continue;
+    const el = n.parentElement;
+    if (!el || el.closest("svg, script, style, noscript, .sr, [hidden], option, textarea")) continue;
+    const css = getComputedStyle(el);
+    if (css.visibility !== "visible") continue;
+    // (Inside a closed <details>, or otherwise not drawn: nothing to read.)
+    if (el.checkVisibility && !el.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true })) continue;
+    let op = 1;
+    for (let e = el; e; e = e.parentElement) op *= +getComputedStyle(e).opacity;
+    if (op < 0.05) continue;
+    const col = parse(css.color);
+    if (!col) continue;
+    const size = parseFloat(css.fontSize);
+    const bold = +css.fontWeight >= 700;
+    const large = size >= 24 || (bold && size >= 18.66);
+    // What clips it (a box that scrolls or hides its overflow): words past its edge
+    // aren't drawn, so they aren't measured.
+    const clips = [];
+    for (let e = el; e && e !== document.body; e = e.parentElement) {
+      const o = getComputedStyle(e);
+      if (o.overflowX !== "visible" || o.overflowY !== "visible") clips.push(e.getBoundingClientRect());
+    }
+    const r = document.createRange();
+    r.selectNodeContents(n);
+    for (const raw of r.getClientRects()) {
+      let [l, t, rt, bt] = [raw.left, raw.top, raw.right, raw.bottom];
+      for (const c of clips) [l, t, rt, bt] = [Math.max(l, c.left), Math.max(t, c.top), Math.min(rt, c.right), Math.min(bt, c.bottom)];
+      const q = { left: l, top: t, width: rt - l, height: bt - t };
+      if (q.width < 3 || q.height < 3) continue;
+      const x = q.left + scrollX, y = q.top + scrollY;
+      if (x + q.width < 0 || y < 0) continue;
+      boxes.push({ x, y, w: q.width, h: q.height, r: col[0], g: col[1], b: col[2], a: col[3] * op, large, text: n.textContent.trim().slice(0, 40), where: el.tagName.toLowerCase() + (el.className && typeof el.className === "string" ? "." + el.className.split(" ")[0] : "") });
+    }
+  }
+  return boxes;
+};
+
+const HIDE = `*, *::before, *::after { color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important; text-decoration-color: transparent !important; caret-color: transparent !important; }`;
+const CALM = `*, *::before, *::after { transition: none !important; animation-play-state: paused !important; }`;
+
+// Styles laid on a page without breaking its policy (no inline <style>: a constructed
+// sheet, which CSP leaves alone), so its own refusals still show.
+const lay = (page, css) => page.evaluate((text) => { const sheet = new CSSStyleSheet(); sheet.replaceSync(text); document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet]; }, css);
+
+async function look(path, theme, [w, h], { motion = true } = {}) {
+  const ctx = await browser.newContext({ viewport: { width: w, height: h }, reducedMotion: motion ? "no-preference" : "reduce", deviceScaleFactor: 1 });
+  // Nothing leaves this computer: noobify.xyz's own files (the relay's pages name it in
+  // full) come from here, and a cover from elsewhere is the site's own icon.
+  await ctx.route(/^https?:\/\/(?!localhost)/, async (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname === "noobify.xyz") {
+      const here = await fetch(ORIGIN + url.pathname + url.search);
+      return route.fulfill({ status: here.status, headers: Object.fromEntries(here.headers), body: Buffer.from(await here.arrayBuffer()) });
+    }
+    if (/\.(png|jpe?g|webp)(\?|$)|ytimg|scdn|githubusercontent/.test(url.href)) return route.fulfill({ path: new URL("../public/icon-512.png", import.meta.url).pathname });
+    return route.abort();
+  });
+  if (theme) await ctx.addInitScript((t) => localStorage.setItem("noobify-theme", t), theme);
+  const page = await ctx.newPage();
+  const errors = [];
+  // (Two the pages mean: the 404 page's own status, and a song or party page opening
+  // noobify by itself on a desktop, which a browser with nobody at it refuses.)
+  page.on("console", (m) => m.type() === "error" && !(path === "/nope" && /status of 404/.test(m.text())) && !/Not allowed to launch 'noobify:'/.test(m.text()) && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(ORIGIN + path, { waitUntil: "networkidle" });
+  // Everything in: what comes as it's reached, and the pictures that wait for it.
+  await page.evaluate(async () => {
+    document.querySelectorAll(".reveal").forEach((e) => e.classList.add("seen"));
+    for (const img of document.querySelectorAll('img[loading="lazy"]')) img.loading = "eager";
+    await Promise.all([...document.images].map((i) => (i.complete ? 0 : new Promise((ok) => ((i.onload = i.onerror = ok), setTimeout(ok, 3000))))));
+  });
+  await lay(page, CALM);
+  await page.waitForTimeout(motion ? 900 : 200);
+  const [sw, iw] = await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth]);
+  const wore = await page.evaluate(() => document.documentElement.dataset.theme || "midnight");
+  return { ctx, page, errors, sw, iw, wore };
+}
+
+const report = [];
+const shots = [];
+// (ONLY=home,privacy and THEMES=midnight,dusk keep a run short.)
+const only = process.env.ONLY ? process.env.ONLY.split(",") : null;
+const themes = process.env.THEMES ? process.env.THEMES.split(",") : IDS;
+for (const theme of themes) {
+  for (const size of SIZES) {
+    for (const path of [...SITE, ...RELAY]) {
+      if (only && !only.includes(name(path))) continue;
+      // (The relay's pages wear Midnight alone: one look each, not one a theme.)
+      if (RELAY.includes(path) && theme !== "midnight") continue;
+      const { ctx, page, errors, sw, iw, wore } = await look(path, theme, size);
+      const tag = `${name(path)} ${theme} ${size[0]}`;
+      check(sw <= iw, `${tag}: no sideways scroll (${sw} <= ${iw})`);
+      check(errors.length === 0, `${tag}: no console errors${errors.length ? ": " + errors.join(" | ").slice(0, 300) : ""}`);
+      if (SITE.includes(path)) check(wore === theme, `${tag}: wears ${theme}`);
+      // The first screen, full size, for the sheet; the whole page too.
+      const file = `${name(path)}-${theme}-${size[0]}.png`;
+      await page.screenshot({ path: join(OUT, file) });
+      shots.push({ file, path, theme, size });
+      if (size[0] !== 768) await page.screenshot({ path: join(OUT, `full-${file}`), fullPage: true });
+      // Contrast, as drawn: in a window as tall as the page, so the shot and the boxes
+      // are of the same layout (a full-page shot otherwise grows the window under it).
+      for (let i = 0; i < 3; i++) {
+        const tall = await page.evaluate(() => document.documentElement.scrollHeight);
+        await page.setViewportSize({ width: size[0], height: Math.min(tall, 30000) });
+        await page.waitForTimeout(150);
+      }
+      const boxes = await page.evaluate(BOXES);
+      await lay(page, HIDE);
+      await page.waitForTimeout(60);
+      // (The window itself, not a full-page shot: that would resize it once more, and a
+      // page that grows with its window, as the 404 page's centring does, would move.)
+      const bare = (await page.screenshot()).toString("base64");
+      const measured = await ruler.evaluate(MEASURE, { shot: `data:image/png;base64,${bare}`, boxes });
+      const low = measured.filter((m) => m.ratio < (m.large ? 3 : 4.5));
+      check(measured.length > 5 && low.length === 0, `${tag}: all ${measured.length} runs of text read at 4.5:1 (3:1 large) or more as drawn${low.length ? "; under: " + low.slice(0, 6).map((m) => `${m.ratio.toFixed(2)} "${m.text}" ${m.where}`).join("; ") : ""}`);
+      report.push({ tag, worst: Math.min(...measured.map((m) => m.ratio)), n: measured.length, low: low.map((m) => ({ ratio: +m.ratio.toFixed(2), text: m.text, where: m.where })) });
+      await ctx.close();
+    }
+  }
+}
+
+// Less motion asked for: the hero stands still (the still wall, no canvas shown), and
+// its words still read over it.
+{
+  const { ctx, page } = await look("/", "midnight", [1440, 900], { motion: false });
+  const s = await page.evaluate(() => ({ canvas: document.querySelector("canvas.stage").classList.contains("on"), still: getComputedStyle(document.querySelector(".stage-still")).display }));
+  check(!s.canvas && s.still !== "none", "less motion: the hero's wall is the still one, the canvas never shown");
+  await page.screenshot({ path: join(OUT, "home-reduced-motion-1440.png") });
+  await ctx.close();
+}
+// The hero plays only while it can be seen, in a tab that's showing.
+{
+  const { ctx, page } = await look("/", "midnight", [1440, 900]);
+  const frames = () => page.evaluate(() => new Promise((ok) => { const c = document.querySelector("canvas.stage"); const before = c.toDataURL(); setTimeout(() => ok(before !== c.toDataURL()), 400); }));
+  check(await frames(), "the hero's wall moves while it's on screen");
+  await page.evaluate(() => scrollTo(0, 3000));
+  await page.waitForTimeout(300);
+  check(!(await frames()), "and stops once it's scrolled away");
+  await ctx.close();
+}
+// Without script: whole, in Midnight, the still wall shown, no switcher to press.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, javaScriptEnabled: false });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  const s = await page.evaluate(() => ({ bg: getComputedStyle(document.body).backgroundColor, still: getComputedStyle(document.querySelector(".stage-still")).display, menu: getComputedStyle(document.querySelector(".theme-menu")).display, h1: document.querySelector("h1").getBoundingClientRect().height }));
+  check(s.bg === "rgb(0, 0, 0)" && s.still !== "none" && s.menu === "none" && s.h1 > 40, `without JavaScript: Midnight, the still wall, no theme menu (${JSON.stringify(s)})`);
+  await page.screenshot({ path: join(OUT, "home-no-js-1440.png") });
+  await ctx.close();
+}
+// No flash: a theme picked before is on <html> before the first paint (set by the
+// head's script, before the body is even read).
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  await ctx.addInitScript(() => {
+    localStorage.setItem("noobify-theme", "ember");
+    // Whatever the page wears when its body first appears.
+    new MutationObserver((_, o) => {
+      if (document.body) {
+        window.__first = document.documentElement.dataset.theme || "none";
+        o.disconnect();
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/privacy");
+  check((await page.evaluate(() => window.__first)) === "ember", "a picked theme is worn before the body is drawn (no flash of Midnight)");
+  await ctx.close();
+}
+// The switcher, by keyboard alone: Tab to the bar's menu, open it, arrow to a theme,
+// Enter; the page wears it, remembers it, and the next page does too.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  let found = false;
+  for (let i = 0; i < 20 && !found; i++) {
+    await page.keyboard.press("Tab");
+    found = await page.evaluate(() => document.activeElement?.closest("summary") && document.activeElement.parentElement.classList.contains("theme-menu"));
+  }
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(100);
+  for (let i = 0; i < 2; i++) await page.keyboard.press("ArrowDown");
+  const aimed = await page.evaluate(() => document.activeElement?.dataset.wear);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(100);
+  const after = await page.evaluate(() => ({ theme: document.documentElement.dataset.theme, kept: localStorage.getItem("noobify-theme"), open: document.querySelector(".theme-menu").open, bg: getComputedStyle(document.body).backgroundColor, focus: document.activeElement?.tagName }));
+  check(found && aimed === "ember" && after.theme === "ember" && after.kept === "ember" && !after.open && after.bg === "rgb(15, 10, 8)" && after.focus === "SUMMARY", `the theme menu works by keyboard: Tab, Enter, arrows, Enter (${JSON.stringify({ found, aimed, ...after })})`);
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Escape");
+  check(!(await page.evaluate(() => document.querySelector(".theme-menu").open)), "and Escape closes it");
+  // The themes section's own buttons too.
+  await page.click('.swatches [data-wear="moss"]');
+  const moss = await page.evaluate(() => ({ t: document.documentElement.dataset.theme, bg: getComputedStyle(document.body).backgroundColor, pressed: document.querySelector('.swatches [data-wear="moss"]').getAttribute("aria-pressed"), readout: document.querySelector('[data-token="accent"]').textContent }));
+  check(moss.t === "moss" && moss.bg === "rgb(10, 14, 11)" && moss.pressed === "true" && moss.readout === "#70d0a2", `the themes section repaints the whole page live (${JSON.stringify(moss)})`);
+  await page.goto(ORIGIN + "/privacy", { waitUntil: "networkidle" });
+  check((await page.evaluate(() => getComputedStyle(document.body).backgroundColor)) === "rgb(10, 14, 11)", "and the next page wears it too");
+  await ctx.close();
+}
+// Old links: every place the site and others link to still answers.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  const ids = await page.evaluate(() => ["top", "features", "memory", "compare", "themes", "privacy", "faq", "download", "platforms", "verify"].filter((id) => !document.getElementById(id)));
+  check(ids.length === 0, `the home page's anchors old and new are all there${ids.length ? ": missing " + ids : ""}`);
+  const hrefs = await page.evaluate(() => [...new Set([...document.querySelectorAll("a[href^='/'], a[href^='#']")].map((a) => a.getAttribute("href")))]);
+  for (const href of hrefs) {
+    if (href.startsWith("#")) {
+      check(await page.evaluate((id) => !!document.getElementById(id), href.slice(1)), `${href} is on the page`);
+      continue;
+    }
+    const answer = await fetch(ORIGIN + href.split("#")[0], { redirect: "manual" });
+    check(answer.status === 200 || answer.status === 302, `${href} answers (${answer.status})`);
+  }
+  for (const old of ["/privacy", "/privacy.html", "/releases", "/releases/", "/download", "/get", "/llms.txt", "/sitemap.xml", "/robots.txt", "/site.webmanifest", "/favicon.svg", "/og.jpg".replace("/og", "/img/og")]) {
+    const answer = await fetch(ORIGIN + old, { redirect: "manual" });
+    check(answer.status === 200 || answer.status === 302, `${old} still answers (${answer.status})`);
+  }
+  await ctx.close();
+}
+
+// The contact sheet: each first screen at its full size, laid out on one page.
+{
+  const pick = shots.filter((s) => (["midnight", "dusk", "ember", "skyline"].includes(s.theme) && s.size[0] !== 768 && s.path === "/") || (s.theme === "midnight" && s.size[0] !== 768 && s.path !== "/" && s.path !== "/nope"));
+  const html = `<!doctype html><body style="margin:0;background:#111;color:#ddd;font:14px system-ui;padding:24px"><h1 style="font-size:20px">noobify.xyz: ${pick.length} first screens</h1><div style="display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start">${pick
+    .map((s) => `<figure style="margin:0"><img src="${s.file}" style="width:${s.size[0] === 390 ? 195 : 720}px;display:block;border:1px solid #333"><figcaption>${s.path} · ${s.theme} · ${s.size.join("×")}</figcaption></figure>`)
+    .join("")}</div></body>`;
+  writeFileSync(join(OUT, "sheet.html"), html);
+  const ctx = await browser.newContext({ viewport: { width: 2400, height: 1000 } });
+  const page = await ctx.newPage();
+  await page.goto(`file://${join(OUT, "sheet.html")}`);
+  await page.waitForTimeout(500);
+  await page.screenshot({ path: join(OUT, "contact-sheet.png"), fullPage: true });
+  await ctx.close();
+}
+writeFileSync(join(OUT, "contrast.json"), JSON.stringify(report, null, 1));
+
+await browser.close();
+server.close();
+console.log(failed ? `${failed} failed` : "all ok");
+process.exit(failed ? 1 : 0);

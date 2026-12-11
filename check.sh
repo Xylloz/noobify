@@ -60,6 +60,8 @@ else
   gate unix-tools bash scripts/test-unix-tools.sh
   # What noobify.xyz hands to the relay (a shared playlist's paths among them).
   gate routes node site/test-routes.mjs
+  # The website's one look: theme.rs colours, contrast, nothing private (no browser).
+  gate brand node site/test-brand.mjs
 fi
 # The update manifests release.sh writes (scripts/release-manifests.py).
 python="$(command -v python3 || command -v python || true)"

@@ -1,8 +1,8 @@
 // The site's clips: noobify itself, filmed (an offscreen run with --record, see
 // src/record.rs), each over its poster, a still of the same run. A clip loads as it
 // comes near and plays while it can be seen; for anyone who asks for less motion, and
-// without script, the poster is all there is. Each comes in the page's colours: the
-// app's Light theme on a light page, Skyline on a dark one.
+// without script, the poster is all there is. On the site each is the dark take (its
+// themes are all dark); the gallery shows both.
 //
 // <div class="clip clip-NAME" data-clip="NAME"><picture>…</picture><video muted loop
 // playsinline preload="none"></video></div>, with /img/clips/NAME-dark|light.webm|mp4.
@@ -14,8 +14,9 @@
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const day = matchMedia("(prefers-color-scheme: light)");
   const phone = matchMedia("(max-width: 599px)");
-  // A theme the page was painted in (the home page's picker) wins over the system's.
-  const tone = () => (root.dataset.theme ? (root.dataset.theme === "light" ? "light" : "dark") : day.matches ? "light" : "dark");
+  // Every theme the site wears is dark (see /css/tokens.css), so its clips are the dark
+  // takes; a clip can still keep to one with data-tone, as the gallery's do.
+  const tone = () => "dark";
 
   // Which take the clips are: raised whenever they are refilmed (with the ?v= of the
   // posters in the pages), so a browser holding an older take asks for the new one.

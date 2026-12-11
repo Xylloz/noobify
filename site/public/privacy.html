@@ -6,9 +6,8 @@
 <title>Privacy · noobify</title>
 <meta name="description" content="What noobify keeps about you: nothing. No accounts, no analytics. What the listening party relay passes on, and when it forgets it.">
 <link rel="canonical" href="https://noobify.xyz/privacy">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f6f5f3" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -29,20 +28,34 @@
 <meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
 <meta name="twitter:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
 <link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/css/site.css">
-<script src="/js/site.js"></script>
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/noobify.css">
+<script src="/js/theme.js"></script>
+<script src="/js/noobify.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<header class="top">
-  <div class="wrap top-in">
-    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="30" height="30" aria-hidden="true"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
-    <a class="btn btn-small" href="/download">Download</a>
+<header class="bar page-bar" id="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="28" height="28" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+    <details class="theme-menu">
+      <summary aria-label="Theme for this page"><span class="sw sw-now" aria-hidden="true"></span><span data-theme-name>Midnight</span></summary>
+      <div class="theme-list" role="group" aria-label="Paint this page in a theme">
+          <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
+          <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span>Ember</span></button>
+          <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span>Sakura</span></button>
+          <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span>Moss</span></button>
+          <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span>Nord</span></button>
+          <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight."><span class="sw sw-skyline" aria-hidden="true"></span><span>Skyline</span></button>
+      </div>
+    </details>
+    <a class="btn btn-sm dl" href="/download">Download</a>
   </div>
 </header>
 
 <main id="main" class="page">
-  <div class="wrap narrow">
+  <div class="wrap narrow prose">
     <p class="eyebrow">Privacy</p>
     <h1>Nothing about you is kept.</h1>
     <p class="lede">noobify has no accounts, no ads and no tracking. Here is everything it sends anywhere, and what happens to it.</p>
@@ -85,25 +98,37 @@
     <p>When you share a song or a party from noobify, the link opens a page made entirely from what's in the link: the song's name and where it's from. Nothing about you or the person opening it is kept.</p>
 
     <h2>This website</h2>
-    <p>noobify.xyz is a set of plain files. It sets no cookies, runs no third-party analytics and loads nothing from anyone else: its fonts and pictures are its own. The Download button goes through the relay to the newest installer at noobify's downloads, which counts how many times it's used, as a number alone.</p>
+    <p>noobify.xyz is a set of plain files. It sets no cookies, runs no third-party analytics and loads nothing from anyone else: its fonts and pictures are its own. The Download button goes through the relay to the newest installer at noobify's downloads, which counts how many times it's used, as a number alone. If you pick a theme for the site, your browser remembers it on your own device; it is never sent anywhere.</p>
 
     <h2>Questions</h2>
     <p>Ask on <a class="link" href="https://github.com/Xylloz/noobify/issues">noobify's GitHub</a>.</p>
-    <p class="small">Last updated 8 December 2026.</p>
+    <p class="small">Last updated 11 December 2026.</p>
   </div>
 </main>
 
 <footer class="foot">
   <div class="wrap foot-in">
     <div class="foot-brand">
-      <a class="brand" href="/"><svg class="logo" viewBox="0 0 100 100" width="26" height="26" aria-hidden="true"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
-      <p>A free, local-first music player for Windows.</p>
+      <a class="brand" href="/"><svg class="logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+      <p>A free, open-source, local-first music player. Windows first; macOS and Linux builds too.</p>
     </div>
-    <nav class="foot-links" aria-label="More">
-      <a href="/download">Download</a>
-      <a href="/releases">Releases</a>
-      <a href="https://github.com/Xylloz/noobify/issues">Report a problem</a>
-      <a href="/privacy" aria-current="page">Privacy</a>
+    <nav class="foot-nav" aria-label="More">
+      <div>
+        <p class="tag">Get it</p>
+        <ul>
+          <li><a href="/download">Download</a></li>
+          <li><a href="/releases">Releases</a></li>
+          <li><a href="https://github.com/Xylloz/noobify">Source code</a></li>
+        </ul>
+      </div>
+      <div>
+        <p class="tag">Help</p>
+        <ul>
+          <li><a href="/#verify">Is it safe?</a></li>
+          <li><a href="https://github.com/Xylloz/noobify/issues">Report a problem</a></li>
+          <li><a href="/privacy" aria-current="page">Privacy</a></li>
+        </ul>
+      </div>
     </nav>
   </div>
 </footer>

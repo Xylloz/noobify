@@ -1,0 +1,171 @@
+// noobify's one look on the web, checked with no browser and no network:
+//   node site/test-brand.mjs
+// - every colour relay/src/brand.js takes from the app is what src/theme.rs says now,
+// - /css/tokens.css is what brand.js makes, and the pages' theme lists agree with it,
+// - every pair of colours the pages draw words in reads at 4.5:1 in every theme,
+// - the three old looks are gone (site.css, design d, the relay's purple glass),
+// - the pages say nothing they can't back up (platforms, the phone, what's coming),
+// - and nothing private (paths, addresses, emails; names are checked outside this
+//   repository) is in what's public.
+// site/tools/shots.mjs measures the same on the drawn pages, in a browser.
+import { readFileSync, readdirSync, existsSync } from "node:fs";
+import { THEMES, IDS, DEFAULT, tokens, tokensCss, contrast, over, rootVars } from "../relay/src/brand.js";
+
+let failed = 0;
+const check = (ok, what) => {
+  console.log(ok ? "ok  " : "FAIL", what);
+  if (!ok) failed++;
+};
+const root = new URL("../", import.meta.url);
+const read = (f) => readFileSync(new URL(f, root), "utf8");
+
+// ---- The app's colours (src/theme.rs). ---------------------------------------------------
+{
+  const rs = read("src/theme.rs");
+  const rgb = (s) => s.split(",").map((n) => +n.trim());
+  const colour = (v) => {
+    let m = /^c\(([^)]+)\)$/.exec(v.trim());
+    if (m) return rgb(m[1]);
+    m = /^rgba\(\[([^\]]+)\],\s*(\d+)\)$/.exec(v.trim());
+    if (m) return [...rgb(m[1]), +m[2]];
+    return null;
+  };
+  for (const t of THEMES.filter((t) => t.id !== "skyline")) {
+    const m = new RegExp(`const ${t.id.toUpperCase()}: Palette = Palette \\{([^}]+)\\};`).exec(rs);
+    check(!!m, `${t.name}: src/theme.rs still has its palette`);
+    if (!m) continue;
+    const fields = Object.fromEntries([...m[1].matchAll(/(\w+): (c\([^)]*\)|rgba\(\[[^\]]*\], \w+\))/g)].map((f) => [f[1], f[2]]));
+    // (Midnight's lit tile names a constant: its tile is what the pages use.)
+    for (const k of ["bg", "tile", "border", "hover", "text", "dim", "accent", "accent2"]) {
+      const app = colour(fields[k] || "");
+      const ours = t[k].length === 4 && app && app.length === 3 ? t[k].slice(0, 3) : t[k];
+      const same = app && JSON.stringify(app) === JSON.stringify(ours) && (t[k].length === 3 || app.length === 4 || t[k][3] === 255);
+      check(same, `${t.name}'s ${k} is theme.rs's ${fields[k]}`);
+    }
+  }
+  const sky = /Theme \{ name: "Skyline",[^}]*swatch: \[c\(([^)]+)\), c\(([^)]+)\), c\(([^)]+)\)\] \}/.exec(rs);
+  const s = THEMES.find((t) => t.id === "skyline");
+  check(sky && [s.bg, s.accent, s.accent2].every((c, i) => JSON.stringify(c) === JSON.stringify(rgb(sky[i + 1]))), "Skyline's ground and accents are its swatch in theme.rs");
+  check(/A city at night by catzz\.work/.test(rs) && s.credit && s.credit.by === "catzz.work", "Skyline's picture is credited to catzz.work, as the app credits it");
+  // The seven are themes the app has.
+  for (const t of THEMES) check(rs.includes(`Theme { name: "${t.name}"`), `${t.name} is a theme in the app`);
+  check(DEFAULT === "midnight" && IDS[0] === "midnight", "Midnight is the pages' own, and first");
+}
+
+// ---- One token file. ----------------------------------------------------------------------
+{
+  check(read("site/public/css/tokens.css") === tokensCss(), "site/public/css/tokens.css is what brand.js makes (run node site/tools/tokens.mjs)");
+  const themeJs = read("site/public/js/theme.js");
+  const list = JSON.parse((/var themes = (\[[^\]]+\])/.exec(themeJs) || [])[1] || "[]");
+  check(JSON.stringify(list) === JSON.stringify(IDS), "the head's theme script knows the same seven, in order");
+  const css = read("site/public/css/noobify.css");
+  for (const t of THEMES) {
+    const m = new RegExp(`\\.sw-${t.id} \\{ --s1: (#[0-9a-f]{6}); --s2: (#[0-9a-f]{6}); --s3: (#[0-9a-f]{6}); \\}`).exec(css);
+    const want = Object.fromEntries(tokens(t));
+    check(m && m[1] === want.bg && m[2] === want.accent && m[3] === want["accent-2"], `${t.name}'s swatch is its ground and two accents`);
+  }
+  for (const page of ["index.html", "privacy.html", "404.html"]) {
+    const html = read(`site/public/${page}`);
+    const order = [...html.matchAll(/data-wear="(\w+)"/g)].map((m) => m[1]);
+    const menus = (html.match(/class="theme-list"/g) || []).length + (html.match(/class="swatches"/g) || []).length;
+    check(menus > 0 && order.length === IDS.length * menus && order.every((id, i) => id === IDS[i % IDS.length]), `${page}: its switchers list the seven in order`);
+    check(html.includes('<link rel="stylesheet" href="/css/tokens.css">\n<link rel="stylesheet" href="/css/noobify.css">') && html.indexOf('<script src="/js/theme.js"></script>') < html.indexOf("<body"), `${page}: wears tokens.css and noobify.css, its theme set in the head before the body`);
+    check(html.includes('<meta name="theme-color" content="#000000">') && html.includes('<meta name="color-scheme" content="dark">'), `${page}: Midnight's black for the browser's own colours`);
+  }
+  // The relay's pages carry the same tokens in their own <style>, needing nothing from the site.
+  const vars = rootVars();
+  for (const f of ["page.js", "releases.js", "discord.js"]) {
+    const src = read(`relay/src/${f}`);
+    check(src.includes("rootVars()") || src.includes("style(null)"), `relay/src/${f}: its page wears brand.js's tokens`);
+  }
+  check(vars.includes("--bg: #000000;") && vars.includes("--accent: #606ef5;"), "and they are Midnight's");
+}
+
+// ---- Contrast of every pair the pages draw words in. ------------------------------------
+{
+  const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  for (const t of THEMES) {
+    const k = Object.fromEntries(tokens(t));
+    const grounds = { bg: hex(k.bg), "bg-alt": hex(k["bg-alt"]), tile: hex(k.tile), hover: hex(k.hover), "tile over bg": over(t.tile, t.bg) };
+    const words = ["text", "dim", "accent-ink", "accent-2-ink", "yes", "no", "catch"];
+    const low = [];
+    for (const w of words) for (const [g, c] of Object.entries(grounds)) {
+      const r = contrast(hex(k[w]), c);
+      if (r < 4.5) low.push(`${w} on ${g} ${r.toFixed(2)}`);
+    }
+    const onAccent = contrast(hex(k["on-accent"]), hex(k.accent));
+    if (onAccent < 4.5) low.push(`on-accent on accent ${onAccent.toFixed(2)}`);
+    check(low.length === 0, `${t.name}: every word colour reads at 4.5:1 on every ground${low.length ? ": " + low.join(", ") : ""}`);
+  }
+}
+
+// ---- The old looks are gone. --------------------------------------------------------------
+{
+  check(!existsSync(new URL("site/public/css/site.css", root)) && !existsSync(new URL("site/public/js/site.js", root)) && !existsSync(new URL("site/public/v/d/d.css", root)) && !existsSync(new URL("site/public/v/d/d.js", root)), "site.css, site.js and design d's files are gone");
+  const files = [
+    ...readdirSync(new URL("site/public/", root), { recursive: true }).map((f) => `site/public/${String(f).replace(/\\/g, "/")}`).filter((f) => /\.(html|css|js|txt|xml|webmanifest)$/.test(f) && !f.startsWith("site/public/demos/")),
+    ...readdirSync(new URL("relay/src/", root)).map((f) => `relay/src/${f}`).filter((f) => f.endsWith(".js")),
+  ];
+  const OLD = [
+    [/\/css\/site\.css|\/js\/site\.js|\/v\/d\/|d\.css\b/, "a link to an old stylesheet or script"],
+    [/#0d0c12|#b48cff|#6fc8ff|rgba\(22,\s*20,\s*30|rgba\(180,\s*140,\s*255|--a1\b|--a2\b|--faint\b/i, "the relay's purple glass"],
+    [/#0b0d15|#ecb870(?!.*sw-skyline)|vb-skyline[^"]*" [^>]*fetchpriority/i, "Skyline as the structural base"],
+    [/prefers-color-scheme:\s*light/, "a light look that no theme here has"],
+  ];
+  for (const [re, what] of OLD) {
+    // (brand.js and the tokens made from it hold every theme's colours, Skyline's too;
+    // clips.js still serves the clips gallery's light takes.)
+    const hits = files.filter((f) => !["relay/src/brand.js", "site/public/css/tokens.css", "site/public/js/clips.js"].includes(f) && re.test(read(f).split("\n").filter((l) => !/\.sw-skyline|catzz/.test(l)).join("\n")));
+    check(hits.length === 0, `no ${what} left${hits.length ? ": " + hits.join(", ") : ""}`);
+  }
+}
+
+// ---- What the pages say, they can back up. --------------------------------------------------
+{
+  const home = read("site/public/index.html");
+  const text = (h) => h.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+  const all = ["site/public/index.html", "site/public/privacy.html", "site/public/llms.txt", "README.md"].map(read).join("\n");
+  // (The privacy page keeps its own words, as written: its lede's "no tracking" is its
+  // legal statement, read beside the counting it spells out; the rest say less.)
+  const claims = ["site/public/index.html", "site/public/llms.txt", "README.md"].map(read).join("\n");
+  check(!/private beta|TestFlight|on Android/i.test(all) && !/\bApp Store\b|\bGoogle Play\b/.test(all), "no phone app is said to be out, in a beta or on a store");
+  check(text(home).includes("iPhone app in development") && /no public build/i.test(text(home)), "the phone is in development, with no public build");
+  check(!/zero[- ]knowledge|zero tracking|no tracking|100% private|virus[- ]free|safe because/i.test(claims), "no claim stronger than the code: not zero-knowledge, not 'no tracking' (the relay counts), not 'safe because'");
+  check(/Linux x86_64[^<]*glibc 2\.39/.test(home) && /unsigned preview/.test(home) && /Windows 10 &amp; 11/.test(home), "the platforms as they are: Windows the main build, macOS an unsigned preview, Linux on glibc 2.39+");
+  const soon = (home.match(/<ul class="rows soon">([\s\S]*?)<\/ul>/) || [])[1] || "";
+  check(soon && (soon.match(/<em>Coming<\/em>/g) || []).length === 4 && !/<a |<button/.test(soon) && !/\d+\s*(listeners|people|rooms)/i.test(soon), "what's coming on the web is marked Coming, with nothing to press and no counts");
+  check(/Update checks are counted once a day per address/.test(home) && /counts downloads and daily update checks/.test(home), "the page says the relay counts update checks and downloads");
+  check(home.includes('href="/download"') && home.includes('href="https://github.com/Xylloz/noobify-releases/releases/latest"') && home.includes('href="https://github.com/Xylloz/noobify"'), "the download, the macOS and Linux files and the source are all linked");
+  check(/Get-FileHash/.test(home) && /shasum -a 256/.test(home) && /sha256sum/.test(home) && home.includes('href="/releases"'), "how to check a file's SHA-256, against where the releases publish it");
+  check(!/virustotal\.com/i.test(home) && /A few engines can flag a new program just for being unsigned/.test(home), "VirusTotal: no scan claimed on the page, the lookup on /releases, its limits said");
+  check(home.includes('id="verify"') && home.includes('href="#verify"'), "the warning's explanation is linked from the hero and beside the download");
+}
+
+// ---- Nothing private in what's public. ----------------------------------------------------
+{
+  const files = [
+    ...readdirSync(new URL("site/public/", root), { recursive: true }).map((f) => `site/public/${String(f).replace(/\\/g, "/")}`).filter((f) => /\.(html|css|js|txt|xml|webmanifest|svg)$|_headers$/.test(f)),
+    ...["page.js", "lists.js", "releases.js", "discord.js", "brand.js"].map((f) => `relay/src/${f}`),
+    "README.md",
+    "site/tools/shots.mjs",
+    "site/tools/serve.mjs",
+    "site/test-brand.mjs",
+  ];
+  // People's and machines' own names are checked by a list kept out of this repository.
+  const LEAKS = [
+    /\/home\/[a-z]/,
+    /[A-Z]:\\Users\\(?!\[user\]|Alice|<)/,
+    /\bClaude(?![-A-Za-z])/,
+    /ctx_[0-9a-f]{6}|task_[0-9a-f]{6}/,
+    /[A-Za-z0-9._%+-]+@(?!example\.com)[A-Za-z0-9.-]+\.[a-z]{2,}/,
+    /\b(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+(\.\d+)?\b/,
+  ];
+  const hits = files.flatMap((f) => {
+    const body = read(f);
+    return LEAKS.filter((re) => re.test(body)).map((re) => `${f}: ${re}`);
+  });
+  check(hits.length === 0, `no private paths, addresses, emails or session ids in ${files.length} public files (names: a check kept outside the repository)${hits.length ? ": " + hits.join("; ") : ""}`);
+}
+
+console.log(failed ? `${failed} failed` : "all ok");
+process.exit(failed ? 1 : 0);

@@ -5,7 +5,7 @@
   aspect-ratio: var(--ar);
   border-radius: var(--clip-radius, 14px);
   border: 1px solid var(--clip-border, rgba(255, 255, 255, 0.1));
-  background: var(--clip-bg, #12141c);
+  background: var(--clip-bg, var(--tile, #12141c));
   box-shadow: var(--clip-shadow, 0 24px 50px -30px rgba(0, 0, 0, 0.7));
 }
 .clip picture { display: contents; }
@@ -15,9 +15,6 @@
 }
 .clip video { opacity: 0; transition: opacity 0.35s ease; }
 .clip.live video { opacity: 1; }
-@media (prefers-color-scheme: light) {
-  .clip { --clip-bg: #f4efe8; --clip-border: rgba(0, 0, 0, 0.1); --clip-shadow: 0 24px 50px -32px rgba(60, 40, 20, 0.35); }
-}
 @media (prefers-reduced-motion: reduce) {
   .clip video { display: none; }
 }
