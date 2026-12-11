@@ -351,13 +351,13 @@ function statsBody(c) {
   if (c.rhythm) {
     const most = Math.max(1, ...c.rhythm.hours);
     const bars = c.rhythm.hours.map((h, i) => `<rect x="${i * 10 + 1}" y="${40 - Math.max(2, (h / most) * 40)}" width="8" height="${Math.max(2, (h / most) * 40)}" rx="2" fill="${i === c.rhythm.peak ? MIDNIGHT.accent : "#3a3c44"}"/>`).join("");
-    parts.push(`<h2>Listening rhythm</h2><div class="rhythm"><div><b>${escape(c.rhythm.who)}</b><span>Peak ${hourName(c.rhythm.peak)}</span></div><svg viewBox="0 0 240 40" aria-hidden="true">${bars}</svg></div>`);
+    parts.push(`<h2>Listening rhythm</h2><div class="rhythm"><b>${escape(c.rhythm.who)}</b><span>Peak ${hourName(c.rhythm.peak)}</span><svg viewBox="0 0 240 40" preserveAspectRatio="none" aria-hidden="true">${bars}</svg></div>`);
   }
   if (c.artists) parts.push(`<h2>Top artists</h2><ol class="artists">${c.artists.map((a) => `<li>${a.art ? `<img src="${escape(a.art)}" alt="" referrerpolicy="no-referrer">` : `<span class="noart"></span>`}<span>${escape(a.t)}</span></li>`).join("")}</ol>`);
   if (c.songs) parts.push(`<h2>Top songs</h2><ol class="songs">${c.songs.map(songRow).join("")}</ol>`);
   if (c.album) parts.push(`<h2>Top album</h2><ol class="songs">${songRow(c.album)}</ol>`);
   if (c.repeat) parts.push(`<h2>On repeat</h2><ol class="songs">${songRow({ ...c.repeat, a: `${c.repeat.a ? `${c.repeat.a} · ` : ""}${c.repeat.times}× on ${c.repeat.day}` })}</ol>`);
-  if (c.sources) parts.push(`<h2>Played from</h2><p class="said">${c.sources.map(([p, n]) => `${n}% ${escape(p)}`).join(" · ")}</p>`);
+  if (c.sources) parts.push(`<h2>Played from</h2><p class="said">${c.sources.map(([p, n]) => `<span class="nb">${n}% ${escape(p)}</span>`).join(" · ")}</p>`);
   if (c.sound) {
     const colours = [MIDNIGHT.accent, MIDNIGHT.accent2, MIDNIGHT.dim];
     parts.push(`<h2>Their sound</h2><ul class="sound">${c.sound.map(([name, n], i) => `<li><span>${escape(name)}</span>${bar(n, colours[i % 3])}<em>${n}%</em></li>`).join("")}</ul>${c.styles ? `<p class="quiet">${c.styles.map(escape).join(" · ")}</p>` : ""}`);
@@ -378,7 +378,7 @@ function recapBody(c) {
     parts.push(`<h2>The sound of the night</h2><ul class="sound">${c.styles.map(([name, n], i) => `<li><span>${escape(name)}</span>${bar(n, colours[i % 3])}<em>${n}%</em></li>`).join("")}</ul>`);
   }
   if (c.songs) parts.push(`<h2>Songs of the night</h2><ol class="songs">${c.songs.map(songRow).join("")}</ol>`);
-  if (c.artists) parts.push(`<h2>Played most</h2><p class="said">${c.artists.map(([a, n]) => `${escape(a)} (${n})`).join(" · ")}</p>`);
+  if (c.artists) parts.push(`<h2>Played most</h2><p class="said">${c.artists.map(([a, n]) => `<span class="nb">${escape(a)} (${n})</span>`).join(" · ")}</p>`);
   return parts.join("\n");
 }
 
@@ -417,17 +417,17 @@ body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-syste
 h1{font-size:28px;line-height:1.2;margin:4px 0 2px;overflow-wrap:anywhere}
 .sub{color:var(--dim);margin:0 0 14px}
 h2{font-size:14px;color:var(--dim);margin:18px 0 8px;font-weight:700}
-.figs{display:flex;gap:8px}.fig{flex:1;background:var(--hover);border-radius:12px;padding:10px 12px;min-width:0}
-.fig b{display:block;font-size:24px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.fig span{color:var(--dim);font-size:14px}
-.rhythm{display:flex;gap:14px;align-items:flex-end}.rhythm div{min-width:132px}.rhythm b{display:block;font-size:19px}.rhythm span{color:var(--dim);font-size:14px}.rhythm svg{flex:1;height:48px}
+.figs{display:flex;flex-wrap:wrap;gap:8px}.fig{flex:1 1 0;min-width:max-content;background:var(--hover);border-radius:12px;padding:10px 12px}
+.fig b{display:block;font-size:clamp(18px,5.4vw,24px);font-variant-numeric:tabular-nums;white-space:nowrap}.fig span{color:var(--dim);font-size:14px}
+.rhythm b{font-size:19px}.rhythm span{color:var(--dim);font-size:14px;margin-left:8px}.rhythm svg{display:block;width:100%;height:56px;margin-top:8px}
 ol,ul{list-style:none;padding:0;margin:0}
-.artists{display:flex;gap:10px}.artists li{flex:1;min-width:0;text-align:center;font-size:15px;overflow-wrap:anywhere}
+.artists{display:flex;gap:10px}.artists li{flex:0 1 calc((100% - 20px) / 3);min-width:0;text-align:center;font-size:15px;overflow-wrap:break-word}
 .artists img,.artists .noart{display:block;width:100%;aspect-ratio:1;border-radius:50%;object-fit:cover;background:var(--hover);margin-bottom:6px}
 .songs li{display:flex;gap:12px;align-items:center;padding:6px 0}
 .songs img,.songs .noart{flex:none;width:48px;height:48px;border-radius:8px;object-fit:cover;background:var(--hover)}
 .songs .w{flex:1;min-width:0}.songs .t{display:block;font-weight:600;overflow-wrap:anywhere}.songs .a{display:block;color:var(--dim);font-size:14px;overflow-wrap:anywhere}
 .play{flex:none;color:var(--a2);font-weight:600;font-size:14px;text-decoration:none;padding:10px 4px;min-height:44px;display:flex;align-items:center}
-.said{margin:0}.quiet{color:var(--dim);font-size:14px;margin:8px 0 0}
+.said{margin:0}.nb{display:inline-block;max-width:100%;overflow-wrap:anywhere}.quiet{color:var(--dim);font-size:14px;margin:8px 0 0}
 .sound li{display:flex;gap:10px;align-items:center;padding:3px 0}.sound span{width:42%;overflow-wrap:anywhere}.sound .bar{flex:1;height:8px}.sound em{font-style:normal;color:var(--dim);width:3.2em;text-align:right}
 .cta{display:flex;justify-content:center;align-items:center;margin:20px 0 0;padding:13px 16px;border-radius:999px;background:var(--a1);color:#000;font-weight:700;text-decoration:none;min-height:44px}
 footer{color:var(--dim);font-size:13px;text-align:center;margin:16px 8px 0}`;

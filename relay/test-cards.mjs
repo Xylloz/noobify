@@ -109,7 +109,7 @@ let id, token;
   check(/unlisted and stops working in 7 days/.test(html), "says it is unlisted and when it stops");
   check(!html.includes("/home/") && !html.includes("Le Freak.flac"), "never a file's name or folder");
   check(!html.includes(token) && !html.includes("delete_hash"), "never its token");
-  check(html.includes("Evening Listener") && html.includes("Peak 8 PM") && html.includes("70% Spotify · 30% Local files") && html.includes("Funk &#38; soul"), "its rhythm, where from, its sound");
+  check(html.includes("Evening Listener") && html.includes("Peak 8 PM") && html.includes(`<span class="nb">70% Spotify</span> · <span class="nb">30% Local files</span>`) && html.includes("Funk &#38; soul"), "its rhythm, where from, its sound");
   check(html.includes("9× on Dec 4"), "and what was on repeat");
   const [, none] = await pageOf(`/r/${id}`);
   check(none === "", "a stats card is no page under /r/");
