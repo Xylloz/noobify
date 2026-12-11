@@ -1,0 +1,1256 @@
+// Cloudflare Workers & Durable Objects runtime adapter for Node.js (v22.5+ / node:sqlite).
+// Runs the unmodified relay/src/ codebase on a single Linux VPS with:
+// - Per-object FIFO execution gate (serializes storage awaits, yields on inter-DO fetches outside blockConcurrencyWhile)
+// - Tiered storage: volatile keys (now, tk:*, rosterSeq, pc:*, drops) stay in memory;
+//   safety/durability keys (bans, mutes, salts, host keys, owner removals, ended, meta, alarms)
+//   persist to owner-only (0600) WAL SQLite and write only on change.
+// - Zero-JSON in-memory WebSocket attachments (2048-byte limit, clone-on-read isolation)
+// - Persistent alarms surviving restarts with overdue firing on startup
+// - Idle DO unloading and empty-room WAL erasure
+// - Bounded-memory rate limiters matching relay/wrangler.toml
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export const MAX_ATTACHMENT_BYTES = 2048;
+export const MAX_DELETE_BATCH_KEYS = 128;
+export const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
+export const DEFAULT_IDLE_TTL_MS = 120_000;
+export const DEFAULT_IDLE_SWEEP_MS = 30_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+// Keys that stay strictly in memory and are never written to SQLite.
+// Everything else (bans, mutes, salts, host keys, owner removals, ended tombstones,
+// room metadata / empty-room deadline, stats tallies) persists to SQLite on change.
+export function isMemoryOnlyKey(key) {
+  if (key === "now" || key === "rosterSeq" || key === "drops") return true;
+  if (key.startsWith("tk:") || key.startsWith("pc:")) return true;
+  return false;
+}
+
+// Fast deep clone for plain JSON-compatible attachment/storage values (no JSON.parse).
+export function cloneValue(v) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) {
+    const out = new Array(v.length);
+    for (let i = 0; i < v.length; i++) out[i] = cloneValue(v[i]);
+    return out;
+  }
+  const out = {};
+  const keys = Object.keys(v);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    out[k] = cloneValue(v[k]);
+  }
+  return out;
+}
+
+export function enforceOwnerOnlyPerms(filePath) {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    const p = filePath + suffix;
+    try {
+      fs.chmodSync(p, 0o600);
+    } catch {
+      // File may not exist yet (e.g. -wal before first write).
+    }
+  }
+}
+
+export function openPrivateSqlite(filePath) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch {
+    // Best-effort on non-standard filesystems.
+  }
+  if (!fs.existsSync(filePath)) {
+    const fd = fs.openSync(filePath, "a", 0o600);
+    fs.closeSync(fd);
+  }
+  enforceOwnerOnlyPerms(filePath);
+  const db = new DatabaseSync(filePath);
+  db.exec("PRAGMA journal_mode = WAL;");
+  db.exec("PRAGMA synchronous = NORMAL;");
+  db.exec("PRAGMA busy_timeout = 5000;");
+  enforceOwnerOnlyPerms(filePath);
+  return db;
+}
+
+// Install Cloudflare Workers globals: WebSocketPair and Response(null, { status: 101, webSocket }).
+let _globalsInstalled = false;
+export function installWorkersGlobals(options = {}) {
+  const defaultUseJson = options.useJsonAttachments === true;
+  if (!_globalsInstalled) {
+    const NativeResponse = globalThis.Response;
+    globalThis.__nativeResponse = NativeResponse;
+    class WorkersResponse extends NativeResponse {
+      constructor(body, init) {
+        if (init && init.status === 101) {
+          const obj = Object.create(WorkersResponse.prototype);
+          Object.defineProperties(obj, {
+            status: { value: 101, enumerable: true },
+            statusText: { value: "Switching Protocols", enumerable: true },
+            ok: { value: false, enumerable: true },
+            headers: { value: new Headers(init.headers || {}), enumerable: true },
+            webSocket: { value: init.webSocket ?? null, enumerable: true },
+            body: { value: null, enumerable: true },
+            bodyUsed: { value: false, enumerable: true },
+          });
+          return obj;
+        }
+        super(body, init);
+      }
+      static json(data, init) {
+        return NativeResponse.json(data, init);
+      }
+      static redirect(url, status) {
+        return NativeResponse.redirect(url, status);
+      }
+      static error() {
+        return NativeResponse.error();
+      }
+    }
+    globalThis.Response = WorkersResponse;
+    _globalsInstalled = true;
+  }
+
+  globalThis.__relayUseJsonAttachments = defaultUseJson;
+  globalThis.WebSocketPair = class WebSocketPair {
+    constructor() {
+      const useJson = Boolean(globalThis.__relayUseJsonAttachments);
+      const server = new RelayWebSocket({ useJsonAttachments: useJson });
+      const client = new RelayWebSocket({ useJsonAttachments: useJson, peer: server });
+      server._peer = client;
+      return { 0: client, 1: server };
+    }
+  };
+}
+
+// Server-side Hibernatable WebSocket adapter bridging relay/src DOs to ws or uWebSockets.js.
+export class RelayWebSocket {
+  constructor({ useJsonAttachments = false, peer = null, maxBufferedBytes = DEFAULT_MAX_BUFFERED_BYTES } = {}) {
+    this.readyState = 1; // OPEN
+    this._peer = peer;
+    this._transport = null; // { send(data), close(code, reason), getBufferedAmount(), terminate() }
+    this._preAttachQueue = [];
+    this._pendingClose = null;
+    this._useJsonAttachments = useJsonAttachments;
+    this._attachmentObj = null;
+    this._attachmentJson = null;
+    this._maxBufferedBytes = maxBufferedBytes;
+    this._closedByServer = false;
+    this._onSlowClose = null;
+    this._tags = [];
+  }
+
+  _attachTransport(transport, { maxBufferedBytes, onSlowClose } = {}) {
+    if (typeof maxBufferedBytes === "number" && maxBufferedBytes > 0) {
+      this._maxBufferedBytes = maxBufferedBytes;
+    }
+    this._onSlowClose = onSlowClose || null;
+    this._transport = transport;
+    if (this._preAttachQueue.length > 0) {
+      const queued = this._preAttachQueue;
+      this._preAttachQueue = [];
+      for (let i = 0; i < queued.length; i++) {
+        if (this.readyState !== 1) break;
+        this._sendToTransport(queued[i]);
+      }
+    }
+    if (this._pendingClose) {
+      const { code, reason } = this._pendingClose;
+      this._pendingClose = null;
+      this.readyState = 3;
+      try {
+        this._transport.close(code, reason);
+      } catch {}
+    }
+  }
+
+  _sendToTransport(data) {
+    if (!this._transport) return;
+    const buffered = this._transport.getBufferedAmount();
+    const payloadBytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : (data?.byteLength || 0);
+    if (buffered + payloadBytes > this._maxBufferedBytes) {
+      // Slow reader backpressure protection: close instead of growing heap unbounded.
+      this.readyState = 3;
+      this._closedByServer = true;
+      if (this._onSlowClose) this._onSlowClose(this);
+      try {
+        if (typeof this._transport.terminate === "function") {
+          this._transport.terminate(1008, "slow_reader");
+        } else {
+          this._transport.close(1008, "slow_reader");
+        }
+      } catch {}
+      return;
+    }
+    this._transport.send(data);
+  }
+
+  send(data) {
+    if (this.readyState !== 1) {
+      throw new Error("WebSocket is not open");
+    }
+    if (!this._transport) {
+      this._preAttachQueue.push(data);
+      return;
+    }
+    this._sendToTransport(data);
+  }
+
+  close(code = 1000, reason = "") {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    this._closedByServer = true;
+    const safeCode = Number.isInteger(code) && (code === 1000 || (code >= 3000 && code <= 4999) || (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006))
+      ? code
+      : 1000;
+    const safeReason = typeof reason === "string" ? reason.slice(0, 120) : "";
+    if (!this._transport) {
+      this._pendingClose = { code: safeCode, reason: safeReason };
+      return;
+    }
+    try {
+      this._transport.close(safeCode, safeReason);
+    } catch {}
+  }
+
+  serializeAttachment(value) {
+    const json = JSON.stringify(value);
+    if (Buffer.byteLength(json, "utf8") > MAX_ATTACHMENT_BYTES) {
+      throw new Error("WebSocket attachment exceeds 2048 byte limit");
+    }
+    if (this._useJsonAttachments) {
+      this._attachmentJson = json;
+      this._attachmentObj = null;
+    } else {
+      this._attachmentObj = cloneValue(value);
+      this._attachmentJson = null;
+    }
+  }
+
+  deserializeAttachment() {
+    if (this._useJsonAttachments) {
+      return this._attachmentJson === null ? null : JSON.parse(this._attachmentJson);
+    }
+    return this._attachmentObj === null ? null : cloneValue(this._attachmentObj);
+  }
+}
+
+// Per-DO FIFO execution gate matching Cloudflare Durable Object ordering:
+// - One event runs at a time per DO; storage calls never let another event interleave.
+// - blockConcurrencyWhile() holds the gate across all awaits including external fetches.
+// - Inter-DO stub.fetch() outside blockConcurrencyWhile() releases the caller's gate
+//   while in flight and re-acquires it on return, preventing AB-BA deadlocks and freezes.
+const activeDoContext = new AsyncLocalStorage();
+
+class ObjectGate {
+  constructor(bypass = false) {
+    this.bypass = bypass;
+    this.locked = false;
+    this.queue = [];
+    this.blockDepth = 0;
+  }
+
+  acquire() {
+    if (this.bypass) return Promise.resolve();
+    if (!this.locked) {
+      this.locked = true;
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.queue.push(resolve);
+    });
+  }
+
+  release() {
+    if (this.bypass) return;
+    if (this.queue.length > 0) {
+      const next = this.queue.shift();
+      next();
+    } else {
+      this.locked = false;
+    }
+  }
+
+  async run(host, fn) {
+    await this.acquire();
+    try {
+      return await activeDoContext.run({ host }, fn);
+    } finally {
+      this.release();
+    }
+  }
+
+  async runWithoutLock(fn) {
+    if (this.bypass || !this.locked || this.blockDepth > 0) {
+      return await fn();
+    }
+    this.release();
+    try {
+      return await fn();
+    } finally {
+      await this.acquire();
+    }
+  }
+
+  get pendingCount() {
+    return this.queue.length;
+  }
+}
+
+export class DurableObjectId {
+  constructor(namespace, name) {
+    this._namespace = namespace;
+    this.name = name;
+    this._str = `${namespace}:${name}`;
+  }
+  toString() {
+    return this._str;
+  }
+  equals(other) {
+    return Boolean(other && other._str === this._str);
+  }
+}
+
+// SQLite-backed + memory-tiered KV storage for a single Durable Object.
+class TieredKvStorage {
+  constructor({ db, dbPath, namespace, objectId, alarmScheduler, onWrite }) {
+    this._db = db;
+    this._dbPath = dbPath;
+    this._ns = namespace;
+    this._id = objectId;
+    this._alarms = alarmScheduler;
+    this._onWrite = onWrite || null;
+    this._mem = new Map();
+    this._persisted = new Map(); // key -> cloned object/value
+    this._persistedJson = new Map(); // key -> last JSON written to SQLite (for write-on-change)
+    this._hydrated = false;
+
+    this._stmtLoadAll = db.prepare("SELECT k, v FROM do_kv WHERE ns = ? AND obj_id = ?");
+    this._stmtPut = db.prepare("INSERT OR REPLACE INTO do_kv (ns, obj_id, k, v) VALUES (?, ?, ?, ?)");
+    this._stmtDelOne = db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ? AND k = ?");
+    this._stmtDelAll = db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ?");
+  }
+
+  _ensureHydrated() {
+    if (this._hydrated) return;
+    const rows = this._stmtLoadAll.all(this._ns, this._id);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      this._persistedJson.set(row.k, row.v);
+      try {
+        this._persisted.set(row.k, JSON.parse(row.v));
+      } catch {
+        this._persisted.set(row.k, row.v);
+      }
+    }
+    this._hydrated = true;
+  }
+
+  getPersistedKeyCount() {
+    this._ensureHydrated();
+    return this._persisted.size;
+  }
+
+  async get(keyOrKeys) {
+    this._ensureHydrated();
+    if (Array.isArray(keyOrKeys)) {
+      const out = new Map();
+      for (let i = 0; i < keyOrKeys.length; i++) {
+        const k = keyOrKeys[i];
+        const v = isMemoryOnlyKey(k) ? this._mem.get(k) : this._persisted.get(k);
+        if (v !== undefined) out.set(k, cloneValue(v));
+      }
+      return out;
+    }
+    const v = isMemoryOnlyKey(keyOrKeys) ? this._mem.get(keyOrKeys) : this._persisted.get(keyOrKeys);
+    return v === undefined ? undefined : cloneValue(v);
+  }
+
+  async put(keyOrEntries, value) {
+    this._ensureHydrated();
+    if (typeof keyOrEntries === "object" && keyOrEntries !== null && !Array.isArray(keyOrEntries)) {
+      const entries = Object.entries(keyOrEntries);
+      for (let i = 0; i < entries.length; i++) {
+        this._putOne(entries[i][0], entries[i][1]);
+      }
+      return;
+    }
+    this._putOne(keyOrEntries, value);
+  }
+
+  _putOne(key, value) {
+    if (isMemoryOnlyKey(key)) {
+      this._mem.set(key, cloneValue(value));
+      return;
+    }
+    const json = JSON.stringify(value);
+    if (this._persistedJson.get(key) === json) {
+      // Unchanged: skip SQLite write.
+      return;
+    }
+    this._stmtPut.run(this._ns, this._id, key, json);
+    this._persistedJson.set(key, json);
+    this._persisted.set(key, cloneValue(value));
+    if (this._onWrite) this._onWrite("kv_put", key);
+  }
+
+  async delete(keyOrKeys) {
+    this._ensureHydrated();
+    if (Array.isArray(keyOrKeys)) {
+      if (keyOrKeys.length > MAX_DELETE_BATCH_KEYS) {
+        throw new Error(`Cannot delete more than ${MAX_DELETE_BATCH_KEYS} keys at once`);
+      }
+      let deleted = 0;
+      for (let i = 0; i < keyOrKeys.length; i++) {
+        if (this._deleteOne(keyOrKeys[i])) deleted++;
+      }
+      return deleted;
+    }
+    return this._deleteOne(keyOrKeys);
+  }
+
+  _deleteOne(key) {
+    if (isMemoryOnlyKey(key)) {
+      return this._mem.delete(key);
+    }
+    const existed = this._persisted.delete(key);
+    this._persistedJson.delete(key);
+    if (existed) {
+      this._stmtDelOne.run(this._ns, this._id, key);
+      if (this._onWrite) this._onWrite("kv_delete", key);
+    }
+    return existed;
+  }
+
+  async deleteAll() {
+    this._ensureHydrated();
+    const hadPersisted = this._persisted.size > 0;
+    this._mem.clear();
+    this._persisted.clear();
+    this._persistedJson.clear();
+    if (hadPersisted) {
+      this._stmtDelAll.run(this._ns, this._id);
+      // Erasure guarantee: truncate WAL so deleted room bans and address hashes
+      // are immediately erased from both the main DB and the WAL file.
+      try {
+        this._db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        enforceOwnerOnlyPerms(this._dbPath);
+      } catch {
+        // Checkpoint may defer if another statement is busy; shutdown always truncates.
+      }
+      if (this._onWrite) this._onWrite("kv_deleteAll", "*");
+    }
+  }
+
+  async list(options = {}) {
+    this._ensureHydrated();
+    const { prefix = "", start, end, limit, reverse = false } = options;
+    const allKeys = [];
+    for (const k of this._mem.keys()) {
+      if (k.startsWith(prefix)) allKeys.push(k);
+    }
+    for (const k of this._persisted.keys()) {
+      if (k.startsWith(prefix)) allKeys.push(k);
+    }
+    allKeys.sort();
+    if (reverse) allKeys.reverse();
+    const out = new Map();
+    for (let i = 0; i < allKeys.length; i++) {
+      const k = allKeys[i];
+      if (start !== undefined && k < start) continue;
+      if (end !== undefined && k >= end) continue;
+      const v = isMemoryOnlyKey(k) ? this._mem.get(k) : this._persisted.get(k);
+      out.set(k, cloneValue(v));
+      if (typeof limit === "number" && out.size >= limit) break;
+    }
+    return out;
+  }
+
+  async getAlarm() {
+    return this._alarms.getAlarm(this._ns, this._id);
+  }
+
+  async setAlarm(scheduledTime) {
+    const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : Number(scheduledTime);
+    if (!Number.isFinite(ts)) throw new Error("Invalid alarm timestamp");
+    this._alarms.setAlarm(this._ns, this._id, Math.floor(ts));
+  }
+
+  async deleteAlarm() {
+    this._alarms.deleteAlarm(this._ns, this._id);
+  }
+}
+
+// SQLite storage.sql adapter for SQLite-backed Durable Objects (Directory).
+class SqlStorageAdapter {
+  constructor({ db, onWrite }) {
+    this._db = db;
+    this._onWrite = onWrite || null;
+    this._stmtCache = new Map();
+  }
+
+  _prepare(query) {
+    let stmt = this._stmtCache.get(query);
+    if (!stmt) {
+      stmt = this._db.prepare(query);
+      if (this._stmtCache.size > 200) {
+        const oldest = this._stmtCache.keys().next().value;
+        this._stmtCache.delete(oldest);
+      }
+      this._stmtCache.set(query, stmt);
+    }
+    return stmt;
+  }
+
+  exec(query, ...bindings) {
+    const stmt = this._prepare(query);
+    const upper = query.trimStart().slice(0, 12).toUpperCase();
+    const isRead = upper.startsWith("SELECT") || upper.startsWith("PRAGMA") || upper.startsWith("WITH") || upper.startsWith("EXPLAIN");
+    if (isRead) {
+      const rows = stmt.all(...bindings);
+      return {
+        toArray: () => rows,
+        one: () => rows[0],
+        rowsRead: rows.length,
+        rowsWritten: 0,
+        [Symbol.iterator]() {
+          return rows[Symbol.iterator]();
+        },
+      };
+    }
+    const info = stmt.run(...bindings);
+    const changes = Number(info?.changes ?? 0);
+    if (this._onWrite) this._onWrite("sql_write", query.slice(0, 48), changes);
+    return {
+      toArray: () => [],
+      one: () => undefined,
+      rowsRead: 0,
+      rowsWritten: changes,
+      [Symbol.iterator]() {
+        return [][Symbol.iterator]();
+      },
+    };
+  }
+}
+
+// Persistent alarm scheduler backed by SQLite do_alarms table.
+class AlarmScheduler {
+  constructor(db, onFire) {
+    this._db = db;
+    this._onFire = onFire;
+    this._timers = new Map(); // "ns\0id" -> Timeout
+    this._closed = false;
+
+    this._stmtGet = db.prepare("SELECT alarm_ms FROM do_alarms WHERE ns = ? AND obj_id = ?");
+    this._stmtSet = db.prepare("INSERT OR REPLACE INTO do_alarms (ns, obj_id, alarm_ms) VALUES (?, ?, ?)");
+    this._stmtDel = db.prepare("DELETE FROM do_alarms WHERE ns = ? AND obj_id = ?");
+    this._stmtAll = db.prepare("SELECT ns, obj_id, alarm_ms FROM do_alarms ORDER BY alarm_ms ASC");
+  }
+
+  _key(ns, objId) {
+    return `${ns}\0${objId}`;
+  }
+
+  getAlarm(ns, objId) {
+    const row = this._stmtGet.get(ns, objId);
+    return row ? Number(row.alarm_ms) : null;
+  }
+
+  setAlarm(ns, objId, alarmMs) {
+    this._stmtSet.run(ns, objId, alarmMs);
+    this._scheduleTimer(ns, objId, alarmMs);
+  }
+
+  deleteAlarm(ns, objId) {
+    const k = this._key(ns, objId);
+    const prev = this._timers.get(k);
+    if (prev) {
+      clearTimeout(prev);
+      this._timers.delete(k);
+    }
+    const existing = this._stmtGet.get(ns, objId);
+    if (existing) {
+      this._stmtDel.run(ns, objId);
+    }
+  }
+
+  _scheduleTimer(ns, objId, alarmMs) {
+    if (this._closed) return;
+    const k = this._key(ns, objId);
+    const prev = this._timers.get(k);
+    if (prev) clearTimeout(prev);
+
+    const delay = Math.max(0, alarmMs - Date.now());
+    if (delay > MAX_TIMEOUT_MS) {
+      const t = setTimeout(() => {
+        this._timers.delete(k);
+        const current = this.getAlarm(ns, objId);
+        if (current !== null) this._scheduleTimer(ns, objId, current);
+      }, MAX_TIMEOUT_MS);
+      if (typeof t.unref === "function") t.unref();
+      this._timers.set(k, t);
+      return;
+    }
+
+    const t = setTimeout(() => {
+      this._timers.delete(k);
+      if (this._closed) return;
+      const current = this.getAlarm(ns, objId);
+      if (current === null || current > Date.now() + 5) {
+        if (current !== null) this._scheduleTimer(ns, objId, current);
+        return;
+      }
+      // Clear alarm before invoking alarm(), matching Cloudflare semantics.
+      this._stmtDel.run(ns, objId);
+      Promise.resolve(this._onFire(ns, objId)).catch(() => {});
+    }, delay);
+    if (typeof t.unref === "function") t.unref();
+    this._timers.set(k, t);
+  }
+
+  async startAndFireOverdue() {
+    const rows = this._stmtAll.all();
+    const now = Date.now();
+    const overdue = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (Number(row.alarm_ms) <= now) {
+        this._stmtDel.run(row.ns, row.obj_id);
+        overdue.push(row);
+      } else {
+        this._scheduleTimer(row.ns, row.obj_id, Number(row.alarm_ms));
+      }
+    }
+    for (let i = 0; i < overdue.length; i++) {
+      try {
+        await this._onFire(overdue[i].ns, overdue[i].obj_id);
+      } catch {
+        // Individual overdue alarm failure must not prevent other alarms from firing.
+      }
+    }
+    return overdue.length;
+  }
+
+  stop() {
+    this._closed = true;
+    for (const t of this._timers.values()) clearTimeout(t);
+    this._timers.clear();
+  }
+}
+
+// Host container for a single Durable Object instance.
+class DurableObjectHost {
+  constructor({ namespace, objectId, Cls, env, storage, bypassGate = false }) {
+    this.namespace = namespace;
+    this.objectId = objectId;
+    this.gate = new ObjectGate(bypassGate);
+    this.sockets = new Set(); // { ws: RelayWebSocket, tags: string[] }
+    this.lastActivityAt = Date.now();
+    this.storage = storage;
+
+    const host = this;
+    this.state = {
+      id: new DurableObjectId(namespace, objectId),
+      storage,
+      blockConcurrencyWhile(fn) {
+        host.gate.blockDepth++;
+        return Promise.resolve()
+          .then(fn)
+          .finally(() => {
+            host.gate.blockDepth = Math.max(0, host.gate.blockDepth - 1);
+          });
+      },
+      acceptWebSocket(ws, tags = []) {
+        ws._tags = Array.isArray(tags) ? [...tags] : [];
+        ws._doHost = host;
+        host.sockets.add(ws);
+        host.lastActivityAt = Date.now();
+      },
+      getWebSockets(tag) {
+        const out = [];
+        for (const ws of host.sockets) {
+          if (ws.readyState === 3) continue;
+          if (!tag || ws._tags.includes(tag)) out.push(ws);
+        }
+        return out;
+      },
+      getTags(ws) {
+        return ws && Array.isArray(ws._tags) ? [...ws._tags] : [];
+      },
+      setWebSocketAutoResponse() {
+        // No-op: ping/pong handled at transport layer.
+      },
+    };
+
+    this.instance = new Cls(this.state, env);
+  }
+
+  touch() {
+    this.lastActivityAt = Date.now();
+  }
+
+  get openSocketCount() {
+    let n = 0;
+    for (const ws of this.sockets) {
+      if (ws.readyState !== 3) n++;
+    }
+    return n;
+  }
+
+  async dispatchFetch(request) {
+    this.touch();
+    const req = typeof request === "string" ? new Request(request) : request;
+    return await this.gate.run(this, async () => {
+      this.touch();
+      return await this.instance.fetch(req);
+    });
+  }
+
+  async dispatchWebSocketMessage(ws, message) {
+    this.touch();
+    return await this.gate.run(this, async () => {
+      this.touch();
+      if (typeof this.instance.webSocketMessage === "function") {
+        await this.instance.webSocketMessage(ws, message);
+      }
+    });
+  }
+
+  async dispatchWebSocketClose(ws, code, reason, wasClean) {
+    this.touch();
+    this.sockets.delete(ws);
+    ws.readyState = 3;
+    return await this.gate.run(this, async () => {
+      this.touch();
+      if (typeof this.instance.webSocketClose === "function") {
+        await this.instance.webSocketClose(ws, code, reason, wasClean);
+      }
+    });
+  }
+
+  async dispatchWebSocketError(ws, error) {
+    this.touch();
+    this.sockets.delete(ws);
+    ws.readyState = 3;
+    return await this.gate.run(this, async () => {
+      this.touch();
+      if (typeof this.instance.webSocketError === "function") {
+        await this.instance.webSocketError(ws, error);
+      }
+    });
+  }
+
+  async dispatchAlarm() {
+    this.touch();
+    return await this.gate.run(this, async () => {
+      this.touch();
+      if (typeof this.instance.alarm === "function") {
+        await this.instance.alarm();
+      }
+    });
+  }
+}
+
+// Durable Object Namespace binding (env.PUBLIC_ROOMS, env.DIRECTORY, env.MATCHMAKER, env.ROOMS, env.STATS).
+class LocalDurableObjectNamespace {
+  constructor({ name, Cls, getEnv, createStorage, bypassGate = false }) {
+    this.name = name;
+    this._Cls = Cls;
+    this._getEnv = getEnv;
+    this._createStorage = createStorage;
+    this._bypassGate = bypassGate;
+    this._hosts = new Map(); // objectId -> DurableObjectHost
+  }
+
+  idFromName(name) {
+    return new DurableObjectId(this.name, String(name));
+  }
+
+  idFromString(str) {
+    const prefix = `${this.name}:`;
+    const id = str.startsWith(prefix) ? str.slice(prefix.length) : str;
+    return new DurableObjectId(this.name, id);
+  }
+
+  newUniqueId() {
+    return new DurableObjectId(this.name, randomBytes(16).toString("hex"));
+  }
+
+  _getOrCreateHost(objectId) {
+    let host = this._hosts.get(objectId);
+    if (!host) {
+      const storage = this._createStorage(this.name, objectId);
+      host = new DurableObjectHost({
+        namespace: this.name,
+        objectId,
+        Cls: this._Cls,
+        env: this._getEnv(),
+        storage,
+        bypassGate: this._bypassGate,
+      });
+      this._hosts.set(objectId, host);
+    }
+    return host;
+  }
+
+  get(id) {
+    const objectId = id instanceof DurableObjectId ? id.name : String(id);
+    const ns = this;
+    return {
+      id: id instanceof DurableObjectId ? id : new DurableObjectId(ns.name, objectId),
+      async fetch(input, init) {
+        const req = input instanceof Request ? input : new Request(input, init);
+        const target = ns._getOrCreateHost(objectId);
+        const caller = activeDoContext.getStore()?.host;
+        if (caller && caller !== target) {
+          return await caller.gate.runWithoutLock(() => target.dispatchFetch(req));
+        }
+        return await target.dispatchFetch(req);
+      },
+    };
+  }
+
+  sweepIdle(idleTtlMs, now = Date.now()) {
+    let unloaded = 0;
+    for (const [id, host] of this._hosts) {
+      if (host.openSocketCount > 0) continue;
+      if (host.gate.locked || host.gate.pendingCount > 0) continue;
+      if (now - host.lastActivityAt >= idleTtlMs) {
+        this._hosts.delete(id);
+        unloaded++;
+      }
+    }
+    return unloaded;
+  }
+
+  get loadedCount() {
+    return this._hosts.size;
+  }
+
+  getAllOpenSockets() {
+    const out = [];
+    for (const host of this._hosts.values()) {
+      for (const ws of host.sockets) {
+        if (ws.readyState === 1) out.push(ws);
+      }
+    }
+    return out;
+  }
+
+  getMetrics() {
+    let sockets = 0;
+    let queued = 0;
+    for (const host of this._hosts.values()) {
+      sockets += host.openSocketCount;
+      queued += host.gate.pendingCount;
+    }
+    return { loaded: this._hosts.size, sockets, queued };
+  }
+}
+
+// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API.
+export class BoundedRateLimiter {
+  constructor({ name, limit, period, maxKeys = 50_000 }) {
+    this.name = name;
+    this.limitCount = limit;
+    this.periodMs = period * 1000;
+    this.maxKeys = maxKeys;
+    this._buckets = new Map(); // key -> { count, resetAt }
+  }
+
+  async limit({ key }) {
+    if (typeof key !== "string" || key.length === 0) {
+      return { success: false };
+    }
+    const now = Date.now();
+    let rec = this._buckets.get(key);
+    if (!rec || now >= rec.resetAt) {
+      if (rec) this._buckets.delete(key);
+      if (this._buckets.size >= this.maxKeys) {
+        this._evict(now);
+      }
+      rec = { count: 1, resetAt: now + this.periodMs };
+      this._buckets.set(key, rec);
+      return { success: true };
+    }
+    if (rec.count >= this.limitCount) {
+      return { success: false };
+    }
+    rec.count++;
+    return { success: true };
+  }
+
+  _evict(now) {
+    // First remove expired entries (bounded scan), then evict oldest if still at cap.
+    let scanned = 0;
+    for (const [k, v] of this._buckets) {
+      if (now >= v.resetAt) {
+        this._buckets.delete(k);
+      }
+      if (++scanned >= 256 && this._buckets.size < this.maxKeys) return;
+    }
+    while (this._buckets.size >= this.maxKeys) {
+      const oldest = this._buckets.keys().next().value;
+      if (oldest === undefined) break;
+      this._buckets.delete(oldest);
+    }
+  }
+
+  get size() {
+    return this._buckets.size;
+  }
+}
+
+// Parse [[ratelimits]] blocks (both active and commented v0.6.0 blocks) from relay/wrangler.toml.
+export function parseWranglerRateLimits(tomlText) {
+  const limits = {};
+  const lines = tomlText.split(/\r?\n/);
+  let inBlock = false;
+  let cur = {};
+  const flush = () => {
+    if (cur.name && Number.isFinite(cur.limit) && Number.isFinite(cur.period)) {
+      limits[cur.name] = { limit: cur.limit, period: cur.period };
+    }
+    cur = {};
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].trim().replace(/^#\s?/, "").trim();
+    if (raw === "[[ratelimits]]") {
+      if (inBlock) flush();
+      inBlock = true;
+      cur = {};
+      continue;
+    }
+    if (inBlock) {
+      if (raw.startsWith("[[") || (raw.startsWith("[") && raw.endsWith("]"))) {
+        flush();
+        inBlock = false;
+        continue;
+      }
+      const nameMatch = /^name\s*=\s*"([A-Z0-9_]+)"/.exec(raw);
+      if (nameMatch) cur.name = nameMatch[1];
+      const simpleMatch = /^simple\s*=\s*\{\s*limit\s*=\s*(\d+)\s*,\s*period\s*=\s*(\d+)\s*\}/.exec(raw);
+      if (simpleMatch) {
+        cur.limit = Number(simpleMatch[1]);
+        cur.period = Number(simpleMatch[2]);
+      }
+    }
+  }
+  if (inBlock) flush();
+  return limits;
+}
+
+// Default rate-limit budgets matching relay/wrangler.toml (used if wrangler.toml is not adjacent).
+export const DEFAULT_RATE_LIMITS = {
+  OPENS: { limit: 10, period: 60 },
+  KNOCKS: { limit: 12, period: 60 },
+  TOKENS: { limit: 10, period: 60 },
+  SHARES: { limit: 10, period: 60 },
+  SYNCS: { limit: 30, period: 60 },
+  ROOMS_LIST: { limit: 60, period: 60 },
+  ROOMS_JOIN: { limit: 180, period: 60 },
+  ROOMS_CREATE: { limit: 15, period: 60 },
+  MATCH_ENQUEUE: { limit: 60, period: 60 },
+  MATCH_STATUS: { limit: 120, period: 60 },
+  MATCH_STATUS_IP: { limit: 1200, period: 60 },
+  MATCH_BLOCK_IP: { limit: 120, period: 60 },
+  RADIO_JOIN: { limit: 60, period: 60 },
+  OWNER_ADMIN: { limit: 30, period: 60 },
+};
+
+// Lightweight bounded in-memory KV namespace for legacy PLAYLISTS / SYNC bindings.
+class LocalKVNamespace {
+  constructor(maxKeys = 10_000) {
+    this._map = new Map();
+    this._maxKeys = maxKeys;
+  }
+  async get(key, type) {
+    const rec = this._map.get(key);
+    if (!rec) return null;
+    if (rec.exp && Date.now() >= rec.exp) {
+      this._map.delete(key);
+      return null;
+    }
+    if (type === "json") return JSON.parse(rec.val);
+    return rec.val;
+  }
+  async put(key, value, opts = {}) {
+    if (this._map.size >= this._maxKeys && !this._map.has(key)) {
+      const oldest = this._map.keys().next().value;
+      if (oldest !== undefined) this._map.delete(oldest);
+    }
+    const exp = opts.expirationTtl ? Date.now() + opts.expirationTtl * 1000 : null;
+    this._map.set(key, { val: String(value), exp });
+  }
+  async delete(key) {
+    this._map.delete(key);
+  }
+}
+
+export async function createNodeRuntime({
+  dataDir,
+  envVars = {},
+  wranglerTomlPath,
+  idleTtlMs = DEFAULT_IDLE_TTL_MS,
+  idleSweepMs = DEFAULT_IDLE_SWEEP_MS,
+  useJsonAttachments = false,
+  rateLimitMaxKeys = 50_000,
+  rateLimitOverrides = null,
+  onStorageWrite = null,
+  _disableOrderingGateForTest = false,
+} = {}) {
+  if (!dataDir) {
+    throw new Error("dataDir is required");
+  }
+  installWorkersGlobals({ useJsonAttachments });
+
+  const relayMod = await import("../src/index.js");
+  const worker = relayMod.default;
+  const { Room, PublicRoom, Directory, Matchmaker, StatsCounter } = relayMod;
+
+  const kvDbPath = path.join(dataDir, "kv.sqlite");
+  const dirDbPath = path.join(dataDir, "directory.sqlite");
+  const kvDb = openPrivateSqlite(kvDbPath);
+  const dirDb = openPrivateSqlite(dirDbPath);
+
+  kvDb.exec(`
+    CREATE TABLE IF NOT EXISTS do_kv (
+      ns TEXT NOT NULL,
+      obj_id TEXT NOT NULL,
+      k TEXT NOT NULL,
+      v TEXT NOT NULL,
+      PRIMARY KEY (ns, obj_id, k)
+    );
+    CREATE TABLE IF NOT EXISTS do_alarms (
+      ns TEXT NOT NULL,
+      obj_id TEXT NOT NULL,
+      alarm_ms INTEGER NOT NULL,
+      PRIMARY KEY (ns, obj_id)
+    );
+  `);
+  enforceOwnerOnlyPerms(kvDbPath);
+  enforceOwnerOnlyPerms(dirDbPath);
+
+  // Load rate limit budgets from relay/wrangler.toml if present, falling back to defaults.
+  let rateLimitSpecs = { ...DEFAULT_RATE_LIMITS };
+  const candidateToml = wranglerTomlPath || path.resolve(path.dirname(new URL(import.meta.url).pathname), "../wrangler.toml");
+  if (fs.existsSync(candidateToml)) {
+    const parsed = parseWranglerRateLimits(fs.readFileSync(candidateToml, "utf8"));
+    rateLimitSpecs = { ...rateLimitSpecs, ...parsed };
+  }
+  if (rateLimitOverrides) {
+    rateLimitSpecs = { ...rateLimitSpecs, ...rateLimitOverrides };
+  }
+
+  const namespaces = {};
+  const alarms = new AlarmScheduler(kvDb, async (ns, objId) => {
+    const nsObj = namespaces[ns];
+    if (!nsObj) return;
+    const host = nsObj._getOrCreateHost(objId);
+    await host.dispatchAlarm();
+  });
+
+  const env = { ...envVars };
+
+  // Create bounded rate limiters for all configured bindings.
+  const limiters = {};
+  for (const [name, spec] of Object.entries(rateLimitSpecs)) {
+    if (env[name] === null) {
+      // Explicit null in envVars allows tests to simulate a missing limiter.
+      delete env[name];
+      continue;
+    }
+    if (env[name] && typeof env[name].limit === "function") {
+      limiters[name] = env[name];
+      continue;
+    }
+    const lim = new BoundedRateLimiter({
+      name,
+      limit: spec.limit,
+      period: spec.period,
+      maxKeys: rateLimitMaxKeys,
+    });
+    limiters[name] = lim;
+    env[name] = lim;
+  }
+
+  // Optional KV bindings for legacy routes.
+  if (!env.PLAYLISTS) env.PLAYLISTS = new LocalKVNamespace();
+  if (!env.SYNC) env.SYNC = new LocalKVNamespace();
+
+  const createKvStorage = (ns, objId) =>
+    new TieredKvStorage({
+      db: kvDb,
+      dbPath: kvDbPath,
+      namespace: ns,
+      objectId: objId,
+      alarmScheduler: alarms,
+      onWrite: onStorageWrite,
+    });
+
+  const createDirectoryStorage = (ns, objId) => {
+    const sqlAdapter = new SqlStorageAdapter({ db: dirDb, onWrite: onStorageWrite });
+    return {
+      sql: sqlAdapter,
+      getAlarm: async () => alarms.getAlarm(ns, objId),
+      setAlarm: async (t) => {
+        const ts = t instanceof Date ? t.getTime() : Number(t);
+        if (!Number.isFinite(ts)) throw new Error("Invalid alarm timestamp");
+        alarms.setAlarm(ns, objId, Math.floor(ts));
+      },
+      deleteAlarm: async () => alarms.deleteAlarm(ns, objId),
+    };
+  };
+
+  const getEnv = () => env;
+  namespaces.ROOMS = new LocalDurableObjectNamespace({
+    name: "ROOMS",
+    Cls: Room,
+    getEnv,
+    createStorage: createKvStorage,
+    bypassGate: _disableOrderingGateForTest,
+  });
+  namespaces.PUBLIC_ROOMS = new LocalDurableObjectNamespace({
+    name: "PUBLIC_ROOMS",
+    Cls: PublicRoom,
+    getEnv,
+    createStorage: createKvStorage,
+    bypassGate: _disableOrderingGateForTest,
+  });
+  namespaces.DIRECTORY = new LocalDurableObjectNamespace({
+    name: "DIRECTORY",
+    Cls: Directory,
+    getEnv,
+    createStorage: createDirectoryStorage,
+    bypassGate: _disableOrderingGateForTest,
+  });
+  namespaces.MATCHMAKER = new LocalDurableObjectNamespace({
+    name: "MATCHMAKER",
+    Cls: Matchmaker,
+    getEnv,
+    createStorage: createKvStorage,
+    bypassGate: _disableOrderingGateForTest,
+  });
+  namespaces.STATS = new LocalDurableObjectNamespace({
+    name: "STATS",
+    Cls: StatsCounter,
+    getEnv,
+    createStorage: createKvStorage,
+    bypassGate: _disableOrderingGateForTest,
+  });
+
+  env.ROOMS = namespaces.ROOMS;
+  env.PUBLIC_ROOMS = namespaces.PUBLIC_ROOMS;
+  env.DIRECTORY = namespaces.DIRECTORY;
+  env.MATCHMAKER = namespaces.MATCHMAKER;
+  env.STATS = namespaces.STATS;
+
+  // ExecutionContext waitUntil tracker.
+  const pendingWaitUntil = new Set();
+  const makeCtx = () => ({
+    waitUntil(promise) {
+      const p = Promise.resolve(promise).catch(() => {});
+      pendingWaitUntil.add(p);
+      p.finally(() => pendingWaitUntil.delete(p));
+    },
+    passThroughOnException() {},
+  });
+
+  // Periodic idle DO unloading sweep.
+  let idleTimer = null;
+  if (idleSweepMs > 0) {
+    idleTimer = setInterval(() => {
+      const now = Date.now();
+      for (const ns of Object.values(namespaces)) {
+        ns.sweepIdle(idleTtlMs, now);
+      }
+    }, idleSweepMs);
+    if (typeof idleTimer.unref === "function") idleTimer.unref();
+  }
+
+  let closed = false;
+
+  return {
+    worker,
+    env,
+    namespaces,
+    limiters,
+    rateLimitSpecs,
+    kvDb,
+    dirDb,
+    kvDbPath,
+    dirDbPath,
+    makeCtx,
+    async fetch(request) {
+      return await worker.fetch(request, env, makeCtx());
+    },
+    async startAlarms() {
+      return await alarms.startAndFireOverdue();
+    },
+    sweepIdle(ttlMs = idleTtlMs, now = Date.now()) {
+      let total = 0;
+      for (const ns of Object.values(namespaces)) {
+        total += ns.sweepIdle(ttlMs, now);
+      }
+      return total;
+    },
+    getAllOpenSockets() {
+      const out = [];
+      for (const ns of Object.values(namespaces)) {
+        const list = ns.getAllOpenSockets();
+        for (let i = 0; i < list.length; i++) out.push(list[i]);
+      }
+      return out;
+    },
+    getMetrics() {
+      const pub = namespaces.PUBLIC_ROOMS.getMetrics();
+      const priv = namespaces.ROOMS.getMetrics();
+      const dir = namespaces.DIRECTORY.getMetrics();
+      const mm = namespaces.MATCHMAKER.getMetrics();
+      return {
+        sockets: pub.sockets + priv.sockets,
+        rooms: pub.loaded + priv.loaded,
+        publicRooms: pub.loaded,
+        privateRooms: priv.loaded,
+        directoryLoaded: dir.loaded,
+        matchmakerShards: mm.loaded,
+        queue: pub.queued + priv.queued + dir.queued + mm.queued,
+        waitUntilPending: pendingWaitUntil.size,
+      };
+    },
+    async drainWaitUntil(timeoutMs = 3000) {
+      if (pendingWaitUntil.size === 0) return;
+      await Promise.race([
+        Promise.allSettled([...pendingWaitUntil]),
+        new Promise((r) => setTimeout(r, timeoutMs)),
+      ]);
+    },
+    checkpointAndClose() {
+      if (closed) return;
+      closed = true;
+      if (idleTimer) clearInterval(idleTimer);
+      alarms.stop();
+      try {
+        kvDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {}
+      try {
+        dirDb.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } catch {}
+      try {
+        kvDb.close();
+      } catch {}
+      try {
+        dirDb.close();
+      } catch {}
+      enforceOwnerOnlyPerms(kvDbPath);
+      enforceOwnerOnlyPerms(dirDbPath);
+    },
+  };
+}

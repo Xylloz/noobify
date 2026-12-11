@@ -121,6 +121,11 @@ binding = "RELEASES"
 bucket_name = "noobify-releases"
 
 # v0.6.0 Public Rooms, Directory, Matchmaker, and House Radio (OFF BY DEFAULT).
+#
+# IMPORTANT: Do NOT deploy v0.6.0 public rooms, Directory, or Matchmaker as paid
+# Cloudflare Durable Objects. The public rooms relay runs on the self-hosted Node.js
+# runtime in relay/node/ (live.noobify.xyz behind Cloudflare Tunnel). The commented-out
+# v3 bindings below are kept only as the reference schema and rate-limit budget source.
 # To enable:
 #   1. Provision required Worker secrets (>= 32 chars each, never written here):
 #        npx wrangler@4 secret put DIRECTORY_SECRET   # internal HMAC auth between DOs
