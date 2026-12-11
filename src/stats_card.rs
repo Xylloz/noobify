@@ -697,22 +697,29 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool, switch: bool) -> Option
     if !card.artists.is_empty() {
         label(ui, "Top artists");
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover());
+        // (A third of the row each, its face in the middle of it and its name under: one
+        // too long for its third on two lines, not cut.)
         let gap = 10.0;
-        let side = ((row.width() - 2.0 * gap) / 3.0).min(84.0).floor();
-        let (area, _) = ui.allocate_exact_size(vec2(row.width(), side + 22.0), Sense::hover());
-        for (i, a) in card.artists.iter().take(3).enumerate() {
-            let cell = Rect::from_min_size(area.min + vec2(i as f32 * (side + gap), 0.0), vec2(side, side + 22.0));
+        let third = ((row.width() - 2.0 * gap) / 3.0).floor();
+        let side = third.min(84.0);
+        let font = FontId::proportional(12.5);
+        let names: Vec<_> = card.artists.iter().take(3).map(|a| {
+            let mut job = egui::text::LayoutJob::simple(a.name.clone(), font.clone(), p.text, third);
+            job.halign = egui::Align::Center;
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('\u{2026}');
+            ui.painter().layout_job(job)
+        }).collect();
+        let tall = names.iter().map(|g| g.size().y).fold(18.0, f32::max);
+        let (area, _) = ui.allocate_exact_size(vec2(row.width(), side + 4.0 + tall), Sense::hover());
+        for (i, (a, galley)) in card.artists.iter().take(3).zip(names).enumerate() {
+            let cell = Rect::from_min_size(area.min + vec2(i as f32 * (third + gap), 0.0), vec2(third, area.height()));
             let resp = ui.interact(cell, ui.scope_id().with(("card-artist", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&a.name);
-            let art = Rect::from_min_size(cell.min, vec2(side, side)).shrink(if resp.hovered() { 0.0 } else { 2.0 });
+            let art = Rect::from_center_size(pos2(cell.center().x, cell.top() + side / 2.0), vec2(side, side)).shrink(if resp.hovered() { 0.0 } else { 2.0 });
             cover(ui, art, a.art.as_deref(), side / 2.0, &a.name, Kind::Artist);
             rank(ui, art.left_top() + vec2(side * 0.15, side * 0.15), i);
-            let words = Rect::from_min_size(pos2(cell.left(), cell.top() + side + 4.0), vec2(side, 18.0));
-            let galley = ui.painter().layout_no_wrap(a.name.clone(), FontId::proportional(12.5), p.text);
-            if galley.size().x <= side {
-                ui.painter().galley(pos2(words.center().x - galley.size().x / 2.0, words.top()), galley, p.text);
-            } else {
-                text_in(ui, words, &a.name, 12.5, p.text);
-            }
+            // (Centred: a galley laid out centred is drawn from its middle.)
+            ui.painter().galley(pos2(cell.center().x, cell.top() + side + 4.0), galley, p.text);
             if resp.clicked() {
                 did = Some(Did::Go(artist_nav(&a.name)));
             }
@@ -1276,44 +1283,62 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
         // (A post's shape has the least room down it: smaller faces, so the tops stay.)
         let face_side = if format == Format::Portrait { 92.0 } else { 118.0 } * k;
         parts.push(Part {
-            tall: head_tall + face_side + 28.0 * k,
+            // (With room under the names, clear of the line over the foot.)
+            tall: head_tall + face_side + 28.0 * k + 18.0 * k,
             keep: 8,
             draw: Box::new(move |ui, rect| {
                 heading(ui, rect, "Top artists");
                 let row = rect.with_min_y(rect.top() + head_tall);
                 let shown = artists.len().min(3);
-                let side = face_side.min((row.width() - 24.0) / 3.0);
-                let slots = spotlight_slots(row.width(), side, side, shown);
+                // Each its third of the row: its face in the middle of it, its name centred
+                // under its face, as wide as the third.
+                let third = row.width() / 3.0;
+                let side = face_side.min(third - 24.0);
+                let first = row.left() + (row.width() - third * shown as f32) / 2.0;
                 for (i, a) in artists.iter().take(shown).enumerate() {
-                    let art = Rect::from_min_size(pos2(row.left() + slots[i], row.top()), vec2(side, side));
+                    let middle = first + third * (i as f32 + 0.5);
+                    let art = Rect::from_center_size(pos2(middle, row.top() + side / 2.0), vec2(side, side));
                     cover(ui, art, a.art.as_deref(), side / 2.0, &a.name, Kind::Artist);
-                    let room = (row.width() / shown as f32 - 8.0).max(side);
-                    let name_at = Rect::from_center_size(pos2(art.center().x, art.bottom() + 16.0 * k), vec2(room, 24.0 * k));
-                    let name_at = name_at.translate(vec2((row.left() - name_at.left()).max(0.0) + (row.right() - name_at.right()).min(0.0), 0.0));
                     let font = if i == 0 { bold(17.0) } else { font(16.0) };
-                    let wide = ui.painter().layout_no_wrap(a.name.clone(), font.clone(), ink).size().x;
-                    line_in(ui, if wide <= name_at.width() { Rect::from_center_size(name_at.center(), vec2(wide, name_at.height())) } else { name_at }, &a.name, font, ink);
+                    let room = third - 8.0;
+                    let wide = ui.painter().layout_no_wrap(a.name.clone(), font.clone(), ink).size().x.min(room);
+                    line_in(ui, Rect::from_center_size(pos2(middle, art.bottom() + 16.0 * k), vec2(wide, 24.0 * k)), &a.name, font, ink);
                 }
             }),
         });
     }
     if !card.songs.is_empty() {
         let songs = &card.songs;
-        // (Two beside a wide one's rhythm: three leave them no room.)
+        // (Two beside a wide one's rhythm: three leave them no room. Each with room for its
+        // title on two lines, where one has no room for the whole of it.)
         let n = songs.len().min(if wide { 2 } else { 3 });
+        // (Wide: the right column's width less a cover, see the columns below.)
+        let title_room = (inner.width() - 2.0 * gap) * WIDE_RIGHT - 44.0 * k - 12.0;
+        let two = wide && songs.iter().take(n).any(|s| ui.painter().layout_no_wrap(s.name.clone(), bold(17.0), ink).size().x > title_room);
+        let row_tall = if two { 64.0 } else { 52.0 } * k;
         let side = if wide { &mut right } else { &mut parts };
         side.push(Part {
-            tall: head_tall + n as f32 * 52.0 * k,
+            tall: head_tall + n as f32 * row_tall,
             keep: 6,
             draw: Box::new(move |ui, rect| {
                 heading(ui, rect, "Top songs");
                 for (i, s) in songs.iter().take(n).enumerate() {
-                    let row = Rect::from_min_size(pos2(rect.left(), rect.top() + head_tall + i as f32 * 52.0 * k), vec2(rect.width(), 52.0 * k));
+                    let row = Rect::from_min_size(pos2(rect.left(), rect.top() + head_tall + i as f32 * row_tall), vec2(rect.width(), row_tall));
                     let art = Rect::from_min_size(pos2(row.left(), row.center().y - 22.0 * k), vec2(44.0 * k, 44.0 * k));
                     cover(ui, art, s.art.as_deref(), 8.0, &s.name, Kind::Album);
                     let words = Rect::from_min_max(pos2(art.right() + 12.0, art.top()), pos2(row.right(), art.bottom()));
-                    line_in(ui, words.with_max_y(words.center().y + 1.0), &s.name, bold(17.0), ink);
-                    line_in(ui, words.with_min_y(words.center().y + 3.0), &s.by, font(15.0), quiet);
+                    let one = ui.painter().layout_no_wrap(s.name.clone(), bold(17.0), ink).size().x <= words.width();
+                    if one || !wide {
+                        line_in(ui, words.with_max_y(words.center().y + 1.0), &s.name, bold(17.0), ink);
+                        line_in(ui, words.with_min_y(words.center().y + 3.0), &s.by, font(15.0), quiet);
+                    } else {
+                        let title = two_lines(ui, &s.name, bold(17.0), ink, words.width());
+                        let by_tall = 20.0 * k;
+                        let top = row.center().y - (title.size().y + 2.0 + by_tall) / 2.0;
+                        let below = top + title.size().y + 2.0;
+                        ui.painter().galley(pos2(words.left(), top), title, ink);
+                        line_in(ui, Rect::from_min_max(pos2(words.left(), below), pos2(words.right(), below + by_tall)), &s.by, font(15.0), quiet);
+                    }
                 }
             }),
         });
@@ -1373,8 +1398,9 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
     // Down one column, or two side by side; the foot at the bottom.
     let body = inner.with_max_y(inner.bottom() - foot - gap * 0.5);
     let columns: Vec<(Rect, Vec<Part>)> = if wide {
-        let half = (body.width() - 2.0 * gap) / 2.0;
-        vec![(body.with_max_x(body.left() + half), parts), (body.with_min_x(body.right() - half), right)]
+        // (Half each: the left has no room to give, its "Since September 2024" whole.)
+        let room = body.width() - 2.0 * gap;
+        vec![(body.with_max_x(body.left() + room * (1.0 - WIDE_RIGHT)), parts), (body.with_min_x(body.right() - room * WIDE_RIGHT), right)]
     } else {
         vec![(body, parts)]
     };
@@ -1407,6 +1433,18 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
         ]),
     );
     ui.allocate_rect(whole, Sense::hover());
+}
+
+/// How much of a wide card's room its right column takes.
+const WIDE_RIGHT: f32 = 0.5;
+
+/// `text` laid out on at most two lines `width` wide, the second cut short only where
+/// even two have no room for it.
+fn two_lines(ui: &Ui, text: &str, font: FontId, colour: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, colour, width);
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('\u{2026}');
+    ui.painter().layout_job(job)
 }
 
 fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: &Card) {
@@ -1976,6 +2014,46 @@ mod tests {
         })
     }
 
+    /// On a friend's card the three artists take the row's width, a third each, and a
+    /// name too long for its third goes on two lines: "The Lamplighters" whole, centred
+    /// under its picture (it was "The Lampli…", a quarter of the row empty beside it).
+    #[test]
+    fn a_friends_top_artists_take_the_row_and_their_names_are_whole() {
+        for width in [330.0, 340.0] {
+            let mut card = probe::full_card(23);
+            card.artists = ["Vela", "Mono Harbor", "The Lamplighters"].map(|n| Pick { name: n.into(), by: String::new(), art: None }).to_vec();
+            let shapes = probe::shapes(vec2(width, 2000.0), |ui| {
+                ui.set_width(width);
+                show(ui, &Who { name: "Alex", pic: None, own: false }, &Body::Card(&card));
+            });
+            let texts = probe::texts(&shapes);
+            let faces: Vec<Rect> = probe::leaves(&shapes)
+                .into_iter()
+                .filter_map(|(s, _)| match s {
+                    egui::Shape::Rect(r) if r.rect.width() >= 60.0 && (r.rect.width() - r.rect.height()).abs() < 1.0 && f32::from(r.corner_radius.nw) >= r.rect.width() / 2.0 - 2.0 => Some(r.rect),
+                    _ => None,
+                })
+                .fold(Vec::<Rect>::new(), |mut seen, r| {
+                    if !seen.iter().any(|s| (s.center() - r.center()).length() < 2.0) {
+                        seen.push(r);
+                    }
+                    seen
+                });
+            assert_eq!(faces.len(), 3, "{width}: {faces:?}");
+            // (As much room after the last as before the first: no empty end.)
+            let first = faces.iter().map(|f| f.left()).fold(f32::INFINITY, f32::min);
+            let last = faces.iter().map(|f| f.right()).fold(0.0, f32::max);
+            assert!((width - last) - first <= 8.0, "{width}: the faces run {first}..{last}, {} empty at the row's end", width - last);
+            for name in ["Vela", "Mono Harbor", "The Lamplighters"] {
+                let parts: Vec<_> = texts.iter().filter(|t| t.text == name || t.text.replace('\n', " ") == name).collect();
+                let t = parts.first().unwrap_or_else(|| panic!("{width}: {name} isn't written: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>()));
+                assert!(t.whole, "{width}: {name:?} is cut");
+                let face = faces.iter().min_by(|a, b| (a.center().x - t.rect.center().x).abs().total_cmp(&(b.center().x - t.rect.center().x).abs())).unwrap();
+                assert!((t.rect.center().x - face.center().x).abs() <= 1.5, "{width}: {name:?} is {} off its picture's middle", t.rect.center().x - face.center().x);
+            }
+        }
+    }
+
     /// Every heading has room under it: 5 points at least between its line and what
     /// it is over (there were under 2: "This month (30d)" sat on its tiles).
     #[test]
@@ -2346,6 +2424,82 @@ mod format_tests {
                 }
             }
         }
+    }
+
+    /// Each top artist's name sits right under its own picture, centred on it, and the
+    /// row keeps clear of the line over the foot.
+    #[test]
+    fn each_artist_name_is_centred_under_its_picture() {
+        let mut card = Card { span: Span::Week, ..probe::rich_card(12) };
+        card.artists = vec![probe_pick("Frank Ocean"), probe_pick("Tame Impala"), probe_pick("SZA")];
+        for skin in [Skin::Theme("Midnight"), Skin::Theme("Skyline")] {
+            for format in [Format::Portrait, Format::Story] {
+                for span in [Span::Week, Span::Year] {
+                    let card = Card { span, ..card.clone() };
+                    let _lent = skin.palette().map(crate::theme::lend);
+                    let size = format.points().unwrap();
+                    let room = Rect::from_min_size(pos2(crate::poster::FRAME, crate::poster::FRAME), size - vec2(2.0, 2.0) * crate::poster::FRAME);
+                    let shapes = probe::shapes(size, |ui| {
+                        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+                        inner.set_clip_rect(room);
+                        poster_fixed(&mut inner, "Kay", None, &card, format);
+                    });
+                    // The faces: round squares, a picture's size.
+                    let faces: Vec<Rect> = probe::leaves(&shapes)
+                        .into_iter()
+                        .filter_map(|(s, _)| match s {
+                            Shape::Rect(r) if r.rect.width() >= 60.0 && (r.rect.width() - r.rect.height()).abs() < 1.0 && f32::from(r.corner_radius.nw) >= r.rect.width() / 2.0 - 2.0 => Some(r.rect),
+                            _ => None,
+                        })
+                        .filter(|r| r.top() > room.top() + 300.0)
+                        .collect();
+                    let texts = probe::texts(&shapes);
+                    let line = probe::leaves(&shapes)
+                        .into_iter()
+                        .filter_map(|(s, _)| match s {
+                            Shape::LineSegment { points, .. } if (points[0].y - points[1].y).abs() < 0.5 && (points[1].x - points[0].x).abs() > room.width() * 0.5 => Some(points[0].y),
+                            _ => None,
+                        })
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    for a in &card.artists {
+                        let t = texts.iter().find(|t| t.text == a.name).unwrap_or_else(|| panic!("{format:?}: no {:?}", a.name));
+                        assert!(t.whole, "{format:?}: {:?} is cut", a.name);
+                        let face = faces.iter().filter(|f| f.bottom() <= t.rect.top() + 1.0).min_by(|x, y| (x.center().x - t.rect.center().x).abs().total_cmp(&(y.center().x - t.rect.center().x).abs())).unwrap_or_else(|| panic!("{format:?}: no face over {:?} among {faces:?}", a.name));
+                        let off = t.rect.center().x - face.center().x;
+                        assert!(off.abs() <= 1.0, "{format:?} {span:?}: {:?} sits {off:.1} off its picture's middle", a.name);
+                        assert!(line - t.rect.bottom() >= 20.0, "{format:?} {span:?}: {:?} is {:.1} over the foot's line", a.name, line - t.rect.bottom());
+                    }
+                }
+            }
+        }
+    }
+
+    /// A long song title is written whole in every shape: on two lines where one has no
+    /// room for it, never cut.
+    #[test]
+    fn a_long_song_title_is_written_whole_in_every_shape() {
+        let mut card = Card { span: Span::Week, ..probe::rich_card(12) };
+        card.songs = vec![
+            Pick { name: "The Less I Know the Better".into(), by: "Tame Impala".into(), art: None },
+            Pick { name: "Everything In Its Right Place (Live)".into(), by: "Radiohead".into(), art: None },
+            Pick { name: "Snooze".into(), by: "SZA".into(), art: None },
+        ];
+        for skin in [Skin::Theme("Midnight"), Skin::Theme("Skyline")] {
+            for format in [Format::Portrait, Format::Story, Format::Wide] {
+                let (_, texts) = drawn(&card, "Kay", format, &skin);
+                let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                for title in ["The Less I Know the Better", "Everything In Its Right Place (Live)"] {
+                    if format == Format::Portrait {
+                        continue; // (A post's shape has no songs: see the tops test.)
+                    }
+                    assert!(texts.iter().any(|t| t.text == title && t.whole), "{format:?}: {title:?} isn't whole among {said:?}");
+                }
+            }
+        }
+    }
+
+    fn probe_pick(name: &str) -> Pick {
+        Pick { name: name.into(), by: String::new(), art: None }
     }
 
     /// A part that doesn't fit is left out whole, the least wanted first, and the room
