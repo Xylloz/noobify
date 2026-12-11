@@ -283,6 +283,150 @@ async function joinListener(env, door, name, ip) {
   const r = await worker.fetch(new Request("https://relay.example/api/rooms"), env);
   check(r.status === 503, "R19a: empty DIRECTORY_SECRET fails closed with 503");
   check(!(await verifyInternalAuth("", "heartbeat", "door1", "1.aa", "")), "R19b: verifyInternalAuth rejects empty secret");
+  check(!(await verifyInternalAuth("short", "heartbeat", "door1", `${fakeNow}.${"a".repeat(64)}`, "", fakeNow)), "R19c: verifyInternalAuth rejects short secret");
+}
+
+// 20. All internal DO endpoints reject unsigned/forged HMAC calls, name filter at WS auth,
+//     room's own /internal/chat-kill, and verifySignedPayload rejects tampered receipt!
+{
+  const { env } = await makeFullEnv({ PUBLIC_CHAT_ENABLED: "1" });
+  const host = await createRoomAndHost(env);
+  const room = host.inst.room;
+  const dir = env.DIRECTORY._obj();
+
+  // Direct unsigned calls to EVERY PublicRoom internal endpoint MUST return 403!
+  const prInternal = [
+    ["/internal/create", { door: "pub_test_00000001" }],
+    ["/internal/duet-init", { door: "duet_test_0000001" }],
+    ["/internal/config", { door: host.door, tier: "room" }],
+    ["/internal/join", { role: "host", name: "Evil" }],
+    ["/internal/chat-kill", { disabled: true }],
+    ["/internal/close", {}],
+  ];
+  for (const [path, body] of prInternal) {
+    const res = await room.fetch(new Request(`https://public-room${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Noobify-Door": host.door },
+      body: JSON.stringify(body),
+    }));
+    check(res.status === 403, `R20: unsigned PublicRoom ${path} rejected (403)`);
+  }
+
+  // Direct unsigned calls to EVERY Directory internal endpoint MUST return 403!
+  const dirInternal = [
+    ["GET", "/internal/chat-status", null],
+    ["POST", "/internal/chat-kill", { disabled: true }],
+    ["POST", "/internal/room-review", { door: host.door, action: "approve" }],
+    ["GET", "/internal/match-salt", null],
+    ["POST", "/internal/match-block", { pair_key: "a\0b", blocker_hash: "a" }],
+    ["POST", "/internal/match-block-check", { pair_keys: ["a\0b"] }],
+    ["POST", "/internal/heartbeat", { door: host.door }],
+    ["POST", "/internal/hide-review", { door: host.door }],
+    ["POST", "/internal/delist", { door: host.door }],
+  ];
+  for (const [method, path, body] of dirInternal) {
+    const res = await dir.fetch(new Request(`https://directory${path}`, {
+      method,
+      headers: body ? { "content-type": "application/json" } : {},
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }));
+    check(res.status === 403, `R20: unsigned Directory ${path} rejected (403)`);
+  }
+
+  // Name filter at WebSocket auth (passing blocked name in auth frame after clean /join).
+  const jr = await worker.fetch(new Request(`https://relay.example/api/rooms/${host.door}/join`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.88" },
+    body: JSON.stringify({ name: "CleanName" }),
+  }), env);
+  const { ticket } = await jr.json();
+  const b = host.inst.sockets.length;
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${host.door}/ws`, {
+    headers: { Upgrade: "websocket", ...ORIGIN, "CF-Connecting-IP": "198.51.100.88" },
+  }), env);
+  const wsBadName = host.inst.sockets[b].ws;
+  await room.webSocketMessage(wsBadName, JSON.stringify({ auth: { ticket, name: "bitches" } }));
+  check(wsBadName.readyState === 3 && wsBadName.code === 4004, "R20: name filter at WS auth rejects blocked override name");
+
+  // Room's own local chatKilled flag stops chat even when Directory says chat_killed=false!
+  await room.setChatKilled(true);
+  await room.webSocketMessage(host.ws, JSON.stringify({ chat: { text: "local kill" } }));
+  check(host.ws.got.at(-1)?.error === "chat_disabled", "R20: room's own local chatKilled flag blocks chat");
+
+  // Tampered match_receipt with complete valid fields (my_hash, peer_hash, future exp) rejected by /block!
+  const fakePayloadB64 = btoa(JSON.stringify({
+    peer_match_id: "fake_peer_01",
+    my_hash: "a".repeat(64),
+    peer_hash: "b".repeat(64),
+    salt_id: 1,
+    exp: fakeNow + 60_000,
+  })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const badRec = await worker.fetch(new Request("https://relay.example/api/match/chill/block", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.1" },
+    body: JSON.stringify({ peer_match_id: "fake_peer_01", match_receipt: `${fakePayloadB64}.${"a".repeat(64)}` }),
+  }), env);
+  check(badRec.status === 403, "R20: tampered signed match_receipt rejected (403)");
+
+  // R05 & R07: checkV060Ready rejects missing PUBLIC_ROOMS and OWNER_SECRET === DIRECTORY_SECRET on GET /api/rooms!
+  const { env: envNoPr } = await makeFullEnv();
+  delete envNoPr.PUBLIC_ROOMS;
+  check((await worker.fetch(new Request("https://relay.example/api/rooms"), envNoPr)).status === 503, "R05: GET /api/rooms fails closed (503) when PUBLIC_ROOMS missing");
+  const { env: envSameSec } = await makeFullEnv({ OWNER_SECRET: TEST_DIR_SECRET });
+  check((await worker.fetch(new Request("https://relay.example/api/rooms"), envSameSec)).status === 503, "R07: GET /api/rooms fails closed (503) when OWNER_SECRET === DIRECTORY_SECRET");
+
+  // R18: unbound DIRECTORY fails closed on a fresh room (chatKilled=false)!
+  const { env: envUnbound } = await makeFullEnv({ PUBLIC_CHAT_ENABLED: "1" });
+  const freshHost = await createRoomAndHost(envUnbound);
+  envUnbound.DIRECTORY = undefined;
+  await freshHost.inst.room.webSocketMessage(freshHost.ws, JSON.stringify({ chat: { text: "unbound" } }));
+  check(freshHost.ws.got.at(-1)?.error === "chat_disabled", "R18: unbound DIRECTORY fails closed on fresh room");
+
+  // R19: Directory returning { missing: true } (without chat_killed) fails closed!
+  const { env: envMiss } = await makeFullEnv({ PUBLIC_CHAT_ENABLED: "1" });
+  const missHost = await createRoomAndHost(envMiss);
+  envMiss.DIRECTORY = { idFromName: () => "global", get: () => ({ fetch: async () => Response.json({ missing: true }) }) };
+  await missHost.inst.room.webSocketMessage(missHost.ws, JSON.stringify({ chat: { text: "missing" } }));
+  check(missHost.ws.got.at(-1)?.error === "chat_disabled", "R19: Directory missing=true fails closed");
+
+  // R34: closed/banned socket ignores frames even if readyState is still 1 (pre-TCP-close)!
+  const { env: envClosed } = await makeFullEnv();
+  const cHost = await createRoomAndHost(envClosed);
+  const cGuest = await joinListener(envClosed, cHost.door, "ClosedG", "198.51.100.66");
+  cGuest.ws.serializeAttachment({ ...(cGuest.ws.deserializeAttachment() || {}), closed: true });
+  cGuest.ws.readyState = 1;
+  const beforeClosed = cGuest.ws.got.length;
+  await cHost.inst.room.webSocketMessage(cGuest.ws, JSON.stringify({ roster_sync: { last_seq: 0 } }));
+  check(cGuest.ws.got.length === beforeClosed, "R34: seen.closed ignores frames even while readyState === 1");
+
+  // R40: concurrent ticket redemption relies on storage.delete() boolean (loser sees rec but delete returns false)!
+  const { env: envRace } = await makeFullEnv();
+  const rHost = await createRoomAndHost(envRace);
+  const raceJoin = await (await worker.fetch(new Request(`https://relay.example/api/rooms/${rHost.door}/join`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.70" },
+    body: JSON.stringify({ name: "Racer" }),
+  }), envRace)).json();
+  const b1 = rHost.inst.sockets.length;
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${rHost.door}/ws`, {
+    headers: { Upgrade: "websocket", ...ORIGIN, "CF-Connecting-IP": "198.51.100.70" },
+  }), envRace);
+  const wsR1 = rHost.inst.sockets[b1].ws;
+  // Simulate atomic race loser: storage.get returns the ticket, but storage.delete returns false!
+  const origDel = rHost.inst.state.storage.delete;
+  rHost.inst.state.storage.delete = async () => false;
+  await rHost.inst.room.webSocketMessage(wsR1, JSON.stringify({ auth: { ticket: raceJoin.ticket } }));
+  rHost.inst.state.storage.delete = origDel;
+  check(wsR1.readyState === 3 && wsR1.got[0]?.error === "invalid_ticket", "R40: ticket redemption fails when storage.delete() returns false");
+
+  // R81: track with clean name + valid yt_id but placeholder: true is still refused!
+  const phSt = new HouseRadioStation({
+    id: "chill",
+    title: "Chill",
+    tag: "chill",
+    tracks: [{ placeholder: true, name: "Clean Name", artists: "Artist", duration_ms: 180_000, yt_id: "dQw4w9WgXcQ" }],
+  }, { approved: true });
+  check(!phSt.start().ok && phSt.start().error === "placeholder_manifest", "R81: placeholder: true flag alone refuses station start");
 }
 
 console.log(`\nrules-coverage: ${passed} passed, ${failed} failed`);
