@@ -354,7 +354,14 @@ pub fn month_name(day: i64) -> String {
 
 /// Hours as the card says them: "12.4 h", "36 h".
 fn hours(h: f64) -> String {
-    if h < 10.0 { format!("{h:.1} h") } else { format!("{} h", h.round() as u64) }
+    format!("{} h", hours_figure(h))
+}
+
+/// Hours as a figure: in tenths under 10 (as they round), whole from there: "9.9",
+/// "10" (never "10.0", for 9.96), "1,284". The same as its link's page says them
+/// (`web_card::stats`).
+pub(crate) fn hours_figure(h: f64) -> String {
+    if h < 9.95 { format!("{h:.1}") } else { thousands(h.round() as u64) }
 }
 
 /// What one's own card has that a friend's hasn't (see `show_own`): its picture being
@@ -442,7 +449,8 @@ fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>, taste: 
                     did = Some(Did::Blend(blend));
                 }
                 match (body, tools) {
-                    (Body::Card(card), None) => did = figures_and_tops(ui, card, who.own, false),
+                    // (What the tops ask, or the blend asked for over them: never one over the other's.)
+                    (Body::Card(card), None) => did = figures_and_tops(ui, card, who.own, false).or(did.take()),
                     (Body::Card(card), Some(tools)) => {
                         // All of it where the window has the room; else its foot stays
                         // in the window and what is over it scrolls (its bar over the
@@ -1219,7 +1227,7 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
     // The figures, large.
     let mut figures: Vec<(String, &'static str)> = Vec::new();
     if let Some(h) = card.hours {
-        figures.push((if h < 10.0 { format!("{h:.1}") } else { thousands(h.round() as u64) }, "hours"));
+        figures.push((hours_figure(h), "hours"));
     }
     if let Some(n) = card.plays {
         figures.push((thousands(n), if n == 1 { "play" } else { "plays" }));
@@ -1495,7 +1503,7 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     // The figures, large.
     let mut figures: Vec<(&str, String, &str)> = Vec::new();
     if let Some(h) = card.hours {
-        let (n, unit) = if h < 10.0 { (format!("{h:.1}"), "hours listened") } else { (thousands(h.round() as u64), "hours listened") };
+        let (n, unit) = (hours_figure(h), "hours listened");
         figures.push(("\u{f017}", n, unit));
     }
     if let Some(n) = card.plays {
@@ -1808,6 +1816,46 @@ mod taste_drawn_tests {
         Taste { pct: 72, artists: artists.iter().map(|a| a.to_string()).collect(), blend: vec![t("One"), t("Two"), t("Three")] }
     }
 
+    /// Clicking "Blend queue" on a friend's card asks for the blend: its songs, in order
+    /// (it did nothing: what the card's tops said after it took its place).
+    #[test]
+    fn clicking_blend_queue_asks_for_the_blend() {
+        let card = probe::full_card(23);
+        let t = taste(&["Ana", "Bo"]);
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let size = vec2(340.0, 2000.0);
+        let mut button = None;
+        let mut asked = None;
+        for frame in 0..8 {
+            let events = match (frame, button) {
+                (4, Some(at)) => vec![egui::Event::PointerMoved(at)],
+                (5, Some(at)) => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+                (6, Some(at)) => vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }],
+                _ => vec![],
+            };
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), time: Some(frame as f64 * 0.1), events, ..Default::default() };
+            let mut did = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.set_width(340.0);
+                did = show_matched(ui, &Who { name: "Alex Doe", pic: None, own: false }, &Body::Card(&card), Some(&t));
+            });
+            out.textures_delta.clear();
+            if did.is_some() {
+                asked = did;
+            }
+            if button.is_none() {
+                button = probe::texts(&out.shapes).iter().find(|x| x.text == "Blend queue").map(|x| x.rect.center());
+            }
+        }
+        assert!(button.is_some(), "no Blend queue button");
+        match asked {
+            Some(Did::Blend(songs)) => assert_eq!(songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three"]),
+            Some(_) => panic!("clicking Blend queue asked for something else"),
+            None => panic!("clicking Blend queue asked for nothing"),
+        }
+    }
+
     #[test]
     fn a_friends_card_says_what_both_play_and_offers_a_blend() {
         for width in [330.0, 340.0] {
@@ -1912,8 +1960,9 @@ mod rich_drawn_tests {
             ui.set_width(330.0);
             show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true, ..Default::default() });
         });
-        for never in ["Listening rhythm", "Played from", "Your sound", "On repeat", "Top find", "0%", "Best streak"] {
-            assert!(!texts.iter().any(|t| t.text.contains(never)), "{never}");
+        // (Matched whatever its case: the card writes "41-day best streak".)
+        for never in ["Listening rhythm", "Played from", "Your sound", "On repeat", "Top find", "0%", "best streak", "1,000 plays"] {
+            assert!(!texts.iter().any(|t| t.text.to_lowercase().contains(&never.to_lowercase())), "{never}");
         }
         let texts = crate::poster::guard::drawn_whole(crate::poster::CARD, |ui| {
             ui.set_width(crate::poster::CARD);
@@ -2278,6 +2327,18 @@ mod rich_tests {
         assert_eq!(Personality::NightOwl.name(), "Night Owl");
     }
 
+    /// Hours said alike on the card, its picture and its link: 9.96 is "10", not "10.0".
+    #[test]
+    fn hours_are_said_as_their_link_says_them() {
+        assert_eq!(hours_figure(9.94), "9.9");
+        assert_eq!(hours_figure(9.96), "10");
+        assert_eq!(hours_figure(12.4), "12");
+        assert_eq!(hours_figure(1284.0), "1,284");
+        assert_eq!(hours(0.3), "0.3 h");
+        let web = include_str!("web_card.rs");
+        assert!(web.contains("if h < 9.95 { json!((h * 10.0).round() / 10.0) }"));
+    }
+
     #[test]
     fn the_peak_is_the_hour_played_most_and_a_tie_goes_by_the_hours_around_it() {
         let peak = |at: &[(usize, u32)]| Rhythm::of(hours_at(at), 10).unwrap().peak;
@@ -2305,6 +2366,9 @@ mod format_tests {
     struct Said {
         text: String,
         rect: Rect,
+        /// Where it is laid out, before its clip cuts it (what is out of the card is
+        /// out of this; `rect`, cut by the card's clip, never is).
+        laid: Rect,
         size: f32,
         whole: bool,
     }
@@ -2318,7 +2382,7 @@ mod format_tests {
                 let text = t.galley.text().to_owned();
                 if rect.is_positive() && !text.trim().is_empty() {
                     let size = t.galley.job.sections.iter().map(|s| s.format.font_id.size).fold(f32::INFINITY, f32::min);
-                    out.push(Said { text, whole: !t.galley.elided && (rect.width() - laid.width()).abs() <= 0.5 && (rect.height() - laid.height()).abs() <= 0.5, rect, size });
+                    out.push(Said { text, whole: !t.galley.elided && (rect.width() - laid.width()).abs() <= 0.5 && (rect.height() - laid.height()).abs() <= 0.5, rect, laid, size });
                 }
             }
             _ => {}
@@ -2375,7 +2439,7 @@ mod format_tests {
                     let over = crate::poster::guard::overlaps(&as_guard);
                     assert!(over.is_empty(), "{at}: {over:#?}");
                     for t in &texts {
-                        assert!(room.contains_rect(t.rect), "{at}: {:?} at {:?} is out of the card {room:?}", t.text, t.rect);
+                        assert!(room.expand(0.5).contains_rect(t.laid), "{at}: {:?} laid at {:?} is out of the card {room:?}", t.text, t.laid);
                         // (An icon is no word: a cover's stand-in, in the icons' own letters.)
                         let icon = t.text.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c));
                         assert!(icon || t.size >= format.least_text() - 0.01, "{at}: {:?} is {} points, under {}", t.text, t.size, format.least_text());

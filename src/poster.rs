@@ -1009,6 +1009,20 @@ mod tests {
                 None => assert_eq!(job.size[0], WIDTH_PX),
             }
             assert_eq!(pal(), before, "{format:?}: the window's colours changed");
+            // In its skin's colours: the card's own background is Dusk's, and a picture
+            // in another skin has none of it (lending it was all that made it so).
+            let colours = |job: &Job| -> std::collections::HashSet<Color32> {
+                job.primitives.iter().filter_map(|p| match &p.primitive { egui::epaint::Primitive::Mesh(m) => Some(m), _ => None }).flat_map(|m| m.vertices.iter().map(|v| v.color)).collect()
+            };
+            let dusk = crate::theme::palette_named("Dusk").unwrap().bg.to_opaque();
+            assert!(colours(&job).contains(&dusk), "{format:?}: not in Dusk's colours");
+            let mut other = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let made = Made { format, skin: Skin::Theme("Skyline") };
+                other = Some(lay_out_as(ui.ctx(), &crate::stats_card::picture_as("Kay".into(), None, card.clone(), format), &made).0);
+            });
+            out.textures_delta.clear();
+            assert!(!colours(&other.unwrap()).contains(&dusk), "{format:?}: Skyline's picture in Dusk's colours");
         }
         assert_eq!((Format::Portrait.pixels(), Format::Wide.pixels(), Format::Story.pixels()), (Some([1080, 1350]), Some([1920, 1080]), Some([1080, 1920])));
     }
