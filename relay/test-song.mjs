@@ -10,7 +10,7 @@ import { playPage, sharedPage, partyPage, GET, LOGO } from "./src/page.js";
 import worker from "./src/index.js";
 import { DEVICES, visit } from "./fake-browser.mjs";
 
-globalThis.fetch = async (url) => new Response(JSON.stringify({ thumbnail_url: "https://i.scdn.co/image/abc", album: { cover_xl: "https://cdn.deezer.com/x.jpg" } }), { status: String(url).includes("nothing") ? 404 : 200 });
+globalThis.fetch = async (url) => new Response(JSON.stringify({ thumbnail_url: "https://i.scdn.co/image/abc", album: { cover_xl: "https://cdn-images.dzcdn.net/x.jpg" } }), { status: String(url).includes("nothing") ? 404 : 200 });
 
 let failed = 0;
 const check = (ok, what) => {
@@ -50,7 +50,7 @@ const links = (html) => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1].re
   const { html } = await body("u=youtube:dQw4w9WgXcQ&t=Never&a=Rick");
   check(links(html).includes("https://www.youtube.com/watch?v=dQw4w9WgXcQ") && html.includes("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"), "a YouTube song is its video, with its picture");
   const { html: deezer } = await body("u=deezer:487484152&t=X&a=Y");
-  check(links(deezer).includes("https://www.deezer.com/track/487484152") && deezer.includes("https://cdn.deezer.com/x.jpg"), "a Deezer song is its page there, with its cover");
+  check(links(deezer).includes("https://www.deezer.com/track/487484152") && deezer.includes("https://cdn-images.dzcdn.net/x.jpg"), "a Deezer song is its page there, with its cover");
 }
 
 // Missing what it needs: to what noobify is.
@@ -232,6 +232,73 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   for (const html of [shared, play, along, between, party]) {
     check(!html.includes("/Windows/") && !html.includes("Windows PCs") && (!html.includes('class="other"') || html.includes("desktop computers (Windows, macOS and Linux)")), "the page says noobify is for desktops, not for Windows alone");
   }
+}
+
+// ---- P1-1: track.art allowlist (COVER_DOMAINS), tightened img-src, and noobify.xyz logo ----
+{
+  const { COVER_DOMAINS } = await import("./src/cards.js");
+  check(LOGO === "https://noobify.xyz/icon-512.png", "P1-1: logo comes from noobify.xyz");
+  const door = "partydoor0123456789ab";
+  const goodHosts = [
+    ["Spotify i.scdn.co", "https://i.scdn.co/image/ab67616d0000b273abc"],
+    ["Spotify mosaic.scdn.co", "https://mosaic.scdn.co/640/abc"],
+    ["Spotify spotifycdn.com", "https://image-cdn-ak.spotifycdn.com/image/abc"],
+    ["YouTube i.ytimg.com", "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"],
+    ["YouTube yt3.ggpht.com", "https://yt3.ggpht.com/own-cover-1"],
+    ["Google lh3", "https://lh3.googleusercontent.com/cover1"],
+    ["Google lh4", "https://lh4.googleusercontent.com/cover2"],
+    ["Google lh5", "https://lh5.googleusercontent.com/cover3"],
+    ["Google lh6", "https://lh6.googleusercontent.com/cover4"],
+    ["Google yt3", "https://yt3.googleusercontent.com/cover5"],
+    ["SoundCloud i1.sndcdn.com", "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"],
+    ["Deezer e-cdns-images.dzcdn.net", "https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg"],
+    ["Deezer cdn-images.dzcdn.net", "https://cdn-images.dzcdn.net/images/artist/abc/500x500.jpg"],
+  ];
+  for (const [label, art] of goodHosts) {
+    const uri = label.startsWith("YouTube i.ytimg") ? "youtube:dQw4w9WgXcQ" : "soundcloud:12345";
+    const live = { party: true, here: true, size: 2, host: "Kay", playing: true, song: { uri, name: "Track", artists: "Artist", art } };
+    const pRes = await partyPage(new URL(`${site}/p/${door}`), door, live);
+    const pHtml = await pRes.text();
+    const plRes = await playPage(new URL(`${site}/play?d=${door}`), live);
+    const plHtml = await plRes.text();
+    check(pHtml.includes(`src="${art}"`) && plHtml.includes(`src="${art}"`), `P1-1: real cover passes on /p and /play (${label})`);
+  }
+  const badCovers = [
+    "https://evil.example/pixel.png",
+    "https://i.scdn.co.evil.example/x.jpg",
+    "https://i.scdn.co:x@evil.example/x.jpg",
+    "https://storage.googleapis.com/bucket/x.jpg",
+    "http://i.scdn.co/image/abc",
+    "https://i.scdn.co:8443/image/abc",
+  ];
+  for (const bad of badCovers) {
+    const live = { party: true, here: true, size: 2, host: "Kay", playing: true, song: { uri: "soundcloud:12345", name: "Track", artists: "Artist", art: bad } };
+    const pRes = await partyPage(new URL(`${site}/p/${door}`), door, live);
+    const pHtml = await pRes.text();
+    const plRes = await playPage(new URL(`${site}/play?d=${door}`), live);
+    const plHtml = await plRes.text();
+    check(!pHtml.includes(bad) && pHtml.includes(`src="${LOGO}"`), `P1-1: refused cover falls back to logo on /p (${bad})`);
+    check(!plHtml.includes(bad) && plHtml.includes(`src="${LOGO}"`), `P1-1: refused cover falls back to logo on /play (${bad})`);
+  }
+  // Check tightened img-src CSP (never wildcard https:, allows noobify.xyz + COVER_DOMAINS).
+  for (const res of [
+    await partyPage(new URL(`${site}/p/${door}`), door, { party: true, here: true, size: 1, playing: true, song: { uri: "soundcloud:1", name: "X", artists: "Y", art: "https://i.scdn.co/image/1" } }),
+    await playPage(new URL(`${site}/play?d=${door}`), { party: true, here: true, size: 1, playing: true, song: { uri: "soundcloud:1", name: "X", artists: "Y", art: "https://i.scdn.co/image/1" } }),
+  ]) {
+    const csp = res.headers.get("content-security-policy") || "";
+    const img = (csp.match(/img-src ([^;]*)/) || [])[1] || "";
+    check(!/\bhttps:\b/.test(img) && img.includes("https://noobify.xyz") && !img.includes("githubusercontent") && COVER_DOMAINS.every((d) => img.includes(`https://${d}`) && img.includes(`https://*.${d}`)), "P1-1: img-src tightened to noobify.xyz + COVER_DOMAINS");
+  }
+  // Room.look() also strips untrusted track.art before page.js even sees it.
+  const { Room } = await import("./src/index.js");
+  const mem = new Map([["key", "h"], ["now", { playing: true, track: { uri: "soundcloud:1", name: "Track", artists: "Art", art: "https://evil.example/track.png" } }]]);
+  const r = new Room({ storage: { get: async (k) => mem.get(k) }, getWebSockets: (tag) => (tag === "host" ? [{ readyState: 1, deserializeAttachment: () => ({}) }] : []) }, {});
+  const looked = await r.look();
+  check(looked.song && !looked.song.art, "P1-1: Room.look() drops untrusted track.art");
+  mem.set("now", { playing: true, track: { uri: "soundcloud:1", name: "Track", artists: "Art", art: "https://i1.sndcdn.com/artworks-1.jpg" } });
+  r.now = null;
+  const lookedOk = await r.look();
+  check(lookedOk.song && lookedOk.song.art === "https://i1.sndcdn.com/artworks-1.jpg", "P1-1: Room.look() keeps trusted track.art");
 }
 
 if (failed) {

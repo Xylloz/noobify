@@ -268,6 +268,24 @@ let id;
   check((await mixOf({ title: "Own only", tracks: withOwn, mix: { edges: [{ at: 0, mode: "rise", fade_secs: 4 }] } })) === undefined, "nothing left of a mix but seams by one's own file: none kept");
 }
 
+// P1-2: chunked/streamed oversized body without Content-Length stops reading past MOST_BYTES.
+{
+  let readBytes = 0;
+  let cancelled = false;
+  const chunk = new Uint8Array(16 * 1024).fill(65);
+  const stream = new ReadableStream({
+    pull(controller) {
+      readBytes += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const res = await ask("/api/lists", { method: "POST", body: stream, duplex: "half" });
+  check(res.status === 413 && cancelled && readBytes <= 512 * 1024 + 32 * 1024, `P1-2: endless streamed list stops at 413 (read ${readBytes} bytes, cancelled=${cancelled})`);
+}
+
 // Held to the rate limit.
 {
   left = 0;

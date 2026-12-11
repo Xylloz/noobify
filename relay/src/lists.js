@@ -20,6 +20,7 @@
 // (SHARES), which forgets it.
 
 import { clean } from "./clean.js";
+import { upTo } from "./cards.js";
 import { PLAYABLE, LOGO, GET, escape, cover, respond, stagePage, artOf, WATCH, WEB, helper, missing } from "./page.js";
 
 export const LIST_ID = /^[A-Za-z0-9_-]{10}$/;
@@ -181,11 +182,11 @@ export async function createList(request, env, url) {
   if (said > MOST_BYTES) return json({ error: "too big" }, 413);
   let text;
   try {
-    text = await request.text();
+    text = await upTo(request, MOST_BYTES);
   } catch {
     return json({ error: "unreadable" }, 400);
   }
-  if (new TextEncoder().encode(text).length > MOST_BYTES) return json({ error: "too big" }, 413);
+  if (text === null) return json({ error: "too big" }, 413);
   let body;
   try {
     body = JSON.parse(text);

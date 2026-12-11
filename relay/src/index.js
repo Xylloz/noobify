@@ -65,7 +65,7 @@
 
 import { createList, readList, deleteList, listPage } from "./lists.js";
 import { sync } from "./sync.js";
-import { createCard, readCard, deleteCard, cardPage } from "./cards.js";
+import { createCard, readCard, deleteCard, cardPage, coverOf } from "./cards.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
@@ -1274,7 +1274,7 @@ export class Room {
     const title = TITLE(told !== undefined ? told : now && isObject(now.party) ? now.party.title : "");
     const text = (v, most) => (typeof v === "string" ? clean(v, most) : "");
     const artists = track && Array.isArray(track.artists) ? track.artists.filter((a) => typeof a === "string").join(", ") : track && track.artists;
-    const art = track && typeof track.art === "string" && /^https:\/\/[^\s"'<>]{1,500}$/.test(track.art) ? track.art : "";
+    const art = track ? coverOf(track.art) || "" : "";
     return {
       party: true,
       here: true,

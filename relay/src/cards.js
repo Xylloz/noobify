@@ -248,10 +248,10 @@ async function allowed(env, request) {
   }
 }
 
-// A request's body as text, read no further than `most` bytes: `null` past them (a
+// A request's body as bytes, read no further than `most` bytes: `null` past them (a
 // body that says no length is held to it as it comes, not read whole first).
-async function upTo(request, most) {
-  if (!request.body) return "";
+export async function upToBytes(request, most) {
+  if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const parts = [];
   let got = 0;
@@ -271,7 +271,13 @@ async function upTo(request, most) {
     all.set(p, at);
     at += p.byteLength;
   }
-  return new TextDecoder().decode(all);
+  return all;
+}
+
+// A request's body as text, read no further than `most` bytes: `null` past them.
+export async function upTo(request, most) {
+  const all = await upToBytes(request, most);
+  return all === null ? null : new TextDecoder().decode(all);
 }
 
 export async function createCard(request, env, url) {
