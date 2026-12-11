@@ -49,15 +49,19 @@ export const TTL = 604800;
 // What a card's link is under, by its kind.
 export const KINDS = { stats: "c", recap: "r" };
 
-const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
+// noobify's own picture for an unfurl with no cover, from its own site (a crawler's ask,
+// not a visitor's); on the page the logo is drawn in it (`MARK`): fetched from no one.
+const LOGO = "https://noobify.xyz/icon-512.png";
+// site/public/favicon.svg's mark, drawn small: its gradient, its "n".
+const MARK = `<svg viewBox="0 0 100 100" width="22" height="22" aria-hidden="true"><defs><linearGradient id="nb-b" x1="0" y1="0" x2="1" y2="1"><stop offset=".15" stop-color="#9b7dff"/><stop offset=".85" stop-color="#78c8ff"/></linearGradient><linearGradient id="nb-l" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="nb-t"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#nb-b)"/><rect width="100" height="100" rx="27" fill="url(#nb-l)"/><g fill="none" stroke="#0e0e12" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#nb-t)"/><path d="M32 32.5V70M68 50v20"/></g></svg>`;
 const GET = "https://noobify.xyz/";
 // Where a song plays from that any noobify finds it by (as shared playlists keep them).
 const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
 // The places a cover may come from: the songs' own, as noobify itself takes covers
-// from (`along::cover_from_known_place`: these domains and any name under them; held to
-// it by a test there). Anything else is left out, so a visitor's browser is never sent
+// from (`along::cover_from_known_place`: these domains and any name under them, of
+// Google's only the hosts covers are on, never anyone's storage; held to it by a test there). Anything else is left out, so a visitor's browser is never sent
 // anywhere a card names.
-export const COVER_DOMAINS = ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"];
+export const COVER_DOMAINS = ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "lh3.googleusercontent.com", "lh4.googleusercontent.com", "lh5.googleusercontent.com", "lh6.googleusercontent.com", "yt3.googleusercontent.com", "sndcdn.com", "dzcdn.net"];
 // What the card's own words may be: no more than these (anything else isn't a card).
 const TITLES = /^(This week|This month|All-time|(19|20)\d\d in music)$/;
 const PERSONALITIES = ["Night Owl", "Early Bird", "Daytime Listener", "Evening Listener", "Round the Clock"];
@@ -102,7 +106,10 @@ export function ttlOf(asked) {
 
 const plain = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const whole = (v, lo, hi) => (Number.isInteger(v) && v >= lo && v <= hi ? v : undefined);
-const text = (v, most) => (typeof v === "string" ? clean(v, most) : "");
+// (Half a surrogate pair is no character: dropped, so nothing ill-formed is kept, and
+// no page fails to write it.)
+const wellFormed = (v) => String(v).replace(/\p{Cs}/gu, "");
+const text = (v, most) => (typeof v === "string" ? clean(wellFormed(v), most) : "");
 const oneOf = (v, list) => (list.includes(v) ? v : undefined);
 
 // A cover's address, when it is one from the places songs come from: https, no
@@ -241,6 +248,32 @@ async function allowed(env, request) {
   }
 }
 
+// A request's body as text, read no further than `most` bytes: `null` past them (a
+// body that says no length is held to it as it comes, not read whole first).
+async function upTo(request, most) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    got += value.byteLength;
+    if (got > most) {
+      await reader.cancel().catch(() => {});
+      return null;
+    }
+    parts.push(value);
+  }
+  const all = new Uint8Array(got);
+  let at = 0;
+  for (const p of parts) {
+    all.set(p, at);
+    at += p.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 export async function createCard(request, env, url) {
   const kv = store(env);
   if (!kv) return json({ error: "cards aren't kept here" }, 503);
@@ -249,8 +282,8 @@ export async function createCard(request, env, url) {
   if (said > MOST_BYTES) return json({ error: "too big" }, 413);
   let body;
   try {
-    const raw = await request.text();
-    if (new TextEncoder().encode(raw).length > MOST_BYTES) return json({ error: "too big" }, 413);
+    const raw = await upTo(request, MOST_BYTES);
+    if (raw === null) return json({ error: "too big" }, 413);
     body = JSON.parse(raw);
   } catch {
     return json({ error: "not a card" }, 400);
@@ -321,7 +354,8 @@ const hourName = (h) => `${(h + 11) % 12 + 1} ${h < 12 ? "AM" : "PM"}`;
 export function playLink(s) {
   if (!s || typeof s.u !== "string" || !PLAYABLE.test(s.u)) return null;
   // (Each part as noobify's own links write it: `link::song` reads "%20", not "+".)
-  return `noobify://play?u=${encodeURIComponent(s.u)}&t=${encodeURIComponent(s.t || "")}${s.a ? `&a=${encodeURIComponent(s.a)}` : ""}`;
+  const part = (v) => encodeURIComponent(wellFormed(v));
+  return `noobify://play?u=${part(s.u)}&t=${part(s.t || "")}${s.a ? `&a=${part(s.a)}` : ""}`;
 }
 
 // The way to noobify at the page's foot: "Get noobify"; or, once strangers can listen
@@ -350,10 +384,11 @@ function noArt(seed, artist) {
   return `<svg class="noart" viewBox="0 0 48 48" aria-hidden="true">${back}${artist ? PERSON : NOTE}</svg>`;
 }
 
-function songRow(s) {
+// (`under`: what is said under its title, when not its artist; its link is the song's own.)
+function songRow(s, under) {
   const link = playLink(s);
   const art = s.art ? `<img src="${escape(s.art)}" alt="" referrerpolicy="no-referrer">` : noArt(s.t, false);
-  const words = `<span class="t">${escape(s.t)}</span>${s.a ? `<span class="a">${escape(s.a)}</span>` : ""}`;
+  const words = `<span class="t">${escape(s.t)}</span>${(under ?? s.a) ? `<span class="a">${escape(under ?? s.a)}</span>` : ""}`;
   return `<li>${art}<span class="w">${words}</span>${link ? `<a class="play" href="${escape(link)}" aria-label="${escape(`Play ${s.t} in noobify`)}">Play</a>` : ""}</li>`;
 }
 
@@ -371,9 +406,9 @@ function statsBody(c) {
     parts.push(`<h2>Listening rhythm</h2><div class="rhythm"><b>${escape(c.rhythm.who)}</b><span>Peak ${hourName(c.rhythm.peak)}</span><svg viewBox="0 0 240 40" preserveAspectRatio="none" aria-hidden="true">${bars}</svg></div>`);
   }
   if (c.artists) parts.push(`<h2>Top artists</h2><ol class="artists">${c.artists.map((a) => `<li>${a.art ? `<img src="${escape(a.art)}" alt="" referrerpolicy="no-referrer">` : noArt(a.t, true)}<span>${escape(a.t)}</span></li>`).join("")}</ol>`);
-  if (c.songs) parts.push(`<h2>Top songs</h2><ol class="songs">${c.songs.map(songRow).join("")}</ol>`);
+  if (c.songs) parts.push(`<h2>Top songs</h2><ol class="songs">${c.songs.map((x) => songRow(x)).join("")}</ol>`);
   if (c.album) parts.push(`<h2>Top album</h2><ol class="songs">${songRow(c.album)}</ol>`);
-  if (c.repeat) parts.push(`<h2>On repeat</h2><ol class="songs">${songRow({ ...c.repeat, a: `${c.repeat.a ? `${c.repeat.a} · ` : ""}${c.repeat.times}× on ${c.repeat.day}` })}</ol>`);
+  if (c.repeat) parts.push(`<h2>On repeat</h2><ol class="songs">${songRow(c.repeat, `${c.repeat.a ? `${c.repeat.a} · ` : ""}${c.repeat.times}× on ${c.repeat.day}`)}</ol>`);
   if (c.sources) parts.push(`<h2>Played from</h2><p class="said">${c.sources.map(([p, n]) => `<span class="nb">${n}% ${escape(p)}</span>`).join(" · ")}</p>`);
   if (c.sound) {
     const colours = [MIDNIGHT.accent, MIDNIGHT.accent2, MIDNIGHT.dim];
@@ -385,7 +420,7 @@ function statsBody(c) {
 function recapBody(c) {
   const parts = [];
   const figs = [];
-  if (c.minutes) figs.push([c.minutes >= 120 ? `${Math.round(c.minutes / 6) / 10}` : String(c.minutes), c.minutes >= 120 ? "hours" : "minutes"]);
+  if (c.minutes) figs.push([c.minutes >= 120 ? `${Math.round(c.minutes / 6) / 10}` : String(c.minutes), c.minutes >= 120 ? "hours" : c.minutes === 1 ? "minute" : "minutes"]);
   if (c.plays !== undefined) figs.push([grouped(c.plays), c.plays === 1 ? "song" : "songs"]);
   if (c.people) figs.push([grouped(c.people), c.people === 1 ? "listener" : "listeners"]);
   if (c.reactions) figs.push([grouped(c.reactions), c.reactions === 1 ? "reaction" : "reactions"]);
@@ -394,7 +429,7 @@ function recapBody(c) {
     const colours = [MIDNIGHT.accent, MIDNIGHT.accent2, MIDNIGHT.dim];
     parts.push(`<h2>The sound of the night</h2><ul class="sound">${c.styles.map(([name, n], i) => `<li><span>${escape(name)}</span>${bar(n, colours[i % 3])}<em>${n}%</em></li>`).join("")}</ul>`);
   }
-  if (c.songs) parts.push(`<h2>Songs of the night</h2><ol class="songs">${c.songs.map(songRow).join("")}</ol>`);
+  if (c.songs) parts.push(`<h2>Songs of the night</h2><ol class="songs">${c.songs.map((x) => songRow(x)).join("")}</ol>`);
   if (c.artists) parts.push(`<h2>Played most</h2><p class="said">${c.artists.map(([a, n]) => `<span class="nb">${escape(a)} (${n})</span>`).join(" · ")}</p>`);
   return parts.join("\n");
 }
@@ -429,7 +464,7 @@ body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-syste
 .wrap{max-width:480px;margin:0 auto;padding:24px 16px 32px}
 .card{background:var(--bg);border:1px solid var(--line);border-radius:16px;padding:22px 20px 18px}
 .brand{display:inline-flex;align-items:center;gap:8px;color:var(--text);text-decoration:none;font-weight:700;font-size:15px;min-height:44px}
-.brand img{width:22px;height:22px;border-radius:6px}
+.brand svg{width:22px;height:22px;flex:none}
 .eyebrow{color:var(--a2);font-weight:600;font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:8px 0 0}
 h1{font-size:28px;line-height:1.2;margin:4px 0 2px;overflow-wrap:anywhere}
 .sub{color:var(--dim);margin:0 0 14px}
@@ -452,7 +487,7 @@ footer{color:var(--dim);font-size:13px;text-align:center;margin:16px 8px 0}`;
 // The page's rules for the browser: nothing runs on it, its styles are its own sheet
 // alone, and pictures come only from the places songs come from (and noobify's logo).
 export function policy(nonce) {
-  const images = ["https://raw.githubusercontent.com", ...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
+  const images = [...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
   return `default-src 'none'; img-src ${images}; style-src 'nonce-${nonce}'; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 }
 
@@ -488,7 +523,7 @@ ${look()}
 </style></head><body>
 <div class="wrap">
 <main class="card">
-<a class="brand" href="${GET}"><img src="${LOGO}" alt="">noobify</a>
+<a class="brand" href="${GET}">${MARK}noobify</a>
 <p class="eyebrow">${escape(eyebrow)}</p>
 <h1>${escape(title)}</h1>
 <p class="sub">${escape(line)}</p>

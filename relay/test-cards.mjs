@@ -37,7 +37,8 @@ class Kv {
   }
 }
 let left = Infinity;
-const env = { PLAYLISTS: new Kv(), SHARES: { limit: async () => ({ success: left-- > 0 }) } };
+const limited = new Set();
+const env = { PLAYLISTS: new Kv(), SHARES: { limit: async ({ key }) => ({ success: !limited.has(key) && left-- > 0 }) } };
 const site = "https://relay.example";
 const ask = (path, init = {}, on = env) => worker.fetch(new Request(`${site}${path}`, { ...init, headers: { "CF-Connecting-IP": "203.0.113.9", ...(init.headers || {}) } }), on);
 const share = (body, on = env) => ask("/api/cards", { method: "POST", body: typeof body === "string" ? body : JSON.stringify(body), headers: { "content-type": "application/json" } }, on);
@@ -295,6 +296,87 @@ let id, token;
   check(r.status === 404 || r.status === 405, "nothing lists the cards kept");
   const home = await ask("/");
   check(home.status === 200, "the relay's home is as it was");
+}
+
+// Audit: the page's rules, said whole.
+{
+  const [r, html] = await pageOf(`/c/${(await (await share({ kind: "stats", card })).json()).id}`);
+  const csp = r.headers.get("content-security-policy") || "";
+  const img = (csp.match(/img-src ([^;]*)/) || [])[1] || "";
+  check(!/unsafe-inline|unsafe-eval|data:|\*(?!\.)/.test(csp), "no unsafe-inline, no data:, no bare wildcard anywhere in its rules");
+  check(img.split(" ").every((h) => /^https:\/\/(\*\.)?[a-z0-9.-]+$/.test(h)), `pictures only from named https hosts: ${img}`);
+  check(r.headers.get("x-frame-options") === "DENY" && r.headers.get("x-robots-tag") === "noindex" && r.headers.get("cache-control") === "no-store", "never framed, never indexed, never cached");
+  // (Its own logo is drawn in the page: a visitor's address goes nowhere for it.)
+  check(!html.includes("raw.githubusercontent.com") && !csp.includes("githubusercontent"), "noobify's logo fetched from no one");
+  check(/<a class="brand" href="https:\/\/noobify.xyz\/"><svg/.test(html), "its logo drawn in the page");
+}
+
+// Audit: covers only from the hosts songs' covers are on, not anyone's Google storage.
+{
+  check(coverOf("https://lh3.googleusercontent.com/abc") != null && coverOf("https://yt3.googleusercontent.com/abc") != null, "YouTube Music's and channels' pictures");
+  check(coverOf("https://storage.googleusercontent.com/bucket/x.png") == null && coverOf("https://doc-0s-docs.googleusercontent.com/x") == null, "never anyone's Google storage or Docs");
+}
+
+// Audit: a lone surrogate in a title is dropped, not a page that fails.
+{
+  const odd = { ...card, songs: [{ t: "Half \uD800 a pair", a: "Odd \uDC00 one", u: "spotify:track:4uLU6hMCjMI75M1A2tKUQC" }], repeat: { t: "Half \uD83D", a: "x", u: "youtube:Gs069dndIYk", times: 3, day: "Dec 4" } };
+  const r = await share({ kind: "stats", card: odd });
+  check(r.status === 201, "kept");
+  const said = await r.json();
+  const [p, html] = await pageOf(`/c/${said.id}`);
+  check(p.status === 200 && html.includes("Half  a pair") === false && html.includes("Half a pair"), `its page, the lone half gone (${p.status})`);
+  const kept = JSON.parse(await (await ask(`/api/cards/${said.id}`)).text());
+  check(!/[\uD800-\uDFFF]/u.test(JSON.stringify(kept)) && JSON.stringify(kept).isWellFormed(), "nothing ill-formed is kept");
+}
+
+// Audit: On repeat's Play link carries the artist, not the line under it.
+{
+  const [, html] = await pageOf(`/c/${(await (await share({ kind: "stats", card })).json()).id}`);
+  const link = "noobify://play?u&#61;spotify%3Atrack%3A4uLU6hMCjMI75M1A2tKUQC&#38;t&#61;Let&#39;s%20Groove&#38;a&#61;Earth%2C%20Wind%20%26%20Fire\"";
+  check(html.split(link).length - 1 === 2, "the top song's link and on repeat's alike, each ending at its artist");
+}
+
+// Audit: one minute is a minute.
+{
+  const r = await share({ kind: "recap", card: { minutes: 1, plays: 2, people: 2 } });
+  const [, html] = await pageOf(`/r/${(await r.json()).id}`);
+  check(html.includes("<b>1</b><span>minute</span>") && !html.includes("1</b><span>minutes"), "1 minute");
+}
+
+// Audit: a card's kind is its own page, the other's says no page (a redirect, not a failure).
+{
+  const s = await (await share({ kind: "stats", card })).json();
+  const wrong = await ask(`/r/${s.id}`);
+  check(wrong.status === 302, `a stats card under /r/ is no page: ${wrong.status}`);
+}
+
+// Audit: the rate limit is each address's own.
+{
+  limited.add("203.0.113.9");
+  check((await share({ kind: "stats", card })).status === 429, "the limited address is held");
+  const other = await worker.fetch(new Request(`${site}/api/cards`, { method: "POST", body: JSON.stringify({ kind: "stats", card }), headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.7" } }), env);
+  check(other.status === 201, "another address is not");
+  limited.clear();
+}
+
+// Audit: a card and a shared playlist never read or delete each other.
+{
+  const s = await (await share({ kind: "stats", card })).json();
+  const asList = await ask(`/api/lists/${s.id.slice(0, 10)}`);
+  check(asList.status === 404, `a card's id is no list: ${asList.status}`);
+  const keys = [...env.PLAYLISTS.kept.keys()];
+  check(keys.filter((k) => !k.startsWith("card:")).every((k) => !k.includes(s.id)), "kept under card: alone");
+  const asCard = await ask(`/api/cards/${s.id.slice(0, 10)}`);
+  check(asCard.status === 404, "and a list's id is no card");
+}
+
+// Audit: a body with no length said is read only as far as the most a card may be.
+{
+  let sent = 0;
+  const endless = new ReadableStream({ pull(c) { sent += 4096; c.enqueue(new TextEncoder().encode("x".repeat(4096))); } });
+  const asked = worker.fetch(new Request(`${site}/api/cards`, { method: "POST", body: endless, duplex: "half", headers: { "content-type": "application/json", "CF-Connecting-IP": "192.0.2.44" } }), env);
+  const r = await Promise.race([asked, new Promise((ok) => setTimeout(() => ok(null), 3000))]);
+  check(r !== null && r.status === 413 && sent < MOST_BYTES * 4, `an endless body stops at ${MOST_BYTES / 1024} KB: ${r && r.status}, ${sent} bytes read`);
 }
 
 console.log(failed ? `\n${failed} failed` : "\nall ok");
