@@ -1,6 +1,6 @@
 // Security-check mutation verifier for relay/node/.
-// Mutates each security check in an isolated temp copy of server.mjs / runtime.mjs
-// and proves that test-node-runtime.mjs FAILS when that check is removed.
+// Mutates each security & reliability check in an isolated temp copy of server.mjs / runtime.mjs
+// and proves that test-node-runtime.mjs or test-audit-r1.mjs FAILS when that check is removed.
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -12,21 +12,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const relayDir = path.resolve(__dirname, "..");
 
 const MUTATIONS = [
+  // Original 9 security checks
   {
     name: "TRUST_CF_PROXY non-loopback startup guard",
     file: "server.mjs",
+    suite: "test-node-runtime.mjs",
     find: "if (trustCfProxy && !isLoopbackHost(host)) {",
     replace: "if (false && trustCfProxy && !isLoopbackHost(host)) {",
   },
   {
     name: "loopback-without-proxy refusal",
     file: "server.mjs",
+    suite: "test-node-runtime.mjs",
     find: "if (loopback && !allowLoopbackDirect) {",
     replace: "if (false && loopback && !allowLoopbackDirect) {",
   },
   {
     name: "strip incoming CF-Connecting-IP when TRUST_CF_PROXY is off",
     file: "server.mjs",
+    suite: "test-node-runtime.mjs",
     find: 'if (lower === "cf-connecting-ip") continue;',
     replace: 'if (false && lower === "cf-connecting-ip") continue;',
     find2: 'headers.set("CF-Connecting-IP", clientIp);',
@@ -35,38 +39,117 @@ const MUTATIONS = [
   {
     name: "CORS/Origin exact allowlist (refuse null/evil origin)",
     file: "server.mjs",
+    suite: "test-node-runtime.mjs",
     find: 'const originAllowed = origin !== null && origin !== "null" && allowedOrigins.has(origin);',
     replace: "const originAllowed = true;",
   },
   {
     name: "/metrics tunnel rejection (cf-ray / cf-connecting-ip)",
     file: "server.mjs",
+    suite: "test-node-runtime.mjs",
     find: "if (isTunnelRequest(req)) {",
     replace: "if (false && isTunnelRequest(req)) {",
   },
   {
     name: "/metrics Bearer OWNER_SECRET authentication",
     file: "server.mjs",
+    suite: "test-node-runtime.mjs",
     find: "if (!isAuthorizedOwner(req, ownerSecret)) {",
     replace: "if (false && !isAuthorizedOwner(req, ownerSecret)) {",
   },
   {
     name: "private 0600 SQLite file permissions",
     file: "runtime.mjs",
+    suite: "test-node-runtime.mjs",
     find: "fs.chmodSync(p, 0o600);",
     replace: "fs.chmodSync(p, 0o644);",
   },
   {
     name: "2048-byte WebSocket attachment size limit",
     file: "runtime.mjs",
-    find: "if (Buffer.byteLength(json, \"utf8\") > MAX_ATTACHMENT_BYTES) {",
-    replace: "if (false && Buffer.byteLength(json, \"utf8\") > MAX_ATTACHMENT_BYTES) {",
+    suite: "test-node-runtime.mjs",
+    find: 'if (Buffer.byteLength(json, "utf8") > MAX_ATTACHMENT_BYTES) {',
+    replace: 'if (false && Buffer.byteLength(json, "utf8") > MAX_ATTACHMENT_BYTES) {',
   },
   {
     name: "per-DO FIFO ordering gate",
     file: "runtime.mjs",
+    suite: "test-node-runtime.mjs",
     find: "if (!this.locked) {",
     replace: "if (true || !this.locked) {",
+  },
+  // Round 1 audit protections (T1-T5, A2-A5)
+  {
+    name: "T1 per-event lock ownership (no double release on parallel cross-DO calls)",
+    file: "runtime.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=T1"],
+    find: "if (ev.held) {\n      ev.held = false;\n      this.release();\n    }",
+    replace: "ev.held = false; this.release();",
+  },
+  {
+    name: "T2 upgrade socket error listener before await",
+    file: "server.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=T2"],
+    find: 'socket.on("error", () => {',
+    replace: 'socket.on("never_fired_error_event", () => {',
+  },
+  {
+    name: "T3 PRAGMA secure_delete=ON on SQLite databases",
+    file: "runtime.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=T3"],
+    find: 'db.exec("PRAGMA secure_delete = ON;");',
+    replace: 'db.exec("PRAGMA secure_delete = OFF;");',
+  },
+  {
+    name: "T4 retain alarm row and retry on handler throw",
+    file: "runtime.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=T4"],
+    find: "const backoff = Math.min(60_000, this._retryBaseMs * (2 ** Math.min(failCount - 1, 6)));\n        this._scheduleDelay(ns, objId, backoff);",
+    replace: "this._stmtDel.run(ns, objId);",
+  },
+  {
+    name: "T5 validate WebSocket upgrade headers before DO dispatch",
+    file: "server.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=T5"],
+    find: "if (!isValidWsUpgradeRequest(req)) {",
+    replace: "if (false && !isValidWsUpgradeRequest(req)) {",
+  },
+  {
+    name: "A2 serve only v0.6.0 public routes (404 legacy routes)",
+    file: "server.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=T5"],
+    find: "if (!isV060PublicRoute(pathname)) {",
+    replace: "if (false && !isV060PublicRoute(pathname)) {",
+  },
+  {
+    name: "A3 full rate limiter refuses newcomers without evicting active limits",
+    file: "runtime.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=A3"],
+    find: "if (this._buckets.size >= this.maxKeys) {\n        // A3: full limiter refuses newcomers and never evicts active limits.\n        return { success: false };\n      }",
+    replace: "if (this._buckets.size >= this.maxKeys) { this._buckets.delete(this._buckets.keys().next().value); }",
+  },
+  {
+    name: "A4 global outbound message byte budget",
+    file: "runtime.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=A4"],
+    find: "if (overPerSocket || overGlobal) {",
+    replace: "if (overPerSocket) {",
+  },
+  {
+    name: "A5 require explicit DATA_DIR",
+    file: "server.mjs",
+    suite: "test-audit-r1.mjs",
+    args: ["--only=A5"],
+    find: "if (!dataDir) {",
+    replace: "if (false && !dataDir) {",
   },
 ];
 
@@ -77,12 +160,12 @@ for (const mut of MUTATIONS) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "noobify-mut-"));
   const tmpNode = path.join(tmpRoot, "node");
   fs.mkdirSync(tmpNode, { recursive: true });
-  // Symlink src, wrangler.toml, and node_modules so relative imports resolve identically.
   fs.symlinkSync(path.join(relayDir, "src"), path.join(tmpRoot, "src"));
   fs.symlinkSync(path.join(relayDir, "wrangler.toml"), path.join(tmpRoot, "wrangler.toml"));
   fs.symlinkSync(path.join(__dirname, "node_modules"), path.join(tmpNode, "node_modules"));
+  fs.symlinkSync(path.join(__dirname, "deploy"), path.join(tmpNode, "deploy"));
 
-  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "package.json"]) {
+  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "package.json"]) {
     let content = fs.readFileSync(path.join(__dirname, f), "utf8");
     if (f === mut.file) {
       if (!content.includes(mut.find)) {
@@ -103,7 +186,7 @@ for (const mut of MUTATIONS) {
 
   let failedAsExpected = false;
   try {
-    execFileSync(process.execPath, [path.join(tmpNode, "test-node-runtime.mjs")], {
+    execFileSync(process.execPath, [path.join(tmpNode, mut.suite), ...(mut.args || [])], {
       stdio: "pipe",
       timeout: 30_000,
     });
