@@ -2,6 +2,10 @@
 # Example only: no public ports are opened on the VPS firewall; all ingress arrives
 # over the outbound Cloudflare Tunnel to 127.0.0.1:8787.
 #
+# Notes:
+# - keepAliveTimeout (90s) stays below Node's keepAliveTimeout (100s) to avoid 502s (T6).
+# - Raise cloudflared's systemd LimitNOFILE=65536 (e.g. via drop-in) to match the relay (A6).
+#
 # Replace TUNNEL_UUID and credentials-file with your own Cloudflare Tunnel values.
 
 tunnel: 00000000-0000-0000-0000-000000000000

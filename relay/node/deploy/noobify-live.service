@@ -1,10 +1,16 @@
 # Example systemd unit for Noobify's Node.js public-rooms relay (live.noobify.xyz).
 # Example only: do not install without reviewing paths, user account, and secrets.
 #
-# Secrets file setup (root-only, read by systemd before dropping privileges):
-#   sudo install -d -m 0700 -o root -g root /etc/noobify-live
-#   sudo install -m 0600 -o root -g root /dev/null /etc/noobify-live/secrets.env
-#   # Put DIRECTORY_SECRET (>=32 chars) and OWNER_SECRET (>=32 chars, distinct) inside.
+# Fresh Linux VPS setup steps (requires Node.js 24 LTS for stable built-in node:sqlite):
+#   1. Install Node.js 24 (Ubuntu 24.04's distro /usr/bin/node is v18 and lacks node:sqlite).
+#   2. Create the dedicated unprivileged service account:
+#        sudo useradd --system --no-create-home --shell /usr/sbin/nologin noobify
+#   3. Deploy repo to /opt/noobify-live and install exact runtime dependencies:
+#        cd /opt/noobify-live/relay/node && npm ci --omit=dev --ignore-scripts
+#   4. Provision root-only secrets file (read by systemd before dropping privileges):
+#        sudo install -d -m 0700 -o root -g root /etc/noobify-live
+#        sudo install -m 0600 -o root -g root /dev/null /etc/noobify-live/secrets.env
+#        # Put DIRECTORY_SECRET (>=32 chars) and OWNER_SECRET (>=32 chars, distinct) inside.
 
 [Unit]
 Description=Noobify Public Rooms & Matchmaker Relay (Node.js)
@@ -46,6 +52,11 @@ MemoryMax=3G
 
 # Filesystem & privilege hardening.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
