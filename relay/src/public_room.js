@@ -8,6 +8,7 @@
 
 import { clean } from "./clean.js";
 import { RoomModeration } from "./moderation.js";
+import { RoomPseudonym } from "./pseudonym.js";
 
 export const DOOR_ID = /^[A-Za-z0-9_-]{8,64}$/;
 export const TICKET_RE = /^[A-Za-z0-9_-]{32,64}$/;
@@ -187,7 +188,7 @@ export class PublicRoom {
     this.chatKilled = false;
     this.chatHistory = [];
     this.moderation = new RoomModeration();
-    this.pseudonym = null;
+    this.pseudonym = new RoomPseudonym({ relayOrigin: this.env?.RELAY_ORIGIN });
     this.ended = false;
   }
 
