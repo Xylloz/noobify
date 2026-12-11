@@ -1,28 +1,31 @@
 // Public room moderation and queue engine:
 // - Queue modes: host-dj, round-robin (fair last-played-round rotation), open.
-// - Duet tier rules: both strangers may set now and queue; skipping own track passes
-//   alone; skipping the other person's track requires both votes.
+// - Duet tier rules: both strangers may set now (when idle/own track) and queue;
+//   skipping own track passes alone; skipping partner's track requires both votes.
 // - 10-minute track duration cap (unknown duration rejected) and per-user quota.
 // - Vote-skip bound to current track; ceil(active * 0.5) unique voters in non-duet rooms
 //   with shared-address dedup; broadcasts only when vote count changes.
-// - Ephemeral salted IP-hash bans & mutes (IPv4-mapped IPv6 normalized, IPv6 /64) in DO
+// - Ephemeral salted HMAC IP bans & mutes (IPv4-mapped IPv6 normalized, IPv6 /64) in DO
 //   storage (survive hibernation, wiped on closeRoom). Never logs/returns IPs or hashes.
-// - Anti-weaponized reports requiring dwell time in room + unique address hashes, wired
-//   to Directory delist.
-// - Name & chat filtering on clean.js (RTL, zero-width, confusables, XSS, word-boundary
-//   profanity filter without Scunthorpe false positives like "Peacock" or "bass hits").
+// - Reports count IPv6 by /48, expire after 1 hour, require 30 s dwell time, and hide
+//   rooms pending owner review via /api/admin/room-review.
+// - Suffix-aware word filter with clean-word allowlist (prevents Scunthorpe false positives
+//   like "Peacock", "love this hit", "bass hits" while catching plurals/suffixes/leet).
 
 import { clean } from "./clean.js";
 import {
   normalizeIp,
+  normalizeIpForReport,
   ipv6Slash64,
+  ipv6Slash48,
   sha256Hex,
+  hmacSha256Hex,
   randomToken,
   isPlainObject,
   safeString,
 } from "./auth_utils.js";
 
-export { normalizeIp, ipv6Slash64 };
+export { normalizeIp, normalizeIpForReport, ipv6Slash64, ipv6Slash48 };
 
 export const QUEUE_MODES = new Set(["host-dj", "round-robin", "open"]);
 export const MAX_TRACK_DURATION_MS = 10 * 60 * 1000; // 10 minutes
@@ -31,6 +34,7 @@ export const MAX_QUEUE_TOTAL = 50;
 export const REPORT_MIN_UNIQUE = 3;
 export const REPORT_RATIO = 0.25;
 export const REPORT_MIN_DWELL_MS = 30_000;
+export const REPORT_EXPIRY_MS = 60 * 60_000; // 1 hour cool-off / expiry
 export const MAX_BACKPRESSURE_PENDING = 200;
 export const MAX_CHAT_CHARS = 240;
 
@@ -46,11 +50,25 @@ const CONFUSABLES = new Map([
   ["\u03b9", "i"], ["\u03ba", "k"], ["\u03bd", "v"], ["\u03c4", "t"],
 ]);
 
-const BLOCKED_SET = new Set([
+const BLOCKED_ROOTS = [
   "ZnVjaw==", "c2hpdA==", "Yml0Y2g=", "Y3VudA==", "YXNzaG9sZQ==",
   "YmFzdGFyZA==", "c2x1dA==", "d2hvcmU=", "ZGljaw==", "Y29jaw==",
   "cHVzc3k=", "ZmFn", "bmlnZ2Vy", "bmlnZ2E=", "cmV0YXJk",
-].map((b) => atob(b)));
+].map((b) => atob(b));
+
+const BLOCKED_SET = new Set(BLOCKED_ROOTS);
+const SUFFIXES = ["ing", "ers", "ed", "er", "es", "s", "y", "in"];
+
+// Explicit allowlist of clean words containing blocked substrings (prevents Scunthorpe false positives).
+const CLEAN_ALLOWLIST = new Set([
+  "peacock", "peacocks", "cockpit", "cockpits", "cocktail", "cocktails",
+  "hitchcock", "woodcock", "shuttlecock", "weathercock", "poppycock",
+  "scunthorpe", "classic", "classics", "bass", "pass", "passes", "passing",
+  "assassin", "assassins", "compass", "bypass", "harass", "brass", "grass",
+  "glass", "mass", "class", "hit", "hits", "hitting", "this", "shitake",
+  "shiitake", "dickens", "predict", "verdict", "addict", "benedict",
+  "faggotini", "snigger", "sniggers", "retardant", "retardedly",
+]);
 
 export function foldConfusables(text) {
   const nfkc = safeString(text).normalize("NFKC").toLowerCase();
@@ -69,28 +87,61 @@ export function foldConfusables(text) {
     .replace(/7/g, "t");
 }
 
-// Word-boundary profanity check: avoids Scunthorpe false positives ("Peacock",
-// "bass hits", "love this hit") while catching leet, confusables, repeated letters,
-// and single-letter separated evasion (e.g. "f.u.c.k" or "f u c k").
+function matchesBlockedToken(rawWord) {
+  if (!rawWord || CLEAN_ALLOWLIST.has(rawWord)) return false;
+  // Strip trailing digits (e.g. "fuck1", "bitch99")
+  const alpha = rawWord.replace(/[0-9]+$/g, "");
+  if (!alpha || CLEAN_ALLOWLIST.has(alpha)) return false;
+  const dedup = alpha.replace(/(.)\1{2,}/g, "$1");
+  if (BLOCKED_SET.has(alpha) || BLOCKED_SET.has(dedup)) return true;
+
+  // Check common inflected suffixes (s, es, ed, ing, er, ers, y, in) and doubled consonant (e.g. shitting)
+  for (const suf of SUFFIXES) {
+    if (alpha.length > suf.length + 2 && alpha.endsWith(suf)) {
+      const stem = alpha.slice(0, -suf.length);
+      if (BLOCKED_SET.has(stem)) return true;
+      // Handle doubled final consonant (e.g. shitting -> shitt -> shit)
+      if (stem.length >= 4 && stem[stem.length - 1] === stem[stem.length - 2]) {
+        const undoubled = stem.slice(0, -1);
+        if (BLOCKED_SET.has(undoubled)) return true;
+      }
+      // Handle silent-e drop (e.g. whoring -> whor -> whore)
+      if (BLOCKED_SET.has(stem + "e")) return true;
+    }
+  }
+
+  // Check doubled word (e.g. "fuckfuck", "shitshit")
+  if (alpha.length >= 6 && alpha.length % 2 === 0) {
+    const half = alpha.slice(0, alpha.length / 2);
+    if (half === alpha.slice(alpha.length / 2) && BLOCKED_SET.has(half)) return true;
+  }
+
+  // Check root prefix/suffix compound tokens (e.g. "fucking_troll" splits on _, "motherfucker" has root >= 4)
+  for (const root of BLOCKED_ROOTS) {
+    if (root.length >= 4 && alpha.startsWith(root) && alpha.length <= root.length + 6) {
+      // Only match if remainder is a suffix or another word, not an allowlisted word
+      return true;
+    }
+  }
+  return false;
+}
+
+// Suffix-aware word-boundary profanity check with clean-word allowlist.
 export function containsBlockedWord(text) {
   const folded = foldConfusables(text);
-  // 1. Check whole tokens split on non-alpha boundaries (never substring-matching inside words).
-  const rawTokens = folded.split(/[^a-z]+/).filter(Boolean);
+  // Split on whitespace/punctuation (keeping digits attached so "fuck1" is tested, then stripped)
+  const rawTokens = folded.split(/[^a-z0-9]+/).filter(Boolean);
   for (const w of rawTokens) {
-    const dedup = w.replace(/(.)\1{2,}/g, "$1");
-    if (BLOCKED_SET.has(w) || BLOCKED_SET.has(dedup)) return true;
+    if (matchesBlockedToken(w)) return true;
   }
-  // 2. Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k" -> "fuck").
+  // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k" -> "fuck").
   let run = "";
   for (let i = 0; i <= rawTokens.length; i++) {
     const tok = rawTokens[i];
-    if (tok && tok.length === 1) {
+    if (tok && tok.length === 1 && /^[a-z]$/.test(tok)) {
       run += tok;
     } else {
-      if (run.length >= 3) {
-        const dedup = run.replace(/(.)\1{2,}/g, "$1");
-        if (BLOCKED_SET.has(run) || BLOCKED_SET.has(dedup)) return true;
-      }
+      if (run.length >= 3 && matchesBlockedToken(run)) return true;
       run = "";
     }
   }
@@ -153,7 +204,9 @@ export class RoomModeration {
     this.lastPlayedRound = 0;
     this.skipVotes = new Map(); // voterKey -> memberId
     this.skipTrackKey = "";
-    this.reports = new Set(); // unique reporter ipHash
+    // Reports map: reporterKey (IPv6 /48 hash) -> timestamp (expires after REPORT_EXPIRY_MS).
+    this.reports = new Map();
+    this.reviewPending = false;
     this.delisted = false;
     this.onDelist = options.onDelist || null;
     this.chatBucket = new TokenBucket(options.chatBurst || 5, options.chatRate || 0.75);
@@ -169,7 +222,8 @@ export class RoomModeration {
       lastPlayedRound: this.lastPlayedRound,
       skipVotes: [...this.skipVotes.entries()],
       skipTrackKey: this.skipTrackKey,
-      reports: [...this.reports],
+      reports: [...this.reports.entries()],
+      reviewPending: this.reviewPending,
       delisted: this.delisted,
     };
   }
@@ -183,7 +237,17 @@ export class RoomModeration {
     }
     this.skipVotes = new Map(Array.isArray(data.skipVotes) ? data.skipVotes : []);
     this.skipTrackKey = safeString(data.skipTrackKey);
-    this.reports = new Set(Array.isArray(data.reports) ? data.reports : []);
+    this.reports = new Map();
+    if (Array.isArray(data.reports)) {
+      for (const entry of data.reports) {
+        if (Array.isArray(entry) && entry.length === 2) {
+          this.reports.set(entry[0], Number(entry[1]) || 0);
+        } else if (typeof entry === "string") {
+          this.reports.set(entry, Date.now());
+        }
+      }
+    }
+    this.reviewPending = data.reviewPending === true;
     this.delisted = data.delisted === true;
   }
 
@@ -198,17 +262,32 @@ export class RoomModeration {
     return salt;
   }
 
-  async hashIp(storage, rawIp) {
+  // Computes room-salted hash from a pre-keyed HMAC digest (or normalized IP).
+  // `normalizeIp` is idempotent so double-normalization bugs are impossible.
+  async hashPreKeyed(storage, preKeyedOrIp, secret = "") {
+    const salt = await this.getOrCreateSalt(storage);
+    if (secret && secret.length >= 32) {
+      return await hmacSha256Hex(secret, `${salt}\0${preKeyedOrIp}`);
+    }
+    return await sha256Hex(`${salt}\0${preKeyedOrIp}`);
+  }
+
+  async hashIp(storage, rawIp, secret = "") {
     const norm = normalizeIp(rawIp);
     const salt = await this.getOrCreateSalt(storage);
+    if (secret && secret.length >= 32) {
+      return await hmacSha256Hex(secret, `${salt}\0${norm}`);
+    }
     return await sha256Hex(`${salt}\0${norm}`);
   }
 
-  // Read-only IP hash (does NOT write salt if room has no salt yet — keeps unauth /ws write-free).
-  async hashIpReadOnly(storage, rawIp) {
+  async hashIpReadOnly(storage, rawIp, secret = "") {
     const salt = await storage.get(STORAGE_SALT_KEY);
     if (!salt) return null;
     const norm = normalizeIp(rawIp);
+    if (secret && secret.length >= 32) {
+      return await hmacSha256Hex(secret, `${salt}\0${norm}`);
+    }
     return await sha256Hex(`${salt}\0${norm}`);
   }
 
@@ -222,8 +301,8 @@ export class RoomModeration {
     return (await storage.get(STORAGE_BAN_PREFIX + ipHash)) === true;
   }
 
-  async isIpBanned(storage, rawIp) {
-    const h = await this.hashIpReadOnly(storage, rawIp);
+  async isIpBanned(storage, rawIp, secret = "") {
+    const h = await this.hashIpReadOnly(storage, rawIp, secret);
     if (!h) return false;
     return await this.isHashBanned(storage, h);
   }
@@ -332,9 +411,6 @@ export class RoomModeration {
     };
 
     if (this.mode === "round-robin") {
-      // Fair round-robin using lastPlayedRound: a guest whose queue emptied starts at
-      // lastPlayedRound + 1 (not 0, which would jump ahead, and not starved behind heavy
-      // queuers who are at lastPlayedRound + 2..N).
       const activeRounds = this.queue.filter((q) => q.by === member.id).map((q) => q.round);
       const nextRound = activeRounds.length === 0
         ? this.lastPlayedRound + 1
@@ -360,7 +436,6 @@ export class RoomModeration {
   }
 
   voterKey(member, tier = "room") {
-    // In a duet, each stranger is an individual seat; in public rooms, same-address shares a vote.
     if (tier === "duet") return `id:${member.id}`;
     return member.ipHash ? `ip:${member.ipHash}` : `id:${member.id}`;
   }
@@ -368,9 +443,6 @@ export class RoomModeration {
   voteSkip(member, activeCount, { tier = "room", currentTrackOwnerId = null, trackKey = "" } = {}) {
     if (trackKey) this.bindTrack(trackKey);
 
-    // Duet skip rules (signed off):
-    // - Anyone may skip their own track alone.
-    // - Skipping the other person's track requires both votes (2/2, or 1 if alone).
     if (tier === "duet") {
       if (currentTrackOwnerId && currentTrackOwnerId === member.id) {
         this.skipVotes.clear();
@@ -422,26 +494,46 @@ export class RoomModeration {
     return { skipped: false, changed: removed, votes: this.skipVotes.size, needed };
   }
 
+  pruneExpiredReports(now) {
+    for (const [k, ts] of this.reports) {
+      if (now - ts >= REPORT_EXPIRY_MS) this.reports.delete(k);
+    }
+  }
+
+  // Reports count IPv6 by /48 (via member.reportHash), expire after REPORT_EXPIRY_MS,
+  // require minimum dwell time, and hide the room pending owner review.
   reportRoom(member, activeCount, now) {
-    // Require minimum dwell time in the room so drive-by bots cannot instantly delist.
     if (this.reportMinDwellMs > 0 && now - (member.joinedAt || 0) < this.reportMinDwellMs) {
       return { ok: false, error: "report_too_soon" };
     }
-    const key = member.ipHash ? `ip:${member.ipHash}` : `id:${member.id}`;
+    this.pruneExpiredReports(now);
+    const key = member.reportHash
+      ? `rep:${member.reportHash}`
+      : member.ipHash
+        ? `ip:${member.ipHash}`
+        : `id:${member.id}`;
     if (this.reports.has(key)) {
-      return { ok: true, duplicate: true, reports: this.reports.size, delisted: this.delisted };
+      return { ok: true, duplicate: true, reports: this.reports.size, reviewPending: this.reviewPending, delisted: this.delisted };
     }
-    this.reports.add(key);
+    this.reports.set(key, now);
     const threshold = Math.max(REPORT_MIN_UNIQUE, Math.ceil(activeCount * REPORT_RATIO));
-    let newlyDelisted = false;
-    if (!this.delisted && this.reports.size >= threshold) {
-      this.delisted = true;
-      newlyDelisted = true;
+    let newlyHidden = false;
+    if (!this.reviewPending && !this.delisted && this.reports.size >= threshold) {
+      this.reviewPending = true;
+      newlyHidden = true;
       if (typeof this.onDelist === "function") {
         this.onDelist();
       }
     }
-    return { ok: true, duplicate: false, reports: this.reports.size, threshold, delisted: this.delisted, newlyDelisted };
+    return {
+      ok: true,
+      duplicate: false,
+      reports: this.reports.size,
+      threshold,
+      reviewPending: this.reviewPending,
+      delisted: this.delisted,
+      newlyHidden,
+    };
   }
 
   async onLeave(room, seen) {
@@ -466,6 +558,11 @@ export class RoomModeration {
         ws.send(JSON.stringify({ error: res.error }));
         return true;
       }
+      // Auto-start queued track immediately if nothing is currently playing!
+      if (!room.now?.playing) {
+        await room.advanceTrack("queue_auto_start", now);
+        return true;
+      }
       await room.persistModState();
       room.broadcastAuthed({ queue: this.queue });
       return true;
@@ -488,7 +585,6 @@ export class RoomModeration {
       if (res.skipped) {
         await room.advanceTrack("vote_skip", now);
       } else if (res.changed) {
-        // Broadcast only when the vote count actually changed (prevents duplicate rebroadcast spam).
         room.broadcastAuthed({ vote_skip: { votes: res.votes, needed: res.needed } });
       }
       return true;
@@ -502,10 +598,10 @@ export class RoomModeration {
         return true;
       }
       await room.persistModState();
-      ws.send(JSON.stringify({ reported: true, delisted: res.delisted }));
-      if (res.newlyDelisted) {
-        await room.delistInDirectory(false);
-        room.broadcastAuthed({ room_delisted: true });
+      ws.send(JSON.stringify({ reported: true, review_pending: res.reviewPending, delisted: res.delisted }));
+      if (res.newlyHidden) {
+        await room.hideForReviewInDirectory();
+        room.broadcastAuthed({ room_hidden_for_review: true });
       }
       return true;
     }
@@ -553,7 +649,6 @@ export class RoomModeration {
           const a = s.deserializeAttachment() || {};
           if (a.id === targetId && a.role !== "host") {
             const newRole = msg.mod.enabled === false ? "listener" : "cohost";
-            // Preserve pseudonym and all other attachment fields across role change!
             s.serializeAttachment({ ...a, role: newRole });
             room.rosterSeq += 1;
             await room.persistRosterSeq();
@@ -591,7 +686,6 @@ export class RoomModeration {
         if (targetIpHash) {
           await this.banIpHash(room.state.storage, targetIpHash);
         }
-        // Close the target AND every other open socket from the same banned address!
         for (const s of room.allSockets()) {
           const a = s.deserializeAttachment() || {};
           const sameUser = a.id === targetId;

@@ -95,7 +95,8 @@ console.log("NOTE: In-process Node.js simulation; does not measure live Cloudfla
       await inst.room.webSocketMessage(listeners[i], JSON.stringify({ react: { e: { heart: 1 } } }));
     }
     const tf0 = performance.now();
-    await advanceRoom(door, REACT_BATCH_MS, addNow);
+    addNow(REACT_BATCH_MS);
+    inst.room.flushReactions(fakeNow);
     dispatchMs.push(performance.now() - tf0);
   }
 
@@ -183,6 +184,45 @@ console.log("NOTE: In-process Node.js simulation; does not measure live Cloudfla
   }
   console.log(`overload shedding: ok=${okCount} shed503=${shedCount} other=${otherCount}`);
   check(okCount === 20 && shedCount === 40 && otherCount === 0, "clean circuit-breaker shedding under overload (503 + Retry-After, 0 failures)");
+}
+
+// 4. Full connected duet lifecycle measurement (enqueue -> match -> both connect -> play -> leave -> wipe).
+{
+  const { env, counters, advanceRoom } = await makeFullEnv();
+  const r1 = await (await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.120.1" },
+    body: JSON.stringify({ name: "A" }),
+  }), env)).json();
+  const r2 = await (await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.120.2" },
+    body: JSON.stringify({ name: "B" }),
+  }), env)).json();
+  const s1 = await (await worker.fetch(new Request("https://relay.example/api/match/chill/status", {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.120.1" },
+    body: JSON.stringify({ queue_token: r1.queue_token, epoch: r1.epoch }),
+  }), env)).json();
+  const inst = env.PUBLIC_ROOMS._inst(r2.door);
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${r2.door}/ws`, {
+    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.120.1" },
+  }), env);
+  await inst.room.webSocketMessage(inst.sockets[0].ws, JSON.stringify({ auth: { ticket: s1.ticket } }));
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${r2.door}/ws`, {
+    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.120.2" },
+  }), env);
+  await inst.room.webSocketMessage(inst.sockets[1].ws, JSON.stringify({ auth: { ticket: r2.ticket } }));
+  await inst.room.webSocketMessage(inst.sockets[0].ws, JSON.stringify({
+    now: { track: { name: "Duet Song", duration_ms: 180_000, yt_id: "dQw4w9WgXcQ" }, start: fakeNow, playing: true },
+  }));
+  inst.sockets[0].ws.close(1000);
+  await inst.room.webSocketClose(inst.sockets[0].ws);
+  inst.sockets[1].ws.close(1000);
+  await inst.room.webSocketClose(inst.sockets[1].ws);
+  await advanceRoom(r2.door, EMPTY_GRACE_MS + 100, addNow);
+  console.log(`full connected duet E2E: puts=${counters.puts} deletes=${counters.deletes} alarms=${counters.alarms} sqlWrites=${counters.sqlWrites} doReqs=${counters.doRequests}`);
+  check(inst.kv.map.size === 0, "full connected duet wipes cleanly to 0 storage keys");
 }
 
 console.log(`\nscale: ${passed} passed, ${failed} failed`);

@@ -79,11 +79,11 @@ async function joinListener(env, door, { name = "User", ip = "198.51.100.2" } = 
   }));
   check(g1.ws.got.at(-1)?.error === "host_dj_only", "Host-DJ mode blocks guest queue additions");
 
+  // Host can queue in host-dj (auto-starts into now when nothing is playing!).
   await host.inst.room.webSocketMessage(host.ws, JSON.stringify({
     queue_add: { track: { name: "Host Song", duration_ms: 180_000 } },
   }));
-  check(host.inst.room.moderation.queue.length === 1, "Host-DJ mode allows host queue additions");
-  host.inst.room.moderation.dequeueNext();
+  check(host.inst.room.now?.track?.name === "Host Song", "Host-DJ mode allows host queue additions (auto-starts when idle)");
 
   await host.inst.room.webSocketMessage(host.ws, JSON.stringify({ mod: { action: "mode", mode: "round-robin" } }));
   check(host.inst.room.moderation.mode === "round-robin", "host switches queue mode to round-robin");
@@ -139,7 +139,13 @@ async function joinListener(env, door, { name = "User", ip = "198.51.100.2" } = 
   await u1.inst.room.webSocketClose(u4.ws);
   u2.ws.close(1000);
   await u1.inst.room.webSocketClose(u2.ws);
-  check(u1.ws.got.some((m) => m.skip?.reason === "vote_skip"), "leaver reducing active count recomputes threshold and triggers skip");
+  // Restored check: 2-person ordinary room 1-vote pass (ceil(2 * 0.5) = 1).
+  const { env: env2 } = await makeFullEnv();
+  const h1 = await createAndJoinHost(env2, "HomeA", "203.0.113.55");
+  const h2 = await joinListener(env2, h1.door, { name: "HomeB", ip: "203.0.113.55" });
+  await h1.inst.room.webSocketMessage(h1.ws, JSON.stringify({ mod: { action: "mode", mode: "open" } }));
+  await h1.inst.room.webSocketMessage(h2.ws, JSON.stringify({ vote_skip: true }));
+  check(h1.ws.got.at(-1)?.skip?.reason === "vote_skip", "2-person ordinary room: ceil(2*0.5)=1 passes on a single vote");
 }
 
 // 3. Ban evasion with rotated ids/handles, IPv6 /64, IPv4-mapped IPv6, hibernation survival, ban closes all IP sockets, wipe on close.
@@ -188,37 +194,44 @@ async function joinListener(env, door, { name = "User", ip = "198.51.100.2" } = 
   check(postAtt.role === "cohost" && postAtt.pseudonym?.fingerprint === "0123456789abcdef", "cohost promotion preserves pseudonym");
 
   await host.inst.room.webSocketMessage(mod.ws, JSON.stringify({ queue_add: { track: { name: "Cohost Track", duration_ms: 150_000 } } }));
-  check(host.inst.room.moderation.queue.length === 1, "cohost can queue in host-dj mode");
+  check(host.inst.room.now?.track?.name === "Cohost Track", "cohost can queue in host-dj mode");
 
   await host.inst.room.webSocketMessage(mod.ws, JSON.stringify({ mod: { action: "mute", targetId: guest.id } }));
   await host.inst.room.webSocketMessage(guest.ws, JSON.stringify({ chat: { text: "am i muted?" } }));
   check(guest.ws.got.at(-1)?.error === "muted", "muted listener cannot send chat");
 }
 
-// 5. Report anti-weaponization (dwell time + unique IP hashes + Directory delist).
+// 5. Report anti-weaponization (dwell time + 5 distinct members at 1 IP + unique /48s + fires once).
 {
   const { env } = await makeFullEnv();
+  let hideCallbacks = 0;
   const host = await createAndJoinHost(env, "Host", "198.51.100.1");
-  const r1 = await joinListener(env, host.door, { name: "Rep1", ip: "198.51.100.99" });
+  host.inst.room.moderation.onDelist = () => { hideCallbacks++; };
+
+  // Restored check: 5 DISTINCT members sharing ONE IP address cannot hide/delist a room!
+  const sameIpMembers = [];
+  for (let i = 0; i < 5; i++) {
+    sameIpMembers.push(await joinListener(env, host.door, { name: `Sock${i}`, ip: "198.51.100.99" }));
+  }
   const r2 = await joinListener(env, host.door, { name: "Rep2", ip: "198.51.100.50" });
   const r3 = await joinListener(env, host.door, { name: "Rep3", ip: "198.51.100.51" });
+  const r4 = await joinListener(env, host.door, { name: "Rep4", ip: "198.51.100.52" });
 
   // Drive-by report before dwell time rejected.
-  await host.inst.room.webSocketMessage(r1.ws, JSON.stringify({ report: { reason: "spam" } }));
-  check(r1.ws.got.at(-1)?.error === "report_too_soon", "drive-by report before minimum dwell time is rejected");
+  await host.inst.room.webSocketMessage(sameIpMembers[0].ws, JSON.stringify({ report: { reason: "spam" } }));
+  check(sameIpMembers[0].ws.got.at(-1)?.error === "report_too_soon", "drive-by report before minimum dwell time is rejected");
 
-  // Advance past dwell time.
   fakeNow += REPORT_MIN_DWELL_MS + 100;
-  // Same address reporting 3 times cannot delist!
-  for (let i = 0; i < 3; i++) {
-    await host.inst.room.webSocketMessage(r1.ws, JSON.stringify({ report: { reason: "spam" } }));
+  for (const s of sameIpMembers) {
+    await host.inst.room.webSocketMessage(s.ws, JSON.stringify({ report: { reason: "spam" } }));
   }
-  check(!host.inst.room.moderation.delisted, "one address reporting multiple times cannot delist a room");
+  check(!host.inst.room.moderation.reviewPending && hideCallbacks === 0, "5 distinct members at one address cannot hide or delist a room");
 
   await host.inst.room.webSocketMessage(r2.ws, JSON.stringify({ report: { reason: "abuse" } }));
-  check(!host.inst.room.moderation.delisted, "2 unique reporters below threshold do not delist");
+  check(!host.inst.room.moderation.reviewPending, "2 unique reporter addresses below threshold do not hide room");
   await host.inst.room.webSocketMessage(r3.ws, JSON.stringify({ report: { reason: "abuse" } }));
-  check(host.inst.room.moderation.delisted, "3 unique reporter addresses auto-delist the room");
+  await host.inst.room.webSocketMessage(r4.ws, JSON.stringify({ report: { reason: "abuse" } }));
+  check(host.inst.room.moderation.reviewPending && hideCallbacks === 1, "3+ unique reporter addresses hide room pending owner review and fire callback once");
 }
 
 // 6. Chat & name filtering (including Scunthorpe false-positive fixes!).

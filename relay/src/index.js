@@ -313,7 +313,8 @@ export default {
         url.pathname === "/api/rooms/" ||
         url.pathname.startsWith("/api/rooms/") ||
         url.pathname.startsWith("/api/match/") ||
-        url.pathname === "/api/admin/chat-kill";
+        url.pathname === "/api/admin/chat-kill" ||
+        url.pathname === "/api/admin/room-review";
       if (isV060Path) {
         const ready = checkV060Ready(env);
         if (!ready.ok) {

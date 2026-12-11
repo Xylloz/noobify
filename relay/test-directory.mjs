@@ -93,6 +93,13 @@ async function heartbeat(dir, payload, secret = TEST_DIR_SECRET, ts = fakeNow, t
     headers: { "content-type": "application/json", "X-Noobify-Room-Auth": hbSigForDelist },
     body: delRaw,
   }));
+  // Restored check: unsigned /internal/delist is refused (403).
+  const noSigDelist = await dir.fetch(new Request("https://directory/internal/delist", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: delRaw,
+  }));
+  check(noSigDelist.status === 403, "unsigned DO /internal/delist is rejected (403)");
   check(crossTag.status === 403, "heartbeat HMAC tag cannot be replayed on /internal/delist");
 }
 
@@ -194,7 +201,7 @@ async function heartbeat(dir, payload, secret = TEST_DIR_SECRET, ts = fakeNow, t
   check(!after10m.rooms.some((r) => r.door === "room_paus_0002"), `alarm drops room paused/silent for > ${SILENT_TIMEOUT_MS / 60_000} min`);
   check(after10m.rooms.some((r) => r.door === "room_live_0003"), "actively playing room survives past 10 min");
 
-  // Delist + tombstone prevents re-listing even after heartbeat timeout!
+  // Restored check: delisted room is hidden IMMEDIATELY (before any prune), and tombstone blocks return!
   const delRaw = JSON.stringify({ door: "room_live_0003" });
   const delAuth = await signRoomAuth(TEST_DIR_SECRET, "room_live_0003", delRaw, fakeNow, "delist");
   await dir.fetch(new Request("https://directory/internal/delist", {
@@ -202,6 +209,8 @@ async function heartbeat(dir, payload, secret = TEST_DIR_SECRET, ts = fakeNow, t
     headers: { "content-type": "application/json", "X-Noobify-Room-Auth": delAuth },
     body: delRaw,
   }));
+  const immediate = await (await worker.fetch(new Request("https://relay.example/api/rooms"), env)).json();
+  check(immediate.rooms.length === 0, "delisted room is hidden immediately from directory");
   await advanceDir(HEARTBEAT_TIMEOUT_MS + 1000, addNow);
   await heartbeat(dir, { door: "room_live_0003", title: "Live Again", tag: "rock", listeners: 5, cap: 50, playing: true });
   const afterReHb = await (await worker.fetch(new Request("https://relay.example/api/rooms"), env)).json();

@@ -304,8 +304,9 @@ export async function routeRadio(request, env, url) {
     if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
 
     const door = `radio_${id}_0001`;
+    const state = station.currentState(Date.now(), 1);
     const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
-    const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true });
+    const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now });
     const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", door, cfgRaw);
     await stub.fetch(new Request("https://public-room/internal/config", {
       method: "POST",
@@ -321,7 +322,6 @@ export async function routeRadio(request, env, url) {
     }));
     if (!res.ok) return res;
     const data = await res.json();
-    const state = station.currentState(Date.now(), 1);
     return jsonResponse({ ...data, door, station: { id, title: stManifest.title }, now: state.now });
   }
 

@@ -182,6 +182,10 @@ export async function makeFullEnv(overrides = {}) {
   // Directory DO (singleton "global")
   const dirStore = makeSqlStorage(counters);
   let dirObj = new Directory(dirStore.state, env);
+  if (env.PUBLIC_CHAT_ENABLED === "1" && !overrides._leaveChatRowMissing) {
+    dirObj.ensureSchema();
+    dirObj.setSetting("chat_killed", "0", Date.now());
+  }
   env.DIRECTORY = {
     idFromName: (name) => name,
     get: () => ({

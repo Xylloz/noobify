@@ -13,7 +13,6 @@ import worker from "./src/index.js";
 import {
   EMPTY_GRACE_MS,
   NEVER_JOINED_TTL_MS,
-  CHAT_STATUS_CACHE_MS,
 } from "./src/public_room.js";
 import { MATCH_BLOCK_TTL_MS } from "./src/directory.js";
 
@@ -241,10 +240,9 @@ async function connectAndAuth(env, door, ticket, ip = "198.51.100.2") {
   }), env);
   check(killRes.status === 200 && (await killRes.json()).chat_killed === true, "B5: owner enables relay-wide chat kill switch");
 
-  // Evict BOTH Directory and PublicRoom -> kill switch STILL holds!
+  // Evict BOTH Directory and PublicRoom -> kill switch STILL holds immediately (0 ms)!
   env.DIRECTORY._evict();
   env.PUBLIC_ROOMS._evict(door);
-  addNow(CHAT_STATUS_CACHE_MS + 10);
   await h.inst.room.webSocketMessage(h.ws, JSON.stringify({ chat: { text: "after eviction" } }));
   check(h.ws.got.at(-1)?.error === "chat_disabled", "B5: relay-wide kill switch survives both Directory and PublicRoom eviction");
 
@@ -253,7 +251,6 @@ async function connectAndAuth(env, door, ticket, ip = "198.51.100.2") {
   const c2 = await createRoom(envBroken.env, { title: "Fail Closed", name: "Host" });
   const h2 = await connectAndAuth(envBroken.env, c2.data.door, c2.data.ticket, "198.51.100.1");
   envBroken.env.DIRECTORY = { idFromName: () => "global", get: () => ({ fetch: async () => { throw new Error("boom"); } }) };
-  addNow(CHAT_STATUS_CACHE_MS + 10);
   await h2.inst.room.webSocketMessage(h2.ws, JSON.stringify({ chat: { text: "should fail closed" } }));
   check(h2.ws.got.at(-1)?.error === "chat_disabled", "B5: chat kill switch fails closed when Directory is unreachable");
 }

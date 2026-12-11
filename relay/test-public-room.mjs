@@ -10,7 +10,6 @@ import {
   MAX_UNAUTH_SOCKETS,
   REACT_BATCH_MS,
   MAX_NOW_BYTES,
-  CHAT_STATUS_CACHE_MS,
   validateNow,
   validateTrack,
   validateSoundCloudUrl,
@@ -204,25 +203,28 @@ async function openWs(env, door, headers = {}, query = "") {
   check(remDelta && remDelta.roster.seq === 3 && remDelta.roster.delta.remove.length === 1, "disconnect broadcasts roster remove delta");
 }
 
-// 5. Batched reactions every 500 ms.
+// 5. Batched reactions every 500 ms via unconditional in-memory timer (ZERO DO alarm writes!).
 {
-  const { env, advanceRoom } = await makeFullEnv();
+  const { env, counters } = await makeFullEnv();
   const created = await createRoom(env, { title: "Reacts Room", name: "H" });
   const door = created.data.door;
   const s1 = await openWs(env, door);
   await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ auth: { ticket: created.data.ticket } }));
 
   const beforeReacts = s1.ws.got.filter((m) => m.reacts).length;
+  const alarmsBefore = counters.alarms;
   await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ react: { e: { heart: 2 } } }));
   await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ react: { e: { heart: 3, fire: 1 } } }));
   check(s1.ws.got.filter((m) => m.reacts).length === beforeReacts, "reactions are buffered rather than sent immediately");
+  check(counters.alarms === alarmsBefore && s1.inst.room.reactFlushTimer !== null, "unconditional reaction timer schedules 0 DO alarms");
 
-  await advanceRoom(door, REACT_BATCH_MS, addNow);
+  addNow(REACT_BATCH_MS);
+  s1.inst.room.flushReactions(fakeNow);
   const batch = s1.ws.got.filter((m) => m.reacts).at(-1);
   check(batch && batch.reacts.e.heart === 5 && batch.reacts.e.fire === 1, "reactions flush in one batch after 500 ms");
 }
 
-// 6. Three tiers: duet (2), radio (500 + overflow).
+// 6. Three tiers: duet refuses public /join; radio (500 + overflow).
 {
   const { env } = await makeFullEnv();
   const duet = "duet_tier_000001";
@@ -233,14 +235,8 @@ async function openWs(env, door, headers = {}, query = "") {
     headers: { "content-type": "application/json", "X-Noobify-Door": duet, "X-Noobify-Room-Auth": cfgSig },
     body: cfgRaw,
   }));
-  const d1 = await mintTicket(env, duet, { name: "A" });
-  const ws1 = await openWs(env, duet);
-  await ws1.inst.room.webSocketMessage(ws1.ws, JSON.stringify({ auth: { ticket: d1.data.ticket } }));
-  const d2 = await mintTicket(env, duet, { name: "B" });
-  const ws2 = await openWs(env, duet);
-  await ws2.inst.room.webSocketMessage(ws2.ws, JSON.stringify({ auth: { ticket: d2.data.ticket } }));
-  const d3 = await mintTicket(env, duet, { name: "C" });
-  check(d3.status === 429 && d3.data.error === "room_full" && d3.data.cap === 2, "duet tier caps at 2");
+  const pubDuet = await mintTicket(env, duet, { name: "Intruder" });
+  check(pubDuet.status === 403 && pubDuet.data.error === "duet_join_forbidden", "public /join is refused on duet rooms (403)");
 
   // Radio overflow at 500.
   const radioDoor = "radio_lofi_00001";
@@ -272,8 +268,14 @@ async function openWs(env, door, headers = {}, query = "") {
   check(s1.ws.got.at(-1)?.error === "chat_disabled", "chat defaults off even when PUBLIC_ROOMS_ENABLED=1");
 
   env.PUBLIC_CHAT_ENABLED = "1";
+  // Owner enables relay-wide chat row ("0" = not killed).
+  await worker.fetch(new Request("https://relay.example/api/admin/chat-kill", {
+    method: "POST",
+    headers: { "content-type": "application/json", Authorization: `Bearer ${TEST_OWNER_SECRET}` },
+    body: JSON.stringify({ disabled: false }),
+  }), env);
   await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ chat: { text: "hello world" } }));
-  check(s1.ws.got.at(-1)?.chat?.text === "hello world", "chat works when PUBLIC_CHAT_ENABLED=1");
+  check(s1.ws.got.at(-1)?.chat?.text === "hello world", "chat works when PUBLIC_CHAT_ENABLED=1 and owner enabled");
   const hasChatInStorage = [...s1.inst.kv.map.keys()].some((k) => k.includes("chat"));
   check(!hasChatInStorage, "ephemeral chat writes nothing to Durable Object storage");
 
@@ -285,14 +287,15 @@ async function openWs(env, door, headers = {}, query = "") {
   await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ chat: { text: "back on" } }));
   check(s1.ws.got.at(-1)?.chat?.text === "back on", "chat resumes when re-enabled");
 
-  // Owner relay-wide kill switch stops chat on already-open room!
+  // Restored checks: owner relay-wide kill switch fans out notification to open sockets & clears chatHistory!
   const killRes = await worker.fetch(new Request("https://relay.example/api/admin/chat-kill", {
     method: "POST",
     headers: { "content-type": "application/json", Authorization: `Bearer ${TEST_OWNER_SECRET}` },
     body: JSON.stringify({ disabled: true }),
   }), env);
   check(killRes.status === 200, "owner relay-wide chat kill switch succeeds");
-  addNow(CHAT_STATUS_CACHE_MS + 10);
+  check(s1.ws.got.some((m) => m.chat?.enabled === false), "kill switch fans out { chat: { enabled: false } } to already-connected sockets");
+  check(s1.inst.room.chatHistory.length === 0, "kill switch clears in-memory chatHistory");
   await s1.inst.room.webSocketMessage(s1.ws, JSON.stringify({ chat: { text: "blocked now" } }));
   check(s1.ws.got.at(-1)?.error === "chat_disabled", "chat messages blocked immediately after owner kill switch");
 }

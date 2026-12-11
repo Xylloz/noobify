@@ -54,15 +54,23 @@ async function getHmacKey(secret) {
   return key;
 }
 
+// Keyed HMAC-SHA256 hex digest (used for address hashing with Worker secret + salt).
+export async function hmacSha256Hex(secret, message) {
+  if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) {
+    throw new Error("internal_secret_too_short");
+  }
+  const key = await getHmacKey(secret);
+  const sig = await crypto.subtle.sign("HMAC", key, ENCODER.encode(String(message)));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 // Separate HMAC domain tags so a heartbeat signature can never be replayed as a delist,
 // config, internal-join, or admin call.
 export async function signInternalAuth(secret, tag, subject, rawBody, ts = Date.now()) {
   if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) {
     throw new Error("internal_secret_too_short");
   }
-  const key = await getHmacKey(secret);
-  const sig = await crypto.subtle.sign("HMAC", key, ENCODER.encode(`${tag}\0${subject}\0${ts}\0${rawBody}`));
-  const hex = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const hex = await hmacSha256Hex(secret, `${tag}\0${subject}\0${ts}\0${rawBody}`);
   return `${ts}.${hex}`;
 }
 
@@ -75,15 +83,39 @@ export async function verifyInternalAuth(secret, tag, subject, header, rawBody, 
   const mac = header.slice(dot + 1);
   if (!Number.isFinite(ts) || Math.abs(now - ts) > 30_000) return false;
   if (!/^[0-9a-f]{64}$/.test(mac)) return false;
-  const key = await getHmacKey(secret);
-  const sig = await crypto.subtle.sign("HMAC", key, ENCODER.encode(`${tag}\0${subject}\0${ts}\0${rawBody}`));
-  const expected = [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const expected = await hmacSha256Hex(secret, `${tag}\0${subject}\0${ts}\0${rawBody}`);
   return constantTimeEqual(mac, expected);
 }
 
-// Normalize IPv4, IPv4-mapped IPv6 (both dotted and hex forms), and IPv6 (/64 prefix).
-// Missing/empty IP returns "missing" so callers NEVER silently skip rate limits or bans.
-export function ipv6Slash64(ip) {
+// Signed opaque token (e.g. match receipt) using HMAC-SHA256 with domain tag.
+export async function signSignedPayload(secret, tag, payloadObj) {
+  const json = JSON.stringify(payloadObj);
+  const b64 = btoa(unescape(encodeURIComponent(json))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const mac = await hmacSha256Hex(secret, `${tag}\0${b64}`);
+  return `${b64}.${mac}`;
+}
+
+export async function verifySignedPayload(secret, tag, token) {
+  if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) return null;
+  if (typeof token !== "string") return null;
+  const dot = token.indexOf(".");
+  if (dot <= 0) return null;
+  const b64 = token.slice(0, dot);
+  const mac = token.slice(dot + 1);
+  if (!/^[A-Za-z0-9_-]+$/.test(b64) || !/^[0-9a-f]{64}$/.test(mac)) return null;
+  const expected = await hmacSha256Hex(secret, `${tag}\0${b64}`);
+  if (!constantTimeEqual(mac, expected)) return null;
+  try {
+    const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+    const json = decodeURIComponent(escape(atob(b64.replace(/-/g, "+").replace(/_/g, "/") + pad)));
+    const obj = JSON.parse(json);
+    return isPlainObject(obj) ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function expandIpv6Groups(ip) {
   const noZone = ip.split("%")[0];
   const halves = noZone.split("::");
   let groups = [];
@@ -95,21 +127,38 @@ export function ipv6Slash64(ip) {
     const missing = Math.max(0, 8 - left.length - right.length);
     groups = left.concat(Array(missing).fill("0"), right);
   } else {
-    return noZone;
+    return null;
   }
-  const first4 = groups.slice(0, 4).map((g) => (g || "0").padStart(4, "0").slice(-4));
+  return groups.map((g) => (g || "0").padStart(4, "0").slice(-4));
+}
+
+export function ipv6Slash64(ip) {
+  const groups = expandIpv6Groups(ip);
+  if (!groups) return ip;
+  const first4 = groups.slice(0, 4);
   while (first4.length < 4) first4.push("0000");
   return first4.join(":") + "::/64";
 }
 
+export function ipv6Slash48(ip) {
+  const groups = expandIpv6Groups(ip);
+  if (!groups) return ip;
+  const first3 = groups.slice(0, 3);
+  while (first3.length < 3) first3.push("0000");
+  return first3.join(":") + "::/48";
+}
+
+// Idempotent IP normalizer: safe if called once or twice (never re-parses v4:/v6: prefixes!).
+// Missing/empty IP returns "missing" so callers NEVER silently skip rate limits or bans.
 export function normalizeIp(raw) {
   if (typeof raw !== "string") return "missing";
   const ip = raw.trim().toLowerCase();
   if (!ip) return "missing";
-  // Dotted IPv4-mapped IPv6: ::ffff:203.0.113.5 or 0:0:0:0:0:ffff:203.0.113.5
+  if (ip === "missing" || ip.startsWith("v4:") || ip.startsWith("v6:") || ip.startsWith("v6r:")) {
+    return ip;
+  }
   const v4Dotted = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
   if (v4Dotted) return `v4:${v4Dotted[1]}`;
-  // Hex IPv4-mapped IPv6: ::ffff:cb00:7105
   const v4Hex = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
   if (v4Hex) {
     const hi = parseInt(v4Hex[1], 16);
@@ -122,12 +171,22 @@ export function normalizeIp(raw) {
   return `v4:${ip}`;
 }
 
+// Reports-only IP normalizer: counts IPv6 by /48 (prevents one home connection using
+// multiple /64 subnets from delisting a room).
+export function normalizeIpForReport(raw) {
+  const norm = normalizeIp(raw);
+  if (norm.startsWith("v6:")) {
+    return `v6r:${ipv6Slash48(norm.slice(3))}`;
+  }
+  return norm;
+}
+
 export function clientIpFromRequest(request) {
   return normalizeIp(request?.headers?.get?.("CF-Connecting-IP") || "");
 }
 
 // Fail-closed readiness gate for v0.6.0 public features: every required binding must be
-// present and DIRECTORY_SECRET must be at least 32 characters.
+// present, DIRECTORY_SECRET >= 32 chars, and OWNER_SECRET (when set) must differ from DIRECTORY_SECRET.
 export function checkV060Ready(env) {
   if (!env || env.PUBLIC_ROOMS_ENABLED !== "1") return { ok: false, reason: "disabled" };
   if (!env.PUBLIC_ROOMS || !env.DIRECTORY || !env.MATCHMAKER) {
@@ -136,11 +195,12 @@ export function checkV060Ready(env) {
   if (typeof env.DIRECTORY_SECRET !== "string" || env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) {
     return { ok: false, reason: "missing_secret" };
   }
+  if (typeof env.OWNER_SECRET === "string" && env.OWNER_SECRET.length > 0 && constantTimeEqual(env.OWNER_SECRET, env.DIRECTORY_SECRET)) {
+    return { ok: false, reason: "secrets_must_differ" };
+  }
   return { ok: true };
 }
 
-// Bounded JSON body reader (4 KB default cap); rejects null, primitives, arrays, and
-// oversized bodies without ever throwing.
 export async function readJsonBody(request, maxBytes = MAX_JSON_BODY_BYTES) {
   const cl = Number(request?.headers?.get?.("content-length"));
   if (Number.isFinite(cl) && cl > maxBytes) {
