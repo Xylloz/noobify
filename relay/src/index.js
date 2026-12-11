@@ -74,6 +74,8 @@ import { manifestFile, tally, statsRoute, isPreviewBot, hasNoStats } from "./sta
 export { StatsCounter, isPreviewBot } from "./stats.js";
 import { routePublicRoom } from "./public_room.js";
 export { PublicRoom } from "./public_room.js";
+import { routeDirectory } from "./directory.js";
+export { Directory } from "./directory.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -300,6 +302,8 @@ export default {
       return await discord(request, env, url);
     }
     if (env && env.PUBLIC_ROOMS_ENABLED === "1") {
+      const dir = await routeDirectory(request, env, ctx, url);
+      if (dir) return dir;
       const pub = await routePublicRoom(request, env, url);
       if (pub) return pub;
     }
