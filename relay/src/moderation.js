@@ -90,7 +90,7 @@ export function foldConfusables(text) {
 // Exact or suffix-only matching against `rootSet` (no blind prefix matching that
 // false-positives on "Pussycat", "Cocker", "Dickinson", "Peacock", etc.).
 function matchesRootSet(rawWord, rootSet) {
-  if (!rawWord || CLEAN_ALLOWLIST.has(rawWord)) return false;
+  if (!rawWord) return false;
   const alpha = rawWord.replace(/[0-9]+$/g, "");
   if (!alpha || CLEAN_ALLOWLIST.has(alpha)) return false;
   const dedup = alpha.replace(/(.)\1{2,}/g, "$1");
@@ -124,6 +124,13 @@ function checkTextAgainstSet(text, rootSet) {
   const rawTokens = folded.split(/[^a-z0-9]+/).filter(Boolean);
   for (const w of rawTokens) {
     if (matchesRootSet(w, rootSet)) return true;
+  }
+  // Also check tokens with trailing digits stripped BEFORE leet-folding (so e.g. "<word>1" or "<word>0"
+  // isn't turned into "<word>i" / "<word>o" and missed).
+  const preTokens = String(text || "").normalize("NFKC").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  for (const w of preTokens) {
+    const stripped = w.replace(/[0-9]+$/g, "");
+    if (stripped && stripped !== w && matchesRootSet(foldConfusables(stripped), rootSet)) return true;
   }
   // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k").
   let run = "";
