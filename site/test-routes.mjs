@@ -143,7 +143,7 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/rele
   const html = await got.answer.text();
   check(got.by === "relay" && got.answer.status === 200 && (got.answer.headers.get("content-type") || "").startsWith("text/html") && html.includes("<h2>0.5.1</h2>") && html.includes(`href="${base}/v0.5.1/Noobify-0.5.1-setup.exe"`), "noobify.xyz/releases is the page of every version, each with its setup program at noobify's downloads");
   check(asked.length === 1 && asked[0] === `${base}/releases.json`, "asking nobody else for the list");
-  check(got.answer.headers.get("cache-control") === "public, max-age=60" && (got.answer.headers.get("content-security-policy") || "").startsWith("default-src 'none'"), "kept a minute, with nothing on it allowed that it wasn't given");
+  check(got.answer.headers.get("cache-control") === "public, max-age=60, s-maxage=3600" && (got.answer.headers.get("content-security-policy") || "").startsWith("default-src 'none'"), "kept a minute, with nothing on it allowed that it wasn't given");
   check(!html.includes("<script>alert(1)") && html.includes("&#60;script&#62;alert(1)") && html.includes("<h2>0.5.0</h2>") && !html.includes("evil.example"), "what the list says is shown as text, and a setup program named elsewhere gets no link");
   const slash = await ask("/releases/");
   check(slash.by === "relay" && runs("/releases/") && slash.answer.status === 200 && (await slash.answer.text()).includes("<h2>0.5.1</h2>"), "noobify.xyz/releases/ (a slash after it) is the same page, not the site's \"not found\"");

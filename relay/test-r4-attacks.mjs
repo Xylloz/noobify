@@ -255,20 +255,20 @@ async function connectWs(env, door, ticket, ip) {
 
   await receiptReachedP;
 
-  // R4-B3a: Partner A polls /status during in-flight pairing -> MUST return "matching", NOT "not_queued"!
-  const stRes = await (await worker.fetch(new Request("https://relay.example/api/match/rock/status", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
-    body: JSON.stringify({ queue_token: eA.queue_token }),
-  }), env)).json();
+  // R4-B3a & R4-B3b: Partner A polls /status then leaves during in-flight pairing.
+  const [stRes, lvRes] = await Promise.all([
+    worker.fetch(new Request("https://relay.example/api/match/rock/status", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify({ queue_token: eA.queue_token }),
+    }), env).then((r) => r.json()),
+    worker.fetch(new Request("https://relay.example/api/match/rock/leave", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
+      body: JSON.stringify({ queue_token: eA.queue_token }),
+    }), env).then((r) => r.json()),
+  ]);
   check(stRes.status === "matching" || stRes.status === "waiting", `R4-B3a: status during in-flight pairing is matching (got ${stRes.status})`);
-
-  // R4-B3b: Partner A leaves during in-flight receipt step -> MUST return removed:true and NOT match Bob to Alice!
-  const lvRes = await (await worker.fetch(new Request("https://relay.example/api/match/rock/leave", {
-    method: "POST",
-    headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.11" },
-    body: JSON.stringify({ queue_token: eA.queue_token }),
-  }), env)).json();
   releaseReceipt();
   const bData = await (await bPromise).json();
   check(lvRes.removed === true && bData.status === "waiting", `R4-B3b: leave during receipt step cancels match (removed=${lvRes.removed}, bob=${bData.status})`);
