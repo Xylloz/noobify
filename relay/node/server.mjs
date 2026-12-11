@@ -357,9 +357,10 @@ export async function createRelayServer(options = {}) {
     return { ok: true };
   }
 
-  // R2-1: read-only address & /48 pre-check before dispatching to worker so made-up tokens
+  // R2-1 + A1: read-only address & /48 pre-check before dispatching to worker so made-up tokens
   // cannot consume limiter slots for free; never charges honest callers twice.
-  function isPreBlockedByIp(pathname, clientIp) {
+  // Free GET /api/radio is not gated by RADIO_JOIN (matches Cloudflare).
+  function isPreBlockedByIp(pathname, method, clientIp) {
     let binding = null;
     if (pathname === "/api/rooms" || pathname === "/api/rooms/") binding = "ROOMS_LIST";
     else if (pathname === "/api/rooms/create") binding = "ROOMS_CREATE";
@@ -368,7 +369,7 @@ export async function createRelayServer(options = {}) {
       if (pathname.endsWith("/block")) binding = "MATCH_BLOCK_IP";
       else if (pathname.endsWith("/status") || pathname.endsWith("/leave")) binding = "MATCH_STATUS_IP";
       else binding = "MATCH_ENQUEUE";
-    } else if (pathname === "/api/radio" || pathname === "/api/radio/" || pathname.startsWith("/api/radio/")) {
+    } else if (pathname.startsWith("/api/radio/") && method === "POST") {
       binding = "RADIO_JOIN";
     } else if (pathname === "/api/admin/chat-kill" || pathname === "/api/admin/room-review") {
       binding = "OWNER_ADMIN";
@@ -561,13 +562,16 @@ export async function createRelayServer(options = {}) {
         return;
       }
 
-      // R2-1: reject already-blocked IP / /48 before worker dispatch (0 double-charge).
-      if (isPreBlockedByIp(pathname, ipRes.ip)) {
-        writeJsonResponse(res, 429, { error: "rate_limited" });
+      // R2-1 + A1: reject already-blocked IP / /48 before body read with exact CORS + Connection: close.
+      const method = req.method || "GET";
+      const early429Headers = originAllowed
+        ? { connection: "close", "access-control-allow-origin": origin, vary: "Origin" }
+        : { connection: "close" };
+      if (isPreBlockedByIp(pathname, method, ipRes.ip)) {
+        writeJsonResponse(res, 429, { error: "rate_limited" }, early429Headers);
         return;
       }
 
-      const method = req.method || "GET";
       let bodyBuf = null;
       if (method !== "GET" && method !== "HEAD") {
         try {
@@ -575,6 +579,11 @@ export async function createRelayServer(options = {}) {
         } catch (err) {
           const st = err?.status === 413 ? 413 : 400;
           writeJsonResponse(res, st, { error: st === 413 ? "body_too_large" : "bad_body" }, { connection: "close" });
+          return;
+        }
+        // A1: re-check read-only IP / /48 block after body read so held-open uploads cannot slip past.
+        if (isPreBlockedByIp(pathname, method, ipRes.ip)) {
+          writeJsonResponse(res, 429, { error: "rate_limited" }, early429Headers);
           return;
         }
       }
@@ -656,7 +665,7 @@ export async function createRelayServer(options = {}) {
       }
 
       // R2-1: reject already-blocked IP / /48 before worker dispatch.
-      if (isPreBlockedByIp(parsedUrl.pathname, ipRes.ip)) {
+      if (isPreBlockedByIp(parsedUrl.pathname, req.method || "GET", ipRes.ip)) {
         writeRawUpgradeError(socket, 429, "Too Many Requests", { error: "rate_limited" });
         return;
       }

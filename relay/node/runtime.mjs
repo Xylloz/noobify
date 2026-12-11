@@ -206,14 +206,20 @@ export class RelayWebSocket {
       return;
     }
     if (this._globalBudget && this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes) {
-      // B2: evict the largest stuck slow-reader socket(s) first, sparing honest low-queue sockets.
+      // B2 + A2: evict the largest stuck slow-reader socket(s) first, INCLUDING `this`
+      // if `this` is the biggest hog, sparing smaller honest sockets.
       if (typeof this._globalBudget.evictLargest === "function") {
+        if (typeof this._globalBudget.noteSocket === "function") {
+          this._globalBudget.noteSocket(this);
+        }
         for (let i = 0; i < 8; i++) {
+          if (this.readyState !== 1) return;
           if (this._globalBudget.currentBytes() + payloadBytes <= this._globalBudget.maxTotalBytes) break;
-          const freed = this._globalBudget.evictLargest(this);
+          const freed = this._globalBudget.evictLargest(null);
           if (freed <= 0) break;
         }
       }
+      if (this.readyState !== 1) return;
       if (buffered > 0 && this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes) {
         this._closeAsSlowReader();
         return;
@@ -716,6 +722,7 @@ class AlarmScheduler {
       this._timers.delete(k);
     }
     this._attempts.delete(k);
+    this._gen.delete(k); // A4: prune _gen when alarm is deleted
     const existing = this._stmtGet.get(ns, objId);
     if (existing) {
       this._stmtDel.run(ns, objId);
@@ -740,6 +747,7 @@ class AlarmScheduler {
       this._attempts.delete(k);
       if (!this._closed && (this._gen.get(k) || 0) === startGen) {
         const info = this._stmtDelIfMatch.run(ns, objId, firedAt);
+        this._gen.delete(k); // A4: prune _gen once alarm row is cleared
         if (Number(info?.changes || 0) > 0 && this._markErasureDirty) {
           this._markErasureDirty("kv");
         }
@@ -788,7 +796,11 @@ class AlarmScheduler {
 
   _scheduleTimer(ns, objId, alarmMs) {
     if (this._closed) return;
-    const delay = Math.max(0, alarmMs - this._now());
+    let delay = Math.max(0, alarmMs - this._now());
+    // A5: if an alarm handler re-arms itself to `now`, enforce >=100ms floor so it cannot spin.
+    if (this._running.has(this._key(ns, objId))) {
+      delay = Math.max(100, delay);
+    }
     this._scheduleDelay(ns, objId, delay);
   }
 
@@ -1297,6 +1309,7 @@ export async function createNodeRuntime({
     if (which === "kv") kvDirtyForTruncate = true;
     else if (which === "dir") dirDirtyForTruncate = true;
   };
+  let lastBusyLogAt = 0;
   const tryTruncateWal = (db, dbPath, label) => {
     let busy = false;
     try {
@@ -1314,8 +1327,12 @@ export async function createNodeRuntime({
       erasureStats.busyCount++;
       const cKey = label === "kv" ? "consecutiveBusyKv" : "consecutiveBusyDir";
       erasureStats[cKey]++;
-      if (erasureStats[cKey] >= 2) {
-        process.stderr.write(`[relay-node] erasure_wal_truncate_busy db=${label} consecutive=${erasureStats[cKey]}\n`);
+      // A6: rate-limit busy checkpoint warning (2nd failure, then at most once/min)
+      // and state clearly that deleted data is still on disk.
+      const now = nowFn();
+      if (erasureStats[cKey] >= 2 && (lastBusyLogAt === 0 || now - lastBusyLogAt >= 60_000)) {
+        lastBusyLogAt = now;
+        process.stderr.write(`[relay-node] erasure_wal_truncate_busy db=${label} consecutive=${erasureStats[cKey]} deleted_data_still_on_disk=true\n`);
       }
       return false;
     }

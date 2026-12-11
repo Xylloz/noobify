@@ -132,8 +132,8 @@ const MUTATIONS = [
     file: "runtime.mjs",
     suite: "test-audit-r1.mjs",
     args: ["--only=A3"],
-    find: "if (!evicted) {\n          // Every slot is actively blocked: refuse newcomer without evicting any block.\n          return { success: false };\n        }",
-    replace: "if (!evicted) { this._buckets.delete(this._buckets.keys().next().value); }",
+    find: "if (oldestUnblocked === undefined) {\n          return { success: false };\n        }",
+    replace: "if (oldestUnblocked === undefined) { this._blocked.delete(this._blocked.keys().next().value); }",
   },
   {
     name: "A4 global outbound message byte budget",
@@ -157,8 +157,8 @@ const MUTATIONS = [
     file: "runtime.mjs",
     suite: "test-audit-r2.mjs",
     args: ["--only=R2-1-limiter"],
-    find: "if (v.count < this.limitCount) {\n            this._buckets.delete(k);\n            evicted = true;\n            break;\n          }",
-    replace: "if (false && v.count < this.limitCount) { this._buckets.delete(k); evicted = true; break; }",
+    find: "const oldestUnblocked = this._unblocked.keys().next().value;",
+    replace: "const oldestUnblocked = undefined;",
   },
   {
     name: "R2-2 DO reset guard requires gate.inFlight === 1",
@@ -200,6 +200,79 @@ const MUTATIONS = [
     find: 'const parsed = new URL(req.url || "/", "http://relay.local");',
     replace: 'const parsed = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);',
   },
+  // Round 3 audit protections (R3-1, R3-2, A1, A2, A4, A5, A6 + Answer 6 gaps)
+  {
+    name: "R3-1 break sweepMap at first unexpired entry (O(1) at 50k keys)",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=R3-1"],
+    find: "if (now < v.resetAt) break; // Maps are ordered by resetAt ascending (R3-1).",
+    replace: "if (now < v.resetAt) continue;",
+  },
+  {
+    name: "R3-2 start kvDirtyForTruncate true on boot",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=R3-2"],
+    find: "let kvDirtyForTruncate = true;",
+    replace: "let kvDirtyForTruncate = false;",
+  },
+  {
+    name: "R3-2 restore busy_timeout = 5000 after non-blocking checkpoint",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=R3-2"],
+    find: '    } finally {\n      db.exec("PRAGMA busy_timeout = 5000;");',
+    replace: '    } finally {\n      db.exec("PRAGMA busy_timeout = 0;");',
+  },
+  {
+    name: "A1 early 429 includes exact CORS + Connection: close",
+    file: "server.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=A1"],
+    find: 'const early429Headers = originAllowed\n        ? { connection: "close", "access-control-allow-origin": origin, vary: "Origin" }\n        : { connection: "close" };',
+    replace: "const early429Headers = {};",
+  },
+  {
+    name: "A1 IPv6 /48 pre-check before worker dispatch",
+    file: "server.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=A1"],
+    find: "if (p48Key !== ipKey && lim.isBlocked({ key: `p48:${p48Key}` })) return true;",
+    replace: "if (false && p48Key !== ipKey && lim.isBlocked({ key: `p48:${p48Key}` })) return true;",
+  },
+  {
+    name: "A2 evict largest slow socket including sender when sender is biggest hog",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=A2"],
+    find: "const freed = this._globalBudget.evictLargest(null);",
+    replace: "const freed = this._globalBudget.evictLargest(this);",
+  },
+  {
+    name: "A4 prune alarm _gen map on deleteAlarm",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=A4-A5"],
+    find: "this._gen.delete(k); // A4: prune _gen when alarm is deleted",
+    replace: "// _gen not pruned",
+  },
+  {
+    name: "A5 enforce >=100ms floor when alarm handler re-arms itself",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=A4-A5"],
+    find: "if (this._running.has(this._key(ns, objId))) {\n      delay = Math.max(100, delay);\n    }",
+    replace: "if (false && this._running.has(this._key(ns, objId))) { delay = Math.max(100, delay); }",
+  },
+  {
+    name: "A6 rate-limit busy WAL checkpoint warning and state data still on disk",
+    file: "runtime.mjs",
+    suite: "test-audit-r3.mjs",
+    args: ["--only=A6-A3"],
+    find: "if (erasureStats[cKey] >= 2 && (lastBusyLogAt === 0 || now - lastBusyLogAt >= 60_000)) {",
+    replace: "if (erasureStats[cKey] >= 2) {",
+  },
 ];
 
 let killed = 0;
@@ -214,7 +287,7 @@ for (const mut of MUTATIONS) {
   fs.symlinkSync(path.join(__dirname, "node_modules"), path.join(tmpNode, "node_modules"));
   fs.symlinkSync(path.join(__dirname, "deploy"), path.join(tmpNode, "deploy"));
 
-  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "package.json"]) {
+  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "test-audit-r3.mjs", "package.json"]) {
     let content = fs.readFileSync(path.join(__dirname, f), "utf8");
     if (f === mut.file) {
       if (!content.includes(mut.find)) {
