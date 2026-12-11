@@ -43,7 +43,15 @@ pub struct Palette {
 static PALETTE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
 
 pub fn pal() -> Palette {
+    if let Some(lent) = LENT.with(|l| l.get()) {
+        return lent;
+    }
     *PALETTE.read().unwrap()
+}
+
+thread_local! {
+    /// The colours lent to what this thread draws (see `lend`), over the theme's own.
+    static LENT: std::cell::Cell<Option<Palette>> = const { std::cell::Cell::new(None) };
 }
 
 /// How far the visualiser across the app is in behind the tiles this frame, 0 to 1
@@ -1576,6 +1584,50 @@ fn plain(theme: u8) -> Rice {
 fn from_picture(img: image::RgbImage) -> Rice {
     let palette = palette_of(&img);
     Rice { palette, backdrop: Some(backdrop_of(&img, palette)) }
+}
+
+// ---- A card's picture in a theme of its own ----
+
+/// A theme's own colours, by its name: those it is made of, or for a theme of a
+/// picture (Skyline) those its picture gives. For a card's picture made in a skin of
+/// its own, whatever the window's theme (see `poster::Skin`).
+pub(crate) fn palette_named(name: &str) -> Option<Palette> {
+    let t = THEMES.iter().find(|t| t.name == name)?;
+    match (t.palette, &t.ground) {
+        (Some(p), _) => Some(p),
+        (None, Ground::Image(bytes)) => {
+            static MADE: std::sync::Mutex<Vec<(&'static str, Palette)>> = std::sync::Mutex::new(Vec::new());
+            let mut made = MADE.locked();
+            if let Some((_, p)) = made.iter().find(|(n, _)| *n == t.name) {
+                return Some(*p);
+            }
+            let p = palette_of(&image::load_from_memory(bytes).ok()?.to_rgb8());
+            made.push((t.name, p));
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+/// The colours a picture (an album's cover) gives, as a theme of a picture has them.
+pub(crate) fn palette_of_picture(img: &image::RgbImage) -> Palette {
+    palette_of(img)
+}
+
+/// The colours lent to everything this thread draws while it is kept: a card's picture
+/// laid out in a skin of its own (see `poster::lay_out_as`). Nothing else sees them (the
+/// theme itself is left as it is), and what was lent before is back once it is
+/// dropped, however the drawing ended.
+pub(crate) struct Lent(Option<Palette>);
+
+pub(crate) fn lend(palette: Palette) -> Lent {
+    Lent(LENT.with(|l| l.replace(Some(palette))))
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        LENT.with(|l| l.set(self.0));
+    }
 }
 
 /// The colours a picture gives.

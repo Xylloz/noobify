@@ -23,6 +23,7 @@ mod ratelimit_e2e;
 mod profile;
 mod link;
 mod share;
+mod web_card;
 mod qr;
 mod sync;
 mod export;
@@ -7723,6 +7724,10 @@ impl App {
                 self.search = q.clone();
             }
             self.open(ctx, Nav::Search(q));
+        }
+        // `--own-card` opens one's own stats card over the window, for pictures of it.
+        if crate::args::all().any(|a| a == "--own-card") {
+            crate::member_stats::open_own(ctx, None);
         }
         if crate::args::all().any(|a| a == "--stats") {
             // `--stats 3` opens on the fourth span; `--stats-all` shows every ranking in full.

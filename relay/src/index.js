@@ -65,6 +65,7 @@
 
 import { createList, readList, deleteList, listPage } from "./lists.js";
 import { sync } from "./sync.js";
+import { createCard, readCard, deleteCard, cardPage } from "./cards.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
@@ -291,6 +292,24 @@ export default {
     const listed = url.pathname.match(/^\/l\/([^/]+)\/?$/);
     if (listed) {
       return await listPage(request, env, url, listed[1]);
+    }
+    // Shared stats cards and party recaps (see cards.js).
+    if (url.pathname === "/api/cards" || url.pathname === "/api/cards/") {
+      return request.method === "POST" ? await createCard(request, env, url) : new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
+    }
+    const shared = url.pathname.match(/^\/api\/cards\/([^/]+)$/);
+    if (shared) {
+      if (request.method === "DELETE") return await deleteCard(request, env, shared[1]);
+      if (request.method === "GET" || request.method === "HEAD") return await readCard(env, shared[1]);
+      return new Response("GET, HEAD or DELETE only\n", { status: 405, headers: { allow: "GET, HEAD, DELETE" } });
+    }
+    const carded = url.pathname.match(/^\/c\/([^/]+)\/?$/);
+    if (carded) {
+      return await cardPage(request, env, url, "c", carded[1]);
+    }
+    const recapped = url.pathname.match(/^\/r\/([^/]+)\/?$/);
+    if (recapped) {
+      return await cardPage(request, env, url, "r", recapped[1]);
     }
     if (url.pathname === "/download") {
       return download(request, env, ctx);

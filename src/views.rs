@@ -593,6 +593,10 @@ impl eframe::App for App {
             Some(crate::stats_card::Did::Album(artist, album)) => self.open_album_named(&ctx, artist, album),
             _ => {}
         }
+        // A card being shared as a link (see `web_card`): over the card it is of.
+        if let Some(said) = crate::web_card::ui(&ctx) {
+            self.toast = Some((std::time::Instant::now(), said));
+        }
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
         self.download_ask_ui(&ctx);
@@ -7033,6 +7037,19 @@ impl App {
                 // A song of theirs played, their album opened: as on the Stats page.
                 Some(Did::Play(song)) => self.play_named(ui.ctx(), song),
                 Some(Did::Album(artist, album)) => self.open_album_named(ui.ctx(), artist, album),
+                // Their songs and this listener's, blended, at the end of the queue.
+                // (What goes, and what is said of it: see `member_stats::blend_to_queue`.)
+                Some(Did::Blend(songs)) => {
+                    if let Some(player) = &self.player {
+                        let mut last = crate::member_stats::LAST_BLEND.lock().unwrap();
+                        let (go, words) = crate::member_stats::blend_to_queue(songs, crate::along::host_takes_songs(), &mut last, std::time::Instant::now(), crate::along::can_ask);
+                        drop(last);
+                        if !go.is_empty() {
+                            player.enqueue_all(go);
+                        }
+                        said = Some(words);
+                    }
+                }
                 // (The rest is the card's own, done there: see `member_stats::show`.)
                 Some(_) | None => {}
             }
@@ -8861,6 +8878,7 @@ fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
         || crate::party_log::showing().is_some()
         || crate::member_stats::is_open(ctx)
         || crate::member_stats::own_is_open(ctx)
+        || crate::web_card::is_open()
         || egui::Popup::is_any_open(ctx)
 }
 
@@ -8872,7 +8890,7 @@ fn shortcuts_held(f: OverlayFlags, ctx: &egui::Context) -> bool {
     // (Every flag named: one added for a new window doesn't build until it is put
     // on one side or the other here.)
     let OverlayFlags { dialog, end_party_ask, local_edit, versions, news, feedback, save_to, download_ask, export_ask, download_fails, shortcuts, video_full: _, popup_was_open: _ } = f;
-    shortcuts || dialog || end_party_ask || local_edit || versions || news || feedback || save_to || download_ask || export_ask || download_fails || crate::party_log::showing().is_some() || crate::member_stats::own_is_open(ctx)
+    shortcuts || dialog || end_party_ask || local_edit || versions || news || feedback || save_to || download_ask || export_ask || download_fails || crate::party_log::showing().is_some() || crate::member_stats::own_is_open(ctx) || crate::web_card::is_open()
 }
 
 /// Whether Escape this frame is the queue drawer's to close it: it's open, nothing is
