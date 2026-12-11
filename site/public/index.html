@@ -259,13 +259,53 @@
           <div><dt>Visualizers</dt><dd>Stage, Aurora or Classic under the lyrics, carrying on faintly behind every page.</dd></div>
         </dl>
       </div>
-      <figure class="spot-fig">
-        <picture>
-          <source type="image/avif" srcset="/img/v6/lyrics-dusk-800.avif 800w, /img/v6/lyrics-dusk-1200.avif 1200w, /img/v6/lyrics-dusk-1600.avif 1600w, /img/v6/lyrics-dusk-2560.avif 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/v6/lyrics-dusk-800.webp 800w, /img/v6/lyrics-dusk-1200.webp 1200w, /img/v6/lyrics-dusk-1600.webp 1600w, /img/v6/lyrics-dusk-2560.webp 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
-          <img src="/img/v6/lyrics-dusk-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Dusk theme, on Now Playing: Heat Waves by Glass Animals, its pink cover on the left, its synced lyrics on the right with the line being sung lit in coral, the Classic visualizer's bars standing tall along the bottom, and the player bar under it all.">
-        </picture>
-        <figcaption class="theme-k">Dusk theme · Classic visualizer</figcaption>
+      <!-- Three short films of noobify playing a music video (site/tools/demo_clips.py),
+           one to a tab; only the tab shown loads and plays (see /js/clips.js). -->
+      <figure class="spot-fig demos" data-demos>
+        <div class="demo-tabs" role="tablist" aria-label="Music videos in noobify">
+          <button type="button" role="tab" id="demo-t-theater" aria-controls="demo-p-theater" aria-selected="true" tabindex="0">Theater mode</button>
+          <button type="button" role="tab" id="demo-t-video" aria-controls="demo-p-video" aria-selected="false" tabindex="-1">Video and lyrics</button>
+          <button type="button" role="tab" id="demo-t-glow" aria-controls="demo-p-glow" aria-selected="false" tabindex="-1">Visualizer glow</button>
+        </div>
+        <div class="demo-stage">
+          <div class="demo" role="tabpanel" id="demo-p-theater" aria-labelledby="demo-t-theater" tabindex="0">
+            <div class="clip clip-demo" data-clip="theater-midnight" data-src="/demos/theater-midnight" data-v="1">
+              <picture>
+                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/theater-midnight-m.avif?v=1">
+                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/theater-midnight-m.webp?v=1">
+                <source type="image/avif" srcset="/demos/theater-midnight.avif?v=1">
+                <img src="/demos/theater-midnight.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify in Theater mode, Midnight theme, playing the official video for CAN'T SAY by Travis Scott: a biker pulls a wheelie through a tunnel with a pack of bikes behind him, then a horse gallops past. Beside the video the synced lyrics light up in blue line by line, the visualizer moves behind the whole window, and the queue sits on the right.">
+              </picture>
+              <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+            </div>
+            <p class="theme-k">Midnight theme</p>
+          </div>
+          <div class="demo" role="tabpanel" id="demo-p-video" aria-labelledby="demo-t-video" tabindex="0" hidden>
+            <div class="clip clip-demo" data-clip="video-ember" data-src="/demos/video-ember" data-v="2">
+              <picture>
+                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/video-ember-m.avif?v=2">
+                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/video-ember-m.webp?v=2">
+                <source type="image/avif" srcset="/demos/video-ember.avif?v=2">
+                <img src="/demos/video-ember.webp?v=2" width="1280" height="720" loading="lazy" decoding="async" alt="noobify's Now Playing in Video mode, Ember theme, playing the official video for HIGHEST IN THE ROOM by Travis Scott: an office of men in suits and coloured ski masks, Travis Scott in a skull-print jacket facing them, then beside the man in the orange mask. Beside the video the synced lyrics light up in orange line by line, over the visualizer's wave along the bottom.">
+              </picture>
+              <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+            </div>
+            <p class="theme-k">Ember theme</p>
+          </div>
+          <div class="demo" role="tabpanel" id="demo-p-glow" aria-labelledby="demo-t-glow" tabindex="0" hidden>
+            <div class="clip clip-demo" data-clip="theater-sakura" data-src="/demos/theater-sakura" data-v="1">
+              <picture>
+                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/theater-sakura-m.avif?v=1">
+                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/theater-sakura-m.webp?v=1">
+                <source type="image/avif" srcset="/demos/theater-sakura.avif?v=1">
+                <img src="/demos/theater-sakura.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify in Theater mode, Sakura theme, playing the official video for SICKO MODE by Travis Scott with Drake: Drake stands under a huge eclipsed sun by railway tracks, then a lone figure walks along the tracks toward it. Beside the video the synced lyrics light up in pink line by line, with the visualizer glowing behind the whole window.">
+              </picture>
+              <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+            </div>
+            <p class="theme-k">Sakura theme</p>
+          </div>
+          <button type="button" class="demo-pause" aria-label="Pause the video" hidden><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path class="i-pause" d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/><path class="i-play" d="M8 5v14l11-7z"/></svg></button>
+        </div>
       </figure>
     </article>
 

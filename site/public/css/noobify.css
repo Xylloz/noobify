@@ -363,7 +363,7 @@ kbd {
    them but space. Each spotlight is laid out its own way: lyrics with the window large
    on the right, the party mirrored with a friend's card over it, sources as one window
    with a second over its corner, the cards in a row beside the words. */
-.spots { padding-bottom: 72px; }
+.spots { padding-bottom: 66px; }
 .spots .spots-head { margin-bottom: 0; }
 .spots-head + .spot { margin-top: 48px; }
 .spot { display: grid; gap: 28px; margin-top: 72px; scroll-margin-top: 72px; }
@@ -385,6 +385,44 @@ kbd {
 .stack .s-over { display: block; width: 60%; margin-top: 16px; }
 .stack .s-over img { box-shadow: 0 0 0 1px var(--border), 0 28px 56px -18px rgb(0 0 0 / 0.75); }
 .stack .theme-k span { display: inline-block; margin-right: 1.5em; }
+/* Spotlight 1's films (see /js/clips.js): a tab for each, the one shown over its theme's
+   name. Every film is 16:9 and every panel the same height, so a tab changes nothing
+   around it. Without script the first film's poster stands alone, and the tabs, which
+   could do nothing, are not drawn. */
+.demo-tabs { display: none; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+.js .demo-tabs { display: grid; }
+.demo-tabs button {
+  min-height: 44px; padding: 6px 10px; border-radius: var(--r-chip);
+  border: 1px solid var(--border); background: var(--tile); color: var(--dim);
+  font: 600 0.8125rem/1.25 var(--font); text-align: center; cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.demo-tabs button:hover { background: var(--hover); color: var(--text); }
+.demo-tabs button[aria-selected="true"] { border-color: var(--accent); background: var(--hover); color: var(--text); }
+.demo-stage { position: relative; }
+.demo:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; border-radius: var(--r-tile); }
+.demos .clip { --clip-radius: var(--r-tile); --clip-border: var(--border); }
+/* Pause: on the caption row under the film, right-aligned on the theme's line, never
+   over the window. The line is 16.8 px; the 44 px button is centred on it, its overhang
+   below the figure laid out as nothing (it falls in the gap before the next spotlight),
+   and the line sits 16 px under the film so the button clears it. (Those 6 px more
+   than a caption's 10 come off the features' own bottom padding, 72 to 66.) */
+.demos .demo .theme-k { margin-top: 16px; padding-right: 56px; }
+.demo-pause {
+  position: absolute; right: 0; bottom: calc((0.75rem * 1.4 - 44px) / 2); width: 44px; height: 44px;
+  display: grid; place-items: center; padding: 0; border-radius: 50%;
+  border: 1px solid var(--border-strong); background: var(--tile); color: var(--text); cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.demo-pause:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; border-radius: 50%; }
+.demo-pause[hidden] { display: none; }
+.demo-pause:hover { background: var(--hover); border-color: var(--accent); }
+.demo-pause svg { fill: currentColor; }
+.demo-pause .i-play, .demo-pause[aria-pressed="true"] .i-pause { display: none; }
+.demo-pause[aria-pressed="true"] .i-play { display: inline; }
+@media (prefers-reduced-motion: reduce) {
+  .demo-pause { display: none; }
+}
 .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 16px; align-items: end; }
 .cards .card-web { grid-column: 1 / -1; max-width: 300px; }
 
