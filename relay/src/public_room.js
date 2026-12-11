@@ -7,6 +7,7 @@
 // be stopped immediately on already-open rooms via the flag or the kill switch.
 
 import { clean } from "./clean.js";
+import { RoomModeration } from "./moderation.js";
 
 export const DOOR_ID = /^[A-Za-z0-9_-]{8,64}$/;
 export const TICKET_RE = /^[A-Za-z0-9_-]{32,64}$/;
@@ -185,8 +186,7 @@ export class PublicRoom {
     // Ephemeral chat state: strictly in memory, never written to storage.
     this.chatKilled = false;
     this.chatHistory = [];
-    // Optional pluggable moderation and pseudonym hooks (wired in later slices).
-    this.moderation = null;
+    this.moderation = new RoomModeration();
     this.pseudonym = null;
     this.ended = false;
   }
@@ -666,7 +666,7 @@ export class PublicRoom {
 
   async webSocketClose(ws) {
     try {
-      ws.close();
+      if (ws.readyState !== 3) ws.close();
     } catch {}
     const seen = ws.deserializeAttachment() || {};
     if (seen.authed && seen.id) {
