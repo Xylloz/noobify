@@ -5,7 +5,8 @@
 - Current version: 0.5.5 (stable)
 - Platform: Windows 10 or 11, 64-bit (the main build: installs without admin rights and keeps itself up to date). Native builds for macOS arm64 (Apple Silicon, an unsigned preview, not notarized) and Linux x86_64 (needs glibc 2.39 or later) are also published on GitHub Releases: https://github.com/Xylloz/noobify-releases/releases/latest
 - Phone: an iPhone app is in development. There is no public build or beta and no release date.
-- On the web (coming, not live): listening rooms, one-on-one music roulette ("Two strangers, one aux"), public listening parties, house radios, and share and recap cards.
+- On the web (coming, not live): listening rooms, one-on-one music roulette ("Two strangers, one aux"), public listening parties, house radios and a web player.
+- Stats and cards: weekly and yearly listening stats on a card, saved as a poster or shared as an unlisted web link that ends after a day, a week or 30 days. A friend's card shows your taste match and blends a queue of both.
 - License: GPL-3.0-only
 - Price: free. noobify itself has no ads, no paid tier and no noobify account.
 

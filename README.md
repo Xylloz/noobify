@@ -44,7 +44,7 @@
 | **macOS** (Apple Silicon) | Unsigned preview: not notarized by Apple yet, so macOS stops it the first time (System Settings → Privacy & Security → **Open Anyway**). | `Noobify-<version>-macos-arm64.zip` on [GitHub Releases](https://github.com/Xylloz/noobify-releases/releases/latest) |
 | **Linux** (x86_64) | Needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer). | `noobify-<version>-linux-x86_64.tar.gz` on [GitHub Releases](https://github.com/Xylloz/noobify-releases/releases/latest) |
 | **iPhone** | In development. No public build or beta yet, and no date. | Not yet |
-| **On the web** | Coming, not live: listening rooms, one-on-one music roulette ("Two strangers, one aux"), public listening parties, house radios, share and recap cards. | Not yet |
+| **On the web** | Coming, not live: listening rooms, one-on-one music roulette ("Two strangers, one aux"), public listening parties, house radios, a web player. | Not yet |
 
 Every version, and what changed in it, is on [noobify.xyz/releases](https://noobify.xyz/releases)
 and in [CHANGELOG.md](CHANGELOG.md).

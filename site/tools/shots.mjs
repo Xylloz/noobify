@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { serve } from "./serve.mjs";
 import { IDS } from "../../relay/src/brand.js";
+import { measure as calmMeasure, verdicts as calmVerdicts } from "./calm.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
@@ -186,7 +187,7 @@ const BLANK = async ({ shot, boxes }) => {
 };
 // Every picture and clip on the page that is shown, and where.
 const MEDIA = () =>
-  [...document.querySelectorAll(".clip, .crop, .mini-shot img, .city img, .art img")]
+  [...document.querySelectorAll(".clip, .crop, .spot-fig img, .city img, .art img")]
     .filter((e) => e.checkVisibility({ visibilityProperty: true }))
     .map((e) => { const r = e.getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height, what: e.className || e.tagName.toLowerCase(), clip: e.closest("[data-clip]")?.dataset.clip || "" }; })
     .filter((b) => b.w > 20 && b.h > 20);
@@ -511,8 +512,10 @@ for (const mode of ["no script", "less motion"]) {
   await ctx.close();
 }
 
-// The home page's measures: no longer than it was (12,300 px at 1440), the FAQ's two
+// The home page's measures: kept calm (see calm.mjs: 9,000 px at 1440 at most, three
+// short callouts a spotlight, no chapter list, no lines between them), the FAQ's two
 // columns and the three checks beside the download each as tall as the others (2 px).
+for (const [ok, what] of calmVerdicts(await calmMeasure(browser, ORIGIN))) check(ok, what);
 for (const w of [1440, 1024, 1920]) {
   const ctx = await browser.newContext({ viewport: { width: w, height: 900 } });
   const page = await ctx.newPage();
@@ -526,22 +529,8 @@ for (const w of [1440, 1024, 1920]) {
     qs: [...document.querySelectorAll(".faq-col")].map((e) => e.querySelectorAll("details").length),
   }));
   const even = (hs) => hs.length > 1 && Math.max(...hs) - Math.min(...hs) <= 2;
-  if (w === 1440) check(m.tall <= 12300, `the home page at 1440 is ${m.tall} px tall (no more than 12,300)`);
-  check(m.qs.join() === "7,7" && even(m.faq), `${w}: the FAQ's two columns, 7 questions each, as tall as each other (${m.faq.map(Math.round).join(", ")})`);
+  check(m.qs.join() === "6,6" && even(m.faq), `${w}: the FAQ's two columns, 6 questions each, as tall as each other (${m.faq.map(Math.round).join(", ")})`);
   check(m.checks.length === 3 && even(m.checks), `${w}: the three checks beside the download as tall as each other (${m.checks.map(Math.round).join(", ")})`);
-  await ctx.close();
-}
-// The sides' takes switch with no script (radios and CSS), and with one.
-for (const js of [false, true]) {
-  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, javaScriptEnabled: js });
-  const page = await ctx.newPage();
-  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
-  const shown = () => page.evaluate(() => [...document.querySelectorAll("#side-watch .frames > *")].map((f) => getComputedStyle(f).display !== "none" && getComputedStyle(f).visibility !== "hidden"));
-  const before = await shown();
-  await page.click('label[for="take-watch-2"]');
-  await page.waitForTimeout(100);
-  const after = await shown();
-  check(before[0] && !before[1] && after[1] && !after[0], `${js ? "with" : "without"} script: a side's takes switch its picture (${before} → ${after})`);
   await ctx.close();
 }
 // The relay's pages: /releases leads to each version's tag, says when there is no
