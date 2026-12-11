@@ -255,6 +255,7 @@ class ObjectGate {
     this.locked = false;
     this.queue = [];
     this.blockDepth = 0;
+    this.inFlight = 0;
   }
 
   acquire() {
@@ -279,23 +280,46 @@ class ObjectGate {
   }
 
   async run(host, fn) {
+    this.inFlight++;
     await this.acquire();
+    const ev = { host, held: !this.bypass, ended: false, reacquirePromise: null };
     try {
-      return await activeDoContext.run({ host }, fn);
+      return await activeDoContext.run(ev, fn);
     } finally {
-      this.release();
+      ev.ended = true;
+      if (ev.held) {
+        ev.held = false;
+        this.release();
+      }
+      this.inFlight--;
     }
   }
 
-  async runWithoutLock(fn) {
-    if (this.bypass || !this.locked || this.blockDepth > 0) {
+  async runWithoutLock(ev, fn) {
+    if (this.bypass || this.blockDepth > 0 || !ev || ev.ended) {
       return await fn();
     }
-    this.release();
+    // Release at most once per event, even across parallel Promise.all() cross-DO calls.
+    if (ev.held) {
+      ev.held = false;
+      this.release();
+    }
     try {
       return await fn();
     } finally {
-      await this.acquire();
+      if (!ev.ended && !ev.held) {
+        if (!ev.reacquirePromise) {
+          ev.reacquirePromise = this.acquire().then(() => {
+            ev.reacquirePromise = null;
+            if (ev.ended) {
+              this.release();
+            } else {
+              ev.held = true;
+            }
+          });
+        }
+        await ev.reacquirePromise;
+      }
     }
   }
 
@@ -808,9 +832,10 @@ class LocalDurableObjectNamespace {
       async fetch(input, init) {
         const req = input instanceof Request ? input : new Request(input, init);
         const target = ns._getOrCreateHost(objectId);
-        const caller = activeDoContext.getStore()?.host;
+        const callerEv = activeDoContext.getStore();
+        const caller = callerEv?.host;
         if (caller && caller !== target) {
-          return await caller.gate.runWithoutLock(() => target.dispatchFetch(req));
+          return await caller.gate.runWithoutLock(callerEv, () => target.dispatchFetch(req));
         }
         return await target.dispatchFetch(req);
       },
@@ -821,7 +846,7 @@ class LocalDurableObjectNamespace {
     let unloaded = 0;
     for (const [id, host] of this._hosts) {
       if (host.openSocketCount > 0) continue;
-      if (host.gate.locked || host.gate.pendingCount > 0) continue;
+      if (host.gate.inFlight > 0 || host.gate.locked || host.gate.pendingCount > 0) continue;
       if (now - host.lastActivityAt >= idleTtlMs) {
         this._hosts.delete(id);
         unloaded++;

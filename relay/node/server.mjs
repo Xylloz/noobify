@@ -451,6 +451,13 @@ export async function createRelayServer(options = {}) {
   });
 
   server.on("upgrade", async (req, socket, head) => {
+    // T2: attach socket error handler immediately before any await so ECONNRESET
+    // mid-upgrade never becomes an uncaught exception that crashes the server.
+    socket.on("error", () => {
+      try {
+        socket.destroy();
+      } catch {}
+    });
     try {
       // 1. Admission cap & drain check (existing sockets stay unaffected).
       const adm = checkAdmission();
