@@ -1,9 +1,19 @@
-// Seeded fuzzer over every PublicRoom WebSocket message type (no network, deterministic).
-// Prints its seed so any failure is 100% reproducible.
-//   FUZZ_SEED=12345 node relay/test-fuzz.mjs
+// Multi-seed adversarial fuzzer covering permissions, HTTP routes, WebSocket frames,
+// and mid-run DO hibernation/eviction (20 fixed seeds + 1 random logged seed).
+//   node relay/test-fuzz.mjs
 
-const SEED = Number(process.env.FUZZ_SEED) || 0x5EED0600;
-console.log(`fuzz seed: ${SEED} (0x${SEED.toString(16)})`);
+import { randomBytes } from "node:crypto";
+import { makeFullEnv, FakeSocket } from "./test-v060-harness.mjs";
+import worker from "./src/index.js";
+import { MAX_NOW_BYTES } from "./src/public_room.js";
+
+const FIXED_SEEDS = Array.from({ length: 20 }, (_, i) => (0x5EED0600 + i) >>> 0);
+const RANDOM_SEED = process.env.FUZZ_SEED
+  ? (Number(process.env.FUZZ_SEED) >>> 0)
+  : (randomBytes(4).readUInt32BE(0) >>> 0);
+const ALL_SEEDS = [...FIXED_SEEDS, RANDOM_SEED];
+
+console.log(`fuzz seeds: 20 fixed (0x5eed0600..0x5eed0613) + 1 random (${RANDOM_SEED} / 0x${RANDOM_SEED.toString(16)})`);
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -15,58 +25,6 @@ function mulberry32(seed) {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
-
-const rng = mulberry32(SEED);
-const pick = (arr) => arr[Math.floor(rng() * arr.length)];
-const randInt = (min, max) => min + Math.floor(rng() * (max - min + 1));
-
-class FakeSocket {
-  constructor() {
-    this.got = [];
-    this.readyState = 1;
-    this.kept = null;
-  }
-  send(s) {
-    if (this.readyState !== 1) throw new Error("closed");
-    this.got.push(JSON.parse(s));
-  }
-  close(code = 1000) {
-    this.readyState = 3;
-    this.code = code;
-  }
-  serializeAttachment(v) {
-    const s = JSON.stringify(v);
-    if (s.length > 2048) throw new Error("attachment too big");
-    this.kept = s;
-  }
-  deserializeAttachment() {
-    return this.kept ? JSON.parse(this.kept) : null;
-  }
-}
-
-globalThis.WebSocketPair = class {
-  constructor() {
-    return { 0: new FakeSocket(), 1: new FakeSocket() };
-  }
-};
-
-const NativeResponse = globalThis.Response;
-globalThis.Response = class TestResponse {
-  constructor(body, init = {}) {
-    if (init.status === 101) {
-      this.status = 101;
-      this.headers = new Headers(init.headers || {});
-      this.webSocket = init.webSocket;
-      return;
-    }
-    return new NativeResponse(body, init);
-  }
-  static json(data, init) {
-    return NativeResponse.json(data, init);
-  }
-};
-
-const { PublicRoom, MAX_NOW_BYTES } = await import("./src/public_room.js");
 
 let passed = 0;
 let failed = 0;
@@ -83,162 +41,175 @@ const check = (ok, what) => {
 let fakeNow = 1_700_000_000_000;
 Date.now = () => fakeNow;
 
-function makeRoom() {
-  const sockets = [];
-  const map = new Map();
-  const state = {
-    storage: {
-      get: async (k) => map.get(k),
-      put: async (k, v) => void map.set(k, v),
-      delete: async (k) => void (Array.isArray(k) ? k : [k]).forEach((x) => map.delete(x)),
-      deleteAll: async () => void map.clear(),
-      list: async ({ prefix = "" } = {}) => new Map([...map].filter(([k]) => k.startsWith(prefix))),
-      setAlarm: async () => {},
-      deleteAlarm: async () => {},
-    },
-    acceptWebSocket: (ws, tags) => sockets.push({ ws, tags }),
-    getWebSockets: (tag) => sockets.filter((s) => (!tag || s.tags.includes(tag)) && s.ws.readyState !== 3).map((s) => s.ws),
-  };
-  const room = new PublicRoom(state, { PUBLIC_ROOMS_ENABLED: "1", PUBLIC_CHAT_ENABLED: "1" });
-  room.door = "fuzz_room_000001";
-  return { room, sockets };
-}
-
-const FUZZ_STRINGS = [
-  "",
-  "normal text",
+const STRINGS = [
+  "", "hello", "love this hit", "Peacock",
   "\u202eRTL\u200b\u200c\u200d\ufeff",
   '<script>alert("xss")</script>',
   "javascript:alert(1)",
-  "a".repeat(300),
-  "a".repeat(9000),
+  "a".repeat(300), "a".repeat(9000),
   "\u0000\u0007\u001f",
   "https://soundcloud.com/good-artist/good-track",
-  "https://evil.example/bad/track",
-  "dQw4w9WgXcQ",
-  "bad!id",
-  "b1tch",
-  "\u0430ssh\u043el\u0435",
+  "https://evil.example/pixel.png",
+  "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+  "dQw4w9WgXcQ", "bad!id", "b1tch", "\u0430ssh\u043el\u0435",
 ];
 
-function randomFrame() {
-  const kind = pick([
-    "raw_garbage",
-    "oversized",
-    "non_object",
-    "auth",
-    "now",
-    "react",
-    "chat",
-    "queue_add",
-    "vote_skip",
-    "report",
-    "mod",
-    "roster_sync",
-    "pseudonym_challenge",
-    "pseudonym_proof",
-    "unknown",
-  ]);
-  switch (kind) {
-    case "raw_garbage":
-      return pick(["{not json", "", "[[[", "\u0000", "undefined"]);
-    case "oversized":
-      return JSON.stringify({ chat: { text: "x".repeat(9000) } });
-    case "non_object":
-      return JSON.stringify(pick([null, 42, "hello", [1, 2, 3], true]));
-    case "auth":
-      return JSON.stringify({ auth: { ticket: pick(FUZZ_STRINGS), name: pick(FUZZ_STRINGS) } });
-    case "now":
-      return JSON.stringify({
-        now: {
-          track: { name: pick(FUZZ_STRINGS), yt_id: pick(FUZZ_STRINGS), sc_url: pick(FUZZ_STRINGS), duration_ms: randInt(-100, 900_000) },
-          start: pick([fakeNow, -1, "bad", NaN, 0]),
-          playing: pick([true, false, "yes"]),
-          party: { title: pick(FUZZ_STRINGS), members: [{ id: "should_strip" }] },
-        },
-      });
-    case "react":
-      return JSON.stringify({ react: { e: { [pick(["heart", "fire", "BAD!", ""])]: randInt(-2, 10) } } });
-    case "chat":
-      return JSON.stringify({ chat: { text: pick([null, 123, ...FUZZ_STRINGS]) } });
-    case "queue_add":
-      return JSON.stringify({ queue_add: { track: { name: pick(FUZZ_STRINGS), duration_ms: pick([undefined, -5, 0, 120_000, 900_000]) } } });
-    case "vote_skip":
-      return JSON.stringify({ vote_skip: pick([true, false, 1]) });
-    case "report":
-      return JSON.stringify({ report: { reason: pick(FUZZ_STRINGS) } });
-    case "mod":
-      return JSON.stringify({ mod: { action: pick(["mode", "mute", "unmute", "ban", "cohost", "bogus"]), mode: pick(["host-dj", "round-robin", "open", "evil"]), targetId: pick(["m_host", "m_guest", 123, null]) } });
-    case "roster_sync":
-      return JSON.stringify({ roster_sync: { last_seq: randInt(-5, 100) } });
-    case "pseudonym_challenge":
-      return JSON.stringify({ pseudonym_challenge: {} });
-    case "pseudonym_proof":
-      return JSON.stringify({
-        pseudonym_proof: pick([
-          { nonce: "x", pubkey: "y", sig: "z", root_seed: "nope" },
-          { nonce: pick(FUZZ_STRINGS), pubkey: pick(FUZZ_STRINGS), sig: pick(FUZZ_STRINGS) },
-        ]),
-      });
-    default:
-      return JSON.stringify({ [pick(["foo", "__proto__", "constructor"])]: pick([1, null, {}]) });
-  }
-}
-
-const ITERATIONS = 1500;
-const { room, sockets } = makeRoom();
-
-const hostWs = new FakeSocket();
-hostWs.serializeAttachment({ authed: true, id: "m_host", name: "Host", role: "host", ipHash: "h_host" });
-sockets.push({ ws: hostWs, tags: ["conn"] });
-
-const guestWs = new FakeSocket();
-guestWs.serializeAttachment({ authed: true, id: "m_guest", name: "Guest", role: "listener", ipHash: "h_guest" });
-sockets.push({ ws: guestWs, tags: ["conn"] });
-
+let totalWsFrames = 0;
+let totalHttpReqs = 0;
+let totalEvictions = 0;
 let exceptions = 0;
+let permViolations = 0;
 let unauthBypasses = 0;
 let nowOverflows = 0;
 let xssLeaks = 0;
+let ipHashLeaks = 0;
 
-for (let i = 0; i < ITERATIONS; i++) {
-  fakeNow += randInt(0, 50);
-  const frame = randomFrame();
-  const target = pick(["host", "guest", "unauth"]);
-  try {
-    if (target === "unauth") {
-      const u = new FakeSocket();
-      u.serializeAttachment({ authed: false, at: fakeNow });
-      sockets.push({ ws: u, tags: ["conn"] });
-      await room.webSocketMessage(u, frame);
-      if ((u.deserializeAttachment() || {}).authed === true) unauthBypasses++;
-      u.close();
-    } else {
-      const ws = target === "host" ? hostWs : guestWs;
-      if (ws.readyState !== 1) {
-        ws.readyState = 1; // revive after oversized 1009 close to keep fuzzing
+for (const seed of ALL_SEEDS) {
+  const rng = mulberry32(seed);
+  const pick = (arr) => arr[Math.floor(rng() * arr.length)];
+  const randInt = (min, max) => min + Math.floor(rng() * (max - min + 1));
+
+  const { env } = await makeFullEnv({ PUBLIC_CHAT_ENABLED: "1" });
+  const cr = await worker.fetch(new Request("https://relay.example/api/rooms/create", {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.100.1" },
+    body: JSON.stringify({ title: "Fuzz Room", name: "Host" }),
+  }), env);
+  const created = await cr.json();
+  const door = created.door;
+  const inst = env.PUBLIC_ROOMS._inst(door);
+
+  // Connect & auth host and guest via real WS.
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/ws`, {
+    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.100.1" },
+  }), env);
+  const hostWs = inst.sockets[0].ws;
+  await inst.room.webSocketMessage(hostWs, JSON.stringify({ auth: { ticket: created.ticket } }));
+  const hostId = hostWs.got[0].self.id;
+
+  const gj = await (await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/join`, {
+    method: "POST",
+    headers: { "content-type": "application/json", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.100.2" },
+    body: JSON.stringify({ name: "Guest" }),
+  }), env)).json();
+  await worker.fetch(new Request(`https://relay.example/api/rooms/${door}/ws`, {
+    headers: { Upgrade: "websocket", Origin: "https://noobify.xyz", "CF-Connecting-IP": "198.51.100.2" },
+  }), env);
+  const guestWs = inst.sockets[1].ws;
+  await inst.room.webSocketMessage(guestWs, JSON.stringify({ auth: { ticket: gj.ticket } }));
+
+  const STEPS_PER_SEED = 60;
+  for (let i = 0; i < STEPS_PER_SEED; i++) {
+    fakeNow += randInt(0, 120);
+    const mode = pick(["ws_guest", "ws_host", "ws_unauth", "http", "evict"]);
+    try {
+      if (mode === "evict") {
+        env.PUBLIC_ROOMS._evict(door);
+        totalEvictions++;
+      } else if (mode === "http") {
+        totalHttpReqs++;
+        const ep = pick([
+          { url: `https://relay.example/api/rooms/${door}/join`, method: "POST", body: pick(["null", "{bad", JSON.stringify({ role: "host", tier: "radio", cap: 500, name: pick([pick(STRINGS), { toString: 1 }, null]) })]) },
+          { url: "https://relay.example/api/rooms/quick-join", method: "POST", body: pick(["null", JSON.stringify({ tag: pick(STRINGS), exclude: [door] })]) },
+          { url: `https://relay.example/api/rooms?tag=${encodeURIComponent(pick(STRINGS))}&x=${i}`, method: "GET" },
+          { url: `https://relay.example/api/match/${pick(["chill", "badvibe"])}/enqueue`, method: "POST", body: pick(["null", JSON.stringify({ name: pick([pick(STRINGS), { toString: 1 }]) })]) },
+          { url: "https://relay.example/api/admin/chat-kill", method: "POST", body: JSON.stringify({ disabled: true }) },
+        ]);
+        const req = new Request(ep.url, {
+          method: ep.method,
+          headers: {
+            "content-type": "application/json",
+            Origin: pick(["https://noobify.xyz", "https://evil.example"]),
+            "CF-Connecting-IP": `198.51.110.${randInt(1, 30)}`,
+          },
+          ...(ep.method === "POST" ? { body: ep.body } : {}),
+        });
+        const res = await worker.fetch(req, env);
+        // Permission invariant: public /join NEVER returns role="host"!
+        if (ep.url.endsWith("/join") && res.status === 200) {
+          const d = await res.json();
+          if (d.role === "host") permViolations++;
+        }
+        // Admin kill without Bearer secret NEVER returns 200!
+        if (ep.url.endsWith("/chat-kill") && res.status === 200) {
+          permViolations++;
+        }
+      } else if (mode === "ws_unauth") {
+        totalWsFrames++;
+        const u = new FakeSocket();
+        u.serializeAttachment({ authed: false, at: fakeNow, ipKey: "fuzz" });
+        inst.sockets.push({ ws: u, tags: ["conn"] });
+        const frame = pick(["{bad", JSON.stringify({ auth: { ticket: pick(STRINGS) } }), JSON.stringify({ now: { playing: true } })]);
+        await inst.room.webSocketMessage(u, frame);
+        if ((u.deserializeAttachment() || {}).authed === true) unauthBypasses++;
+        u.close();
+      } else {
+        totalWsFrames++;
+        const ws = mode === "ws_host" ? hostWs : guestWs;
+        if (ws.readyState !== 1) ws.readyState = 1;
+        const kind = pick(["now", "mod", "chat", "react", "queue_add", "vote_skip", "report", "roster_sync", "pseudonym_proof", "raw_bad", "oversized"]);
+        let frame;
+        if (kind === "raw_bad") frame = pick(["{not json", "null", "42", "[]"]);
+        else if (kind === "oversized") frame = JSON.stringify({ chat: { text: "x".repeat(9000) } });
+        else if (kind === "now") {
+          frame = JSON.stringify({
+            now: {
+              track: { name: pick(STRINGS), art: pick(STRINGS), yt_id: pick(STRINGS), sc_url: pick(STRINGS), duration_ms: randInt(-10, 900_000) },
+              start: pick([fakeNow, -1, "bad"]),
+              playing: pick([true, false]),
+              party: { title: pick(STRINGS), members: [{ id: "strip" }] },
+            },
+          });
+        } else if (kind === "mod") {
+          frame = JSON.stringify({ mod: { action: pick(["mode", "mute", "ban", "cohost", "bogus"]), mode: pick(["host-dj", "open", "bad"]), targetId: pick([hostId, "nobody", 123]) } });
+        } else if (kind === "chat") {
+          frame = JSON.stringify({ chat: { text: pick([null, 123, ...STRINGS]) } });
+        } else if (kind === "react") {
+          frame = JSON.stringify({ react: { e: { [pick(["heart", "fire", "BAD!"])]: randInt(-1, 6) } } });
+        } else if (kind === "queue_add") {
+          frame = JSON.stringify({ queue_add: { track: { name: pick(STRINGS), duration_ms: pick([undefined, 0, 120_000, 900_000]) } } });
+        } else if (kind === "vote_skip") {
+          frame = JSON.stringify({ vote_skip: true });
+        } else if (kind === "report") {
+          frame = JSON.stringify({ report: { reason: pick(STRINGS) } });
+        } else if (kind === "roster_sync") {
+          frame = JSON.stringify({ roster_sync: { last_seq: 0 } });
+        } else {
+          frame = JSON.stringify({ pseudonym_proof: { nonce: "x", pubkey: "y", sig: "z", root_seed: "nope" } });
+        }
+
+        const prevNow = inst.room.now;
+        await inst.room.webSocketMessage(ws, frame);
+
+        // Permission invariants for guest!
+        if (mode === "ws_guest" && kind === "now" && inst.room.now !== prevNow) {
+          permViolations++;
+        }
+        if (hostWs.readyState === 3 && hostWs.code === 4003) {
+          permViolations++; // host must never be banned!
+        }
+        if (inst.room.now && Buffer.byteLength(JSON.stringify({ now: inst.room.now }), "utf8") > MAX_NOW_BYTES) {
+          nowOverflows++;
+        }
       }
-      await room.webSocketMessage(ws, frame);
+    } catch (err) {
+      exceptions++;
+      console.error(`fuzz exception seed=${seed} step=${i} mode=${mode}:`, err);
     }
-    if (room.now && Buffer.byteLength(JSON.stringify({ now: room.now }), "utf8") > MAX_NOW_BYTES) {
-      nowOverflows++;
-    }
-  } catch (err) {
-    exceptions++;
-    console.error(`fuzz exception at i=${i}:`, err);
+  }
+
+  for (const m of hostWs.got.concat(guestWs.got)) {
+    if (m.chat && typeof m.chat.text === "string" && m.chat.text.includes("<script>")) xssLeaks++;
+    if (m.roster && JSON.stringify(m.roster).includes("ipHash")) ipHashLeaks++;
   }
 }
 
-for (const msg of hostWs.got.concat(guestWs.got)) {
-  if (msg.chat && typeof msg.chat.text === "string" && msg.chat.text.includes("<script>")) {
-    xssLeaks++;
-  }
-}
+check(exceptions === 0, `${ALL_SEEDS.length} seeds (${totalWsFrames} WS frames, ${totalHttpReqs} HTTP reqs, ${totalEvictions} evictions): 0 exceptions`);
+check(permViolations === 0, "0 permission violations (guest now/host-role/admin-kill/ban-host)");
+check(unauthBypasses === 0, "0 unauthenticated socket bypasses");
+check(nowOverflows === 0, "0 now payloads exceeded 7.6 KB cap");
+check(xssLeaks === 0, "0 <script> XSS leaks into chat");
+check(ipHashLeaks === 0, "0 ipHash leaks into roster");
 
-check(exceptions === 0, `${ITERATIONS} fuzzed frames produced 0 uncaught exceptions (seed=${SEED})`);
-check(unauthBypasses === 0, "0 unauthenticated sockets bypassed auth during fuzzing");
-check(nowOverflows === 0, "0 now payloads exceeded 7.6 KB cap during fuzzing");
-check(xssLeaks === 0, "0 <script> XSS payloads leaked into broadcast chat during fuzzing");
-
-console.log(`\nfuzz: ${passed} passed, ${failed} failed (seed=${SEED}, iterations=${ITERATIONS})`);
+console.log(`\nfuzz: ${passed} passed, ${failed} failed (seeds=${ALL_SEEDS.length}, randomSeed=${RANDOM_SEED})`);
 if (failed > 0) process.exit(1);

@@ -180,6 +180,9 @@ export function validateTrack(track) {
 
 export function validateNow(now) {
   if (!isPlainObject(now)) return { ok: false, error: "invalid_now" };
+  if (ENCODER.encode(JSON.stringify({ now })).byteLength > MAX_NOW_BYTES) {
+    return { ok: false, error: "now_too_big" };
+  }
   const out = {};
   if (now.track !== undefined && now.track !== null) {
     const tr = validateTrack(now.track);
