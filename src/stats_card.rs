@@ -540,6 +540,22 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool, switch: bool) -> Option
             font_in(ui, value_at, value, FontId::new(fit_size(ui, value, 16.0, 11.0, value_at.width()), theme::bold()), p.text);
         }
     }
+    // What one's own card tells besides (see `Rich`): its best and its round counts,
+    // then when in the day they listen.
+    let r = &card.rich;
+    let reached = reached_said(r);
+    if !reached.is_empty() {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        text_in(ui, row.with_min_y(row.top() + 6.0), &reached, 11.5, p.dim);
+    }
+    if let Some(rhythm) = &r.rhythm {
+        label(ui, "Listening rhythm");
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let words = row.with_max_x(row.left() + (row.width() * 0.42).min(140.0));
+        font_in(ui, words.with_max_y(row.center().y), rhythm.who.name(), FontId::new(14.0, theme::bold()), p.text);
+        text_in(ui, words.with_min_y(row.center().y + 2.0), &peak_said(rhythm.peak), 11.5, p.dim);
+        hour_bars(ui, Rect::from_min_max(pos2(words.right() + 10.0, row.top() + 4.0), row.max - vec2(0.0, 2.0)), &rhythm.hours, rhythm.peak, p.accent, p.dim.gamma_multiply(0.45));
+    }
     if !card.artists.is_empty() {
         label(ui, "Top artists");
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover());
@@ -587,7 +603,109 @@ fn figures_and_tops(ui: &mut Ui, card: &Card, own: bool, switch: bool) -> Option
             did = Some(Did::Go(Nav::Search(list.name.clone())));
         }
     }
+    // The song on repeat and the find, then where it was played from and its sound.
+    if let Some((song, times, day)) = &r.on_repeat {
+        label(ui, "On repeat");
+        if line(ui, &Pick { by: with_by(&song.by, &repeat_said(*times, *day, card.today)), ..song.clone() }, None, Kind::Album, FEATURED) {
+            did = Some(Did::Play(song_of(song)));
+        }
+    }
+    if let Some((song, new)) = &r.find {
+        label(ui, "Top find");
+        if line(ui, &Pick { by: with_by(&song.by, &find_said(*new)), ..song.clone() }, None, Kind::Album, FEATURED) {
+            did = Some(Did::Play(song_of(song)));
+        }
+    }
+    if !r.sources.is_empty() {
+        label(ui, "Played from");
+        // (Its words wrap rather than cut: every share is said whole.)
+        let words = ui.painter().layout(sources_said(&r.sources), FontId::proportional(12.0), p.text, ui.available_width());
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 12.0 + words.size().y), Sense::hover());
+        share_bar(ui, row.with_max_y(row.top() + 6.0), &r.sources, &part_colours(&p));
+        ui.painter().galley(pos2(row.left(), row.top() + 12.0), words, p.text);
+    }
+    if !r.dna.is_empty() {
+        label(ui, "Your sound");
+        for (i, (family, pct)) in r.dna.iter().enumerate() {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            sound_row(ui, row, family, *pct, part_colours(&p)[i % 3], FontId::proportional(12.0), p.text, p.dim);
+        }
+        if !r.styles.is_empty() {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            text_in(ui, row, &r.styles.join(" \u{b7} "), 11.5, p.dim);
+        }
+    }
     did
+}
+
+/// "41-day best streak · 1,000 plays · 100 hours": what was reached, in a line.
+fn reached_said(r: &Rich) -> String {
+    let mut said: Vec<String> = r.best_streak.map(|n| format!("{}-day best streak", thousands(n as u64))).into_iter().collect();
+    said.extend(r.milestones.iter().cloned());
+    said.join(" \u{b7} ")
+}
+
+/// "Peak 23:00", or "Peak 11 PM" where this PC says its times so.
+pub(crate) fn peak_said(hour: usize) -> String {
+    format!("Peak {}", crate::stats::hour_name(hour, false))
+}
+
+/// "9\u{d7} on Dec 4": how often a song was played on its day.
+pub(crate) fn repeat_said(times: u32, day: i64, today: i64) -> String {
+    format!("{times}\u{d7} on {}", crate::stats::short_day(day, today.max(day)))
+}
+
+/// "first heard here, of 23 new": the find, among the songs first heard in the span.
+pub(crate) fn find_said(new: u32) -> String {
+    if new <= 1 { "first heard here".to_owned() } else { format!("best of {} new songs", thousands(new as u64)) }
+}
+
+/// Who a song is by, and then what is said of it: "Ana \u{b7} 9\u{d7} on Dec 4".
+fn with_by(by: &str, what: &str) -> String {
+    if by.is_empty() { what.to_owned() } else { format!("{by} \u{b7} {what}") }
+}
+
+/// The colours of the parts of a share (`share_bar`) and of the sound's bars, in turn.
+pub(crate) fn part_colours(p: &theme::Palette) -> [egui::Color32; 3] {
+    [p.accent, p.accent2, p.dim]
+}
+
+/// The 24 hours of a day as bars across `rect`, each as tall as its plays, the peak's
+/// in `lit` and the rest in `quiet`; never less than a sliver, so the day reads whole.
+pub(crate) fn hour_bars(ui: &Ui, rect: Rect, hours: &[u32; 24], peak: usize, lit: egui::Color32, quiet: egui::Color32) {
+    let most = hours.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let gap = (rect.width() / 24.0 * 0.28).max(1.0);
+    let w = ((rect.width() - gap * 23.0) / 24.0).max(1.0);
+    for (h, n) in hours.iter().enumerate() {
+        let tall = (*n as f32 / most * rect.height()).max(2.0);
+        let bar = Rect::from_min_max(pos2(rect.left() + h as f32 * (w + gap), rect.bottom() - tall), pos2(rect.left() + h as f32 * (w + gap) + w, rect.bottom()));
+        ui.painter().rect_filled(bar, (w / 2.0).min(2.0), if h == peak { lit } else { quiet });
+    }
+}
+
+/// Shares (percents) side by side across `rect`, each in its colour of `colours`.
+pub(crate) fn share_bar(ui: &Ui, rect: Rect, parts: &[(&str, u8)], colours: &[egui::Color32; 3]) {
+    let total: f32 = parts.iter().map(|(_, p)| *p as f32).sum::<f32>().max(1.0);
+    ui.painter().rect_filled(rect, rect.height() / 2.0, pal().hover);
+    let mut left = rect.left();
+    for (i, (_, pct)) in parts.iter().enumerate() {
+        let w = rect.width() * *pct as f32 / total;
+        let part = Rect::from_min_max(pos2(left, rect.top()), pos2((left + w - 1.5).max(left + 1.0), rect.bottom()));
+        ui.painter().rect_filled(part, rect.height() / 2.0, colours[i % colours.len()]);
+        left += w;
+    }
+}
+
+/// One family of sound in `row`: its name, a bar as long as its share, its percent.
+pub(crate) fn sound_row(ui: &Ui, row: Rect, family: &str, pct: u8, colour: egui::Color32, font: FontId, ink: egui::Color32, quiet: egui::Color32) {
+    let name_w = (row.width() * 0.34).min(font.size * 9.0);
+    let pct_w = font.size * 3.2;
+    crate::views::line_in(ui, row.with_max_x(row.left() + name_w), family, font.clone(), ink);
+    let track = Rect::from_center_size(pos2((row.left() + name_w + 8.0 + row.right() - pct_w) / 2.0, row.center().y), vec2((row.width() - name_w - pct_w - 8.0).max(10.0), (font.size * 0.5).max(5.0)));
+    ui.painter().rect_filled(track, track.height() / 2.0, pal().hover);
+    let fill = Rect::from_min_size(track.min, vec2((track.width() * pct as f32 / 100.0).max(track.height()), track.height()));
+    ui.painter().rect_filled(fill, track.height() / 2.0, colour);
+    ui.painter().text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, format!("{pct}%"), font, quiet);
 }
 
 /// The size, from `size` down to `least`, that `text` in the bold face fits `room` at.
@@ -876,6 +994,23 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
         }
         at(ui, 24.0);
     }
+    let r = &card.rich;
+    if !empty {
+        let reached = reached_said(r);
+        if !reached.is_empty() {
+            let row = at(ui, 22.0);
+            line_in(ui, row, &reached, FontId::proportional(14.0), quiet);
+            at(ui, 16.0);
+        }
+        if let Some(rhythm) = &r.rhythm {
+            let row = at(ui, 64.0);
+            let words = row.with_max_x(row.left() + 220.0);
+            line_in(ui, words.with_max_y(row.center().y + 2.0), rhythm.who.name(), FontId::new(24.0, theme::bold()), ink);
+            line_in(ui, words.with_min_y(row.center().y + 6.0), &peak_said(rhythm.peak), FontId::proportional(14.0), quiet);
+            hour_bars(ui, Rect::from_min_max(pos2(words.right() + 16.0, row.top() + 6.0), row.max - vec2(0.0, 4.0)), &rhythm.hours, rhythm.peak, accent, quiet.gamma_multiply(0.45));
+            at(ui, 20.0);
+        }
+    }
 
     // The spotlight: the top artist large, the next two beside; then the songs and
     // the album.
@@ -940,6 +1075,34 @@ fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: 
     if let Some(list) = &card.list {
         let by = if list.by.is_empty() { "Playlist" } else { list.by.as_str() };
         row_of(ui, "Showcased playlist", list, by, Kind::Playlist);
+    }
+    if !empty {
+        if let Some((song, times, day)) = &r.on_repeat {
+            row_of(ui, "On repeat", song, &with_by(&song.by, &repeat_said(*times, *day, card.today)), Kind::Album);
+        }
+        if let Some((song, new)) = &r.find {
+            row_of(ui, "Top find", song, &with_by(&song.by, &find_said(*new)), Kind::Album);
+        }
+        if !r.sources.is_empty() {
+            heading(ui, "Played from");
+            let row = at(ui, 44.0);
+            share_bar(ui, row.with_max_y(row.top() + 10.0), &r.sources, &[accent, crate::poster::readable(p.accent2, p.bg.to_opaque(), crate::poster::MIN_CONTRAST), quiet]);
+            line_in(ui, row.with_min_y(row.top() + 18.0), &sources_said(&r.sources), FontId::proportional(16.0), ink);
+            at(ui, 12.0);
+        }
+        if !r.dna.is_empty() {
+            heading(ui, "Your sound");
+            let colours = [accent, crate::poster::readable(p.accent2, p.bg.to_opaque(), crate::poster::MIN_CONTRAST), quiet];
+            for (i, (family, pct)) in r.dna.iter().enumerate() {
+                let row = at(ui, 30.0);
+                sound_row(ui, row, family, *pct, colours[i % 3], FontId::proportional(15.0), ink, quiet);
+            }
+            if !r.styles.is_empty() {
+                let row = at(ui, 24.0);
+                line_in(ui, row, &r.styles.join(" \u{b7} "), FontId::proportional(14.0), quiet);
+            }
+            at(ui, 12.0);
+        }
     }
 
     // Whose it is, for a picture passed around.
@@ -1082,6 +1245,106 @@ pub(crate) mod probe {
             since: Some(19_500),
             list: Some(pick("Late nights", "")),
             ..Default::default()
+        }
+    }
+
+    /// `full_card`, with all one's own card tells besides.
+    pub fn rich_card(streak: u32) -> Card {
+        let mut hours = [0u32; 24];
+        for (h, n) in [(21, 4), (22, 9), (23, 14), (0, 11), (1, 6), (2, 2), (13, 3), (18, 4)] {
+            hours[h] = n;
+        }
+        Card {
+            today: crate::stats::from_civil(2026, 12, 10),
+            rich: Rich {
+                rhythm: Rhythm::of(hours, 12),
+                sources: vec![("YouTube", 58), ("Local files", 24), ("SoundCloud", 18)],
+                on_repeat: Some((pick("On a loop", "Ana"), 9, crate::stats::from_civil(2026, 12, 4))),
+                find: Some((pick("Fresh find", "Bo"), 23)),
+                best_streak: Some(41),
+                milestones: vec!["1,000 plays".into(), "100 hours".into()],
+                dna: vec![("Electronic", 62), ("Hip-hop", 25), ("Funk & soul", 13)],
+                styles: vec!["Deep House".into(), "Techno".into(), "Boom Bap".into()],
+                coverage: 87,
+            },
+            ..full_card(streak)
+        }
+    }
+}
+
+/// What one's own card tells besides, drawn: on the card and on its picture, all of
+/// it whole and nothing over anything; and none of it of too little listening.
+#[cfg(test)]
+mod rich_drawn_tests {
+    use super::*;
+
+    const SAID: [&str; 8] = ["Listening rhythm", "Night Owl", "Played from", "58% YouTube \u{b7} 24% Local files \u{b7} 18% SoundCloud", "Your sound", "Electronic", "On repeat", "Top find"];
+
+    #[test]
+    fn ones_own_card_tells_its_rhythm_places_sound_and_highlights_writing_nothing_over_anything() {
+        for width in [330.0, 340.0] {
+            for own in [true, false] {
+                let card = probe::rich_card(23);
+                let texts = crate::poster::guard::drawn_whole(width, |ui| {
+                    ui.set_width(width);
+                    let who = Who { name: "Kay", pic: None, own };
+                    if own {
+                        show_own(ui, &who, &card, &Tools { making: None, copied: false, shared: true });
+                    } else {
+                        show(ui, &who, &Body::Card(&card));
+                    }
+                });
+                let all: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                for said in SAID {
+                    assert!(texts.iter().any(|t| t.text == said), "{width} own {own}: {said:?} isn't written whole among {all:?}");
+                }
+                assert!(texts.iter().any(|t| t.text.starts_with("Peak ")), "{all:?}");
+                assert!(texts.iter().any(|t| t.text.contains("9\u{d7} on Dec 4")), "{all:?}");
+                let over = crate::poster::guard::overlaps(&texts);
+                assert!(over.is_empty(), "{width} own {own}: {over:#?}");
+            }
+            // And whole, nothing cut: the place shares and the personality above all.
+            let shapes = probe::shapes(vec2(width, 3000.0), |ui| {
+                ui.set_width(width);
+                show(ui, &Who { name: "Kay", pic: None, own: true }, &Body::Card(&probe::rich_card(23)));
+            });
+            let cut: Vec<probe::Text> = probe::texts(&shapes).into_iter().filter(|t| !t.whole && SAID.contains(&t.text.as_str())).collect();
+            assert!(cut.is_empty(), "{width}: {cut:?}");
+        }
+    }
+
+    #[test]
+    fn the_pictures_tell_it_too_writing_nothing_over_anything() {
+        let texts = crate::poster::guard::drawn_whole(crate::poster::CARD, |ui| {
+            ui.set_width(crate::poster::CARD);
+            poster(ui, "Kay", None, &probe::rich_card(23));
+        });
+        let all: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+        for said in ["Night Owl", "58% YouTube \u{b7} 24% Local files \u{b7} 18% SoundCloud", "Electronic", "On repeat"] {
+            assert!(texts.iter().any(|t| t.text == said), "{said:?} not among {all:?}");
+        }
+        let over = crate::poster::guard::overlaps(&texts);
+        assert!(over.is_empty(), "{over:#?}");
+    }
+
+    /// A card of little listening tells nothing besides: no empty heading, no rhythm of
+    /// nothing, no "0%".
+    #[test]
+    fn a_card_of_little_listening_tells_nothing_besides() {
+        let card = Card { rich: Rich::default(), ..probe::full_card(1) };
+        let texts = crate::poster::guard::drawn_whole(330.0, |ui| {
+            ui.set_width(330.0);
+            show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true });
+        });
+        for never in ["Listening rhythm", "Played from", "Your sound", "On repeat", "Top find", "0%", "Best streak"] {
+            assert!(!texts.iter().any(|t| t.text.contains(never)), "{never}");
+        }
+        let texts = crate::poster::guard::drawn_whole(crate::poster::CARD, |ui| {
+            ui.set_width(crate::poster::CARD);
+            poster(ui, "Kay", None, &card);
+        });
+        for never in ["Night Owl", "Played from", "Your sound", "0%"] {
+            assert!(!texts.iter().any(|t| t.text.contains(never)), "{never}");
         }
     }
 }
