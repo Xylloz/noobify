@@ -30,9 +30,16 @@ const HARD_TIMEOUT = setTimeout(() => {
 }, 45_000);
 HARD_TIMEOUT.unref();
 
+const ONLY_ARG = process.argv.find((a) => a.startsWith("--only="));
+const ONLY_SET = ONLY_ARG ? new Set(ONLY_ARG.slice("--only=".length).split(",").filter(Boolean)) : null;
+
 let passed = 0;
 let failed = 0;
 async function runCase(name, fn) {
+  if (ONLY_SET) {
+    const id = name.split(":")[0].trim();
+    if (!ONLY_SET.has(id)) return;
+  }
   try {
     await fn();
     passed++;
@@ -87,10 +94,14 @@ async function startRoom(cap = 50) {
   const cr = await fetch(`${base}/api/rooms/create`, {
     method: "POST",
     headers: { "content-type": "application/json", origin: ORIGIN, "cf-connecting-ip": "198.51.100.2" },
-    body: JSON.stringify({ title: "B4 Room", tag: "chill", name: "Host", cap, listed: false }),
+    body: JSON.stringify({ title: "B4 Room", tag: "chill", name: "Host", cap: Math.min(50, cap), listed: false }),
   });
   const cd = await cr.json();
   assert.equal(cr.status, 201, `create failed: ${JSON.stringify(cd)}`);
+  if (cap > 50) {
+    const roomHost = srv.runtime.env.PUBLIC_ROOMS._hosts.get(cd.door);
+    if (roomHost?.instance) roomHost.instance.cap = cap;
+  }
 
   const connectTicket = (ticket, ip, name) =>
     new Promise((resolve, reject) => {
@@ -279,6 +290,7 @@ await runCase("B4-d: evicted flooder immediately releases pending count and cann
   const honest = [];
   const f1 = [];
   const f2 = [];
+  let releaseStall = null;
   try {
     for (let i = 0; i < 10; i++) honest.push(await ctx.join("203.0.113.40", `Honest${i}`));
     for (let i = 0; i < 6; i++) f1.push(await ctx.join("198.51.100.41", `F1_${i}`));
@@ -287,7 +299,6 @@ await runCase("B4-d: evicted flooder immediately releases pending count and cann
     // winning "worstIp" (132 > 15) and shields F2 completely!
     for (let i = 0; i < 12; i++) f2.push(await ctx.join(`2001:db8:cafe:${i.toString(16)}::1`, `F2_${i}`));
     const host = ctx.srv.runtime.env.PUBLIC_ROOMS._hosts.get(ctx.door);
-    let releaseStall;
     const stallGate = new Promise((r) => { releaseStall = r; });
     const orig = host.instance.webSocketMessage.bind(host.instance);
     host.instance.webSocketMessage = async (ws, msg) => {
@@ -328,6 +339,7 @@ await runCase("B4-d: evicted flooder immediately releases pending count and cann
     assert.equal(host._socketPending.size, 0, "no stale socket pending entries after drain");
     assert.equal(host._ipPending.size, 0, "no stale ip pending entries after drain");
   } finally {
+    if (releaseStall) releaseStall();
     await ctx.close([...honest, ...f1, ...f2]);
   }
 });
@@ -437,6 +449,145 @@ await runCase("B3 guard: 1-socket, 48-socket, and 2-address malformed floods cut
     } finally {
       await ctx.close([...honest, ...flooders]);
     }
+  }
+});
+
+// ---- Case (f): 68 attacker sockets (4 frames each) + 17 honest on one NAT (5 frames each, honest first) -> 0/17 honest cut ----
+await runCase("B4-f: 68 attacker sockets (4 frames each) + 17 honest NAT (5 frames each) -> 0/17 honest cut", async () => {
+  const ctx = await startRoom(200);
+  const honest = [];
+  const attackers = [];
+  let releaseStall = null;
+  try {
+    const natIp = "203.0.113.90";
+    for (let i = 0; i < 17; i++) honest.push(await ctx.join(natIp, `H17_${i}`));
+    for (let i = 0; i < 68; i++) {
+      attackers.push(await ctx.join(`2001:db8:${(0x1000 + i).toString(16)}::1`, `A68_${i}`));
+    }
+    const host = ctx.srv.runtime.env.PUBLIC_ROOMS._hosts.get(ctx.door);
+    const stallGate = new Promise((r) => { releaseStall = r; });
+    const orig = host.instance.webSocketMessage.bind(host.instance);
+    host.instance.webSocketMessage = async (ws, msg) => {
+      if (typeof msg === "string" && msg.includes('"pseudonym"')) {
+        await stallGate;
+      }
+      return await orig(ws, msg);
+    };
+    const kp = generateEd25519Keypair();
+    honest[0].send(JSON.stringify({ pseudonym: { pub: kp.pubB64, sig: signChallenge(kp.privateKey, honest[0].challenge || "c") } }));
+    // Honest listeners send 5 frames each first (85 total), then 68 attackers send 4 frames each (272 total -> >256).
+    for (const ws of honest) {
+      for (let k = 0; k < 5; k++) ws.send(JSON.stringify({ react: { e: { heart: 1 } } }));
+    }
+    await sleep(30);
+    for (const ws of attackers) {
+      for (let k = 0; k < 4; k++) ws.send(JSON.stringify({ react: { e: { fire: 1 } } }));
+    }
+    await sleep(60);
+    releaseStall();
+    await sleep(350);
+    const honestLost = honest.filter((ws) => ws.readyState !== 1 || ws.closedInfo !== null).length;
+    assert.equal(honestLost, 0, `expected 0/17 honest cut, got ${honestLost}/17`);
+  } finally {
+    if (releaseStall) releaseStall();
+    await ctx.close([...honest, ...attackers]);
+  }
+});
+
+// ---- Case (g): 49 honest listeners on separate addresses sending 6 frames each + 1 proof -> 0/49 cut ----
+await runCase("B4-g: 49 honest listeners on separate addresses (6 frames each + 1 proof) -> 0/49 cut", async () => {
+  const ctx = await startRoom(50);
+  const honest = [];
+  let releaseStall = null;
+  try {
+    for (let i = 0; i < 49; i++) {
+      honest.push(await ctx.join(`198.51.101.${i + 1}`, `Hon49_${i}`));
+    }
+    const host = ctx.srv.runtime.env.PUBLIC_ROOMS._hosts.get(ctx.door);
+    const stallGate = new Promise((r) => { releaseStall = r; });
+    const orig = host.instance.webSocketMessage.bind(host.instance);
+    host.instance.webSocketMessage = async (ws, msg) => {
+      if (typeof msg === "string" && msg.includes('"pseudonym"')) {
+        await stallGate;
+      }
+      return await orig(ws, msg);
+    };
+    const kp = generateEd25519Keypair();
+    honest[0].send(JSON.stringify({ pseudonym: { pub: kp.pubB64, sig: signChallenge(kp.privateKey, honest[0].challenge || "c") } }));
+    for (const ws of honest) {
+      for (let k = 0; k < 6; k++) ws.send(JSON.stringify({ react: { e: { heart: 1 } } }));
+    }
+    await sleep(60);
+    releaseStall();
+    await sleep(350);
+    const honestLost = honest.filter((ws) => ws.readyState !== 1 || ws.closedInfo !== null).length;
+    assert.equal(honestLost, 0, `expected 0/49 honest cut, got ${honestLost}/49`);
+  } finally {
+    if (releaseStall) releaseStall();
+    await ctx.close(honest);
+  }
+});
+
+// ---- Case (h): Accounting — room-initiated close (kick/auth failure) subtracts _liveQueued immediately & exactly once ----
+await runCase("B4-h: room-initiated close (5 kicked sockets x 50 frames) subtracts _liveQueued immediately, 0 honest cut/dropped", async () => {
+  const ctx = await startRoom(50);
+  const kicked = [];
+  const honest = [];
+  let releaseStall = null;
+  try {
+    for (let i = 0; i < 5; i++) kicked.push(await ctx.join(`198.51.102.${i + 1}`, `Kick${i}`));
+    for (let i = 0; i < 5; i++) honest.push(await ctx.join(`203.0.113.${i + 100}`, `HonK${i}`));
+    const host = ctx.srv.runtime.env.PUBLIC_ROOMS._hosts.get(ctx.door);
+    const stallGate = new Promise((r) => { releaseStall = r; });
+    const orig = host.instance.webSocketMessage.bind(host.instance);
+    host.instance.webSocketMessage = async (ws, msg) => {
+      if (typeof msg === "string" && msg.includes('"pseudonym"')) {
+        await stallGate;
+      }
+      return await orig(ws, msg);
+    };
+    const kp = generateEd25519Keypair();
+    ctx.hostWs.send(JSON.stringify({ pseudonym: { pub: kp.pubB64, sig: signChallenge(kp.privateKey, ctx.hostWs.challenge || "c") } }));
+    // 5 sockets each queue 50 frames (250 total, right at room queue cap 256) under held gate.
+    for (const ws of kicked) {
+      for (let k = 0; k < 50; k++) ws.send(JSON.stringify({ react: { e: { fire: 1 } } }));
+    }
+    const waitDeadline = Date.now() + 2000;
+    while (Date.now() < waitDeadline && host._liveQueued < 240) {
+      await sleep(10);
+    }
+    assert.ok(host._liveQueued >= 240, `expected >=240 live queued before kick, got ${host._liveQueued}`);
+
+    // Simulate room-initiated close (kick / auth failure) directly on the 5 server RelayWebSockets while gate is held!
+    const kickedRelaySockets = [...host.sockets].filter((s) => {
+      const a = s.deserializeAttachment() || {};
+      return typeof a.name === "string" && a.name.startsWith("Kick");
+    });
+    assert.equal(kickedRelaySockets.length, 5, "should locate all 5 kicked RelayWebSockets");
+    for (const rws of kickedRelaySockets) {
+      rws.close(4003, "kicked");
+    }
+    // Immediately after room-initiated close (while stallGate STILL holds the DO gate):
+    // _liveQueued must drop to <= 1 (only host's proof), NOT remain stuck at ~250!
+    assert.ok(host._liveQueued <= 5, `room-initiated close must subtract _liveQueued immediately, got ${host._liveQueued}`);
+
+    // Honest listeners send 4 frames each while stall is still held -> none dropped, none closed!
+    for (const ws of honest) {
+      for (let k = 0; k < 4; k++) ws.send(JSON.stringify({ react: { e: { heart: 1 } } }));
+    }
+    await sleep(40);
+    assert.ok(host._liveQueued >= 20, `honest frames must be accepted onto queue after kicks freed space, got ${host._liveQueued}`);
+
+    releaseStall();
+    await sleep(400);
+    const honestLost = honest.filter((ws) => ws.readyState !== 1 || ws.closedInfo !== null).length;
+    assert.equal(honestLost, 0, `expected 0/5 honest lost, got ${honestLost}`);
+    assert.equal(host._liveQueued, 0, `_liveQueued must return to exactly 0 after drain, got ${host._liveQueued}`);
+    assert.equal(host._socketPending.size, 0, "_socketPending must be empty after drain");
+    assert.equal(host._ipPending.size, 0, "_ipPending must be empty after drain");
+  } finally {
+    if (releaseStall) releaseStall();
+    await ctx.close([...kicked, ...honest]);
   }
 });
 

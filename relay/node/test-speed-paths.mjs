@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
 import { createRelayServer, parsePositiveInt, parseNonNegativeInt } from "./server.mjs";
-import { createNodeRuntime, DIRECT_DO_CALL } from "./runtime.mjs";
+import { createNodeRuntime, DIRECT_DO_CALL, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_GLOBAL_BUFFERED_BYTES } from "./runtime.mjs";
 import { DIRECTORY_NAME, SALT_IDLE_GRACE_MS, MATCH_RECEIPT_TTL_MS } from "../src/directory.js";
 import { normalizeIp } from "../src/auth_utils.js";
 
@@ -394,7 +394,8 @@ await test("Item 2: direct* DO methods enforce origin, name, size, door, receipt
     assert.equal(badOrigin.status, 403);
     assert.equal((await badOrigin.json()).error, "origin_not_allowed");
 
-    // 2) directInitDuetPair refuses blocked nameA / nameB with 400 blocked_name.
+    // 2) directInitDuetPair refuses blocked nameA AND blocked nameB (second name) with 400 blocked_name,
+    //    and ignores invalid duet door format ("../evil").
     const roomStub = ctx.srv.runtime.env.PUBLIC_ROOMS.get(ctx.srv.runtime.env.PUBLIC_ROOMS.idFromName("duet_testdirect01"));
     const badDuetA = await roomStub[DIRECT_DO_CALL]("directInitDuetPair", {
       door: "duet_testdirect01",
@@ -406,6 +407,25 @@ await test("Item 2: direct* DO methods enforce origin, name, size, door, receipt
     assert.equal(badDuetA.status, 400);
     assert.equal(badDuetA.error, "blocked_name");
 
+    const badDuetB = await roomStub[DIRECT_DO_CALL]("directInitDuetPair", {
+      door: "duet_testdirect01",
+      nameA: "Alice",
+      nameB: "fuck",
+      now: Date.now(),
+    });
+    assert.equal(badDuetB.ok, false);
+    assert.equal(badDuetB.status, 400);
+    assert.equal(badDuetB.error, "blocked_name");
+
+    const badDoorRoomStub = ctx.srv.runtime.env.PUBLIC_ROOMS.get(ctx.srv.runtime.env.PUBLIC_ROOMS.idFromName("duet_baddoor01"));
+    const badDoorRes = await badDoorRoomStub[DIRECT_DO_CALL]("directInitDuetPair", {
+      door: "../evil",
+      nameA: "Alice",
+      nameB: "Bob",
+      now: Date.now(),
+    });
+    assert.notEqual(badDoorRes.door, "../evil", "invalid duet door format must never be stored on room");
+
     // 3) directRegisterActiveRoom refuses invalid door with 400 bad_door.
     const dirStub = ctx.srv.runtime.env.DIRECTORY.get(ctx.srv.runtime.env.DIRECTORY.idFromName(DIRECTORY_NAME));
     const badDoor = await dirStub[DIRECT_DO_CALL]("directRegisterActiveRoom", "../bad", true, Date.now());
@@ -413,34 +433,92 @@ await test("Item 2: direct* DO methods enforce origin, name, size, door, receipt
     assert.equal(badDoor.status, 400);
     assert.equal(badDoor.error, "bad_door");
 
-    // 4) directCheckBlockedPairs ignores >140-char pair keys (size cap).
+    // 4) directCheckBlockedPairs ignores >140-char pair keys (size cap) AND ignores expired blocks (expires_at <= now).
     const hugeKey = "x".repeat(141);
+    const expiredKey = `${"c".repeat(64)}\0${"d".repeat(64)}`;
     ctx.srv.runtime.dirDb.prepare("INSERT INTO match_blocks (pair_key, blocker_hash, salt_id, expires_at) VALUES (?, ?, ?, ?)").run(
       hugeKey,
       "h".repeat(64),
       1,
       Date.now() + 60_000,
     );
-    const blocked = await dirStub[DIRECT_DO_CALL]("directCheckBlockedPairs", [hugeKey], Date.now());
-    assert.deepEqual(blocked, [], ">140-char pair key must be filtered out by size cap");
+    ctx.srv.runtime.dirDb.prepare("INSERT INTO match_blocks (pair_key, blocker_hash, salt_id, expires_at) VALUES (?, ?, ?, ?)").run(
+      expiredKey,
+      "c".repeat(64),
+      1,
+      Date.now() - 10_000,
+    );
+    const blocked = await dirStub[DIRECT_DO_CALL]("directCheckBlockedPairs", [hugeKey, expiredKey], Date.now());
+    assert.deepEqual(blocked, [], ">140-char pair key and expired blocks must be filtered out");
 
-    // 5) directStoreMatchReceipts refuses invalid fields (400) and caps receipt TTL at 30 minutes.
-    const badRec = await dirStub[DIRECT_DO_CALL]("directStoreMatchReceipts", [{ my_hash: 123 }], Date.now());
-    assert.equal(badRec.ok, false);
-    assert.equal(badRec.status, 400);
+    // 5) directStoreMatchReceipts:
+    //    - refuses non-integer salt_id (salt-id type)
+    //    - refuses non-string peer_hash / peer_match_id (hash type)
+    //    - refuses invalid activeDoor format ("../bad" must not enter active_rooms)
+    //    - extends salt idle_at to >= exp + SALT_IDLE_GRACE_MS (salt-life extension)
+    //    - prunes expired rows when pruneStale interval elapsed (pruning)
+    //    - caps receipt TTL at 30 minutes
     const live = await dirStub[DIRECT_DO_CALL]("directGetLiveSalts", Date.now());
-    const tNow = Date.now();
+    const badSaltType = await dirStub[DIRECT_DO_CALL]("directStoreMatchReceipts", [
+      { my_hash: "a".repeat(64), peer_hash: "b".repeat(64), peer_match_id: "pm1234567890", salt_id: String(live.active.salt_id) },
+    ], Date.now());
+    assert.equal(badSaltType.ok, false);
+    assert.equal(badSaltType.status, 400);
+
+    const badHashType = await dirStub[DIRECT_DO_CALL]("directStoreMatchReceipts", [
+      { my_hash: "a".repeat(64), peer_hash: 12345, peer_match_id: "pm1234567890", salt_id: live.active.salt_id },
+    ], Date.now());
+    assert.equal(badHashType.ok, false);
+    assert.equal(badHashType.status, 400);
+
+    // Seed an expired receipt and advance > 5s so pruneStale runs inside directStoreMatchReceipts.
+    const tNow = Date.now() + 10_000;
+    ctx.srv.runtime.dirDb.prepare(
+      "INSERT INTO match_receipts (receipt_id, my_hash, peer_hash, peer_match_id, salt_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run("expired_receipt_test_0000000001", "a".repeat(64), "b".repeat(64), "pm0000000001", live.active.salt_id, tNow - 5_000);
+
     const okRec = await dirStub[DIRECT_DO_CALL]("directStoreMatchReceipts", [
       { my_hash: "a".repeat(64), peer_hash: "b".repeat(64), peer_match_id: "pm1234567890", salt_id: live.active.salt_id },
-    ], tNow);
+    ], tNow, "../bad");
     assert.equal(okRec.ok, true);
     assert.ok(okRec.expires_at <= tNow + MATCH_RECEIPT_TTL_MS, "receipt TTL must be capped at 30 minutes");
+
+    const badActiveRow = ctx.srv.runtime.dirDb.prepare("SELECT door FROM active_rooms WHERE door = ?").get("../bad");
+    assert.equal(badActiveRow, undefined, "invalid activeDoor must never be inserted into active_rooms");
+
+    const saltRow = ctx.srv.runtime.dirDb.prepare("SELECT idle_at FROM match_block_salts WHERE salt_id = ?").get(live.active.salt_id);
+    assert.ok(
+      Number(saltRow.idle_at) >= okRec.expires_at + SALT_IDLE_GRACE_MS,
+      `salt idle_at must be extended to >= exp + SALT_IDLE_GRACE_MS, got ${saltRow.idle_at}`,
+    );
+
+    const prunedRow = ctx.srv.runtime.dirDb.prepare("SELECT receipt_id FROM match_receipts WHERE receipt_id = ?").get("expired_receipt_test_0000000001");
+    assert.equal(prunedRow, undefined, "directStoreMatchReceipts must prune expired receipts");
+
+    // 6) directEnqueue returns 503 not_configured when a required binding (PUBLIC_ROOMS) is missing.
+    const mmStub = ctx.srv.runtime.env.MATCHMAKER.get(ctx.srv.runtime.env.MATCHMAKER.idFromName("vibe:chill"));
+    const mmHost = ctx.srv.runtime.env.MATCHMAKER._getOrCreateHost("vibe:chill");
+    const savedRooms = mmHost.instance.env.PUBLIC_ROOMS;
+    mmHost.instance.env.PUBLIC_ROOMS = null;
+    try {
+      const unconfRes = await mmStub[DIRECT_DO_CALL](
+        "directEnqueue",
+        new Request("https://matchmaker/enqueue", {
+          method: "POST",
+          headers: { origin: ORIGIN, "cf-connecting-ip": "198.51.100.41" },
+        }),
+        { ok: true, body: { name: "Alice" } },
+      );
+      assert.equal(unconfRes.status, 503, "directEnqueue must return 503 when not configured");
+    } finally {
+      mmHost.instance.env.PUBLIC_ROOMS = savedRooms;
+    }
   } finally {
     await ctx.close();
   }
 });
 
-await test("Item 3: parsePositiveInt / parseNonNegativeInt protect server buffer and frame limits from NaN", async () => {
+await test("Item 3: parsePositiveInt / parseNonNegativeInt enforce real frame & buffer limits even on NaN env values", async () => {
   assert.equal(parsePositiveInt("not-a-number", 16384), 16384);
   assert.equal(parsePositiveInt("", 16384), 16384);
   assert.equal(parsePositiveInt("0", 16384), 16384);
@@ -450,21 +528,67 @@ await test("Item 3: parsePositiveInt / parseNonNegativeInt protect server buffer
   assert.equal(parseNonNegativeInt("", 5000), 5000);
   assert.equal(parseNonNegativeInt("-1", 5000), 5000);
 
-  // Boot server with NaN / empty / negative buffer & frame env vars -> must start cleanly with defaults intact.
+  // Boot server with empty / NaN / negative buffer & frame env vars -> defaults must STILL enforce real limits!
   const ctx = await startServer({
-    MAX_FRAME_BYTES: "nan",
-    MAX_BUFFERED_BYTES: "",
-    MAX_GLOBAL_BUFFERED_BYTES: "-10",
+    MAX_FRAME_BYTES: "",
+    MAX_BUFFERED_BYTES: "not-a-number",
+    MAX_GLOBAL_BUFFERED_BYTES: "not-a-number",
     LISTEN_BACKLOG: "0",
     HARD_SHUTDOWN_MS: "bad",
     DRAIN_MS: "0",
     WS_PING_INTERVAL_MS: "0",
   });
   try {
-    const r = await fetch(`${ctx.base}/api/rooms`, {
-      headers: { origin: ORIGIN, "cf-connecting-ip": "198.51.100.55" },
+    const cr = await fetch(`${ctx.base}/api/rooms/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN, "cf-connecting-ip": "198.51.100.55" },
+      body: JSON.stringify({ title: "Parse Limits", tag: "chill", name: "Host", listed: false }),
     });
-    assert.equal(r.status, 200);
+    const cd = await cr.json();
+    assert.equal(cr.status, 201);
+
+    const ws = await new Promise((resolve, reject) => {
+      const s = new WebSocket(`${ctx.wsBase}/api/rooms/${cd.door}/ws`, {
+        headers: { origin: ORIGIN, "cf-connecting-ip": "198.51.100.55" },
+      });
+      s.once("open", () => resolve(s));
+      s.once("error", reject);
+    });
+    ws.send(JSON.stringify({ auth: { ticket: cd.ticket } }));
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Verify server RelayWebSocket kept the real DEFAULT_MAX_BUFFERED_BYTES and DEFAULT_MAX_GLOBAL_BUFFERED_BYTES (not NaN!).
+    const roomHost = ctx.srv.runtime.env.PUBLIC_ROOMS._hosts.get(cd.door);
+    const serverWs = [...roomHost.sockets][0];
+    assert.equal(
+      serverWs._maxBufferedBytes,
+      DEFAULT_MAX_BUFFERED_BYTES,
+      `MAX_BUFFERED_BYTES=NaN must fall back to ${DEFAULT_MAX_BUFFERED_BYTES}, got ${serverWs._maxBufferedBytes}`,
+    );
+    assert.equal(
+      serverWs._globalBudget.maxTotalBytes,
+      DEFAULT_MAX_GLOBAL_BUFFERED_BYTES,
+      `MAX_GLOBAL_BUFFERED_BYTES=NaN must fall back to ${DEFAULT_MAX_GLOBAL_BUFFERED_BYTES}, got ${serverWs._globalBudget.maxTotalBytes}`,
+    );
+
+    // Verify MAX_FRAME_BYTES="" still enforces the 16 KB transport-level ws maxPayload limit
+    // (bare Number("")===0 disables ws maxPayload, allowing a 24 KB frame to reach webSocketMessage!).
+    let reachedRoomHandler = 0;
+    const origRoomMsg = roomHost.instance.webSocketMessage.bind(roomHost.instance);
+    roomHost.instance.webSocketMessage = async (s, msg) => {
+      reachedRoomHandler++;
+      return await origRoomMsg(s, msg);
+    };
+    const closeCode = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve("still_open"), 1500);
+      ws.once("close", (code) => {
+        clearTimeout(t);
+        resolve(code);
+      });
+      ws.send("x".repeat(24 * 1024));
+    });
+    assert.equal(closeCode, 1009, `MAX_FRAME_BYTES="" must still close oversized frame with 1009, got ${closeCode}`);
+    assert.equal(reachedRoomHandler, 0, "oversized frame must be rejected at ws transport layer, never reaching webSocketMessage");
   } finally {
     await ctx.close();
   }

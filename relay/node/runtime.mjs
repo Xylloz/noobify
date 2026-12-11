@@ -252,6 +252,9 @@ export class RelayWebSocket {
   _closeAsSlowReader() {
     this.readyState = 3;
     this._closedByServer = true;
+    if (this._doHost && typeof this._doHost._forgetSocketTracking === "function") {
+      this._doHost._forgetSocketTracking(this);
+    }
     if (this._onSlowClose) this._onSlowClose(this);
     try {
       if (typeof this._transport.terminate === "function") {
@@ -284,6 +287,9 @@ export class RelayWebSocket {
     if (this.readyState === 3) return;
     this.readyState = 3;
     this._closedByServer = true;
+    if (this._doHost && typeof this._doHost._forgetSocketTracking === "function") {
+      this._doHost._forgetSocketTracking(this);
+    }
     const safeCode = Number.isInteger(code) && (code === 1000 || (code >= 3000 && code <= 4999) || (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006))
       ? code
       : 1000;
@@ -1090,12 +1096,10 @@ class DurableObjectHost {
   }
 
   // B4: on per-room queue overflow, rank strictly by per-socket pending among OPEN sockets
-  // (never by address total, never closing sockets with 0 pending). Returns true if incomingWs was evicted.
+  // (never by address total, never closing sockets at or below HIGH_SOCKET_PENDING). Returns true if incomingWs was evicted.
   _evictTopFlooder(incomingWs, reason) {
     const HIGH_SOCKET_PENDING = 8;
-    const incomingPending = this._socketPending.get(incomingWs) || 0;
     let evictedIncoming = false;
-    let evictedAny = false;
     while (this._liveQueued >= this.gate.maxQueue) {
       let worstWs = null;
       let worstWsCount = 0;
@@ -1105,17 +1109,13 @@ class DurableObjectHost {
           worstWs = s;
         }
       }
-      // Never evict a socket with 0 pending; evict if clearly flooding (> HIGH_SOCKET_PENDING)
-      // or strictly higher than both 2 and the incoming honest socket's pending count.
-      if (!worstWs || worstWsCount <= 0) break;
-      if (worstWsCount <= HIGH_SOCKET_PENDING && !(worstWsCount > 2 && worstWsCount > incomingPending)) {
+      if (!worstWs || worstWsCount <= HIGH_SOCKET_PENDING) {
         break;
       }
       if (worstWs === incomingWs) evictedIncoming = true;
       this._evictSocket(worstWs, reason);
-      evictedAny = true;
     }
-    return evictedIncoming || (!evictedAny && false);
+    return evictedIncoming;
   }
 
   async dispatchWebSocketMessage(ws, message) {
