@@ -1174,7 +1174,14 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
             let words = Rect::from_min_max(pos2(mark.right() + 16.0, rect.top()), rect.max);
             let size = fit_size(ui, name, 30.0 * k, format.least_text().max(20.0 * k), words.width());
             line_in(ui, words.with_max_y(rect.center().y + 4.0), name, FontId::new(size, theme::bold()), ink);
-            let since = card.since.map(|d| format!("Listening since {}", month_name(d))).unwrap_or_else(|| "Listening stats".to_owned());
+            // ("Since September 2024" where the whole of it has no room: never cut.)
+            let since = match card.since.map(month_name) {
+                Some(month) => {
+                    let long = format!("Listening since {month}");
+                    if ui.painter().layout_no_wrap(long.clone(), font(16.0), quiet).size().x <= words.width() { long } else { format!("Since {month}") }
+                }
+                None => "Listening stats".to_owned(),
+            };
             line_in(ui, words.with_min_y(rect.center().y + 6.0), &since, font(16.0), quiet);
         }),
     };
@@ -1256,7 +1263,7 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
                 let row = rect.with_min_y(rect.top() + head_tall);
                 let words = row.with_max_x(row.left() + (row.width() * 0.5).min(280.0 * k));
                 // ("Round the Clock" whole, smaller if it must be, never cut.)
-                let size = fit_size(ui, rhythm.who.name(), 24.0 * k, 17.0 * k, words.width());
+                let size = fit_size(ui, rhythm.who.name(), 24.0 * k, format.least_text(), words.width());
                 line_in(ui, words.with_max_y(row.center().y + 2.0), rhythm.who.name(), FontId::new(size, theme::bold()), ink);
                 line_in(ui, words.with_min_y(row.center().y + 6.0), &peak_said(rhythm.peak), font(16.0), quiet);
                 hour_bars(ui, Rect::from_min_max(pos2(words.right() + 12.0, row.top() + 4.0), row.max - vec2(0.0, 4.0)), &rhythm.hours, rhythm.peak, accent, quiet.gamma_multiply(0.45));
@@ -1292,7 +1299,8 @@ fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, 
     }
     if !card.songs.is_empty() {
         let songs = &card.songs;
-        let n = songs.len().min(3);
+        // (Two beside a wide one's rhythm: three leave them no room.)
+        let n = songs.len().min(if wide { 2 } else { 3 });
         let side = if wide { &mut right } else { &mut parts };
         side.push(Part {
             tall: head_tall + n as f32 * 52.0 * k,
@@ -2315,17 +2323,24 @@ mod format_tests {
     }
 
     /// Whatever their listening makes them, it is written whole (never "Round the C…"),
-    /// and a post's shape and a story's keep their top artists; a story its top songs
-    /// too (a post's has no room for them beside its rhythm at a size a phone reads).
+    /// and a post's shape and a story's keep their top artists; a story and a wide one
+    /// their top songs (a post's has no room for them beside its rhythm at a size a
+    /// phone reads). Since when they listen is said whole.
     #[test]
     fn every_personality_is_written_whole_and_the_tops_stay() {
         for who in [Personality::NightOwl, Personality::EarlyBird, Personality::Daytime, Personality::Evening, Personality::AllDay] {
-            let mut card = Card { span: Span::Week, ..probe::rich_card(12) };
+            // (Since the longest month there is.)
+            let mut card = Card { span: Span::Week, since: Some(crate::stats::from_civil(2024, 9, 1)), ..probe::rich_card(12) };
             card.rich.rhythm.as_mut().unwrap().who = who;
-            for format in [Format::Portrait, Format::Story] {
+            for format in [Format::Portrait, Format::Story, Format::Wide] {
                 let (_, texts) = drawn(&card, "Kay", format, &Skin::Theme("Midnight"));
                 let said: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
-                let tops: &[&str] = if format == Format::Story { &["Top artists", "Top songs"] } else { &["Top artists"] };
+                let tops: &[&str] = match format {
+                    Format::Story => &["Top artists", "Top songs"],
+                    Format::Wide => &["Top songs"],
+                    _ => &["Top artists"],
+                };
+                assert!(texts.iter().any(|t| t.text.ends_with("ince September 2024") && t.whole), "{format:?}: since when isn't whole among {said:?}");
                 for whole in std::iter::once(who.name()).chain(tops.iter().copied()) {
                     assert!(texts.iter().any(|t| t.text == whole && t.whole), "{format:?} {}: {whole:?} isn't whole among {said:?}", who.name());
                 }
