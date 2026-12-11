@@ -850,8 +850,9 @@ async function runOrchestrator(args) {
   const results = [];
   const transports = args.uwsPath ? ["ws", "uws"] : ["ws"];
 
-  for (const transport of transports) {
-    for (let r = 1; r <= args.runs; r++) {
+  // Alternate transports (ws, uws, ws, uws, ...) to eliminate drift bias across runs.
+  for (let r = 1; r <= args.runs; r++) {
+    for (const transport of transports) {
       console.error(`[bench] transport=${transport} mix=${args.mix} run=${r}/${args.runs} load=${os.loadavg()[0].toFixed(2)}`);
       const res = await runSingleBench({
         transport,

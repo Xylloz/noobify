@@ -173,8 +173,8 @@ const MUTATIONS = [
     file: "runtime.mjs",
     suite: "test-audit-r2.mjs",
     args: ["--only=R2-3"],
-    find: 'db.exec("PRAGMA busy_timeout = 0;");',
-    replace: 'db.exec("PRAGMA busy_timeout = 5000;");',
+    find: '      db.exec("PRAGMA busy_timeout = 0;");',
+    replace: '      db.exec("PRAGMA busy_timeout = 5000;");',
   },
   {
     name: "B1 reschedule due alarm in _executeAlarm finally",
@@ -222,8 +222,8 @@ const MUTATIONS = [
     file: "runtime.mjs",
     suite: "test-audit-r3.mjs",
     args: ["--only=R3-2"],
-    find: '    } finally {\n      db.exec("PRAGMA busy_timeout = 5000;");',
-    replace: '    } finally {\n      db.exec("PRAGMA busy_timeout = 0;");',
+    find: '  } finally {\n    db.exec("PRAGMA busy_timeout = 5000;");',
+    replace: '  } finally {\n    db.exec("PRAGMA busy_timeout = 0;");',
   },
   {
     name: "A1 early 429 includes exact CORS + Connection: close",
