@@ -54,7 +54,7 @@ export async function serve(port = 8790) {
     url = String(url instanceof Request ? url.url : url);
     // (This computer's own: as it is, for a test asking the site itself.)
     if (url.startsWith("http://localhost:") || url.startsWith("http://127.0.0.1:")) return real(url, init);
-    if (url === `${base}/releases.json`) return new Response(JSON.stringify({ releases: [release("0.5.5"), release("0.5.4-beta.5", { prerelease: true, notes: "Experimental." }), release("0.5.4", { notes: "Steadier parties." })] }));
+    if (url === `${base}/releases.json`) return new Response(JSON.stringify({ releases: [release("0.5.5"), release("0.5.4-beta.5", { prerelease: true, notes: "Experimental." }), release("0.5.4", { notes: "Steadier parties." }), release("0.5.3", { sha256: undefined, notes: "Listed with no checksum, as some older versions are." })] }));
     if (url === `${base}/latest.json`) return new Response(JSON.stringify(release("0.5.5")));
     return new Response("not here", { status: 404 });
   };
@@ -64,7 +64,17 @@ export async function serve(port = 8790) {
     async put(k, v) { this.kept.set(k, v); }
     async delete(k) { this.kept.delete(k); }
   }
-  const relayEnv = { PLAYLISTS: new Kv(), DOWNLOAD: "stable" };
+  // Three listening parties' rooms, for /p/<door>: one playing, one between songs, and
+  // one whose room doesn't answer (the page then knows nothing of it, and says nothing).
+  const PARTIES = {
+    LiveParty0123456789ab: { party: true, here: true, size: 4, host: "Kay", title: "Friday night", playing: true, song: { uri: "youtube:dQw4w9WgXcQ", name: "Never Gonna Give You Up", artists: "Rick Astley", art: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg" } },
+    IdleParty0123456789ab: { party: true, here: true, size: 2, host: "Kay", playing: false },
+  };
+  const ROOMS = {
+    idFromName: (n) => n,
+    get: (id) => ({ fetch: async () => (PARTIES[id] ? Response.json(PARTIES[id]) : Promise.reject(new Error("no room here"))) }),
+  };
+  const relayEnv = { PLAYLISTS: new Kv(), DOWNLOAD: "stable", ROOMS };
   const env = {
     RELAY: { fetch: (r) => relay.fetch(r, relayEnv, { waitUntil() {}, passThroughOnException() {} }) },
     ASSETS: {

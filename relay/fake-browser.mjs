@@ -50,20 +50,26 @@ export function visit(html, device, hash = "") {
       classList: { add() {} },
     };
   };
+  // (A page's script starts by putting the theme picked before on <html>, then does the
+  // rest once the page is read: run here as soon as the scripts have.)
+  const ready = [];
   const context = {
     navigator: { userAgent: device.ua, maxTouchPoints: device.touch || 0 },
     location,
     history: { replaceState: (_s, _t, to) => (location.hash = to) },
     document: {
+      documentElement: { classList: { add() {} }, getAttribute: () => null, setAttribute() {}, removeAttribute() {} },
       body: { classList: { add: (c) => classes.add(c) } },
       querySelectorAll: () => [],
       getElementById: element,
-      addEventListener() {},
+      addEventListener: (what, fn) => what === "DOMContentLoaded" && ready.push(fn),
     },
+    localStorage: { getItem: () => null, setItem() {} },
     setTimeout() {},
   };
   context.window = { addEventListener() {} };
   vm.createContext(context);
   for (const [, script] of html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)) vm.runInContext(script, context);
+  for (const fn of ready) fn();
   return { blocked: classes.has("notwin"), opened, hash: location.hash };
 }

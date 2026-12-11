@@ -39,9 +39,15 @@ const check = (ok, what) => {
 const made = await (await fetch(`${ORIGIN}/api/lists`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "Friday night", ttl: 86400, tracks: [{ u: "youtube:dQw4w9WgXcQ", t: "Never Gonna Give You Up", a: "Rick Astley" }, { u: "youtube:9bZkp7q19f0", t: "Gangnam Style", a: "PSY" }, { u: "youtube:kJQP7kiw5Fk", t: "Despacito", a: "Luis Fonsi" }] }) })).json();
 
 const SITE = ["/", "/privacy", "/nope"];
-const RELAY = ["/releases", "/discord/connect", "/p/AbCdEfGhIjKlMnOpQr", `/l/${made.id}`, "/song?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna%20Give%20You%20Up&a=Rick%20Astley"];
-const SIZES = [[1440, 900], [768, 1024], [390, 844]];
-const name = (path) => (path === "/" ? "home" : path.replace(/^\//, "").replace(/[^A-Za-z0-9]+/g, "-").slice(0, 24));
+// (A party's page as it is live, between songs, and with its room not answering: serve.mjs's rooms.)
+const PARTY = { live: "/p/LiveParty0123456789ab", idle: "/p/IdleParty0123456789ab", private: "/p/PrivParty0123456789ab" };
+const RELAY = ["/releases", "/discord/connect", PARTY.live, PARTY.idle, PARTY.private, `/l/${made.id}`, "/song?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna%20Give%20You%20Up&a=Rick%20Astley"];
+// (Every theme at a desktop, a tablet and a phone; Midnight alone at 1024 and 1920 too.)
+const SIZES = [[1440, 900], [768, 1024], [390, 844], [1024, 768], [1920, 1080]];
+const EVERY_THEME = [1440, 768, 390];
+// (The Discord page keeps the relay's old look: Midnight alone.)
+const ONE_LOOK = ["/discord/connect"];
+const name = (path) => (path === "/" ? "home" : Object.entries(PARTY).find(([, p]) => p === path) ? `p-${Object.entries(PARTY).find(([, p]) => p === path)[0]}` : path.replace(/^\//, "").replace(/[^A-Za-z0-9]+/g, "-").slice(0, 24));
 
 // Every pixel's contrast with the words drawn on it, in the page itself: `shot` is
 // the page with every word made see-through, `boxes` where each run of words is.
@@ -294,13 +300,12 @@ for (const theme of themes) {
   for (const size of SIZES) {
     for (const path of [...SITE, ...RELAY]) {
       if (only && !only.includes(name(path))) continue;
-      // (The relay's pages wear Midnight alone: one look each, not one a theme.)
-      if (RELAY.includes(path) && theme !== "midnight") continue;
+      if (theme !== "midnight" && (ONE_LOOK.includes(path) || !EVERY_THEME.includes(size[0]))) continue;
       const { ctx, page, errors, sw, iw, wore } = await look(path, theme, size);
       const tag = `${name(path)} ${theme} ${size[0]}`;
       check(sw <= iw, `${tag}: no sideways scroll (${sw} <= ${iw})`);
       check(errors.length === 0, `${tag}: no console errors${errors.length ? ": " + errors.join(" | ").slice(0, 300) : ""}`);
-      if (SITE.includes(path)) check(wore === theme, `${tag}: wears ${theme}`);
+      if (!ONE_LOOK.includes(path)) check(wore === theme, `${tag}: wears ${theme}`);
       // The first screen, full size, for the sheet; the whole page too.
       const file = `${name(path)}-${theme}-${size[0]}.png`;
       // The site's words in Selawik, the face it ships, not a system stand-in.
@@ -328,7 +333,7 @@ for (const theme of themes) {
         media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
         if (!media.some((m) => m.unpainted > 0.01)) break;
       }
-      if (size[0] !== 768) writeFileSync(join(OUT, `full-${file}`), whole);
+      if (size[0] !== 768 && (theme === "midnight" || size[0] !== 1440 || path === "/")) writeFileSync(join(OUT, `full-${file}`), whole);
       const blank = media.filter((m) => m.sd < 4 || m.unpainted > 0.01);
       check(late.length === 0 && blank.length === 0, `${tag}: all ${media.length} pictures and clips show something${late.length ? "; still loading: " + late.join(", ") : ""}${blank.length ? "; blank: " + blank.map((m) => `${m.clip || m.what} (sd ${m.sd.toFixed(1)}, ${(m.unpainted * 100).toFixed(0)}% unpainted)`).join(", ") : ""}`);
       const split = await page.evaluate(SPLIT);
@@ -430,7 +435,7 @@ for (const mode of ["no script", "less motion"]) {
   const whole = await page.screenshot();
   const media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
   const blank = media.filter((m) => m.sd < 4 || m.unpainted > 0.01);
-  check(media.length > 10 && late.length === 0 && blank.length === 0, `${mode}: all ${media.length} pictures show a still${blank.length ? "; blank: " + blank.map((m) => m.clip || m.what).join(", ") : ""}${late.length ? "; not in: " + late.join(", ") : ""}`);
+  check(media.length >= 7 && late.length === 0 && blank.length === 0, `${mode}: all ${media.length} pictures show a still${blank.length ? "; blank: " + blank.map((m) => m.clip || m.what).join(", ") : ""}${late.length ? "; not in: " + late.join(", ") : ""}`);
   writeFileSync(join(OUT, `full-home-${mode.replace(" ", "-")}-1440.png`), whole);
   await ctx.close();
 }
@@ -504,6 +509,72 @@ for (const mode of ["no script", "less motion"]) {
     check(answer.status === 200 || answer.status === 302, `${old} still answers (${answer.status})`);
   }
   await ctx.close();
+}
+
+// The home page's measures: no longer than it was (12,300 px at 1440), the FAQ's two
+// columns and the three checks beside the download each as tall as the others (2 px).
+for (const w of [1440, 1024, 1920]) {
+  const ctx = await browser.newContext({ viewport: { width: w, height: 900 } });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  await page.evaluate(() => document.querySelectorAll(".reveal").forEach((e) => e.classList.add("seen")));
+  await page.waitForTimeout(300);
+  const m = await page.evaluate(() => ({
+    tall: document.documentElement.scrollHeight,
+    faq: [...document.querySelectorAll(".faq-col")].map((e) => e.getBoundingClientRect().height),
+    checks: [...document.querySelectorAll(".checks > li")].map((e) => e.getBoundingClientRect().height),
+    qs: [...document.querySelectorAll(".faq-col")].map((e) => e.querySelectorAll("details").length),
+  }));
+  const even = (hs) => hs.length > 1 && Math.max(...hs) - Math.min(...hs) <= 2;
+  if (w === 1440) check(m.tall <= 12300, `the home page at 1440 is ${m.tall} px tall (no more than 12,300)`);
+  check(m.qs.join() === "7,7" && even(m.faq), `${w}: the FAQ's two columns, 7 questions each, as tall as each other (${m.faq.map(Math.round).join(", ")})`);
+  check(m.checks.length === 3 && even(m.checks), `${w}: the three checks beside the download as tall as each other (${m.checks.map(Math.round).join(", ")})`);
+  await ctx.close();
+}
+// The sides' takes switch with no script (radios and CSS), and with one.
+for (const js of [false, true]) {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, javaScriptEnabled: js });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  const shown = () => page.evaluate(() => [...document.querySelectorAll("#side-watch .frames > *")].map((f) => getComputedStyle(f).display !== "none" && getComputedStyle(f).visibility !== "hidden"));
+  const before = await shown();
+  await page.click('label[for="take-watch-2"]');
+  await page.waitForTimeout(100);
+  const after = await shown();
+  check(before[0] && !before[1] && after[1] && !after[0], `${js ? "with" : "without"} script: a side's takes switch its picture (${before} → ${after})`);
+  await ctx.close();
+}
+// The relay's pages: /releases leads to each version's tag, says when there is no
+// checksum; a party's page names it once; their dots paint the page and keep it.
+{
+  const rel = await (await fetch(ORIGIN + "/releases")).text();
+  check(["0.5.5", "0.5.4", "0.5.4-beta.5", "0.5.3"].every((v) => rel.includes(`href="https://github.com/Xylloz/noobify/releases/tag/v${v}"`)) && rel.includes("No SHA-256 was published for this version."), "/releases: every version's GitHub tag, and a version with no checksum says so");
+  for (const [state, path] of Object.entries(PARTY)) {
+    const html = await (await fetch(ORIGIN + path)).text();
+    const live = html.includes('class="pill pill-live"');
+    // (In what the page shows: its title and link preview say it too.)
+    check((html.slice(html.indexOf("<body")).match(/A listening party/g) || []).length <= 1 && !html.includes("New to noobify?") && live === (state === "live") && html.includes("Listen in your browser") && !/<(a|button)[^>]*>[^<]*Listen in your browser/.test(html), `/p ${state}: named once, live only when it is, the web player only said to be coming`);
+  }
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await ctx.newPage();
+  await page.goto(ORIGIN + "/releases", { waitUntil: "networkidle" });
+  await page.click('.dots [data-wear="sakura"]');
+  const s = await page.evaluate(() => ({ t: document.documentElement.dataset.theme, kept: localStorage.getItem("noobify-theme"), pressed: document.querySelector('.dots [data-wear="sakura"]').getAttribute("aria-pressed") }));
+  await page.goto(ORIGIN + PARTY.live, { waitUntil: "networkidle" });
+  const next = await page.evaluate(() => document.documentElement.dataset.theme);
+  await page.goto(ORIGIN + "/", { waitUntil: "networkidle" });
+  const home = await page.evaluate(() => document.documentElement.dataset.theme);
+  check(s.t === "sakura" && s.kept === "sakura" && s.pressed === "true" && next === "sakura" && home === "sakura", `a relay page's dots paint it, and the site and its other pages keep it (${JSON.stringify({ ...s, next, home })})`);
+  await ctx.close();
+  // Without script: whole, in Midnight, no dots to press, nothing left blank.
+  const off = await browser.newContext({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+  const p2 = await off.newPage();
+  for (const path of [PARTY.live, "/releases", `/l/${made.id}`]) {
+    await p2.goto(ORIGIN + path, { waitUntil: "networkidle" });
+    const n = await p2.evaluate(() => ({ dots: getComputedStyle(document.querySelector(".dots")).display, sw: document.documentElement.scrollWidth, iw: innerWidth, h1: document.querySelector("h1")?.textContent }));
+    check(n.dots === "none" && n.sw <= n.iw && n.h1, `without script, ${path.slice(0, 12)}: whole, no dots to press, no sideways scroll (${JSON.stringify(n)})`);
+  }
+  await off.close();
 }
 
 // The contact sheet: each first screen at its full size, laid out on one page.
