@@ -9,6 +9,7 @@ import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { constantTimeEqual, MIN_SECRET_LEN, normalizeIp, normalizeIpForReport } from "../src/auth_utils.js";
+import { getCachedRoomsBuffer } from "../src/directory.js";
 import {
   createNodeRuntime,
   DEFAULT_MAX_BUFFERED_BYTES,
@@ -641,6 +642,29 @@ export async function createRelayServer(options = {}) {
         return;
       }
 
+      // Fast-path GET /api/rooms: serve ready-made UTF-8 Buffer directly after address
+      // rate-limit, CORS, and route checks, avoiding Request/Response/Headers plumbing.
+      if (
+        method === "GET" &&
+        (pathname === "/api/rooms" || pathname === "/api/rooms/") &&
+        runtime.env.PUBLIC_ROOMS_ENABLED === "1"
+      ) {
+        const cached = getCachedRoomsBuffer(runtime.env.DIRECTORY, parsedUrl);
+        if (cached && cached.headers) {
+          let hdrs = cached.headers;
+          if (originAllowed) {
+            hdrs = cached.originHeaders.get(origin);
+            if (!hdrs) {
+              hdrs = { ...cached.headers, "access-control-allow-origin": origin, vary: "Origin" };
+              cached.originHeaders.set(origin, hdrs);
+            }
+          }
+          res.writeHead(200, hdrs);
+          res.end(cached.buf);
+          return;
+        }
+      }
+
       let bodyBuf = null;
       if (method !== "GET" && method !== "HEAD") {
         try {
@@ -812,10 +836,25 @@ export async function createRelayServer(options = {}) {
 
             relayWs._attachTransport(
               {
-                send(data) {
+                send(data, preFramed) {
                   if (ws.readyState === 1) {
-                    if (Buffer.isBuffer(data)) ws.send(data, { binary: false });
-                    else ws.send(data);
+                    if (
+                      preFramed &&
+                      Buffer.isBuffer(preFramed) &&
+                      ws._socket &&
+                      ws._socket.writable &&
+                      !ws._extensions?.["permessage-deflate"] &&
+                      !(ws._sender && ws._sender._bufferedBytes > 0)
+                    ) {
+                      const sock = ws._socket;
+                      sock.cork();
+                      sock.write(preFramed);
+                      sock.uncork();
+                    } else if (Buffer.isBuffer(data)) {
+                      ws.send(data, { binary: false });
+                    } else {
+                      ws.send(data);
+                    }
                   }
                 },
                 close(code, reason) {

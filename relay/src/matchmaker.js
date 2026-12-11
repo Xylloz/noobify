@@ -46,6 +46,7 @@ export const PER_IP_ENQUEUE_RATE = 5;
 const BLOCK_CHECK_BATCH = 25;
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
+const DIRECT_DO_CALL = Symbol.for("noobify.directDoCall");
 
 export function pairKey(a, b) {
   return a < b ? `${a}\0${b}` : `${b}\0${a}`;
@@ -88,15 +89,20 @@ export class Matchmaker {
     if (this._saltsCache && this._saltsCache.active && now < this._saltsCache.active.expires_at && now - this._saltsCache.fetchedAt < 60_000) {
       return this._saltsCache;
     }
-    const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "salt", "", now);
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-    const res = await stub.fetch(new Request("https://directory/internal/match-salts", {
-      method: "GET",
-      headers: { "X-Noobify-Room-Auth": sig },
-    }));
-    if (!res.ok) throw new Error("salt_unavailable");
-    const data = await res.json();
-    if (!data.active || typeof data.active.salt !== "string") throw new Error("salt_invalid");
+    let data;
+    if (typeof stub[DIRECT_DO_CALL] === "function") {
+      data = await stub[DIRECT_DO_CALL]("directGetLiveSalts", now);
+    } else {
+      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "salt", "", now);
+      const res = await stub.fetch(new Request("https://directory/internal/match-salts", {
+        method: "GET",
+        headers: { "X-Noobify-Room-Auth": sig },
+      }));
+      if (!res.ok) throw new Error("salt_unavailable");
+      data = await res.json();
+    }
+    if (!data || !data.active || typeof data.active.salt !== "string") throw new Error("salt_invalid");
     this._saltsCache = { active: data.active, salts: Array.isArray(data.salts) ? data.salts : [data.active], fetchedAt: now };
     return this._saltsCache;
   }
@@ -145,6 +151,13 @@ export class Matchmaker {
       return blocked;
     }
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+    if (typeof stub[DIRECT_DO_CALL] === "function") {
+      const list = await stub[DIRECT_DO_CALL]("directCheckBlockedPairs", keys, now);
+      if (Array.isArray(list)) {
+        for (let i = 0; i < list.length; i++) blocked.add(list[i]);
+      }
+      return blocked;
+    }
     for (let i = 0; i < keys.length; i += BLOCK_CHECK_BATCH) {
       const chunk = keys.slice(i, i + BLOCK_CHECK_BATCH);
       const raw = JSON.stringify({ pair_keys: chunk });
@@ -178,6 +191,20 @@ export class Matchmaker {
     if (!res.ok) throw new Error("receipt_store_failed");
     const data = await res.json();
     return data.receipt_id;
+  }
+
+  async _storeOpaqueReceiptsPair(items, now, activeDoor = null) {
+    const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+    if (typeof stub[DIRECT_DO_CALL] === "function") {
+      const res = await stub[DIRECT_DO_CALL]("directStoreMatchReceipts", items, now, activeDoor);
+      if (!res || !res.ok || !Array.isArray(res.receipt_ids)) {
+        throw new Error("receipt_store_failed");
+      }
+      return res.receipt_ids;
+    }
+    return await Promise.all(
+      items.map((it) => this._storeOpaqueReceipt(it.my_hash, it.peer_hash, it.peer_match_id, it.salt_id, now)),
+    );
   }
 
   pruneMemory(now) {
@@ -248,6 +275,29 @@ export class Matchmaker {
     }
     const door = "duet_" + randomToken(16);
     const stub = this.env.PUBLIC_ROOMS.get(this.env.PUBLIC_ROOMS.idFromName(door));
+    if (typeof stub[DIRECT_DO_CALL] === "function") {
+      const dirStub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      const d = await stub[DIRECT_DO_CALL]("directInitDuetPair", {
+        door,
+        nameA: a.name,
+        nameB: b.name,
+        now,
+        skipDirectoryRegister: typeof dirStub[DIRECT_DO_CALL] === "function",
+      });
+      if (d && d.status === 400) {
+        const err = new Error("client_rejected");
+        err.clientError = true;
+        throw err;
+      }
+      if (!d || !d.ok) throw new Error("ticket_mint_failed");
+      return {
+        door,
+        aTicket: d.a_ticket,
+        aExp: d.expires_at,
+        bTicket: d.b_ticket,
+        bExp: d.expires_at,
+      };
+    }
     const secret = this.env.DIRECTORY_SECRET;
 
     const raw = JSON.stringify({ door, name_a: a.name, name_b: b.name });
@@ -302,6 +352,25 @@ export class Matchmaker {
     if (url.pathname === "/enqueue" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+      return await this._handleEnqueue(request, parsed, now);
+    }
+
+    return await this._fetchOther(request, url, now);
+  }
+
+  async directEnqueue(request, parsed) {
+    const now = Date.now();
+    this.pruneMemory(now);
+    if (!isAllowedOrigin(request, this.env)) {
+      return jsonResponse({ error: "origin_not_allowed" }, 403);
+    }
+    if (!this._isReady()) {
+      return jsonResponse({ error: "not_configured" }, 503);
+    }
+    return await this._handleEnqueue(request, parsed, now);
+  }
+
+  async _handleEnqueue(request, parsed, now) {
 
       const normIp = clientIpFromRequest(request);
       const prefix48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
@@ -483,10 +552,10 @@ export class Matchmaker {
               }
             }
             if (partnerHashForShared) finalPartnerHash = partnerHashForShared;
-            [aReceiptId, bReceiptId] = await Promise.all([
-              this._storeOpaqueReceipt(finalPartnerHash, entry.ipHash, aPeerMatchId, sharedSaltId, now),
-              this._storeOpaqueReceipt(entry.ipHash, finalPartnerHash, bPeerMatchId, sharedSaltId, now),
-            ]);
+            [aReceiptId, bReceiptId] = await this._storeOpaqueReceiptsPair([
+              { my_hash: finalPartnerHash, peer_hash: entry.ipHash, peer_match_id: aPeerMatchId, salt_id: sharedSaltId },
+              { my_hash: entry.ipHash, peer_hash: finalPartnerHash, peer_match_id: bPeerMatchId, salt_id: sharedSaltId },
+            ], now, pair.door);
           } catch {
             this.inFlight.delete(partner.queueToken);
             this.inFlight.delete(entry.queueToken);
@@ -574,8 +643,9 @@ export class Matchmaker {
         position: this.queue.length,
         expires_at: entry.expiresAt,
       });
-    }
+  }
 
+  async _fetchOther(request, url, now) {
     if (url.pathname === "/status") {
       if (request.method !== "POST") {
         return new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
@@ -736,6 +806,9 @@ export async function routeMatchmaker(request, env, url) {
     return jsonResponse({ error: "rate_limited" }, 429);
   }
   const stub = env.MATCHMAKER.get(env.MATCHMAKER.idFromName(`vibe:${vibe}`));
+  if (action === "enqueue" && request.method === "POST" && typeof stub[DIRECT_DO_CALL] === "function") {
+    return await stub[DIRECT_DO_CALL]("directEnqueue", request, parsed);
+  }
   const target = new URL(`https://matchmaker/${action}`);
   const init = {
     method: request.method,

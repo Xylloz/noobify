@@ -16,6 +16,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const MAX_ATTACHMENT_BYTES = 2048;
+export const DIRECT_DO_CALL = Symbol.for("noobify.directDoCall");
 export const MAX_DELETE_BATCH_KEYS = 128;
 export const DEFAULT_MAX_BUFFERED_BYTES = 256 * 1024;
 export const DEFAULT_MAX_PREATTACH_BYTES = 64 * 1024;
@@ -209,7 +210,7 @@ export class RelayWebSocket {
     }
   }
 
-  _sendToTransport(data) {
+  _sendToTransport(data, preFramed = null) {
     if (!this._transport) return;
     const buffered = this._transport.getBufferedAmount();
     const payloadBytes = Buffer.isBuffer(data)
@@ -242,7 +243,7 @@ export class RelayWebSocket {
         return;
       }
     }
-    this._transport.send(data);
+    this._transport.send(data, preFramed);
     if (this._globalBudget && typeof this._globalBudget.noteSocket === "function") {
       this._globalBudget.noteSocket(this);
     }
@@ -261,7 +262,7 @@ export class RelayWebSocket {
     } catch {}
   }
 
-  send(data) {
+  send(data, preFramed = null) {
     if (this.readyState !== 1) {
       throw new Error("WebSocket is not open");
     }
@@ -276,7 +277,7 @@ export class RelayWebSocket {
       this._preAttachQueue.push(data);
       return;
     }
-    this._sendToTransport(data);
+    this._sendToTransport(data, preFramed);
   }
 
   close(code = 1000, reason = "") {
@@ -642,6 +643,19 @@ class TieredKvStorage {
     this._alarms.setAlarm(this._ns, this._id, Math.floor(ts));
   }
 
+  async putAndSetAlarm(entries, scheduledTime) {
+    this._ensureHydrated();
+    const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : Number(scheduledTime);
+    if (!Number.isFinite(ts)) throw new Error("Invalid alarm timestamp");
+    const keys = Object.keys(entries);
+    this._runInTx(() => {
+      for (let i = 0; i < keys.length; i++) {
+        this._putOne(keys[i], entries[keys[i]]);
+      }
+      this._alarms.setAlarm(this._ns, this._id, Math.floor(ts));
+    });
+  }
+
   async deleteAlarm() {
     this._alarms.deleteAlarm(this._ns, this._id);
   }
@@ -703,6 +717,20 @@ class SqlStorageAdapter {
       },
     };
   }
+
+  transaction(fn) {
+    this._db.exec("BEGIN IMMEDIATE");
+    try {
+      const res = fn();
+      this._db.exec("COMMIT");
+      return res;
+    } catch (err) {
+      try {
+        this._db.exec("ROLLBACK");
+      } catch {}
+      throw err;
+    }
+  }
 }
 
 // Persistent alarm scheduler backed by SQLite do_alarms table (T4):
@@ -744,6 +772,10 @@ class AlarmScheduler {
   }
 
   getAlarm(ns, objId) {
+    if (ns === "MATCHMAKER") {
+      const v = this._scheduledAt.get(this._key(ns, objId));
+      return v !== undefined ? v : null;
+    }
     const row = this._stmtGet.get(ns, objId);
     return row ? Number(row.alarm_ms) : null;
   }
@@ -755,7 +787,9 @@ class AlarmScheduler {
       return;
     }
     this._gen.set(k, (this._gen.get(k) || 0) + 1);
-    this._stmtSet.run(ns, objId, alarmMs);
+    if (ns !== "MATCHMAKER") {
+      this._stmtSet.run(ns, objId, alarmMs);
+    }
     this._scheduledAt.set(k, alarmMs);
     this._attempts.delete(k);
     this._scheduleTimer(ns, objId, alarmMs);
@@ -771,6 +805,7 @@ class AlarmScheduler {
     this._scheduledAt.delete(k);
     this._attempts.delete(k);
     this._gen.delete(k); // A4: prune _gen when alarm is deleted
+    if (ns === "MATCHMAKER") return;
     const existing = this._stmtGet.get(ns, objId);
     if (existing) {
       this._stmtDel.run(ns, objId);
@@ -794,7 +829,7 @@ class AlarmScheduler {
       // Compare-and-delete only if handler did not re-set alarm (even to the same millisecond).
       this._attempts.delete(k);
       if (!this._closed && (this._gen.get(k) || 0) === startGen) {
-        const info = this._stmtDelIfMatch.run(ns, objId, firedAt);
+        const info = ns === "MATCHMAKER" ? null : this._stmtDelIfMatch.run(ns, objId, firedAt);
         this._scheduledAt.delete(k);
         this._gen.delete(k); // A4: prune _gen once alarm row is cleared
         if (Number(info?.changes || 0) > 0 && this._markErasureDirty) {
@@ -884,6 +919,12 @@ class AlarmScheduler {
       const row = rows[i];
       if (Number(row.alarm_ms) <= now) {
         await this._executeAlarm(row.ns, row.obj_id);
+        fired++;
+      }
+    }
+    for (const [k, alarmMs] of [...this._scheduledAt.entries()]) {
+      if (k.startsWith("MATCHMAKER\0") && alarmMs <= now) {
+        await this._executeAlarm("MATCHMAKER", k.slice("MATCHMAKER\0".length));
         fired++;
       }
     }
@@ -986,6 +1027,25 @@ class DurableObjectHost {
         return await this.instance.fetch(req);
       } catch (err) {
         // A7 + R2-2: reset poisoned DO instance ONLY when no sockets AND no other queued/in-flight requests exist.
+        if (this.openSocketCount === 0 && this.gate.inFlight === 1 && this._onPoisoned) {
+          this._onPoisoned(this.objectId);
+        }
+        throw err;
+      }
+    });
+  }
+
+  async dispatchDirect(methodName, ...args) {
+    this.touch();
+    return await this.gate.run(this, async () => {
+      this.touch();
+      const fn = this.instance?.[methodName];
+      if (typeof fn !== "function") {
+        throw new Error(`direct_method_missing:${methodName}`);
+      }
+      try {
+        return await fn.apply(this.instance, args);
+      } catch (err) {
         if (this.openSocketCount === 0 && this.gate.inFlight === 1 && this._onPoisoned) {
           this._onPoisoned(this.objectId);
         }
@@ -1255,6 +1315,15 @@ class LocalDurableObjectNamespace {
           return await caller.gate.runWithoutLock(callerEv, () => target.dispatchFetch(req));
         }
         return await target.dispatchFetch(req);
+      },
+      async [DIRECT_DO_CALL](methodName, ...args) {
+        const target = ns._getOrCreateHost(objectId);
+        const callerEv = activeDoContext.getStore();
+        const caller = callerEv?.host;
+        if (caller && caller !== target) {
+          return await caller.gate.runWithoutLock(callerEv, () => target.dispatchDirect(methodName, ...args));
+        }
+        return await target.dispatchDirect(methodName, ...args);
       },
     };
   }

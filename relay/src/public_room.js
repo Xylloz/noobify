@@ -92,6 +92,38 @@ export const ALLOWED_ART_HOSTS = new Set([
 const DEFAULT_ORIGINS = new Set(["https://noobify.xyz", "https://www.noobify.xyz"]);
 const VALID_ROLES = new Set(["host", "cohost", "listener", "stranger"]);
 const ENCODER = new TextEncoder();
+const DIRECT_DO_CALL = Symbol.for("noobify.directDoCall");
+
+// Build one shared RFC 6455 unmasked server->client FIN+text frame Buffer per broadcast
+// so broadcasting to N sockets avoids re-framing N times.
+function buildWsTextFrame(payloadBuf) {
+  const len = payloadBuf.length;
+  let headerLen;
+  if (len < 126) headerLen = 2;
+  else if (len < 65536) headerLen = 4;
+  else headerLen = 10;
+  const frame = Buffer.allocUnsafe(headerLen + len);
+  frame[0] = 0x81; // FIN | text opcode
+  if (len < 126) {
+    frame[1] = len;
+  } else if (len < 65536) {
+    frame[1] = 126;
+    frame[2] = (len >> 8) & 0xff;
+    frame[3] = len & 0xff;
+  } else {
+    frame[1] = 127;
+    frame[2] = 0;
+    frame[3] = 0;
+    frame[4] = 0;
+    frame[5] = 0;
+    frame[6] = (len >>> 24) & 0xff;
+    frame[7] = (len >>> 16) & 0xff;
+    frame[8] = (len >>> 8) & 0xff;
+    frame[9] = len & 0xff;
+  }
+  payloadBuf.copy(frame, headerLen);
+  return frame;
+}
 
 export function isAllowedOrigin(request, env) {
   const origin = request.headers.get("Origin");
@@ -359,10 +391,8 @@ export class PublicRoom {
     if (!this.door && door && DOOR_ID.test(door)) this.door = door;
   }
 
-  async saveMeta() {
-    // Advisory fix: never rewrite storage rows after room closed!
-    if (this.ended && this.tier !== "radio") return;
-    await this.state.storage.put("meta", {
+  _metaRecord() {
+    return {
       door: this.door,
       tier: this.tier,
       cap: this.cap,
@@ -380,7 +410,13 @@ export class PublicRoom {
       emptyDeadline: this.emptyDeadline,
       emptySince: this.emptySince,
       hideSynced: this.hideSynced,
-    });
+    };
+  }
+
+  async saveMeta() {
+    // Advisory fix: never rewrite storage rows after room closed!
+    if (this.ended && this.tier !== "radio") return;
+    await this.state.storage.put("meta", this._metaRecord());
   }
 
   async persistNow() {
@@ -541,6 +577,7 @@ export class PublicRoom {
     if (set.size === 0) return;
     const wire = JSON.stringify(payload);
     let wireBuf = null;
+    let preFramed = null;
     for (const ws of set) {
       if (ws === except) continue;
       if (ws.readyState !== 1) {
@@ -549,8 +586,11 @@ export class PublicRoom {
       }
       try {
         if (ws._acceptsUtf8Buffer === true && typeof Buffer !== "undefined") {
-          if (wireBuf === null) wireBuf = Buffer.from(wire, "utf8");
-          ws.send(wireBuf);
+          if (wireBuf === null) {
+            wireBuf = Buffer.from(wire, "utf8");
+            preFramed = buildWsTextFrame(wireBuf);
+          }
+          ws.send(wireBuf, preFramed);
         } else {
           ws.send(wire);
         }
@@ -573,16 +613,63 @@ export class PublicRoom {
 
   async registerActiveInDirectory(active, now = Date.now()) {
     if (!this.door || !this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) return;
-    const raw = JSON.stringify({ door: this.door, active });
     try {
-      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "active-room", this.door, raw, now);
       const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      if (typeof stub[DIRECT_DO_CALL] === "function") {
+        await stub[DIRECT_DO_CALL]("directRegisterActiveRoom", this.door, active, now);
+        return;
+      }
+      const raw = JSON.stringify({ door: this.door, active });
+      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "active-room", this.door, raw, now);
       await stub.fetch(new Request("https://directory/internal/active-room", {
         method: "POST",
         headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
         body: raw,
       }));
     } catch {}
+  }
+
+  // Direct in-process duet init (reachable ONLY via Symbol.for("noobify.directDoCall") on Node):
+  // keeps every name/door check intact, batches meta + mod:state + memory tickets in one put().
+  async directInitDuetPair({ door, nameA, nameB, now = Date.now(), skipDirectoryRegister = false }) {
+    await this.ensureLoaded(door || "");
+    const checkA = this.moderation.filterName(safeString(nameA, "Stranger"));
+    const checkB = this.moderation.filterName(safeString(nameB, "Stranger"));
+    if (!checkA.ok || !checkB.ok) {
+      return { ok: false, status: 400, error: "blocked_name" };
+    }
+    if (door && DOOR_ID.test(door)) this.door = door;
+    this.configureTier("duet", 2);
+    this.listed = false;
+    this.created = true;
+    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;
+    const exp = now + TICKET_TTL_MS;
+    const tA = randomToken(32);
+    const tB = randomToken(32);
+    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);
+    const putBatch = {
+      meta: this._metaRecord(),
+      "mod:state": this.moderation.exportState(),
+      ["tk:" + hA]: { room: this.door, role: "stranger", name: checkA.text, memberId: randomToken(12), exp, createdAt: now },
+      ["tk:" + hB]: { room: this.door, role: "stranger", name: checkB.text, memberId: randomToken(12), exp, createdAt: now },
+    };
+    const alarmAt = Math.max(now + 1000, exp + 1);
+    if (typeof this.state.storage.putAndSetAlarm === "function") {
+      await this.state.storage.putAndSetAlarm(putBatch, alarmAt);
+    } else {
+      await this.state.storage.put(putBatch);
+      await safeSetAlarm(this.state.storage, exp + 1, now, 1000);
+    }
+    if (!skipDirectoryRegister) {
+      await this.registerActiveInDirectory(true, now);
+    }
+    return {
+      ok: true,
+      door: this.door,
+      a_ticket: tA,
+      b_ticket: tB,
+      expires_at: exp,
+    };
   }
 
   _nextHeartbeatIntervalMs() {

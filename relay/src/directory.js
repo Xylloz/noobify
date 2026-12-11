@@ -54,6 +54,29 @@ export function invalidateRoomsCache(dirBinding) {
   state.entries.clear();
 }
 
+const DEFAULT_ROOMS_CACHE_KEY = `?sort=momentum&limit=20&offset=0`;
+
+export function getCachedRoomsBuffer(dirBinding, parsedUrl, nowMs = Date.now()) {
+  const memCache = getRoomsCacheState(dirBinding);
+  if (!memCache || memCache.entries.size === 0) return null;
+  const cacheStr = !parsedUrl || !parsedUrl.search
+    ? DEFAULT_ROOMS_CACHE_KEY
+    : (normalizeRoomsCacheUrl(parsedUrl).url.search || "?");
+  const hit = memCache.entries.get(cacheStr);
+  if (!hit) return null;
+  if (nowMs >= hit.expiresAt) {
+    memCache.entries.delete(cacheStr);
+    return null;
+  }
+  if (!hit.buf) return null;
+  return {
+    buf: hit.buf,
+    headers: hit.headers,
+    originHeaders: hit.originHeaders,
+    cacheControl: `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+  };
+}
+
 // C-07: in-process shared chat-kill state keyed by env.DIRECTORY binding.
 // Updated on every Directory /internal/chat-status and /internal/chat-kill so rooms on
 // Node avoid per-message Directory RPCs while still refusing chat immediately on kill,
@@ -868,6 +891,132 @@ export class Directory {
     invalidateRoomsCache(this.env?.DIRECTORY);
     await this.scheduleAlarm(now);
   }
+
+  // Direct in-process methods (reachable ONLY via Symbol.for("noobify.directDoCall") on Node
+  // DO stubs, never from external HTTP/WS): keep every validation and pruning check intact
+  // while avoiding internal HTTP Request/Response/JSON/HMAC round-trips on the hot path.
+  async directGetLiveSalts(now = Date.now()) {
+    this.ensureSchema();
+    this.pruneStale(now);
+    const live = this.getLiveBlockSalts(now);
+    if (this._nextAlarmAt === null || this._nextAlarmAt <= now) {
+      await this.scheduleAlarm(now);
+    }
+    return live;
+  }
+
+  directCheckBlockedPairs(pairKeys, now = Date.now()) {
+    this.ensureSchema();
+    const keys = Array.isArray(pairKeys)
+      ? pairKeys.filter((k) => typeof k === "string" && k.length > 0 && k.length <= 140)
+      : [];
+    const blocked = [];
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const row = this.sql.exec("SELECT 1 AS hit FROM match_blocks WHERE pair_key = ? AND expires_at > ?", k, now).toArray()[0];
+      if (row) blocked.push(k);
+    }
+    return blocked;
+  }
+
+  directRegisterActiveRoom(door, active, now = Date.now()) {
+    this.ensureSchema();
+    const d = safeString(door);
+    if (!DOOR_ID.test(d)) return { ok: false, status: 400, error: "bad_door" };
+    if (active === false) {
+      this.sql.exec("DELETE FROM active_rooms WHERE door = ?", d);
+    } else {
+      this.sql.exec(
+        `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+         ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+        d,
+        now,
+      );
+    }
+    return { ok: true };
+  }
+
+  async directStoreMatchReceipts(items, now = Date.now(), activeDoor = null) {
+    this.ensureSchema();
+    const ttl = getBlockTtlMs(this.env);
+    if (ttl <= 0) {
+      if (activeDoor && DOOR_ID.test(activeDoor)) {
+        this.sql.exec(
+          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+          activeDoor,
+          now,
+        );
+      }
+      return { ok: true, session_only: true, receipt_ids: items.map(() => randomToken(32)) };
+    }
+    this.pruneStale(now);
+    if (!Array.isArray(items) || items.length === 0) {
+      return { ok: false, status: 400, error: "invalid_receipt" };
+    }
+    const exp = now + Math.min(ttl, MATCH_RECEIPT_TTL_MS);
+    const checkedSalts = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (
+        !it ||
+        typeof it.my_hash !== "string" ||
+        typeof it.peer_hash !== "string" ||
+        typeof it.peer_match_id !== "string" ||
+        !Number.isInteger(it.salt_id)
+      ) {
+        return { ok: false, status: 400, error: "invalid_receipt" };
+      }
+      if (!checkedSalts.has(it.salt_id)) {
+        const saltRow = this.sql.exec("SELECT salt_id FROM match_block_salts WHERE salt_id = ?", it.salt_id).toArray()[0];
+        if (!saltRow) {
+          return { ok: false, status: 409, error: "salt_expired" };
+        }
+        checkedSalts.add(it.salt_id);
+      }
+    }
+    const receiptIds = [];
+    const writeAll = () => {
+      if (activeDoor && DOOR_ID.test(activeDoor)) {
+        this.sql.exec(
+          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+          activeDoor,
+          now,
+        );
+      }
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        const receiptId = randomToken(32);
+        receiptIds.push(receiptId);
+        this.sql.exec(
+          "INSERT INTO match_receipts (receipt_id, my_hash, peer_hash, peer_match_id, salt_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+          receiptId,
+          it.my_hash,
+          it.peer_hash,
+          it.peer_match_id,
+          it.salt_id,
+          exp,
+        );
+      }
+      for (const sid of checkedSalts) {
+        this.sql.exec(
+          "UPDATE match_block_salts SET idle_at = MAX(idle_at, ?) WHERE salt_id = ?",
+          exp + SALT_IDLE_GRACE_MS,
+          sid,
+        );
+      }
+    };
+    if (typeof this.sql.transaction === "function") {
+      this.sql.transaction(writeAll);
+    } else {
+      writeAll();
+    }
+    if (this._nextAlarmAt === null || this._nextAlarmAt <= now || exp + 1 < this._nextAlarmAt) {
+      await this.scheduleAlarm(now);
+    }
+    return { ok: true, receipt_ids: receiptIds, expires_at: exp };
+  }
 }
 
 function checkOwnerBearer(request, env) {
@@ -1090,7 +1239,22 @@ export async function routeDirectory(request, env, ctx, url) {
           const oldest = memCache.entries.keys().next().value;
           if (oldest !== undefined) memCache.entries.delete(oldest);
         }
-        memCache.entries.set(cacheStr, { body, expiresAt: Date.now() + DIRECTORY_CACHE_TTL_MS });
+        const buf = typeof Buffer !== "undefined" ? Buffer.from(body, "utf8") : null;
+        const headers = buf
+          ? {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": `public, max-age=${DIRECTORY_CACHE_TTL_S}, s-maxage=${DIRECTORY_CACHE_TTL_S}`,
+              "x-content-type-options": "nosniff",
+              "content-length": String(buf.length),
+            }
+          : null;
+        memCache.entries.set(cacheStr, {
+          body,
+          buf,
+          headers,
+          originHeaders: new Map(),
+          expiresAt: Date.now() + DIRECTORY_CACHE_TTL_MS,
+        });
       }
       if (cache) {
         const cacheRes = new Response(body, {
