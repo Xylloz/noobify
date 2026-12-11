@@ -21,7 +21,7 @@
 
 import { RoomModeration, sanitizePlainText, containsBlockedWord, containsSlur, takeBucketToken } from "./moderation.js";
 import { RoomPseudonym } from "./pseudonym.js";
-import { DIRECTORY_NAME, KNOWN_TAGS } from "./directory.js";
+import { DIRECTORY_NAME, KNOWN_TAGS, getSharedChatState } from "./directory.js";
 import {
   MIN_SECRET_LEN,
   randomToken,
@@ -300,9 +300,11 @@ export class PublicRoom {
     this.reactFlushDue = null;
     this.chatKilled = false;
     this.chatKilledAt = 0;
+    this._chatStatusSynced = false;
     this.chatHistory = [];
     this.authingSockets = new WeakSet();
     this.frameStrikes = new Map();
+    this._authedSet = null;
     this.moderation = new RoomModeration({ trackValidator: validateTrack });
     this.pseudonym = new RoomPseudonym({ relayOrigin: this.env?.RELAY_ORIGIN });
     this.ended = false;
@@ -378,10 +380,6 @@ export class PublicRoom {
       emptyDeadline: this.emptyDeadline,
       emptySince: this.emptySince,
       hideSynced: this.hideSynced,
-      lastActiveRefreshAt: this.lastActiveRefreshAt,
-      lastHeartbeatAt: this.lastHeartbeatAt,
-      lastHeartbeatAttemptAt: this.lastHeartbeatAttemptAt,
-      heartbeatFailures: this.heartbeatFailures,
     });
   }
 
@@ -407,13 +405,39 @@ export class PublicRoom {
     ws.serializeAttachment({ ...fresh, ...patch });
   }
 
-  // Strictly fail-closed chat check; also recovers automatically if room missed an un-kill
-  // fan-out (when Directory shows chat_killed === false with updated_at > local chatKilledAt).
+  // Strictly fail-closed chat check; uses pushed/shared in-process state on Node to avoid
+  // per-message Directory RPCs, while still stopping chat immediately everywhere (including
+  // rooms loaded later or whose push failed) and recovering on restore.
   async isChatEnabled(now = Date.now()) {
     if (this.env?.PUBLIC_CHAT_ENABLED !== "1") return false;
     if (!this.env?.DIRECTORY) return false;
     const secret = this.env.DIRECTORY_SECRET || "";
     if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) return false;
+
+    const shared = getSharedChatState(this.env.DIRECTORY);
+    if (shared) {
+      if (shared.killed) {
+        if (!this.chatKilled) {
+          this.chatKilled = true;
+          this.chatKilledAt = shared.updatedAt || now;
+        }
+        this._chatStatusSynced = true;
+        return false;
+      }
+      if (this._chatStatusSynced) {
+        if (this.chatKilled) {
+          if (shared.updatedAt > this.chatKilledAt) {
+            this.chatKilled = false;
+            this.chatKilledAt = 0;
+            await this.saveMeta();
+          } else {
+            return false;
+          }
+        }
+        return true;
+      }
+    }
+
     try {
       const sig = await signInternalAuth(secret, "chat-status", "global", "", now);
       const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
@@ -423,7 +447,10 @@ export class PublicRoom {
       }));
       if (!res.ok) return false;
       const data = await res.json();
-      if (data.missing === true || data.chat_killed !== false) return false;
+      if (data.missing === true || data.chat_killed !== false) {
+        this._chatStatusSynced = true;
+        return false;
+      }
       if (this.chatKilled) {
         // Recover if relay-wide restore happened strictly after our local kill!
         if (typeof data.updated_at === "number" && data.updated_at > this.chatKilledAt) {
@@ -434,6 +461,7 @@ export class PublicRoom {
           return false;
         }
       }
+      this._chatStatusSynced = true;
       return true;
     } catch {
       return false;
@@ -443,6 +471,7 @@ export class PublicRoom {
   async setChatKilled(killed, now = Date.now()) {
     this.chatKilled = !!killed;
     this.chatKilledAt = this.chatKilled ? now : 0;
+    this._chatStatusSynced = true;
     await this.saveMeta();
     if (this.chatKilled) {
       this.chatHistory.length = 0;
@@ -463,6 +492,20 @@ export class PublicRoom {
     }
   }
 
+  _ensureAuthedSet() {
+    if (this._authedSet === null) {
+      this._authedSet = new Set();
+      for (const ws of this.state.getWebSockets("conn")) {
+        if (ws.readyState !== 1) continue;
+        const a = ws.deserializeAttachment() || {};
+        if (a.authed === true && !a.closed) {
+          this._authedSet.add(ws);
+        }
+      }
+    }
+    return this._authedSet;
+  }
+
   allSockets() {
     return this.state
       .getWebSockets("conn")
@@ -470,11 +513,29 @@ export class PublicRoom {
   }
 
   authedSockets() {
-    return this.allSockets().filter((ws) => (ws.deserializeAttachment() || {}).authed === true);
+    const set = this._ensureAuthedSet();
+    const conns = this.state.getWebSockets("conn");
+    if (conns.length > set.size) {
+      for (const ws of conns) {
+        if (ws.readyState !== 1 || set.has(ws)) continue;
+        const a = ws.deserializeAttachment() || {};
+        if (a.authed === true && !a.closed) set.add(ws);
+      }
+    }
+    const out = [];
+    for (const ws of set) {
+      if (ws.readyState !== 1) {
+        set.delete(ws);
+        continue;
+      }
+      out.push(ws);
+    }
+    return out;
   }
 
   unauthSockets() {
-    return this.allSockets().filter((ws) => (ws.deserializeAttachment() || {}).authed !== true);
+    const set = this._ensureAuthedSet();
+    return this.allSockets().filter((ws) => !set.has(ws));
   }
 
   rosterList() {
@@ -493,11 +554,23 @@ export class PublicRoom {
   }
 
   broadcastAuthed(payload, except = null) {
+    const set = this._ensureAuthedSet();
+    if (set.size === 0) return;
     const wire = JSON.stringify(payload);
-    for (const ws of this.authedSockets()) {
+    let wireBuf = null;
+    for (const ws of set) {
       if (ws === except) continue;
+      if (ws.readyState !== 1) {
+        set.delete(ws);
+        continue;
+      }
       try {
-        ws.send(wire);
+        if (ws._acceptsUtf8Buffer === true && typeof Buffer !== "undefined") {
+          if (wireBuf === null) wireBuf = Buffer.from(wire, "utf8");
+          ws.send(wireBuf);
+        } else {
+          ws.send(wire);
+        }
       } catch {}
     }
   }
@@ -544,7 +617,6 @@ export class PublicRoom {
 
     if (!this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) {
       this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
-      await this.saveMeta();
       return;
     }
     const listeners = this.authedSockets().length;
@@ -577,7 +649,6 @@ export class PublicRoom {
     } catch {
       this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
     }
-    await this.saveMeta();
   }
 
   async hideForReviewInDirectory() {
@@ -624,7 +695,6 @@ export class PublicRoom {
         this.now = nextNow;
         this.moderation.bindTrack(this.currentTrackKey());
         await this.persistNow();
-        await this.persistModState();
         this.broadcastAuthed({ skip: { reason, next: null }, now: this.now, queue: [] });
         await this.scheduleAlarm();
         return;
@@ -1149,6 +1219,7 @@ export class PublicRoom {
       }
       const sameTrack = this.now?.track?.name === checked.now.track?.name && this.now?.by;
       const ownerId = sameTrack ? this.now.by : seen.id;
+      const prevHostPaused = this.hostPaused;
       if (seen.role === "host" || seen.role === "cohost") {
         this.hostPaused = !checked.now.playing;
       }
@@ -1161,9 +1232,10 @@ export class PublicRoom {
       };
       this.now = nextNow;
       this.moderation.bindTrack(this.currentTrackKey());
-      await this.saveMeta();
+      if (this.hostPaused !== prevHostPaused) {
+        await this.saveMeta();
+      }
       await this.persistNow();
-      await this.persistModState();
       this.broadcastAuthed({ now: this.now });
       await this.heartbeatDirectory(now);
       await this.scheduleAlarm();
@@ -1275,6 +1347,7 @@ export class PublicRoom {
       rlChat: null,
       rlReact: null,
     });
+    this._ensureAuthedSet().add(ws);
 
     if (this.emptyDeadline !== null || this.emptySince !== null) {
       this.emptyDeadline = null;
@@ -1402,6 +1475,7 @@ export class PublicRoom {
   async webSocketClose(ws) {
     await this.ensureLoaded();
     this.frameStrikes.delete(ws);
+    if (this._authedSet) this._authedSet.delete(ws);
     const seen = ws.deserializeAttachment() || {};
     if (seen.closed) return;
     ws.serializeAttachment({ closed: true });
@@ -1466,8 +1540,15 @@ export class PublicRoom {
     }
     const occupied = this.authedSockets().length > 0;
     if (occupied && !this.ended) {
-      const nextHb = (this.lastHeartbeatAttemptAt || now) + this._nextHeartbeatIntervalMs();
-      due.push(Math.max(now + 1000, nextHb));
+      if (this.listed) {
+        if (!this.lastHeartbeatAttemptAt) this.lastHeartbeatAttemptAt = now;
+        const nextHb = this.lastHeartbeatAttemptAt + this._nextHeartbeatIntervalMs();
+        due.push(Math.max(now + 1000, nextHb));
+      } else {
+        if (!this.lastActiveRefreshAt) this.lastActiveRefreshAt = now;
+        const nextRefresh = this.lastActiveRefreshAt + ACTIVE_REFRESH_INTERVAL_MS;
+        due.push(Math.max(now + 1000, nextRefresh));
+      }
     }
     if (this.emptyDeadline !== null && !occupied && !this.ended) {
       due.push(Math.max(now + 1000, this.emptyDeadline));
@@ -1499,7 +1580,6 @@ export class PublicRoom {
       // R5-FU2: refresh active_rooms hourly even for quiet unlisted rooms & duets so chat-kill fan-out never misses them!
       if (!this.listed && now - this.lastActiveRefreshAt >= ACTIVE_REFRESH_INTERVAL_MS) {
         this.lastActiveRefreshAt = now;
-        await this.saveMeta();
         await this.registerActiveInDirectory(true, now);
       }
       await this.heartbeatDirectory(now);
@@ -1526,6 +1606,8 @@ export class PublicRoom {
     this.emptyDeadline = null;
     this.chatHistory.length = 0;
     this.pendingReacts = Object.create(null);
+    this.frameStrikes.clear();
+    if (this._authedSet) this._authedSet.clear();
     if (this.reactFlushTimer) {
       clearTimeout(this.reactFlushTimer);
       this.reactFlushTimer = null;

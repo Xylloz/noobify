@@ -31,8 +31,20 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 // room metadata / empty-room deadline, stats tallies) persists to SQLite on change.
 export function isMemoryOnlyKey(key) {
   if (key === "now" || key === "rosterSeq" || key === "drops") return true;
-  if (key.startsWith("tk:") || key.startsWith("pc:")) return true;
+  if (key.startsWith("tk:") || key.startsWith("ps:")) return true;
   return false;
+}
+
+function freezeDeep(v) {
+  if (v === null || typeof v !== "object" || Object.isFrozen(v)) return v;
+  Object.freeze(v);
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) freezeDeep(v[i]);
+  } else {
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) freezeDeep(v[keys[i]]);
+  }
+  return v;
 }
 
 // Fast deep clone for plain JSON-compatible attachment/storage values (no JSON.parse).
@@ -168,6 +180,7 @@ export class RelayWebSocket {
     this._closedByServer = false;
     this._onSlowClose = null;
     this._tags = [];
+    this._acceptsUtf8Buffer = true;
   }
 
   _attachTransport(transport, { maxBufferedBytes, globalBudget, onSlowClose } = {}) {
@@ -199,7 +212,11 @@ export class RelayWebSocket {
   _sendToTransport(data) {
     if (!this._transport) return;
     const buffered = this._transport.getBufferedAmount();
-    const payloadBytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : (data?.byteLength || 0);
+    const payloadBytes = Buffer.isBuffer(data)
+      ? data.byteLength
+      : typeof data === "string"
+        ? Buffer.byteLength(data, "utf8")
+        : (data?.byteLength || 0);
     if (buffered + payloadBytes > this._maxBufferedBytes) {
       // Per-socket slow reader backpressure protection.
       this._closeAsSlowReader();
@@ -288,7 +305,9 @@ export class RelayWebSocket {
       this._attachmentJson = json;
       this._attachmentObj = null;
     } else {
-      this._attachmentObj = cloneValue(value);
+      // C-06: clone + deep-freeze once on write so deserializeAttachment() is zero-copy
+      // and callers cannot mutate stored attachment state by accident.
+      this._attachmentObj = freezeDeep(cloneValue(value));
       this._attachmentJson = null;
     }
   }
@@ -297,7 +316,7 @@ export class RelayWebSocket {
     if (this._useJsonAttachments) {
       return this._attachmentJson === null ? null : JSON.parse(this._attachmentJson);
     }
-    return this._attachmentObj === null ? null : cloneValue(this._attachmentObj);
+    return this._attachmentObj;
   }
 }
 
@@ -430,7 +449,7 @@ export class DurableObjectId {
 // SQLite transaction across awaits. Every persisted key (meta, mod:salt, ban:*, mute:*,
 // x:*, key, owner) is independently valid if a crash occurs between separate puts.
 class TieredKvStorage {
-  constructor({ db, dbPath, namespace, objectId, alarmScheduler, onWrite, markErasureDirty }) {
+  constructor({ db, dbPath, namespace, objectId, alarmScheduler, onWrite, markErasureDirty, stmts = null }) {
     this._db = db;
     this._dbPath = dbPath;
     this._ns = namespace;
@@ -443,10 +462,11 @@ class TieredKvStorage {
     this._persistedJson = new Map(); // key -> last JSON written to SQLite (for write-on-change)
     this._hydrated = false;
 
-    this._stmtLoadAll = db.prepare("SELECT k, v FROM do_kv WHERE ns = ? AND obj_id = ?");
-    this._stmtPut = db.prepare("INSERT OR REPLACE INTO do_kv (ns, obj_id, k, v) VALUES (?, ?, ?, ?)");
-    this._stmtDelOne = db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ? AND k = ?");
-    this._stmtDelAll = db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ?");
+    // C-04: share 4 prepared do_kv statements across all DOs on kvDb instead of 4 per room.
+    this._stmtLoadAll = stmts?.loadAll || db.prepare("SELECT k, v FROM do_kv WHERE ns = ? AND obj_id = ?");
+    this._stmtPut = stmts?.put || db.prepare("INSERT OR REPLACE INTO do_kv (ns, obj_id, k, v) VALUES (?, ?, ?, ?)");
+    this._stmtDelOne = stmts?.delOne || db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ? AND k = ?");
+    this._stmtDelAll = stmts?.delAll || db.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ?");
   }
 
   _runInTx(fn) {
@@ -666,8 +686,9 @@ class SqlStorageAdapter {
     }
     const info = stmt.run(...bindings);
     const changes = Number(info?.changes ?? 0);
-    // Mark directory WAL dirty for batched truncation whenever rows are deleted or overwritten.
-    if (changes > 0 && this._markErasureDirty && (upper.startsWith("DELETE") || upper.startsWith("UPDATE") || upper.startsWith("REPLACE") || upper.startsWith("INSERT"))) {
+    // C-09: mark directory WAL dirty for TRUNCATE on actual DELETEs (and salt rotations);
+    // routine INSERT/UPDATE writes are handled by non-blocking PASSIVE checkpoints.
+    if (changes > 0 && this._markErasureDirty && (upper.startsWith("DELETE") || query.includes("match_block_salts"))) {
       this._markErasureDirty("dir");
     }
     if (this._onWrite) this._onWrite("sql_write", query.slice(0, 48), changes);
@@ -698,6 +719,7 @@ class AlarmScheduler {
     this._onError = onError;
     this._markErasureDirty = markErasureDirty;
     this._timers = new Map(); // "ns\0id" -> Timeout
+    this._scheduledAt = new Map(); // "ns\0id" -> last persisted alarmMs (C-01 write-on-change)
     this._attempts = new Map(); // "ns\0id" -> consecutive failure count
     this._gen = new Map(); // "ns\0id" -> monotonic generation counter (B1: preserves same-ms re-arm)
     this._running = new Set(); // "ns\0id" currently executing
@@ -727,8 +749,13 @@ class AlarmScheduler {
 
   setAlarm(ns, objId, alarmMs) {
     const k = this._key(ns, objId);
+    // C-01: write-on-change — skip SQLite write and timer churn when alarm time is unchanged.
+    if (this._scheduledAt.get(k) === alarmMs && (this._timers.has(k) || this._running.has(k))) {
+      return;
+    }
     this._gen.set(k, (this._gen.get(k) || 0) + 1);
     this._stmtSet.run(ns, objId, alarmMs);
+    this._scheduledAt.set(k, alarmMs);
     this._attempts.delete(k);
     this._scheduleTimer(ns, objId, alarmMs);
   }
@@ -740,6 +767,7 @@ class AlarmScheduler {
       clearTimeout(prev);
       this._timers.delete(k);
     }
+    this._scheduledAt.delete(k);
     this._attempts.delete(k);
     this._gen.delete(k); // A4: prune _gen when alarm is deleted
     const existing = this._stmtGet.get(ns, objId);
@@ -766,6 +794,7 @@ class AlarmScheduler {
       this._attempts.delete(k);
       if (!this._closed && (this._gen.get(k) || 0) === startGen) {
         const info = this._stmtDelIfMatch.run(ns, objId, firedAt);
+        this._scheduledAt.delete(k);
         this._gen.delete(k); // A4: prune _gen once alarm row is cleared
         if (Number(info?.changes || 0) > 0 && this._markErasureDirty) {
           this._markErasureDirty("kv");
@@ -879,6 +908,8 @@ class DurableObjectHost {
     maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
     maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
     onPoisoned = null,
+    onMaybeUnload = null,
+    hasPendingAlarm = null,
   }) {
     this.namespace = namespace;
     this.objectId = objectId;
@@ -889,6 +920,8 @@ class DurableObjectHost {
     this.lastActivityAt = Date.now();
     this.storage = storage;
     this._onPoisoned = onPoisoned;
+    this._onMaybeUnload = onMaybeUnload;
+    this._hasPendingAlarm = hasPendingAlarm;
 
     const host = this;
     this.state = {
@@ -1027,10 +1060,16 @@ class DurableObjectHost {
     });
   }
 
+  canUnloadEnded() {
+    if (!this.instance || this.instance.ended !== true || this.instance.tier === "radio") return false;
+    if (this.openSocketCount > 0) return false;
+    if (this.gate.inFlight > 0 || this.gate.locked || this.gate.queue.length > 0) return false;
+    if (this._hasPendingAlarm && this._hasPendingAlarm()) return false;
+    return true;
+  }
+
   async dispatchAlarm() {
-    this.touch();
-    return await this.gate.run(this, async () => {
-      this.touch();
+    const res = await this.gate.run(this, async () => {
       try {
         if (typeof this.instance.alarm === "function") {
           await this.instance.alarm();
@@ -1040,8 +1079,14 @@ class DurableObjectHost {
           this._onPoisoned(this.objectId);
         }
         throw err;
+      } finally {
+        if (!this.instance?.ended) this.touch();
       }
     });
+    if (this._onMaybeUnload && this.canUnloadEnded()) {
+      this._onMaybeUnload(this.objectId);
+    }
+    return res;
   }
 }
 
@@ -1055,6 +1100,7 @@ class LocalDurableObjectNamespace {
     bypassGate = false,
     maxObjectQueue = DEFAULT_MAX_OBJECT_QUEUE,
     maxSocketQueue = DEFAULT_MAX_SOCKET_QUEUE,
+    alarmScheduler = null,
   }) {
     this.name = name;
     this._Cls = Cls;
@@ -1063,6 +1109,7 @@ class LocalDurableObjectNamespace {
     this._bypassGate = bypassGate;
     this._maxObjectQueue = maxObjectQueue;
     this._maxSocketQueue = maxSocketQueue;
+    this._alarmScheduler = alarmScheduler;
     this._hosts = new Map(); // objectId -> DurableObjectHost
   }
 
@@ -1096,6 +1143,12 @@ class LocalDurableObjectNamespace {
         onPoisoned: (id) => {
           if (this._hosts.get(id) === host) this._hosts.delete(id);
         },
+        onMaybeUnload: (id) => {
+          if (this._hosts.get(id) === host && host.canUnloadEnded()) {
+            this._hosts.delete(id);
+          }
+        },
+        hasPendingAlarm: () => (this._alarmScheduler ? this._alarmScheduler.getAlarm(this.name, objectId) !== null : false),
       });
       this._hosts.set(objectId, host);
     }
@@ -1124,8 +1177,8 @@ class LocalDurableObjectNamespace {
     let unloaded = 0;
     for (const [id, host] of this._hosts) {
       if (host.openSocketCount > 0) continue;
-      if (host.gate.inFlight > 0 || host.gate.locked || host.gate.pendingCount > 0) continue;
-      if (now - host.lastActivityAt >= idleTtlMs) {
+      if (host.gate.inFlight > 0 || host.gate.locked || host.gate.queue.length > 0) continue;
+      if (host.canUnloadEnded() || now - host.lastActivityAt >= idleTtlMs) {
         this._hosts.delete(id);
         unloaded++;
       }
@@ -1423,16 +1476,32 @@ export async function createNodeRuntime({
     enforceOwnerOnlyPerms(dbPath);
     return true;
   };
+  const tryPassiveCheckpoint = (db) => {
+    try {
+      db.exec("PRAGMA busy_timeout = 0;");
+      db.prepare("PRAGMA wal_checkpoint(PASSIVE)").get();
+    } catch {
+      // Non-blocking best-effort checkpoint.
+    } finally {
+      try {
+        db.exec("PRAGMA busy_timeout = 5000;");
+      } catch {}
+    }
+  };
   const flushErasureNow = () => {
     if (kvDirtyForTruncate) {
       if (tryTruncateWal(kvDb, kvDbPath, "kv")) {
         kvDirtyForTruncate = false;
       }
+    } else {
+      tryPassiveCheckpoint(kvDb);
     }
     if (dirDirtyForTruncate) {
       if (tryTruncateWal(dirDb, dirDbPath, "dir")) {
         dirDirtyForTruncate = false;
       }
+    } else {
+      tryPassiveCheckpoint(dirDb);
     }
   };
   let erasureTimer = null;
@@ -1496,6 +1565,14 @@ export async function createNodeRuntime({
   }, 30_000);
   if (typeof limiterSweepTimer.unref === "function") limiterSweepTimer.unref();
 
+  // C-04: compile the 4 do_kv statements ONCE on kvDb and share across all DO instances.
+  const sharedKvStmts = {
+    loadAll: kvDb.prepare("SELECT k, v FROM do_kv WHERE ns = ? AND obj_id = ?"),
+    put: kvDb.prepare("INSERT OR REPLACE INTO do_kv (ns, obj_id, k, v) VALUES (?, ?, ?, ?)"),
+    delOne: kvDb.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ? AND k = ?"),
+    delAll: kvDb.prepare("DELETE FROM do_kv WHERE ns = ? AND obj_id = ?"),
+  };
+
   const createKvStorage = (ns, objId) =>
     new TieredKvStorage({
       db: kvDb,
@@ -1505,6 +1582,7 @@ export async function createNodeRuntime({
       alarmScheduler: alarms,
       onWrite: onStorageWrite,
       markErasureDirty,
+      stmts: sharedKvStmts,
     });
 
   const createDirectoryStorage = (ns, objId) => {
@@ -1537,6 +1615,7 @@ export async function createNodeRuntime({
     bypassGate: _disableOrderingGateForTest,
     maxObjectQueue,
     maxSocketQueue,
+    alarmScheduler: alarms,
   });
   namespaces.DIRECTORY = new LocalDurableObjectNamespace({
     name: "DIRECTORY",

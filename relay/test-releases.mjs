@@ -50,7 +50,7 @@ const how = { setupFrom, newer, order };
   check(asked.length === 1 && asked[0] === `${BASE}/releases.json`, "asking only noobify's downloads for releases.json (never GitHub)");
   const by = MANIFEST_KEPT.cacheTtlByStatus;
   check(kept.length === 1 && kept[0] === MANIFEST_KEPT && by["200-299"] === 60 && by["404"] === 10 && by["500-599"] === 0, "the list is kept a minute, a 404 ten seconds, and a failure of the downloads' own not at all");
-  check(answer.headers.get("cache-control") === "public, max-age=60", "and the page a minute");
+  check(answer.headers.get("cache-control") === "public, max-age=60, s-maxage=3600", "and the page a minute (1h s-maxage at edge)");
   // (The newest stable version leads the page; the timeline under it is the rest, newest first.)
   const at = ["0.4.5.1", "0.5.0-beta.16", "0.5.0-beta.15", "0.4.5"].map((v) => html.indexOf(`<h2>${v}</h2>`));
   check(at.every((a, i) => a > 0 && (i === 0 || a > at[i - 1])), "the newest stable version first, then each other version in the list's order");
@@ -232,7 +232,7 @@ const how = { setupFrom, newer, order };
     ["a list of nothing that is a release", list(null, 5, "0.5.0", [], {}, { version: 5 }, { version: "someday" }, { url: setup("0.5.0") })],
   ]) {
     const { answer, html } = await get(is);
-    check(answer.status === 200 && html.includes("No version is listed yet.") && !html.includes("<article") && answer.headers.get("cache-control") === "public, max-age=60", `releases: ${what} is a page with no versions`);
+    check(answer.status === 200 && html.includes("No version is listed yet.") && !html.includes("<article") && answer.headers.get("cache-control") === "public, max-age=60, s-maxage=3600", `releases: ${what} is a page with no versions`);
   }
 }
 

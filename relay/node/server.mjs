@@ -465,12 +465,21 @@ export async function createRelayServer(options = {}) {
     perMessageDeflate: false,
   });
 
-  // Periodic WebSocket ping/pong liveness check for idle/dead sockets.
+  // C-11: staggered WebSocket ping/pong liveness check across 10 buckets (spreads 8K-10K
+  // pings evenly over wsPingIntervalMs instead of one synchronous 30s burst).
+  const PING_BUCKETS = 10;
+  const pingBuckets = Array.from({ length: PING_BUCKETS }, () => new Set());
+  let nextPingBucket = 0;
+  let currentPingBucket = 0;
   let pingTimer = null;
   if (wsPingIntervalMs > 0) {
+    const tickMs = Math.max(10, Math.floor(wsPingIntervalMs / PING_BUCKETS));
     pingTimer = setInterval(() => {
-      for (const ws of activeSockets) {
+      const bucket = pingBuckets[currentPingBucket];
+      currentPingBucket = (currentPingBucket + 1) % PING_BUCKETS;
+      for (const ws of bucket) {
         if (ws._isAlive === false) {
+          bucket.delete(ws);
           try {
             ws.terminate();
           } catch {}
@@ -481,7 +490,7 @@ export async function createRelayServer(options = {}) {
           ws.ping();
         } catch {}
       }
-    }, wsPingIntervalMs);
+    }, tickMs);
     if (typeof pingTimer.unref === "function") pingTimer.unref();
   }
 
@@ -782,6 +791,9 @@ export async function createRelayServer(options = {}) {
           wss.handleUpgrade(req, socket, head, (ws) => {
             upgraded = true;
             ws._isAlive = true;
+            const myPingBucket = pingBuckets[nextPingBucket];
+            nextPingBucket = (nextPingBucket + 1) % PING_BUCKETS;
+            myPingBucket.add(ws);
             activeSockets.add(ws);
             ws.on("pong", () => {
               ws._isAlive = true;
@@ -790,7 +802,10 @@ export async function createRelayServer(options = {}) {
             relayWs._attachTransport(
               {
                 send(data) {
-                  if (ws.readyState === 1) ws.send(data);
+                  if (ws.readyState === 1) {
+                    if (Buffer.isBuffer(data)) ws.send(data, { binary: false });
+                    else ws.send(data);
+                  }
                 },
                 close(code, reason) {
                   if (ws.readyState === 0 || ws.readyState === 1) {
@@ -820,6 +835,7 @@ export async function createRelayServer(options = {}) {
             const handleClose = (code, reasonBuf) => {
               if (closed) return;
               closed = true;
+              myPingBucket.delete(ws);
               activeSockets.delete(ws);
               addrSlot.release();
               const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf || "");
@@ -849,6 +865,7 @@ export async function createRelayServer(options = {}) {
             ws.on("error", (err) => {
               if (closed) return;
               closed = true;
+              myPingBucket.delete(ws);
               activeSockets.delete(ws);
               addrSlot.release();
               if (doHost) {

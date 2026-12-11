@@ -3,6 +3,16 @@
 
 const ENCODER = new TextEncoder();
 
+// C-07: use synchronous node:crypto.createHmac on Node.js (avoids libuv WebCrypto
+// threadpool jobPromise overhead) while keeping WebCrypto on Cloudflare Workers.
+let _nodeCreateHmac = null;
+if (typeof process !== "undefined" && process.versions?.node) {
+  try {
+    const mod = await import("node:crypto");
+    if (typeof mod.createHmac === "function") _nodeCreateHmac = mod.createHmac;
+  } catch {}
+}
+
 export const MIN_SECRET_LEN = 32;
 export const MAX_JSON_BODY_BYTES = 4096;
 
@@ -58,6 +68,9 @@ async function getHmacKey(secret) {
 export async function hmacSha256Hex(secret, message) {
   if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) {
     throw new Error("internal_secret_too_short");
+  }
+  if (_nodeCreateHmac) {
+    return _nodeCreateHmac("sha256", secret).update(String(message)).digest("hex");
   }
   const key = await getHmacKey(secret);
   const sig = await crypto.subtle.sign("HMAC", key, ENCODER.encode(String(message)));

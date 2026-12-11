@@ -20,8 +20,24 @@
 // (SHARES), which forgets it.
 
 import { clean } from "./clean.js";
-import { upTo } from "./cards.js";
-import { PLAYABLE, LOGO, GET, escape, cover, respond, stagePage, artOf, WATCH, WEB, helper, missing } from "./page.js";
+import { upTo, SHARE_PAGE_CACHE_CONTROL, styleHashOf } from "./cards.js";
+import { SHELL_CSS } from "./shell.js";
+import { PLAYABLE, LOGO, GET, escape, cover, respond, stagePage, STAGE_CSS, artOf, WATCH, WEB, helper, missing } from "./page.js";
+
+const LIST_CSS = `.list{list-style:none;padding:0;margin:0;max-height:340px;overflow:auto;border-top:1px solid var(--border-strong)}
+.list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--border);font-size:15px}
+.list .n{color:var(--dim);min-width:2ch;text-align:right;font-variant-numeric:tabular-nums}
+.list .tt{overflow-wrap:anywhere}
+.list .ta{display:block;color:var(--dim);font-size:13px}
+.more{color:var(--dim);font-size:14px;margin:-6px 0 0}`;
+
+let _listStyleHashPromise = null;
+function listStyleHash() {
+  if (!_listStyleHashPromise) {
+    _listStyleHashPromise = styleHashOf(`\n${SHELL_CSS}\n${STAGE_CSS}\n${LIST_CSS}\n`);
+  }
+  return _listStyleHashPromise;
+}
 
 export const LIST_ID = /^[A-Za-z0-9_-]{10}$/;
 // The most a list's request may be, and the most songs it may have.
@@ -272,12 +288,7 @@ export async function listPage(request, env, url, id) {
 <meta property="og:title" content="${escape(title)}">
 <meta property="og:description" content="${escape(`${about}. Open it in noobify, the free music player for Windows, macOS and Linux.`)}">
 <meta property="og:image" content="${escape(art)}">`,
-    css: `.list{list-style:none;padding:0;margin:0;max-height:340px;overflow:auto;border-top:1px solid var(--border-strong)}
-.list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--border);font-size:15px}
-.list .n{color:var(--dim);min-width:2ch;text-align:right;font-variant-numeric:tabular-nums}
-.list .tt{overflow-wrap:anywhere}
-.list .ta{display:block;color:var(--dim);font-size:13px}
-.more{color:var(--dim);font-size:14px;margin:-6px 0 0}`,
+    css: LIST_CSS,
     art: artOf(art, !!(first && first.u.startsWith("youtube:")), ""),
     below: `<p class="now"><span class="now-k">Playlist</span><b>${escape(count)}</b>${list.mix ? '<span class="by">A Mix</span>' : ""}</p>`,
     side: `<p class="kicker">Shared playlist</p>
@@ -302,5 +313,7 @@ if (desktop && location.hash !== "#opened") {
   location.href = ${JSON.stringify(open)};
 }`,
   });
-  return respond(html, nonce, "no-store");
+  const styleHash = await listStyleHash();
+  const isCacheableMethod = request.method === "GET" || request.method === "HEAD";
+  return respond(html, nonce, isCacheableMethod ? SHARE_PAGE_CACHE_CONTROL : "no-store", styleHash);
 }

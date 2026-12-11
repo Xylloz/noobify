@@ -371,5 +371,5 @@ export async function releasesPage(request, how) {
         channel,
       )}`
     : `<p class="lede">No version is listed yet.</p>`;
-  return page(body, 200, "public, max-age=60");
+  return page(body, 200, "public, max-age=60, s-maxage=3600");
 }

@@ -470,8 +470,9 @@ footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width
 // its one script (by its `nonce`), and nothing more: nothing put into it can run, load
 // or send anything, it is never shown inside another page, and where it leads is never
 // told where it came from (its address names the friend's room).
-export function respond(html, nonce, cache) {
-  const csp = `default-src 'none'; img-src ${IMG_SRC}; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+export function respond(html, nonce, cache, styleHash = null) {
+  const styleSrc = styleHash ? `'${styleHash}'` : "'unsafe-inline'";
+  const csp = `default-src 'none'; img-src ${IMG_SRC}; style-src ${styleSrc}; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
