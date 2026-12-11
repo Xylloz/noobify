@@ -888,6 +888,9 @@ impl App {
             self.wide_theater = theater;
             theme::lit_tiles(wide_viz_lit(shown, forward, theater));
         }
+        if !keep_strip(self.np_theater, theater, live) {
+            self.np_strip = None;
+        }
         let style = drawn_look(self.viz_style, self.wide_look);
         if style == crate::scenes::OFF {
             return;
@@ -9149,6 +9152,15 @@ fn wide_viz_strip(wide: bool, at: Option<Rect>, was: Option<Rect>, np_theater: b
     at.or(was.filter(|_| into_theater))
 }
 
+/// Whether Now Playing's strip is kept for Theater's backdrop to open out of (see
+/// `wide_viz_strip`): only while a live change from Video to Theater is under way.
+/// Once Theater is in (`theater` at 1), or paused, Off or out of sight (not `live`),
+/// it is let go: coming back (Play again, a look again, the window again) the
+/// backdrop fades in where it is, never from the old strip over the title and video.
+fn keep_strip(np_theater: bool, theater: f32, live: bool) -> bool {
+    !np_theater || (live && theater < 1.0)
+}
+
 /// Whether Now Playing's strip is drawn by the visualiser across the app this frame
 /// rather than by Now Playing: on its way in (`forward` short of 1, with it `wide`),
 /// or while Theater's backdrop eases in or out of it (`theater` above 0).
@@ -16119,13 +16131,15 @@ mod wide_viz_runs {
         /// Whether Now Playing leaves its strip to the visualiser across the app (and
         /// how strongly Now Playing draws it itself otherwise).
         pub own: fn(bool, f32, f32) -> f32,
+        /// Whether the strip Theater took is kept (see `keep_strip`).
+        pub keep: fn(bool, f32, bool) -> bool,
     }
 
     fn own_now(wide: bool, forward: f32, theater: f32) -> f32 {
         if now_strip_eased(wide, forward, theater) { 0.0 } else { 1.0 }
     }
 
-    pub const NOW: Rules = Rules { eases: wide_viz_eases, strip: wide_viz_strip, own: own_now };
+    pub const NOW: Rules = Rules { eases: wide_viz_eases, strip: wide_viz_strip, own: own_now, keep: keep_strip };
 
     // de5efce's: Theater's backdrop eased whatever else moved; the strip only with
     // the visualiser across the app; Now Playing's own strip faded against it.
@@ -16140,7 +16154,14 @@ mod wide_viz_runs {
         if !wide { 1.0 - theater } else if forward >= 1.0 && theater <= 0.0 { 1.0 } else { 0.0 }
     }
 
-    pub const THEN: Rules = Rules { eases: eases_then, strip: strip_then, own: own_then };
+    fn keep_then(_np_theater: bool, _theater: f32, _live: bool) -> bool {
+        true
+    }
+
+    pub const THEN: Rules = Rules { eases: eases_then, strip: strip_then, own: own_then, keep: keep_then };
+
+    /// fdb8836's: these rules, but the strip Theater took kept for good.
+    pub const KEPT: Rules = Rules { keep: keep_then, ..NOW };
 
     pub const WINDOW: Rect = Rect { min: pos2(0.0, 0.0), max: pos2(1400.0, 900.0) };
     pub const STRIP: Rect = Rect { min: pos2(300.0, 700.0), max: pos2(1380.0, 860.0) };
@@ -16199,6 +16220,9 @@ mod wide_viz_runs {
             // Behind the tiles, first.
             let forward = wide_viz_forward(ctx, self.on_np);
             let (shown, theater) = (rules.eases)(ctx, self.wide && self.live, self.np_theater && self.live, forward);
+            if !(rules.keep)(self.np_theater, theater, self.live) {
+                self.np_strip = None;
+            }
             let placed_own = |w: &World, t: f32| w.on_np && w.np_at.is_some() && (rules.own)(w.wide, forward, t) > 0.0;
             let behind = if placed_own(self, theater) { 0.0 } else { wide_viz_plan(WINDOW, (rules.strip)(self.wide, self.np_at, self.np_strip, self.np_theater, theater, self.live), shown, forward, theater).behind };
             // The page: Now Playing, and its own strip.
@@ -16213,6 +16237,9 @@ mod wide_viz_runs {
             }
             // Over the page, last.
             let (shown, after) = (rules.eases)(ctx, self.wide && self.live, self.np_theater && self.live, forward);
+            if !(rules.keep)(self.np_theater, after, self.live) {
+                self.np_strip = None;
+            }
             let front = if placed_own(self, after) { 0.0 } else { wide_viz_plan(WINDOW, (rules.strip)(self.wide, self.np_at, self.np_strip, self.np_theater, after, self.live), shown, forward, after).front };
             Seen { drawn: behind + front + own, front: front + own, theater, forward }
         }
@@ -16321,6 +16348,47 @@ fn between_video_and_theater_the_visualiser_is_never_gone() {
     }
     let then = run(&THEN, false);
     assert!(then < 0.2, "de5efce's rules with it off: {then}");
+}
+
+/// In Theater after Video, Play again, a look again after Off, or the window back
+/// (each the backdrop live again after it was not): the backdrop fades in behind the
+/// window, never from the old strip over the title, lyrics and video. (fdb8836 kept
+/// the strip for good and drew it there, over the page, at nearly full strength.)
+#[cfg(test)]
+#[test]
+fn in_theater_coming_back_never_shows_the_old_strip() {
+    use wide_viz_runs::*;
+    let run = |rules: &Rules, wide: bool| {
+        let mut w = World::new();
+        w.wide = wide;
+        w.on_np = true;
+        w.run(rules, 60);
+        w.theater_layout = true;
+        w.run(rules, 60);
+        let mut most: f32 = 0.0;
+        // Paused and played again; Off and a look again; hidden and back (the same
+        // to the visualiser: not live, then live).
+        for _ in 0..3 {
+            w.live = false;
+            most = w.run(rules, 60).iter().map(|s| s.front).fold(most, f32::max);
+            w.live = true;
+            let back = w.run(rules, 60);
+            most = back.iter().map(|s| s.front).fold(most, f32::max);
+            assert!(back.last().unwrap().theater >= 1.0);
+        }
+        most
+    };
+    for wide in [true, false] {
+        assert_eq!(run(&NOW, wide), 0.0, "wide {wide}");
+        assert!(run(&KEPT, wide) > 0.9, "fdb8836's rules, wide {wide}");
+    }
+    // A live Video -> Theater change still opens out of the strip.
+    let mut w = World::new();
+    w.on_np = true;
+    w.run(&NOW, 60);
+    w.theater_layout = true;
+    let into = w.run(&NOW, 60);
+    assert!(into[0].front > 0.9 && into[30].front > 0.0 && into.last().unwrap().front == 0.0);
 }
 
 /// Paused in Theater, the backdrop fades out and the scene, no longer drawn, is not
