@@ -257,14 +257,165 @@ pub enum Want {
     Save,
 }
 
-/// The card drawn into a `Ui` `CARD` points wide (it draws its own background).
+/// The card drawn into a `Ui` `CARD` points wide (it draws its own background); in a
+/// shape of a fixed size (`Format`), into one as wide and as tall as its card is.
 pub type Draw = Box<dyn Fn(&mut Ui) + Send>;
+
+// ---- Shapes and skins ----
+
+/// The shape a card's picture is made in: the card as it is (1280 pixels wide, as tall
+/// as it is), or one of the sizes the places pictures are passed around in want.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Card,
+    /// 4:5, 1080 x 1350: a post on X, Instagram or Discord.
+    Portrait,
+    /// 16:9, 1920 x 1080: wide, as a link's picture or a desktop's.
+    Wide,
+    /// 9:16, 1080 x 1920: a story (Instagram, TikTok, Snapchat).
+    Story,
+}
+
+impl Format {
+    pub const ALL: [Format; 4] = [Format::Card, Format::Portrait, Format::Wide, Format::Story];
+
+    /// Its size in pixels, for a shape of a fixed size.
+    pub fn pixels(self) -> Option<[u32; 2]> {
+        match self {
+            Format::Card => None,
+            Format::Portrait => Some([1080, 1350]),
+            Format::Wide => Some([1920, 1080]),
+            Format::Story => Some([1080, 1920]),
+        }
+    }
+
+    /// Its size in points (at `SCALE`), frame and all.
+    pub fn points(self) -> Option<egui::Vec2> {
+        self.pixels().map(|[w, h]| vec2(w as f32 / SCALE, h as f32 / SCALE))
+    }
+
+    /// As its picker says it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Card => "Card",
+            Format::Portrait => "Post 4:5",
+            Format::Wide => "Wide 16:9",
+            Format::Story => "Story 9:16",
+        }
+    }
+
+    /// The smallest words on it, in points: on a phone 390 points across, shown as wide
+    /// as the phone is, none is under 9 points (a story's and a post's 15, a wide one's
+    /// 21, 1080 and 1920 pixels across at twice their points).
+    pub fn least_text(self) -> f32 {
+        match self {
+            Format::Card => 11.0,
+            Format::Portrait | Format::Story => 15.0,
+            Format::Wide => 21.0,
+        }
+    }
+}
+
+/// The themes a card's picture can be made in, whatever the window's: noobify's own
+/// seven with a look of their own.
+pub const SKINS: [&str; 7] = ["Midnight", "Dusk", "Ember", "Sakura", "Moss", "Nord", "Skyline"];
+
+/// The colours a card's picture is made in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Skin {
+    /// The window's theme, as it is.
+    #[default]
+    Now,
+    /// One of `SKINS`, by name.
+    Theme(&'static str),
+    /// The colours of the cover at this address (the card's top album, or its first
+    /// cover): its picture's own, as a theme of a picture gives them.
+    Album(String),
+}
+
+impl Skin {
+    /// As its picker says it.
+    pub fn label(&self) -> &str {
+        match self {
+            Skin::Now => "As the app",
+            Skin::Theme(name) => name,
+            Skin::Album(_) => "Album colours",
+        }
+    }
+
+    /// Its colours, every word on them read at 4.5:1 at least (see `held`); none for
+    /// the window's own, and none while an album's are being worked out (the picture
+    /// then waits for them, see `wait`) or can't be.
+    pub fn palette(&self) -> Option<crate::theme::Palette> {
+        match self {
+            Skin::Now => None,
+            Skin::Theme(name) => crate::theme::palette_named(name).map(held),
+            Skin::Album(url) => album_palette(url).map(held),
+        }
+    }
+}
+
+/// `p`, solid, its words (text, quieter text) and accents made to read on its
+/// background at `MIN_CONTRAST` at least: a skin made of a bright cover still reads.
+pub fn held(p: crate::theme::Palette) -> crate::theme::Palette {
+    let bg = p.bg.to_opaque();
+    crate::theme::Palette {
+        bg,
+        base: bg,
+        text: readable(p.text, bg, MIN_CONTRAST),
+        dim: readable(p.dim, bg, MIN_CONTRAST),
+        accent: readable(p.accent, bg, MIN_CONTRAST),
+        accent2: readable(p.accent2, bg, MIN_CONTRAST),
+        ..p
+    }
+}
+
+/// The colours of the cover at `url`, worked out off the UI thread once: `None` while
+/// they are (a picture of a card waits for them: see `wait`), or when the cover can't
+/// be read.
+fn album_palette(url: &str) -> Option<crate::theme::Palette> {
+    enum State {
+        Making,
+        Made(Option<crate::theme::Palette>),
+    }
+    static MADE: Mutex<Vec<(String, State)>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap();
+    match made.iter().find(|(u, _)| u == url) {
+        Some((_, State::Made(p))) => *p,
+        Some((_, State::Making)) => {
+            wait();
+            None
+        }
+        None => {
+            made.truncate(15);
+            made.insert(0, (url.to_owned(), State::Making));
+            let url = url.to_owned();
+            crate::pool::spawn(move || {
+                let palette = crate::art::picture(&url).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|img| crate::theme::palette_of_picture(&img.to_rgb8()));
+                if let Some((_, s)) = MADE.lock().unwrap().iter_mut().find(|(u, _)| *u == url) {
+                    *s = State::Made(palette);
+                }
+            });
+            wait();
+            None
+        }
+    }
+}
+
+/// What a picture is made as: its shape and its colours.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Made {
+    pub format: Format,
+    pub skin: Skin,
+}
 
 /// A picture asked for: of what (`what`, as a toast says it: "Recap", "Stats card"), and
 /// its card.
 struct Ask {
     what: &'static str,
     draw: Draw,
+    made: Made,
     since: Instant,
 }
 
@@ -295,6 +446,11 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// next few paintings, then copied or saved (see `run`). Nothing while another is being
 /// made.
 pub fn ask(what: &'static str, file: &str, want: Want, draw: Draw) {
+    ask_as(what, file, want, Made::default(), draw)
+}
+
+/// `ask`, the picture made in a shape and colours of its own (`made`).
+pub fn ask_as(what: &'static str, file: &str, want: Want, made: Made, draw: Draw) {
     let mut making = MAKING.lock().unwrap();
     if making.is_some() {
         return;
@@ -302,7 +458,7 @@ pub fn ask(what: &'static str, file: &str, want: Want, draw: Draw) {
     *making = Some((what, want, file.to_owned()));
     *TAKEN.lock().unwrap() = None;
     *JOB.lock().unwrap() = None;
-    *ASK.lock().unwrap() = Some(Ask { what, draw, since: Instant::now() });
+    *ASK.lock().unwrap() = Some(Ask { what, draw, made, since: Instant::now() });
 }
 
 /// What a picture of `what` being made is for, while it is.
@@ -327,7 +483,7 @@ pub fn run(ctx: &egui::Context, tx: std::sync::mpsc::Sender<crate::Msg>) -> Opti
 fn run_picture(ctx: &egui::Context, tx: std::sync::mpsc::Sender<crate::Msg>) -> Option<String> {
     let asked = ASK.lock().unwrap().take();
     if let Some(ask) = asked {
-        let (job, waiting) = lay_out(ctx, &ask.draw);
+        let (job, waiting) = lay_out_as(ctx, &ask.draw, &ask.made);
         if waiting > 0 && ask.since.elapsed() < PATIENCE {
             // (Covers on their way: laid out again in a moment.)
             *ASK.lock().unwrap() = Some(ask);
@@ -369,7 +525,20 @@ fn run_picture(ctx: &egui::Context, tx: std::sync::mpsc::Sender<crate::Msg>) -> 
 /// point, where nothing is drawn of it: on a layer of its own whose shapes are taken
 /// out before the frame ends, tessellated for its picture. And how many covers on it
 /// weren't there yet.
+#[cfg(test)]
 pub(crate) fn lay_out(ctx: &egui::Context, draw: &Draw) -> (Job, usize) {
+    lay_out_as(ctx, draw, &Made::default())
+}
+
+/// `lay_out`, in the shape and colours of `made`: a shape of a fixed size has its card
+/// as large as the frame leaves, and its card draws itself to fit it.
+pub(crate) fn lay_out_as(ctx: &egui::Context, draw: &Draw, made: &Made) -> (Job, usize) {
+    // (Its colours lent to all it draws, the frame too, for as long as it is laid out.)
+    WAITING.store(0, Ordering::Relaxed);
+    let _lent = made.skin.palette().map(crate::theme::lend);
+    let waiting_for_skin = WAITING.load(Ordering::Relaxed);
+    let fixed = made.format.points();
+    let width = fixed.map_or(WIDTH, |s| s.x);
     let id = egui::Id::unique("card-picture");
     let layer = egui::LayerId::new(egui::Order::Background, id);
     // Laid out at the picture's own pixels to a point: its words shaped, and their
@@ -384,21 +553,25 @@ pub(crate) fn lay_out(ctx: &egui::Context, draw: &Draw) -> (Job, usize) {
     }
     let _give_back = GiveBack(ctx.clone(), ctx.pixels_per_point());
     ctx.input_mut(|i| i.pixels_per_point = SCALE);
-    WAITING.store(0, Ordering::Relaxed);
-    let room = Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 1.0e6));
+    WAITING.store(waiting_for_skin, Ordering::Relaxed);
+    let room = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, fixed.map_or(1.0e6, |s| s.y)));
     let mut ui = Ui::new(ctx.clone(), id, egui::UiBuilder::new().layer_id(layer).max_rect(room));
     ui.set_clip_rect(room);
-    ui.set_width(WIDTH);
+    ui.set_width(width);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let back = ui.painter().add(egui::Shape::Noop);
     let card_rect = {
-        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(FRAME, FRAME), vec2(CARD, 1.0e6))).layout(egui::Layout::top_down(egui::Align::Min)));
-        inner.set_width(CARD);
+        let card = Rect::from_min_size(pos2(FRAME, FRAME), vec2(width - 2.0 * FRAME, fixed.map_or(1.0e6, |s| s.y - 2.0 * FRAME)));
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(card).layout(egui::Layout::top_down(egui::Align::Min)));
+        inner.set_width(card.width());
+        if fixed.is_some() {
+            inner.set_clip_rect(card);
+        }
         inner.spacing_mut().item_spacing = vec2(0.0, 0.0);
         draw(&mut inner);
-        inner.min_rect()
+        if fixed.is_some() { card } else { inner.min_rect() }
     };
-    let whole = Rect::from_min_max(egui::Pos2::ZERO, pos2(WIDTH, card_rect.bottom() + FRAME));
+    let whole = Rect::from_min_max(egui::Pos2::ZERO, pos2(width, card_rect.bottom() + FRAME));
     ui.painter().set(back, frame_shape(whole, card_rect));
     drop(ui);
     let waiting = WAITING.load(Ordering::Relaxed);
@@ -407,7 +580,7 @@ pub(crate) fn lay_out(ctx: &egui::Context, draw: &Draw) -> (Job, usize) {
         .all_entries()
         .map(|s| egui::epaint::ClippedShape { clip_rect: s.clip_rect.intersect(whole), ..s.clone() })
         .collect();
-    let size = [WIDTH_PX, (whole.bottom() * SCALE).round() as u32];
+    let size = made.format.pixels().unwrap_or([WIDTH_PX, (whole.bottom() * SCALE).round() as u32]);
     let primitives = ctx.tessellate(shapes, SCALE);
     (Job { primitives, size, pixels_per_point: SCALE }, waiting)
 }
@@ -578,16 +751,19 @@ fn give(ctx: &egui::Context, image: egui::ColorImage, what: &str) -> String {
 
 // ---- Golden pictures, for a test run ----
 
-/// `--poster <recap|stats> <variant>` (a test run only): a card's picture, made a few
-/// seconds in and saved beside the settings (`recap-picture.png`,
+/// `--poster <recap|stats> <variant> [shape] [skin]` (a test run only): a card's
+/// picture, made a few seconds in and saved beside the settings (`recap-picture.png`,
 /// `stats-card-picture.png`), then the run closes. Recap variants: `rich`, `small`,
 /// `old`, `crowd`, `empty`, `unicode`, `bright` and `dark` (covers of the brightest and
 /// darkest colours, made for it); stats: `empty`, `sparse`, `full`, `alltime`,
-/// `unicode`, `bright`, `dark`.
+/// `unicode`, `bright`, `dark`, and `weekly` and `year` (with all one's own card tells
+/// besides). The shape: `card`, `portrait`, `wide` or `story`; the skin, one of `SKINS`
+/// by name (the app's colours without one).
 struct Golden {
     since: Instant,
     what: &'static str,
     draw: Option<Draw>,
+    made: Made,
 }
 
 static GOLDEN: Mutex<Option<Golden>> = Mutex::new(None);
@@ -597,14 +773,22 @@ pub fn golden_start(songs: &[crate::api::Track]) {
     if !crate::offscreen() {
         return;
     }
-    let words: Vec<String> = crate::args::all().skip_while(|a| a != "--poster").skip(1).take(2).collect();
-    let [card, variant] = [words.first(), words.get(1)].map(|w| w.cloned().unwrap_or_default());
+    let words: Vec<String> = crate::args::all().skip_while(|a| a != "--poster").skip(1).take(4).take_while(|w| !w.starts_with("--")).collect();
+    let [card, variant, shape, skin] = [0, 1, 2, 3].map(|i| words.get(i).cloned().unwrap_or_default());
+    let format = match shape.as_str() {
+        "portrait" => Format::Portrait,
+        "wide" => Format::Wide,
+        "story" => Format::Story,
+        _ => Format::Card,
+    };
+    let made = Made { format, skin: SKINS.iter().find(|n| n.eq_ignore_ascii_case(&skin)).map_or(Skin::Now, |n| Skin::Theme(n)) };
     let (what, draw): (&'static str, Draw) = match card.as_str() {
         "recap" => ("Recap", crate::recap::golden(songs, &variant)),
-        "stats" => ("Stats card", golden_stats(&variant)),
+        "stats" => ("Stats card", golden_stats(&variant, format)),
+        "member" => ("Member card", crate::member_stats::golden()),
         _ => return,
     };
-    *GOLDEN.lock().unwrap() = Some(Golden { since: Instant::now(), what, draw: Some(draw) });
+    *GOLDEN.lock().unwrap() = Some(Golden { since: Instant::now(), what, draw: Some(draw), made });
 }
 
 /// Carries `--poster` along: asks for its picture once the run has settled, and
@@ -619,9 +803,9 @@ fn golden_step(ctx: &egui::Context, done: bool) {
     if g.since.elapsed() > Duration::from_secs(3)
         && let Some(draw) = g.draw.take()
     {
-        let what = g.what;
+        let (what, made) = (g.what, g.made.clone());
         drop(golden);
-        ask(what, "golden.png", Want::Save, draw);
+        ask_as(what, "golden.png", Want::Save, made, draw);
     }
     ctx.request_repaint_after(Duration::from_millis(200));
 }
@@ -657,7 +841,7 @@ pub fn golden_covers(kind: &str) -> Vec<String> {
 }
 
 /// The stats card for `--poster stats <variant>`.
-fn golden_stats(variant: &str) -> Draw {
+fn golden_stats(variant: &str, format: Format) -> Draw {
     use crate::stats_card::{Card, Pick, Span};
     let covers = golden_covers(match variant {
         "bright" | "dark" => variant,
@@ -676,6 +860,7 @@ fn golden_stats(variant: &str) -> Draw {
         streak: Some(12),
         since: Some(today - 800),
         list: Some(pick("Late night drives", "", 2)),
+        ..Default::default()
     };
     let (name, card) = match variant {
         "empty" => ("Kay", Card::default()),
@@ -690,10 +875,12 @@ fn golden_stats(variant: &str) -> Draw {
                 ..full
             },
         ),
+        "weekly" => ("Kay", Card { span: Span::Week, hours: Some(14.2), plays: Some(268), today, rich: crate::stats_card::demo_rich(today, art(3)), ..full }),
+        "year" => ("Kay", Card { span: Span::Year, hours: Some(612.0), plays: Some(9_870), streak: Some(41), today, rich: crate::stats_card::demo_rich(today, art(3)), ..full }),
         _ => ("Kay", full),
     };
     let pic = crate::profile::picture();
-    crate::stats_card::picture(name.to_owned(), pic, card)
+    crate::stats_card::picture_as(name.to_owned(), pic, card, format)
 }
 
 /// Layer-2 geometry guards for the cards and pages that are passed around (the Stats
@@ -780,6 +967,64 @@ mod tests {
 
     fn rgb(r: u8, g: u8, b: u8) -> Color32 {
         Color32::from_rgb(r, g, b)
+    }
+
+    /// Every skin a card's picture is made in reads at 4.5:1 at least, words and
+    /// accents alike: noobify's seven, and an album's colours of the brightest, the
+    /// darkest and the most saturated covers.
+    #[test]
+    fn every_skin_reads_at_4_5_to_1_on_its_own_background() {
+        let mut palettes: Vec<(String, crate::theme::Palette)> = SKINS.iter().map(|n| (n.to_string(), Skin::Theme(n).palette().unwrap_or_else(|| panic!("{n} has no colours")))).collect();
+        for c in extremes() {
+            let img = image::RgbImage::from_fn(64, 64, |x, y| if (x / 8 + y / 8) % 5 == 0 { image::Rgb([255 - c.r(), 255 - c.g(), c.b()]) } else { image::Rgb([c.r(), c.g(), c.b()]) });
+            palettes.push((format!("album {c:?}"), held(crate::theme::palette_of_picture(&img))));
+        }
+        for (name, p) in palettes {
+            assert_eq!(p.bg.a(), 255, "{name}");
+            for (what, ink) in [("text", p.text), ("dim", p.dim), ("accent", p.accent), ("accent2", p.accent2)] {
+                assert!(contrast(ink, p.bg) >= MIN_CONTRAST - 0.01, "{name}: {what} {ink:?} on {:?} reads at {:.2}", p.bg, contrast(ink, p.bg));
+            }
+        }
+    }
+
+    /// A shape of a fixed size is made at exactly its pixels, in its skin's colours, and
+    /// the window's are as they were after: a skin is lent to the picture alone.
+    #[test]
+    fn a_shape_is_made_at_its_size_in_its_skin_and_the_window_keeps_its_own() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let before = pal();
+        let card = crate::stats_card::Card { plays: Some(3), ..Default::default() };
+        for format in Format::ALL {
+            let mut job = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let made = Made { format, skin: Skin::Theme("Dusk") };
+                job = Some(lay_out_as(ui.ctx(), &crate::stats_card::picture_as("Kay".into(), None, card.clone(), format), &made).0);
+            });
+            // (Nothing is drawn of it here: the font's picture it would hand over is let go.)
+            out.textures_delta.clear();
+            let job = job.unwrap();
+            match format.pixels() {
+                Some(px) => assert_eq!(job.size, px, "{format:?}"),
+                None => assert_eq!(job.size[0], WIDTH_PX),
+            }
+            assert_eq!(pal(), before, "{format:?}: the window's colours changed");
+            // In its skin's colours: the card's own background is Dusk's, and a picture
+            // in another skin has none of it (lending it was all that made it so).
+            let colours = |job: &Job| -> std::collections::HashSet<Color32> {
+                job.primitives.iter().filter_map(|p| match &p.primitive { egui::epaint::Primitive::Mesh(m) => Some(m), _ => None }).flat_map(|m| m.vertices.iter().map(|v| v.color)).collect()
+            };
+            let dusk = crate::theme::palette_named("Dusk").unwrap().bg.to_opaque();
+            assert!(colours(&job).contains(&dusk), "{format:?}: not in Dusk's colours");
+            let mut other = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let made = Made { format, skin: Skin::Theme("Skyline") };
+                other = Some(lay_out_as(ui.ctx(), &crate::stats_card::picture_as("Kay".into(), None, card.clone(), format), &made).0);
+            });
+            out.textures_delta.clear();
+            assert!(!colours(&other.unwrap()).contains(&dusk), "{format:?}: Skyline's picture in Dusk's colours");
+        }
+        assert_eq!((Format::Portrait.pixels(), Format::Wide.pixels(), Format::Story.pixels()), (Some([1080, 1350]), Some([1920, 1080]), Some([1080, 1920])));
     }
 
     #[test]

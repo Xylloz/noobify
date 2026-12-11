@@ -28,6 +28,10 @@ DISCORD_CLIENT_ID = "1573427918020026541"
 # manifests at https://downloads.noobify.xyz (release.sh puts them there);
 # DOWNLOAD_BASE, set here, would name another place.
 DOWNLOAD = "stable"
+# v0.6.0 public rooms & chat flags (OFF BY DEFAULT; uncomment here inside [vars] when ready):
+# PUBLIC_ROOMS_ENABLED = "1"
+# PUBLIC_CHAT_ENABLED = "0"
+# RELAY_ORIGIN = "https://noobify.xyz"
 
 [[durable_objects.bindings]]
 name = "ROOMS"
@@ -115,3 +119,82 @@ new_sqlite_classes = ["StatsCounter"]
 [[r2_buckets]]
 binding = "RELEASES"
 bucket_name = "noobify-releases"
+
+# v0.6.0 Public Rooms, Directory, Matchmaker, and House Radio (OFF BY DEFAULT).
+# To enable:
+#   1. Provision required Worker secrets (>= 32 chars each, never written here):
+#        npx wrangler@4 secret put DIRECTORY_SECRET   # internal HMAC auth between DOs
+#        npx wrangler@4 secret put OWNER_SECRET       # Bearer auth for /api/admin/chat-kill
+#   2. Uncomment PUBLIC_ROOMS_ENABLED (and optionally PUBLIC_CHAT_ENABLED) inside the
+#      existing [vars] table above. Flipping PUBLIC_CHAT_ENABLED to "0" or calling
+#      POST /api/admin/chat-kill stops chat immediately in already-open rooms.
+#   3. Uncomment the Durable Object bindings and v3 SQLite migration below.
+#   4. Uncomment ALL NINE [[ratelimits]] blocks below (ROOMS_LIST, ROOMS_JOIN, ROOMS_CREATE,
+#      MATCH_ENQUEUE, MATCH_STATUS, MATCH_STATUS_IP, MATCH_BLOCK_IP, RADIO_JOIN, OWNER_ADMIN).
+#      checkV060Ready refuses to start (503) if any of these nine is missing, and
+#      checkRouteRateLimit fails closed on errors. ROOMS_CREATE is separate from OPENS so
+#      public room creation cannot exhaust the allowance shared with private parties.
+#   5. Replace placeholder tracks in src/house_radio_manifest.js and set approved: true.
+#
+# [[durable_objects.bindings]]
+# name = "PUBLIC_ROOMS"
+# class_name = "PublicRoom"
+#
+# [[durable_objects.bindings]]
+# name = "DIRECTORY"
+# class_name = "Directory"
+#
+# [[durable_objects.bindings]]
+# name = "MATCHMAKER"
+# class_name = "Matchmaker"
+#
+# [[migrations]]
+# tag = "v3"
+# new_sqlite_classes = ["PublicRoom", "Directory", "Matchmaker"]
+#
+# Dedicated per-route rate limiters for v0.6.0 public routes (sized for 2 s status
+# polling and shared NAT/school addresses, separate from private-party KNOCKS):
+# [[ratelimits]]
+# name = "ROOMS_LIST"
+# namespace_id = "4310"
+# simple = { limit = 60, period = 60 }
+#
+# [[ratelimits]]
+# name = "ROOMS_JOIN"
+# namespace_id = "4311"
+# simple = { limit = 180, period = 60 }
+#
+# [[ratelimits]]
+# name = "ROOMS_CREATE"
+# namespace_id = "4316"
+# simple = { limit = 15, period = 60 }
+#
+# [[ratelimits]]
+# name = "MATCH_ENQUEUE"
+# namespace_id = "4312"
+# simple = { limit = 60, period = 60 }
+#
+# [[ratelimits]]
+# name = "MATCH_STATUS"
+# namespace_id = "4313"
+# simple = { limit = 120, period = 60 }
+#
+# [[ratelimits]]
+# name = "MATCH_STATUS_IP"
+# namespace_id = "4317"
+# simple = { limit = 1200, period = 60 }
+#
+# [[ratelimits]]
+# name = "MATCH_BLOCK_IP"
+# namespace_id = "4318"
+# simple = { limit = 120, period = 60 }
+#
+# [[ratelimits]]
+# name = "RADIO_JOIN"
+# namespace_id = "4314"
+# simple = { limit = 60, period = 60 }
+#
+# [[ratelimits]]
+# name = "OWNER_ADMIN"
+# namespace_id = "4315"
+# simple = { limit = 30, period = 60 }

@@ -65,6 +65,7 @@
 
 import { createList, readList, deleteList, listPage } from "./lists.js";
 import { sync } from "./sync.js";
+import { createCard, readCard, deleteCard, cardPage } from "./cards.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
@@ -72,6 +73,14 @@ import { releasesPage } from "./releases.js";
 import { feedback } from "./feedback.js";
 import { manifestFile, tally, statsRoute, isPreviewBot, hasNoStats } from "./stats.js";
 export { StatsCounter, isPreviewBot } from "./stats.js";
+import { routePublicRoom } from "./public_room.js";
+export { PublicRoom } from "./public_room.js";
+import { routeDirectory } from "./directory.js";
+export { Directory } from "./directory.js";
+import { routeMatchmaker } from "./matchmaker.js";
+export { Matchmaker } from "./matchmaker.js";
+import { routeRadio } from "./house_radio.js";
+import { checkV060Ready, jsonResponse } from "./auth_utils.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -284,6 +293,24 @@ export default {
     if (listed) {
       return await listPage(request, env, url, listed[1]);
     }
+    // Shared stats cards and party recaps (see cards.js).
+    if (url.pathname === "/api/cards" || url.pathname === "/api/cards/") {
+      return request.method === "POST" ? await createCard(request, env, url) : new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
+    }
+    const shared = url.pathname.match(/^\/api\/cards\/([^/]+)$/);
+    if (shared) {
+      if (request.method === "DELETE") return await deleteCard(request, env, shared[1]);
+      if (request.method === "GET" || request.method === "HEAD") return await readCard(env, shared[1]);
+      return new Response("GET, HEAD or DELETE only\n", { status: 405, headers: { allow: "GET, HEAD, DELETE" } });
+    }
+    const carded = url.pathname.match(/^\/c\/([^/]+)\/?$/);
+    if (carded) {
+      return await cardPage(request, env, url, "c", carded[1]);
+    }
+    const recapped = url.pathname.match(/^\/r\/([^/]+)\/?$/);
+    if (recapped) {
+      return await cardPage(request, env, url, "r", recapped[1]);
+    }
     if (url.pathname === "/download") {
       return download(request, env, ctx);
     }
@@ -296,6 +323,31 @@ export default {
     }
     if (url.pathname.startsWith("/discord/")) {
       return await discord(request, env, url);
+    }
+    if (env && env.PUBLIC_ROOMS_ENABLED === "1") {
+      // One readiness gate for all v0.6.0 public routes (except /api/radio which has its own
+      // placeholder-manifest gate): fail closed with 503 if any binding or secret (< 32 chars) is missing.
+      const isV060Path =
+        url.pathname === "/api/rooms" ||
+        url.pathname === "/api/rooms/" ||
+        url.pathname.startsWith("/api/rooms/") ||
+        url.pathname.startsWith("/api/match/") ||
+        url.pathname === "/api/admin/chat-kill" ||
+        url.pathname === "/api/admin/room-review";
+      if (isV060Path) {
+        const ready = checkV060Ready(env);
+        if (!ready.ok) {
+          return jsonResponse({ error: ready.reason }, 503);
+        }
+      }
+      const dir = await routeDirectory(request, env, ctx, url);
+      if (dir) return dir;
+      const mm = await routeMatchmaker(request, env, url);
+      if (mm) return mm;
+      const rad = await routeRadio(request, env, url);
+      if (rad) return rad;
+      const pub = await routePublicRoom(request, env, url);
+      if (pub) return pub;
     }
     const match = url.pathname.match(/^\/room\/([^/]+)$/);
     if (!match) {

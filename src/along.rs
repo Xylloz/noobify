@@ -2257,6 +2257,13 @@ pub fn set_me(name: &str) {
     }
 }
 
+/// The name the listener chose, if they chose one (not the "A friend" a party says of
+/// one who didn't).
+pub(crate) fn my_chosen_name() -> Option<String> {
+    let me = ME.lock().unwrap().clone();
+    (!me.trim().is_empty()).then_some(me)
+}
+
 pub(crate) fn my_name() -> String {
     let me = ME.lock().unwrap().clone();
     if me.trim().is_empty() { "A friend".to_owned() } else { me }
@@ -3581,7 +3588,7 @@ pub(crate) fn cover_from_known_place(url: &str) -> bool {
         return false;
     }
     let host = auth.host().to_ascii_lowercase();
-    ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"]
+    ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "lh3.googleusercontent.com", "lh4.googleusercontent.com", "lh5.googleusercontent.com", "lh6.googleusercontent.com", "yt3.googleusercontent.com", "sndcdn.com", "dzcdn.net"]
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
@@ -3820,6 +3827,19 @@ fn sendable(t: &Track) -> Option<Value> {
     let t = shareable(t);
     let v = json!({"uri": t.uri, "name": t.name, "artists": t.artists, "album": t.album, "art": t.art, "duration_ms": t.duration_ms});
     (v.to_string().len() < 1000).then_some(v)
+}
+
+/// Whether a song can be asked of the host (see `sendable`): a song from the web any
+/// noobify plays, or someone's own file as the party knows it; not a song known only by
+/// its name (`named:`), which no host can find.
+pub(crate) fn can_ask(t: &Track) -> bool {
+    sendable(t).is_some()
+}
+
+/// Listening along: whether the host takes songs asked of it (an older one doesn't).
+/// `None` when not listening along.
+pub(crate) fn host_takes_songs() -> Option<bool> {
+    following().map(|f| f.ctl.load(Ordering::Relaxed))
 }
 
 /// As many of these songs as fit one message to the relay (`most` at most), sendable

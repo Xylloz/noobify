@@ -233,6 +233,8 @@ enum Did {
     /// The card's picture, saved as a PNG file where the listener picks.
     SavePicture,
     CopyLink,
+    /// The recap shared as a link of its own (see `web_card`), after a preview.
+    ShareLink,
 }
 
 /// What the recap's picture is called (see `poster`).
@@ -352,6 +354,9 @@ impl App {
             if crate::views::pill_enabled(&mut row, words.save, false, !copying, "Save the recap's card as a PNG file", "Making the picture\u{2026}").clicked() {
                 did = Some(Did::SavePicture);
             }
+            if pill(&mut row, words.share, false, "Share the recap as a page with a link of its own: you see all it shows first. It names nobody but you, and you only if you choose") {
+                did = Some(Did::ShareLink);
+            }
             if let Some(close) = words.close
                 && pill(&mut row, close, false, "Close the recap. It stays under Past parties in the party's view\tEsc")
             {
@@ -379,6 +384,17 @@ impl App {
                 let want = if want == Did::SavePicture { crate::poster::Want::Save } else { crate::poster::Want::Copy };
                 crate::poster::ask(PICTURE, "Party recap.png", want, card_picture(r.clone()));
                 ctx.request_repaint();
+            }
+            Some(Did::ShareLink) => {
+                let today = crate::stats::day_of(crate::now_secs());
+                // (Built once: with their name, only when they chose one, it is the same
+                // with "by" besides; see `web_card::with_by`.)
+                if let Some(plain) = crate::web_card::recap(&r, None, today) {
+                    let named = crate::along::my_chosen_name().and_then(|name| crate::web_card::with_by(&plain, &name).map(|v| (name, v)));
+                    crate::web_card::offer(crate::web_card::Kind::Recap, plain, named);
+                } else {
+                    self.toast = Some((std::time::Instant::now(), "Nothing played in this party yet: there's nothing to share".to_owned()));
+                }
             }
             Some(Did::CopyLink) => {
                 if let Some(link) = link {
@@ -1396,6 +1412,7 @@ fn who_columns(w: f32, inner_w: f32, timed: bool, reacted: bool, pleased: bool) 
 struct FooterWords {
     copy: &'static str,
     save: &'static str,
+    share: &'static str,
     close: Option<&'static str>,
     link: Option<&'static str>,
 }
@@ -1424,10 +1441,10 @@ fn footer_words(room: f32, has_link: bool, copy: CopyState, width: impl Fn(&str)
     };
     let link = |w: &'static str| has_link.then_some(w);
     let ways = [
-        FooterWords { copy: copy_words(false), save: "Save PNG", close: Some("Close"), link: link("Copy party link") },
-        FooterWords { copy: copy_words(false), save: "Save PNG", close: Some("Close"), link: link("Party link") },
-        FooterWords { copy: copy_words(true), save: "Save", close: Some("Close"), link: link("Link") },
-        FooterWords { copy: copy_words(true), save: "Save", close: None, link: link("Link") },
+        FooterWords { copy: copy_words(false), save: "Save PNG", share: "Share link", close: Some("Close"), link: link("Copy party link") },
+        FooterWords { copy: copy_words(false), save: "Save PNG", share: "Share link", close: Some("Close"), link: link("Party link") },
+        FooterWords { copy: copy_words(true), save: "Save", share: "Share", close: Some("Close"), link: link("Link") },
+        FooterWords { copy: copy_words(true), save: "Save", share: "Share", close: None, link: link("Link") },
     ];
     let needs = |f: &FooterWords| footer_width(f, &width);
     ways.iter().find(|f| needs(f) <= room).unwrap_or(&ways[ways.len() - 1]).clone()
@@ -1435,7 +1452,7 @@ fn footer_words(room: f32, has_link: bool, copy: CopyState, width: impl Fn(&str)
 
 /// How wide the footer's buttons are together, with their gaps.
 fn footer_width(f: &FooterWords, width: &impl Fn(&str) -> f32) -> f32 {
-    let right: Vec<&str> = [Some(f.copy), Some(f.save), f.close].into_iter().flatten().collect();
+    let right: Vec<&str> = [Some(f.copy), Some(f.save), Some(f.share), f.close].into_iter().flatten().collect();
     let right_w = right.iter().map(|w| width(w)).sum::<f32>() + FOOTER_GAP * (right.len() as f32 - 1.0);
     right_w + f.link.map_or(0.0, |l| FOOTER_SIDES_GAP + width(l))
 }
@@ -1494,7 +1511,7 @@ fn the_recaps_footer_fits_its_width_and_says_what_copying_is_at() {
             }
         }
     }
-    assert_eq!(footer_words(600.0, true, CopyState::Idle, width), FooterWords { copy: "Copy PNG", save: "Save PNG", close: Some("Close"), link: Some("Copy party link") });
+    assert_eq!(footer_words(600.0, true, CopyState::Idle, width), FooterWords { copy: "Copy PNG", save: "Save PNG", share: "Share link", close: Some("Close"), link: Some("Copy party link") });
     assert_eq!(footer_words(600.0, false, CopyState::Copying, width).copy, "Copying\u{2026}");
     assert_eq!(footer_words(260.0, true, CopyState::Copied, width).copy, "Copied!");
     // Narrow: shorter words before anything goes.
