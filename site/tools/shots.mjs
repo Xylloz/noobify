@@ -529,7 +529,7 @@ for (const w of [1440, 1024, 1920]) {
     qs: [...document.querySelectorAll(".faq-col")].map((e) => e.querySelectorAll("details").length),
   }));
   const even = (hs) => hs.length > 1 && Math.max(...hs) - Math.min(...hs) <= 2;
-  check(m.qs.join() === "6,6" && even(m.faq), `${w}: the FAQ's two columns, 6 questions each, as tall as each other (${m.faq.map(Math.round).join(", ")})`);
+  check(m.qs.join() === "3,3" && even(m.faq), `${w}: the FAQ's two columns, 3 questions each, as tall as each other (${m.faq.map(Math.round).join(", ")})`);
   check(m.checks.length === 3 && even(m.checks), `${w}: the three checks beside the download as tall as each other (${m.checks.map(Math.round).join(", ")})`);
   await ctx.close();
 }

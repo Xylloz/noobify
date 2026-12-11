@@ -382,26 +382,35 @@ kbd {
 .spot-fig a:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; }
 /* The theme each picture is in, once, small. */
 .theme-k { margin-top: 10px; font: 500 0.75rem/1.4 var(--mono); color: var(--dim); }
-.pair { display: grid; gap: 28px; }
+/* Two whole windows in one figure: the second laid over a corner of the first (from 720
+   px), below it on a phone. Only pictures overlap; no text ever sits on one. */
+.stack-pics { position: relative; }
+.stack .s-over { display: block; width: 60%; margin-top: 16px; }
+.stack .s-over img { box-shadow: 0 0 0 1px var(--border), 0 28px 56px -18px rgb(0 0 0 / 0.75); }
+.stack .theme-k span { display: inline-block; margin-right: 1.5em; }
 .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 16px; align-items: end; }
 .cards .card-web { grid-column: 1 / -1; max-width: 300px; }
 
 @media (min-width: 720px) {
-  .pair { grid-template-columns: minmax(0, 1.18fr) minmax(0, 1fr); gap: 28px; align-items: start; }
-  .pair > :last-child { margin-top: 72px; }
+  .stack .s-over { position: absolute; margin: 0; }
+  .stack-party .stack-pics { padding-top: 4%; }
+  .stack-party .s-over { left: 31%; top: 0; width: 30%; }
+  .stack-find .stack-pics { padding-bottom: 9.5%; }
+  .stack-find .s-main { display: block; width: 72%; }
+  .stack-find .s-over { right: 0; bottom: 0; width: 46%; }
   .cards { grid-template-columns: minmax(0, 0.84fr) minmax(0, 1.18fr) minmax(0, 1fr); gap: 24px; max-width: 880px; margin-left: auto; }
   .cards .card-web { grid-column: auto; max-width: none; }
 }
 @media (min-width: 960px) {
   .spot { margin-top: 120px; column-gap: 64px; align-items: center; }
   .spots-head + .spot { margin-top: 56px; }
-  .spot-lyrics { grid-template-columns: minmax(0, 4fr) minmax(0, 8fr); }
-  .spot-party { grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); }
-  .spot-party .spot-fig { grid-row: 1; grid-column: 1; max-width: 600px; }
+  .spot-lyrics { grid-template-columns: minmax(0, 4.5fr) minmax(0, 7.5fr); }
+  .spot-party { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+  .spot-party .spot-fig { grid-row: 1; grid-column: 1; }
   .spot-party .spot-copy { grid-column: 2; }
   .spot-find { grid-template-columns: minmax(0, 3fr) minmax(0, 9fr); align-items: start; }
   .spot-find .spot-copy { padding-top: 24px; }
-  .spot-stats { grid-template-columns: minmax(0, 2.6fr) minmax(0, 9.4fr); align-items: end; }
+  .spot-stats { grid-template-columns: minmax(0, 3.4fr) minmax(0, 8.6fr); align-items: end; }
 }
 @media (max-width: 599px) {
   .calls dt { font-size: 0.875rem; }

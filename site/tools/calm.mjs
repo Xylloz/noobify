@@ -55,6 +55,13 @@ export async function measure(browser, origin) {
   const page = await ctx.newPage();
   await page.goto(origin + "/", { waitUntil: "networkidle" });
   await page.evaluate(() => document.querySelectorAll(".reveal").forEach((e) => e.classList.add("seen")));
+  // (Measured with every picture in: a lazy one not yet loaded can be laid out shorter.)
+  await page.evaluate(async () => {
+    for (const i of document.images) {
+      i.loading = "eager";
+      try { await i.decode(); } catch {}
+    }
+  });
   await page.waitForTimeout(300);
   const m = await page.evaluate(MEASURE);
   await ctx.close();

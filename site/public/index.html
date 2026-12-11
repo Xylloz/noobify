@@ -65,16 +65,6 @@
       "mainEntity": [
         {
           "@type": "Question",
-          "name": "How much memory does it use?",
-          "acceptedAnswer": { "@type": "Answer", "text": "About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was back at about 61 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives." }
-        },
-        {
-          "@type": "Question",
-          "name": "Does it work offline?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Your own files always play. Songs you've already played from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and skips the rest until it's back. Work offline in Settings keeps it off the internet whenever you choose." }
-        },
-        {
-          "@type": "Question",
           "name": "Do I need Spotify?",
           "acceptedAnswer": { "@type": "Answer", "text": "No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over. noobify only reads your Spotify account and never changes anything in it." }
         },
@@ -92,16 +82,6 @@
           "@type": "Question",
           "name": "What data do you keep?",
           "acceptedAnswer": { "@type": "Answer", "text": "Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (%APPDATA%\\noobify). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The relay also counts downloads as a plain total, and update checks once a day per address through a salted hash deleted at the day's end. The privacy page has the details." }
-        },
-        {
-          "@type": "Question",
-          "name": "Does it run on a Mac or Linux?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Windows 10 or 11 (64-bit) is the main build, and the one that updates itself. Native builds for Apple Silicon Macs (an unsigned preview) and for Linux x86_64 (glibc 2.39 or later) are published beside it on GitHub. The Clear theme needs Windows 11." }
-        },
-        {
-          "@type": "Question",
-          "name": "Is there a phone app?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Not yet. An iPhone app is in development, with no public build and no date yet. Until then noobify is for your computer." }
         },
         {
           "@type": "Question",
@@ -281,11 +261,11 @@
       </div>
       <figure class="spot-fig">
         <picture>
-          <source type="image/avif" srcset="/img/v6/lyrics-dusk-800.avif 800w, /img/v6/lyrics-dusk-1200.avif 1200w, /img/v6/lyrics-dusk-1600.avif 1600w, /img/v6/lyrics-dusk-2300.avif 2300w" sizes="(min-width: 1232px) 760px, (min-width: 960px) 62vw, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/v6/lyrics-dusk-800.webp 800w, /img/v6/lyrics-dusk-1200.webp 1200w, /img/v6/lyrics-dusk-1600.webp 1600w, /img/v6/lyrics-dusk-2300.webp 2300w" sizes="(min-width: 1232px) 760px, (min-width: 960px) 62vw, calc(100vw - 32px)">
-          <img src="/img/v6/lyrics-dusk-1200.png" width="2300" height="1220" loading="lazy" decoding="async" alt="noobify's Now Playing in the Dusk theme: The Less I Know The Better by Tame Impala, its cover on the left, its synced lyrics on the right with the line being sung lit in coral, and the Aurora visualizer's wave along the bottom.">
+          <source type="image/avif" srcset="/img/v6/lyrics-dusk-800.avif 800w, /img/v6/lyrics-dusk-1200.avif 1200w, /img/v6/lyrics-dusk-1600.avif 1600w, /img/v6/lyrics-dusk-2560.avif 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
+          <source type="image/webp" srcset="/img/v6/lyrics-dusk-800.webp 800w, /img/v6/lyrics-dusk-1200.webp 1200w, /img/v6/lyrics-dusk-1600.webp 1600w, /img/v6/lyrics-dusk-2560.webp 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
+          <img src="/img/v6/lyrics-dusk-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Dusk theme, on Now Playing: Heat Waves by Glass Animals, its pink cover on the left, its synced lyrics on the right with the line being sung lit in coral, the Classic visualizer's bars standing tall along the bottom, and the player bar under it all.">
         </picture>
-        <figcaption class="theme-k">Dusk theme · Aurora visualizer</figcaption>
+        <figcaption class="theme-k">Dusk theme · Classic visualizer</figcaption>
       </figure>
     </article>
 
@@ -298,13 +278,20 @@
         </dl>
         <p class="spot-soon"><span class="state state-soon">Coming</span> Public rooms on the web, Two Strangers, One Aux, house radios and a web player.</p>
       </div>
-      <figure class="spot-fig">
-        <picture>
-          <source type="image/avif" srcset="/img/v6/party-sakura-600.avif 600w, /img/v6/party-sakura-900.avif 900w, /img/v6/party-sakura-1200.avif 1200w, /img/v6/party-sakura-1396.avif 1396w" sizes="(min-width: 1232px) 640px, (min-width: 960px) 52vw, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/v6/party-sakura-600.webp 600w, /img/v6/party-sakura-900.webp 900w, /img/v6/party-sakura-1200.webp 1200w, /img/v6/party-sakura-1396.webp 1396w" sizes="(min-width: 1232px) 640px, (min-width: 960px) 52vw, calc(100vw - 32px)">
-          <img src="/img/v6/party-sakura-900.png" width="1396" height="775" loading="lazy" decoding="async" alt="A listening party in the Sakura theme: the party panel lists rae hosting juno, rafa.wav, kenji and lou, and juno's card is open beside it, showing a 100% taste match, three artists in common, a Blend queue button, their month's hours, plays and streak, and their top three artists.">
-        </picture>
-        <figcaption class="theme-k">Sakura theme · a party, with a friend's card open</figcaption>
+      <figure class="spot-fig stack stack-party">
+        <div class="stack-pics">
+          <picture class="s-main">
+            <source type="image/avif" srcset="/img/v6/party-sakura-800.avif 800w, /img/v6/party-sakura-1200.avif 1200w, /img/v6/party-sakura-1600.avif 1600w, /img/v6/party-sakura-2560.avif 2560w" sizes="(min-width: 1232px) 660px, (min-width: 960px) 54vw, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/v6/party-sakura-800.webp 800w, /img/v6/party-sakura-1200.webp 1200w, /img/v6/party-sakura-1600.webp 1600w, /img/v6/party-sakura-2560.webp 2560w" sizes="(min-width: 1232px) 660px, (min-width: 960px) 54vw, calc(100vw - 32px)">
+            <img src="/img/v6/party-sakura-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Sakura theme during a listening party: the library down the left, Home in the middle, and the party on the right, rae hosting juno, rafa.wav, kenji and lou, with Heat Waves by Glass Animals playing in the bar along the bottom.">
+          </picture>
+          <picture class="s-over">
+            <source type="image/avif" srcset="/img/v6/taste-sakura-240.avif 240w, /img/v6/taste-sakura-360.avif 360w, /img/v6/taste-sakura-480.avif 480w, /img/v6/taste-sakura-682.avif 682w" sizes="(min-width: 1232px) 200px, (min-width: 720px) 30vw, 60vw">
+            <source type="image/webp" srcset="/img/v6/taste-sakura-240.webp 240w, /img/v6/taste-sakura-360.webp 360w, /img/v6/taste-sakura-480.webp 480w, /img/v6/taste-sakura-682.webp 682w" sizes="(min-width: 1232px) 200px, (min-width: 720px) 30vw, 60vw">
+            <img src="/img/v6/taste-sakura-360.png" width="682" height="743" loading="lazy" decoding="async" alt="The top of a party friend's card, Sam's, in Sakura: a 79% taste match with 2 artists in common and a Blend queue button, their month's 34 hours, 668 plays and 5-day streak, and their top artists, Tame Impala, Travis Scott and Glass Animals.">
+          </picture>
+        </div>
+        <figcaption class="theme-k">Sakura theme · a party, and a friend's card with its taste match</figcaption>
       </figure>
     </article>
 
@@ -317,33 +304,30 @@
           <div><dt>Offline</dt><dd>Songs you've played stay on your disk, so replays start at once, even offline.</dd></div>
         </dl>
       </div>
-      <div class="pair">
-        <figure class="spot-fig">
-          <picture>
-            <source type="image/avif" srcset="/img/v6/library-moss-480.avif 480w, /img/v6/library-moss-720.avif 720w, /img/v6/library-moss-960.avif 960w, /img/v6/library-moss-1210.avif 1210w" sizes="(min-width: 1232px) 470px, (min-width: 960px) 40vw, (min-width: 720px) 50vw, calc(100vw - 32px)">
-            <source type="image/webp" srcset="/img/v6/library-moss-480.webp 480w, /img/v6/library-moss-720.webp 720w, /img/v6/library-moss-960.webp 960w, /img/v6/library-moss-1210.webp 1210w" sizes="(min-width: 1232px) 470px, (min-width: 960px) 40vw, (min-width: 720px) 50vw, calc(100vw - 32px)">
-            <img src="/img/v6/library-moss-720.png" width="1210" height="1040" loading="lazy" decoding="async" alt="The playlist on repeat in the Moss theme, playing: Tame Impala, Childish Gambino, Daft Punk, Fleetwood Mac and more in one list, each song with a coloured dot for where it plays from.">
+      <figure class="spot-fig stack stack-find">
+        <div class="stack-pics">
+          <picture class="s-main">
+            <source type="image/avif" srcset="/img/v6/library-moss-800.avif 800w, /img/v6/library-moss-1200.avif 1200w, /img/v6/library-moss-1600.avif 1600w, /img/v6/library-moss-2560.avif 2560w" sizes="(min-width: 1232px) 680px, (min-width: 960px) 58vw, (min-width: 720px) 80vw, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/v6/library-moss-800.webp 800w, /img/v6/library-moss-1200.webp 1200w, /img/v6/library-moss-1600.webp 1600w, /img/v6/library-moss-2560.webp 2560w" sizes="(min-width: 1232px) 680px, (min-width: 960px) 58vw, (min-width: 720px) 80vw, calc(100vw - 32px)">
+            <img src="/img/v6/library-moss-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Moss theme: the library down the left, the playlist on repeat in the middle, Glass Animals, Tame Impala, Childish Gambino, Daft Punk and more in one list, each song with a coloured dot for where it plays from, the queue on the right, and Heat Waves playing in the bar along the bottom.">
           </picture>
-          <figcaption class="theme-k">Moss theme · one playlist, from everywhere</figcaption>
-        </figure>
-        <figure class="spot-fig">
-          <picture>
-            <source type="image/avif" srcset="/img/v6/crates-nord-400.avif 400w, /img/v6/crates-nord-600.avif 600w, /img/v6/crates-nord-800.avif 800w, /img/v6/crates-nord-1200.avif 1200w" sizes="(min-width: 1232px) 400px, (min-width: 960px) 34vw, (min-width: 720px) 44vw, calc(100vw - 32px)">
-            <source type="image/webp" srcset="/img/v6/crates-nord-400.webp 400w, /img/v6/crates-nord-600.webp 600w, /img/v6/crates-nord-800.webp 800w, /img/v6/crates-nord-1200.webp 1200w" sizes="(min-width: 1232px) 400px, (min-width: 960px) 34vw, (min-width: 720px) 44vw, calc(100vw - 32px)">
-            <img src="/img/v6/crates-nord-600.png" width="1200" height="1040" loading="lazy" decoding="async" alt="Crates by sound in the Nord theme with its accents changed to amber and teal: Funk &amp; soul crates, Afrobeat, Nigeria 1970s, Afro-funk, Benin and Togo 1970s, and Makossa, Cameroon 1970s to 80s, each drawn as a record with its era.">
+          <picture class="s-over">
+            <source type="image/avif" srcset="/img/v6/crates-nord-480.avif 480w, /img/v6/crates-nord-720.avif 720w, /img/v6/crates-nord-960.avif 960w, /img/v6/crates-nord-1280.avif 1280w" sizes="(min-width: 1232px) 340px, (min-width: 720px) 40vw, 60vw">
+            <source type="image/webp" srcset="/img/v6/crates-nord-480.webp 480w, /img/v6/crates-nord-720.webp 720w, /img/v6/crates-nord-960.webp 960w, /img/v6/crates-nord-1280.webp 1280w" sizes="(min-width: 1232px) 340px, (min-width: 720px) 40vw, 60vw">
+            <img src="/img/v6/crates-nord-720.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Nord theme with its accents changed to amber and teal, on Crates by sound: Funk &amp; soul crates, Afrobeat, Nigeria, 1970s, Afro-funk, Benin &amp; Togo, 1970s, and Makossa, Cameroon, 1970s to 80s, drawn as records beside the queue.">
           </picture>
-          <figcaption class="theme-k">Nord theme, custom accent · Crates by sound</figcaption>
-        </figure>
-      </div>
+        </div>
+        <figcaption class="theme-k"><span>Moss theme · a playlist from everywhere</span> <span>Nord theme, custom accent · Crates by sound</span></figcaption>
+      </figure>
     </article>
 
     <article class="spot spot-stats reveal" id="side-stats" aria-labelledby="side-stats-h">
       <div class="spot-copy">
         <h3 id="side-stats-h">Your listening, on a card.</h3>
         <dl class="calls">
-          <div><dt>Weekly and yearly</dt><dd>Your week, month or year on one card, with the hour of day you listen most.</dd></div>
-          <div><dt>Posters</dt><dd>Save a card as a 9:16 story, a portrait or a square, in the theme you pick.</dd></div>
-          <div><dt>On the web</dt><dd>Or share it as an unlisted link that ends after a day, a week or 30 days.</dd></div>
+          <div><dt>Weekly and yearly</dt><dd>Your week, month or year on one card, with your peak hour.</dd></div>
+          <div><dt>Posters</dt><dd>Save it as a 9:16 story, portrait or square, in any theme.</dd></div>
+          <div><dt>On the web</dt><dd>Or share an unlisted link that ends after a day, a week or 30 days.</dd></div>
         </dl>
       </div>
       <div class="cards">
@@ -388,12 +372,11 @@
         <div class="tile-copy">
           <p class="state state-now">Out now</p>
           <h3>noobify for your computer</h3>
-          <p>Free and open source under the GPL-3.0. One native program, with no browser engine inside.</p>
         </div>
         <dl class="rows">
-          <div class="os"><dt>Windows 10 &amp; 11 <small>64-bit · the main build</small></dt><dd>An installer that keeps noobify up to date, and a portable zip on <a href="/releases">Releases</a>.</dd></div>
-          <div class="os"><dt>macOS <small>Apple Silicon · unsigned preview</small></dt><dd>A zip on GitHub. It isn't notarized by Apple yet, so macOS stops it the first time: open System Settings, Privacy &amp; Security, and click Open Anyway.</dd></div>
-          <div class="os"><dt>Linux <small>x86_64 · glibc 2.39+</small></dt><dd>A .tar.gz on GitHub, for Ubuntu 24.04, Debian 13, Fedora 40 or anything newer.</dd></div>
+          <div class="os"><dt>Windows 10 &amp; 11 <small>64-bit · the main build</small></dt><dd>An installer that updates itself, and a portable zip on <a href="/releases">Releases</a>.</dd></div>
+          <div class="os"><dt>macOS <small>Apple Silicon · unsigned preview</small></dt><dd>A zip on GitHub, not yet notarized: the first time, click Open Anyway in Privacy &amp; Security.</dd></div>
+          <div class="os"><dt>Linux <small>x86_64 · glibc 2.39+</small></dt><dd>A .tar.gz on GitHub: Ubuntu 24.04, Debian 13, Fedora 40 or newer.</dd></div>
         </dl>
         <div class="plat-foot">
           <a class="btn dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
@@ -503,6 +486,13 @@
           <tr class="why">
             <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no third-party analytics. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
           </tr>
+          <tr>
+            <th scope="row">Phone apps</th>
+            <td class="us"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>iPhone app in development</span><small>Not out yet, and no date. noobify is a desktop app today.</small></td>
+            <td data-col="spotify"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
+            <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
+            <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
+          </tr>
         </tbody>
       </table>
       <div class="cmp-foot">
@@ -568,6 +558,7 @@
         </div>
         <dl class="rows">
           <div><dt>A noobify account</dt><dd>There isn't one, and there never will be.</dd></div>
+          <div><dt>Ads or third-party analytics</dt><dd>None in the app or on this page. Nothing reports what you play.</dd></div>
           <div><dt>Changes to your Spotify</dt><dd>noobify reads your playlists, likes and albums, and never writes.</dd></div>
         </dl>
       </article>
@@ -603,38 +594,14 @@
           <p>Yes. Pick <b>Use it offline</b> on the first screen and choose your music folders. Each folder becomes a playlist, and new files show up by themselves. They play from where they are: nothing is copied, and nothing is looked up or downloaded. YouTube and SoundCloud are there if you ever turn <b>Work offline</b> off in Settings.</p>
         </details>
         <details>
-          <summary>Does it work offline?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes. Your own files always play. Songs you've already played from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and skips the rest until it's back. <b>Work offline</b> in Settings keeps it off the internet whenever you choose.</p>
-        </details>
-        <details>
           <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over. noobify only reads your Spotify account and never changes anything in it.</p>
-        </details>
-        <details>
-          <summary>Is it safe to install?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>The installer comes straight from <a class="link" href="/download">noobify's own downloads</a>, its source is public, and you can check the file you got against the SHA-256 each release publishes. Every update is checked before it's installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>. <a class="link" href="#verify">What the warning means, and how to check the file</a>.</p>
-        </details>
-        <details>
-          <summary>Does it run on a Mac or Linux?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Windows 10 or 11 (64-bit) is the main build, and the one that updates itself. Native builds for Apple Silicon Macs (an unsigned preview) and for Linux x86_64 (glibc 2.39 or later) are published beside it on <a class="link" href="https://github.com/Xylloz/noobify-releases/releases/latest">GitHub</a>. The Clear theme needs Windows 11.</p>
         </details>
       </div>
       <div class="tile faq-col reveal">
         <details>
-          <summary>Is there a phone app?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Not yet. An iPhone app is in development, with no public build and no date yet. Until then noobify is for your computer.</p>
-        </details>
-        <details>
           <summary>What data do you keep?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The relay also counts downloads as a plain total, and update checks once a day per address through a salted hash deleted at the day's end. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
-        </details>
-        <details>
-          <summary>How is it different from Spotify's app?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Spotify's desktop app is a web page running on Chromium, and it plays Spotify. noobify is a native program with no browser inside. It plays your Spotify library beside your own files, YouTube and SoundCloud, with no ads of its own, and it keeps your library on your disk.</p>
-        </details>
-        <details>
-          <summary>How much memory does it use?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was back at about 61 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives.</p>
         </details>
         <details>
           <summary>Does it work with Discord?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -658,7 +625,7 @@
       <div class="get-main">
         <svg class="logo get-logo" viewBox="0 0 100 100" width="48" height="48" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-get" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-get" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-get"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-get)"/><rect width="100" height="100" rx="27" fill="url(#ll-get)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-get)"/><path d="M32 32.5V70M68 50v20"/></g></svg>
         <h2 id="get-h">Get noobify</h2>
-        <p>Free, for Windows first. Open the installer, press play, and it keeps itself up to date from then on.</p>
+        <p>Free, for Windows first. Open the installer and press play.</p>
         <div class="cta">
           <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
           <a class="btn btn-lg dl" href="/download"><svg width="18" height="18" aria-hidden="true"><use href="#i-win"/></svg>Download for Windows</a>

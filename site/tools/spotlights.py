@@ -18,14 +18,16 @@ os.makedirs(out, exist_ok=True)
 PICTURES = {
     # The plate under the hero: Now Playing in Midnight, the Stage visualizer under the lyrics.
     'now-midnight': ('now-midnight.png', None, [800, 1200, 1600, 2400]),
-    # Lyrics: Now Playing in Dusk, the cover, the synced lyrics and Aurora under them.
-    'lyrics-dusk': ('lyrics-dusk.png', (200, 160, 2500, 1380), [800, 1200, 1600, 2300]),
-    # Party: a friend's card (taste match, Blend queue) beside the party, in Sakura.
-    'party-sakura': ('party-sakura.png', (1148, 120, 2544, 895), [600, 900, 1200, 1396]),
-    # Sources: a playlist of songs from everywhere, each marked with where it plays from, in Moss.
-    'library-moss': ('library-moss.png', (572, 140, 1782, 1180), [480, 720, 960, 1210]),
-    # Crates by sound, in Nord with the accents picked by hand.
-    'crates-nord': ('crates-nord.png', (580, 140, 1780, 1180), [400, 600, 800, 1200]),
+    # Lyrics: the whole window in Dusk, Now Playing with the synced lyrics and Classic bars under them.
+    'lyrics-dusk': ('lyrics-dusk.png', None, [800, 1200, 1600, 2560]),
+    # Party: the whole window in Sakura, the party beside Home and the song playing in the bar.
+    'party-sakura': ('party-sakura.png', None, [800, 1200, 1600, 2560]),
+    # Taste match: the top of a party friend's card as the app draws it (`--poster member`), the match worked out for real.
+    'taste-sakura': ('taste-sakura.png', (299, 87, 981, 830), [240, 360, 480, 682]),
+    # Sources: the whole window in Moss, a playlist of songs from everywhere, the queue and the player bar.
+    'library-moss': ('library-moss.png', None, [800, 1200, 1600, 2560]),
+    # Crates by sound: the whole window in Nord, with the accents picked by hand.
+    'crates-nord': ('crates-nord.png', None, [480, 720, 960, 1280]),
     # Stats: the 9:16 story the app saves, a year card, and the /c page in a browser.
     'story-midnight': ('story-midnight.png', None, [300, 450, 600, 1080]),
     'year-skyline': ('year-skyline.png', None, [340, 510, 680, 1080]),
