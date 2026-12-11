@@ -166,13 +166,16 @@ const BLANK = async ({ shot, boxes }) => {
     const x = Math.max(0, Math.floor(b.x)), y = Math.max(0, Math.floor(b.y));
     const w = Math.min(c.width - x, Math.ceil(b.w)), h = Math.min(c.height - y, Math.ceil(b.h));
     const d = g.getImageData(x, y, w, h).data;
-    let n = 0, sum = 0, sq = 0;
+    let n = 0, sum = 0, sq = 0, bare = 0;
     for (let k = 0; k < d.length; k += 16) {
       const v = 0.2126 * d[k] + 0.7152 * d[k + 1] + 0.0722 * d[k + 2];
       n++; sum += v; sq += v * v;
+      if (d[k + 3] < 255) bare++;
     }
     const sd = Math.sqrt(Math.max(0, sq / n - (sum / n) ** 2));
-    return { ...b, sd };
+    // (unpainted: the share of the box the browser drew nothing in at all, as a busy
+    // compositor can leave a playing clip in a window this tall.)
+    return { ...b, sd, unpainted: bare / n };
   });
 };
 // Every picture and clip on the page that is shown, and where.
@@ -316,12 +319,18 @@ for (const theme of themes) {
         await page.waitForTimeout(150);
       }
       const late = await page.evaluate(SETTLE);
-      await page.waitForTimeout(200);
-      const whole = await page.screenshot();
+      // A box left unpainted is the shot's fault, not the page's: taken again, up to
+      // three times, before it counts.
+      let whole, media;
+      for (let i = 0; i < 3; i++) {
+        await page.waitForTimeout(200 + 800 * i);
+        whole = await page.screenshot();
+        media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
+        if (!media.some((m) => m.unpainted > 0.01)) break;
+      }
       if (size[0] !== 768) writeFileSync(join(OUT, `full-${file}`), whole);
-      const media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
-      const blank = media.filter((m) => m.sd < 4);
-      check(late.length === 0 && blank.length === 0, `${tag}: all ${media.length} pictures and clips show something${late.length ? "; still loading: " + late.join(", ") : ""}${blank.length ? "; blank: " + blank.map((m) => `${m.clip || m.what} (${m.sd.toFixed(1)})`).join(", ") : ""}`);
+      const blank = media.filter((m) => m.sd < 4 || m.unpainted > 0.01);
+      check(late.length === 0 && blank.length === 0, `${tag}: all ${media.length} pictures and clips show something${late.length ? "; still loading: " + late.join(", ") : ""}${blank.length ? "; blank: " + blank.map((m) => `${m.clip || m.what} (sd ${m.sd.toFixed(1)}, ${(m.unpainted * 100).toFixed(0)}% unpainted)`).join(", ") : ""}`);
       const split = await page.evaluate(SPLIT);
       check(split.length === 0, `${tag}: no word broken across two lines${split.length ? ": " + split.slice(0, 8).join(", ") : ""}`);
       const boxes = await page.evaluate(BOXES);
@@ -420,7 +429,7 @@ for (const mode of ["no script", "less motion"]) {
   const late = await page.evaluate(SETTLE);
   const whole = await page.screenshot();
   const media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
-  const blank = media.filter((m) => m.sd < 4);
+  const blank = media.filter((m) => m.sd < 4 || m.unpainted > 0.01);
   check(media.length > 10 && late.length === 0 && blank.length === 0, `${mode}: all ${media.length} pictures show a still${blank.length ? "; blank: " + blank.map((m) => m.clip || m.what).join(", ") : ""}${late.length ? "; not in: " + late.join(", ") : ""}`);
   writeFileSync(join(OUT, `full-home-${mode.replace(" ", "-")}-1440.png`), whole);
   await ctx.close();
