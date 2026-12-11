@@ -9,7 +9,7 @@
 import { DEFAULT_RADIO_MANIFEST } from "./house_radio_manifest.js";
 import { validateTrack, YT_ID_RE, isAllowedOrigin } from "./public_room.js";
 import { RoomModeration, MAX_TRACK_DURATION_MS } from "./moderation.js";
-import { signInternalAuth, readJsonBody, safeString, checkV060Ready } from "./auth_utils.js";
+import { signInternalAuth, readJsonBody, safeString, checkV060Ready, clientIpFromRequest, checkRouteRateLimit } from "./auth_utils.js";
 
 export const STATION_IDS = Object.freeze(["chill", "house", "hiphop", "citypop", "phonk"]);
 export const MIN_RADIO_TRACK_MS = 10_000;
@@ -290,6 +290,10 @@ export async function routeRadio(request, env, url) {
     if (!isAllowedOrigin(request, env)) {
       return jsonResponse({ error: "origin_not_allowed" }, 403);
     }
+    const ip = clientIpFromRequest(request);
+    if (!(await checkRouteRateLimit(env, "RADIO_JOIN", ip))) {
+      return jsonResponse({ error: "rate_limited" }, 429);
+    }
     const ready = checkV060Ready(env);
     if (!ready.ok) return jsonResponse({ error: ready.reason }, 503);
     const id = joinMatch[1];
@@ -306,7 +310,7 @@ export async function routeRadio(request, env, url) {
     const door = `radio_${id}_0001`;
     const state = station.currentState(Date.now(), 1);
     const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
-    const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now });
+    const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now, tracks: stManifest.tracks, epoch_ms: 0 });
     const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", door, cfgRaw);
     await stub.fetch(new Request("https://public-room/internal/config", {
       method: "POST",

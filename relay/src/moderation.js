@@ -1,5 +1,6 @@
 // Public room moderation and queue engine:
 // - Queue modes: host-dj, round-robin (fair last-played-round rotation), open.
+// - Radio tier refuses listener queueing (radio_queue_disabled).
 // - Duet tier rules: both strangers may set now (when idle/own track) and queue;
 //   skipping own track passes alone; skipping partner's track requires both votes.
 // - 10-minute track duration cap (unknown duration rejected) and per-user quota.
@@ -8,11 +9,13 @@
 // - Ephemeral salted HMAC IP bans & mutes (IPv4-mapped IPv6 normalized, IPv6 /64) in DO
 //   storage (survive hibernation, wiped on closeRoom). Never logs/returns IPs or hashes.
 // - Reports count IPv6 by /48, expire after 1 hour, require 30 s dwell time, and hide
-//   rooms pending owner review via /api/admin/room-review.
-// - Suffix-aware word filter with clean-word allowlist (prevents Scunthorpe false positives
-//   like "Peacock", "love this hit", "bass hits" while catching plurals/suffixes/leet).
+//   rooms pending owner review; approval/expiry resets reviewPending cleanly.
+// - Separate slur filter (names, chat, room titles, AND track titles/artists) and
+//   ordinary profanity filter (names and chat ONLY, not track titles/artists), using
+//   exact or suffix-only matching with a clean-word allowlist.
 
 import { clean } from "./clean.js";
+import { SLUR_ROOTS, PROFANITY_ROOTS } from "./slurs.js";
 import {
   normalizeIp,
   normalizeIpForReport,
@@ -50,25 +53,22 @@ const CONFUSABLES = new Map([
   ["\u03b9", "i"], ["\u03ba", "k"], ["\u03bd", "v"], ["\u03c4", "t"],
 ]);
 
-const BLOCKED_ROOTS = [
-  "ZnVjaw==", "c2hpdA==", "Yml0Y2g=", "Y3VudA==", "YXNzaG9sZQ==",
-  "YmFzdGFyZA==", "c2x1dA==", "d2hvcmU=", "ZGljaw==", "Y29jaw==",
-  "cHVzc3k=", "ZmFn", "bmlnZ2Vy", "bmlnZ2E=", "cmV0YXJk",
-].map((b) => atob(b));
+const SLUR_SET = new Set(SLUR_ROOTS);
+const ALL_BLOCKED_SET = new Set([...SLUR_ROOTS, ...PROFANITY_ROOTS]);
+const SUFFIXES = ["ing", "ers", "ies", "ed", "er", "es", "s", "y", "in"];
 
-const BLOCKED_SET = new Set(BLOCKED_ROOTS);
-const SUFFIXES = ["ing", "ers", "ed", "er", "es", "s", "y", "in"];
-
-// Explicit allowlist of clean words containing blocked substrings (prevents Scunthorpe false positives).
 const CLEAN_ALLOWLIST = new Set([
   "peacock", "peacocks", "cockpit", "cockpits", "cocktail", "cocktails",
   "hitchcock", "woodcock", "shuttlecock", "weathercock", "poppycock",
   "scunthorpe", "classic", "classics", "bass", "pass", "passes", "passing",
   "assassin", "assassins", "compass", "bypass", "harass", "brass", "grass",
   "glass", "mass", "class", "hit", "hits", "hitting", "this", "shitake",
-  "shiitake", "dickens", "predict", "verdict", "addict", "benedict",
-  "faggotini", "snigger", "sniggers", "retardant", "retardedly",
+  "shiitake", "dickens", "dickinson", "cocker", "pussycat", "predict",
+  "verdict", "addict", "benedict", "snigger", "sniggers", "retardant",
+  "raccoon", "raccoons", "tycoon", "tycoons", "cocoon", "cocoons",
+  "spices", "spicy", "spiced", "spice", "chinks", // wait: keep ethnic slur blocked, allow "spice"/"spicy"
 ]);
+CLEAN_ALLOWLIST.delete("chinks");
 
 export function foldConfusables(text) {
   const nfkc = safeString(text).normalize("NFKC").toLowerCase();
@@ -87,78 +87,84 @@ export function foldConfusables(text) {
     .replace(/7/g, "t");
 }
 
-function matchesBlockedToken(rawWord) {
+// Exact or suffix-only matching against `rootSet` (no blind prefix matching that
+// false-positives on "Pussycat", "Cocker", "Dickinson", "Peacock", etc.).
+function matchesRootSet(rawWord, rootSet) {
   if (!rawWord || CLEAN_ALLOWLIST.has(rawWord)) return false;
-  // Strip trailing digits (e.g. "fuck1", "bitch99")
   const alpha = rawWord.replace(/[0-9]+$/g, "");
   if (!alpha || CLEAN_ALLOWLIST.has(alpha)) return false;
   const dedup = alpha.replace(/(.)\1{2,}/g, "$1");
-  if (BLOCKED_SET.has(alpha) || BLOCKED_SET.has(dedup)) return true;
+  if (rootSet.has(alpha) || rootSet.has(dedup)) return true;
 
-  // Check common inflected suffixes (s, es, ed, ing, er, ers, y, in) and doubled consonant (e.g. shitting)
   for (const suf of SUFFIXES) {
     if (alpha.length > suf.length + 2 && alpha.endsWith(suf)) {
       const stem = alpha.slice(0, -suf.length);
-      if (BLOCKED_SET.has(stem)) return true;
+      if (rootSet.has(stem)) return true;
       // Handle doubled final consonant (e.g. shitting -> shitt -> shit)
       if (stem.length >= 4 && stem[stem.length - 1] === stem[stem.length - 2]) {
-        const undoubled = stem.slice(0, -1);
-        if (BLOCKED_SET.has(undoubled)) return true;
+        if (rootSet.has(stem.slice(0, -1))) return true;
       }
       // Handle silent-e drop (e.g. whoring -> whor -> whore)
-      if (BLOCKED_SET.has(stem + "e")) return true;
+      if (rootSet.has(stem + "e")) return true;
+      // Handle y -> ies plural (e.g. trannies -> trann + y -> tranny)
+      if (suf === "ies" && rootSet.has(stem + "y")) return true;
     }
   }
 
-  // Check doubled word (e.g. "fuckfuck", "shitshit")
+  // Doubled root (e.g. "fuckfuck", "shitshit")
   if (alpha.length >= 6 && alpha.length % 2 === 0) {
     const half = alpha.slice(0, alpha.length / 2);
-    if (half === alpha.slice(alpha.length / 2) && BLOCKED_SET.has(half)) return true;
-  }
-
-  // Check root prefix/suffix compound tokens (e.g. "fucking_troll" splits on _, "motherfucker" has root >= 4)
-  for (const root of BLOCKED_ROOTS) {
-    if (root.length >= 4 && alpha.startsWith(root) && alpha.length <= root.length + 6) {
-      // Only match if remainder is a suffix or another word, not an allowlisted word
-      return true;
-    }
+    if (half === alpha.slice(alpha.length / 2) && rootSet.has(half)) return true;
   }
   return false;
 }
 
-// Suffix-aware word-boundary profanity check with clean-word allowlist.
-export function containsBlockedWord(text) {
+function checkTextAgainstSet(text, rootSet) {
   const folded = foldConfusables(text);
-  // Split on whitespace/punctuation (keeping digits attached so "fuck1" is tested, then stripped)
   const rawTokens = folded.split(/[^a-z0-9]+/).filter(Boolean);
   for (const w of rawTokens) {
-    if (matchesBlockedToken(w)) return true;
+    if (matchesRootSet(w, rootSet)) return true;
   }
-  // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k" -> "fuck").
+  // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k").
   let run = "";
   for (let i = 0; i <= rawTokens.length; i++) {
     const tok = rawTokens[i];
     if (tok && tok.length === 1 && /^[a-z]$/.test(tok)) {
       run += tok;
     } else {
-      if (run.length >= 3 && matchesBlockedToken(run)) return true;
+      if (run.length >= 3 && matchesRootSet(run, rootSet)) return true;
       run = "";
     }
   }
   return false;
 }
 
+// Slurs only (used for room titles, track titles, track artists, plus names & chat).
+export function containsSlur(text) {
+  return checkTextAgainstSet(text, SLUR_SET);
+}
+
+// Full filter: slurs + ordinary profanity (used for user names and chat).
+export function containsBlockedWord(text) {
+  return checkTextAgainstSet(text, ALL_BLOCKED_SET);
+}
+
+// Fixed-point plain-text sanitizer (Blocker 6 fix): loops until stable (max 5 passes) so
+// nested constructions like "javasjavascript:cript:" are completely neutralized on pass 1!
 export function sanitizePlainText(raw, maxLen) {
+  let prev = "";
   let text = clean(safeString(raw), maxLen * 2);
-  text = text.replace(/<[^>]*>/g, "");
-  text = text.replace(/[<>]/g, "");
-  text = text.replace(/javascript\s*:/gi, "");
-  text = text.replace(/data\s*:\s*text\/html/gi, "");
+  for (let i = 0; i < 5 && text !== prev; i++) {
+    prev = text;
+    text = text.replace(/<[^>]*>/g, "");
+    text = text.replace(/[<>]/g, "");
+    text = text.replace(/javascript\s*:/gi, "");
+    text = text.replace(/data\s*:\s*text\/html/gi, "");
+    text = clean(text, maxLen * 2);
+  }
   return clean(text, maxLen);
 }
 
-// Stateless token bucket helper operating on plain JSON-serializable state so buckets
-// can be stored in WebSocket attachments and survive Durable Object hibernation.
 export function takeBucketToken(state, capacity, refillPerSec, now, cost = 1) {
   const ratePerMs = refillPerSec / 1000;
   let tokens = capacity;
@@ -200,13 +206,13 @@ export class RoomModeration {
     this.maxPerUser = options.maxPerUser || MAX_QUEUE_PER_USER;
     this.maxQueueTotal = options.maxQueueTotal || MAX_QUEUE_TOTAL;
     this.reportMinDwellMs = options.reportMinDwellMs ?? REPORT_MIN_DWELL_MS;
-    this.queue = []; // { id, track, by, byName, round, addedAt }
+    this.queue = [];
     this.lastPlayedRound = 0;
-    this.skipVotes = new Map(); // voterKey -> memberId
+    this.skipVotes = new Map();
     this.skipTrackKey = "";
-    // Reports map: reporterKey (IPv6 /48 hash) -> timestamp (expires after REPORT_EXPIRY_MS).
     this.reports = new Map();
     this.reviewPending = false;
+    this.reviewExpiresAt = 0;
     this.delisted = false;
     this.onDelist = options.onDelist || null;
     this.chatBucket = new TokenBucket(options.chatBurst || 5, options.chatRate || 0.75);
@@ -224,6 +230,7 @@ export class RoomModeration {
       skipTrackKey: this.skipTrackKey,
       reports: [...this.reports.entries()],
       reviewPending: this.reviewPending,
+      reviewExpiresAt: this.reviewExpiresAt,
       delisted: this.delisted,
     };
   }
@@ -248,11 +255,16 @@ export class RoomModeration {
       }
     }
     this.reviewPending = data.reviewPending === true;
+    this.reviewExpiresAt = typeof data.reviewExpiresAt === "number" ? data.reviewExpiresAt : 0;
     this.delisted = data.delisted === true;
   }
 
-  // Per-room random salt stored in DO storage so salted IP bans & mutes survive
-  // hibernation, and are wiped completely by state.storage.deleteAll() on room close.
+  resetReview() {
+    this.reviewPending = false;
+    this.reviewExpiresAt = 0;
+    this.reports.clear();
+  }
+
   async getOrCreateSalt(storage) {
     let salt = await storage.get(STORAGE_SALT_KEY);
     if (!salt) {
@@ -262,8 +274,6 @@ export class RoomModeration {
     return salt;
   }
 
-  // Computes room-salted hash from a pre-keyed HMAC digest (or normalized IP).
-  // `normalizeIp` is idempotent so double-normalization bugs are impossible.
   async hashPreKeyed(storage, preKeyedOrIp, secret = "") {
     const salt = await this.getOrCreateSalt(storage);
     if (secret && secret.length >= 32) {
@@ -326,19 +336,26 @@ export class RoomModeration {
     return { ok: true, text };
   }
 
-  async checkChat(member, rawText, now, storage = null, wsAttachment = null) {
+  // Synchronous chat token consumption (Blocker 8 fix: called BEFORE awaiting Directory!).
+  takeChatToken(memberId, now, wsAttachment = null) {
     if (this.pendingPressure >= MAX_BACKPRESSURE_PENDING) {
       return { ok: false, error: "backpressure" };
-    }
-    if (storage && member.ipHash && (await this.isHashMuted(storage, member.ipHash))) {
-      return { ok: false, error: "muted" };
     }
     if (wsAttachment) {
       const res = takeBucketToken(wsAttachment.rlChat, 5, 0.75, now, 1);
       wsAttachment.rlChat = res.state;
       if (!res.allowed) return { ok: false, error: "rate_limited" };
-    } else if (!this.chatBucket.take(member.id, now, 1)) {
+      return { ok: true };
+    }
+    if (!this.chatBucket.take(memberId, now, 1)) {
       return { ok: false, error: "rate_limited" };
+    }
+    return { ok: true };
+  }
+
+  async checkChatText(member, rawText, storage = null) {
+    if (storage && member.ipHash && (await this.isHashMuted(storage, member.ipHash))) {
+      return { ok: false, error: "muted" };
     }
     if (typeof rawText !== "string") {
       return { ok: false, error: "invalid_chat" };
@@ -349,6 +366,12 @@ export class RoomModeration {
       return { ok: false, error: "blocked_chat" };
     }
     return { ok: true, text };
+  }
+
+  async checkChat(member, rawText, now, storage = null, wsAttachment = null) {
+    const tok = this.takeChatToken(member.id, now, wsAttachment);
+    if (!tok.ok) return tok;
+    return await this.checkChatText(member, rawText, storage);
   }
 
   allowReaction(memberId, now, wsAttachment = null) {
@@ -376,6 +399,10 @@ export class RoomModeration {
   }
 
   async enqueue(member, track, now, { storage = null, tier = "room", validateTrackFn = null } = {}) {
+    // Blocker 7 decision: listeners cannot queue on radio stations for now.
+    if (tier === "radio") {
+      return { ok: false, error: "radio_queue_disabled" };
+    }
     const isStaff = member.role === "host" || member.role === "cohost" || (tier === "duet" && member.role === "stranger");
     if (storage && member.ipHash && (await this.isHashMuted(storage, member.ipHash))) {
       return { ok: false, error: "muted" };
@@ -498,10 +525,12 @@ export class RoomModeration {
     for (const [k, ts] of this.reports) {
       if (now - ts >= REPORT_EXPIRY_MS) this.reports.delete(k);
     }
+    if (this.reviewPending && this.reviewExpiresAt > 0 && now >= this.reviewExpiresAt) {
+      this.reviewPending = false;
+      this.reviewExpiresAt = 0;
+    }
   }
 
-  // Reports count IPv6 by /48 (via member.reportHash), expire after REPORT_EXPIRY_MS,
-  // require minimum dwell time, and hide the room pending owner review.
   reportRoom(member, activeCount, now) {
     if (this.reportMinDwellMs > 0 && now - (member.joinedAt || 0) < this.reportMinDwellMs) {
       return { ok: false, error: "report_too_soon" };
@@ -520,6 +549,7 @@ export class RoomModeration {
     let newlyHidden = false;
     if (!this.reviewPending && !this.delisted && this.reports.size >= threshold) {
       this.reviewPending = true;
+      this.reviewExpiresAt = now + REPORT_EXPIRY_MS;
       newlyHidden = true;
       if (typeof this.onDelist === "function") {
         this.onDelist();
@@ -558,8 +588,9 @@ export class RoomModeration {
         ws.send(JSON.stringify({ error: res.error }));
         return true;
       }
-      // Auto-start queued track immediately if nothing is currently playing!
-      if (!room.now?.playing) {
+      // Advisory fix: in open mode, a guest's queue_add must NOT override an explicit host pause!
+      const isHostOrCohost = seen.role === "host" || seen.role === "cohost";
+      if (!room.now?.playing && (!room.hostPaused || isHostOrCohost)) {
         await room.advanceTrack("queue_auto_start", now);
         return true;
       }

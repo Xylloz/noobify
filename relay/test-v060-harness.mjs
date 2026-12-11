@@ -276,14 +276,24 @@ export async function makeFullEnv(overrides = {}) {
       setNow(ms);
       const inst = rooms.get(door);
       if (!inst) return;
-      for (let i = 0; i < 20 && inst.kv.getAlarm() !== null && inst.kv.getAlarm() <= Date.now(); i++) {
+      const windowStart = Date.now();
+      let firesInSec = 0;
+      while (inst.kv.getAlarm() !== null && inst.kv.getAlarm() <= Date.now()) {
+        if (Date.now() - windowStart < 1000 && ++firesInSec > 5) {
+          throw new Error(`RUNAWAY_ALARM_LOOP in PublicRoom(${door}): >5 alarms in 1 virtual second`);
+        }
         inst.kv.clearAlarm();
         await inst.room.alarm();
       }
     },
     advanceDir: async (ms, setNow) => {
       setNow(ms);
-      for (let i = 0; i < 10 && dirStore.getAlarm() !== null && dirStore.getAlarm() <= Date.now(); i++) {
+      const windowStart = Date.now();
+      let firesInSec = 0;
+      while (dirStore.getAlarm() !== null && dirStore.getAlarm() <= Date.now()) {
+        if (Date.now() - windowStart < 1000 && ++firesInSec > 5) {
+          throw new Error("RUNAWAY_ALARM_LOOP in Directory: >5 alarms in 1 virtual second");
+        }
         dirStore.clearAlarm();
         await dirObj.alarm();
       }
@@ -292,7 +302,12 @@ export async function makeFullEnv(overrides = {}) {
       setNow(ms);
       const sh = mmShards.get(`vibe:${vibe}`);
       if (!sh) return;
-      for (let i = 0; i < 10 && sh.kv.getAlarm() !== null && sh.kv.getAlarm() <= Date.now(); i++) {
+      const windowStart = Date.now();
+      let firesInSec = 0;
+      while (sh.kv.getAlarm() !== null && sh.kv.getAlarm() <= Date.now()) {
+        if (Date.now() - windowStart < 1000 && ++firesInSec > 5) {
+          throw new Error(`RUNAWAY_ALARM_LOOP in Matchmaker(${vibe}): >5 alarms in 1 virtual second`);
+        }
         sh.kv.clearAlarm();
         await sh.mm.alarm();
       }

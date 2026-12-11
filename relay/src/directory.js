@@ -1,15 +1,16 @@
 // Public room Directory: SQLite-backed Durable Object (not KV).
-// - GET /api/rooms?tag=&sort=momentum|listeners|fresh&limit=&offset= with 5 s Cache API
-//   edge TTL, known-tag allowlist, and clamped offset (0..200) so query params cannot bust cache.
-// - POST /api/rooms/quick-join: picks an active room with >= 2 listeners and < 80% cap,
-//   excluding recently seen doors, with 4 KB body cap and per-IP rate limiting.
-// - Alarm GC drops rooms with no heartbeat for 60 s or silent/paused for > 10 min,
-//   erases expired delist tombstones, expired review hides, expired 24h match blocks,
-//   and expired rotated block salts.
-// - Separate HMAC domain tags for heartbeat, delist, hide-review, chat-status,
-//   admin-chat-kill, admin-review, and match-block.
-// - Persists relay-wide owner chat kill switch (fail-closed if row missing) and fans out
-//   kill notices to active open rooms.
+// - GET /api/rooms with 5 s Cache API edge TTL, known-tag allowlist, clamped offset (0..200),
+//   and dedicated per-route rate limiter (ROOMS_LIST).
+// - POST /api/rooms/quick-join with dedicated per-route limiter (ROOMS_JOIN) and 4 KB cap.
+// - Safe alarm GC (safeSetAlarm refuses past times; referenced expired salts never cause
+//   runaway loops) prunes rooms, tombstones, room_hides, match_receipts, match_blocks, and
+//   unreferenced expired salts.
+// - Single configurable MATCH_BLOCK_TTL_MS (default 24h; 0 = session-only, zero DB writes);
+//   salt rotation derived from the same constant; /internal/match-salts returns all live salts.
+// - Opaque match_receipts table: clients receive only a random 32-char receipt_id (never hashes).
+// - Separate room_hides table (survives 10-min pause) + GET/POST /api/admin/room-review.
+// - active_rooms table tracks listed, unlisted, and duet rooms for real kill-switch fan-out
+//   with retry and accurate delivery counting.
 
 import { clean } from "./clean.js";
 import {
@@ -22,6 +23,8 @@ import {
   jsonResponse,
   randomToken,
   safeString,
+  safeSetAlarm,
+  checkRouteRateLimit,
 } from "./auth_utils.js";
 
 export const DIRECTORY_NAME = "global";
@@ -29,10 +32,10 @@ export const DIRECTORY_CACHE_TTL_S = 5;
 export const HEARTBEAT_TIMEOUT_MS = 60_000;
 export const SILENT_TIMEOUT_MS = 10 * 60_000;
 export const DELIST_TOMBSTONE_MS = 24 * 3600_000;
-export const REVIEW_HIDE_TTL_MS = 60 * 60_000; // 1 hour cool-off pending owner review
-// Single named constant for cross-vibe matchmaker block lifetime (24 hours while owner decides).
+export const REVIEW_HIDE_TTL_MS = 60 * 60_000;
+// Single configurable lifetime constant for cross-vibe matchmaker blocks AND salt rotation
+// (24 hours by default; set env.MATCH_BLOCK_TTL_MS = "0" for session-only with zero DB writes).
 export const MATCH_BLOCK_TTL_MS = 24 * 3600_000;
-export const MATCH_SALT_ROTATE_MS = 24 * 3600_000;
 export const MAX_BLOCKS_PER_USER = 50;
 export const MAX_TOTAL_BLOCKS = 100_000;
 export const QUICK_JOIN_MIN_LISTENERS = 2;
@@ -44,7 +47,16 @@ export const MAX_PAGE_OFFSET = 200;
 export const KNOWN_TAGS = new Set(["anything", "chill", "hiphop", "house", "citypop", "phonk", "rock"]);
 
 const DOOR_ID = /^[A-Za-z0-9_-]{8,64}$/;
+const RECEIPT_RE = /^[A-Za-z0-9_-]{24,64}$/;
 const SORTS = new Set(["momentum", "listeners", "fresh"]);
+
+export function getBlockTtlMs(env) {
+  if (env && env.MATCH_BLOCK_TTL_MS !== undefined && env.MATCH_BLOCK_TTL_MS !== "") {
+    const n = Number(env.MATCH_BLOCK_TTL_MS);
+    if (Number.isFinite(n) && n >= 0) return Math.floor(n);
+  }
+  return MATCH_BLOCK_TTL_MS;
+}
 
 export async function signRoomAuth(secret, door, rawBody, ts = Date.now(), tag = "heartbeat") {
   return await signInternalAuth(secret, tag, door, rawBody, ts);
@@ -95,13 +107,26 @@ export class Directory {
         created_at INTEGER NOT NULL,
         last_heartbeat INTEGER NOT NULL,
         last_playing_at INTEGER NOT NULL,
-        delisted INTEGER NOT NULL DEFAULT 0,
-        review_pending INTEGER NOT NULL DEFAULT 0,
-        review_expires_at INTEGER NOT NULL DEFAULT 0
+        delisted INTEGER NOT NULL DEFAULT 0
       )
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_rooms_tag ON rooms(tag)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_rooms_hb ON rooms(last_heartbeat)");
+    // Separate table for all active rooms (listed, unlisted, duets) for kill-switch fan-out.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS active_rooms (
+        door TEXT PRIMARY KEY,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    // Separate table for report hides so pausing 10 min & relisting cannot escape a hide.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS room_hides (
+        door TEXT PRIMARY KEY,
+        hidden_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS delist_tombstones (
         door TEXT PRIMARY KEY,
@@ -134,6 +159,18 @@ export class Directory {
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_match_blocks_blocker ON match_blocks(blocker_hash)");
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_match_blocks_exp ON match_blocks(expires_at)");
+    // Opaque server-side match receipts (no hash or salt_id ever reaches a client).
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS match_receipts (
+        receipt_id TEXT PRIMARY KEY,
+        my_hash TEXT NOT NULL,
+        peer_hash TEXT NOT NULL,
+        peer_match_id TEXT NOT NULL,
+        salt_id INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+    this.sql.exec("CREATE INDEX IF NOT EXISTS idx_match_receipts_exp ON match_receipts(expires_at)");
     this._initialized = true;
   }
 
@@ -145,37 +182,46 @@ export class Directory {
       hbCutoff,
       silentCutoff,
     );
-    // Clear expired review hides automatically after cool-off.
-    this.sql.exec(
-      "UPDATE rooms SET review_pending = 0, review_expires_at = 0 WHERE review_pending = 1 AND review_expires_at <= ?",
-      now,
-    );
+    this.sql.exec("DELETE FROM room_hides WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM delist_tombstones WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM match_blocks WHERE expires_at <= ?", now);
-    // Erase expired rotated salts that are no longer referenced by any live block row!
+    this.sql.exec("DELETE FROM match_receipts WHERE expires_at <= ?", now);
+    // Erase expired salts no longer referenced by any live block or live receipt!
     this.sql.exec(
-      "DELETE FROM match_block_salts WHERE expires_at <= ? AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_blocks)",
+      `DELETE FROM match_block_salts
+       WHERE expires_at <= ?
+         AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_blocks)
+         AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_receipts)`,
       now,
     );
   }
 
   async scheduleAlarm(now) {
     const r1 = this.sql.exec(
-      "SELECT MIN(last_heartbeat) AS min_hb, MIN(CASE WHEN playing = 0 THEN last_playing_at ELSE NULL END) AS min_silent, MIN(CASE WHEN review_pending = 1 THEN review_expires_at ELSE NULL END) AS min_rev FROM rooms",
+      "SELECT MIN(last_heartbeat) AS min_hb, MIN(CASE WHEN playing = 0 THEN last_playing_at ELSE NULL END) AS min_silent FROM rooms",
     ).toArray()[0];
-    const r2 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM delist_tombstones").toArray()[0];
-    const r3 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_blocks").toArray()[0];
-    const r4 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_block_salts").toArray()[0];
+    const r2 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM delist_tombstones WHERE expires_at > ?", now).toArray()[0];
+    const r3 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_blocks WHERE expires_at > ?", now).toArray()[0];
+    // Blocker 1 fix: ONLY consider future expires_at for salts! Expired salts still referenced by
+    // live blocks/receipts will be pruned when those blocks/receipts expire (r3/r5), never looping!
+    const r4 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_block_salts WHERE expires_at > ?", now).toArray()[0];
+    const r5 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_receipts WHERE expires_at > ?", now).toArray()[0];
+    const r6 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM room_hides WHERE expires_at > ?", now).toArray()[0];
 
     const due = [];
-    if (r1?.min_hb != null) due.push(Number(r1.min_hb) + HEARTBEAT_TIMEOUT_MS + 1);
-    if (r1?.min_silent != null) due.push(Number(r1.min_silent) + SILENT_TIMEOUT_MS + 1);
-    if (r1?.min_rev != null) due.push(Number(r1.min_rev) + 1);
+    if (r1?.min_hb != null && Number(r1.min_hb) + HEARTBEAT_TIMEOUT_MS > now) {
+      due.push(Number(r1.min_hb) + HEARTBEAT_TIMEOUT_MS + 1);
+    }
+    if (r1?.min_silent != null && Number(r1.min_silent) + SILENT_TIMEOUT_MS > now) {
+      due.push(Number(r1.min_silent) + SILENT_TIMEOUT_MS + 1);
+    }
     if (r2?.min_exp != null) due.push(Number(r2.min_exp) + 1);
     if (r3?.min_exp != null) due.push(Number(r3.min_exp) + 1);
     if (r4?.min_exp != null) due.push(Number(r4.min_exp) + 1);
+    if (r5?.min_exp != null) due.push(Number(r5.min_exp) + 1);
+    if (r6?.min_exp != null) due.push(Number(r6.min_exp) + 1);
     if (due.length > 0) {
-      await this.state.storage.setAlarm(Math.max(now + 1, Math.min(...due)));
+      await safeSetAlarm(this.state.storage, Math.min(...due), now, 1000);
     } else {
       await this.state.storage.deleteAlarm();
     }
@@ -196,27 +242,40 @@ export class Directory {
     );
   }
 
-  // Returns the active rotating block salt (rotates every MATCH_SALT_ROTATE_MS).
-  getOrRotateBlockSalt(now) {
-    const active = this.sql.exec(
-      "SELECT salt_id, salt, created_at, expires_at FROM match_block_salts WHERE expires_at > ? ORDER BY salt_id DESC LIMIT 1",
+  // Returns { active, salts } where `salts` includes the active salt PLUS any older salts
+  // still referenced by live match_blocks so blocks ALWAYS hold their full TTL across rotation!
+  getLiveBlockSalts(now) {
+    const ttl = getBlockTtlMs(this.env);
+    if (ttl <= 0) return { active: null, salts: [] };
+    let active = this.sql.exec(
+      "SELECT salt_id, salt, expires_at FROM match_block_salts WHERE expires_at > ? ORDER BY salt_id DESC LIMIT 1",
       now,
     ).toArray()[0];
-    if (active) {
-      return { salt_id: Number(active.salt_id), salt: active.salt, expires_at: Number(active.expires_at) };
+    if (!active) {
+      const salt = randomToken(32);
+      const exp = now + ttl; // rotation derived from the single MATCH_BLOCK_TTL_MS constant!
+      this.sql.exec(
+        "INSERT INTO match_block_salts (salt, created_at, expires_at) VALUES (?, ?, ?)",
+        salt,
+        now,
+        exp,
+      );
+      active = this.sql.exec(
+        "SELECT salt_id, salt, expires_at FROM match_block_salts ORDER BY salt_id DESC LIMIT 1",
+      ).toArray()[0];
     }
-    const salt = randomToken(32);
-    const exp = now + MATCH_SALT_ROTATE_MS;
-    this.sql.exec(
-      "INSERT INTO match_block_salts (salt, created_at, expires_at) VALUES (?, ?, ?)",
-      salt,
+    const allLive = this.sql.exec(
+      `SELECT salt_id, salt, expires_at FROM match_block_salts
+       WHERE expires_at > ?
+          OR salt_id IN (SELECT DISTINCT salt_id FROM match_blocks WHERE expires_at > ?)
+       ORDER BY salt_id DESC`,
       now,
-      exp,
-    );
-    const inserted = this.sql.exec(
-      "SELECT salt_id, salt, expires_at FROM match_block_salts ORDER BY salt_id DESC LIMIT 1",
-    ).toArray()[0];
-    return { salt_id: Number(inserted.salt_id), salt: inserted.salt, expires_at: Number(inserted.expires_at) };
+      now,
+    ).toArray();
+    return {
+      active: { salt_id: Number(active.salt_id), salt: active.salt, expires_at: Number(active.expires_at) },
+      salts: allLive.map((s) => ({ salt_id: Number(s.salt_id), salt: s.salt, expires_at: Number(s.expires_at) })),
+    };
   }
 
   async fetch(request) {
@@ -225,8 +284,30 @@ export class Directory {
     const now = Date.now();
     const secret = this.env.DIRECTORY_SECRET || "";
 
-    // Internal relay-wide chat kill switch status (read before every chat message;
-    // returns missing=true if row does not exist so PublicRoom fails closed!).
+    // Register / unregister active rooms (listed, unlisted, AND duets) for kill-switch fan-out.
+    if (url.pathname === "/internal/active-room" && request.method === "POST") {
+      const parsed = await readJsonBody(request);
+      if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+      const door = safeString(parsed.body.door);
+      if (!DOOR_ID.test(door)) return jsonResponse({ error: "bad_door" }, 400);
+      const authHeader = request.headers.get("X-Noobify-Room-Auth") || "";
+      if (!(await verifyInternalAuth(secret, "active-room", door, authHeader, parsed.raw, now))) {
+        return jsonResponse({ error: "forbidden" }, 403);
+      }
+      if (parsed.body.active === false) {
+        this.sql.exec("DELETE FROM active_rooms WHERE door = ?", door);
+      } else {
+        this.sql.exec(
+          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+          door,
+          now,
+        );
+      }
+      return jsonResponse({ ok: true });
+    }
+
+    // Internal relay-wide chat kill switch status.
     if (url.pathname === "/internal/chat-status" && request.method === "GET") {
       const authHeader = request.headers.get("X-Noobify-Room-Auth") || "";
       if (!(await verifyInternalAuth(secret, "chat-status", "global", authHeader, "", now))) {
@@ -239,7 +320,7 @@ export class Directory {
       return jsonResponse({ chat_killed: row.value !== "0", missing: false, updated_at: row.updatedAt });
     }
 
-    // Internal relay-wide chat kill switch toggle + returns active doors for fan-out.
+    // Internal relay-wide chat kill switch toggle + returns ALL active doors (listed, unlisted, duets).
     if (url.pathname === "/internal/chat-kill" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -249,11 +330,42 @@ export class Directory {
       }
       const disabled = parsed.body.disabled !== false;
       this.setSetting("chat_killed", disabled ? "1" : "0", now);
-      const activeDoors = this.sql.exec("SELECT door FROM rooms").toArray().map((r) => r.door);
-      return jsonResponse({ ok: true, chat_killed: disabled, updated_at: now, active_doors: activeDoors });
+      const doorsSet = new Set([
+        ...this.sql.exec("SELECT door FROM rooms").toArray().map((r) => r.door),
+        ...this.sql.exec("SELECT door FROM active_rooms").toArray().map((r) => r.door),
+      ]);
+      return jsonResponse({ ok: true, chat_killed: disabled, updated_at: now, active_doors: [...doorsSet] });
     }
 
-    // Internal owner review decision (approve or delist a hidden room).
+    // Internal owner list of hidden rooms pending review.
+    if (url.pathname === "/internal/room-review-list" && request.method === "GET") {
+      const authHeader = request.headers.get("X-Noobify-Room-Auth") || "";
+      if (!(await verifyInternalAuth(secret, "admin-review", "global", authHeader, "", now))) {
+        return jsonResponse({ error: "forbidden" }, 403);
+      }
+      this.pruneStale(now);
+      const rows = this.sql.exec(
+        `SELECT h.door, h.hidden_at, h.expires_at, r.title, r.tag, r.listeners
+         FROM room_hides h
+         LEFT JOIN rooms r ON r.door = h.door
+         WHERE h.expires_at > ?
+         ORDER BY h.hidden_at DESC
+         LIMIT 100`,
+        now,
+      ).toArray();
+      return jsonResponse({
+        pending: rows.map((r) => ({
+          door: r.door,
+          hidden_at: Number(r.hidden_at),
+          expires_at: Number(r.expires_at),
+          title: r.title || "",
+          tag: r.tag || "",
+          listeners: r.listeners != null ? Number(r.listeners) : 0,
+        })),
+      });
+    }
+
+    // Internal owner review decision (approve or delist).
     if (url.pathname === "/internal/room-review" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -266,11 +378,12 @@ export class Directory {
       if (!DOOR_ID.test(door) || (action !== "approve" && action !== "delist")) {
         return jsonResponse({ error: "invalid_review" }, 400);
       }
+      this.sql.exec("DELETE FROM room_hides WHERE door = ?", door);
       if (action === "approve") {
-        this.sql.exec("UPDATE rooms SET review_pending = 0, review_expires_at = 0, delisted = 0 WHERE door = ?", door);
+        this.sql.exec("UPDATE rooms SET delisted = 0 WHERE door = ?", door);
         this.sql.exec("DELETE FROM delist_tombstones WHERE door = ?", door);
       } else {
-        this.sql.exec("UPDATE rooms SET delisted = 1, review_pending = 0 WHERE door = ?", door);
+        this.sql.exec("UPDATE rooms SET delisted = 1 WHERE door = ?", door);
         this.sql.exec(
           `INSERT INTO delist_tombstones (door, delisted_at, expires_at) VALUES (?, ?, ?)
            ON CONFLICT(door) DO UPDATE SET delisted_at = excluded.delisted_at, expires_at = excluded.expires_at`,
@@ -283,19 +396,97 @@ export class Directory {
       return jsonResponse({ ok: true, door, action });
     }
 
-    // Internal matchmaker cross-vibe rotating block salt retrieval.
-    if (url.pathname === "/internal/match-salt" && request.method === "GET") {
+    // Internal matchmaker live salts retrieval (active + all salts referenced by live blocks).
+    if ((url.pathname === "/internal/match-salt" || url.pathname === "/internal/match-salts") && request.method === "GET") {
       const authHeader = request.headers.get("X-Noobify-Room-Auth") || "";
       if (!(await verifyInternalAuth(secret, "match-block", "salt", authHeader, "", now))) {
         return jsonResponse({ error: "forbidden" }, 403);
       }
       this.pruneStale(now);
-      const active = this.getOrRotateBlockSalt(now);
+      const live = this.getLiveBlockSalts(now);
       await this.scheduleAlarm(now);
-      return jsonResponse(active);
+      if (url.pathname === "/internal/match-salt" && live.active) {
+        return jsonResponse({ ...live.active, salts: live.salts });
+      }
+      return jsonResponse(live);
     }
 
-    // Internal matchmaker cross-vibe block write (24h TTL, INSERT OR IGNORE so re-block never extends expiry).
+    // Internal opaque match receipt storage (Blocker 4: no hash or salt_id reaches client!).
+    if (url.pathname === "/internal/match-receipt" && request.method === "POST") {
+      const parsed = await readJsonBody(request);
+      if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+      const authHeader = request.headers.get("X-Noobify-Room-Auth") || "";
+      if (!(await verifyInternalAuth(secret, "match-block", "receipt", authHeader, parsed.raw, now))) {
+        return jsonResponse({ error: "forbidden" }, 403);
+      }
+      const ttl = getBlockTtlMs(this.env);
+      if (ttl <= 0) return jsonResponse({ ok: true, session_only: true });
+      this.pruneStale(now);
+      const { my_hash, peer_hash, peer_match_id, salt_id } = parsed.body;
+      if (typeof my_hash !== "string" || typeof peer_hash !== "string" || typeof peer_match_id !== "string" || !Number.isInteger(salt_id)) {
+        return jsonResponse({ error: "invalid_receipt" }, 400);
+      }
+      const receiptId = randomToken(32);
+      const exp = now + ttl;
+      this.sql.exec(
+        "INSERT INTO match_receipts (receipt_id, my_hash, peer_hash, peer_match_id, salt_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+        receiptId,
+        my_hash,
+        peer_hash,
+        peer_match_id,
+        salt_id,
+        exp,
+      );
+      await this.scheduleAlarm(now);
+      return jsonResponse({ ok: true, receipt_id: receiptId, expires_at: exp });
+    }
+
+    // Internal block by opaque receipt_id (Blocker 4: resolves hashes server-side only!).
+    if (url.pathname === "/internal/match-block-by-receipt" && request.method === "POST") {
+      const parsed = await readJsonBody(request);
+      if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+      const authHeader = request.headers.get("X-Noobify-Room-Auth") || "";
+      if (!(await verifyInternalAuth(secret, "match-block", "by-receipt", authHeader, parsed.raw, now))) {
+        return jsonResponse({ error: "forbidden" }, 403);
+      }
+      this.pruneStale(now);
+      const receiptId = safeString(parsed.body.receipt_id);
+      const peerMatchId = safeString(parsed.body.peer_match_id);
+      if (!RECEIPT_RE.test(receiptId) || !peerMatchId) {
+        return jsonResponse({ error: "not_a_match_participant" }, 403);
+      }
+      const rec = this.sql.exec(
+        "SELECT my_hash, peer_hash, peer_match_id, salt_id, expires_at FROM match_receipts WHERE receipt_id = ? AND expires_at > ?",
+        receiptId,
+        now,
+      ).toArray()[0];
+      if (!rec || rec.peer_match_id !== peerMatchId) {
+        return jsonResponse({ error: "not_a_match_participant" }, 403);
+      }
+      const pairKey = rec.my_hash < rec.peer_hash ? `${rec.my_hash}\0${rec.peer_hash}` : `${rec.peer_hash}\0${rec.my_hash}`;
+      const existing = this.sql.exec("SELECT expires_at FROM match_blocks WHERE pair_key = ? AND expires_at > ?", pairKey, now).toArray()[0];
+      if (existing) {
+        return jsonResponse({ ok: true, expires_at: Number(existing.expires_at), extended: false });
+      }
+      const userCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM match_blocks WHERE blocker_hash = ?", rec.my_hash).toArray()[0]?.c || 0);
+      if (userCnt >= MAX_BLOCKS_PER_USER) return jsonResponse({ error: "block_cap_reached" }, 429);
+      const totalCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM match_blocks").toArray()[0]?.c || 0);
+      if (totalCnt >= MAX_TOTAL_BLOCKS) return jsonResponse({ error: "global_block_cap_reached" }, 503);
+
+      const ttl = getBlockTtlMs(this.env);
+      const exp = now + ttl;
+      this.sql.exec(
+        "INSERT OR IGNORE INTO match_blocks (pair_key, blocker_hash, salt_id, expires_at) VALUES (?, ?, ?, ?)",
+        pairKey,
+        rec.my_hash,
+        Number(rec.salt_id),
+        exp,
+      );
+      await this.scheduleAlarm(now);
+      return jsonResponse({ ok: true, expires_at: exp });
+    }
+
+    // Internal matchmaker cross-vibe block write (direct, e.g. from live Matchmaker receipt).
     if (url.pathname === "/internal/match-block" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -303,27 +494,25 @@ export class Directory {
       if (!(await verifyInternalAuth(secret, "match-block", "add", authHeader, parsed.raw, now))) {
         return jsonResponse({ error: "forbidden" }, 403);
       }
+      const ttl = getBlockTtlMs(this.env);
+      if (ttl <= 0) return jsonResponse({ ok: true, expires_at: 0, session_only: true });
       this.pruneStale(now);
       const pairKey = safeString(parsed.body.pair_key);
       const blockerHash = safeString(parsed.body.blocker_hash);
-      const saltId = Number.isInteger(parsed.body.salt_id) ? parsed.body.salt_id : this.getOrRotateBlockSalt(now).salt_id;
+      const live = this.getLiveBlockSalts(now);
+      const saltId = Number.isInteger(parsed.body.salt_id) ? parsed.body.salt_id : live.active.salt_id;
       if (!pairKey || pairKey.length > 140 || !blockerHash || blockerHash.length > 64) {
         return jsonResponse({ error: "invalid_block" }, 400);
       }
       const existing = this.sql.exec("SELECT expires_at FROM match_blocks WHERE pair_key = ? AND expires_at > ?", pairKey, now).toArray()[0];
       if (existing) {
-        // Re-blocking MUST NOT extend another person's data lifetime!
         return jsonResponse({ ok: true, expires_at: Number(existing.expires_at), extended: false });
       }
       const userCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM match_blocks WHERE blocker_hash = ?", blockerHash).toArray()[0]?.c || 0);
-      if (userCnt >= MAX_BLOCKS_PER_USER) {
-        return jsonResponse({ error: "block_cap_reached" }, 429);
-      }
+      if (userCnt >= MAX_BLOCKS_PER_USER) return jsonResponse({ error: "block_cap_reached" }, 429);
       const totalCnt = Number(this.sql.exec("SELECT COUNT(*) AS c FROM match_blocks").toArray()[0]?.c || 0);
-      if (totalCnt >= MAX_TOTAL_BLOCKS) {
-        return jsonResponse({ error: "global_block_cap_reached" }, 503);
-      }
-      const exp = now + MATCH_BLOCK_TTL_MS;
+      if (totalCnt >= MAX_TOTAL_BLOCKS) return jsonResponse({ error: "global_block_cap_reached" }, 503);
+      const exp = now + ttl;
       this.sql.exec(
         "INSERT OR IGNORE INTO match_blocks (pair_key, blocker_hash, salt_id, expires_at) VALUES (?, ?, ?, ?)",
         pairKey,
@@ -385,7 +574,7 @@ export class Directory {
       const trackName = clean(safeString(body.track_name), 120);
 
       const existing = this.sql.exec(
-        "SELECT created_at, last_playing_at, delisted, review_pending, review_expires_at FROM rooms WHERE door = ?",
+        "SELECT created_at, last_playing_at, delisted FROM rooms WHERE door = ?",
         door,
       ).toArray()[0];
       const createdAt = existing ? Number(existing.created_at) : now;
@@ -396,12 +585,10 @@ export class Directory {
         return jsonResponse({ ok: true, door, dropped: "silent_timeout" });
       }
       const delisted = existing ? Number(existing.delisted) : 0;
-      const reviewPending = existing ? Number(existing.review_pending) : 0;
-      const reviewExp = existing ? Number(existing.review_expires_at) : 0;
 
       this.sql.exec(
-        `INSERT INTO rooms (door, title, tag, tier, listeners, cap, playing, momentum, track_name, created_at, last_heartbeat, last_playing_at, delisted, review_pending, review_expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO rooms (door, title, tag, tier, listeners, cap, playing, momentum, track_name, created_at, last_heartbeat, last_playing_at, delisted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(door) DO UPDATE SET
            title = excluded.title,
            tag = excluded.tag,
@@ -413,13 +600,13 @@ export class Directory {
            track_name = excluded.track_name,
            last_heartbeat = excluded.last_heartbeat,
            last_playing_at = excluded.last_playing_at`,
-        door, title, tag, tier, listeners, cap, playing, momentum, trackName, createdAt, now, lastPlayingAt, delisted, reviewPending, reviewExp,
+        door, title, tag, tier, listeners, cap, playing, momentum, trackName, createdAt, now, lastPlayingAt, delisted,
       );
       await this.scheduleAlarm(now);
-      return jsonResponse({ ok: true, door, delisted: delisted === 1, review_pending: reviewPending === 1 });
+      return jsonResponse({ ok: true, door, delisted: delisted === 1 });
     }
 
-    // Internal room-only hide-for-review endpoint (domain tag: "hide-review").
+    // Internal room-only hide-for-review endpoint (stored in separate room_hides table so pause/relist cannot escape!).
     if (url.pathname === "/internal/hide-review" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -429,13 +616,16 @@ export class Directory {
       if (!(await verifyInternalAuth(secret, "hide-review", door, authHeader, parsed.raw, now))) {
         return jsonResponse({ error: "forged_hide" }, 403);
       }
+      const exp = now + REVIEW_HIDE_TTL_MS;
       this.sql.exec(
-        "UPDATE rooms SET review_pending = 1, review_expires_at = ? WHERE door = ?",
-        now + REVIEW_HIDE_TTL_MS,
+        `INSERT INTO room_hides (door, hidden_at, expires_at) VALUES (?, ?, ?)
+         ON CONFLICT(door) DO UPDATE SET hidden_at = excluded.hidden_at, expires_at = excluded.expires_at`,
         door,
+        now,
+        exp,
       );
       await this.scheduleAlarm(now);
-      return jsonResponse({ ok: true, review_pending: true, expires_at: now + REVIEW_HIDE_TTL_MS });
+      return jsonResponse({ ok: true, review_pending: true, expires_at: exp });
     }
 
     // Internal room-only delist / remove endpoint (domain tag: "delist").
@@ -451,6 +641,7 @@ export class Directory {
       }
       if (body.remove === true) {
         this.sql.exec("DELETE FROM rooms WHERE door = ?", door);
+        this.sql.exec("DELETE FROM active_rooms WHERE door = ?", door);
       } else {
         this.sql.exec("UPDATE rooms SET delisted = 1 WHERE door = ?", door);
         this.sql.exec(
@@ -484,7 +675,7 @@ export class Directory {
             ? "ORDER BY created_at DESC, listeners DESC"
             : "ORDER BY momentum DESC, listeners DESC, created_at DESC";
 
-      const baseWhere = "WHERE delisted = 0 AND (review_pending = 0 OR review_expires_at <= ?)";
+      const baseWhere = "WHERE delisted = 0 AND door NOT IN (SELECT door FROM room_hides WHERE expires_at > ?)";
       const whereSql = tag ? `${baseWhere} AND tag = ?` : baseWhere;
       const countArgs = tag ? [now, tag] : [now];
       const totalRow = this.sql.exec(`SELECT COUNT(*) AS cnt FROM rooms ${whereSql}`, ...countArgs).toArray()[0];
@@ -517,7 +708,7 @@ export class Directory {
       );
     }
 
-    // Quick-join: POST /quick-join (4 KB body cap)
+    // Quick-join: POST /quick-join
     if (url.pathname === "/quick-join" && request.method === "POST") {
       this.pruneStale(now);
       const parsed = await readJsonBody(request);
@@ -529,7 +720,7 @@ export class Directory {
         ? new Set(body.exclude.filter((d) => typeof d === "string" && DOOR_ID.test(d)).slice(0, 50))
         : new Set();
 
-      const baseWhere = "WHERE delisted = 0 AND (review_pending = 0 OR review_expires_at <= ?) AND playing = 1 AND listeners >= ? AND (listeners * 100) < (cap * 80)";
+      const baseWhere = "WHERE delisted = 0 AND door NOT IN (SELECT door FROM room_hides WHERE expires_at > ?) AND playing = 1 AND listeners >= ? AND (listeners * 100) < (cap * 80)";
       const whereSql = tag ? `${baseWhere} AND tag = ?` : baseWhere;
       const args = tag ? [now, QUICK_JOIN_MIN_LISTENERS, tag] : [now, QUICK_JOIN_MIN_LISTENERS];
       const candidates = this.sql.exec(
@@ -571,16 +762,6 @@ export class Directory {
   }
 }
 
-async function checkPublicRateLimit(env, bindingName, ip) {
-  const lim = env?.[bindingName];
-  if (!lim || typeof lim.limit !== "function") return true;
-  try {
-    return (await lim.limit({ key: ip })).success;
-  } catch {
-    return true;
-  }
-}
-
 function checkOwnerBearer(request, env) {
   const ownerSecret = env?.OWNER_SECRET || "";
   if (typeof ownerSecret !== "string" || ownerSecret.length < MIN_SECRET_LEN) {
@@ -597,12 +778,31 @@ function checkOwnerBearer(request, env) {
   return { ok: true };
 }
 
+async function deliverChatKillWithRetry(env, door, raw) {
+  const roomStub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const rSig = await signInternalAuth(env.DIRECTORY_SECRET, "chat-kill", door, raw);
+      const res = await roomStub.fetch(new Request("https://public-room/internal/chat-kill", {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": rSig },
+        body: raw,
+      }));
+      if (res && res.ok) return true;
+    } catch {}
+  }
+  return false;
+}
+
 export async function routeDirectory(request, env, ctx, url) {
-  // Owner-authenticated relay-wide chat kill switch: POST /api/admin/chat-kill
-  // Persists in Directory SQLite AND fans out immediately to all active rooms!
+  // Owner-authenticated relay-wide chat kill switch: GET/POST /api/admin/chat-kill
   if (url.pathname === "/api/admin/chat-kill") {
     if (request.method !== "POST" && request.method !== "GET") {
       return new Response("GET or POST only\n", { status: 405, headers: { allow: "GET, POST" } });
+    }
+    const ip = clientIpFromRequest(request);
+    if (!(await checkRouteRateLimit(env, "OWNER_ADMIN", ip))) {
+      return jsonResponse({ error: "rate_limited" }, 429);
     }
     const authCheck = checkOwnerBearer(request, env);
     if (!authCheck.ok) return jsonResponse({ error: authCheck.error }, authCheck.status);
@@ -627,49 +827,73 @@ export async function routeDirectory(request, env, ctx, url) {
     }));
     if (!dirRes.ok) return dirRes;
     const data = await dirRes.json();
-    // Fan out kill/un-kill notice immediately to all active rooms!
+    // Fan out to ALL active rooms (listed, unlisted, duets), retry once, count ONLY real deliveries!
     const activeDoors = Array.isArray(data.active_doors) ? data.active_doors : [];
-    const fanOut = Promise.all(activeDoors.map(async (door) => {
-      try {
-        const roomStub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
-        const rSig = await signInternalAuth(env.DIRECTORY_SECRET, "chat-kill", door, raw);
-        await roomStub.fetch(new Request("https://public-room/internal/chat-kill", {
-          method: "POST",
-          headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": rSig },
-          body: raw,
-        }));
-      } catch {}
-    }));
-    await fanOut;
-    return jsonResponse({ ok: true, chat_killed: data.chat_killed, updated_at: data.updated_at, notified_rooms: activeDoors.length });
+    const results = await Promise.all(activeDoors.map((door) => deliverChatKillWithRetry(env, door, raw)));
+    const notifiedRooms = results.filter(Boolean).length;
+    return jsonResponse({
+      ok: true,
+      chat_killed: data.chat_killed,
+      updated_at: data.updated_at,
+      notified_rooms: notifiedRooms,
+      failed_rooms: activeDoors.length - notifiedRooms,
+    });
   }
 
-  // Owner-authenticated room review route: POST /api/admin/room-review
+  // Owner-authenticated room review route: GET (list pending) & POST (approve / delist)
   if (url.pathname === "/api/admin/room-review") {
-    if (request.method !== "POST") {
-      return new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
+    if (request.method !== "POST" && request.method !== "GET") {
+      return new Response("GET or POST only\n", { status: 405, headers: { allow: "GET, POST" } });
+    }
+    const ip = clientIpFromRequest(request);
+    if (!(await checkRouteRateLimit(env, "OWNER_ADMIN", ip))) {
+      return jsonResponse({ error: "rate_limited" }, 429);
     }
     const authCheck = checkOwnerBearer(request, env);
     if (!authCheck.ok) return jsonResponse({ error: authCheck.error }, authCheck.status);
+
+    const stub = env.DIRECTORY.get(env.DIRECTORY.idFromName(DIRECTORY_NAME));
+    if (request.method === "GET") {
+      const sig = await signInternalAuth(env.DIRECTORY_SECRET, "admin-review", "global", "");
+      return await stub.fetch(new Request("https://directory/internal/room-review-list", {
+        method: "GET",
+        headers: { "X-Noobify-Room-Auth": sig },
+      }));
+    }
     const parsed = await readJsonBody(request);
     if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-    const raw = JSON.stringify({ door: parsed.body.door, action: parsed.body.action });
+    const door = safeString(parsed.body.door);
+    const action = safeString(parsed.body.action);
+    const raw = JSON.stringify({ door, action });
     const sig = await signInternalAuth(env.DIRECTORY_SECRET, "admin-review", "global", raw);
-    const stub = env.DIRECTORY.get(env.DIRECTORY.idFromName(DIRECTORY_NAME));
-    return await stub.fetch(new Request("https://directory/internal/room-review", {
+    const res = await stub.fetch(new Request("https://directory/internal/room-review", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
       body: raw,
     }));
+    // On owner approval, reset the room's reviewPending state so future reports work again!
+    if (res.ok && action === "approve" && DOOR_ID.test(door)) {
+      try {
+        const roomStub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
+        const resetRaw = JSON.stringify({ door });
+        const rSig = await signInternalAuth(env.DIRECTORY_SECRET, "review-reset", door, resetRaw);
+        await roomStub.fetch(new Request("https://public-room/internal/review-reset", {
+          method: "POST",
+          headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": rSig },
+          body: resetRaw,
+        }));
+      } catch {}
+    }
+    return res;
   }
 
-  // GET /api/rooms (5 s Cache API edge TTL, known tags + clamped offset, per-IP rate limit)
+  // GET /api/rooms (dedicated ROOMS_LIST rate limiter + 5 s Cache API edge TTL)
   if (url.pathname === "/api/rooms" || url.pathname === "/api/rooms/") {
     if (request.method !== "GET") {
       return new Response("GET only\n", { status: 405, headers: { allow: "GET" } });
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkPublicRateLimit(env, "KNOCKS", ip))) {
+    if (!(await checkRouteRateLimit(env, "ROOMS_LIST", ip))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const { url: canonUrl, unknownTag, limit, offset } = normalizeRoomsCacheUrl(url);
@@ -701,13 +925,13 @@ export async function routeDirectory(request, env, ctx, url) {
     return res;
   }
 
-  // POST /api/rooms/quick-join (per-IP rate limit + 4 KB body cap)
+  // POST /api/rooms/quick-join (dedicated ROOMS_JOIN rate limiter + 4 KB cap)
   if (url.pathname === "/api/rooms/quick-join") {
     if (request.method !== "POST") {
       return new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkPublicRateLimit(env, "KNOCKS", ip))) {
+    if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const parsed = await readJsonBody(request);

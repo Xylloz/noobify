@@ -1,31 +1,32 @@
 // "Two Strangers, One Aux" 1-on-1 Matchmaker Durable Object:
 // - Server-minted random queue_token returned in POST /enqueue body; required in POST
-//   bodies for /status, /leave, and /block (never in URLs). Never handed to a neighbor
-//   at the same IP unless they already present the exact token.
-// - Partners see only a per-match opaque peer_match_id and a signed match_receipt
-//   (survives Matchmaker eviction for /block).
-// - Keyed HMAC-SHA256 address hashing with Directory's rotating salt (24h block TTL,
-//   re-block does not extend expiry); candidate checks batched by 25 and exact pair
-//   re-checked after final await.
-// - In-flight pairing lock + post-await re-check prevents pairing races.
-// - Fail-closed when PUBLIC_ROOMS, DIRECTORY, or DIRECTORY_SECRET (< 32 chars) is missing.
-// - Per-address rate limit (pruned in pruneMemory) + global circuit breaker (503 + Retry-After).
+//   bodies for /status, /leave, and /block (never in URLs).
+// - Multiple queue slots per shared address (MAX_QUEUE_SLOTS_PER_IP = 32) so 30 honest
+//   users behind one NAT/school/carrier can queue concurrently without stealing each
+//   other's tokens (neighbor never receives another user's token).
+// - Opaque random 32-char match_receipt stored server-side in Directory (no hash or
+//   salt_id ever reaches a client).
+// - Single configurable block lifetime (getBlockTtlMs, default 24h; 0 = session-only
+//   in memory with zero SQLite writes). Checks candidate pairs under EVERY live salt
+//   so blocks always last their full lifetime across salt rotation.
+// - Crafted-name / 400 client errors drop the offending user without tripping the vibe
+//   circuit breaker. Uses safeSetAlarm and dedicated per-route rate limiters.
 
 import { isAllowedOrigin } from "./public_room.js";
 import { sanitizePlainText, containsBlockedWord, takeBucketToken } from "./moderation.js";
-import { DIRECTORY_NAME, MATCH_BLOCK_TTL_MS } from "./directory.js";
+import { DIRECTORY_NAME, getBlockTtlMs } from "./directory.js";
 import {
   MIN_SECRET_LEN,
   randomToken,
   hmacSha256Hex,
   constantTimeEqual,
   signInternalAuth,
-  signSignedPayload,
-  verifySignedPayload,
   clientIpFromRequest,
   readJsonBody,
   jsonResponse,
   safeString,
+  safeSetAlarm,
+  checkRouteRateLimit,
 } from "./auth_utils.js";
 
 export const VIBES = Object.freeze(["anything", "chill", "hiphop", "house", "citypop", "phonk", "rock"]);
@@ -34,11 +35,12 @@ export const VIBE_SET = new Set(VIBES);
 export const WAIT_TIMEOUT_MS = 30_000;
 export const REPAIR_COOLDOWN_MS = 5 * 60_000;
 export const MAX_QUEUE_DEPTH = 500;
+export const MAX_QUEUE_SLOTS_PER_IP = 32;
 export const MAX_ENQUEUES_PER_WINDOW = 250;
 export const RATE_WINDOW_MS = 1_000;
 export const CIRCUIT_RETRY_AFTER_S = 5;
-export const PER_IP_ENQUEUE_BURST = 6;
-export const PER_IP_ENQUEUE_RATE = 1;
+export const PER_IP_ENQUEUE_BURST = 35;
+export const PER_IP_ENQUEUE_RATE = 5;
 const BLOCK_CHECK_BATCH = 25;
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
@@ -52,18 +54,19 @@ export class Matchmaker {
     this.state = state;
     this.env = env || {};
     this.epoch = randomToken(12);
-    this.queue = []; // Array<{ queueToken, ipHash, saltId, name, enqueuedAt, expiresAt }>
+    this.queue = []; // Array<{ queueToken, ipHash, hashesBySalt, saltId, name, enqueuedAt, expiresAt }>
     this.inFlight = new Set();
     this.cancelledInFlight = new Set();
     this.pendingResults = new Map();
-    this.matchReceipts = new Map();
+    this.matchReceipts = new Map(); // fallback for session-only mode (blockTtlMs === 0)
+    this.sessionBlocks = new Set(); // used ONLY when blockTtlMs === 0 (nothing written to SQLite)
     this.recentPairs = new Map();
     this.ipBuckets = new Map();
     this.windowTimestamps = [];
     this.circuitOpenUntil = 0;
     this.maxQueueDepth = Number(this.env.MATCH_MAX_QUEUE) || MAX_QUEUE_DEPTH;
     this.maxEnqueuesPerWindow = Number(this.env.MATCH_MAX_RATE) || MAX_ENQUEUES_PER_WINDOW;
-    this._saltInfo = null; // { salt_id, salt, expires_at }
+    this._saltsCache = null; // { active, salts, fetchedAt }
     this._lastMapPrune = 0;
   }
 
@@ -76,36 +79,68 @@ export class Matchmaker {
     );
   }
 
-  async _getBlockSalt(now) {
-    if (this._saltInfo && now < this._saltInfo.expires_at) return this._saltInfo;
+  async _getLiveSalts(now) {
+    const ttl = getBlockTtlMs(this.env);
+    if (ttl <= 0) return { active: null, salts: [] };
+    if (this._saltsCache && this._saltsCache.active && now < this._saltsCache.active.expires_at && now - this._saltsCache.fetchedAt < 60_000) {
+      return this._saltsCache;
+    }
     const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "salt", "", now);
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-    const res = await stub.fetch(new Request("https://directory/internal/match-salt", {
+    const res = await stub.fetch(new Request("https://directory/internal/match-salts", {
       method: "GET",
       headers: { "X-Noobify-Room-Auth": sig },
     }));
     if (!res.ok) throw new Error("salt_unavailable");
     const data = await res.json();
-    if (typeof data.salt !== "string" || data.salt.length < 16) throw new Error("salt_invalid");
-    this._saltInfo = {
-      salt_id: Number(data.salt_id),
-      salt: data.salt,
-      expires_at: Number(data.expires_at),
-    };
-    return this._saltInfo;
+    if (!data.active || typeof data.active.salt !== "string") throw new Error("salt_invalid");
+    this._saltsCache = { active: data.active, salts: Array.isArray(data.salts) ? data.salts : [data.active], fetchedAt: now };
+    return this._saltsCache;
   }
 
-  // Keyed HMAC-SHA256 with Worker secret + rotating salt (prevents offline IPv4 brute force).
-  async _hashIp(rawNormIp, now) {
-    const info = await this._getBlockSalt(now);
-    const ipHash = await hmacSha256Hex(this.env.DIRECTORY_SECRET, `mb:${info.salt}\0${rawNormIp}`);
-    return { ipHash, saltId: info.salt_id };
+  // Computes keyed HMAC-SHA256 under ALL live salts so a pair blocked under a previous
+  // still-live salt is ALWAYS detected across salt rotation (Blocker 3 fix)!
+  async _hashIpAllLiveSalts(rawNormIp, now) {
+    const ttl = getBlockTtlMs(this.env);
+    if (ttl <= 0) {
+      const h = await hmacSha256Hex(this.env.DIRECTORY_SECRET, `mb-session:${this.epoch}\0${rawNormIp}`);
+      return { ipHash: h, saltId: 0, hashesBySalt: { 0: h } };
+    }
+    const { active, salts } = await this._getLiveSalts(now);
+    const hashesBySalt = {};
+    for (const s of salts) {
+      hashesBySalt[s.salt_id] = await hmacSha256Hex(this.env.DIRECTORY_SECRET, `mb:${s.salt}\0${rawNormIp}`);
+    }
+    return { ipHash: hashesBySalt[active.salt_id], saltId: active.salt_id, hashesBySalt };
   }
 
-  // Batches candidate block checks by 25 so large queues NEVER exceed Directory's 4 KB body cap.
+  // Computes all candidate pairKeys across every shared live salt between two entries.
+  _pairKeysAcrossSalts(a, b) {
+    const keys = [];
+    const seen = new Set();
+    for (const [sid, hA] of Object.entries(a.hashesBySalt || {})) {
+      const hB = b.hashesBySalt?.[sid];
+      if (hA && hB) {
+        const k = pairKey(hA, hB);
+        if (!seen.has(k)) {
+          seen.add(k);
+          keys.push(k);
+        }
+      }
+    }
+    if (keys.length === 0) keys.push(pairKey(a.ipHash, b.ipHash));
+    return keys;
+  }
+
   async _checkBlockedPairs(keys, now) {
     const blocked = new Set();
     if (keys.length === 0) return blocked;
+    if (getBlockTtlMs(this.env) <= 0) {
+      for (const k of keys) {
+        if (this.sessionBlocks.has(k)) blocked.add(k);
+      }
+      return blocked;
+    }
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
     for (let i = 0; i < keys.length; i += BLOCK_CHECK_BATCH) {
       const chunk = keys.slice(i, i + BLOCK_CHECK_BATCH);
@@ -125,15 +160,21 @@ export class Matchmaker {
     return blocked;
   }
 
-  async _addBlock(pairKeyStr, blockerHash, saltId, now) {
-    const raw = JSON.stringify({ pair_key: pairKeyStr, blocker_hash: blockerHash, salt_id: saltId });
-    const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "add", raw, now);
+  async _storeOpaqueReceipt(myHash, peerHash, peerMatchId, saltId, now) {
+    if (getBlockTtlMs(this.env) <= 0) {
+      return randomToken(32);
+    }
+    const raw = JSON.stringify({ my_hash: myHash, peer_hash: peerHash, peer_match_id: peerMatchId, salt_id: saltId });
+    const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "receipt", raw, now);
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-    return await stub.fetch(new Request("https://directory/internal/match-block", {
+    const res = await stub.fetch(new Request("https://directory/internal/match-receipt", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
       body: raw,
     }));
+    if (!res.ok) throw new Error("receipt_store_failed");
+    const data = await res.json();
+    return data.receipt_id;
   }
 
   pruneMemory(now) {
@@ -165,7 +206,6 @@ export class Matchmaker {
     for (const [tok, rec] of this.matchReceipts) {
       if (now - rec.at > 30 * 60_000) this.matchReceipts.delete(tok);
     }
-    // Prune stale per-IP rate buckets so memory never grows unbounded.
     for (const [k, b] of this.ipBuckets) {
       if (!b || now - b.l > 60_000) this.ipBuckets.delete(k);
     }
@@ -212,6 +252,11 @@ export class Matchmaker {
       },
       body: raw,
     }));
+    if (res.status === 400) {
+      const err = new Error("client_rejected");
+      err.clientError = true;
+      throw err;
+    }
     if (!res.ok) throw new Error("ticket_mint_failed");
     const d = await res.json();
     return {
@@ -223,13 +268,13 @@ export class Matchmaker {
     };
   }
 
-  async scheduleAlarm() {
+  async scheduleAlarm(now = Date.now()) {
     if (this.queue.length === 0) {
       if (this.state?.storage?.deleteAlarm) await this.state.storage.deleteAlarm();
       return;
     }
     const nextExp = Math.min(...this.queue.map((q) => q.expiresAt));
-    if (this.state?.storage?.setAlarm) await this.state.storage.setAlarm(nextExp);
+    await safeSetAlarm(this.state?.storage, nextExp, now, 1000);
   }
 
   async fetch(request) {
@@ -245,7 +290,6 @@ export class Matchmaker {
       return jsonResponse({ error: "not_configured" }, 503);
     }
 
-    // POST /enqueue: enter FIFO queue or pair immediately; returns server-minted queue_token.
     if (url.pathname === "/enqueue" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -253,8 +297,9 @@ export class Matchmaker {
       const normIp = clientIpFromRequest(request);
       let ipHash;
       let saltId;
+      let hashesBySalt;
       try {
-        ({ ipHash, saltId } = await this._hashIp(normIp, now));
+        ({ ipHash, saltId, hashesBySalt } = await this._hashIpAllLiveSalts(normIp, now));
       } catch {
         return jsonResponse({ error: "not_configured" }, 503);
       }
@@ -284,63 +329,68 @@ export class Matchmaker {
 
       this.windowTimestamps.push(now);
 
-      // Blocker 3 fix: NEVER hand an existing waiter's queue_token to another caller at the same IP!
-      // Only refresh if the caller already presents the exact existing queue_token.
-      const existingIdx = this.queue.findIndex((q) => q.ipHash === ipHash);
-      if (existingIdx !== -1) {
-        const suppliedTok = safeString(parsed.body.queue_token);
-        if (suppliedTok && constantTimeEqual(suppliedTok, this.queue[existingIdx].queueToken)) {
-          this.queue[existingIdx].name = name;
-          this.queue[existingIdx].expiresAt = now + WAIT_TIMEOUT_MS;
+      // If caller presents their own existing queue_token, refresh their slot.
+      const suppliedTok = safeString(parsed.body.queue_token);
+      if (suppliedTok) {
+        const idx = this.queue.findIndex((q) => q.ipHash === ipHash && constantTimeEqual(suppliedTok, q.queueToken));
+        if (idx !== -1) {
+          this.queue[idx].name = name;
+          this.queue[idx].expiresAt = now + WAIT_TIMEOUT_MS;
           return jsonResponse({
             status: "waiting",
-            queue_token: this.queue[existingIdx].queueToken,
+            queue_token: this.queue[idx].queueToken,
             epoch: this.epoch,
-            position: existingIdx + 1,
-            expires_at: this.queue[existingIdx].expiresAt,
+            position: idx + 1,
+            expires_at: this.queue[idx].expiresAt,
           });
         }
-        return jsonResponse({ error: "already_queued" }, 409);
+      }
+
+      // Blocker 5 fix: allow up to MAX_QUEUE_SLOTS_PER_IP (32) concurrent slots per shared address
+      // so 30 honest classmates/household users behind one IP can all enqueue with distinct tokens!
+      const sameIpSlots = this.queue.filter((q) => q.ipHash === ipHash).length;
+      if (sameIpSlots >= MAX_QUEUE_SLOTS_PER_IP) {
+        return jsonResponse({ error: "too_many_queued_from_ip" }, 429);
       }
 
       const queueToken = randomToken(32);
-      const entry = { queueToken, ipHash, saltId, name, enqueuedAt: now, expiresAt: now + WAIT_TIMEOUT_MS };
+      const entry = { queueToken, ipHash, saltId, hashesBySalt, name, enqueuedAt: now, expiresAt: now + WAIT_TIMEOUT_MS };
 
-      // Check ALL eligible local candidates in batches of 25 (never > 4 KB).
+      // Check ALL eligible local candidates across ALL live salts in batches of 25!
       const localCandidates = this.queue.filter((q) => this.canPairLocal(q, entry, now));
       let blockedKeys = new Set();
       if (localCandidates.length > 0) {
-        const candidateKeys = localCandidates.map((c) => pairKey(c.ipHash, ipHash));
+        const allKeys = [];
+        for (const c of localCandidates) {
+          for (const k of this._pairKeysAcrossSalts(c, entry)) allKeys.push(k);
+        }
         try {
-          blockedKeys = await this._checkBlockedPairs(candidateKeys, now);
+          blockedKeys = await this._checkBlockedPairs(allKeys, now);
         } catch {
           return jsonResponse({ error: "matchmaker_busy", retry_after: CIRCUIT_RETRY_AFTER_S }, 503, { "retry-after": String(CIRCUIT_RETRY_AFTER_S) });
         }
       }
 
-      // Re-scan live queue after async check.
-      const partnerIdx = this.queue.findIndex(
-        (q) => this.canPairLocal(q, entry, now) && !blockedKeys.has(pairKey(q.ipHash, ipHash)),
-      );
+      const isPairBlocked = (cand) => this._pairKeysAcrossSalts(cand, entry).some((k) => blockedKeys.has(k));
+      const partnerIdx = this.queue.findIndex((q) => this.canPairLocal(q, entry, now) && !isPairBlocked(q));
 
       if (partnerIdx !== -1) {
         const [partner] = this.queue.splice(partnerIdx, 1);
         this.inFlight.add(partner.queueToken);
         this.inFlight.add(entry.queueToken);
 
-        // Final exact-pair block check if partner arrived while we were awaiting!
-        const exactKey = pairKey(partner.ipHash, entry.ipHash);
+        const exactKeys = this._pairKeysAcrossSalts(partner, entry);
         if (!localCandidates.some((c) => c.queueToken === partner.queueToken)) {
           try {
-            const finalBlocked = await this._checkBlockedPairs([exactKey], now);
-            if (finalBlocked.has(exactKey)) {
+            const finalBlocked = await this._checkBlockedPairs(exactKeys, now);
+            if (exactKeys.some((k) => finalBlocked.has(k))) {
               this.inFlight.delete(partner.queueToken);
               this.inFlight.delete(entry.queueToken);
               if (!this.cancelledInFlight.has(partner.queueToken)) this.queue.unshift(partner);
               this.cancelledInFlight.delete(partner.queueToken);
               this.cancelledInFlight.delete(entry.queueToken);
               this.queue.push(entry);
-              await this.scheduleAlarm();
+              await this.scheduleAlarm(now);
               return jsonResponse({
                 status: "waiting",
                 queue_token: entry.queueToken,
@@ -362,7 +412,7 @@ export class Matchmaker {
         let pair;
         try {
           pair = await this.mintDuetPair(partner, entry, now);
-        } catch {
+        } catch (err) {
           this.inFlight.delete(partner.queueToken);
           this.inFlight.delete(entry.queueToken);
           if (!this.cancelledInFlight.has(partner.queueToken)) {
@@ -370,6 +420,10 @@ export class Matchmaker {
           }
           this.cancelledInFlight.delete(partner.queueToken);
           this.cancelledInFlight.delete(entry.queueToken);
+          // Blocker 6 fix: client 400 error drops offending user WITHOUT tripping the circuit breaker!
+          if (err && err.clientError) {
+            return jsonResponse({ error: "invalid_request" }, 400);
+          }
           this.circuitOpenUntil = now + CIRCUIT_RETRY_AFTER_S * 1000;
           return jsonResponse(
             { error: "matchmaker_busy", retry_after: CIRCUIT_RETRY_AFTER_S },
@@ -385,7 +439,7 @@ export class Matchmaker {
           this.cancelledInFlight.delete(partner.queueToken);
           this.cancelledInFlight.delete(entry.queueToken);
           this.queue.push(entry);
-          await this.scheduleAlarm();
+          await this.scheduleAlarm(now);
           return jsonResponse({
             status: "waiting",
             queue_token: entry.queueToken,
@@ -398,28 +452,17 @@ export class Matchmaker {
 
         const aPeerMatchId = randomToken(12);
         const bPeerMatchId = randomToken(12);
-        const receiptExp = now + MATCH_BLOCK_TTL_MS;
 
-        // Signed receipts survive Matchmaker DO eviction so /block always works for participants!
-        const [aReceipt, bReceipt] = await Promise.all([
-          signSignedPayload(this.env.DIRECTORY_SECRET, "match-receipt", {
-            peer_match_id: aPeerMatchId,
-            my_hash: partner.ipHash,
-            peer_hash: entry.ipHash,
-            salt_id: partner.saltId,
-            exp: receiptExp,
-          }),
-          signSignedPayload(this.env.DIRECTORY_SECRET, "match-receipt", {
-            peer_match_id: bPeerMatchId,
-            my_hash: entry.ipHash,
-            peer_hash: partner.ipHash,
-            salt_id: entry.saltId,
-            exp: receiptExp,
-          }),
+        // Blocker 4 fix: store opaque random receipt IDs server-side in Directory;
+        // NO address hash or salt_id EVER reaches a client!
+        const [aReceiptId, bReceiptId] = await Promise.all([
+          this._storeOpaqueReceipt(partner.ipHash, entry.ipHash, aPeerMatchId, partner.saltId, now),
+          this._storeOpaqueReceipt(entry.ipHash, partner.ipHash, bPeerMatchId, entry.saltId, now),
         ]);
 
-        this.recentPairs.set(exactKey, now + REPAIR_COOLDOWN_MS);
+        this.recentPairs.set(pairKey(partner.ipHash, entry.ipHash), now + REPAIR_COOLDOWN_MS);
         this.matchReceipts.set(partner.queueToken, {
+          receiptId: aReceiptId,
           peerMatchId: aPeerMatchId,
           myIpHash: partner.ipHash,
           peerIpHash: entry.ipHash,
@@ -427,6 +470,7 @@ export class Matchmaker {
           at: now,
         });
         this.matchReceipts.set(entry.queueToken, {
+          receiptId: bReceiptId,
           peerMatchId: bPeerMatchId,
           myIpHash: entry.ipHash,
           peerIpHash: partner.ipHash,
@@ -440,13 +484,13 @@ export class Matchmaker {
           ticket: pair.aTicket,
           expires_at: pair.aExp,
           peer_match_id: aPeerMatchId,
-          match_receipt: aReceipt,
+          match_receipt: aReceiptId,
           peer_name: entry.name,
           at: now,
           epoch: this.epoch,
         });
 
-        await this.scheduleAlarm();
+        await this.scheduleAlarm(now);
         return jsonResponse({
           status: "matched",
           queue_token: entry.queueToken,
@@ -455,13 +499,13 @@ export class Matchmaker {
           ticket: pair.bTicket,
           expires_at: pair.bExp,
           peer_match_id: bPeerMatchId,
-          match_receipt: bReceipt,
+          match_receipt: bReceiptId,
           peer_name: partner.name,
         });
       }
 
       this.queue.push(entry);
-      await this.scheduleAlarm();
+      await this.scheduleAlarm(now);
       return jsonResponse({
         status: "waiting",
         queue_token: entry.queueToken,
@@ -471,7 +515,6 @@ export class Matchmaker {
       });
     }
 
-    // POST /status (token in JSON body, NEVER in URL)
     if (url.pathname === "/status") {
       if (request.method !== "POST") {
         return new Response("POST only\n", { status: 405, headers: { allow: "POST" } });
@@ -512,7 +555,6 @@ export class Matchmaker {
       return jsonResponse({ status: "not_queued", recover: "rejoin", epoch: this.epoch }, 404);
     }
 
-    // POST /leave (token in JSON body)
     if (url.pathname === "/leave" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -525,46 +567,42 @@ export class Matchmaker {
       const before = this.queue.length;
       this.queue = this.queue.filter((q) => q.queueToken !== queueToken);
       this.pendingResults.delete(queueToken);
-      await this.scheduleAlarm();
+      await this.scheduleAlarm(now);
       return jsonResponse({ ok: true, removed: this.queue.length < before });
     }
 
-    // POST /block: participant-only (verified via in-memory receipt OR signed match_receipt
-    // that survives Matchmaker DO eviction!).
+    // POST /block: resolves opaque match_receipt server-side in Directory (or in-memory if TTL === 0).
     if (url.pathname === "/block" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
       const queueToken = safeString(parsed.body.queue_token);
       const peerMatchId = safeString(parsed.body.peer_match_id);
-      const signedReceipt = safeString(parsed.body.match_receipt);
+      const receiptId = safeString(parsed.body.match_receipt);
       if (!peerMatchId) return jsonResponse({ error: "invalid_block_request" }, 400);
 
-      let myIpHash = null;
-      let peerIpHash = null;
-      let saltId = null;
-
-      if (TOKEN_RE.test(queueToken)) {
-        const rec = this.matchReceipts.get(queueToken);
-        if (rec && rec.peerMatchId === peerMatchId) {
-          myIpHash = rec.myIpHash;
-          peerIpHash = rec.peerIpHash;
-          saltId = rec.saltId;
+      // Session-only mode (MATCH_BLOCK_TTL_MS === 0): zero SQLite writes!
+      if (getBlockTtlMs(this.env) <= 0) {
+        const rec = TOKEN_RE.test(queueToken) ? this.matchReceipts.get(queueToken) : null;
+        if (!rec || rec.peerMatchId !== peerMatchId) {
+          return jsonResponse({ error: "not_a_match_participant" }, 403);
         }
-      }
-      if (!myIpHash && signedReceipt) {
-        const verified = await verifySignedPayload(this.env.DIRECTORY_SECRET, "match-receipt", signedReceipt);
-        if (verified && verified.peer_match_id === peerMatchId && typeof verified.exp === "number" && now <= verified.exp) {
-          myIpHash = safeString(verified.my_hash);
-          peerIpHash = safeString(verified.peer_hash);
-          saltId = Number.isInteger(verified.salt_id) ? verified.salt_id : null;
-        }
+        this.sessionBlocks.add(pairKey(rec.myIpHash, rec.peerIpHash));
+        return jsonResponse({ ok: true, expires_at: 0, session_only: true });
       }
 
-      if (!myIpHash || !peerIpHash) {
+      // Look up opaque receipt_id (from caller or in-memory receipt cache) in Directory!
+      const effectiveReceipt = receiptId || (TOKEN_RE.test(queueToken) ? this.matchReceipts.get(queueToken)?.receiptId : "") || "";
+      if (!TOKEN_RE.test(effectiveReceipt)) {
         return jsonResponse({ error: "not_a_match_participant" }, 403);
       }
-      const key = pairKey(myIpHash, peerIpHash);
-      const addRes = await this._addBlock(key, myIpHash, saltId, now);
+      const raw = JSON.stringify({ receipt_id: effectiveReceipt, peer_match_id: peerMatchId });
+      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "by-receipt", raw, now);
+      const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      const addRes = await stub.fetch(new Request("https://directory/internal/match-block-by-receipt", {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
+        body: raw,
+      }));
       if (!addRes.ok) {
         const err = await addRes.json().catch(() => ({ error: "block_failed" }));
         return jsonResponse(err, addRes.status);
@@ -579,7 +617,7 @@ export class Matchmaker {
   async alarm() {
     const now = Date.now();
     this.pruneMemory(now);
-    await this.scheduleAlarm();
+    await this.scheduleAlarm(now);
   }
 }
 
@@ -590,14 +628,11 @@ export async function routeMatchmaker(request, env, url) {
   if (!VIBE_SET.has(vibe)) {
     return jsonResponse({ error: "invalid_vibe", vibes: VIBES }, 400);
   }
-  const lim = env?.KNOCKS;
-  if (lim && typeof lim.limit === "function") {
-    try {
-      const ip = clientIpFromRequest(request);
-      if (!(await lim.limit({ key: ip })).success) {
-        return jsonResponse({ error: "rate_limited" }, 429);
-      }
-    } catch {}
+  // Dedicated per-route rate limiters (Blocker 5: 2s status polling never collides with enqueue/join!).
+  const limiterBinding = action === "status" ? "MATCH_STATUS" : "MATCH_ENQUEUE";
+  const ip = clientIpFromRequest(request);
+  if (!(await checkRouteRateLimit(env, limiterBinding, ip))) {
+    return jsonResponse({ error: "rate_limited" }, 429);
   }
   const parsed = request.method === "POST" ? await readJsonBody(request) : null;
   if (parsed && !parsed.ok) {

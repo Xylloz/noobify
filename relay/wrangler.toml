@@ -146,3 +146,35 @@ bucket_name = "noobify-releases"
 # [[migrations]]
 # tag = "v3"
 # new_sqlite_classes = ["PublicRoom", "Directory", "Matchmaker"]
+#
+# Dedicated per-route rate limiters for v0.6.0 public routes (sized for 2 s status
+# polling and shared NAT/school addresses, separate from private-party KNOCKS):
+# [[ratelimits]]
+# name = "ROOMS_LIST"
+# namespace_id = "4310"
+# simple = { limit = 60, period = 60 }
+#
+# [[ratelimits]]
+# name = "ROOMS_JOIN"
+# namespace_id = "4311"
+# simple = { limit = 90, period = 60 }
+#
+# [[ratelimits]]
+# name = "MATCH_ENQUEUE"
+# namespace_id = "4312"
+# simple = { limit = 60, period = 60 }
+#
+# [[ratelimits]]
+# name = "MATCH_STATUS"
+# namespace_id = "4313"
+# simple = { limit = 120, period = 60 }
+#
+# [[ratelimits]]
+# name = "RADIO_JOIN"
+# namespace_id = "4314"
+# simple = { limit = 60, period = 60 }
+#
+# [[ratelimits]]
+# name = "OWNER_ADMIN"
+# namespace_id = "4315"
+# simple = { limit = 30, period = 60 }

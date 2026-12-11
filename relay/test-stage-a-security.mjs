@@ -306,9 +306,10 @@ async function connectAndAuth(env, door, ticket, ip = "198.51.100.2") {
 {
   const { env, counters, advanceRoom } = await makeFullEnv();
 
-  // Case A: unauthenticated /ws writes ZERO storage keys!
+  // Case A: unauthenticated /ws on a created room writes ZERO storage keys!
+  const unauthRoom = await createRoom(env, { title: "Unauth WS Room", name: "Host" });
   const putsBefore = counters.puts;
-  const unauthRes = await worker.fetch(new Request("https://relay.example/api/rooms/empty_unauth_01/ws", {
+  const unauthRes = await worker.fetch(new Request(`https://relay.example/api/rooms/${unauthRoom.data.door}/ws`, {
     headers: { Upgrade: "websocket", ...ORIGIN, "CF-Connecting-IP": "198.51.100.77" },
   }), env);
   check(unauthRes.status === 101 && counters.puts === putsBefore, "B7: unauthenticated /ws writes ZERO storage keys");

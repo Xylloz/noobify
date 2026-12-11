@@ -4,17 +4,22 @@
 //   always mints listener (or host only with valid X-Noobify-Host-Key).
 // - Duet strangers & radio/duet tiers come ONLY from internal HMAC-signed calls.
 // - Duet skip rule: non-owner cannot override/pause/steal a playing track via now.
-// - Single-use tickets redeemed atomically via storage.delete() boolean; one ticket per socket.
-// - Hibernation-safe: loaded under blockConcurrencyWhile; persists meta, now, mod:state,
-//   rosterSeq, salted HMAC bans/mutes, and pseudonym challenges. Chat text NEVER persisted;
+// - Single-use tickets redeemed atomically via storage.delete() boolean; concurrent
+//   auth on same socket blocked synchronously via WeakSet.
+// - Hibernation-safe: loaded under blockConcurrencyWhile; chat text NEVER persisted;
 //   nothing unhashed or unsalted ever touches a WebSocket attachment.
-// - Relay-wide fail-closed chat kill switch checked before EVERY chat message (no 5 s window;
-//   fails closed on unbound DIRECTORY or missing setting row).
-// - Periodic 30 s occupied-room alarm heartbeats Directory and catches silent socket drops;
-//   empty-room alarm runs closeRoom() -> storage.deleteAll(). Unauth /ws writes ZERO keys.
-// - Unconditional in-memory 500 ms reaction timer (zero DO alarm writes for reactions).
+// - Synchronous chat token bucket BEFORE Directory kill-switch check (zero Directory
+//   calls on rate-limited floods); fails closed on unbound DIRECTORY or missing row;
+//   recovers automatically if missed during restore; registers all rooms (listed,
+//   unlisted, duets) in Directory active_rooms for fan-out.
+// - Periodic 30 s occupied-room alarm with exponential backoff on Directory outage
+//   and safeSetAlarm (never schedules past times).
+// - Radio rooms clear emptyDeadline on close/config, advance from deterministic clock
+//   on track_ended, and refuse listener queueing.
+// - Track titles & artists filter slurs/XSS/RTL only (allowing real music with ordinary
+//   profanity); user names & chat filter both slurs and ordinary profanity.
 
-import { RoomModeration, sanitizePlainText, containsBlockedWord, takeBucketToken } from "./moderation.js";
+import { RoomModeration, sanitizePlainText, containsBlockedWord, containsSlur, takeBucketToken } from "./moderation.js";
 import { RoomPseudonym } from "./pseudonym.js";
 import { DIRECTORY_NAME, KNOWN_TAGS } from "./directory.js";
 import {
@@ -32,6 +37,8 @@ import {
   jsonResponse,
   isPlainObject,
   safeString,
+  safeSetAlarm,
+  checkRouteRateLimit,
 } from "./auth_utils.js";
 
 export { randomToken, sha256Hex };
@@ -54,6 +61,7 @@ export const MAX_CHAT_HISTORY = 50;
 export const EMPTY_GRACE_MS = 30_000;
 export const NEVER_JOINED_TTL_MS = 5 * 60_000;
 export const HEARTBEAT_INTERVAL_MS = 30_000;
+export const HEARTBEAT_MAX_BACKOFF_MS = 5 * 60_000;
 export const MAX_START_FUTURE_SKEW_MS = 60_000;
 
 export const TIERS = Object.freeze({
@@ -122,12 +130,14 @@ export function validateSoundCloudUrl(raw) {
   return `https://soundcloud.com/${parts[0]}/${parts[1]}`;
 }
 
+// Blocker 10 decision: track titles and artists filter SLURS + XSS + RTL only, NOT ordinary
+// profanity, so real music ("Bitches Brew", "Pussycat Dolls", "Dick Dale", etc.) gets through!
 export function validateTrack(track) {
   if (!isPlainObject(track)) return { ok: false, error: "invalid_track" };
   if (typeof track.name !== "string") return { ok: false, error: "missing_track_name" };
   const name = sanitizePlainText(track.name, 200);
   if (!name) return { ok: false, error: "missing_track_name" };
-  if (containsBlockedWord(name)) return { ok: false, error: "blocked_text" };
+  if (containsSlur(name)) return { ok: false, error: "blocked_text" };
   const out = { name };
   if (track.uri !== undefined) {
     if (typeof track.uri !== "string" || !ALLOWED_URI_RE.test(track.uri)) {
@@ -142,14 +152,14 @@ export function validateTrack(track) {
         if (typeof a !== "string") return { ok: false, error: "invalid_artists" };
         const ca = sanitizePlainText(a, 100);
         if (ca) {
-          if (containsBlockedWord(ca)) return { ok: false, error: "blocked_text" };
+          if (containsSlur(ca)) return { ok: false, error: "blocked_text" };
           cleaned.push(ca);
         }
       }
       out.artists = cleaned;
     } else if (typeof track.artists === "string") {
       const ca = sanitizePlainText(track.artists, 200);
-      if (containsBlockedWord(ca)) return { ok: false, error: "blocked_text" };
+      if (containsSlur(ca)) return { ok: false, error: "blocked_text" };
       out.artists = ca;
     } else {
       return { ok: false, error: "invalid_artists" };
@@ -192,7 +202,6 @@ export function validateNow(now, nowMs = Date.now()) {
     out.track = tr.track;
   }
   if (now.start !== undefined) {
-    // Bound start to [0, nowMs + 60s] so values like 1e300 can never poison setAlarm.
     if (typeof now.start !== "number" || !Number.isFinite(now.start) || now.start < 0 || now.start > nowMs + MAX_START_FUTURE_SKEW_MS) {
       return { ok: false, error: "invalid_start" };
     }
@@ -225,6 +234,31 @@ export function overflowDoor(baseDoor, copyIndex) {
   return copyIndex <= 0 ? base : `${base}-overflow-${copyIndex}`;
 }
 
+function computeRadioNowFromTracks(tracks, title, nowMs, epochMs = 0) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return null;
+  let totalMs = 0;
+  for (const t of tracks) totalMs += Number(t.duration_ms) || 0;
+  if (totalMs <= 0) return null;
+  const offset = (((nowMs - epochMs) % totalMs) + totalMs) % totalMs;
+  let cursor = 0;
+  for (const t of tracks) {
+    const dur = Number(t.duration_ms) || 0;
+    if (offset < cursor + dur) {
+      const pos = offset - cursor;
+      const start = nowMs - pos;
+      return {
+        track: t,
+        start,
+        playing: true,
+        trackEndsAt: start + dur,
+        party: { title },
+      };
+    }
+    cursor += dur;
+  }
+  return null;
+}
+
 export class PublicRoom {
   constructor(state, env) {
     this.state = state;
@@ -238,15 +272,22 @@ export class PublicRoom {
     this.title = "Public Room";
     this.tag = "anything";
     this.now = null;
+    this.hostPaused = false;
+    this.radioTracks = null;
+    this.radioEpochMs = 0;
     this.rosterSeq = 0;
     this.emptyDeadline = null;
     this.lastHeartbeatAt = 0;
+    this.lastHeartbeatAttemptAt = 0;
+    this.heartbeatFailures = 0;
     this.pendingReacts = Object.create(null);
     this.lastReactFlush = 0;
     this.reactFlushTimer = null;
     this.reactFlushDue = null;
     this.chatKilled = false;
+    this.chatKilledAt = 0;
     this.chatHistory = [];
+    this.authingSockets = new WeakSet();
     this.moderation = new RoomModeration({ trackValidator: validateTrack });
     this.pseudonym = new RoomPseudonym({ relayOrigin: this.env?.RELAY_ORIGIN });
     this.ended = false;
@@ -275,10 +316,16 @@ export class PublicRoom {
       this.listed = meta.listed === true;
       this.title = meta.title || this.title;
       this.tag = meta.tag || this.tag;
+      this.hostPaused = meta.hostPaused === true;
+      this.radioTracks = Array.isArray(meta.radioTracks) ? meta.radioTracks : null;
+      this.radioEpochMs = typeof meta.radioEpochMs === "number" ? meta.radioEpochMs : 0;
       this.chatKilled = meta.chatKilled === true;
+      this.chatKilledAt = typeof meta.chatKilledAt === "number" ? meta.chatKilledAt : 0;
       this.ended = meta.ended === true;
       this.emptyDeadline = typeof meta.emptyDeadline === "number" ? meta.emptyDeadline : null;
       this.lastHeartbeatAt = typeof meta.lastHeartbeatAt === "number" ? meta.lastHeartbeatAt : 0;
+      this.lastHeartbeatAttemptAt = typeof meta.lastHeartbeatAttemptAt === "number" ? meta.lastHeartbeatAttemptAt : 0;
+      this.heartbeatFailures = typeof meta.heartbeatFailures === "number" ? meta.heartbeatFailures : 0;
     }
     if (isPlainObject(now)) this.now = now;
     if (isPlainObject(modState)) this.moderation.importState(modState);
@@ -293,6 +340,8 @@ export class PublicRoom {
   }
 
   async saveMeta() {
+    // Advisory fix: never rewrite storage rows after room closed!
+    if (this.ended && this.tier !== "radio") return;
     await this.state.storage.put("meta", {
       door: this.door,
       tier: this.tier,
@@ -302,40 +351,45 @@ export class PublicRoom {
       listed: this.listed,
       title: this.title,
       tag: this.tag,
+      hostPaused: this.hostPaused,
+      radioTracks: this.radioTracks,
+      radioEpochMs: this.radioEpochMs,
       chatKilled: this.chatKilled,
+      chatKilledAt: this.chatKilledAt,
       ended: this.ended,
       emptyDeadline: this.emptyDeadline,
       lastHeartbeatAt: this.lastHeartbeatAt,
+      lastHeartbeatAttemptAt: this.lastHeartbeatAttemptAt,
+      heartbeatFailures: this.heartbeatFailures,
     });
   }
 
   async persistNow() {
+    if (this.ended && this.tier !== "radio") return;
     if (this.now) await this.state.storage.put("now", this.now);
     else await this.state.storage.delete("now");
   }
 
   async persistModState() {
+    if (this.ended && this.tier !== "radio") return;
     await this.state.storage.put("mod:state", this.moderation.exportState());
   }
 
   async persistRosterSeq() {
+    if (this.ended && this.tier !== "radio") return;
     await this.state.storage.put("rosterSeq", this.rosterSeq);
   }
 
-  // Re-reads fresh socket attachment before patching so concurrent role changes
-  // (e.g. demoting a co-host mid-chat) are never overwritten by a stale copy.
   _patchAttachment(ws, patch) {
     const fresh = ws.deserializeAttachment() || {};
     if (fresh.closed) return;
     ws.serializeAttachment({ ...fresh, ...patch });
   }
 
-  // Strictly fail-closed chat check before EVERY message (zero 5 s cache window):
-  // requires PUBLIC_CHAT_ENABLED === "1", local !chatKilled, bound DIRECTORY, valid
-  // DIRECTORY_SECRET (>= 32 chars), AND explicit non-missing chat_killed === false row!
+  // Strictly fail-closed chat check; also recovers automatically if room missed an un-kill
+  // fan-out (when Directory shows chat_killed === false with updated_at > local chatKilledAt).
   async isChatEnabled(now = Date.now()) {
     if (this.env?.PUBLIC_CHAT_ENABLED !== "1") return false;
-    if (this.chatKilled) return false;
     if (!this.env?.DIRECTORY) return false;
     const secret = this.env.DIRECTORY_SECRET || "";
     if (typeof secret !== "string" || secret.length < MIN_SECRET_LEN) return false;
@@ -349,14 +403,25 @@ export class PublicRoom {
       if (!res.ok) return false;
       const data = await res.json();
       if (data.missing === true || data.chat_killed !== false) return false;
+      if (this.chatKilled) {
+        // Recover if relay-wide restore happened strictly after our local kill!
+        if (typeof data.updated_at === "number" && data.updated_at > this.chatKilledAt) {
+          this.chatKilled = false;
+          this.chatKilledAt = 0;
+          await this.saveMeta();
+        } else {
+          return false;
+        }
+      }
       return true;
     } catch {
       return false;
     }
   }
 
-  async setChatKilled(killed) {
+  async setChatKilled(killed, now = Date.now()) {
     this.chatKilled = !!killed;
+    this.chatKilledAt = this.chatKilled ? now : 0;
     await this.saveMeta();
     if (this.chatKilled) {
       this.chatHistory.length = 0;
@@ -421,8 +486,6 @@ export class PublicRoom {
     return `${this.now.track.name}\0${this.now.start ?? ""}`;
   }
 
-  // Keyed pre-hash of normalized IP (uses Worker secret + door so nothing unhashed
-  // or unsalted EVER touches a WebSocket attachment, with zero DO storage writes).
   async _preKeyIp(normIp, scope = "ws-ip") {
     const secret = this.env.DIRECTORY_SECRET || "";
     if (typeof secret === "string" && secret.length >= MIN_SECRET_LEN) {
@@ -431,10 +494,38 @@ export class PublicRoom {
     return await sha256Hex(`${scope}:${this.door || ""}\0${normIp}`);
   }
 
+  async registerActiveInDirectory(active, now = Date.now()) {
+    if (!this.door || !this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) return;
+    const raw = JSON.stringify({ door: this.door, active });
+    try {
+      const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "active-room", this.door, raw, now);
+      const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+      await stub.fetch(new Request("https://directory/internal/active-room", {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
+        body: raw,
+      }));
+    } catch {}
+  }
+
+  _nextHeartbeatIntervalMs() {
+    if (this.heartbeatFailures <= 0) return HEARTBEAT_INTERVAL_MS;
+    return Math.min(HEARTBEAT_MAX_BACKOFF_MS, HEARTBEAT_INTERVAL_MS * Math.pow(2, Math.min(4, this.heartbeatFailures)));
+  }
+
+  // Blocker 2 fix: records lastHeartbeatAttemptAt on EVERY attempt (even failure!) and
+  // backs off exponentially on Directory outage instead of hammering in a tight loop!
   async heartbeatDirectory(now = Date.now(), force = false) {
     if (!this.listed || this.ended || this.moderation.delisted) return;
-    if (!this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) return;
-    if (!force && now - this.lastHeartbeatAt < HEARTBEAT_INTERVAL_MS) return;
+    const interval = this._nextHeartbeatIntervalMs();
+    if (!force && now - this.lastHeartbeatAttemptAt < interval) return;
+    this.lastHeartbeatAttemptAt = now;
+
+    if (!this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) {
+      this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
+      await this.saveMeta();
+      return;
+    }
     const listeners = this.authedSockets().length;
     const payload = {
       door: this.door,
@@ -451,14 +542,21 @@ export class PublicRoom {
     try {
       const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "heartbeat", this.door, raw, now);
       const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-      await stub.fetch(new Request("https://directory/internal/heartbeat", {
+      const res = await stub.fetch(new Request("https://directory/internal/heartbeat", {
         method: "POST",
         headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
         body: raw,
       }));
-      this.lastHeartbeatAt = now;
-      await this.saveMeta();
-    } catch {}
+      if (res && res.ok) {
+        this.lastHeartbeatAt = now;
+        this.heartbeatFailures = 0;
+      } else {
+        this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
+      }
+    } catch {
+      this.heartbeatFailures = Math.min(10, this.heartbeatFailures + 1);
+    }
+    await this.saveMeta();
   }
 
   async hideForReviewInDirectory() {
@@ -490,6 +588,19 @@ export class PublicRoom {
   }
 
   async advanceTrack(reason, now) {
+    // Blocker 7 fix: radio stations advance cleanly from deterministic clock schedule!
+    if (this.tier === "radio" && Array.isArray(this.radioTracks) && this.radioTracks.length > 0) {
+      const nextNow = computeRadioNowFromTracks(this.radioTracks, this.title, now, this.radioEpochMs);
+      if (nextNow) {
+        this.now = nextNow;
+        this.moderation.bindTrack(this.currentTrackKey());
+        await this.persistNow();
+        await this.persistModState();
+        this.broadcastAuthed({ skip: { reason, next: null }, now: this.now, queue: [] });
+        await this.scheduleAlarm();
+        return;
+      }
+    }
     const next = this.moderation.dequeueNext();
     if (next) {
       this.now = {
@@ -500,6 +611,7 @@ export class PublicRoom {
         trackEndsAt: next.track.duration_ms ? now + next.track.duration_ms : null,
         party: { title: this.title },
       };
+      this.hostPaused = false;
       this.moderation.bindTrack(this.currentTrackKey());
     } else if (this.now) {
       this.now = { ...this.now, playing: false, trackEndsAt: null };
@@ -524,8 +636,15 @@ export class PublicRoom {
       createdAt: now,
     };
     await this.state.storage.put("tk:" + hash, rec);
-    if (this.authedSockets().length === 0 && this.emptyDeadline === null) {
-      this.emptyDeadline = now + NEVER_JOINED_TTL_MS;
+    // Advisory fix: extend emptyDeadline past ticket expiry so a listener joining in the
+    // final second of the 30 s grace period never gets 410'd before authenticating!
+    if (this.authedSockets().length === 0) {
+      const minDeadline = exp + 5_000;
+      if (this.emptyDeadline === null) {
+        this.emptyDeadline = Math.max(now + NEVER_JOINED_TTL_MS, minDeadline);
+      } else if (this.emptyDeadline < minDeadline) {
+        this.emptyDeadline = minDeadline;
+      }
       await this.saveMeta();
     }
     await this.scheduleAlarm();
@@ -539,7 +658,7 @@ export class PublicRoom {
     const now = Date.now();
     const secret = this.env.DIRECTORY_SECRET || "";
 
-    // Internal create: called ONLY by POST /api/rooms/create (HMAC tag: "create").
+    // Internal create (HMAC tag: "create").
     if (url.pathname === "/internal/create" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -555,7 +674,6 @@ export class PublicRoom {
       const cleanTitle = sanitizePlainText(rawTitle, 48) || "Public Room";
       if (containsBlockedWord(cleanTitle)) return jsonResponse({ error: "blocked_text" }, 400);
 
-      // Blocker 7 fix: filter host name and tag on /create!
       const rawHostName = safeString(b.name, "Host");
       const hostNameCheck = this.moderation.filterName(rawHostName);
       if (!hostNameCheck.ok) return jsonResponse({ error: hostNameCheck.error }, 400);
@@ -573,6 +691,7 @@ export class PublicRoom {
       await this.saveMeta();
       await this.persistModState();
       const tk = await this._mintTicket({ role: "host", name: hostNameCheck.text, now });
+      await this.registerActiveInDirectory(true, now);
       await this.heartbeatDirectory(now, true);
       return jsonResponse({
         ok: true,
@@ -610,7 +729,8 @@ export class PublicRoom {
       await this.persistModState();
       await this.state.storage.put("tk:" + hA, { room: this.door, role: "stranger", name: checkA.text, memberId: randomToken(12), exp, createdAt: now });
       await this.state.storage.put("tk:" + hB, { room: this.door, role: "stranger", name: checkB.text, memberId: randomToken(12), exp, createdAt: now });
-      await this.state.storage.setAlarm(exp + 1);
+      await this.registerActiveInDirectory(true, now);
+      await safeSetAlarm(this.state.storage, exp + 1, now, 1000);
       return jsonResponse({
         ok: true,
         door: this.door,
@@ -621,7 +741,6 @@ export class PublicRoom {
     }
 
     // Internal configuration (duet/radio setup; HMAC tag: "config").
-    // Blocker 6 fix: radio stations reset `ended = false` and receive live scheduled `now`.
     if (url.pathname === "/internal/config" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -633,7 +752,13 @@ export class PublicRoom {
       if (b.door && DOOR_ID.test(b.door)) this.door = b.door;
       if (b.tier) this.configureTier(b.tier, b.cap);
       if (this.tier === "radio") {
-        this.ended = false; // Always-on radio stations never stay permanently dead after emptying!
+        // Blocker 7 fix: reset ended AND clear stale emptyDeadline so warm radio stations never self-wipe!
+        this.ended = false;
+        this.emptyDeadline = null;
+        if (Array.isArray(b.tracks)) {
+          this.radioTracks = b.tracks;
+          this.radioEpochMs = typeof b.epoch_ms === "number" ? b.epoch_ms : 0;
+        }
       }
       if (typeof b.title === "string") {
         const cleanTitle = sanitizePlainText(b.title, 48);
@@ -659,11 +784,12 @@ export class PublicRoom {
       }
       await this.saveMeta();
       await this.persistModState();
+      await this.registerActiveInDirectory(true, now);
       await this.scheduleAlarm();
       return jsonResponse({ ok: true, door: this.door, tier: this.tier, cap: this.cap });
     }
 
-    // Internal join (mints stranger/radio tickets; NOT blocked by REQUIRE_ORIGIN; HMAC tag: "internal-join").
+    // Internal join (HMAC tag: "internal-join").
     if (url.pathname === "/internal/join" && request.method === "POST") {
       const parsed = await readJsonBody(request);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
@@ -699,8 +825,21 @@ export class PublicRoom {
       if (!(await verifyInternalAuth(secret, "chat-kill", this.door || "", auth, parsed.raw, now))) {
         return jsonResponse({ error: "forbidden" }, 403);
       }
-      await this.setChatKilled(parsed.body.disabled !== false);
+      await this.setChatKilled(parsed.body.disabled !== false, now);
       return jsonResponse({ ok: true, chatEnabled: await this.isChatEnabled(now) });
+    }
+
+    // Internal review reset when owner approves a hidden room (HMAC tag: "review-reset").
+    if (url.pathname === "/internal/review-reset" && request.method === "POST") {
+      const parsed = await readJsonBody(request);
+      if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+      const auth = request.headers.get("X-Noobify-Room-Auth") || "";
+      if (!(await verifyInternalAuth(secret, "review-reset", this.door || "", auth, parsed.raw, now))) {
+        return jsonResponse({ error: "forbidden" }, 403);
+      }
+      this.moderation.resetReview();
+      await this.persistModState();
+      return jsonResponse({ ok: true });
     }
 
     // Internal close (HMAC tag: "close").
@@ -715,7 +854,7 @@ export class PublicRoom {
       return jsonResponse({ ok: true, ended: true });
     }
 
-    // Public join: ignores client role/tier/cap, refuses duet rooms, mints listener (or host via host key).
+    // Public join.
     if (url.pathname === "/join" && request.method === "POST") {
       if (!isAllowedOrigin(request, this.env)) {
         return jsonResponse({ error: "origin_not_allowed" }, 403);
@@ -786,8 +925,7 @@ export class PublicRoom {
       }, 200);
     }
 
-    // WebSocket upgrade: ticket MUST NOT appear in URL; writes ZERO storage keys;
-    // hashes IP with Worker secret BEFORE attaching so nothing raw/unsalted survives hibernation!
+    // WebSocket upgrade: rejects never-created doors (no alarm/Directory work!) & writes ZERO keys!
     if (url.pathname === "/ws") {
       if (request.headers.get("Upgrade") !== "websocket") {
         return new Response("websocket only\n", { status: 426 });
@@ -800,6 +938,9 @@ export class PublicRoom {
       }
       if (this.ended) {
         return jsonResponse({ error: "room_ended" }, 410);
+      }
+      if (!this.created) {
+        return jsonResponse({ error: "room_not_found" }, 404);
       }
       this.expireUnauthSockets(now);
       const pending = this.unauthSockets();
@@ -817,7 +958,6 @@ export class PublicRoom {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
       this.state.acceptWebSocket(server, ["conn"]);
-      // Only keyed HMAC digests touch the attachment — NEVER raw IP or unsalted hash!
       server.serializeAttachment({
         authed: false,
         at: now,
@@ -835,7 +975,6 @@ export class PublicRoom {
   async webSocketMessage(ws, message) {
     await this.ensureLoaded();
     const seen = ws.deserializeAttachment() || {};
-    // Advisory fix: ignore any frames arriving on a banned/closed socket!
     if (seen.closed) return;
 
     if (typeof message !== "string" || ENCODER.encode(message).byteLength > MAX_FRAME_BYTES) {
@@ -875,7 +1014,17 @@ export class PublicRoom {
         ws.close(4001, "unauthenticated");
         return;
       }
-      await this.handleAuth(ws, seen, msg.auth, now);
+      // Advisory fix: synchronously block two concurrent auth frames on the same socket!
+      if (this.authingSockets.has(ws)) {
+        ws.send(JSON.stringify({ error: "already_authenticated" }));
+        return;
+      }
+      this.authingSockets.add(ws);
+      try {
+        await this.handleAuth(ws, seen, msg.auth, now);
+      } finally {
+        this.authingSockets.delete(ws);
+      }
       return;
     }
 
@@ -888,7 +1037,7 @@ export class PublicRoom {
       await this.advanceTrack("track_ended", now);
     }
 
-    // Per-socket general frame token bucket (patched cleanly without overwriting role).
+    // Per-socket general frame token bucket (synchronous before any await!).
     const frameRes = takeBucketToken(seen.rlFrame, 20, 10, now, 1);
     this._patchAttachment(ws, { rlFrame: frameRes.state });
     if (!frameRes.allowed) {
@@ -916,8 +1065,6 @@ export class PublicRoom {
         ws.send(JSON.stringify({ error: "forbidden" }));
         return;
       }
-      // Blocker 2 fix: in a duet, a non-owner CANNOT override, pause, or steal ownership
-      // of a currently playing track via `now` (must use vote_skip requiring both votes).
       if (this.tier === "duet" && this.now?.playing === true && this.now.by && this.now.by !== seen.id) {
         ws.send(JSON.stringify({ error: "vote_required_to_override" }));
         return;
@@ -927,9 +1074,11 @@ export class PublicRoom {
         ws.send(JSON.stringify({ error: checked.error }));
         return;
       }
-      // Re-sending a track never changes its owner.
       const sameTrack = this.now?.track?.name === checked.now.track?.name && this.now?.by;
       const ownerId = sameTrack ? this.now.by : seen.id;
+      if (seen.role === "host" || seen.role === "cohost") {
+        this.hostPaused = !checked.now.playing;
+      }
       const nextNow = {
         ...checked.now,
         by: ownerId,
@@ -939,6 +1088,7 @@ export class PublicRoom {
       };
       this.now = nextNow;
       this.moderation.bindTrack(this.currentTrackKey());
+      await this.saveMeta();
       await this.persistNow();
       await this.persistModState();
       this.broadcastAuthed({ now: this.now });
@@ -1078,7 +1228,6 @@ export class PublicRoom {
       this.pendingReacts[word] = (this.pendingReacts[word] || 0) + count;
       added += count;
     }
-    // Unconditional in-memory 500 ms timer while awake (zero DO alarm writes for reactions!).
     if (added > 0 && !this.reactFlushTimer) {
       this.reactFlushDue = Math.max(now, this.lastReactFlush + REACT_BATCH_MS);
       const delay = Math.max(1, this.reactFlushDue - now);
@@ -1110,14 +1259,25 @@ export class PublicRoom {
     return true;
   }
 
+  // Blocker 8 fix: consume chat token bucket SYNCHRONOUSLY before awaiting Directory
+  // so 20 simultaneous frames immediately burn the 5-token burst with 0 Directory calls for floods!
   async handleChat(ws, seen, chat, now) {
+    if (this.env?.PUBLIC_CHAT_ENABLED !== "1") {
+      ws.send(JSON.stringify({ error: "chat_disabled" }));
+      return;
+    }
+    const rlCopy = { rlChat: (ws.deserializeAttachment() || seen).rlChat };
+    const tok = this.moderation.takeChatToken(seen.id, now, rlCopy);
+    this._patchAttachment(ws, { rlChat: rlCopy.rlChat });
+    if (!tok.ok) {
+      ws.send(JSON.stringify({ error: tok.error }));
+      return;
+    }
     if (!(await this.isChatEnabled(now))) {
       ws.send(JSON.stringify({ error: "chat_disabled" }));
       return;
     }
-    const rlCopy = { rlChat: seen.rlChat };
-    const verdict = await this.moderation.checkChat(seen, chat.text, now, this.state.storage, rlCopy);
-    this._patchAttachment(ws, { rlChat: rlCopy.rlChat });
+    const verdict = await this.moderation.checkChatText(seen, chat.text, this.state.storage);
     if (!verdict.ok) {
       ws.send(JSON.stringify({ error: verdict.error }));
       return;
@@ -1138,7 +1298,6 @@ export class PublicRoom {
     await this.ensureLoaded();
     const seen = ws.deserializeAttachment() || {};
     if (seen.closed) return;
-    // Mark closed immediately so double-close / double-next_stranger never sends duplicate deltas!
     ws.serializeAttachment({ closed: true });
     try {
       if (ws.readyState !== 3) ws.close();
@@ -1192,26 +1351,27 @@ export class PublicRoom {
     const due = [];
     for (const ws of this.unauthSockets()) {
       const seen = ws.deserializeAttachment() || {};
-      if (!seen.authed && seen.at) due.push(seen.at + AUTH_TIMEOUT_MS);
+      if (!seen.authed && seen.at && seen.at + AUTH_TIMEOUT_MS > now) {
+        due.push(seen.at + AUTH_TIMEOUT_MS);
+      }
     }
-    if (this.now?.playing && this.now.trackEndsAt) {
+    if (this.now?.playing && this.now.trackEndsAt && this.now.trackEndsAt > now) {
       due.push(this.now.trackEndsAt);
     }
-    // Blocker 5 fix: 30 s occupied-room alarm keeps Directory heartbeats alive AND detects
-    // silent socket drops (e.g. deploy without close events) so salt/ban rows never leak!
     const occupied = this.authedSockets().length > 0;
     if (occupied && !this.ended) {
-      due.push((this.lastHeartbeatAt || now) + HEARTBEAT_INTERVAL_MS);
+      const nextHb = (this.lastHeartbeatAttemptAt || now) + this._nextHeartbeatIntervalMs();
+      due.push(Math.max(now + 1000, nextHb));
     }
-    if (this.emptyDeadline !== null && !occupied) {
-      due.push(this.emptyDeadline);
+    if (this.emptyDeadline !== null && !occupied && !this.ended) {
+      due.push(Math.max(now + 1000, this.emptyDeadline));
     }
     const tickets = await this.state.storage.list({ prefix: "tk:" });
     for (const [, v] of tickets) {
-      if (v && v.exp) due.push(v.exp + 1);
+      if (v && v.exp && v.exp > now) due.push(v.exp + 1);
     }
     if (due.length > 0) {
-      await this.state.storage.setAlarm(Math.max(now + 1, Math.min(...due)));
+      await safeSetAlarm(this.state.storage, Math.min(...due), now, 1000);
     } else {
       await this.state.storage.deleteAlarm();
     }
@@ -1230,7 +1390,6 @@ export class PublicRoom {
       await this.heartbeatDirectory(now);
     } else if (!occupied && !this.ended) {
       if (this.emptyDeadline === null) {
-        // Sockets vanished without close events (e.g. deploy): start empty grace deadline now!
         this.emptyDeadline = now + EMPTY_GRACE_MS;
         await this.saveMeta();
       } else if (now >= this.emptyDeadline) {
@@ -1245,6 +1404,8 @@ export class PublicRoom {
     await this.ensureLoaded();
     const isRadio = this.tier === "radio";
     this.ended = !isRadio;
+    // Blocker 7 fix: always clear emptyDeadline so a warm radio station never self-wipes on next join!
+    this.emptyDeadline = null;
     this.chatHistory.length = 0;
     this.pendingReacts = Object.create(null);
     if (this.reactFlushTimer) {
@@ -1257,19 +1418,10 @@ export class PublicRoom {
         ws.close(4001, "ended");
       } catch {}
     }
+    await this.registerActiveInDirectory(false);
     await this.delistInDirectory(true);
     await this.state.storage.deleteAll();
     await this.state.storage.deleteAlarm();
-  }
-}
-
-async function checkRateLimit(env, bindingName, ip) {
-  const lim = env?.[bindingName];
-  if (!lim || typeof lim.limit !== "function") return true;
-  try {
-    return (await lim.limit({ key: ip })).success;
-  } catch {
-    return true;
   }
 }
 
@@ -1282,7 +1434,7 @@ export async function routePublicRoom(request, env, url) {
       return jsonResponse({ error: "origin_not_allowed" }, 403);
     }
     const ip = clientIpFromRequest(request);
-    if (!(await checkRateLimit(env, "OPENS", ip))) {
+    if (!(await checkRouteRateLimit(env, "OPENS", ip))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const parsed = await readJsonBody(request);
@@ -1324,7 +1476,7 @@ export async function routePublicRoom(request, env, url) {
     const door = joinMatch[1];
     if (!DOOR_ID.test(door)) return jsonResponse({ error: "bad_room" }, 400);
     const ip = clientIpFromRequest(request);
-    if (!(await checkRateLimit(env, "KNOCKS", ip))) {
+    if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const parsed = await readJsonBody(request);
@@ -1344,7 +1496,7 @@ export async function routePublicRoom(request, env, url) {
     const door = wsMatch[1];
     if (!DOOR_ID.test(door)) return jsonResponse({ error: "bad_room" }, 400);
     const ip = clientIpFromRequest(request);
-    if (!(await checkRateLimit(env, "KNOCKS", ip))) {
+    if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {
       return jsonResponse({ error: "rate_limited" }, 429);
     }
     const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));

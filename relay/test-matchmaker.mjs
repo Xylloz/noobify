@@ -117,12 +117,12 @@ const block = async (env, vibe, queue_token, peer_match_id, ip = "198.51.100.1")
   check(wsResA.status === 101 && wsResB.status === 101 && wsA.got[0]?.authed && wsB.got[0]?.authed && wsA.got[0]?.tier === "duet", "both matchmaker tickets authenticate on their 2-person duet room");
 }
 
-// 4. Same person twice (409 without token; refreshes only with token), leaving while queued, lone waiter timeout.
+// 4. Same address gets distinct queue_tokens (never pairs with self or leaks victim's token); leave & timeout.
 {
   const { env, advanceMm } = await makeFullEnv();
   const first = await enqueue(env, "rock", "198.51.100.30", "Solo");
-  const dupNoTok = await enqueue(env, "rock", "198.51.100.30", "Solo");
-  check(first.data.status === "waiting" && dupNoTok.status === 409 && dupNoTok.data.error === "already_queued", "same address enqueueing twice without token is refused (409, never leaks token or pairs with self)");
+  const second = await enqueue(env, "rock", "198.51.100.30", "Roommate");
+  check(first.data.status === "waiting" && second.data.status === "waiting" && second.data.queue_token !== first.data.queue_token, "same address enqueueing twice gets distinct tokens and never pairs with itself");
   const dupWithTok = await worker.fetch(new Request("https://relay.example/api/match/rock/enqueue", {
     method: "POST",
     headers: HEADERS("198.51.100.30"),
@@ -132,6 +132,7 @@ const block = async (env, vibe, queue_token, peer_match_id, ip = "198.51.100.1")
   check(dupWithTok.status === 200 && dupWithTokData.status === "waiting" && dupWithTokData.queue_token === first.data.queue_token, "presenting own queue_token refreshes waiting slot");
 
   const lv = await leave(env, "rock", first.data.queue_token, "198.51.100.30");
+  await leave(env, "rock", second.data.queue_token, "198.51.100.30");
   check(lv.data.removed === true, "leaving while queued removes waiter");
   const next = await enqueue(env, "rock", "198.51.100.31", "Other");
   check(next.data.status === "waiting" && next.data.position === 1, "new waiter does not pair with departed user");

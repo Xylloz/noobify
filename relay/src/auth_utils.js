@@ -234,6 +234,30 @@ export async function deleteKeysInChunks(storage, keys, chunkSize = 128) {
   }
 }
 
+// Safe alarm scheduler: refuses past timestamps and enforces a minimum floor (default 1000 ms
+// unless an explicit smaller positive delay is requested) so no Durable Object can ever enter
+// a tight `now + 1` runaway alarm loop.
+export async function safeSetAlarm(storage, targetMs, now = Date.now(), minDelayMs = 1000) {
+  if (!storage || typeof storage.setAlarm !== "function") return null;
+  if (typeof targetMs !== "number" || !Number.isFinite(targetMs)) return null;
+  const floor = now + Math.max(100, minDelayMs);
+  const due = Math.max(floor, Math.floor(targetMs));
+  await storage.setAlarm(due);
+  return due;
+}
+
+// Per-route Cloudflare rate limit helper (uses dedicated route binding; never shares one
+// tight 12/min bucket across unrelated public endpoints).
+export async function checkRouteRateLimit(env, bindingName, key) {
+  const lim = env?.[bindingName];
+  if (!lim || typeof lim.limit !== "function") return true;
+  try {
+    return (await lim.limit({ key })).success;
+  } catch {
+    return true;
+  }
+}
+
 export function jsonResponse(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
     status,

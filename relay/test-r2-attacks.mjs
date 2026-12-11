@@ -139,7 +139,7 @@ async function connectWs(env, door, ticket, ip) {
     body: JSON.stringify({ name: "Neighbor" }),
   }), env);
   const neighbor = await neighborRes.json();
-  check(neighbor.queue_token !== victim.queue_token && neighborRes.status === 409, "R2-B3: neighbor at same IP never receives victim's queue_token");
+  check(neighbor.queue_token !== victim.queue_token && neighborRes.status === 200, "R2-B3: neighbor at same IP gets its own distinct queue_token (never victim's)");
 }
 
 // =========================================================================
@@ -171,11 +171,13 @@ async function connectWs(env, door, ticket, ip) {
   // 31 queued candidates in Matchmaker must NOT cause 413/503 on block check!
   const { env: env31 } = await makeFullEnv({ MATCH_MAX_QUEUE: "100", MATCH_MAX_RATE: "200" });
   const sh = env31.MATCHMAKER._shard("vibe:phonk") || (env31.MATCHMAKER.get("vibe:phonk"), env31.MATCHMAKER._shard("vibe:phonk"));
-  // Seed 31 waiters (e.g. from recent cooldown or queued) directly on queue to simulate 31 candidates.
+  // Seed 31 waiters directly on queue to simulate 31 candidates.
   for (let i = 0; i < 31; i++) {
     sh.mm.queue.push({
       queueToken: `tok_${String(i).padStart(28, "0")}`,
       ipHash: `${String(i).padStart(64, "a")}`,
+      saltId: 1,
+      hashesBySalt: { 1: `${String(i).padStart(64, "a")}` },
       name: `W${i}`,
       enqueuedAt: fakeNow,
       expiresAt: fakeNow + 30_000,

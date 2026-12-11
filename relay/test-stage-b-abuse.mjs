@@ -144,9 +144,9 @@ async function joinListener(env, door, name, ip) {
   }), env);
   check(missingIp5.status === 429, "B9/Adv: requests with no CF-Connecting-IP still hit per-IP limits");
 
-  // Per-IP matchmaker rate limit stops 1 attacker from closing a vibe for everyone else!
+  // Per-IP matchmaker rate limit stops 1 abuser (>35 burst / >32 slots) from closing a vibe for everyone else!
   let attacker429 = 0;
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 40; i++) {
     const r = await worker.fetch(new Request("https://relay.example/api/match/house/enqueue", {
       method: "POST",
       headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "203.0.113.77" },
@@ -241,8 +241,8 @@ async function joinListener(env, door, name, ip) {
 {
   check(validateArtUrl("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg") !== null, "B11: allowlisted YouTube art host accepted");
   check(validateArtUrl("https://evil.example/track-ip.png") === null, "B11: arbitrary https art URL rejected (prevents listener IP leak)");
-  check(!validateTrack({ name: "f.u.c.k song" }).ok, "B11: blocked word in track.name rejected");
-  check(!validateTrack({ name: "Clean", artists: "b1tch artist" }).ok, "B11: blocked word in track.artists rejected");
+  check(!validateTrack({ name: atob("ZmFnZ290") + " song" }).ok, "B11: slur in track.name rejected");
+  check(!validateTrack({ name: "Clean", artists: atob("cmV0YXJk") + " artist" }).ok, "B11: slur in track.artists rejected");
   check(!validateNow({ playing: true, party: { title: "sh1t party" } }).ok, "B11: blocked word in party.title rejected");
   check(!validateNow({ playing: true, party: { host: { name: "b1tch" } } }).ok, "B11: blocked word in party.host.name rejected");
 }
