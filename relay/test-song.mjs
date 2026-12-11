@@ -150,7 +150,7 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1 && !/\son[a-z]+=/i.test(html), "party: one script, by its nonce, and no handlers in the page");
   check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-eval") && answer.headers.get("referrer-policy") === "no-referrer", "party: kept to itself, and never tells where it leads where it came from");
   check(answer.headers.get("cache-control") === "no-store", "party: never kept (what it plays is now)");
-  check(html.includes("prefers-color-scheme: light") && html.includes('name="viewport"'), "party: light and dark, and fits a phone");
+  check(html.includes("--bg: #000000;") && !html.includes("prefers-color-scheme") && html.includes('name="viewport"'), "party: in noobify.xyz's Midnight, and fits a phone");
   // A pass that isn't one is left off; a door that isn't one is no page.
   const odd = await page(`/p/${door}?k=${encodeURIComponent('x"><script>alert(1)</script>')}`, on);
   check(links(odd.html).includes(`noobify://along?d=${door}`) && !odd.html.includes("alert(1)"), "party: a pass that isn't one is left off");

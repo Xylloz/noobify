@@ -24,6 +24,7 @@
 // and the party as it is now.
 
 import { clean } from "./clean.js";
+import { rootVars } from "./brand.js";
 
 export const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
 // What noobify is and how to install it (the download page's README).
@@ -153,7 +154,7 @@ async function songPage(url, shared, live) {
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
 <meta property="og:description" content="${party ? "In a listening party on noobify. Ask to join." : along ? "Listening now on noobify. Ask to listen along." : blurb}">
 <meta property="og:image" content="${escape(art)}">
-<meta name="theme-color" content="#0d0c12">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
 <style>
 ${style(art)}
@@ -264,23 +265,13 @@ export async function partyPage(url, door, live) {
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
 <meta property="og:description" content="${escape(unfurl)}">
 <meta property="og:image" content="${escape(art)}">
-<meta name="theme-color" content="#0d0c12" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f4f2f9" media="(prefers-color-scheme: light)">
-<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
 <link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
 <style>
 ${style(art)}
 .who{color:var(--dim);font-size:14px;margin:6px 0 0;overflow-wrap:anywhere}
 .said{color:var(--dim);font-size:15px;margin:0 0 4px}
-@media (prefers-color-scheme: light){
-:root{--bg:#f4f2f9;--card:rgba(255,255,255,.8);--line:rgba(24,18,44,.1);--text:#16131f;--dim:#5b5870;--faint:#85829a;--a1:#7a4fe0;--a2:#1f8fd6}
-.glow{opacity:.22}
-.card,.new{box-shadow:0 24px 60px rgba(40,30,80,.14)}
-.art{background:#e4e0ef;box-shadow:0 10px 24px rgba(40,30,80,.18)}
-.main{color:#fff;background:linear-gradient(135deg,#7a4fe0,#1670aa)}
-.alt{background:rgba(24,18,44,.06)}
-.missing{background:rgba(122,79,224,.08);border-color:rgba(122,79,224,.25)}
-}
 </style></head><body>
 <div class="glow"></div><div class="shade"></div>
 <div class="wrap">
@@ -333,55 +324,61 @@ if (${on ? "true" : "false"} && desktop && location.hash !== "#opened" && /^noob
   return respond(html, nonce, "no-store");
 }
 
-// The pages' looks: dark, with the song's cover glowing behind (`art`).
-export const style = (art) => `:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
+// The pages' looks: noobify.xyz's own (Midnight, from brand.js, written into the page so
+// it needs nothing from the site), with the song's cover glowing behind (`art`), or,
+// with none, the theme's two accents. Each page is a card, as a tile is in the app.
+export const style = (art) => `${rootVars()}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
-body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
-.glow{position:fixed;inset:-20%;background:url("${escape(art)}") center/cover;filter:blur(70px) saturate(1.4);opacity:.38;transform:scale(1.1);z-index:0}
-.shade{position:fixed;inset:0;background:radial-gradient(120% 80% at 50% 0%,transparent,var(--bg) 70%);z-index:0}
+body{background:var(--bg);color:var(--text);font:16px/1.5 var(--font);-webkit-font-smoothing:antialiased;overflow-x:hidden}
+.glow{position:fixed;inset:-20%;${art ? `background:url("${escape(art)}") center/cover;filter:blur(80px) saturate(1.3);opacity:.34;transform:scale(1.1)` : "background:radial-gradient(40% 35% at 30% 25%,var(--glow),transparent),radial-gradient(40% 35% at 72% 70%,var(--glow-2),transparent)"};z-index:0}
+.shade{position:fixed;inset:0;background:radial-gradient(120% 80% at 50% 0%,transparent,var(--bg) 72%);z-index:0}
 .wrap{position:relative;z-index:1;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px 24px;gap:14px}
-.card{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:26px 24px 22px;box-shadow:0 30px 80px rgba(0,0,0,.45)}
-.brand{display:flex;align-items:center;gap:9px;min-height:44px;margin:-10px 0;font-weight:700;font-size:15px;letter-spacing:.01em;color:var(--text);text-decoration:none}
+.card,.new{width:100%;max-width:440px;background:color-mix(in srgb,var(--bg) 90%,transparent);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--border-strong);border-radius:var(--r-card);box-shadow:0 30px 80px -20px rgba(0,0,0,.8)}
+.card{padding:26px 24px 22px}
+.brand{display:flex;align-items:center;gap:9px;min-height:44px;margin:-10px 0;font-weight:600;font-size:15px;color:var(--text);text-decoration:none}
 .brand img{width:24px;height:24px;border-radius:7px}
 .song{display:flex;gap:16px;align-items:center;margin:20px 0 18px}
-.art{position:relative;flex:none;width:112px;height:112px;border-radius:14px;overflow:hidden;background:#1f1d2a;box-shadow:0 12px 30px rgba(0,0,0,.4)}
+.art{position:relative;flex:none;width:112px;height:112px;border-radius:var(--r-tile);overflow:hidden;background:var(--hover);box-shadow:0 0 0 1px var(--border-strong),0 12px 30px rgba(0,0,0,.6)}
 .art img{width:100%;height:100%;object-fit:cover;display:block}
 .art img.yt{transform:scale(1.34)}
-.eyebrow{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--a1)}
+.eyebrow{display:flex;align-items:center;gap:8px;font:600 12px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--accent-ink)}
 .bars{display:inline-flex;gap:2px;align-items:flex-end;height:11px}
-.bars i{width:3px;background:linear-gradient(var(--a1),var(--a2));border-radius:1px;animation:b 1s ease-in-out infinite}
+.bars i{width:3px;background:var(--accent);border-radius:1px;animation:b 1s ease-in-out infinite}
 .bars i:nth-child(2){animation-delay:-.35s}.bars i:nth-child(3){animation-delay:-.7s}
 @keyframes b{0%,100%{height:3px}50%{height:11px}}
 @media (prefers-reduced-motion:reduce){.bars i{animation:none;height:7px}}
-h1{font-size:21px;line-height:1.25;margin:6px 0 2px;overflow-wrap:anywhere}
+h1{font:650 21px/1.25 var(--font-display);letter-spacing:-.01em;margin:6px 0 2px;overflow-wrap:anywhere}
 .by{color:var(--dim);margin:0;overflow-wrap:anywhere}
-.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:13px 16px;border-radius:999px;text-decoration:none;font-weight:650;font-size:16px;border:0;cursor:pointer;transition:transform .12s,filter .12s}
-.btn:hover{filter:brightness(1.08)}.btn:active{transform:scale(.98)}
-.main{background:linear-gradient(135deg,var(--a1),var(--a2));color:#14121c}
-.alt{background:rgba(255,255,255,.07);color:var(--text);margin-top:10px}
+.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;min-height:48px;padding:12px 16px;border-radius:var(--r-chip);text-decoration:none;font-weight:650;font-size:16px;border:1px solid transparent;cursor:pointer;transition:background-color .12s,border-color .12s}
+.main{background:var(--accent);color:var(--on-accent)}
+.main:hover{background:color-mix(in srgb,var(--accent) 86%,#fff)}
+.alt{background:var(--hover);color:var(--text);border-color:var(--border-strong);margin-top:10px}
+.alt:hover{border-color:var(--accent)}
 .hint{color:var(--dim);font-size:14px;text-align:center;margin:10px 4px 0}
-.missing{display:none;margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(180,140,255,.1);border:1px solid rgba(180,140,255,.25);font-size:14px;color:var(--text)}
-.missing a{color:var(--a1);font-weight:600}
+.missing{display:none;margin-top:14px;padding:12px 14px;border-radius:var(--r-tile);background:var(--hover);border:1px solid var(--border-strong);font-size:14px;color:var(--text)}
+.missing a{color:var(--accent-2-ink);font-weight:600}
 .missing.shown{display:block}
-.label{color:var(--dim);font-size:13px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;margin:16px 0 8px}
+.label{color:var(--dim);font:600 12px/1.4 var(--mono);letter-spacing:.08em;text-transform:uppercase;margin:16px 0 8px}
 .where{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
-.svc{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-height:52px;padding:8px 10px;white-space:nowrap;border-radius:12px;background:rgba(255,255,255,.07);border:1px solid var(--line);color:var(--text);text-decoration:none;font-weight:600;font-size:14px;transition:filter .12s}
-.svc:hover{filter:brightness(1.25)}
-.svc.itself{border-color:rgba(180,140,255,.55);background:rgba(180,140,255,.14)}
+.svc{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-height:52px;padding:8px 10px;white-space:nowrap;border-radius:var(--r-tile);background:var(--hover);border:1px solid var(--border-strong);color:var(--text);text-decoration:none;font-weight:600;font-size:14px;transition:border-color .12s}
+.svc:hover{border-color:var(--accent)}
+.svc.itself{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .find{color:var(--dim);font-weight:500;font-size:13px;line-height:1.3}
-.new{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:20px 24px}
-.new h2{font-size:16px;margin:0 0 4px}
+.new{padding:20px 24px}
+.new h2{font:650 16px/1.3 var(--font-display);margin:0 0 4px}
 .new p{color:var(--dim);margin:0 0 14px;font-size:15px}
 .new ul{list-style:none;padding:0;margin:0 0 16px;display:grid;gap:7px;font-size:15px}
 .new li{display:flex;gap:9px;align-items:baseline}
-.new li::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:linear-gradient(var(--a1),var(--a2));transform:translateY(-2px)}
+.new li::before{content:"";flex:none;width:6px;height:6px;border-radius:1px;background:var(--accent);transform:translateY(-2px)}
 .small{display:flex;justify-content:space-between;gap:0 12px;flex-wrap:wrap;margin-top:2px;font-size:14px}
 .small a{display:inline-flex;align-items:center;min-height:44px;color:var(--dim)}
+.small a:hover{color:var(--text)}
 .other{display:none;color:var(--dim);font-size:14px;margin:0 0 12px}
 .notwin .other{display:block}
 .notwin .winonly{display:none}
-footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width:440px}
+:focus-visible{outline:2px solid var(--accent-2);outline-offset:2px;border-radius:var(--r-ctl)}
+footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width:440px;padding:6px 12px;border-radius:var(--r-chip);background:color-mix(in srgb,var(--bg) 88%,transparent)}
 @media (max-width:440px){.song{flex-direction:column;align-items:flex-start;gap:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}}`;
 
 // What noobify is, for someone who hasn't got it, and its download.

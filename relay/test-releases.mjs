@@ -64,15 +64,17 @@ const how = { setupFrom, newer, order };
   check(html.includes(`<a class="btn btn-ghost" href="${BASE}/v0.4.5.1/Noobify-0.4.5.1.zip">Portable (.zip)</a>`) && (html.match(/\.zip"/g) || []).length === 1, "the newest stable one's portable zip, where release.sh puts it; the others' only when the list names theirs");
   check((html.match(/<a class="btn/g) || []).length === 3, "the only buttons: Download up top, and the newest stable one's two");
   const own = ["https://noobify.xyz/", "https://noobify.xyz/privacy", "https://noobify.xyz/favicon.svg", "https://noobify.xyz/apple-touch-icon.png", "https://github.com/Xylloz/noobify", "/download", "/releases", "/releases?channel=stable", "/releases?channel=experimental"];
-  check(links(html).every((l) => own.includes(l) || (l.startsWith(`${BASE}/v`) && (l.endsWith("-setup.exe") || l.endsWith(".zip")))), "the page leads nowhere but noobify.xyz, its source and noobify's downloads, and loads nothing from anyone else");
+  check(links(html).every((l) => own.includes(l) || (l.startsWith(`${BASE}/v`) && (l.endsWith("-setup.exe") || l.endsWith(".zip"))) || /^https:\/\/www\.virustotal\.com\/gui\/file\/[0-9a-f]{64}$/.test(l)), "the page leads nowhere but noobify.xyz, its source, noobify's downloads and VirusTotal's page for a listed checksum, and loads nothing from anyone else");
+  check(html.includes(`href="https://www.virustotal.com/gui/file/${"ab".repeat(32)}"`) && html.includes("If nobody has sent VirusTotal this file yet, it says so"), "each checksum links to VirusTotal's page for that file, said plainly as a lookup");
   check(html.includes('<nav class="filter" aria-label="Show versions"><a href="/releases" data-channel="all" aria-current="true">All <small>3</small></a><a href="/releases?channel=stable" data-channel="stable">Stable <small>1</small></a><a href="/releases?channel=experimental" data-channel="experimental">Experimental <small>2</small></a></nav>'), "the filter: All, Stable and Experimental, as links that work with no script, each with how many");
   check(html.includes('<a class="brand" href="https://noobify.xyz/"><img src="https://noobify.xyz/favicon.svg" alt="" width="26" height="26"><b>noob<span>ify</span></b></a>') && html.includes(".brand b span{color:var(--accent-ink)}"), "the brand: the icon, then noobify as one word, so the gap is only between them");
   {
-    const site = readFileSync(new URL("../site/public/v/d/d.css", import.meta.url), "utf8");
+    // noobify.xyz's own colours: its tokens.css, Midnight's block, the same as the page's.
+    const site = readFileSync(new URL("../site/public/css/tokens.css", import.meta.url), "utf8");
     const token = (css, scope, name) => (css.slice(css.indexOf(scope)).match(new RegExp(`--${name}:\\s*([^;]+);`)) || [])[1];
     const same = (v) => v && v.replace(/\s/g, "").replace(/\b0\./g, ".");
-    const ok = (scope, ours) => ["bg", "bg-alt", "border", "border-strong", "text", "dim", "accent", "accent-2", "accent-ink", "on-accent"].every((n) => same(token(html, ours, n)) === same(token(site, scope, n)));
-    check(ok(":root {", ":root{") && ok("@media (prefers-color-scheme: light)", "@media (prefers-color-scheme:light)") && !/#ff8a40|#ffca7a|#b23f0c|linear-gradient\(135deg/.test(html), "the page's colours are noobify.xyz's own, by night and by day, and none of the old orange");
+    const ok = ["bg", "bg-alt", "border", "border-strong", "text", "dim", "accent", "accent-2", "accent-ink", "on-accent"].every((n) => same(token(html, ":root{", n)) === same(token(site, ':root, :root[data-theme="midnight"]', n)));
+    check(ok && !html.includes("prefers-color-scheme") && !/#ff8a40|#ffca7a|#b23f0c|linear-gradient\(135deg/.test(html), "the page's colours are noobify.xyz's own (Midnight), and none of the old orange");
   }
   check(html.includes('if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;\n  e.preventDefault();'), "a filter link clicked with a modifier or the middle button opens as a link, in a new tab");
   check(!/<li [^>]*hidden/.test(html) && html.includes('<p class="none" hidden>'), "with All, every version is in the timeline");

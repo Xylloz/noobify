@@ -21,7 +21,7 @@
 // Errors are {error: "expired" | "revoked" | "refused" | "failed" | …}, never
 // Discord's own words.
 
-import { LOGO, GET, DESKTOP } from "./page.js";
+import { LOGO, GET, DESKTOP, style } from "./page.js";
 
 const API = "https://discord.com/api/v10";
 const AUTHORIZE = "https://discord.com/oauth2/authorize";
@@ -273,28 +273,15 @@ function page({ title, text, button, open }) {
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escape(title)} · noobify</title>
-<meta name="theme-color" content="#0d0c12">
+<meta name="theme-color" content="#000000">
 <meta name="robots" content="noindex">
 <link rel="icon" href="${LOGO}">
 <style>
-:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
-*{box-sizing:border-box}
-html,body{margin:0;min-height:100%}
-body{background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
-.glow{position:fixed;inset:-20%;background:radial-gradient(40% 35% at 30% 30%,rgba(180,140,255,.5),transparent),radial-gradient(40% 35% at 70% 60%,rgba(111,200,255,.4),transparent);filter:blur(60px);opacity:.5;z-index:0}
-.wrap{position:relative;z-index:1;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px 24px;gap:14px}
-.card{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:26px 24px 22px;box-shadow:0 30px 80px rgba(0,0,0,.45)}
-.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:14px;letter-spacing:.01em;color:var(--text);text-decoration:none}
-.brand img{width:24px;height:24px;border-radius:7px}
-.eyebrow{margin-top:20px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--a1)}
-h1{font-size:21px;line-height:1.25;margin:6px 0 8px}
+${style(null)}
+.eyebrow{margin-top:20px}
 p{color:var(--dim);margin:0 0 18px}
 p b{color:var(--text);font-weight:600}
-.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:13px 16px;border-radius:999px;text-decoration:none;font-weight:650;font-size:15px;border:0;cursor:pointer;transition:transform .12s,filter .12s;background:linear-gradient(135deg,var(--a1),var(--a2));color:#14121c}
-.btn:hover{filter:brightness(1.08)}.btn:active{transform:scale(.98)}
-.small{margin-top:14px;font-size:13px;text-align:center}
-.small a{color:var(--dim)}
-footer{color:var(--faint);font-size:12px;text-align:center;max-width:440px}
+.small{justify-content:center}
 </style></head><body>
 <div class="glow"></div>
 <div class="wrap">
@@ -303,7 +290,7 @@ footer{color:var(--faint);font-size:12px;text-align:center;max-width:440px}
 <div class="eyebrow">Discord connection</div>
 <h1>${escape(title)}</h1>
 <p>${text}</p>
-${button ? `<a class="btn" href="${escape(link)}">${escape(button[0])}</a>` : ""}
+${button ? `<a class="btn main" href="${escape(link)}">${escape(button[0])}</a>` : ""}
 <div class="small"><a href="${GET}">What is noobify?</a></div>
 </main>
 <footer>noobify keeps your stats on your PC. This page keeps nothing.</footer>

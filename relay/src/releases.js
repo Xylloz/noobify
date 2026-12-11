@@ -16,10 +16,14 @@
 // the filter works with no script; with one, the filter changes in place.
 import { clean } from "./clean.js";
 import { GET, escape, respond } from "./page.js";
+import { rootVars } from "./brand.js";
 
 // The site's own icon.
 const ICON = "https://noobify.xyz/favicon.svg";
 const SOURCE = "https://github.com/Xylloz/noobify";
+// VirusTotal's page for a file, by its SHA-256 (checked as 64 hex digits before it is
+// put here): a lookup anyone can make, not a scan this page vouches for.
+export const VT = "https://www.virustotal.com/gui/file/";
 // How many versions the page lists at most, and how much of one's notes.
 export const MOST_RELEASES = 100;
 const MOST_LINES = 40;
@@ -131,13 +135,15 @@ export function shown(releases, base, { setupFrom, newer, order }) {
   return sorted;
 }
 
-const STYLE = `:root{--bg:#0b0d15;--bg-alt:#0e1119;--surface:#12151f;--surface-2:rgba(169,179,208,.1);--border:rgba(169,179,208,.22);--border-strong:rgba(169,179,208,.36);--edge:rgba(169,179,208,.06);--text:#e8e9ee;--dim:#a0a5b5;--accent:#ecb870;--accent-2:#80a0dc;--accent-ink:var(--accent);--on-accent:#0e0e12;--glow:rgba(128,160,220,.16);--glow-2:rgba(236,184,112,.08);--new:#62d6a0;--fix:#ff8f8f;--chg:#e8a030;--mono:ui-monospace,"Cascadia Code","JetBrains Mono",Consolas,monospace;--sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color-scheme:dark}
-@media (prefers-color-scheme:light){:root{--bg:#f0ece4;--bg-alt:#e9e4da;--surface:#faf8f3;--surface-2:#e5dfd4;--border:#d6cfc3;--border-strong:#c2b9ab;--edge:rgba(255,255,255,.6);--text:#1e1a16;--dim:#665e54;--accent:#c23c1a;--accent-2:#16688a;--accent-ink:#a8321a;--on-accent:#fffaf4;--glow:rgba(22,104,138,.08);--glow-2:rgba(194,60,26,.05);--new:#0d7a4a;--fix:#a33a3a;--chg:#935709;color-scheme:light}}
+// noobify.xyz's own look (Midnight, from brand.js), with this page's own names for a few
+// of its tokens.
+const STYLE = `${rootVars()}
+:root{--surface:var(--tile);--surface-2:var(--hover);--edge:transparent;--new:var(--yes);--fix:var(--no);--chg:var(--catch);--sans:var(--font)}
 *{box-sizing:border-box}
 html,body{margin:0}
 body{background:var(--bg);color:var(--text);font:16px/1.6 var(--sans);-webkit-font-smoothing:antialiased;overflow-x:hidden}
-body::before{content:"";position:fixed;inset:-20vh -20vw auto;height:70vh;background:radial-gradient(ellipse at 50% 0,var(--glow),transparent 62%),radial-gradient(ellipse at 85% 10%,var(--glow-2),transparent 55%);pointer-events:none;z-index:-1}
-a{color:var(--accent-2)}
+body::before{content:"";position:fixed;inset:-20vh -20vw auto;height:70vh;background:radial-gradient(ellipse at 50% 0,var(--glow),transparent 62%),radial-gradient(ellipse at 85% 10%,var(--glow-2),transparent 55%);opacity:.6;pointer-events:none;z-index:-1}
+a{color:var(--accent-2-ink)}
 .wrap{width:100%;max-width:880px;margin:0 auto;padding:0 16px}
 .bar{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 78%,transparent);-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);border-bottom:1px solid var(--border)}
 .bar-in{display:flex;align-items:center;gap:8px 18px;min-height:60px;flex-wrap:wrap}
@@ -159,7 +165,7 @@ a{color:var(--accent-2)}
 .eyebrow{margin:0 0 8px;font:600 12px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--accent-ink)}
 h1{font:700 clamp(32px,7vw,48px)/1.08 var(--mono);letter-spacing:-.03em;margin:0 0 12px}
 .lede{color:var(--dim);margin:0;max-width:62ch}
-.rel{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:18px 20px;box-shadow:inset 0 1px 0 var(--edge)}
+.rel{position:relative;background:var(--surface);border:1px solid var(--border-strong);border-radius:14px;padding:18px 20px;box-shadow:inset 0 1px 0 var(--edge)}
 .rel h2{font:700 20px/1.3 var(--mono);margin:0;overflow-wrap:anywhere}
 .head{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap}
 .badge{font:600 11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--dim);border:1px solid var(--border-strong);border-radius:999px;padding:2px 9px;white-space:nowrap}
@@ -173,7 +179,7 @@ time{color:var(--dim);font-size:14px;margin-left:auto}
 .lead .badge.stable{background:var(--accent);color:var(--on-accent);border-color:transparent}
 .gets{display:flex;flex-wrap:wrap;gap:10px;margin:20px 0 0}
 .quiet{display:flex;flex-wrap:wrap;gap:4px 16px;margin:12px 0 0;font:500 14px var(--mono)}
-.quiet a{display:inline-flex;align-items:center;min-height:36px;color:var(--accent-2);text-underline-offset:3px}
+.quiet a{display:inline-flex;align-items:center;min-height:36px;color:var(--accent-2-ink);text-underline-offset:3px}
 .quiet small{color:var(--dim);margin-left:6px}
 .groups{display:grid;gap:18px;margin:22px 0 0}
 .group h3{display:inline-block;margin:0 0 8px;font:650 12px var(--mono);letter-spacing:.08em;text-transform:uppercase;padding:2px 10px;border-radius:999px;border:1px solid currentColor}
@@ -207,7 +213,7 @@ time{color:var(--dim);font-size:14px;margin-left:auto}
 .filter a{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border-radius:999px;font:600 13px var(--mono);color:var(--dim);text-decoration:none;white-space:nowrap}
 .filter a:hover{color:var(--text)}
 .filter a[aria-current]{background:var(--surface-2);color:var(--text);box-shadow:inset 0 0 0 1px var(--border-strong),inset 0 -2px 0 var(--accent)}
-.filter small{font-size:11px;opacity:.75}
+.filter small{font-size:11px;color:var(--dim)}
 .timeline{list-style:none;margin:0;padding:0 0 0 22px;position:relative}
 .timeline::before{content:"";position:absolute;left:5px;top:8px;bottom:8px;width:2px;background:linear-gradient(var(--border-strong),var(--border) 80%,transparent)}
 .timeline>li{position:relative;margin:0 0 14px}
@@ -230,7 +236,7 @@ const short = (sum) => `${sum.slice(0, 8)}…${sum.slice(-8)}`;
 // The checksum, short with a Copy button, the whole of it a click away.
 const shaOf = (r) =>
   r.sha256
-    ? `<details class="sha"><summary>SHA-256 <code>${escape(short(r.sha256))}</code></summary><div class="full"><code>${escape(r.sha256)}</code><button type="button" class="copy" data-copy="${escape(r.sha256)}">Copy SHA-256</button><p>The SHA-256 of ${escape(`Noobify-${r.version}-setup.exe`)}. In PowerShell: <code>Get-FileHash Noobify-${escape(r.version)}-setup.exe</code></p></div></details>`
+    ? `<details class="sha"><summary>SHA-256 <code>${escape(short(r.sha256))}</code></summary><div class="full"><code>${escape(r.sha256)}</code><button type="button" class="copy" data-copy="${escape(r.sha256)}">Copy SHA-256</button><p>The SHA-256 of ${escape(`Noobify-${r.version}-setup.exe`)}. In PowerShell: <code>Get-FileHash Noobify-${escape(r.version)}-setup.exe</code></p><p><a href="${VT}${escape(r.sha256)}" rel="noopener">This file on VirusTotal</a>, found by its SHA-256. If nobody has sent VirusTotal this file yet, it says so, and you can upload it there yourself.</p></div></details>`
     : "";
 
 // The changelog's own marks in an entry's sentence, on text already escaped (so nothing
@@ -296,8 +302,9 @@ function page(body, status, cache) {
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Releases · noobify</title>
-<meta name="description" content="Every version of noobify, the free music player for Windows: what each one brought, its installer, its portable zip and their SHA-256.">
+<meta name="description" content="Every version of noobify, the free, open-source music player for Windows (with macOS and Linux builds): what each one brought, its installer, its portable zip and their SHA-256.">
 <meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
 <link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
 <style>
 ${STYLE}
@@ -307,7 +314,7 @@ ${STYLE}
 <div class="intro"><p class="eyebrow">Changelog</p><h1>Releases</h1><p class="lede">Every version of noobify, newest first. noobify keeps itself up to date; these are here to read what changed, or to check a download against its SHA-256.</p></div>
 ${body}
 </main>
-<footer><div class="wrap"><p>A free, open-source music player for Windows.</p><a href="${GET}">noobify.xyz</a><a href="/download">Download</a><a href="${SOURCE}">Source code</a><a href="${GET}privacy">Privacy</a></div></footer>
+<footer><div class="wrap"><p>A free, open-source music player. Windows first; macOS and Linux builds too.</p><a href="${GET}">noobify.xyz</a><a href="/download">Download</a><a href="${SOURCE}">Source code</a><a href="${GET}privacy">Privacy</a></div></footer>
 <script nonce="${nonce}">
 if (navigator.clipboard) {
   document.documentElement.classList.add("js");
