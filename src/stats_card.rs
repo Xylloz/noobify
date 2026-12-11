@@ -312,6 +312,21 @@ pub enum Did {
     Format(crate::poster::Format),
     /// On one's own card: the colours its picture is made in, picked.
     Skin(crate::poster::Skin),
+    /// On a friend's card: their songs and this listener's, blended, to queue.
+    Blend(Vec<crate::api::Track>),
+}
+
+/// What this listener and a friend have in common, worked out here from the friend's
+/// card as it came and this PC's own listening (see `member_stats::taste`): nothing
+/// more is asked of anyone, nor sent.
+#[derive(Clone)]
+pub struct Taste {
+    /// How much of what tops their card this listener plays too, 0 to 100.
+    pub pct: u8,
+    /// The artists on their card this listener plays too, as their card names them.
+    pub artists: Vec<String>,
+    /// Their songs and this listener's, one and one, to queue (`Did::Blend`).
+    pub blend: Vec<crate::api::Track>,
 }
 
 /// The month a day (since 1970) is in, in words: "March 2024".
@@ -347,8 +362,15 @@ pub fn album_cover(card: &Card) -> Option<String> {
 
 /// The card, as wide as `ui` has room for (it reads best from 300 points to 380).
 /// Whatever was clicked on it, if anything.
+#[cfg(test)]
 pub fn show(ui: &mut Ui, who: &Who, body: &Body) -> Option<Did> {
-    show_with(ui, who, body, None)
+    show_with(ui, who, body, None, None)
+}
+
+/// A friend's card with what this listener and they have in common over its figures
+/// (see `Taste`), when there is enough to tell.
+pub fn show_matched(ui: &mut Ui, who: &Who, body: &Body, taste: Option<&Taste>) -> Option<Did> {
+    show_with(ui, who, body, None, taste)
 }
 
 /// One's own card: the same card, with the span it covers picked beside its figures'
@@ -357,7 +379,7 @@ pub fn show(ui: &mut Ui, who: &Who, body: &Body) -> Option<Did> {
 /// and the picture were a second one under it. Never taller than the window: what is
 /// between its name and its foot scrolls when the window is too low for all of it.
 pub fn show_own(ui: &mut Ui, who: &Who, card: &Card, tools: &Tools) -> Option<Did> {
-    show_with(ui, who, &Body::Card(card), Some(tools))
+    show_with(ui, who, &Body::Card(card), Some(tools), None)
 }
 
 /// The room kept between one's own card and the window's edges, above and below (so
@@ -380,7 +402,7 @@ fn fade(across: egui::Rangef, y: f32, tall: f32, bg: egui::Color32) -> egui::Sha
     egui::Shape::mesh(mesh)
 }
 
-fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>) -> Option<Did> {
+fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>, taste: Option<&Taste>) -> Option<Did> {
     let p = pal();
     let width = ui.available_width();
     let pad = 14.0;
@@ -398,6 +420,11 @@ fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>) -> Opti
             ui.vertical(|ui| {
                 ui.set_width(width - 2.0 * pad);
                 header(ui, who, body);
+                if let (Body::Card(_), Some(taste), false) = (body, taste, who.own)
+                    && let Some(blend) = matched(ui, who, taste)
+                {
+                    did = Some(Did::Blend(blend));
+                }
                 match (body, tools) {
                     (Body::Card(card), None) => did = figures_and_tops(ui, card, who.own, false),
                     (Body::Card(card), Some(tools)) => {
@@ -475,6 +502,41 @@ fn header(ui: &mut Ui, who: &Who, body: &Body) {
     text_in(ui, words.with_min_y(rect.center().y + 1.0), &sub, 12.0, p.dim);
     // (A word in place of the stats has no heading over it: the room is its own.)
     ui.add_space(if matches!(body, Body::Card(_)) { HEADER_GAP } else { 16.0 });
+}
+
+/// How tall the taste match over a friend's figures is.
+const MATCHED: f32 = 58.0;
+
+/// What this listener and a friend have in common, in a well over the friend's figures:
+/// the share, the artists both play, and the blend to queue. The blend, when its
+/// button was pressed.
+fn matched(ui: &mut Ui, who: &Who, taste: &Taste) -> Option<Vec<crate::api::Track>> {
+    let p = pal();
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), MATCHED), Sense::hover());
+    ui.painter().rect_filled(rect, 10.0, p.hover.gamma_multiply(0.55));
+    let inner = rect.shrink2(vec2(12.0, 9.0));
+    let button = "Blend queue";
+    let button_w = crate::views::pill_width(ui, button);
+    let words = inner.with_max_x(inner.right() - button_w - 10.0);
+    let pct = format!("{}%", taste.pct);
+    let drawn = crate::poster::figure(ui, pos2(words.left(), words.top() + 10.0), Align2::LEFT_CENTER, &pct, FontId::new(19.0, theme::bold()), p.accent);
+    text_in(ui, Rect::from_min_max(pos2(drawn.right() + 6.0, words.top() + 1.0), pos2(words.right(), words.top() + 19.0)), "taste match", 12.0, p.dim);
+    let both = match taste.artists.as_slice() {
+        [] => "No artist in common yet".to_owned(),
+        names => format!("You both play {}", names.join(", ")),
+    };
+    text_in(ui, Rect::from_min_max(pos2(words.left(), words.bottom() - 16.0), words.max), &both, 11.5, p.text);
+    let mut place = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(inner.right() - button_w, inner.top()), inner.max)).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    let hint = format!("Queue {} songs: {}'s top songs and yours, one and one", taste.blend.len(), first_word(who.name));
+    let pressed = crate::views::pill_enabled(&mut place, button, false, taste.blend.len() >= 2, &hint, "Not enough songs to blend yet").clicked();
+    ui.add_space(2.0);
+    pressed.then(|| taste.blend.clone())
+}
+
+/// The first word of a name.
+fn first_word(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
 }
 
 /// A word in place of the stats. True when its button was pressed.
@@ -1638,6 +1700,48 @@ pub(crate) mod probe {
             },
             ..full_card(streak)
         }
+    }
+}
+
+/// A friend's card with its taste match: the share, who both play, its button; all of
+/// it whole and clear of the rest, and none on one's own.
+#[cfg(test)]
+mod taste_drawn_tests {
+    use super::*;
+
+    fn taste(artists: &[&str]) -> Taste {
+        let t = |n: &str| crate::api::Track { uri: format!("youtube:{n}"), name: n.into(), artists: "A".into(), ..Default::default() };
+        Taste { pct: 72, artists: artists.iter().map(|a| a.to_string()).collect(), blend: vec![t("One"), t("Two"), t("Three")] }
+    }
+
+    #[test]
+    fn a_friends_card_says_what_both_play_and_offers_a_blend() {
+        for width in [330.0, 340.0] {
+            for (artists, line) in [(vec!["Ana", "Bo"], "You both play Ana, Bo"), (vec![], "No artist in common yet")] {
+                let card = probe::full_card(23);
+                let t = taste(&artists);
+                let shapes = probe::shapes(vec2(width, 2000.0), |ui| {
+                    ui.set_width(width);
+                    show_matched(ui, &Who { name: "Alex Doe", pic: None, own: false }, &Body::Card(&card), Some(&t));
+                });
+                let texts = probe::texts(&shapes);
+                let all: Vec<&str> = texts.iter().map(|t| t.text.as_str()).collect();
+                for said in ["taste match", line, "Blend queue"] {
+                    assert!(texts.iter().any(|t| t.text == said && t.whole), "{width}: {said:?} isn't whole among {all:?}");
+                }
+                // "72%" as figures, digit by digit.
+                assert!(texts.iter().any(|t| t.text == "%"), "{all:?}");
+                assert!(probe::overlaps(&texts).is_empty(), "{width}: {:#?}", probe::overlaps(&texts));
+            }
+        }
+        // One's own card has none: there is nothing to match against oneself.
+        let card = probe::full_card(23);
+        let t = taste(&["Ana"]);
+        let texts = crate::poster::guard::drawn_whole(330.0, |ui| {
+            ui.set_width(330.0);
+            show_matched(ui, &Who { name: "Kay", pic: None, own: true }, &Body::Card(&card), Some(&t));
+        });
+        assert!(!texts.iter().any(|t| t.text.contains("taste match") || t.text == "Blend queue"));
     }
 }
 

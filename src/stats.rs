@@ -37,7 +37,7 @@ pub struct Play {
 }
 
 impl Play {
-    fn track(&self) -> Track {
+    pub(crate) fn track(&self) -> Track {
         Track { uri: self.uri.clone(), name: self.name.clone(), artists: self.artist.clone(), album: self.album.clone(), art: self.art.clone(), art_big: self.art.clone(), duration_ms: self.dur, ..Default::default() }
     }
 

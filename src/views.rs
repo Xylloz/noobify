@@ -7033,6 +7033,14 @@ impl App {
                 // A song of theirs played, their album opened: as on the Stats page.
                 Some(Did::Play(song)) => self.play_named(ui.ctx(), song),
                 Some(Did::Album(artist, album)) => self.open_album_named(ui.ctx(), artist, album),
+                // Their songs and this listener's, blended, at the end of the queue.
+                Some(Did::Blend(songs)) => {
+                    if let Some(player) = &self.player {
+                        let n = songs.len();
+                        player.enqueue_all(songs);
+                        said = Some(format!("Blend queue: {n} songs added"));
+                    }
+                }
                 // (The rest is the card's own, done there: see `member_stats::show`.)
                 Some(_) | None => {}
             }

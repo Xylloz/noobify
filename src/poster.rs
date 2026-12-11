@@ -525,6 +525,7 @@ fn run_picture(ctx: &egui::Context, tx: std::sync::mpsc::Sender<crate::Msg>) -> 
 /// point, where nothing is drawn of it: on a layer of its own whose shapes are taken
 /// out before the frame ends, tessellated for its picture. And how many covers on it
 /// weren't there yet.
+#[cfg(test)]
 pub(crate) fn lay_out(ctx: &egui::Context, draw: &Draw) -> (Job, usize) {
     lay_out_as(ctx, draw, &Made::default())
 }
