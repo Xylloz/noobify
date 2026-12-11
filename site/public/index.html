@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>noobify: all your music, one quiet player</title>
-<meta name="description" content="A free, open-source music player for Windows, native and written in Rust. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no tracking.">
+<meta name="description" content="A free, open-source music player, native and written in Rust: Windows first, with macOS (Apple Silicon, preview) and Linux builds. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no third-party analytics.">
 <link rel="canonical" href="https://noobify.xyz/">
-<meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0b0d15">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -16,7 +16,7 @@
 <meta property="og:site_name" content="noobify">
 <meta property="og:url" content="https://noobify.xyz/">
 <meta property="og:title" content="noobify: all your music in one free player">
-<meta property="og:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. No account, no cloud, no tracking. Free.">
+<meta property="og:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
 <meta property="og:image" content="https://noobify.xyz/img/og.jpg">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
@@ -25,14 +25,18 @@
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="noobify: all your music in one free player">
-<meta name="twitter:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. No account, no cloud, no tracking. Free.">
+<meta name="twitter:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
 <meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
 <meta name="twitter:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
-<link rel="preload" as="image" type="image/avif" imagesrcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" imagesizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
+<link rel="preload" href="/fonts/selawik.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik-semibold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/noobify.css">
 <link rel="stylesheet" href="/css/clips.css">
 <link rel="stylesheet" href="/css/bench.css">
-<link rel="stylesheet" href="/v/d/d.css">
-<script src="/v/d/d.js"></script>
+<script src="/js/theme.js"></script>
+<script src="/js/noobify.js" defer></script>
 <script src="/js/clips.js" defer></script>
 <script src="/js/send.js" defer></script>
 <!-- For search engines and AI search: what noobify is, and the FAQ below word for word
@@ -44,9 +48,9 @@
     {
       "@type": "SoftwareApplication",
       "name": "Noobify",
-      "description": "A lightweight, open-source music player for Windows, native and written in Rust. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no tracking.",
+      "description": "A lightweight, open-source desktop music player, native and written in Rust: Windows first, with an unsigned macOS (Apple Silicon) preview and a Linux x86_64 build. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no third-party analytics.",
       "softwareVersion": "0.5.5",
-      "operatingSystem": "Windows 10, Windows 11",
+      "operatingSystem": "Windows 10, Windows 11, macOS (Apple Silicon, preview), Linux (x86_64, glibc 2.39+)",
       "applicationCategory": "MultimediaApplication",
       "license": "https://www.gnu.org/licenses/gpl-3.0.html",
       "url": "https://noobify.xyz",
@@ -59,16 +63,6 @@
     {
       "@type": "FAQPage",
       "mainEntity": [
-        {
-          "@type": "Question",
-          "name": "How much memory does it use?",
-          "acceptedAnswer": { "@type": "Answer", "text": "About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was back at about 61 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives." }
-        },
-        {
-          "@type": "Question",
-          "name": "Does it work offline?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Yes. Your own files always play. Songs you've already played from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and skips the rest until it's back. Work offline in Settings keeps it off the internet whenever you choose." }
-        },
         {
           "@type": "Question",
           "name": "Do I need Spotify?",
@@ -87,7 +81,7 @@
         {
           "@type": "Question",
           "name": "What data do you keep?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (%APPDATA%\\noobify). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The privacy page has the details." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (%APPDATA%\\noobify). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The relay also counts downloads as a plain total, and update checks once a day per address through a salted hash deleted at the day's end. The privacy page has the details." }
         },
         {
           "@type": "Question",
@@ -108,547 +102,320 @@
     <symbol id="i-chev" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 5.5h18v10.5H3zM9 20h6M12 16v4"/></symbol>
     <symbol id="i-win" viewBox="0 0 24 24"><path fill="currentColor" d="M3 5.5 10.5 4.4v7.1H3zm0 13L10.5 19.6v-7.1H3zm8.4 1.2L21 21v-8.5h-9.6zm0-15.4v7.2H21V3z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4l-3 16"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M12 3 4.5 6v5.5c0 4.6 3.1 8.2 7.5 9.5 4.4-1.3 7.5-4.9 7.5-9.5V6zM8.5 12l2.5 2.5 4.5-5"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M3.5 7.5 12 3l8.5 4.5v9L12 21l-8.5-4.5zM3.5 7.5 12 12l8.5-4.5M12 12v9"/></symbol>
   </defs>
 </svg>
 
 <header class="bar" id="bar">
   <div class="wrap bar-in">
-    <a class="brand" href="#top" aria-label="noobify, back to the top"><img src="/favicon.svg" width="28" height="28" alt=""><span>noob<span class="ify">ify</span></span></a>
+    <a class="brand" href="#top" aria-label="noobify, back to the top"><svg class="logo" viewBox="0 0 100 100" width="28" height="28" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-bar" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-bar"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-bar)"/><rect width="100" height="100" rx="27" fill="url(#ll-bar)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-bar)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
     <nav class="bar-nav" aria-label="Sections">
       <a href="#features">Features</a>
       <a href="#memory">Memory</a>
-      <a href="#compare">Compare</a>
+      <a href="#platforms">Platforms</a>
       <a href="#themes">Themes</a>
-      <a href="#privacy">Privacy</a>
+      <a href="#verify">Is it safe?</a>
       <a href="#faq">FAQ</a>
     </nav>
+    <details class="theme-menu">
+      <summary><span class="sw sw-now" aria-hidden="true"></span><span class="sr">Theme: </span><span data-theme-name>Midnight</span></summary>
+      <div class="theme-list" role="group" aria-label="Paint this page in a theme">
+          <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
+          <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span>Ember</span></button>
+          <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span>Sakura</span></button>
+          <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span>Moss</span></button>
+          <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span>Nord</span></button>
+          <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight."><span class="sw sw-skyline" aria-hidden="true"></span><span>Skyline</span></button>
+      </div>
+    </details>
     <a class="btn btn-sm dl" href="/download">Download</a>
   </div>
 </header>
 
 <main id="main">
 
-<!-- The cover: Skyline's city at night, the theme's own picture, with its windows lit. -->
-<section class="cover night" id="top" aria-labelledby="cover-h">
-  <div class="sky" aria-hidden="true">
-    <picture>
+<!-- The hero: the theme's ground, with the app's Stage visualiser standing in it (a
+     still without script; played by /js/noobify.js), and Skyline's city when it's worn. -->
+<section class="hero" id="top" aria-labelledby="cover-h">
+  <div class="ground" aria-hidden="true">
+    <picture class="city">
       <source type="image/avif" srcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" sizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
       <source type="image/webp" srcset="/img/vb-skyline-960.webp 960w, /img/vb-skyline-1440.webp 1440w, /img/vb-skyline-1920.webp 1920w" sizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
-      <img src="/img/vb-skyline-1440.jpg" width="1920" height="1080" alt="" fetchpriority="high">
+      <img src="/img/vb-skyline-1440.jpg" width="1920" height="1080" alt="" loading="lazy" decoding="async">
     </picture>
-    <span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span><span class="lamp"></span>
+    <canvas class="stage"></canvas>
+    <svg class="stage-still" viewBox="0 0 960 400" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
+<defs><linearGradient id="st-g" gradientUnits="userSpaceOnUse" x1="0" y1="352" x2="0" y2="16"><stop class="lo" offset="0" stop-opacity=".55"/><stop class="lo" offset=".45" stop-opacity=".85"/><stop class="hi" offset="1"/></linearGradient><linearGradient id="st-f" x1="0" y1="0" x2="0" y2="1"><stop class="lo" offset="0" stop-opacity=".35"/><stop class="lo" offset="1" stop-opacity="0"/></linearGradient><pattern id="st-r" width="8" height="14" patternUnits="userSpaceOnUse" y="2"><rect class="rule" width="8" height="4"/></pattern></defs>
+<g fill="url(#st-g)"><rect x="0" y="268.7" width="16.1" height="83.3"/><rect x="20.1" y="280.2" width="16.1" height="71.8"/><rect x="40.2" y="307" width="16.1" height="45"/><rect x="60.3" y="281.2" width="16.1" height="70.8"/><rect x="80.3" y="252.8" width="16.1" height="99.2"/><rect x="100.4" y="276.8" width="16.1" height="75.2"/><rect x="120.5" y="289" width="16.1" height="63"/><rect x="140.6" y="250.7" width="16.1" height="101.3"/><rect x="160.7" y="236.1" width="16.1" height="115.9"/><rect x="180.8" y="264.5" width="16.1" height="87.5"/><rect x="200.8" y="256.8" width="16.1" height="95.2"/><rect x="220.9" y="213.7" width="16.1" height="138.3"/><rect x="241" y="214.2" width="16.1" height="137.8"/><rect x="261.1" y="236.9" width="16.1" height="115.1"/><rect x="281.2" y="208.1" width="16.1" height="143.9"/><rect x="301.3" y="168.1" width="16.1" height="183.9"/><rect x="321.3" y="179.8" width="16.1" height="172.2"/><rect x="341.4" y="186.6" width="16.1" height="165.4"/><rect x="361.5" y="139.7" width="16.1" height="212.3"/><rect x="381.6" y="108.1" width="16.1" height="243.9"/><rect x="401.7" y="122.3" width="16.1" height="229.7"/><rect x="421.8" y="105.1" width="16.1" height="246.9"/><rect x="441.8" y="45.5" width="16.1" height="306.5"/><rect x="461.9" y="29.4" width="16.1" height="322.6"/><rect x="482" y="29.4" width="16.1" height="322.6"/><rect x="502.1" y="45.5" width="16.1" height="306.5"/><rect x="522.2" y="105.1" width="16.1" height="246.9"/><rect x="542.3" y="122.3" width="16.1" height="229.7"/><rect x="562.3" y="108.1" width="16.1" height="243.9"/><rect x="582.4" y="139.7" width="16.1" height="212.3"/><rect x="602.5" y="186.6" width="16.1" height="165.4"/><rect x="622.6" y="179.8" width="16.1" height="172.2"/><rect x="642.7" y="168.1" width="16.1" height="183.9"/><rect x="662.8" y="208.1" width="16.1" height="143.9"/><rect x="682.8" y="236.9" width="16.1" height="115.1"/><rect x="702.9" y="214.2" width="16.1" height="137.8"/><rect x="723" y="213.7" width="16.1" height="138.3"/><rect x="743.1" y="256.8" width="16.1" height="95.2"/><rect x="763.2" y="264.5" width="16.1" height="87.5"/><rect x="783.3" y="236.1" width="16.1" height="115.9"/><rect x="803.3" y="250.7" width="16.1" height="101.3"/><rect x="823.4" y="289" width="16.1" height="63"/><rect x="843.5" y="276.8" width="16.1" height="75.2"/><rect x="863.6" y="252.8" width="16.1" height="99.2"/><rect x="883.7" y="281.2" width="16.1" height="70.8"/><rect x="903.8" y="307" width="16.1" height="45"/><rect x="923.8" y="280.2" width="16.1" height="71.8"/><rect x="943.9" y="268.7" width="16.1" height="83.3"/></g><rect class="rules" width="960" height="352" fill="url(#st-r)"/><g fill="url(#st-g)" opacity=".9"><rect x="0" y="254.7" width="16.1" height="3"/><rect x="20.1" y="266.2" width="16.1" height="3"/><rect x="40.2" y="293" width="16.1" height="3"/><rect x="60.3" y="267.2" width="16.1" height="3"/><rect x="80.3" y="238.8" width="16.1" height="3"/><rect x="100.4" y="262.8" width="16.1" height="3"/><rect x="120.5" y="275" width="16.1" height="3"/><rect x="140.6" y="236.7" width="16.1" height="3"/><rect x="160.7" y="222.1" width="16.1" height="3"/><rect x="180.8" y="250.5" width="16.1" height="3"/><rect x="200.8" y="242.8" width="16.1" height="3"/><rect x="220.9" y="199.7" width="16.1" height="3"/><rect x="241" y="200.2" width="16.1" height="3"/><rect x="261.1" y="222.9" width="16.1" height="3"/><rect x="281.2" y="194.1" width="16.1" height="3"/><rect x="301.3" y="154.1" width="16.1" height="3"/><rect x="321.3" y="165.8" width="16.1" height="3"/><rect x="341.4" y="172.6" width="16.1" height="3"/><rect x="361.5" y="125.7" width="16.1" height="3"/><rect x="381.6" y="94.1" width="16.1" height="3"/><rect x="401.7" y="108.3" width="16.1" height="3"/><rect x="421.8" y="91.1" width="16.1" height="3"/><rect x="441.8" y="31.5" width="16.1" height="3"/><rect x="461.9" y="16" width="16.1" height="3"/><rect x="482" y="16" width="16.1" height="3"/><rect x="502.1" y="31.5" width="16.1" height="3"/><rect x="522.2" y="91.1" width="16.1" height="3"/><rect x="542.3" y="108.3" width="16.1" height="3"/><rect x="562.3" y="94.1" width="16.1" height="3"/><rect x="582.4" y="125.7" width="16.1" height="3"/><rect x="602.5" y="172.6" width="16.1" height="3"/><rect x="622.6" y="165.8" width="16.1" height="3"/><rect x="642.7" y="154.1" width="16.1" height="3"/><rect x="662.8" y="194.1" width="16.1" height="3"/><rect x="682.8" y="222.9" width="16.1" height="3"/><rect x="702.9" y="200.2" width="16.1" height="3"/><rect x="723" y="199.7" width="16.1" height="3"/><rect x="743.1" y="242.8" width="16.1" height="3"/><rect x="763.2" y="250.5" width="16.1" height="3"/><rect x="783.3" y="222.1" width="16.1" height="3"/><rect x="803.3" y="236.7" width="16.1" height="3"/><rect x="823.4" y="275" width="16.1" height="3"/><rect x="843.5" y="262.8" width="16.1" height="3"/><rect x="863.6" y="238.8" width="16.1" height="3"/><rect x="883.7" y="267.2" width="16.1" height="3"/><rect x="903.8" y="293" width="16.1" height="3"/><rect x="923.8" y="266.2" width="16.1" height="3"/><rect x="943.9" y="254.7" width="16.1" height="3"/></g><g fill="url(#st-f)"><rect x="0" y="354" width="16.1" height="13.3"/><rect x="20.1" y="354" width="16.1" height="11.5"/><rect x="40.2" y="354" width="16.1" height="7.2"/><rect x="60.3" y="354" width="16.1" height="11.3"/><rect x="80.3" y="354" width="16.1" height="15.9"/><rect x="100.4" y="354" width="16.1" height="12"/><rect x="120.5" y="354" width="16.1" height="10.1"/><rect x="140.6" y="354" width="16.1" height="16.2"/><rect x="160.7" y="354" width="16.1" height="18.6"/><rect x="180.8" y="354" width="16.1" height="14"/><rect x="200.8" y="354" width="16.1" height="15.2"/><rect x="220.9" y="354" width="16.1" height="22.1"/><rect x="241" y="354" width="16.1" height="22"/><rect x="261.1" y="354" width="16.1" height="18.4"/><rect x="281.2" y="354" width="16.1" height="23"/><rect x="301.3" y="354" width="16.1" height="29.4"/><rect x="321.3" y="354" width="16.1" height="27.6"/><rect x="341.4" y="354" width="16.1" height="26.5"/><rect x="361.5" y="354" width="16.1" height="34"/><rect x="381.6" y="354" width="16.1" height="39"/><rect x="401.7" y="354" width="16.1" height="36.8"/><rect x="421.8" y="354" width="16.1" height="39.5"/><rect x="441.8" y="354" width="16.1" height="46"/><rect x="461.9" y="354" width="16.1" height="46"/><rect x="482" y="354" width="16.1" height="46"/><rect x="502.1" y="354" width="16.1" height="46"/><rect x="522.2" y="354" width="16.1" height="39.5"/><rect x="542.3" y="354" width="16.1" height="36.8"/><rect x="562.3" y="354" width="16.1" height="39"/><rect x="582.4" y="354" width="16.1" height="34"/><rect x="602.5" y="354" width="16.1" height="26.5"/><rect x="622.6" y="354" width="16.1" height="27.6"/><rect x="642.7" y="354" width="16.1" height="29.4"/><rect x="662.8" y="354" width="16.1" height="23"/><rect x="682.8" y="354" width="16.1" height="18.4"/><rect x="702.9" y="354" width="16.1" height="22"/><rect x="723" y="354" width="16.1" height="22.1"/><rect x="743.1" y="354" width="16.1" height="15.2"/><rect x="763.2" y="354" width="16.1" height="14"/><rect x="783.3" y="354" width="16.1" height="18.6"/><rect x="803.3" y="354" width="16.1" height="16.2"/><rect x="823.4" y="354" width="16.1" height="10.1"/><rect x="843.5" y="354" width="16.1" height="12"/><rect x="863.6" y="354" width="16.1" height="15.9"/><rect x="883.7" y="354" width="16.1" height="11.3"/><rect x="903.8" y="354" width="16.1" height="7.2"/><rect x="923.8" y="354" width="16.1" height="11.5"/><rect x="943.9" y="354" width="16.1" height="13.3"/></g>
+</svg>
   </div>
-  <div class="cover-shade" aria-hidden="true"></div>
-  <div class="wrap cover-copy">
-    <p class="kicker">A free music player for Windows</p>
-    <h1 id="cover-h">All your music. One fast, native player.</h1>
-    <p class="lede">Play your own files alongside Spotify, YouTube, and SoundCloud in one library. Synced lyrics, official music videos, and free Discord listening parties — all in a fast native Windows app with no ads, no account, and no tracking.</p>
+  <div class="hero-shade" aria-hidden="true"></div>
+  <div class="wrap hero-copy">
+    <p class="kicker"><i aria-hidden="true"></i><span><b>noobify 0.5.5</b> · free &amp; open source desktop music player</span></p>
+    <h1 id="cover-h"><span>All your music.</span> <span>One fast, <em>native</em> player.</span></h1>
+    <p class="lede">Play your own files alongside Spotify, YouTube and SoundCloud in one library on your disk. Synced lyrics, official music videos and free Discord listening parties, in a native app with no ads and no account.</p>
     <div class="cta">
       <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
       <a class="btn btn-lg dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
-      <a class="btn btn-quiet" href="/releases">What's new</a>
+      <a class="btn btn-lg btn-quiet" href="#platforms">macOS &amp; Linux</a>
     </div>
     <p class="sent" role="status"></p>
-    <ul class="cover-notes" aria-label="In short">
-      <li>Free, no ads</li>
-      <li>No account, ever</li>
-      <li>Plays offline</li>
-      <li>~51 MB RAM · ~14 ms pages</li>
-      <li>Open source, GPL-3.0</li>
+    <ul class="strip" aria-label="Before you download">
+      <li><a href="https://github.com/Xylloz/noobify"><svg aria-hidden="true" width="16" height="16"><use href="#i-code"/></svg>Source on GitHub · GPL-3.0</a></li>
+      <li><a href="#verify"><svg aria-hidden="true" width="16" height="16"><use href="#i-check"/></svg>Why Windows warns, and how to check</a></li>
+      <li>No account</li>
+      <li>No ads</li>
+      <li>~51 MB RAM idle</li>
     </ul>
+    <p class="plat"><b>Windows 10 &amp; 11</b> · macOS Apple Silicon <span>(preview)</span> · Linux x86_64 · <span class="nw">iPhone app in development</span></p>
+    <p class="ground-credit">Skyline's city is by <a href="https://catzz.work">catzz.work</a></p>
   </div>
-  <p class="cover-credit">Cover: Skyline's city, by <a href="https://catzz.work">catzz.work</a></p>
 </section>
 
-<!-- The app itself, pulled up over the cover's edge like a cover photo. -->
+<!-- The app itself, pulled up over the hero's floor. -->
 <section class="plate" aria-label="noobify playing a song">
   <div class="wrap">
-    <figure class="plate-fig">
+    <!-- The app in the theme the page wears, where it has been captured: Midnight's and
+         Ember's Now Playing, Skyline filmed. Any other theme shows Midnight's, and says
+         so (see /js/noobify.js). -->
+    <figure class="plate-fig" data-theme-shot data-fallback="midnight">
+      <div class="plate-shot" data-shot="midnight">
+        <div class="clip clip-still">
+          <picture>
+            <source type="image/avif" srcset="/img/v6/now-midnight-800.avif 800w, /img/v6/now-midnight-1200.avif 1200w, /img/v6/now-midnight-1600.avif 1600w, /img/v6/now-midnight-2400.avif 2400w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/v6/now-midnight-800.webp 800w, /img/v6/now-midnight-1200.webp 1200w, /img/v6/now-midnight-1600.webp 1600w, /img/v6/now-midnight-2400.webp 2400w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <img src="/img/v6/now-midnight-1200.png" width="2560" height="1600" decoding="async" fetchpriority="high" alt="noobify's Now Playing in the Midnight theme: The Less I Know The Better by Tame Impala, its cover beside its synced lyrics with the line being sung lit, the Stage visualizer's wall of light under them, and the queue on the right.">
+          </picture>
+        </div>
+        <p class="cap">Now Playing, in Midnight: the lyrics in time, the Stage visualizer under them.</p>
+      </div>
+      <div class="plate-shot" data-shot="ember" hidden>
+        <div class="clip clip-still">
+          <picture>
+            <source type="image/avif" srcset="/img/hero-ember-640.avif 640w, /img/hero-ember-1024.avif 1024w, /img/hero-ember-1600.avif 1600w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/hero-ember-640.webp 640w, /img/hero-ember-1024.webp 1024w, /img/hero-ember-1600.webp 1600w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
+            <img src="/img/hero-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Now Playing in the Ember theme: the official music video beside its synced lyrics, the visualizer under them and the queue on the right.">
+          </picture>
+        </div>
+        <p class="cap">Now Playing, in Ember: the video beside its lyrics, the visualizer under them.</p>
+      </div>
+      <div class="plate-shot" data-shot="skyline" hidden>
       <div class="clip clip-hero" data-clip="hero" data-tone="dark">
         <picture>
           <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/hero-dark-m.avif?v=8">
           <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/hero-dark-m.webp?v=8">
           <source type="image/avif" srcset="/img/clips/hero-dark.avif?v=8">
-          <img src="/img/clips/hero-dark.webp?v=8" width="1600" height="1000" decoding="async" alt="noobify's Now Playing page in the Skyline theme: The Less I Know The Better by Tame Impala, its cover beside its lyrics, the line being sung lit in amber, the Aurora visualizer under them and the listening party's queue on the right, as noodle asks to listen along. Filmed, the lyrics' timing opens under Sync, then the playlist on repeat with the visualizer carrying on behind it and a link to share it, then the party's panel with everyone in it, and Now Playing again.">
+          <img src="/img/clips/hero-dark.webp?v=8" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Now Playing page in the Skyline theme: The Less I Know The Better by Tame Impala, its cover beside its lyrics, the line being sung lit in amber, the Aurora visualizer under them and the listening party's queue on the right, as noodle asks to listen along. Filmed, the lyrics' timing opens under Sync, then the playlist on repeat with the visualizer carrying on behind it and a link to share it, then the party's panel with everyone in it, and Now Playing again.">
         </picture>
         <video muted loop playsinline autoplay preload="none" aria-hidden="true" tabindex="-1"></video>
       </div>
-      <figcaption>Now Playing, in the Skyline theme: the lyrics in time beside the cover, the visualizer under them.</figcaption>
+        <p class="cap">Now Playing, in Skyline: the lyrics in time beside the cover, the visualizer under them.</p>
+      </div>
+      <p class="cap" data-shot-note hidden></p>
     </figure>
-    <p class="sources"><span class="sources-k">Plays from</span><span>Your files</span><span>Spotify</span><span>YouTube</span><span>SoundCloud</span></p>
   </div>
 </section>
 
+<!-- Memory, kept short: the six bars Task Manager gave, and one line on how. -->
 <section class="sec bench" id="memory" aria-labelledby="memory-h">
   <div class="wrap">
     <header class="sec-head">
-      <p class="tag">Memory &amp; speed</p>
-      <h2 id="memory-h">Under 100 MB, every day.</h2>
-      <p>Measured in Windows Task Manager (private working set): about 51 MB with nothing playing (under 8% of Spotify sitting idle on its homepage) and under 100 MB while it plays music. A music video takes decode and frame memory only while you're watching it, and gives it back when you stop. Pages still open on the next frame (~14 ms).</p>
+      <h2 id="memory-h">Under 100&nbsp;MB, every&nbsp;day.</h2>
+      <p id="native">About 51 MB with nothing playing, under 8% of Spotify idle on its homepage. One native program, with no browser engine inside.</p>
     </header>
-    <div class="bench-kpis">
-      <div class="kpi"><p class="kpi-k">Everyday in Task Manager</p><p class="kpi-v">&lt;100<small>MB</small></p><p class="kpi-c">1 process · ~51–95 MB idle or playing music</p></div>
-      <div class="kpi"><p class="kpi-k">Watching a 1080p video</p><p class="kpi-v">&lt; half</p><p class="kpi-c">~280–300 MB only while you watch, vs. Spotify's 656 MB idle · back to ~61 MB on stop</p></div>
-      <div class="kpi"><p class="kpi-k">Page &amp; library loads</p><p class="kpi-v">~14<small>ms</small></p><p class="kpi-c">next-frame UI · 2,400-song library in ~30 ms</p></div>
-    </div>
-    <div class="chart">
+    <div class="chart" id="side-daily">
       <h3 class="chart-h" id="memory-chart-h">Task Manager, private working set</h3>
       <ul class="bench-rows" aria-labelledby="memory-chart-h">
-          <li class="bench-row"><span class="row-l"><b>noobify — idle</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes" style="--w:7.7%"></span></span><span class="row-v">51 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>noobify — 5 hours running</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes" style="--w:11.5%"></span></span><span class="row-v">75 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>Chrome — blank tab</b><span class="badge">14 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-dim" style="--w:22.9%"></span></span><span class="row-v">150 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>noobify — active 1080p music video</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-acc" style="--w:45.7%"></span></span><span class="row-v">~280–300 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>Chrome — paused YouTube watch page</b><span class="badge">13 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:83.0%"></span></span><span class="row-v">544 MB</span></li>
-          <li class="bench-row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:100%"></span></span><span class="row-v">656 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>noobify — idle</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes w-idle"></span></span><span class="row-v">51 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>noobify — 5 hours running</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes w-5h"></span></span><span class="row-v">75 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>Chrome — blank tab</b><span class="badge">14 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-dim w-chrome"></span></span><span class="row-v">150 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>noobify — active 1080p music video</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-acc w-video"></span></span><span class="row-v">~280–300 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>Chrome — paused YouTube watch page</b><span class="badge">13 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no w-yt"></span></span><span class="row-v">544 MB</span></li>
+          <li class="bench-row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no w-spotify"></span></span><span class="row-v">656 MB</span></li>
       </ul>
       <div class="axis" aria-hidden="true"><span></span><span><span>0</span><span>328 MB (half of Spotify idle)</span><span>656 MB</span></span><span></span></div>
-      <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. After five 1080p music videos in a row, noobify settles back to about 61 MB.</p>
     </div>
   </div>
 </section>
 
-<section class="sec" id="features" aria-labelledby="features-h">
+<!-- Features: four spotlights, each the app in a theme of its own. A heading, at most
+     three callouts, and the pictures: real captures (see site/tools/spotlights.py), most
+     of them the whole window. Nothing between them but space. -->
+<section class="sec spots" id="features" aria-labelledby="features-h">
   <div class="wrap">
-    <header class="sec-head reveal">
+    <header class="sec-head spots-head reveal">
       <h2 id="features-h">One player, everything in it</h2>
-      <p>Local-first at its core, with streaming, lyrics, videos, and parties built right in when you want them.</p>
     </header>
 
-    <div class="bento">
-
-      <div class="row r-pair r-media">
-        <article class="tile t-lib reveal">
-          <div class="tile-copy">
-            <p class="tag">Library</p>
-            <h3>Stop choosing where to listen.</h3>
-            <p>A Spotify playlist, a remix that only exists on YouTube, a SoundCloud upload and an MP3 off your drive can sit in one playlist and play one after another. A long mix is split into its chapters. Your queue and your stats treat every song the same, wherever it came from.</p>
-          </div>
-          <div class="clip clip-library" data-clip="library">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/library-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/library-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/library-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/library-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/library-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/library-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/library-dark.avif?v=8">
-              <img src="/img/clips/library-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="The playlist on repeat, playing: Spotify songs, YouTube uploads and SoundCloud tracks in one list, each marked with where it plays from, and the queue beside it. Shuffle deals the queue again, then smart shuffle; Share offers a link that works for an hour to 30 days; Export folder offers the playlist as MP3, original audio or WAV files.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-        <article class="tile t-lyrics reveal">
-          <div class="tile-copy">
-            <p class="tag">Lyrics &amp; video</p>
-            <h3>Sing along, or watch.</h3>
-            <p>Lyrics follow the song, word by word when the timing's there. The official video plays beside them, lined up with the record.</p>
-          </div>
-          <div class="clip clip-lyrics" data-clip="lyrics">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/lyrics-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/lyrics-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/lyrics-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/lyrics-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/lyrics-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/lyrics-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/lyrics-dark.avif?v=8">
-              <img src="/img/clips/lyrics-dark.webp?v=8" width="960" height="650" loading="lazy" decoding="async" alt="Now Playing with luther by Kendrick Lamar and SZA: the official music video beside its synced lyrics, the line being sung lit, over the visualizer.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
+    <article class="spot spot-lyrics reveal" id="side-watch" aria-labelledby="side-watch-h">
+      <div class="spot-copy">
+        <h3 id="side-watch-h">Sing along, or see the song.</h3>
+        <dl class="calls">
+          <div><dt>Synced lyrics</dt><dd>Lyrics follow the song line by line, and word by word when the timing's there.</dd></div>
+          <div><dt>Music videos</dt><dd>The official video, found and locked to the studio track, with Theater mode one click away.</dd></div>
+          <div><dt>Visualizers</dt><dd>Stage, Aurora or Classic under the lyrics, carrying on faintly behind every page.</dd></div>
+        </dl>
       </div>
+      <figure class="spot-fig">
+        <picture>
+          <source type="image/avif" srcset="/img/v6/lyrics-dusk-800.avif 800w, /img/v6/lyrics-dusk-1200.avif 1200w, /img/v6/lyrics-dusk-1600.avif 1600w, /img/v6/lyrics-dusk-2560.avif 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
+          <source type="image/webp" srcset="/img/v6/lyrics-dusk-800.webp 800w, /img/v6/lyrics-dusk-1200.webp 1200w, /img/v6/lyrics-dusk-1600.webp 1600w, /img/v6/lyrics-dusk-2560.webp 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
+          <img src="/img/v6/lyrics-dusk-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Dusk theme, on Now Playing: Heat Waves by Glass Animals, its pink cover on the left, its synced lyrics on the right with the line being sung lit in coral, the Classic visualizer's bars standing tall along the bottom, and the player bar under it all.">
+        </picture>
+        <figcaption class="theme-k">Dusk theme · Classic visualizer</figcaption>
+      </figure>
+    </article>
 
-      <div class="row r-one">
-        <article class="tile t-party reveal">
-          <div class="tile-copy">
-            <p class="tag">Listening parties</p>
-            <h3>Press play together.</h3>
-            <p>Send a link and listen in sync with up to 10 friends. One shared queue, live reactions, and a chaptered recap card when the night ends. Friends need only noobify: no noobify account required.</p>
-          </div>
-          <div class="clip clip-party" data-clip="party">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/party-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/party-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/party-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/party-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/party-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/party-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/party-dark.avif?v=8">
-              <img src="/img/clips/party-dark.webp?v=8" width="856" height="780" loading="lazy" decoding="async" alt="The listening party panel: rae hosting jas, Wren and M1LO, tobiii playing from SoundCloud, noodle, in last, still getting the song ready, their reactions floating up beside them. Then jas's listening this month: 31 hours, 605 songs, a 26-day streak, Tyler, The Creator at the top.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
+    <article class="spot spot-party reveal" id="for" aria-labelledby="side-party-h">
+      <div class="spot-copy">
+        <h3 id="side-party-h">Press play together.</h3>
+        <dl class="calls">
+          <div><dt>Listening parties</dt><dd>Send a link, and up to nine friends hear the same song at the same moment.</dd></div>
+          <div><dt>Taste match</dt><dd>Open a friend's card to see how much taste you share, then blend a queue of both.</dd></div>
+        </dl>
+        <p class="spot-soon"><span class="state state-soon">Coming</span> Public rooms on the web, Two Strangers, One Aux, house radios and a web player.</p>
       </div>
-
-      <div class="row r-pair r-media">
-        <article class="tile t-dig reveal">
-          <div class="tile-copy">
-            <p class="tag">Crates</p>
-            <h3>Music you'd never have found.</h3>
-            <p>More than 150 crates with real covers, each one scene from one place and time — from 1970s Nigerian afrobeat to Seoul's hip-hop today. Dig endlessly or browse by sound, place and era, with the less-played songs first.</p>
-          </div>
-          <div class="clip clip-dig" data-clip="dig">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/dig-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/dig-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/dig-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/dig-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/dig-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/dig-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/dig-dark.avif?v=8">
-              <img src="/img/clips/dig-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="Crates, playing: its filters by mode, sound, place, time and depth, Jazz and the 1970s picked; then its crates by sound, scrolled from Funk & soul through Jazz to Hip-hop, each crate with where and when its music is from.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-        <article class="tile t-search reveal">
-          <div class="tile-copy">
-            <p class="tag">Search</p>
-            <h3>One box. Every source.</h3>
-            <p>Search everything at once, or paste any Spotify, YouTube or SoundCloud playlist link to open it. Wrong upload? Pick another and it remembers.</p>
-          </div>
-          <div class="clip clip-search" data-clip="search">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/search-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/search-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/search-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/search-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/search-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/search-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/search-dark.avif?v=8">
-              <img src="/img/clips/search-dark.webp?v=8" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis scott into noobify's search: his artist card at the top, then his songs in one list, each marked with where it plays from, Spotify, YouTube or SoundCloud, with a chip for each source that keeps the list to it.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <div class="row r-pair r-media">
-        <article class="tile t-viz reveal">
-          <div class="tile-copy">
-            <p class="tag">Visualizers</p>
-            <h3>See the song.</h3>
-            <p>Stage, a club's wall of light. Aurora, with sparks that jump on the kick drum. Or the classic bars.</p>
-          </div>
-          <div class="clip clip-viz" data-clip="viz">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/viz-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/viz-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/viz-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/viz-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/viz-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/viz-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/viz-dark.avif?v=8">
-              <img src="/img/clips/viz-dark.webp?v=8" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with the Aurora visualizer under the cover and lyrics, soft waves of light with sparks; then Home and a playlist, the visualizer carrying on behind the page; then Now Playing again, its button stepping through the classic bars and Stage, a wall of light in rows, and back to Aurora.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-        <article class="tile t-stats reveal">
-          <div class="tile-copy">
-            <p class="tag">Stats</p>
-            <h3>Your listening, counted on your PC.</h3>
-            <p>Time listened, top artists and songs, every play, your streaks. Import your Spotify history to start with years of it.</p>
-          </div>
-          <div class="crop c-stats">
-            <picture>
-              <source type="image/avif" srcset="/img/stats-1600.avif">
-              <source type="image/webp" srcset="/img/stats-1600.webp">
-              <img src="/img/stats-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Time listened per day over 30 days, with plays, songs, artists and a day streak.">
-            </picture>
-          </div>
-        </article>
-      </div>
-
-      <div class="row r-one">
-        <article class="tile t-radio reveal">
-          <div class="tile-copy">
-            <p class="tag">Song radio</p>
-            <h3>It never runs out.</h3>
-            <p>Start a radio from any song, artist, album or playlist, your Liked Songs or a crate. More songs like it keep coming as you listen. When you like where it went, save the whole list as a playlist in one go.</p>
-          </div>
-          <div class="clip clip-radio" data-clip="radio">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/radio-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/radio-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/radio-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/radio-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/radio-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/radio-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/radio-dark.avif?v=8">
-              <img src="/img/clips/radio-dark.webp?v=8" width="1280" height="720" loading="lazy" decoding="async" alt="The playlist on repeat, playing: a song radio opened from Redbone's menu and played, the queue beside it filling with the radio's songs, its list scrolled through, then back to the playlist.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <!-- The speed clips. Each number is measured in the filmed run itself, from
-           the click to the frame that shows the result (or to the first sound). -->
-      <div class="row r-pair r-media">
-        <article class="tile t-speed reveal">
-          <div class="tile-copy">
-            <p class="tag">Speed</p>
-            <h3>Faster than you can blink.</h3>
-            <p>Pages open on the next frame (~14 ms). A 2,400-song library opens in ~30 ms. All of it at about 51 MB idle, under 8% of the ~656 MB Spotify Desktop uses sitting on its homepage; even decoding a 1080p music video (~280–300 MB), noobify uses less than half of that. Local and saved songs start playing in ~60 ms. No spinners, no grey skeletons — just instant playback.</p>
-          </div>
-          <div class="clip clip-speed" data-clip="speed">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/speed-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/speed-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/speed-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/speed-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/speed-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/speed-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/speed-dark.avif?v=8">
-              <img src="/img/clips/speed-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="A long-time listener's library: Liked Songs, all 2,415, opening in about 30 ms, a playlist in about 14, a song saved for offline playing about 60 ms after the double-click and an MP3 from the drive about 60 ms after, then Home, Now Playing and Settings in 12 to 16 ms each, every time shown as it happens.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-        <article class="tile t-speed-net reveal">
-          <div class="tile-copy">
-            <p class="tag">Online</p>
-            <h3>Online, it keeps up.</h3>
-            <p>Over an ordinary home connection, search results land in about half a second and For You fills in under 0.4. A whole radio of 50 songs is ready in about 1.2 seconds, and a streamed song starts playing in about two.</p>
-          </div>
-          <div class="clip clip-speed-net" data-clip="speed-net">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/speed-net-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/speed-net-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/speed-net-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/speed-net-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/speed-net-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/speed-net-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/speed-net-dark.avif?v=8">
-              <img src="/img/clips/speed-net-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="On a home connection: a search for Khruangbin with results in about half a second, a streamed song playing about two seconds after the double-click, For You in under 0.4 seconds, then a song radio of 50 songs in about 1.2 seconds, each time shown as it happens.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <!-- The music video clip, in Theater mode: two runs on a home connection (dark,
-           then light an hour later), the song never played before in that profile. Each
-           caption is its own run's number, from the double-click to the first frame of
-           the video on screen; the wait before it plays at 4x, marked so. -->
-      <div class="row r-one">
-        <article class="tile t-video reveal">
-          <div class="tile-copy">
-            <p class="tag">Music videos</p>
-            <h3>The video finds you.</h3>
-            <p>Play a song and noobify automatically finds its official music video and locks it to the studio track — lyrics on the side, Theater mode one click away. Switch Theater off and the visualizer comes right back underneath.</p>
-            <p>A 1080p video takes decode and frame memory only while you're watching it, around 280–300 MB. Stop the video and noobify gives it back, down under 100 MB again (about 61 MB after five videos in a row): no browser tab left open behind it, no video engine kept running.</p>
-          </div>
-          <div class="clip clip-video" data-clip="video">
-            <picture>
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/video-light-m.avif?v=8">
-              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/video-light-m.webp?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/video-light.avif?v=8">
-              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/video-light.webp?v=8">
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/video-dark-m.avif?v=8">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/video-dark-m.webp?v=8">
-              <source type="image/avif" srcset="/img/clips/video-dark.avif?v=8">
-              <img src="/img/clips/video-dark.webp?v=8" width="1024" height="576" loading="lazy" decoding="async" alt="Feel Good Inc. by Gorillaz double-clicked in Liked Songs, never played before: Now Playing opens with its synced lyrics, and 10 to 12 seconds later its official music video, found on YouTube and lined up with the song, fills Theater mode beside the lyrics; with Theater switched off the video sits beside the lyrics over the visualizer.">
-            </picture>
-            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-          </div>
-        </article>
-      </div>
-
-      <div class="row r-pair">
-        <article class="tile t-disk reveal">
-          <div class="tile-copy">
-            <p class="tag">Local first</p>
-            <h3>On your disk, not ours.</h3>
-            <p>Your files play from where they are. Point noobify at your music folders and it keeps up with them as files come and go. Songs you've played from YouTube and SoundCloud are kept on your disk too, so replays start at once and work offline.</p>
-          </div>
-          <div class="files">
-            <p><code>%APPDATA%\noobify\</code></p>
-            <dl>
-              <div><dt><code>library.json</code></dt><dd>playlists</dd></div>
-              <div><dt><code>songbank\</code></dt><dd>offline songs</dd></div>
-              <div><dt><code>plays.jsonl</code></dt><dd>every play</dd></div>
-              <div><dt><code>config.json</code></dt><dd>settings</dd></div>
-            </dl>
-            <p><code>Music\Noobify\</code></p>
-            <dl>
-              <div><dt><code>*.mp3 *.wav</code></dt><dd>downloads</dd></div>
-            </dl>
-          </div>
-        </article>
-        <article class="tile t-foryou reveal">
-          <div class="tile-copy">
-            <p class="tag">Discovery</p>
-            <h3>More ways in.</h3>
-            <p>YouTube's autoplay only asks YouTube. noobify asks YouTube, what Last.fm's listeners play next to the song, the music catalog and, if you're signed in, Spotify. A radio never plays a song twice, and it spaces each artist out.</p>
-          </div>
-          <dl class="rows">
-            <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
-            <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
-            <div><dt>Smart shuffle</dt><dd>Mixes songs like the playlist into your shuffle, one after every two or three of yours, marked so you see them coming.</dd></div>
-            <div><dt>Autoplay</dt><dd>When your queue ends, about ten songs picked for you are always waiting in Next up.</dd></div>
-            <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
-          </dl>
-        </article>
-      </div>
-
-      <div class="row r-pair">
-        <article class="tile t-mini reveal">
-          <div class="tile-copy">
-            <p class="tag">Mini player</p>
-            <h3>Out of the way, on top.</h3>
-            <p>A small window that stays over the others. Media keys, Windows' media panel and the lock screen all work too.</p>
-          </div>
-          <picture class="mini-shot">
-            <source type="image/avif" srcset="/img/mini-420.avif">
-            <source type="image/webp" srcset="/img/mini-420.webp">
-            <img src="/img/mini-420.png" width="420" height="128" loading="lazy" decoding="async" alt="The mini player: cover, title, artist and controls in a small window.">
+      <figure class="spot-fig stack stack-party">
+        <div class="stack-pics">
+          <picture class="s-main">
+            <source type="image/avif" srcset="/img/v6/party-sakura-800.avif 800w, /img/v6/party-sakura-1200.avif 1200w, /img/v6/party-sakura-1600.avif 1600w, /img/v6/party-sakura-2560.avif 2560w" sizes="(min-width: 1232px) 660px, (min-width: 960px) 54vw, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/v6/party-sakura-800.webp 800w, /img/v6/party-sakura-1200.webp 1200w, /img/v6/party-sakura-1600.webp 1600w, /img/v6/party-sakura-2560.webp 2560w" sizes="(min-width: 1232px) 660px, (min-width: 960px) 54vw, calc(100vw - 32px)">
+            <img src="/img/v6/party-sakura-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Sakura theme during a listening party: the library down the left, Home in the middle, and the party on the right, rae hosting juno, rafa.wav, kenji and lou, with Heat Waves by Glass Animals playing in the bar along the bottom.">
           </picture>
-        </article>
-        <article class="tile t-keys reveal">
-          <div class="tile-copy">
-            <p class="tag">Keyboard first</p>
-            <h3>Hands stay on the keys.</h3>
-            <p>Play, search and get around without the mouse. Play, skip and volume work from any other app too, on keys you can change.</p>
-          </div>
-          <ul class="rows keys" aria-label="Some shortcuts">
-            <li><span class="k"><kbd>Space</kbd></span><span>Play or pause</span></li>
-            <li><span class="k"><kbd>/</kbd></span><span>Search</span></li>
-            <li><span class="k"><kbd>H</kbd><kbd>D</kbd><kbd>N</kbd></span><span>Get around</span></li>
-            <li><span class="k"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>F6</kbd></span><span>Play or pause, from any app</span></li>
-          </ul>
-        </article>
+          <picture class="s-over">
+            <source type="image/avif" srcset="/img/v6/taste-sakura-240.avif 240w, /img/v6/taste-sakura-360.avif 360w, /img/v6/taste-sakura-480.avif 480w, /img/v6/taste-sakura-682.avif 682w" sizes="(min-width: 1232px) 200px, (min-width: 720px) 30vw, 60vw">
+            <source type="image/webp" srcset="/img/v6/taste-sakura-240.webp 240w, /img/v6/taste-sakura-360.webp 360w, /img/v6/taste-sakura-480.webp 480w, /img/v6/taste-sakura-682.webp 682w" sizes="(min-width: 1232px) 200px, (min-width: 720px) 30vw, 60vw">
+            <img src="/img/v6/taste-sakura-360.png" width="682" height="743" loading="lazy" decoding="async" alt="The top of a party friend's card, Sam's, in Sakura: a 79% taste match with 2 artists in common and a Blend queue button, their month's 34 hours, 668 plays and 5-day streak, and their top artists, Tame Impala, Travis Scott and Glass Animals.">
+          </picture>
+        </div>
+        <figcaption class="theme-k">Sakura theme · a party, and a friend's card with its taste match</figcaption>
+      </figure>
+    </article>
+
+    <article class="spot spot-find reveal" id="side-find" aria-labelledby="side-find-h">
+      <div class="spot-copy">
+        <h3 id="side-find-h">Stop choosing where to listen.</h3>
+        <dl class="calls">
+          <div><dt>Every source</dt><dd>Your files, Spotify, YouTube and SoundCloud in one playlist, each song marked with where it plays from.</dd></div>
+          <div><dt>Crates</dt><dd>122 crates, each a scene from one place and time, less-played songs first.</dd></div>
+          <div><dt>Offline</dt><dd>Songs you've played stay on your disk, so replays start at once, even offline.</dd></div>
+        </dl>
       </div>
+      <figure class="spot-fig stack stack-find">
+        <div class="stack-pics">
+          <picture class="s-main">
+            <source type="image/avif" srcset="/img/v6/library-moss-800.avif 800w, /img/v6/library-moss-1200.avif 1200w, /img/v6/library-moss-1600.avif 1600w, /img/v6/library-moss-2560.avif 2560w" sizes="(min-width: 1232px) 613px, (min-width: 960px) 50vw, (min-width: 720px) 70vw, calc(100vw - 32px)">
+            <source type="image/webp" srcset="/img/v6/library-moss-800.webp 800w, /img/v6/library-moss-1200.webp 1200w, /img/v6/library-moss-1600.webp 1600w, /img/v6/library-moss-2560.webp 2560w" sizes="(min-width: 1232px) 613px, (min-width: 960px) 50vw, (min-width: 720px) 70vw, calc(100vw - 32px)">
+            <img src="/img/v6/library-moss-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Moss theme: the library down the left, the playlist on repeat in the middle, Glass Animals, Tame Impala, Childish Gambino, Daft Punk and more in one list, each song with a coloured dot for where it plays from, the queue on the right, and Heat Waves playing in the bar along the bottom.">
+          </picture>
+          <picture class="s-over">
+            <source type="image/avif" srcset="/img/v6/crates-nord-480.avif 480w, /img/v6/crates-nord-720.avif 720w, /img/v6/crates-nord-960.avif 960w, /img/v6/crates-nord-1280.avif 1280w" sizes="(min-width: 1232px) 392px, (min-width: 960px) 32vw, (min-width: 720px) 44vw, 60vw">
+            <source type="image/webp" srcset="/img/v6/crates-nord-480.webp 480w, /img/v6/crates-nord-720.webp 720w, /img/v6/crates-nord-960.webp 960w, /img/v6/crates-nord-1280.webp 1280w" sizes="(min-width: 1232px) 392px, (min-width: 960px) 32vw, (min-width: 720px) 44vw, 60vw">
+            <img src="/img/v6/crates-nord-720.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Nord theme with its accents changed to amber and teal, on Crates by sound: Funk &amp; soul crates, Afrobeat, Nigeria, 1970s, Afro-funk, Benin &amp; Togo, 1970s, and Makossa, Cameroon, 1970s to 80s, drawn as records beside the queue.">
+          </picture>
+        </div>
+        <figcaption class="theme-k"><span>Moss theme · a playlist from everywhere</span> <span>Nord theme, custom accent · Crates by sound</span></figcaption>
+      </figure>
+    </article>
 
-    </div>
-
-    <div class="spec reveal" aria-labelledby="spec-h">
-      <h3 id="spec-h" class="spec-h">And the little things</h3>
-      <dl class="spec-list">
-        <div><dt>Crossfade &amp; Auto (DJ)</dt><dd>Fade, Bass Swap, Overlap, Rise or beat-locked Auto (DJ) blends, Flow shuffle, and custom Playlist Mixes heard in sync at parties.</dd></div>
-        <div><dt>Move &amp; import/export</dt><dd>Move your offline song bank to another drive, export playlists to resumable portable folders, and import Apple Music, CSV, M3U or Spotify history.</dd></div>
-        <div><dt>Offline downloads</dt><dd>Keep any playlist on your PC, with Pause and Try again. Or save songs as MP3 or WAV.</dd></div>
-        <div><dt>Your queue plays next</dt><dd>Songs you add play right after this one, in the order you added them.</dd></div>
-        <div><dt>Sort and filter</dt><dd>By title, artist, album, date added, length, source or last played.</dd></div>
-        <div><dt>Equalizer</dt><dd>Ten bands, heard the moment a slider moves.</dd></div>
-        <div><dt>Chapters</dt><dd>Long YouTube and SoundCloud mixes you can skip through.</dd></div>
-        <div><dt>Last.fm</dt><dd>Scrobbles what you play, if you want it to.</dd></div>
-        <div><dt>Your size and font</dt><dd>Default, Large or Larger (Ctrl+= and Ctrl+-), in Segoe UI, JetBrains Mono, Cascadia Code or Bahnschrift.</dd></div>
-        <div><dt>Your formats</dt><dd>MP3, FLAC, ALAC, WAV, M4A, AAC, OGG, Opus, WMA and AIFF.</dd></div>
-        <div><dt>Updates itself</dt><dd>Each update is checked before it's installed. Never asks for admin rights.</dd></div>
-        <div><dt>Keeps playing</dt><dd>Cached tracks play offline instantly, and SoundCloud fills in automatically if YouTube hiccups.</dd></div>
-        <div><dt>One artist, one page</dt><dd>An artist on Spotify, YouTube and SoundCloud gets a single page, followed once.</dd></div>
-        <div><dt>Follow anyone</dt><dd>YouTube channels and SoundCloud profiles too, each with its own artist radio.</dd></div>
-        <div><dt>Party recap</dt><dd>When a party ends: who came, who picked the most, its anthem and every song played.</dd></div>
-        <div><dt>Version rollback</dt><dd>Don't like an update? Settings puts an earlier one back.</dd></div>
-        <div><dt>60-second tour</dt><dd>A short walkthrough of the app that lights up each part as it explains it.</dd></div>
-      </dl>
-    </div>
+    <article class="spot spot-stats reveal" id="side-stats" aria-labelledby="side-stats-h">
+      <div class="spot-copy">
+        <h3 id="side-stats-h">Your listening, on a card.</h3>
+        <dl class="calls">
+          <div><dt>Weekly and yearly</dt><dd>Your week, month or year on one card, with your peak hour.</dd></div>
+          <div><dt>Posters</dt><dd>Save it as a 9:16 story, portrait or square, in any theme.</dd></div>
+          <div><dt>On the web</dt><dd>Or share an unlisted link that ends after a day, a week or 30 days.</dd></div>
+        </dl>
+      </div>
+      <div class="cards">
+        <figure class="spot-fig card-story">
+          <a href="/img/v6/story-midnight-1080.webp"><picture>
+            <source type="image/avif" srcset="/img/v6/story-midnight-300.avif 300w, /img/v6/story-midnight-450.avif 450w, /img/v6/story-midnight-600.avif 600w, /img/v6/story-midnight-1080.avif 1080w" sizes="(min-width: 960px) 270px, 44vw">
+            <source type="image/webp" srcset="/img/v6/story-midnight-300.webp 300w, /img/v6/story-midnight-450.webp 450w, /img/v6/story-midnight-600.webp 600w, /img/v6/story-midnight-1080.webp 1080w" sizes="(min-width: 960px) 270px, 44vw">
+            <img src="/img/v6/story-midnight-450.png" width="1080" height="1920" loading="lazy" decoding="async" alt="A weekly stats card saved as a 9:16 story in Midnight: 14 hours, 268 plays, a 12-day streak, the listening rhythm Night Owl with its 24-hour bars peaking at 23:00, top artists Frank Ocean, Tame Impala and SZA, and top songs.">
+          </picture></a>
+          <figcaption class="theme-k">Midnight · 9:16 story</figcaption>
+        </figure>
+        <figure class="spot-fig card-year">
+          <a href="/img/v6/year-skyline-1080.webp"><picture>
+            <source type="image/avif" srcset="/img/v6/year-skyline-340.avif 340w, /img/v6/year-skyline-510.avif 510w, /img/v6/year-skyline-680.avif 680w, /img/v6/year-skyline-1080.avif 1080w" sizes="(min-width: 960px) 300px, 44vw">
+            <source type="image/webp" srcset="/img/v6/year-skyline-340.webp 340w, /img/v6/year-skyline-510.webp 510w, /img/v6/year-skyline-680.webp 680w, /img/v6/year-skyline-1080.webp 1080w" sizes="(min-width: 960px) 300px, 44vw">
+            <img src="/img/v6/year-skyline-510.png" width="1080" height="1350" loading="lazy" decoding="async" alt="A year card in Skyline's colours: 2026 in music, 612 hours, 9,870 plays, a 41-day streak, Night Owl peaking at 23:00, and the top three artists.">
+          </picture></a>
+          <figcaption class="theme-k">Skyline · year card</figcaption>
+        </figure>
+        <figure class="spot-fig card-web">
+          <a href="/img/v6/webcard-896.webp"><picture>
+            <source type="image/avif" srcset="/img/v6/webcard-300.avif 300w, /img/v6/webcard-450.avif 450w, /img/v6/webcard-600.avif 600w, /img/v6/webcard-896.avif 896w" sizes="(min-width: 960px) 270px, 44vw">
+            <source type="image/webp" srcset="/img/v6/webcard-300.webp 300w, /img/v6/webcard-450.webp 450w, /img/v6/webcard-600.webp 600w, /img/v6/webcard-896.webp 896w" sizes="(min-width: 960px) 270px, 44vw">
+            <img src="/img/v6/webcard-450.png" width="896" height="1240" loading="lazy" decoding="async" alt="The page a shared card opens on, in a browser: rae's month, 6.8 hours, 134 plays, a 5-day streak, the listening rhythm Round the Clock peaking at 3 AM, and top artists Tame Impala, Travis Scott and Childish Gambino.">
+          </picture></a>
+          <figcaption class="theme-k">The shared link, in a browser</figcaption>
+        </figure>
+      </div>
+    </article>
   </div>
 </section>
 
-<section class="sec sec-alt" id="native" aria-labelledby="native-h">
+
+<section class="sec" id="platforms" aria-labelledby="platforms-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <h2 id="native-h">A real app, not a browser tab</h2>
-      <p>Most music players on a PC are web pages. noobify isn't one, and you can feel it.</p>
+      <h2 id="platforms-h">Where it runs, and what's coming</h2>
+      <p>noobify is a desktop app today, Windows first. Here is exactly what is out, what is a preview, and what is still being built.</p>
     </header>
     <div class="trio">
       <article class="tile p-tile reveal">
         <div class="tile-copy">
-          <p class="tag">Native</p>
-          <h3>No browser inside.</h3>
+          <p class="state state-now">Out now</p>
+          <h3>noobify for your computer</h3>
         </div>
         <dl class="rows">
-          <div><dt>Spotify's desktop app</dt><dd>It's a web page running on its own copy of Chromium, the engine inside Chrome.</dd></div>
-          <div><dt>YouTube Music</dt><dd>No native Windows app. Even "installed", it's the website running in your browser.</dd></div>
-          <div><dt>noobify</dt><dd>One program, written in Rust, that draws its own window. No browser engine comes with it.</dd></div>
+          <div class="os"><dt>Windows 10 &amp; 11 <small>64-bit · the main build</small></dt><dd>An installer that updates itself, and a portable zip on <a href="/releases">Releases</a>.</dd></div>
+          <div class="os"><dt>macOS <small>Apple Silicon · unsigned preview</small></dt><dd>A zip on GitHub, not yet notarized: the first time, click Open Anyway in Privacy &amp; Security.</dd></div>
+          <div class="os"><dt>Linux <small>x86_64 · glibc 2.39+</small></dt><dd>A .tar.gz on GitHub: Ubuntu 24.04, Debian 13, Fedora 40 or newer.</dd></div>
+        </dl>
+        <div class="plat-foot">
+          <a class="btn dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
+          <a class="btn btn-quiet" href="https://github.com/Xylloz/noobify-releases/releases/latest"><svg aria-hidden="true" width="18" height="18"><use href="#i-box"/></svg>macOS &amp; Linux files</a>
+        </div>
+      </article>
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="state state-dev">In development</p>
+          <h3>An iPhone app</h3>
+          <p>Being built now. There is no public build or beta yet, and no date to promise.</p>
+        </div>
+        <dl class="rows">
+          <div><dt>Your library, from your PC</dt><dd>Your playlists and liked songs will come over from noobify on your computer.</dd></div>
+          <div><dt>Sealed on the way</dt><dd>The sync is built end-to-end encrypted: our relay only ever holds a sealed copy it can't read, forgotten 30 days after the last change.</dd></div>
+          <div><dt>Still no account</dt><dd>The phone pairs with your PC by scanning a QR code, not by signing up.</dd></div>
         </dl>
       </article>
       <article class="tile p-tile reveal">
         <div class="tile-copy">
-          <p class="tag">Light</p>
-          <h3>Your RAM is for your game.</h3>
+          <p class="state state-soon">Coming</p>
+          <h3>noobify on the web</h3>
+          <p>Music with other people, in a browser. None of this is live yet.</p>
         </div>
-        <dl class="rows">
-          <div><dt>Under 100 MB</dt><dd>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music.</dd></div>
-          <div><dt>Nothing to carry</dt><dd>Every Chromium-based player brings a whole browser engine into memory. noobify brings none.</dd></div>
-          <div><dt>One app, not three tabs</dt><dd>Your files, Spotify, YouTube and SoundCloud play in the same window. There's no tab to keep open for each.</dd></div>
-          <div><dt>Check it yourself</dt><dd>Settings shows the memory noobify is using, the same figure Task Manager gives. Check it any time.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">Fast</p>
-          <h3>Open instantly.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>No spinners</dt><dd>Pages are drawn whole the moment you click. There's nothing to watch load.</dd></div>
-          <div><dt>Your own music</dt><dd>Files and saved songs start the moment you press play.</dd></div>
-          <div><dt>Every time</dt><dd>It isn't a first-run trick. The speed clip measures each one as it happens.</dd></div>
-        </dl>
+        <ul class="rows soon">
+          <li><b>Two strangers, one aux</b><span>Paired with someone new, taking turns on the songs.</span><em>Coming</em></li>
+          <li><b>Public listening parties</b><span>Rooms anyone can drop into and listen along.</span><em>Coming</em></li>
+          <li><b>House radios</b><span>Hand-picked stations that keep playing.</span><em>Coming</em></li>
+        </ul>
+        <p class="fine">Listening parties with friends already work in the desktop app, with a link and over Discord.</p>
       </article>
     </div>
   </div>
 </section>
-
-<section class="sec" id="for" aria-labelledby="for-h">
-  <div class="wrap">
-    <header class="sec-head reveal">
-      <h2 id="for-h">Made for how you listen</h2>
-      <p>One player, whether your music is a folder of FLACs, a Spotify library or a Discord call full of friends.</p>
-    </header>
-    <div class="trio">
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">On Discord</p>
-          <h3>Your friends can hear it too.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Your song on your profile</dt><dd>With Discord open, your profile shows what you're playing: the song, its cover and how far in you are. One switch in Settings turns it off.</dd></div>
-          <div><dt>Join, from Discord</dt><dd>Host a listening party and your status gets a button to join it. Friends ask to join from there, and you let them in.</dd></div>
-          <div><dt>Free for everyone in it</dt><dd>Up to 10 people, with one queue, reactions and a recap at the end. Friends need only noobify, no noobify account.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">For collectors</p>
-          <h3>Your files, treated properly.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Music folders</dt><dd>Point noobify at your folders. Each becomes a playlist and keeps up as files come and go.</dd></div>
-          <div><dt>Never touched</dt><dd>Files play from where they are. Edit a title, artist or cover in noobify and the file itself is never changed.</dd></div>
-          <div><dt>Moved isn't lost</dt><dd>Rename or move a file and noobify knows it's the same song. It stays in its playlists.</dd></div>
-          <div><dt>Fully offline</dt><dd>Pick Use it offline and nothing is looked up or downloaded.</dd></div>
-        </dl>
-      </article>
-      <article class="tile p-tile reveal">
-        <div class="tile-copy">
-          <p class="tag">While you play</p>
-          <h3>Music that stays out of your game.</h3>
-        </div>
-        <dl class="rows">
-          <div><dt>Light on your game</dt><dd>No browser engine running beside your game, so the RAM stays with it.</dd></div>
-          <div><dt>Hotkeys in-game</dt><dd>Play, skip and volume without leaving your game, on Ctrl+Alt+F6 to F11 or keys you choose. No alt-tab, no overlay.</dd></div>
-          <div><dt>Pinned mini player</dt><dd>Pin it to a second monitor or a corner of the screen, and it stays on top while you play.</dd></div>
-        </dl>
-      </article>
-    </div>
-  </div>
-</section>
-
-<div class="wrap">
-  <blockquote class="pull reveal"><p>A library in someone else's cloud can change overnight. One on your disk can't.</p></blockquote>
-</div>
 
 <section class="sec sec-alt" id="compare" aria-labelledby="compare-h">
   <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="compare-h">How it compares</h2>
-      <p>How noobify stacks up against Spotify, YouTube Music, and local players on Windows.</p>
     </header>
     <div class="cmp reveal">
       <fieldset class="vs">
@@ -665,7 +432,7 @@
         <thead>
           <tr>
             <td></td>
-            <th scope="col" class="us"><span class="us-name"><img src="/favicon.svg" width="20" height="20" alt="">noobify</span><span class="th-sub">Free, for Windows</span></th>
+            <th scope="col" class="us"><span class="us-name"><img src="/favicon.svg" width="20" height="20" alt="">noobify</span><span class="th-sub">Free, desktop</span></th>
             <th scope="col" data-col="spotify">Spotify<span class="th-sub">Desktop app</span></th>
             <th scope="col" data-col="ytm">YouTube Music<span class="th-sub">Web / desktop</span></th>
             <th scope="col" data-col="local">Local player<span class="th-sub">Any plain one</span></th>
@@ -683,28 +450,11 @@
             <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Under 100 MB while playing audio, about 280–300 MB while decoding a 1080p music video, and back to about 61 MB once it stops. Spotify: 7 processes on its homepage. For reference, a single paused YouTube watch page in Chrome took ~544 MB across 13 processes.</p></details></td>
           </tr>
           <tr>
-            <th scope="row">Plays files from your PC</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, where they are</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>In the desktop app</span></td>
-            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>After uploading them</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
-          </tr>
-          <tr>
             <th scope="row">One queue for every source</th>
             <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Files, YouTube, SoundCloud, Spotify</span><small>Your own files, YouTube and SoundCloud, plus your Spotify playlists if you sign in.</small></td>
             <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Its own catalog</span></td>
             <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Its own catalog</span></td>
             <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Your files only</span></td>
-          </tr>
-          <tr>
-            <th scope="row">Your library, on your PC</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your disk, works offline</span><small>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk.</small></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Spotify's servers</span></td>
-            <td data-col="ytm"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Google's servers</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your disk</span></td>
-          </tr>
-          <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk. <b>Work offline</b> in Settings keeps noobify off the internet whenever you choose.</p></details></td>
           </tr>
           <tr>
             <th scope="row">Synced lyrics and music videos</th>
@@ -718,20 +468,13 @@
           </tr>
           <tr>
             <th scope="row">Listening parties and Discord status</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Up to 10, with Discord status</span></td>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>You and 9 friends, on Discord too</span></td>
             <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Spotify listeners only</span></td>
             <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
             <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
           </tr>
           <tr class="why">
             <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Send a link and listen in sync: one shared queue, live reactions and a recap at the end. Friends need only noobify, and your Discord status shows the song and a button to join.</p></details></td>
-          </tr>
-          <tr>
-            <th scope="row">A real Windows app</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, native</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Chromium inside</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, a web app</span></td>
-            <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually</span></td>
           </tr>
           <tr>
             <th scope="row">Account and license</th>
@@ -741,11 +484,11 @@
             <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually none</span></td>
           </tr>
           <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no tracking. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no third-party analytics. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
           </tr>
           <tr>
             <th scope="row">Phone apps</th>
-            <td class="us"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, desktop only</span></td>
+            <td class="us"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>iPhone app in development</span><small>Not out yet, and no date. noobify is a desktop app today.</small></td>
             <td data-col="spotify"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
@@ -763,27 +506,30 @@
 <section class="sec" id="themes" aria-labelledby="themes-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <h2 id="themes-h">Eleven themes, plus your own colors</h2>
-      <p>Eleven built-in themes — including Desktop (tinted from your wallpaper, Wallpaper Engine included), Clear (frosted glass on Windows 11), and four mood palettes (Dusk, Sakura, Moss, Nord) — plus Theme colors in Settings to customize any accent or slot. Ctrl+T steps through them.</p>
+      <h2 id="themes-h">Eleven themes in the app. Seven paint this page.</h2>
+      <p>The app has eleven built-in themes, including Desktop (tinted from your wallpaper, Wallpaper Engine included) and Clear (frosted glass on Windows 11), plus Theme colors in Settings for any accent you like. Ctrl+T steps through them. Pick one of these seven and this whole site wears it, in the app's own colours.</p>
     </header>
-    <div class="themes reveal" data-themes>
-      <div class="swatches" role="group" aria-label="Pick a theme to preview">
-        <button type="button" aria-pressed="true" data-shot="theme-skyline" class="sw-skyline" data-cap="Skyline: a city at dusk behind the window, with amber highlights. City by catzz.work."><i aria-hidden="true"></i><span class="sw-n">Skyline</span><span class="sw-d">City at dusk, amber</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-desktop" class="sw-desktop" data-cap="Desktop, tinted from a blurred wallpaper behind it."><i aria-hidden="true"></i><span class="sw-n">Desktop</span><span class="sw-d">Tinted from your wallpaper</span></button>
-        <button type="button" aria-pressed="false" data-shot="hero-clear" class="sw-clear" data-cap="Clear: frosted glass over whatever is behind the window. Needs Windows 11."><i aria-hidden="true"></i><span class="sw-n">Clear</span><span class="sw-d">Frosted glass, Windows 11</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-midnight" class="sw-midnight" data-cap="Midnight: pure black with deep blue."><i aria-hidden="true"></i><span class="sw-n">Midnight</span><span class="sw-d">Pure black, deep blue</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-ember" class="sw-ember" data-cap="Ember: charcoal warmed by firelight."><i aria-hidden="true"></i><span class="sw-n">Ember</span><span class="sw-d">Charcoal and firelight</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-dark" class="sw-dark" data-cap="Dark: near black with green highlights."><i aria-hidden="true"></i><span class="sw-n">Dark</span><span class="sw-d">Near black, green</span></button>
-        <button type="button" aria-pressed="false" data-shot="theme-light" class="sw-light" data-cap="Light: warm paper white with red highlights."><i aria-hidden="true"></i><span class="sw-n">Light</span><span class="sw-d">Warm paper, red</span></button>
+    <div class="themes reveal">
+      <div class="swatches" role="group" aria-label="Paint this page in a theme">
+        <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span class="sw-n">Midnight</span><span class="sw-d">Pure black, deep blue</span></button>
+        <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span class="sw-n">Dusk</span><span class="sw-d">Indigo slate, terracotta</span></button>
+        <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span class="sw-n">Ember</span><span class="sw-d">Charcoal and firelight</span></button>
+        <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span class="sw-n">Sakura</span><span class="sw-d">Plum, blossom pink</span></button>
+        <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span class="sw-n">Moss</span><span class="sw-d">Forest floor, jade</span></button>
+        <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span class="sw-n">Nord</span><span class="sw-d">Arctic slate, frost</span></button>
+        <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight. City by catzz.work."><span class="sw sw-skyline" aria-hidden="true"></span><span class="sw-n">Skyline</span><span class="sw-d">City at night, lamplight</span></button>
       </div>
-      <figure class="theme-frame">
-        <picture>
-          <source type="image/avif" srcset="/img/theme-skyline-640.avif 640w, /img/theme-skyline-1024.avif 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/theme-skyline-640.webp 640w, /img/theme-skyline-1024.webp 1024w" sizes="(min-width: 1180px) 880px, calc(100vw - 32px)">
-          <img src="/img/theme-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify in the Skyline theme.">
-        </picture>
-        <figcaption aria-live="polite">Skyline: a city at dusk behind the window, with amber highlights. City by catzz.work.</figcaption>
-      </figure>
+      <p class="no-js-note">With JavaScript on, the seven themes here repaint the page. Without it, it stays in Midnight.</p>
+      <div class="theme-side">
+        <dl class="readout" aria-label="The colours of the theme this page wears, from the app">
+          <div class="rc-bg"><dt>ground</dt><dd data-token="bg">#000000</dd></div>
+          <div class="rc-text"><dt>text</dt><dd data-token="text">#dddee2</dd></div>
+          <div class="rc-dim"><dt>dim</dt><dd data-token="dim">#80838c</dd></div>
+          <div class="rc-accent"><dt>accent</dt><dd data-token="accent">#606ef5</dd></div>
+          <div class="rc-accent-2"><dt>accent 2</dt><dd data-token="accent-2">#7aa2ff</dd></div>
+        </dl>
+        <p class="theme-about" aria-live="polite"><span data-theme-about>Midnight: Pure black, deep blue.</span> The app at the top of the page wears it where it has been captured.</p>
+      </div>
     </div>
   </div>
 </section>
@@ -792,7 +538,7 @@
   <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="privacy-h">Nothing about you is kept</h2>
-      <p>Everything noobify knows stays on your PC. The one thing we run is a small relay for listening parties.</p>
+      <p>Everything noobify knows stays on your PC. The one thing we run is a small relay: for listening parties and shared links, and to count downloads and update checks as plain numbers.</p>
     </header>
     <div class="trio">
       <article class="tile p-tile reveal">
@@ -802,7 +548,6 @@
         </div>
         <dl class="rows">
           <div><dt>Your library</dt><dd>Playlists, likes, listening stats, settings, your name and picture.</dd></div>
-          <div><dt>Songs, covers and lyrics</dt><dd>Kept so replays start at once.</dd></div>
         </dl>
         <p class="p-foot"><code>%APPDATA%\noobify</code><span>Uninstall and delete that folder, and it's all gone.</span></p>
       </article>
@@ -813,7 +558,7 @@
         </div>
         <dl class="rows">
           <div><dt>A noobify account</dt><dd>There isn't one, and there never will be.</dd></div>
-          <div><dt>Ads, trackers or analytics</dt><dd>None in the app or on this page. Nothing reports what you play.</dd></div>
+          <div><dt>Ads or third-party analytics</dt><dd>None in the app or on this page. Nothing reports what you play.</dd></div>
           <div><dt>Changes to your Spotify</dt><dd>noobify reads your playlists, likes and albums, and never writes.</dd></div>
         </dl>
       </article>
@@ -824,7 +569,7 @@
         </div>
         <dl class="rows">
           <div><dt>Songs, lyrics and covers</dt><dd>Fetched directly from YouTube, Spotify, SoundCloud and the other services it uses. Nothing passes through us.</dd></div>
-          <div><dt>Listening parties</dt><dd>The relay passes the song and who's in the party. The room is wiped when it ends, and no addresses are kept.</dd></div>
+          <div><dt>Counted, as numbers</dt><dd>Update checks are counted once a day per address, by a salted hash gone at day's end. Downloads, as a total.</dd></div>
         </dl>
         <p class="p-foot"><a class="link" href="/privacy">Everything it talks to, and what the relay keeps</a></p>
       </article>
@@ -849,42 +594,18 @@
           <p>Yes. Pick <b>Use it offline</b> on the first screen and choose your music folders. Each folder becomes a playlist, and new files show up by themselves. They play from where they are: nothing is copied, and nothing is looked up or downloaded. YouTube and SoundCloud are there if you ever turn <b>Work offline</b> off in Settings.</p>
         </details>
         <details>
-          <summary>Does it work offline?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes. Your own files always play. Songs you've already played from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and skips the rest until it's back. <b>Work offline</b> in Settings keeps it off the internet whenever you choose.</p>
-        </details>
-        <details>
           <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over. noobify only reads your Spotify account and never changes anything in it.</p>
         </details>
       </div>
       <div class="tile faq-col reveal">
         <details>
-          <summary>Is it safe to install?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>The installer comes straight from <a class="link" href="/download">noobify's own downloads</a>. Every update is checked before it's installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>.</p>
-        </details>
-        <details>
-          <summary>Is it Windows only?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Windows 10 or 11 (64-bit) is the primary release with automatic updates. Native builds for Apple Silicon Macs (unsigned preview) and Linux x86_64 are also published alongside Windows on GitHub. The Clear theme needs Windows 11.</p>
-        </details>
-        <details>
           <summary>What data do you keep?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
-        </details>
-        <details>
-          <summary>How is it different from Spotify's app?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Spotify's desktop app is a web page running on Chromium, and it plays Spotify. noobify is a native Windows program with no browser inside. It plays your Spotify library beside your own files, YouTube and SoundCloud, with no ads of its own, and it keeps your library on your disk.</p>
-        </details>
-        <details>
-          <summary>How much memory does it use?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was back at about 61 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives.</p>
+          <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The relay also counts downloads as a plain total, and update checks once a day per address through a salted hash deleted at the day's end. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
         </details>
         <details>
           <summary>Does it work with Discord?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
           <p>Yes. With Discord open, your profile shows the song you're playing. When you host a listening party, your status gets a button to join it, and friends can ask to join from there. One switch in Settings turns all of it off.</p>
-        </details>
-        <details>
-          <summary>Do my friends need anything to join a party?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Just noobify. The invite link offers it to anyone who doesn't have it yet. No noobify account required.</p>
         </details>
         <details>
           <summary>Is it open source?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -895,21 +616,16 @@
   </div>
 </section>
 
-<!-- Last call: back out on the balcony, in a window of its own. -->
+<!-- Get it, and before you run it: one card to download from, the facts beside the
+     buttons; under it, an honest word about Windows' warning and three checks anyone
+     can make, side by side. -->
 <section class="get" id="download" aria-labelledby="get-h">
   <div class="wrap">
-    <div class="get-card night reveal">
-      <div class="get-sky" aria-hidden="true">
-        <picture>
-          <source type="image/avif" srcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" sizes="(min-width: 1240px) 1200px, 100vw">
-          <source type="image/webp" srcset="/img/vb-skyline-960.webp 960w, /img/vb-skyline-1440.webp 1440w, /img/vb-skyline-1920.webp 1920w" sizes="(min-width: 1240px) 1200px, 100vw">
-          <img src="/img/vb-skyline-1440.jpg" width="1920" height="1080" alt="" loading="lazy" decoding="async">
-        </picture>
-      </div>
+    <div class="get-card reveal">
       <div class="get-main">
-        <img class="get-logo" src="/favicon.svg" width="56" height="56" alt="">
+        <svg class="logo get-logo" viewBox="0 0 100 100" width="48" height="48" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-get" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-get" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-get"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-get)"/><rect width="100" height="100" rx="27" fill="url(#ll-get)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-get)"/><path d="M32 32.5V70M68 50v20"/></g></svg>
         <h2 id="get-h">Get noobify</h2>
-        <p>Free for Windows. Open the installer, press play, and it keeps itself up to date from then on.</p>
+        <p>Free, for Windows first. Open the installer and press play.</p>
         <div class="cta">
           <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
           <a class="btn btn-lg dl" href="/download"><svg width="18" height="18" aria-hidden="true"><use href="#i-win"/></svg>Download for Windows</a>
@@ -918,12 +634,42 @@
         <p class="sent" role="status"></p>
       </div>
       <dl class="get-spec">
-        <div><dt>Runs on</dt><dd>Windows 10 or 11, 64-bit · plus macOS arm64 (preview) &amp; Linux x86_64 builds</dd></div>
-        <div><dt>Costs</dt><dd>Nothing: no ads, no account</dd></div>
-        <div><dt>Installs</dt><dd>Without admin rights</dd></div>
-        <div><dt>Updates</dt><dd>By itself, each one checked first</dd></div>
-        <div class="get-warn"><dt>If Windows warns you</dt><dd>noobify isn't code signed yet. Click <b>More info</b>, then <b>Run anyway</b>.</dd></div>
+        <div><dt>Windows</dt><dd>10 or 11, 64-bit</dd><dd class="sub">No admin rights needed</dd></div>
+        <div><dt>Updates</dt><dd>By itself</dd><dd class="sub">Each one checked before it's installed</dd></div>
+        <div><dt>macOS · Linux</dt><dd><a href="https://github.com/Xylloz/noobify-releases/releases/latest">Apple Silicon · x86_64</a></dd><dd class="sub">An unsigned preview, and glibc 2.39+</dd></div>
+        <div><dt>Source</dt><dd><a href="https://github.com/Xylloz/noobify">GitHub · GPL-3.0</a></dd><dd class="sub">Free and open source, no account</dd></div>
       </dl>
+    </div>
+
+    <div class="trust" id="verify">
+      <div class="trust-head reveal">
+        <h3>Why Windows says "Run anyway", and how to check it yourself</h3>
+        <div>
+          <p>noobify isn't signed with a code-signing certificate yet, so Windows can't tell who made it. The warning means only that, not that anything was found. Click <b>More info</b>, then <b>Run anyway</b>, or check it yourself:</p>
+        </div>
+      </div>
+      <ol class="checks">
+        <li class="reveal">
+          <h4>Read the source</h4>
+          <p>All of noobify is public on GitHub under the GPL-3.0, including the workflow that builds and publishes each release.</p>
+          <p class="check-foot"><a href="https://github.com/Xylloz/noobify">The source on GitHub</a><a href="https://github.com/Xylloz/noobify/blob/main/.github/workflows/release.yml">The release workflow</a></p>
+        </li>
+        <li class="reveal">
+          <h4>Check the file's SHA-256</h4>
+          <p>Compare yours with the one on <a href="/releases">/releases</a> or <a href="https://github.com/Xylloz/noobify-releases/releases/latest">GitHub</a>:</p>
+          <ul class="cmds">
+            <li><span>Windows (PowerShell)</span><code>Get-FileHash .\Noobify-&lt;version&gt;-setup.exe</code><button type="button" class="copy" data-copy="Get-FileHash .\Noobify-&lt;version&gt;-setup.exe">Copy<span class="sr"> the Windows command</span></button></li>
+            <li><span>macOS</span><code>shasum -a 256 Noobify-&lt;version&gt;-macos-arm64.zip</code><button type="button" class="copy" data-copy="shasum -a 256 Noobify-&lt;version&gt;-macos-arm64.zip">Copy<span class="sr"> the macOS command</span></button></li>
+            <li><span>Linux</span><code>sha256sum noobify-&lt;version&gt;-linux-x86_64.tar.gz</code><button type="button" class="copy" data-copy="sha256sum noobify-&lt;version&gt;-linux-x86_64.tar.gz">Copy<span class="sr"> the Linux command</span></button></li>
+          </ul>
+        </li>
+        <li class="reveal">
+          <h4>Look it up on VirusTotal</h4>
+          <p>On noobify.xyz/releases each installer's SHA-256 links to VirusTotal's page for that file.</p>
+          <p>A lookup by hash sends nothing of yours. A few engines can flag a new program just for being unsigned, so read the whole report.</p>
+          <p class="check-foot"><a href="/releases">Every version and its SHA-256</a></p>
+        </li>
+      </ol>
     </div>
   </div>
 </section>
@@ -933,8 +679,8 @@
 <footer class="foot">
   <div class="wrap foot-in">
     <div class="foot-brand">
-      <a class="brand" href="#top"><img src="/favicon.svg" width="24" height="24" alt=""><span>noob<span class="ify">ify</span></span></a>
-      <p>A free, open-source, local-first music player for Windows.</p>
+      <a class="brand" href="#top"><svg class="logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+      <p>A free, open-source, local-first music player. Windows first; macOS and Linux builds too.</p>
     </div>
     <nav class="foot-nav" aria-label="More">
       <div>
@@ -942,12 +688,14 @@
         <ul>
           <li><a href="/download">Download</a></li>
           <li><a href="/releases">Releases</a></li>
+          <li><a href="https://github.com/Xylloz/noobify-releases/releases/latest">macOS &amp; Linux files</a></li>
           <li><a href="https://github.com/Xylloz/noobify">Source code</a></li>
         </ul>
       </div>
       <div>
         <p class="tag">Help</p>
         <ul>
+          <li><a href="#verify">Is it safe?</a></li>
           <li><a href="https://github.com/Xylloz/noobify/issues">Report a problem</a></li>
           <li><a href="/privacy">Privacy</a></li>
         </ul>

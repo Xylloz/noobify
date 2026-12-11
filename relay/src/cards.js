@@ -458,14 +458,14 @@ export function heading(kind, c) {
 
 // The page's look: Midnight (see `MIDNIGHT`). Everything is in this one sheet, sent
 // with the page's own nonce: nothing else styles it.
-const look = () => `:root{--bg:${MIDNIGHT.bg};--line:${MIDNIGHT.border};--hover:${MIDNIGHT.hover};--text:${MIDNIGHT.text};--dim:${MIDNIGHT.dim};--a1:${MIDNIGHT.accent};--a2:${MIDNIGHT.accent2}}
+const look = () => `:root{--bg:${MIDNIGHT.bg};--line:${MIDNIGHT.border};--hover:${MIDNIGHT.hover};--text:${MIDNIGHT.text};--dim:${MIDNIGHT.dim};--accent:${MIDNIGHT.accent};--accent2:${MIDNIGHT.accent2}}
 *{box-sizing:border-box}html,body{margin:0}
 body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 .wrap{max-width:480px;margin:0 auto;padding:24px 16px 32px}
 .card{background:var(--bg);border:1px solid var(--line);border-radius:16px;padding:22px 20px 18px}
 .brand{display:inline-flex;align-items:center;gap:8px;color:var(--text);text-decoration:none;font-weight:700;font-size:15px;min-height:44px}
 .brand svg{width:22px;height:22px;flex:none}
-.eyebrow{color:var(--a2);font-weight:600;font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:8px 0 0}
+.eyebrow{color:var(--accent2);font-weight:600;font-size:13px;letter-spacing:.06em;text-transform:uppercase;margin:8px 0 0}
 h1{font-size:28px;line-height:1.2;margin:4px 0 2px;overflow-wrap:anywhere}
 .sub{color:var(--dim);margin:0 0 14px}
 h2{font-size:14px;color:var(--dim);margin:18px 0 8px;font-weight:700}
@@ -478,10 +478,10 @@ ol,ul{list-style:none;padding:0;margin:0}
 .songs li{display:flex;gap:12px;align-items:center;padding:6px 0}
 .songs img{flex:none;width:48px;height:48px;border-radius:8px;object-fit:cover;background:var(--hover)}.songs .noart{flex:none;width:48px;height:48px}
 .songs .w{flex:1;min-width:0}.songs .t{display:block;font-weight:600;overflow-wrap:anywhere}.songs .a{display:block;color:var(--dim);font-size:14px;overflow-wrap:anywhere}
-.play{flex:none;color:var(--a2);font-weight:600;font-size:14px;text-decoration:none;padding:10px 4px;min-height:44px;display:flex;align-items:center}
+.play{flex:none;color:var(--accent2);font-weight:600;font-size:14px;text-decoration:none;padding:10px 4px;min-height:44px;display:flex;align-items:center}
 .said{margin:0}.nb{display:inline-block;max-width:100%;overflow-wrap:anywhere}.quiet{color:var(--dim);font-size:14px;margin:8px 0 0}
 .sound li{display:flex;gap:10px;align-items:center;padding:3px 0}.sound span{width:42%;overflow-wrap:anywhere}.sound .bar{flex:1;height:8px}.sound em{font-style:normal;color:var(--dim);width:3.2em;text-align:right}
-.cta{display:flex;justify-content:center;align-items:center;margin:20px 0 0;padding:13px 16px;border-radius:999px;background:var(--a1);color:#000;font-weight:700;text-decoration:none;min-height:44px}
+.cta{display:flex;justify-content:center;align-items:center;margin:20px 0 0;padding:13px 16px;border-radius:999px;background:var(--accent);color:#000;font-weight:700;text-decoration:none;min-height:44px}
 footer{color:var(--dim);font-size:13px;text-align:center;margin:16px 8px 0}`;
 
 // The page's rules for the browser: nothing runs on it, its styles are its own sheet

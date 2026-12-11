@@ -1,9 +1,12 @@
 # noobify
 
-> noobify is a lightweight, open-source music player for Windows 10 and 11, written in Rust as a native desktop app (no browser engine inside). It plays your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library, one queue and one search. It plays offline, shows timed lyrics and lined-up music videos, and runs Discord listening parties. No ads, no noobify account, no tracking. Licensed under the GNU GPL, version 3.
+> noobify is a lightweight, open-source desktop music player, written in Rust as a native app (no browser engine inside). Windows 10 and 11 is the main build; an unsigned macOS (Apple Silicon) preview and a Linux x86_64 build are published beside it. It plays your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library, one queue and one search. It plays offline, shows timed lyrics and lined-up music videos, and runs Discord listening parties. No ads, no noobify account, no third-party analytics. Licensed under the GNU GPL, version 3.
 
 - Current version: 0.5.5 (stable)
-- Platform: Windows 10 or 11, 64-bit (primary, installs without admin rights and keeps itself up to date). Native builds for macOS arm64 (Apple Silicon, unsigned preview) and Linux x86_64 are also published on GitHub Releases.
+- Platform: Windows 10 or 11, 64-bit (the main build: installs without admin rights and keeps itself up to date). Native builds for macOS arm64 (Apple Silicon, an unsigned preview, not notarized) and Linux x86_64 (needs glibc 2.39 or later) are also published on GitHub Releases: https://github.com/Xylloz/noobify-releases/releases/latest
+- Phone: an iPhone app is in development. There is no public build or beta and no release date.
+- On the web (coming, not live): listening rooms, one-on-one music roulette ("Two strangers, one aux"), public listening parties, house radios and a web player.
+- Stats and cards: weekly and yearly listening stats on a card, saved as a poster or shared as an unlisted web link that ends after a day, a week or 30 days. A friend's card shows your taste match and blends a queue of both.
 - License: GPL-3.0-only
 - Price: free. noobify itself has no ads, no paid tier and no noobify account.
 
@@ -11,7 +14,8 @@
 
 - [Website](https://noobify.xyz/): features, memory figures, comparison and FAQ
 - [Download](https://noobify.xyz/download): the newest Windows installer
-- [Releases](https://noobify.xyz/releases): every version and what changed in it
+- [macOS and Linux files](https://github.com/Xylloz/noobify-releases/releases/latest): the newest release on GitHub, every file with its SHA-256
+- [Releases](https://noobify.xyz/releases): every version, what changed in it, and its installer's SHA-256
 - [Privacy](https://noobify.xyz/privacy): everything noobify talks to, and what the listening-party relay keeps
 - [Source code](https://github.com/Xylloz/noobify): the GPL-3.0 source on GitHub
 
@@ -57,11 +61,21 @@ Measured on Windows 11 in Task Manager (private working set), late 2026:
 
 ## Privacy
 
-- No noobify account, no ads, no tracking or third-party analytics. Nothing reports what you play.
-- Update checks are counted once per address per day by version using a salted hash stored only until the daily 9 AM Eastern rollover (when the hashes and salt are deleted); no raw IPs, device IDs, or cross-day history are ever stored. The in-app feedback form is opt-in: what you write is sent only when you click Send.
+- No noobify account, no ads, no third-party analytics. Nothing reports what you play.
+- Update checks are counted once per address per day by version using a salted hash stored only until the daily 9 AM Eastern rollover (when the hashes and salt are deleted); no raw IPs, device IDs, or cross-day history are ever stored. Downloads through the Download link are counted as a plain total, with nothing about who downloaded. The in-app feedback form is opt-in: what you write is sent only when you click Send.
 - Your library, playlists, likes, stats and settings are plain files in `%APPDATA%\noobify` on your PC.
 - noobify talks to YouTube, Spotify, SoundCloud and other music services directly from your PC; nothing passes through noobify's servers.
 - The one service noobify runs is a small relay for listening parties. It passes the song and who is in the party, and the room is wiped when it ends.
+
+## Installing on Windows, and checking the file
+
+- noobify isn't code signed yet, so Windows SmartScreen may say "Windows protected your PC". That means Windows doesn't know who made the file, not that anything was found in it: click More info, then Run anyway.
+- To check a download: compare its SHA-256 (PowerShell: Get-FileHash) with the one on https://noobify.xyz/releases or beside the file on GitHub's release page.
+- The source, and the release workflow that publishes each release, are public at https://github.com/Xylloz/noobify.
+
+## Themes
+
+- The app has eleven built-in themes. The website can wear seven of them (Midnight, its own, and Dusk, Ember, Sakura, Moss, Nord and Skyline), in the app's own colours. Skyline's city picture is by catzz.work.
 
 ## Not affiliated
 

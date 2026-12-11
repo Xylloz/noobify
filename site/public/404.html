@@ -5,25 +5,75 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Not found · noobify</title>
 <meta name="robots" content="noindex">
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
-<link rel="stylesheet" href="/css/site.css">
-<script src="/js/site.js"></script>
+<link rel="preload" href="/fonts/selawik.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik-semibold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/noobify.css">
+<script src="/js/theme.js"></script>
+<script src="/js/noobify.js" defer></script>
 </head>
 <body>
-<header class="top">
-  <div class="wrap top-in">
-    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="30" height="30" aria-hidden="true"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
-    <a class="btn btn-small" href="/download">Download</a>
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar page-bar" id="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="28" height="28" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+    <details class="theme-menu">
+      <summary><span class="sw sw-now" aria-hidden="true"></span><span class="sr">Theme: </span><span data-theme-name>Midnight</span></summary>
+      <div class="theme-list" role="group" aria-label="Paint this page in a theme">
+          <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
+          <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span>Ember</span></button>
+          <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span>Sakura</span></button>
+          <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span>Moss</span></button>
+          <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span>Nord</span></button>
+          <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight."><span class="sw sw-skyline" aria-hidden="true"></span><span>Skyline</span></button>
+      </div>
+    </details>
+    <a class="btn btn-sm dl" href="/download">Download</a>
   </div>
 </header>
-<main class="page">
-  <div class="wrap narrow">
-    <p class="eyebrow">404</p>
+<main id="main" class="page">
+  <div class="wrap narrow lost">
+    <div class="meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    <p class="eyebrow">404 · silence</p>
     <h1>This track isn't here.</h1>
     <p class="lede">The page you followed doesn't exist. Try <a class="link" href="/">the home page</a>.</p>
+    <div class="cta">
+      <a class="btn" href="/">noobify.xyz</a>
+      <a class="btn btn-quiet" href="/releases">Releases</a>
+    </div>
   </div>
 </main>
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand">
+      <a class="brand" href="/"><svg class="logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+      <p>A free, open-source, local-first music player. Windows first; macOS and Linux builds too.</p>
+    </div>
+    <nav class="foot-nav" aria-label="More">
+      <div>
+        <p class="tag">Get it</p>
+        <ul>
+          <li><a href="/download">Download</a></li>
+          <li><a href="/releases">Releases</a></li>
+          <li><a href="https://github.com/Xylloz/noobify">Source code</a></li>
+        </ul>
+      </div>
+      <div>
+        <p class="tag">Help</p>
+        <ul>
+          <li><a href="/#verify">Is it safe?</a></li>
+          <li><a href="https://github.com/Xylloz/noobify/issues">Report a problem</a></li>
+          <li><a href="/privacy">Privacy</a></li>
+        </ul>
+      </div>
+    </nav>
+  </div>
+</footer>
 </body>
 </html>

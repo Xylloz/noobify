@@ -20,7 +20,7 @@
 // (SHARES), which forgets it.
 
 import { clean } from "./clean.js";
-import { PLAYABLE, LOGO, GET, DESKTOP, escape, cover, style, newcomer, respond } from "./page.js";
+import { PLAYABLE, LOGO, GET, escape, cover, respond, stagePage, artOf, WATCH, WEB, helper, missing } from "./page.js";
 
 export const LIST_ID = /^[A-Za-z0-9_-]{10}$/;
 // The most a list's request may be, and the most songs it may have.
@@ -263,68 +263,43 @@ export async function listPage(request, env, url, id) {
     .map((t, i) => `<li><span class="n">${i + 1}</span><span class="tt">${escape(clean(t.t, 200))}${t.a ? `<span class="ta">${escape(clean(t.a, 200))}</span>` : ""}</span></li>`)
     .join("\n");
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
-  const html = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escape(title)} · noobify</title>
-<meta name="description" content="${escape(unfurl)}">
+  const html = stagePage({
+    nonce,
+    title: `${escape(title)} · noobify`,
+    head: `<meta name="description" content="${escape(unfurl)}">
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}">
 <meta property="og:description" content="${escape(`${about}. Open it in noobify, the free music player for Windows, macOS and Linux.`)}">
-<meta property="og:image" content="${escape(art)}">
-<meta name="theme-color" content="#0d0c12">
-<link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
-<style>
-${style(art)}
-.list{list-style:none;padding:0;margin:4px 0 16px;max-height:340px;overflow:auto;border-top:1px solid var(--line)}
-.list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--line);font-size:15px}
-.list .n{color:var(--faint);min-width:2ch;text-align:right;font-variant-numeric:tabular-nums}
+<meta property="og:image" content="${escape(art)}">`,
+    css: `.list{list-style:none;padding:0;margin:0;max-height:340px;overflow:auto;border-top:1px solid var(--border-strong)}
+.list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--border);font-size:15px}
+.list .n{color:var(--dim);min-width:2ch;text-align:right;font-variant-numeric:tabular-nums}
 .list .tt{overflow-wrap:anywhere}
 .list .ta{display:block;color:var(--dim);font-size:13px}
-.more{color:var(--dim);font-size:14px;margin:-8px 0 14px}
-</style></head><body>
-<div class="glow"></div><div class="shade"></div>
-<div class="wrap">
-<main class="card">
-<a class="brand" href="${GET}"><img src="${LOGO}" alt="">noobify</a>
-<div class="song">
-<div class="art"><img src="${escape(art)}"${first && first.u.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
-<div>
-<div class="eyebrow">Playlist</div>
-<h1>${escape(title)}</h1><p class="by">${escape(about)}</p>
-</div>
+.more{color:var(--dim);font-size:14px;margin:-6px 0 0}`,
+    art: artOf(art, !!(first && first.u.startsWith("youtube:")), ""),
+    below: `<p class="now"><span class="now-k">Playlist</span><b>${escape(count)}</b>${list.mix ? '<span class="by">A Mix</span>' : ""}</p>`,
+    side: `<p class="kicker">Shared playlist</p>
+<h1>${escape(title)}</h1>${by ? `<p class="by">Shared by ${escape(by)}</p>` : ""}
+<p class="other">noobify is a music player for desktop computers (Windows, macOS and Linux). Open this link on one to play the playlist.</p>
+<div class="act winonly">
+<a class="btn main" data-app href="${escape(open)}">Open in noobify</a>
+${missing(download)}
 </div>
 <ol class="list">
 ${rows}
 </ol>
 ${n > SHOWN ? `<p class="more">And ${n - SHOWN} more, in noobify.</p>` : ""}
-<p class="other">noobify is a music player for desktop computers (Windows, macOS and Linux). Open this link on one to play the playlist.</p>
-<div class="winonly">
-<a class="btn main" data-app href="${escape(open)}">Open in noobify</a>
-<div class="missing" id="missing">Nothing opened? noobify may not be on this computer yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
-</div>
-<div class="small"><a href="${escape(download)}">Get noobify</a></div>
-</main>
-${newcomer(download)}
-<footer>This playlist was shared from noobify. Its link is unlisted${Number.isInteger(list.expires_at) ? ` and stops working ${inTime(list.expires_at - Date.now() / 1000)}` : ""}.</footer>
-</div>
-<script nonce="${nonce}">
-const desktop = ${DESKTOP};
-if (!desktop) document.body.classList.add("notwin");
-const watch = () => {
-  let away = false;
-  const gone = () => (away = true);
-  window.addEventListener("blur", gone, { once: true });
-  document.addEventListener("visibilitychange", gone, { once: true });
-  setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
-};
-for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
+${WEB}
+${helper(download)}`,
+    kept: `This playlist was shared from noobify. Its link is unlisted${Number.isInteger(list.expires_at) ? ` and stops working ${inTime(list.expires_at - Date.now() / 1000)}` : ""}.`,
+    script: `${WATCH}
 // (Once: back on this page, or reloaded, it isn't opened again.)
 if (desktop && location.hash !== "#opened") {
   history.replaceState(null, "", "#opened");
   watch();
   location.href = ${JSON.stringify(open)};
-}
-</script>
-</body></html>`;
+}`,
+  });
   return respond(html, nonce, "no-store");
 }

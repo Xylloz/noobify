@@ -154,11 +154,15 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/rele
   const odd = await ask("/releases");
   check(odd.by === "relay" && odd.answer.status === 502 && odd.answer.headers.get("cache-control") === "no-store", "a list that doesn't read: the same, a 502");
   globalThis.fetch = was;
-  // The site's pages, as written: "What's new" (twice) and both footers' "Releases".
+  // The site's pages, as written: "What's new" (beside the download) and both footers'
+  // "Releases". GitHub's release page is linked only for the macOS and Linux files, by
+  // name, and always its newest release.
   const [home, privacy] = ["./public/index.html", "./public/privacy.html"].map((f) => readFileSync(here(f), "utf8"));
   const to = (page, text) => [...page.matchAll(/<a[^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g)].filter((m) => m[2] === text).map((m) => m[1]);
-  check(to(home, "What's new").join() === "/releases,/releases" && to(home, "Releases").join() === "/releases" && to(privacy, "Releases").join() === "/releases", "the site's \"What's new\" and \"Releases\" links lead to noobify.xyz/releases");
-  check(!home.includes("noobify-releases/releases") && !privacy.includes("noobify-releases/releases"), "none of them to GitHub's list");
+  const all = (links) => links.length > 0 && links.every((l) => l === "/releases");
+  check(all(to(home, "What's new")) && all(to(home, "Releases")) && all(to(privacy, "Releases")), "the site's \"What's new\" and \"Releases\" links lead to noobify.xyz/releases");
+  const github = [...home.matchAll(/href="(https:\/\/github\.com\/Xylloz\/noobify-releases[^"]*)"/g)].map((m) => m[1]);
+  check(!privacy.includes("noobify-releases/releases") && github.length > 0 && github.every((u) => u === "https://github.com/Xylloz/noobify-releases/releases/latest"), "none of them to GitHub's list; GitHub's newest release only for the macOS and Linux files");
   check(to(home, "Ask on GitHub").join() === "https://github.com/Xylloz/noobify/issues" && to(home, "Report a problem").join() === to(home, "Ask on GitHub").join() && to(privacy, "Report a problem").join() === to(home, "Ask on GitHub").join(), "questions and problems still go to GitHub's issues");
 }
 
@@ -226,7 +230,7 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
   const stable = (changelog.match(/^## (\d+\.\d+\.\d+)\r?$/m) || [])[1];
   const siteWants = cargoVersion?.includes("-") ? stable : cargoVersion;
-  const want = { name: "Noobify", softwareVersion: siteWants, operatingSystem: "Windows 10, Windows 11", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
+  const want = { name: "Noobify", softwareVersion: siteWants, operatingSystem: "Windows 10, Windows 11, macOS (Apple Silicon, preview), Linux (x86_64, glibc 2.39+)", applicationCategory: "MultimediaApplication", license: "https://www.gnu.org/licenses/gpl-3.0.html", url: "https://noobify.xyz", downloadUrl: "https://noobify.xyz/download", codeRepository: "https://github.com/Xylloz/noobify" };
   check(Object.entries(want).every(([k, v]) => app[k] === v) && JSON.stringify(app.sameAs) === '["https://github.com/Xylloz/noobify"]' && app.offers?.["@type"] === "Offer" && app.offers.price === "0" && app.offers.priceCurrency === "USD", `its SoftwareApplication data names noobify ${siteWants}, free, GPL-3.0, with its download and source`);
   check(siteWants && app.softwareVersion === siteWants, cargoVersion?.includes("-") ? "the version it gives is CHANGELOG.md's newest stable one, not Cargo.toml's experimental one" : "the version it gives is Cargo.toml's");
   check(llms.includes(`- Current version: ${app.softwareVersion} `), "llms.txt gives the same current version");
@@ -271,7 +275,10 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const WORKERS_DEV_ONLY = ["/api/stats", "/api/stats/sync"];
   const DOWNLOADS_ONLY = ["/latest.json", "/latest-experimental.json"];
   const SITE_OWNED = ["/"];
-  const nonSite = new Set([...WORKERS_DEV_ONLY, ...DOWNLOADS_ONLY, ...SITE_OWNED]);
+  // Public rooms on the web are Coming: their routes answer only where PUBLIC_ROOMS_ENABLED
+  // is set, so the site doesn't forward them until they launch.
+  const PUBLIC_ROOMS_GATED = ["/api/rooms", "/api/rooms/", "/api/rooms/*", "/api/match/*", "/api/admin/chat-kill", "/api/admin/room-review"];
+  const nonSite = new Set([...WORKERS_DEV_ONLY, ...DOWNLOADS_ONLY, ...SITE_OWNED, ...PUBLIC_ROOMS_GATED]);
 
   const matchesList = (route, list) =>
     list.some((p) => {

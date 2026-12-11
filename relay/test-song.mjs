@@ -106,7 +106,7 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   const party = await playPage(new URL(`${site}/play?d=${door}`));
   const html = await party.text();
   check(party.status === 200 && html.includes(`href="noobify://along?d=${door}"`) && html.includes("Ask to join the party"), "a party with no song asks to join it");
-  check(!html.includes("noobify://play") && !html.includes("Listen on") && html.includes(`src="${LOGO}"`), "with nothing to play and the logo for a cover");
+  check(!html.includes("noobify://play") && !html.includes("Listen on") && html.includes('class="rest"') && html.includes("Between songs") && !html.includes(`class="pill pill-live"`), "with nothing to play: a meter at rest, said so, and nothing called live");
   const bad = await playPage(new URL(`${site}/play?d=short`));
   check(bad.status === 302 && bad.headers.get("location") === GET, "but not a door that isn't one");
   const shared2 = await song(`d=${door}`);
@@ -124,33 +124,33 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
     return { answer, html: answer.status === 200 ? await answer.text() : "" };
   };
   const { answer, html } = await page(`/p/${door}?k=${pass}`, on);
-  check(answer.status === 200 && html.includes("<h1>Redbone</h1>") && html.includes("Childish Gambino") && html.includes("Playing now"), "party: its page shows the song it plays now");
-  check(html.includes("Kay&#39;s listening party · 3 of 10 in it"), "party: its host's name and how many are in it");
+  check(answer.status === 200 && html.includes("<b>Redbone</b>") && html.includes("Childish Gambino") && html.includes("Playing now") && html.includes('class="pill pill-live"'), "party: its page shows the song it plays now, live");
+  check(html.includes("<h1>Kay&#39;s listening party</h1>") && html.includes('class="pill pill-count">3 of 10 in it<') && (html.match(/A listening party/g) || []).length === 0, "party: its host's name and how many are in it");
   {
     const named = await page(`/p/${door}?k=${pass}`, { ...on, title: "Friday\u202e mix \u{1f319}" });
-    check(named.html.includes("\u201cFriday mix \u{1f319}\u201d, Kay&#39;s listening party · 3 of 10 in it"), "party: its own name, cleaned, with its host's");
+    check(named.html.includes("<h1>\u201cFriday mix \u{1f319}\u201d</h1><p class=\"by\">Kay&#39;s listening party</p>"), "party: its own name, cleaned, with its host's");
     check(named.html.includes("\u201cFriday mix \u{1f319}\u201d, Kay&#39;s listening party on noobify (3/10)"), "party: and so in the link unfurled");
     const idle = await page(`/p/${door}`, { party: true, here: true, size: 2, host: "Kay", playing: false, title: "<b>Late</b>" });
-    check(idle.html.includes('class="eyebrow">&#60;b&#62;Late&#60;/b&#62;</div>') && !idle.html.includes("<b>Late"), "party: between songs it heads the page, escaped");
+    check(idle.html.includes("<h1>\u201c&#60;b&#62;Late&#60;/b&#62;\u201d</h1>") && !idle.html.includes("<b>Late"), "party: between songs it heads the page, escaped");
     const away = await page(`/p/${door}`, { party: true, here: false, title: "Late" });
     check(!away.html.includes("Late"), "party: never while its host is away");
   }
   check(html.includes('property="og:title" content="Redbone · Childish Gambino"') && html.includes('property="og:description" content="Kay&#39;s listening party on noobify (3/10). Open the link to join and hear it now."'), "party: and so does the link unfurled in a chat");
   const all = links(html);
-  check(all.includes(`noobify://along?d=${door}&k=${pass}`) && html.includes(">Open noobify</a>"), "party: a button opens noobify there, with the pass");
+  check(all.includes(`noobify://along?d=${door}&k=${pass}`) && html.includes(">Open in noobify</a>"), "party: a button opens noobify there, with the pass");
   check(html.includes('location.href = href') && html.includes('history.replaceState(null, "", "#opened")') && html.includes('location.hash !== "#opened"'), "party: which is opened at once, once (a reload or Back doesn't again)");
   const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
   let parses = true;
   try { new Function(script); } catch { parses = false; }
   check(parses, "party: its script is one the browser can run");
   check(html.includes("/^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)"), "party: only ever noobify's own link to a party");
-  check(all.includes(`${site}/`) && !all.some((l) => l.includes("#download") || l.startsWith(`${site}/download`)) && html.includes("New to noobify?") && all.includes(GET) && all.includes(GET + "#faq"), "party: and noobify for anyone without it");
+  check(all.includes(`${site}/`) && !all.some((l) => l.includes("#download") || l.startsWith(`${site}/download`)) && !html.includes("New to noobify?") && html.includes("New here?") && all.includes(GET) && all.includes("https://noobify.xyz/#verify") && html.includes("Listen in your browser") && !/<a[^>]*>[^<]*Listen in your browser/.test(html), "party: and noobify for anyone without it, in one line; the web player only said to be coming");
   const csp = answer.headers.get("content-security-policy");
   const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
   check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1 && !/\son[a-z]+=/i.test(html), "party: one script, by its nonce, and no handlers in the page");
   check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-eval") && answer.headers.get("referrer-policy") === "no-referrer", "party: kept to itself, and never tells where it leads where it came from");
   check(answer.headers.get("cache-control") === "no-store", "party: never kept (what it plays is now)");
-  check(html.includes("prefers-color-scheme: light") && html.includes('name="viewport"'), "party: light and dark, and fits a phone");
+  check(html.includes("--bg: #000000;") && !html.includes("prefers-color-scheme") && html.includes('name="viewport"'), "party: in noobify.xyz's Midnight, and fits a phone");
   // A pass that isn't one is left off; a door that isn't one is no page.
   const odd = await page(`/p/${door}?k=${encodeURIComponent('x"><script>alert(1)</script>')}`, on);
   check(links(odd.html).includes(`noobify://along?d=${door}`) && !odd.html.includes("alert(1)"), "party: a pass that isn't one is left off");
@@ -162,14 +162,14 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   }
   // What the room says can't make the page run anything.
   const evil = await page(`/p/${door}`, { ...on, host: "<img src=x onerror=alert(1)>", song: { uri: "javascript:alert(1)", name: "<script>alert(2)</script>", artists: '"><b>', art: "javascript:alert(3)" } });
-  check(!evil.html.includes("<script>alert") && !evil.html.includes("<img src=x") && !evil.html.includes("javascript:") && !evil.html.includes('"><b>'), "party: nothing the room says runs on the page");
+  check(!evil.html.includes("<script>alert") && !evil.html.includes("<img src=x") && !evil.html.includes("javascript:") && !evil.html.replace(/<header class="bar">[\s\S]*?<\/header>/, "").includes('"><b>'), "party: nothing the room says runs on the page");
   // Without a pass (a listener's invite): noobify asks the host.
   const ask = await page(`/p/${door}`, on);
   check(links(ask.html).includes(`noobify://along?d=${door}`) && ask.html.includes("asks the host to let you in"), "party: without a pass, the host is asked");
   // Paused, between songs, away, ended, none; and the room not answering.
   check((await page(`/p/${door}?k=${pass}`, { ...on, playing: false })).html.includes(">Paused<"), "party: paused, says so");
   const between = await page(`/p/${door}?k=${pass}`, { party: true, here: true, size: 1, host: "Kay", playing: false });
-  check(between.html.includes("<h1>Picking the next song</h1>") && between.html.includes(`src="${LOGO}"`) && links(between.html).includes(`noobify://along?d=${door}&k=${pass}`) && between.html.includes("const on = true") === false && between.html.includes("if (true &&"), "party: between songs, still opens noobify to join");
+  check(between.html.includes("<h1>Kay&#39;s listening party</h1>") && between.html.includes('<p class="rest-say">Picking the next song</p>') && !between.html.includes(`class="pill pill-live"`) && links(between.html).includes(`noobify://along?d=${door}&k=${pass}`) && between.html.includes("const on = true") === false && between.html.includes("if (true &&"), "party: between songs, still opens noobify to join");
   const away = await page(`/p/${door}?k=${pass}`, { party: true, here: false });
   check(away.html.includes("Its host is away for a moment") && away.html.includes("if (false &&") && links(away.html).includes(`noobify://along?d=${door}&k=${pass}`), "party: its host away: noobify not opened at once, but can be");
   const ended = await page(`/p/${door}?k=${pass}`, { party: false, ended: true });
@@ -192,7 +192,7 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   const asked = [];
   const env = { ROOMS: { idFromName: (n) => n, get: (id) => ({ fetch: async (u) => (asked.push([id, String(u)]), Response.json(on)) }) } };
   const viaWorker = await worker.fetch(new Request(`${site}/p/${door}?k=${pass}`), env);
-  check(viaWorker.status === 200 && (await viaWorker.text()).includes("<h1>Redbone</h1>") && asked.at(-1)[0] === door && asked.at(-1)[1] === "https://room/look", "worker: /p/<door> asks its room what it plays");
+  check(viaWorker.status === 200 && (await viaWorker.text()).includes("<b>Redbone</b>") && asked.at(-1)[0] === door && asked.at(-1)[1] === "https://room/look", "worker: /p/<door> asks its room what it plays");
   await worker.fetch(new Request(`${site}/play?d=${door}`), env);
   check(asked.length === 2 && asked.at(-1)[0] === door, "worker: and /play at a door");
   const n = asked.length;
