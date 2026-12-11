@@ -857,44 +857,54 @@ impl App {
     /// Playing closes it opens back out. On the way it passes from behind the tiles
     /// (`Depth::Behind`, drawn before them) to over the page (`Depth::Front`, after
     /// it, as Now Playing draws its own over its page), on the same curve its place
-    /// and strength move on (see `wide_viz_depths`). `clip` is where this depth may
-    /// draw: the window behind the tiles, only the page's tile over it. With no place
-    /// on Now Playing to go to (a video in Theater, no visualiser there) it stays
-    /// behind the tiles and fades.
+    /// and strength move on (see `wide_viz_plan`). `clip` is where this depth may
+    /// draw: the window behind the tiles, only the page's tile over it.
+    ///
+    /// In Theater the video takes the strip's place, and the visualiser lies behind
+    /// the whole window instead, as it does behind the pages (the tiles lit over it):
+    /// going between the pages and Theater it stays where it is, and going between
+    /// Video and Theater it eases between the strip and the window. That is so
+    /// whether or not it is across the app, so the look's switch in Theater always
+    /// shows something. With no place on Now Playing otherwise (no visualiser there)
+    /// it stays behind the tiles and fades.
     fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, depth: Depth, clip: Rect) {
         let ctx = ui.ctx().clone();
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
-        let on = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(&ctx);
+        let look = self.viz_style != crate::scenes::OFF;
+        let live = look && playing && crate::in_view(&ctx);
+        let on = self.viz_wide && live;
         // How far it is in behind the pages: it fades as the song stops.
         let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, WIDE_EASE);
-        // The tiles turn as solid as their words need over it as it comes in behind
-        // them, and back to themselves on Now Playing, where it is not behind them:
-        // as solid as the share of it that is behind them.
-        if depth == Depth::Behind {
-            theme::lit_tiles(shown * (1.0 - self.now_near(&ctx)));
-        }
-        if !self.viz_wide || self.viz_style == crate::scenes::OFF {
-            return;
-        }
-        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
+        // How far it is into Theater's backdrop (counting only on Now Playing).
+        let theater = ctx.animate_bool_with_time(egui::Id::unique("viz-theater-backdrop"), self.np_theater && live, WIDE_EASE);
         let forward = self.viz_forward(&ctx);
+        // The tiles turn as solid as their words need over it as it comes in behind
+        // them, and back to themselves on Now Playing, where it is not behind them
+        // (but in Theater, where it is): as solid as the share of it behind them.
+        if depth == Depth::Behind {
+            self.wide_theater = theater;
+            theme::lit_tiles(wide_viz_lit(shown, forward, theater));
+        }
+        if !look {
+            return;
+        }
         // In its place on Now Playing it is Now Playing's own (see `now_playing_ui`).
-        if now_playing && forward >= 1.0 {
+        if matches!(self.nav, Some(Nav::NowPlaying)) && forward >= 1.0 && theater <= 0.0 && self.np_viz_at.is_some() {
             return;
         }
-        let (behind, front) = wide_viz_depths(forward, self.np_viz_at.is_some());
-        let weight = if depth == Depth::Behind { behind } else { front };
-        if weight <= 0.0 {
-            return;
-        }
-        let (rect, strength) = self.wide_viz_at(area, shown, forward);
+        // Where Now Playing's strip is, or was before Theater took it. Without the
+        // visualiser across the app Now Playing draws its strip itself, and only
+        // Theater's backdrop is this one's.
+        let strip = self.np_viz_at.or(self.np_strip.filter(|_| self.np_theater || theater > 0.0)).filter(|_| self.viz_wide);
+        let plan = wide_viz_plan(area, strip, shown, forward, theater);
+        let strength = if depth == Depth::Behind { plan.behind } else { plan.front };
         if strength <= 0.0 {
             return;
         }
         let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
         lit.set_clip_rect(clip);
-        lit.multiply_opacity(strength * weight);
-        self.draw_now_viz(&lit, snap(ui, rect));
+        lit.multiply_opacity(strength);
+        self.draw_now_viz(&lit, snap(ui, plan.rect));
     }
 
     /// How far the visualiser across the app has come in onto Now Playing's place:
@@ -902,22 +912,6 @@ impl App {
     /// (and turning back from wherever it is, if Now Playing opens or closes again).
     fn viz_forward(&self, ctx: &egui::Context) -> f32 {
         ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app-forward"), matches!(self.nav, Some(Nav::NowPlaying)), WIDE_EASE)
-    }
-
-    /// Where the visualiser across the app is (`area`, the window, behind the pages)
-    /// and how strongly it shows, `forward` of the way to Now Playing's own: its place
-    /// and strength eased between the two. Behind the pages it is as strong as
-    /// `shown` leaves it; on Now Playing as Now Playing draws it, which is not at all
-    /// while a video takes the page.
-    fn wide_viz_at(&self, area: Rect, shown: f32, forward: f32) -> (Rect, f32) {
-        let k = wide_viz_near(forward);
-        let (np, np_strength) = match self.np_viz_at {
-            Some(at) => (at, 1.0),
-            None => (area, 0.0),
-        };
-        let rect = Rect::from_min_max(area.min.lerp(np.min, k), area.max.lerp(np.max, k));
-        let behind = theme::WIDE_STRENGTH * shown;
-        (rect, behind + (np_strength - behind) * k)
     }
 
     /// Draws Now Playing's visualiser (the chosen look, in its colours) in `area`, as
@@ -5332,6 +5326,7 @@ impl App {
         // (With nothing to show, its visualiser has no place here: see `paint_wide_viz`.)
         let Some(player) = self.player.clone() else {
             self.np_viz_at = None;
+            self.np_theater = false;
             return;
         };
         let (p, ctx) = (pal(), ui.ctx().clone());
@@ -5350,6 +5345,7 @@ impl App {
         };
         let Some(t) = cur else {
             self.np_viz_at = None;
+            self.np_theater = false;
             ui.centered_and_justified(|ui| ui.label(RichText::new("Nothing is playing. Double-click a song to start.").color(p.dim)));
             return;
         };
@@ -5612,6 +5608,10 @@ impl App {
         let sharp = self.big_art.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, url)| url.as_str());
         if let Some(picture) = picture.filter(|_| wide) {
             let art = snap(ui, art);
+            // On solid black: the visualiser behind the tiles (Theater's backdrop) and
+            // the lit tile over it never show through the picture's dark parts, its
+            // fade in, or a frame that doesn't fill it.
+            ui.painter().rect_filled(art, 6.0, VIDEO_BACKING);
             // The picture's place in the video: a record begins some way into its video,
             // and shows as much later as the listener nudged it. Under the video's own
             // sound it is where that sound is.
@@ -5925,7 +5925,7 @@ impl App {
                     let fade = edge(ui, if here { big } else { small } * 1.35);
                     // Lines fade with distance from the one being sung.
                     let away = now.map_or(2.0, |n| (i as f32 - n as f32).abs());
-                    let color = if here { p.accent } else { p.text.gamma_multiply((0.9 - away * 0.09).max(0.38)) }.gamma_multiply(fade);
+                    let color = lyric_ink(&p, here, away).gamma_multiply(fade);
                     let text = RichText::new(if words.is_empty() { "\u{f001}" } else { words.as_str() }).size(if here { big } else { small }).color(color);
                     let resp = if listing {
                         chapter_row(ui, ms.unwrap_or(0), words, here, 16.0, color)
@@ -5937,7 +5937,7 @@ impl App {
                             Some(done) => {
                                 let mut job = egui::text::LayoutJob::default();
                                 for (n, word) in words.split_whitespace().enumerate() {
-                                    let ink = if n < done { p.accent } else { p.text.gamma_multiply(0.62) }.gamma_multiply(fade);
+                                    let ink = if n < done { p.accent } else { lyric_unsung(&p) }.gamma_multiply(fade);
                                     job.append(&format!("{}{word}", if n == 0 { "" } else { " " }), 0.0, egui::TextFormat { font_id: FontId::new(big, theme::bold()), color: ink, ..Default::default() });
                                 }
                                 ui.add(Label::new(job).wrap().selectable(false).sense(Sense::click()))
@@ -5971,13 +5971,20 @@ impl App {
         // the room kept for it. With the visualiser across the app it is that one: on
         // its way in it is drawn over the page (see `paint_wide_viz`), as this is, and
         // once in its place it is Now Playing's own, drawn here as without.
+        // In Theater it has no strip: it lies behind the whole window (see `paint_wide_viz`),
+        // and eases back into the strip as Theater is left, Now Playing drawing it here
+        // once it is in.
         let area = (viz_h > 0.0).then(|| snap(ui, now_viz_area(full, viz_h)));
         self.np_viz_at = area;
+        self.np_theater = theater;
         let Some(area) = area else { return };
+        self.np_strip = Some(area);
         if !self.viz_wide {
-            let ink = now_ink();
-            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
-        } else if self.viz_forward(ui.ctx()) >= 1.0 {
+            // (Coming in as Theater's backdrop behind goes.)
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+            ui.multiply_opacity(1.0 - self.wide_theater);
+            self.draw_now_viz(&ui, area);
+        } else if self.viz_forward(ui.ctx()) >= 1.0 && self.wide_theater <= 0.0 {
             self.draw_now_viz(ui, area);
         }
     }
@@ -8978,6 +8985,20 @@ fn now_cover() -> f32 {
 /// and to fade in or out behind the pages (seconds).
 const WIDE_EASE: f32 = 0.6;
 
+/// A synced lyric line's colour: the one being sung in the accent, the others in the
+/// words' colour, fading with how many lines `away` from it they are.
+pub(crate) fn lyric_ink(p: &theme::Palette, here: bool, away: f32) -> Color32 {
+    if here { p.accent } else { p.text.gamma_multiply((0.9 - away * 0.09).max(0.38)) }
+}
+
+/// The words of the line being sung not sung yet, as it lights up a word at a time.
+pub(crate) fn lyric_unsung(p: &theme::Palette) -> Color32 {
+    p.text.gamma_multiply(0.62)
+}
+
+/// What the music video is drawn on: solid, whatever is behind the page.
+const VIDEO_BACKING: Color32 = Color32::BLACK;
+
 /// Where the visualiser across the app is drawn in a frame: behind the tiles, before
 /// them, or over the pages, after them (see `App::paint_wide_viz`).
 #[derive(PartialEq, Clone, Copy)]
@@ -9005,6 +9026,49 @@ fn wide_viz_depths(forward: f32, placed: bool) -> (f32, f32) {
     }
     let front = wide_viz_near(forward);
     (1.0 - front, front)
+}
+
+/// Where the visualiser across the app is drawn in a frame and how strongly at each
+/// depth (see `App::paint_wide_viz`).
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct WideViz {
+    rect: Rect,
+    /// Its opacity behind the tiles.
+    behind: f32,
+    /// Its opacity over the page.
+    front: f32,
+}
+
+/// The visualiser across the app in `window`, `forward` of the way to Now Playing
+/// (see `App::viz_forward`), `shown` behind the pages (0 with it off there) and
+/// `theater` of the way into Theater's backdrop. Behind the pages it is the window,
+/// `WIDE_STRENGTH` strong as far as it is shown. On Now Playing it is its `strip`,
+/// whole and over the page, or in Theater the window again, behind the tiles at
+/// `WIDE_STRENGTH`: from the strip it opens out to the window as Theater comes in,
+/// and closes back in as it goes. With neither (no strip, not Theater) it has no
+/// place there and fades behind the tiles.
+fn wide_viz_plan(window: Rect, strip: Option<Rect>, shown: f32, forward: f32, theater: f32) -> WideViz {
+    let (k, t) = (wide_viz_near(forward), theater.clamp(0.0, 1.0));
+    let between = |a: Rect, b: Rect, k: f32| Rect::from_min_max(a.min.lerp(b.min, k), a.max.lerp(b.max, k));
+    let (np, placed) = match strip {
+        Some(at) => (between(at, window, t), 1.0),
+        None => (window, 0.0),
+    };
+    let np_strength = placed * (1.0 - t) + theme::WIDE_STRENGTH * t;
+    let pages = theme::WIDE_STRENGTH * shown.clamp(0.0, 1.0);
+    let strength = pages + (np_strength - pages) * k;
+    // Over the page only as Now Playing's strip; the rest of it behind the tiles.
+    let front = wide_viz_depths(forward, strip.is_some()).1 * (1.0 - t);
+    WideViz { rect: between(window, np, k), behind: strength * (1.0 - front), front: strength * front }
+}
+
+/// How lit the tiles are over the visualiser across the app (see `theme::lit_tiles`):
+/// as far as it is behind them at `WIDE_STRENGTH`, on the pages as far as it is
+/// `shown` there and on Now Playing as far as Theater's backdrop is in, `forward` of
+/// the way between them.
+fn wide_viz_lit(shown: f32, forward: f32, theater: f32) -> f32 {
+    let k = wide_viz_near(forward);
+    (shown.clamp(0.0, 1.0) * (1.0 - k) + theater.clamp(0.0, 1.0) * k).clamp(0.0, 1.0)
 }
 
 /// How Now Playing's visualiser draws, on Now Playing's ground: the one across the
@@ -15845,6 +15909,124 @@ fn the_visualiser_across_the_app_stays_behind_with_no_place_on_now_playing() {
     for i in 0..=100 {
         assert_eq!(wide_viz_depths(i as f32 / 100.0, false), (1.0, 0.0), "{i}");
     }
+}
+
+/// Two places the same, to a hundredth of a point.
+#[cfg(test)]
+fn same_place(a: Rect, b: Rect) -> bool {
+    a.min.distance(b.min) < 0.01 && a.max.distance(b.max) < 0.01
+}
+
+/// Theater: the video takes the strip's place and the visualiser lies behind the whole
+/// window, at the strength it has behind the pages, with the tiles lit over it. Going
+/// between the pages and Theater it neither moves, fades nor jumps.
+#[cfg(test)]
+#[test]
+fn in_theater_the_visualiser_stays_behind_the_whole_window() {
+    let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0));
+    let strip = Rect::from_min_max(pos2(300.0, 700.0), pos2(1380.0, 860.0));
+    for strip in [Some(strip), None] {
+        // Settled in Theater, from the pages and with the visualiser across the app off.
+        for shown in [1.0, 0.0] {
+            let at = wide_viz_plan(window, strip, shown, 1.0, 1.0);
+            assert!(same_place(at.rect, window) && at.behind == theme::WIDE_STRENGTH && at.front == 0.0, "{strip:?} {shown}: {at:?}");
+            assert_eq!(wide_viz_lit(shown, 1.0, 1.0), 1.0);
+        }
+        // Liked Songs <-> Theater: the whole way, the window, as strong, as lit.
+        for i in 0..=100 {
+            let at = wide_viz_plan(window, strip, 1.0, i as f32 / 100.0, 1.0);
+            assert!(same_place(at.rect, window), "{i}: {at:?}");
+            assert!((at.behind - theme::WIDE_STRENGTH).abs() < 1e-6 && at.front == 0.0, "{i}: {at:?}");
+            assert!((wide_viz_lit(1.0, i as f32 / 100.0, 1.0) - 1.0).abs() < 1e-6, "{i}");
+        }
+    }
+}
+
+/// Video <-> Theater on Now Playing: the visualiser eases between its strip, whole
+/// and over the page, and the window behind the tiles, never gone between.
+#[cfg(test)]
+#[test]
+fn between_video_and_theater_the_visualiser_eases_between_strip_and_window() {
+    let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0));
+    let strip = Rect::from_min_max(pos2(300.0, 700.0), pos2(1380.0, 860.0));
+    let at = wide_viz_plan(window, Some(strip), 1.0, 1.0, 0.0);
+    assert!(same_place(at.rect, strip) && (at.behind, at.front) == (0.0, 1.0), "{at:?}");
+    let mut last = wide_viz_plan(window, Some(strip), 1.0, 1.0, 0.0);
+    for i in 1..=100 {
+        let t = i as f32 / 100.0;
+        let at = wide_viz_plan(window, Some(strip), 1.0, 1.0, t);
+        // Opening out steadily, a little at a time, and always there.
+        assert!(at.rect.expand(0.01).contains_rect(last.rect) && at.rect.min.distance(last.rect.min) < 10.0, "{i}: {at:?}");
+        assert!(at.behind >= last.behind && at.front <= last.front, "{i}");
+        assert!(at.behind + at.front >= theme::WIDE_STRENGTH - 1e-6, "{i}: {at:?}");
+        last = at;
+    }
+    // The tiles light as it goes behind them, and only then.
+    assert_eq!(wide_viz_lit(1.0, 1.0, 0.0), 0.0);
+    assert!((wide_viz_lit(1.0, 1.0, 0.5) - 0.5).abs() < 1e-6);
+}
+
+/// Away from Theater the visualiser across the app is as it was: the window behind
+/// the pages, coming in onto the strip, or fading with no place there.
+#[cfg(test)]
+#[test]
+fn outside_theater_the_visualiser_across_the_app_is_as_it_was() {
+    let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0));
+    let strip = Rect::from_min_max(pos2(300.0, 700.0), pos2(1380.0, 860.0));
+    for i in 0..=100 {
+        let forward = i as f32 / 100.0;
+        let k = wide_viz_near(forward);
+        let (behind, front) = wide_viz_depths(forward, true);
+        let strength = theme::WIDE_STRENGTH + (1.0 - theme::WIDE_STRENGTH) * k;
+        let at = wide_viz_plan(window, Some(strip), 1.0, forward, 0.0);
+        assert!((at.behind - strength * behind).abs() < 1e-6 && (at.front - strength * front).abs() < 1e-6, "{i}: {at:?}");
+        // No place: behind the tiles only, fading.
+        let at = wide_viz_plan(window, None, 1.0, forward, 0.0);
+        assert!(same_place(at.rect, window), "{i}: {at:?}");
+        assert!(at.front == 0.0 && (at.behind - theme::WIDE_STRENGTH * (1.0 - k)).abs() < 1e-6, "{i}");
+        assert!((wide_viz_lit(1.0, forward, 0.0) - (1.0 - k)).abs() < 1e-6);
+    }
+    // Off across the app and not in Theater: nothing of it anywhere, tiles their own.
+    for i in 0..=100 {
+        let at = wide_viz_plan(window, None, 0.0, i as f32 / 100.0, 0.0);
+        assert_eq!((at.behind, at.front), (0.0, 0.0));
+        assert_eq!(wide_viz_lit(0.0, i as f32 / 100.0, 0.0), 0.0);
+    }
+}
+
+/// The look's switch in Theater: each look turns Theater's backdrop on (the pill lit,
+/// never a dead button) and Off turns it off, the tiles back to their own.
+#[cfg(test)]
+#[test]
+fn every_look_lights_theater_and_off_puts_it_out() {
+    use crate::scenes::{LOOKS, OFF};
+    // The pill steps through every look and back to Off.
+    let mut style = OFF;
+    let mut seen = Vec::new();
+    for _ in 0..LOOKS.len() {
+        style = LOOKS[(crate::scenes::place(style) + 1) % LOOKS.len()].0;
+        seen.push(style);
+    }
+    assert_eq!(seen.len(), 4);
+    assert_eq!(*seen.last().unwrap(), OFF);
+    // What `paint_wide_viz` eases Theater's backdrop toward, with a song playing in
+    // view in Theater: whether the visualiser is across the app or not.
+    for style in seen {
+        let live = style != OFF;
+        let theater = if live { 1.0 } else { 0.0 };
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let at = wide_viz_plan(window, None, 0.0, 1.0, theater);
+        assert_eq!(at.behind > 0.0, live, "{style}");
+        assert_eq!(wide_viz_lit(0.0, 1.0, theater) > 0.0, live, "{style}");
+    }
+}
+
+/// The music video is drawn on solid black, so nothing behind the page shows through it.
+#[cfg(test)]
+#[test]
+fn the_video_lies_on_a_solid_backing() {
+    assert_eq!(VIDEO_BACKING.a(), 255);
+    assert_eq!(theme::over(VIDEO_BACKING, Color32::WHITE), VIDEO_BACKING);
 }
 
 /// In a short window Now Playing's visualiser gives way to the cover and the words

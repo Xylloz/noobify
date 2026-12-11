@@ -1029,6 +1029,15 @@ struct App {
     /// Where Now Playing last drew its visualiser (None while it drew none), for the
     /// visualiser across the app to come in onto and open out from.
     np_viz_at: Option<egui::Rect>,
+    /// Where Now Playing's visualiser strip last was, kept while Theater gives it no
+    /// place: the visualiser eases out of it into the window and back into it.
+    np_strip: Option<egui::Rect>,
+    /// Whether Now Playing last drew in Theater (the video big, no strip): there the
+    /// visualiser lies behind the whole window instead (see `paint_wide_viz`).
+    np_theater: bool,
+    /// How far into Theater's backdrop the visualiser is this frame, 0 to 1, eased
+    /// (see `paint_wide_viz`): until it is 0, Now Playing leaves its strip to it.
+    wide_theater: f32,
     /// The visualiser across the app (`Config::viz_wide`).
     viz_wide: bool,
     /// The settings' preview of the visualiser, with a scene of its own so no other
@@ -3598,6 +3607,9 @@ impl App {
             scene_before: Default::default(),
             scene_frame: None,
             np_viz_at: None,
+            np_strip: None,
+            np_theater: false,
+            wide_theater: 0.0,
             viz_wide: config::load().viz_wide,
             viz_previewed: false,
             api: None,

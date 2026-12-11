@@ -990,17 +990,19 @@ impl Palette {
 
     /// Whether the words on a `tile` over `ground` stay readable with the visualiser
     /// across the app behind it at `strength`: the words `WIDE_WORDS` and the quiet words
-    /// `WIDE_QUIET` (or, where the theme's own tile over `ground` keeps less, as much
-    /// as it does). Measured at its worst: a solid mark in white or black, the
+    /// `WIDE_QUIET`, and the accent (the lyric being sung, in Theater over it) 4.5:1
+    /// (or, where the theme's own tile over `ground` keeps less, as much as it does).
+    /// Measured at its worst: a solid mark in white or black, the
     /// brightest and darkest a look can draw (a pale or a dark cover's colours, its
     /// highlights), lit up behind every word, so it holds whatever the song is.
     pub fn reads_over(&self, tile: Color32, ground: Color32, strength: f32) -> bool {
         let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
         let alone = over(self.tile, ground);
         let (words, quiet) = (contrast(self.text, alone).min(WIDE_WORDS), contrast(self.dim, alone).min(WIDE_QUIET));
+        let lit = contrast(self.accent, alone).min(TEXT_CONTRAST);
         [Color32::WHITE, Color32::BLACK].into_iter().all(|c| {
             let under = over(tile, over(c.gamma_multiply(strength), ground));
-            contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet
+            contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet && contrast(self.accent, under) >= lit
         })
     }
 }
@@ -2757,6 +2759,41 @@ mod tests {
         assert_eq!(light.3, LIGHT.lit_tile);
         let midnight = lit_themes().into_iter().find(|t| t.0 == "Midnight").unwrap();
         assert!(midnight.3.a() < 255);
+    }
+
+    #[test]
+    fn theater_lyrics_stay_clear_over_the_visualiser_behind_them() {
+        // In Theater the visualiser lies behind Now Playing's lit tile at the strength
+        // it has behind the pages. Over every colour a look can draw there, the line
+        // being sung, its words not sung yet, and the lines beside it keep 4.5:1 in
+        // each of these themes.
+        let wanted = ["Midnight", "Ember", "Dusk", "Sakura", "Skyline", "Moss", "Nord"];
+        let mut seen = 0;
+        for (name, p, grounds, tile) in lit_themes() {
+            if !wanted.contains(&name.as_str()) {
+                continue;
+            }
+            seen += 1;
+            let mut least = f32::MAX;
+            for ground in grounds {
+                let ink = VizInk::on(over(tile, ground));
+                let mut drawn = vec![ink.glint(), Color32::WHITE, Color32::BLACK];
+                for c in worst_colours(ground) {
+                    let c = ink.color(c);
+                    drawn.extend([c, ink.toward_glint(c, 0.55), ink.toward_glint(c, 1.0)]);
+                }
+                for c in drawn {
+                    let under = over(tile, over(c.gamma_multiply(WIDE_STRENGTH), ground));
+                    for (what, line) in [("sung", crate::views::lyric_ink(&p, true, 0.0)), ("unsung", crate::views::lyric_unsung(&p)), ("next", crate::views::lyric_ink(&p, false, 1.0))] {
+                        let k = contrast(over(line, under), under);
+                        least = least.min(k);
+                        assert!(k >= 4.5, "{name} on {ground:?} over {c:?}: {what} line {k:.2}:1");
+                    }
+                }
+            }
+            eprintln!("{name}: Theater lyrics at least {least:.2}:1");
+        }
+        assert_eq!(seen, wanted.len());
     }
 
     #[test]
