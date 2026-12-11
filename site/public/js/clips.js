@@ -9,6 +9,11 @@
 // On a phone it is NAME-dark|light-m instead: the same clip, the whole window, at a
 // phone's lighter size, as are its poster's sources for (max-width: 599px). The video's file is
 // chosen here before anything is fetched, so only the one wanted comes.
+//
+// A clip with data-src="/demos/NAME" (and data-v, its take) is one of the home page's
+// demos instead: NAME.webm|mp4, NAME-m on a phone, one take whatever the page wears.
+// The demos sit in tabs ([data-demos], see tabs() below): only the tab shown is ever
+// near or seen, so only its film is fetched and played, and the pause button holds them all.
 (() => {
   const root = document.documentElement;
   const still = matchMedia("(prefers-reduced-motion: reduce)");
@@ -27,16 +32,18 @@
   // The clip's video in the colours wanted, from where it had got to.
   function load(c) {
     // (A clip can keep to one, data-tone="dark" or "light", as the gallery's do.)
-    const want = (c.el.dataset.tone || tone()) + (phone.matches ? "-m" : "");
+    const m = phone.matches ? "-m" : "";
+    const want = c.el.dataset.src ? m : (c.el.dataset.tone || tone()) + m;
     if (c.tone === want) return;
-    const at = c.tone ? c.video.currentTime : 0;
+    const at = c.tone !== null ? c.video.currentTime : 0;
     c.tone = want;
-    const base = `/img/clips/${c.name}-${want}`;
+    const base = c.el.dataset.src ? c.el.dataset.src + want : `/img/clips/${c.name}-${want}`;
+    const take = c.el.dataset.v || TAKE;
     c.video.replaceChildren(
       ...[
         ["webm", "video/webm"],
         ["mp4", "video/mp4"],
-      ].map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}?v=${TAKE}`, type })),
+      ].map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}?v=${take}`, type })),
     );
     c.video.load();
     if (at) c.video.addEventListener("loadedmetadata", () => (c.video.currentTime = at), { once: true });
@@ -55,12 +62,15 @@
     }
   }
 
+  // Held: its tabs' pause button pressed. (Nothing new is fetched while held.)
+  const held = (c) => c.group?.dataset.held === "1";
+
   function update(c) {
     poster(c);
     // (Nothing is fetched that won't be played, nor before its poster is in: the
     // page's first shot paints as a still first, its film coming after.)
-    if (c.near && !still.matches && (!c.img || c.img.complete)) load(c);
-    if (c.seen && !still.matches) {
+    if (c.near && !still.matches && !held(c) && (!c.img || c.img.complete)) load(c);
+    if (c.seen && !still.matches && !held(c) && !document.hidden && c.tone !== null) {
       c.video.play().catch(() => {});
     } else {
       c.video.pause();
@@ -72,7 +82,8 @@
     for (const el of document.querySelectorAll("[data-clip]")) {
       const video = el.querySelector("video");
       if (!video) continue;
-      const c = { el, video, img: el.querySelector("img"), name: el.dataset.clip, tone: "", near: false, seen: false };
+      // (`tone`: the file loaded, null until one is.)
+      const c = { el, video, img: el.querySelector("img"), name: el.dataset.clip, group: el.closest("[data-demos]"), tone: null, near: false, seen: false };
       // (A poster that fails still lets its film come.)
       c.img?.addEventListener("load", () => update(c));
       c.img?.addEventListener("error", () => update(c));
@@ -113,10 +124,59 @@
       clips.forEach((c) => (near.observe(c.el), view.observe(c.el)));
     }
     const all = () => clips.forEach(update);
+    for (const g of document.querySelectorAll("[data-demos]")) tabs(g, clips.filter((c) => c.group === g), all);
+    // A tab or window out of sight plays nothing.
+    document.addEventListener("visibilitychange", all);
     still.addEventListener("change", all);
     day.addEventListener("change", all);
     phone.addEventListener("change", all);
     new MutationObserver(all).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+
+  // The demos' tabs (WAI-ARIA's tabs, chosen as they are focused): the arrow keys, Home
+  // and End move between them, each shows its panel and hides the others. A hidden panel
+  // is never near nor seen, so its film is paused at once and fetched only once shown.
+  // The pause button (shown only with script, and not to anyone asking for less motion)
+  // holds every film in the group: the frame stays, nothing plays or loads until pressed again.
+  function tabs(group, mine, all) {
+    const list = [...group.querySelectorAll('[role="tab"]')];
+    const panel = (t) => document.getElementById(t.getAttribute("aria-controls"));
+    const pick = (t, focus) => {
+      for (const o of list) {
+        const on = o === t;
+        o.setAttribute("aria-selected", String(on));
+        o.tabIndex = on ? 0 : -1;
+        panel(o).hidden = !on;
+      }
+      for (const c of mine) {
+        if (c.el.closest('[role="tabpanel"]').hidden) {
+          c.seen = false;
+          update(c);
+        }
+      }
+      if (focus) t.focus();
+    };
+    for (const t of list) {
+      t.addEventListener("click", () => pick(t, false));
+      t.addEventListener("keydown", (e) => {
+        const i = list.indexOf(t);
+        const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: list.length - 1 }[e.key];
+        if (to === undefined) return;
+        e.preventDefault();
+        pick(list[(to + list.length) % list.length], true);
+      });
+    }
+    const pause = group.querySelector(".demo-pause");
+    if (pause) {
+      pause.hidden = false;
+      pause.setAttribute("aria-pressed", "false");
+      pause.addEventListener("click", () => {
+        const hold = group.dataset.held !== "1";
+        group.dataset.held = hold ? "1" : "";
+        pause.setAttribute("aria-pressed", String(hold));
+        all();
+      });
+    }
   }
 
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", start);

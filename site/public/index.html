@@ -259,13 +259,53 @@
           <div><dt>Visualizers</dt><dd>Stage, Aurora or Classic under the lyrics, carrying on faintly behind every page.</dd></div>
         </dl>
       </div>
-      <figure class="spot-fig">
-        <picture>
-          <source type="image/avif" srcset="/img/v6/lyrics-dusk-800.avif 800w, /img/v6/lyrics-dusk-1200.avif 1200w, /img/v6/lyrics-dusk-1600.avif 1600w, /img/v6/lyrics-dusk-2560.avif 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
-          <source type="image/webp" srcset="/img/v6/lyrics-dusk-800.webp 800w, /img/v6/lyrics-dusk-1200.webp 1200w, /img/v6/lyrics-dusk-1600.webp 1600w, /img/v6/lyrics-dusk-2560.webp 2560w" sizes="(min-width: 1232px) 710px, (min-width: 960px) 58vw, calc(100vw - 32px)">
-          <img src="/img/v6/lyrics-dusk-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Dusk theme, on Now Playing: Heat Waves by Glass Animals, its pink cover on the left, its synced lyrics on the right with the line being sung lit in coral, the Classic visualizer's bars standing tall along the bottom, and the player bar under it all.">
-        </picture>
-        <figcaption class="theme-k">Dusk theme · Classic visualizer</figcaption>
+      <!-- Three short films of noobify playing a music video (site/tools/demo_clips.py),
+           one to a tab; only the tab shown loads and plays (see /js/clips.js). -->
+      <figure class="spot-fig demos" data-demos>
+        <div class="demo-tabs" role="tablist" aria-label="Music videos in noobify">
+          <button type="button" role="tab" id="demo-t-theater" aria-controls="demo-p-theater" aria-selected="true" tabindex="0">Theater mode</button>
+          <button type="button" role="tab" id="demo-t-video" aria-controls="demo-p-video" aria-selected="false" tabindex="-1">Video and lyrics</button>
+          <button type="button" role="tab" id="demo-t-glow" aria-controls="demo-p-glow" aria-selected="false" tabindex="-1">Visualizer glow</button>
+        </div>
+        <div class="demo-stage">
+          <div class="demo" role="tabpanel" id="demo-p-theater" aria-labelledby="demo-t-theater" tabindex="0">
+            <div class="clip clip-demo" data-clip="theater-midnight" data-src="/demos/theater-midnight" data-v="1">
+              <picture>
+                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/theater-midnight-m.avif?v=1">
+                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/theater-midnight-m.webp?v=1">
+                <source type="image/avif" srcset="/demos/theater-midnight.avif?v=1">
+                <img src="/demos/theater-midnight.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify in Theater mode, Midnight theme: the official video for CAN'T SAY by Travis Scott fills the window, its synced lyrics beside it with the line being sung lit, and the visualizer moving behind the whole window.">
+              </picture>
+              <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+            </div>
+            <p class="theme-k">Midnight theme</p>
+          </div>
+          <div class="demo" role="tabpanel" id="demo-p-video" aria-labelledby="demo-t-video" tabindex="0" hidden>
+            <div class="clip clip-demo" data-clip="video-ember" data-src="/demos/video-ember" data-v="1">
+              <picture>
+                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/video-ember-m.avif?v=1">
+                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/video-ember-m.webp?v=1">
+                <source type="image/avif" srcset="/demos/video-ember.avif?v=1">
+                <img src="/demos/video-ember.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify's Now Playing in the Ember theme: the official video for HIGHEST IN THE ROOM by Travis Scott beside its synced lyrics, the line being sung lit in amber.">
+              </picture>
+              <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+            </div>
+            <p class="theme-k">Ember theme</p>
+          </div>
+          <div class="demo" role="tabpanel" id="demo-p-glow" aria-labelledby="demo-t-glow" tabindex="0" hidden>
+            <div class="clip clip-demo" data-clip="theater-sakura" data-src="/demos/theater-sakura" data-v="1">
+              <picture>
+                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/theater-sakura-m.avif?v=1">
+                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/theater-sakura-m.webp?v=1">
+                <source type="image/avif" srcset="/demos/theater-sakura.avif?v=1">
+                <img src="/demos/theater-sakura.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify in Theater mode, Sakura theme: the official video for SICKO MODE by Travis Scott, its synced lyrics with the line being sung lit in pink, and the visualizer glowing behind the whole window.">
+              </picture>
+              <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+            </div>
+            <p class="theme-k">Sakura theme</p>
+          </div>
+          <button type="button" class="demo-pause" aria-label="Pause the video" hidden><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false"><path class="i-pause" d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/><path class="i-play" d="M8 5v14l11-7z"/></svg></button>
+        </div>
       </figure>
     </article>
 

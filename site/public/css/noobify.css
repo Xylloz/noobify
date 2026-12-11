@@ -385,6 +385,37 @@ kbd {
 .stack .s-over { display: block; width: 60%; margin-top: 16px; }
 .stack .s-over img { box-shadow: 0 0 0 1px var(--border), 0 28px 56px -18px rgb(0 0 0 / 0.75); }
 .stack .theme-k span { display: inline-block; margin-right: 1.5em; }
+/* Spotlight 1's films (see /js/clips.js): a tab for each, the one shown over its theme's
+   name. Every film is 16:9 and every panel the same height, so a tab changes nothing
+   around it. Without script the first film's poster stands alone, and the tabs, which
+   could do nothing, are not drawn. */
+.demo-tabs { display: none; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 8px; }
+.js .demo-tabs { display: grid; }
+.demo-tabs button {
+  min-height: 44px; padding: 6px 10px; border-radius: var(--r-chip);
+  border: 1px solid var(--border); background: var(--tile); color: var(--dim);
+  font: 600 0.8125rem/1.25 var(--font); text-align: center; cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.demo-tabs button:hover { background: var(--hover); color: var(--text); }
+.demo-tabs button[aria-selected="true"] { border-color: var(--accent); background: var(--hover); color: var(--text); }
+.demo-stage { position: relative; }
+.demo:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; border-radius: var(--r-tile); }
+.demos .clip { --clip-radius: var(--r-tile); --clip-border: var(--border); }
+/* Pause: over the film's corner, on a dark disc of its own, so it reads on any frame. */
+.demo-pause {
+  position: absolute; top: 10px; right: 10px; width: 44px; height: 44px;
+  display: grid; place-items: center; padding: 0; border-radius: 50%;
+  border: 1px solid rgb(255 255 255 / 0.28); background: rgb(0 0 0 / 0.72); color: #fff; cursor: pointer;
+}
+.demo-pause[hidden] { display: none; }
+.demo-pause:hover { background: rgb(0 0 0 / 0.88); }
+.demo-pause svg { fill: currentColor; }
+.demo-pause .i-play, .demo-pause[aria-pressed="true"] .i-pause { display: none; }
+.demo-pause[aria-pressed="true"] .i-play { display: inline; }
+@media (prefers-reduced-motion: reduce) {
+  .demo-pause { display: none; }
+}
 .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 16px; align-items: end; }
 .cards .card-web { grid-column: 1 / -1; max-width: 300px; }
 
