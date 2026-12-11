@@ -670,6 +670,20 @@ fn span_id() -> egui::Id {
     egui::Id::unique("own-stats-card-span")
 }
 
+fn made_id() -> egui::Id {
+    egui::Id::unique("own-stats-card-made")
+}
+
+/// The shape and colours one's own card's picture is made in, as last picked (the card
+/// as it is, in the app's colours, at first).
+fn own_made(ctx: &egui::Context) -> crate::poster::Made {
+    ctx.data(own_made_in)
+}
+
+fn own_made_in(d: &egui::util::IdTypeMap) -> crate::poster::Made {
+    d.get_temp::<crate::poster::Made>(made_id()).unwrap_or_default()
+}
+
 /// The span one's own card covers, as last picked (the last 30 days at first).
 fn own_span(ctx: &egui::Context) -> Span {
     ctx.data(|d| d.get_temp::<Span>(span_id())).unwrap_or_default()
@@ -717,7 +731,8 @@ fn own_panel(ui: &mut Ui, who: &Who, card: &Card) -> Option<Did> {
 
 /// `own_panel`, with its picture `making` or just `copied`, the card `shared` in parties or not.
 fn own_panel_as(ui: &mut Ui, who: &Who, card: &Card, making: Option<crate::poster::Want>, copied: bool, shared: bool) -> Option<Did> {
-    shadowed(ui, |ui| crate::stats_card::show_own(ui, who, card, &crate::stats_card::Tools { making, copied, shared }))
+    let made = own_made(ui.ctx());
+    shadowed(ui, |ui| crate::stats_card::show_own(ui, who, card, &crate::stats_card::Tools { making, copied, shared, made, album: crate::stats_card::album_cover(card) }))
 }
 
 /// Does what was pressed under one's own card (`card`, as it shows).
@@ -728,10 +743,23 @@ fn own_did(ctx: &egui::Context, did: Did, name: &str, pic: Option<std::sync::Arc
         }),
         Did::Picture(want) => {
             if let Some(card) = card {
-                crate::poster::ask(PICTURE, "My stats card.png", want, crate::stats_card::picture(name.to_owned(), pic, card.clone()));
+                let made = own_made(ctx);
+                let file = match made.format {
+                    crate::poster::Format::Card => "My stats card.png".to_owned(),
+                    f => format!("My stats card ({}).png", f.label().replace(':', "x")),
+                };
+                crate::poster::ask_as(PICTURE, &file, want, made.clone(), crate::stats_card::picture_as(name.to_owned(), pic, card.clone(), made.format));
                 ctx.request_repaint();
             }
         }
+        Did::Format(format) => ctx.data_mut(|d| {
+            let made = crate::poster::Made { format, ..own_made_in(d) };
+            d.insert_temp(made_id(), made);
+        }),
+        Did::Skin(skin) => ctx.data_mut(|d| {
+            let made = crate::poster::Made { skin, ..own_made_in(d) };
+            d.insert_temp(made_id(), made);
+        }),
         _ => {}
     }
 }

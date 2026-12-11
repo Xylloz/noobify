@@ -230,6 +230,26 @@ impl Rhythm {
     }
 }
 
+/// What one's own card tells besides, as a test run's pictures show it (see
+/// `poster::golden_start`): a night owl of 23:00, mostly on YouTube, mostly electronic.
+pub(crate) fn demo_rich(today: i64, art: Option<String>) -> Rich {
+    let mut hours = [0u32; 24];
+    for (h, n) in [(8, 2), (12, 3), (17, 4), (19, 6), (20, 8), (21, 11), (22, 16), (23, 21), (0, 14), (1, 7), (2, 3)] {
+        hours[h] = n;
+    }
+    Rich {
+        rhythm: Rhythm::of(hours, 7),
+        sources: vec![("YouTube", 58), ("Local files", 24), ("SoundCloud", 18)],
+        on_repeat: Some((Pick { name: "Pink + White".into(), by: "Frank Ocean".into(), art }, 9, today - 3)),
+        find: None,
+        best_streak: None,
+        milestones: Vec::new(),
+        dna: vec![("Electronic", 46), ("Funk & soul", 31), ("Hip-hop", 23)],
+        styles: vec!["Deep House".into(), "Neo Soul".into(), "Boom Bap".into()],
+        coverage: 84,
+    }
+}
+
 /// The places as `Rich::sources` says them, shares of the time: "58% YouTube · 24%
 /// Local files · 18% SoundCloud".
 pub fn sources_said(sources: &[(&str, u8)]) -> String {
@@ -288,6 +308,10 @@ pub enum Did {
     Span(Span),
     /// On one's own card: its picture, copied or saved (see `poster`).
     Picture(crate::poster::Want),
+    /// On one's own card: the shape its picture is made in, picked.
+    Format(crate::poster::Format),
+    /// On one's own card: the colours its picture is made in, picked.
+    Skin(crate::poster::Skin),
 }
 
 /// The month a day (since 1970) is in, in words: "March 2024".
@@ -304,10 +328,21 @@ fn hours(h: f64) -> String {
 
 /// What one's own card has that a friend's hasn't (see `show_own`): its picture being
 /// made (`making`) or just `copied`, and whether the card is `shared` in parties.
+#[derive(Default)]
 pub struct Tools {
     pub making: Option<crate::poster::Want>,
     pub copied: bool,
     pub shared: bool,
+    /// The shape and the colours its picture is made in, as picked.
+    pub made: crate::poster::Made,
+    /// The cover whose colours the picture can be made in (see `album_cover`).
+    pub album: Option<String>,
+}
+
+/// The cover a card's picture takes its colours from, when made in an album's: its top
+/// album's, else its first cover on the web.
+pub fn album_cover(card: &Card) -> Option<String> {
+    card.album.iter().chain(&card.songs).chain(&card.artists).find_map(|p| p.art.clone().filter(|a| a.starts_with("https://")))
 }
 
 /// The card, as wide as `ui` has room for (it reads best from 300 points to 380).
@@ -906,6 +941,30 @@ fn footer(ui: &mut Ui, tools: &Tools, edge: egui::Rangef) -> Option<Did> {
         if crate::views::pill_enabled(ui, save, false, !busy, "Save your stats card as a PNG file", "Making the picture\u{2026}").clicked() {
             did = Some(Did::Picture(Want::Save));
         }
+        // The shape and the colours the picture is made in, in a menu of its own at
+        // the row's end (on a line of their own, the card was no longer whole in a
+        // window 720 high).
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let hint = format!("The picture's shape and colours: {}, {}", tools.made.format.label(), tools.made.skin.label());
+            let more = crate::views::pill_enabled(ui, "\u{f1de}", false, !busy, &hint, "Making the picture\u{2026}");
+            egui::Popup::menu(&more).gap(6.0).show(|ui| {
+                ui.set_min_width(150.0);
+                ui.label(egui::RichText::new("Shape").size(11.5).color(p.dim));
+                for f in crate::poster::Format::ALL {
+                    if ui.selectable_label(tools.made.format == f, f.label()).clicked() && tools.made.format != f {
+                        did = Some(Did::Format(f));
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Colours").size(11.5).color(p.dim));
+                let skins = std::iter::once(crate::poster::Skin::Now).chain(crate::poster::SKINS.iter().map(|n| crate::poster::Skin::Theme(n))).chain(tools.album.clone().map(crate::poster::Skin::Album));
+                for skin in skins {
+                    if ui.selectable_label(tools.made.skin == skin, skin.label()).clicked() && tools.made.skin != skin {
+                        did = Some(Did::Skin(skin));
+                    }
+                }
+            });
+        });
     });
     if !tools.shared {
         ui.add_space(6.0);
@@ -920,6 +979,316 @@ fn footer(ui: &mut Ui, tools: &Tools, edge: egui::Rangef) -> Option<Did> {
 /// the spotlight beside the songs and the album, and the noobify.xyz at its foot.
 pub fn picture(name: String, pic: Option<std::sync::Arc<Vec<u8>>>, card: Card) -> crate::poster::Draw {
     Box::new(move |ui: &mut Ui| poster(ui, &name, pic.as_ref(), &card))
+}
+
+/// The card as a picture in `format`: the card itself, or laid out afresh to fill a
+/// shape of a fixed size (see `poster_fixed`).
+pub fn picture_as(name: String, pic: Option<std::sync::Arc<Vec<u8>>>, card: Card, format: crate::poster::Format) -> crate::poster::Draw {
+    match format {
+        crate::poster::Format::Card => picture(name, pic, card),
+        _ => Box::new(move |ui: &mut Ui| poster_fixed(ui, &name, pic.as_ref(), &card, format)),
+    }
+}
+
+/// A part of a picture of a fixed size: how tall it is, how much it is wanted (the
+/// least wanted are left out first when not all fit: a part is left out whole, never
+/// cut), and how it is drawn in the room it is given.
+struct Part<'a> {
+    tall: f32,
+    keep: u8,
+    draw: Box<dyn Fn(&Ui, Rect) + 'a>,
+}
+
+/// Where each of `parts` goes down a column `room` tall, in their order, with `gap`
+/// between them at least: the least wanted left out until the rest fit, and what room
+/// is left over shared out between them (up to `gap` again). Each kept part with its
+/// top, from the column's.
+fn placed(mut parts: Vec<Part<'_>>, room: f32, gap: f32) -> Vec<(Part<'_>, f32)> {
+    let need = |parts: &[Part]| parts.iter().map(|p| p.tall).sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
+    while need(&parts) > room && !parts.is_empty() {
+        // (Of those least wanted, the last.)
+        let least = parts.iter().map(|p| p.keep).min().unwrap_or(0);
+        let at = parts.iter().rposition(|p| p.keep == least).expect("one");
+        parts.remove(at);
+    }
+    let spare = (room - need(&parts)).max(0.0);
+    let more = if parts.len() > 1 { (spare / (parts.len() - 1) as f32).min(gap) } else { 0.0 };
+    let mut top = 0.0;
+    parts
+        .into_iter()
+        .map(|p| {
+            let at = top;
+            top += p.tall + gap + more;
+            (p, at)
+        })
+        .collect()
+}
+
+/// The card laid out afresh for a picture of a fixed size (`format`), filling the room
+/// `ui` has: its owner and its title large, then its figures, its rhythm, its tops,
+/// where it was played from and its sound, as many as fit (see `placed`); a wide one in
+/// two columns. No word on it is smaller than a phone reads (`Format::least_text`).
+fn poster_fixed(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: &Card, format: crate::poster::Format) {
+    use crate::poster::{Format, MIN_CONTRAST, figure_in, inks, readable};
+    use crate::views::line_in;
+    let p = pal();
+    let bg = p.bg.to_opaque();
+    let [ink, quiet] = inks();
+    let accent = crate::poster::accent_ink();
+    let accent2 = readable(p.accent2, bg, MIN_CONTRAST);
+    let whole = ui.max_rect();
+    // (Every size of words on it, from the least a phone reads.)
+    let k = format.least_text() / 15.0;
+    let font = |size: f32| FontId::proportional(size * k);
+    let bold = |size: f32| FontId::new(size * k, theme::bold());
+    let pad = 28.0 * k.min(1.2);
+    let back = ui.painter().add(egui::Shape::Noop);
+    let inner = whole.shrink(pad);
+    let foot = 22.0 * k;
+    let gap = 14.0 * k;
+    let wide = format == Format::Wide;
+    let empty = card.is_empty() || *card == (Card { since: card.since, ..Card { span: card.span, today: card.today, rich: card.rich.clone(), ..Default::default() } });
+    let r = &card.rich;
+    let colours = [accent, accent2, quiet];
+    // A small heading over a part, and the room under it.
+    let head_tall = 26.0 * k;
+    let heading = move |ui: &Ui, rect: Rect, text: &str| {
+        line_in(ui, rect.with_max_y(rect.top() + 18.0 * k), text, bold(15.0), quiet);
+    };
+
+    // Whose card, and its title.
+    let owner = Part {
+        tall: 76.0 * k,
+        keep: 10,
+        draw: Box::new(move |ui, rect| {
+            let side = rect.height().min(76.0 * k);
+            let mark = Rect::from_min_size(pos2(rect.left(), rect.center().y - side / 2.0), vec2(side, side));
+            ui.painter().circle_stroke(mark.center(), side / 2.0 + 1.5, Stroke::new(2.0, accent));
+            face(ui, mark, name, pic);
+            let words = Rect::from_min_max(pos2(mark.right() + 16.0, rect.top()), rect.max);
+            let size = fit_size(ui, name, 30.0 * k, format.least_text().max(20.0 * k), words.width());
+            line_in(ui, words.with_max_y(rect.center().y + 4.0), name, FontId::new(size, theme::bold()), ink);
+            let since = card.since.map(|d| format!("Listening since {}", month_name(d))).unwrap_or_else(|| "Listening stats".to_owned());
+            line_in(ui, words.with_min_y(rect.center().y + 6.0), &since, font(16.0), quiet);
+        }),
+    };
+    let title = card.title();
+    let titled = Part {
+        tall: 54.0 * k,
+        keep: 10,
+        draw: Box::new(move |ui, rect| {
+            let size = fit_size(ui, &title, 42.0 * k, 22.0 * k, rect.width());
+            line_in(ui, rect, &title, FontId::new(size, theme::bold()), accent);
+        }),
+    };
+    let mut parts: Vec<Part> = Vec::new();
+    let mut right: Vec<Part> = Vec::new();
+    parts.push(owner);
+    parts.push(titled);
+    if empty {
+        parts.push(Part {
+            tall: 110.0 * k,
+            keep: 9,
+            draw: Box::new(move |ui, rect| {
+                ui.painter().rect_filled(rect, 14.0, p.hover.gamma_multiply(0.55));
+                ui.painter().text(rect.center() - vec2(0.0, 14.0 * k), Align2::CENTER_CENTER, "Nothing to show yet", bold(20.0), ink);
+                ui.painter().text(rect.center() + vec2(0.0, 16.0 * k), Align2::CENTER_CENTER, empty_note(card.span, true), font(15.0), quiet);
+            }),
+        });
+    }
+    // The figures, large.
+    let mut figures: Vec<(String, &'static str)> = Vec::new();
+    if let Some(h) = card.hours {
+        figures.push((if h < 10.0 { format!("{h:.1}") } else { thousands(h.round() as u64) }, "hours"));
+    }
+    if let Some(n) = card.plays {
+        figures.push((thousands(n), if n == 1 { "play" } else { "plays" }));
+    }
+    if let Some(n) = card.streak {
+        figures.push((thousands(n as u64), "day streak"));
+    }
+    if !figures.is_empty() && wide {
+        // (Wide, one under another, each its figure and what it counts on one line: a
+        // row of three tiles leaves "day streak" no room at a size a phone reads.)
+        let n = figures.len();
+        parts.push(Part {
+            tall: n as f32 * 40.0 * k,
+            keep: 9,
+            draw: Box::new(move |ui, rect| {
+                for (i, (value, unit)) in figures.iter().enumerate() {
+                    let row = Rect::from_min_size(pos2(rect.left(), rect.top() + i as f32 * 40.0 * k), vec2(rect.width(), 40.0 * k));
+                    let drawn = figure_in(ui, pos2(row.left(), row.center().y), Align2::LEFT_CENTER, value, bold(28.0), ink, row.width() * 0.55);
+                    line_in(ui, Rect::from_min_max(pos2(drawn.right() + 12.0, row.top()), row.max), unit, font(15.0), quiet);
+                }
+            }),
+        });
+    } else if !figures.is_empty() {
+        parts.push(Part {
+            tall: 88.0 * k,
+            keep: 9,
+            draw: Box::new(move |ui, row| {
+                let gap = 10.0 * k;
+                let w = (row.width() - gap * (figures.len() - 1) as f32) / figures.len() as f32;
+                for (i, (value, unit)) in figures.iter().enumerate() {
+                    let tile = Rect::from_min_size(row.min + vec2(i as f32 * (w + gap), 0.0), vec2(w, row.height()));
+                    ui.painter().rect_filled(tile, 14.0, p.hover.gamma_multiply(0.55));
+                    let inside = tile.shrink2(vec2(14.0 * k.min(1.2), 10.0 * k));
+                    figure_in(ui, pos2(inside.left(), inside.top()), Align2::LEFT_TOP, value, bold(34.0), ink, inside.width());
+                    line_in(ui, inside.with_min_y(inside.bottom() - 20.0 * k), unit, font(15.0), quiet);
+                }
+            }),
+        });
+    }
+    let (rhythm, sources, sound) = (r.rhythm.filter(|_| !empty), (!empty && !r.sources.is_empty()).then_some(&r.sources), (!empty && !r.dna.is_empty()).then_some(&r.dna));
+    let side = if wide { &mut right } else { &mut parts };
+    if let Some(rhythm) = rhythm {
+        side.push(Part {
+            tall: head_tall + 78.0 * k,
+            keep: 8,
+            draw: Box::new(move |ui, rect| {
+                heading(ui, rect, "Listening rhythm");
+                let row = rect.with_min_y(rect.top() + head_tall);
+                let words = row.with_max_x(row.left() + (row.width() * 0.42).min(220.0 * k));
+                line_in(ui, words.with_max_y(row.center().y + 2.0), rhythm.who.name(), bold(24.0), ink);
+                line_in(ui, words.with_min_y(row.center().y + 6.0), &peak_said(rhythm.peak), font(16.0), quiet);
+                hour_bars(ui, Rect::from_min_max(pos2(words.right() + 12.0, row.top() + 4.0), row.max - vec2(0.0, 4.0)), &rhythm.hours, rhythm.peak, accent, quiet.gamma_multiply(0.45));
+            }),
+        });
+    }
+    // The tops: the top artists side by side, then the songs.
+    if !card.artists.is_empty() && !wide {
+        let artists = &card.artists;
+        parts.push(Part {
+            tall: head_tall + 118.0 * k + 28.0 * k,
+            keep: 6,
+            draw: Box::new(move |ui, rect| {
+                heading(ui, rect, "Top artists");
+                let row = rect.with_min_y(rect.top() + head_tall);
+                let shown = artists.len().min(3);
+                let side = (118.0 * k).min((row.width() - 24.0) / 3.0);
+                let slots = spotlight_slots(row.width(), side, side, shown);
+                for (i, a) in artists.iter().take(shown).enumerate() {
+                    let art = Rect::from_min_size(pos2(row.left() + slots[i], row.top()), vec2(side, side));
+                    cover(ui, art, a.art.as_deref(), side / 2.0, &a.name, Kind::Artist);
+                    let room = (row.width() / shown as f32 - 8.0).max(side);
+                    let name_at = Rect::from_center_size(pos2(art.center().x, art.bottom() + 16.0 * k), vec2(room, 24.0 * k));
+                    let name_at = name_at.translate(vec2((row.left() - name_at.left()).max(0.0) + (row.right() - name_at.right()).min(0.0), 0.0));
+                    let font = if i == 0 { bold(17.0) } else { font(16.0) };
+                    let wide = ui.painter().layout_no_wrap(a.name.clone(), font.clone(), ink).size().x;
+                    line_in(ui, if wide <= name_at.width() { Rect::from_center_size(name_at.center(), vec2(wide, name_at.height())) } else { name_at }, &a.name, font, ink);
+                }
+            }),
+        });
+    }
+    if !card.songs.is_empty() {
+        let songs = &card.songs;
+        let n = songs.len().min(3);
+        let side = if wide { &mut right } else { &mut parts };
+        side.push(Part {
+            tall: head_tall + n as f32 * 52.0 * k,
+            keep: 5,
+            draw: Box::new(move |ui, rect| {
+                heading(ui, rect, "Top songs");
+                for (i, s) in songs.iter().take(n).enumerate() {
+                    let row = Rect::from_min_size(pos2(rect.left(), rect.top() + head_tall + i as f32 * 52.0 * k), vec2(rect.width(), 52.0 * k));
+                    let art = Rect::from_min_size(pos2(row.left(), row.center().y - 22.0 * k), vec2(44.0 * k, 44.0 * k));
+                    cover(ui, art, s.art.as_deref(), 8.0, &s.name, Kind::Album);
+                    let words = Rect::from_min_max(pos2(art.right() + 12.0, art.top()), pos2(row.right(), art.bottom()));
+                    line_in(ui, words.with_max_y(words.center().y + 1.0), &s.name, bold(17.0), ink);
+                    line_in(ui, words.with_min_y(words.center().y + 3.0), &s.by, font(15.0), quiet);
+                }
+            }),
+        });
+    }
+    if let Some(shares) = sources {
+        let side = if wide { &mut parts } else { &mut parts };
+        let said = sources_said(shares);
+        side.push(Part {
+            tall: head_tall + 14.0 * k + 2.0 * 22.0 * k,
+            keep: 7,
+            draw: Box::new(move |ui, rect| {
+                heading(ui, rect, "Played from");
+                let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + head_tall), vec2(rect.width(), 8.0 * k));
+                share_bar(ui, bar, shares, &colours);
+                let words = ui.painter().layout(said.clone(), font(16.0), ink, rect.width());
+                ui.painter().galley(pos2(rect.left(), bar.bottom() + 8.0 * k), words, ink);
+            }),
+        });
+    }
+    if let Some(dna) = sound {
+        let n = dna.len();
+        let styles = r.styles.join(" \u{b7} ");
+        let side = if wide { &mut right } else { &mut parts };
+        side.push(Part {
+            tall: head_tall + n as f32 * 28.0 * k + if styles.is_empty() { 0.0 } else { 24.0 * k },
+            keep: 4,
+            draw: Box::new(move |ui, rect| {
+                heading(ui, rect, "Your sound");
+                for (i, (family, pct)) in dna.iter().enumerate() {
+                    let row = Rect::from_min_size(pos2(rect.left(), rect.top() + head_tall + i as f32 * 28.0 * k), vec2(rect.width(), 28.0 * k));
+                    sound_row(ui, row, family, *pct, colours[i % 3], font(15.0), ink, quiet);
+                }
+                if !styles.is_empty() {
+                    line_in(ui, rect.with_min_y(rect.bottom() - 22.0 * k), &styles, font(15.0), quiet);
+                }
+            }),
+        });
+    }
+    if let Some((song, times, day)) = r.on_repeat.as_ref().filter(|_| !empty) {
+        let said = with_by(&song.by, &repeat_said(*times, *day, card.today));
+        let side = if wide { &mut right } else { &mut parts };
+        side.push(Part {
+            tall: head_tall + 56.0 * k,
+            keep: 3,
+            draw: Box::new(move |ui, rect| {
+                heading(ui, rect, "On repeat");
+                let row = rect.with_min_y(rect.top() + head_tall);
+                let art = Rect::from_min_size(pos2(row.left(), row.center().y - 24.0 * k), vec2(48.0 * k, 48.0 * k));
+                cover(ui, art, song.art.as_deref(), 8.0, &song.name, Kind::Album);
+                let words = Rect::from_min_max(pos2(art.right() + 12.0, art.top()), pos2(row.right(), art.bottom()));
+                line_in(ui, words.with_max_y(words.center().y + 1.0), &song.name, bold(17.0), ink);
+                line_in(ui, words.with_min_y(words.center().y + 3.0), &said, font(15.0), quiet);
+            }),
+        });
+    }
+
+    // Down one column, or two side by side; the foot at the bottom.
+    let body = inner.with_max_y(inner.bottom() - foot - gap * 0.5);
+    let columns: Vec<(Rect, Vec<Part>)> = if wide {
+        let half = (body.width() - 2.0 * gap) / 2.0;
+        vec![(body.with_max_x(body.left() + half), parts), (body.with_min_x(body.right() - half), right)]
+    } else {
+        vec![(body, parts)]
+    };
+    for (column, parts) in columns {
+        for (part, top) in placed(parts, column.height(), gap) {
+            (part.draw)(ui, Rect::from_min_size(pos2(column.left(), column.top() + top), vec2(column.width(), part.tall)));
+        }
+    }
+    let foot_at = Rect::from_min_max(pos2(inner.left(), inner.bottom() - foot), inner.max);
+    ui.painter().hline(foot_at.x_range(), foot_at.top() - gap * 0.25, Stroke::new(1.0, p.border));
+    let site = ui.painter().text(foot_at.right_center() + vec2(0.0, 2.0), Align2::RIGHT_CENTER, "noobify.xyz", bold(15.0), accent);
+    ui.painter().circle_filled(pos2(site.left() - 8.0, site.center().y), 3.0 * k, accent);
+    line_in(ui, Rect::from_min_max(pos2(foot_at.left(), foot_at.top() + 2.0), pos2(site.left() - 20.0, foot_at.bottom() + 2.0)), &format!("{name}'s listening \u{b7} {}", card.title()), font(15.0), quiet);
+
+    // The card's background, and the wash of its covers fading down its top.
+    let covers: Vec<String> = card.artists.iter().chain(&card.songs).chain(&card.album).filter_map(|a| a.art.clone()).collect();
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ("stats-card", name, &covers).hash(&mut h);
+        h.finish()
+    };
+    let wash = crate::poster::ambient_texture(ui.ctx(), key, || covers.clone());
+    let hero = Rect::from_min_size(whole.min, vec2(whole.width(), (whole.height() * 0.45).min(420.0))).shrink(1.0);
+    ui.painter().set(
+        back,
+        egui::Shape::Vec(vec![
+            egui::epaint::RectShape::new(whole, CornerRadius::same(16), bg, Stroke::new(1.0, p.border), egui::StrokeKind::Inside).into(),
+            crate::recap::wash(hero, 15.0, wash.as_ref().map(|t| t.id()), p.accent2.gamma_multiply(0.2)),
+        ]),
+    );
+    ui.allocate_rect(whole, Sense::hover());
 }
 
 fn poster(ui: &mut Ui, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>, card: &Card) {
@@ -1289,7 +1658,7 @@ mod rich_drawn_tests {
                     ui.set_width(width);
                     let who = Who { name: "Kay", pic: None, own };
                     if own {
-                        show_own(ui, &who, &card, &Tools { making: None, copied: false, shared: true });
+                        show_own(ui, &who, &card, &Tools { making: None, copied: false, shared: true, ..Default::default() });
                     } else {
                         show(ui, &who, &Body::Card(&card));
                     }
@@ -1334,7 +1703,7 @@ mod rich_drawn_tests {
         let card = Card { rich: Rich::default(), ..probe::full_card(1) };
         let texts = crate::poster::guard::drawn_whole(330.0, |ui| {
             ui.set_width(330.0);
-            show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true });
+            show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true, ..Default::default() });
         });
         for never in ["Listening rhythm", "Played from", "Your sound", "On repeat", "Top find", "0%", "Best streak"] {
             assert!(!texts.iter().any(|t| t.text.contains(never)), "{never}");
@@ -1406,7 +1775,7 @@ mod tests {
                     ui.set_width(330.0);
                     let who = Who { name: "Nguyễn Thị Minh Anh \u{2661} 東京の夜 and Many More Words", pic: None, own };
                     if own {
-                        show_own(ui, &who, &card, &Tools { making: None, copied: false, shared: false });
+                        show_own(ui, &who, &card, &Tools { making: None, copied: false, shared: false, ..Default::default() });
                     } else {
                         show(ui, &who, &Body::Card(&card));
                     }
@@ -1465,7 +1834,7 @@ mod tests {
                 let card = Card { span, ..probe::full_card(23) };
                 let shapes = probe::shapes(vec2(width, 2000.0), |ui| {
                     ui.set_width(width);
-                    show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true });
+                    show_own(ui, &Who { name: "Kay", pic: None, own: true }, &card, &Tools { making: None, copied: false, shared: true, ..Default::default() });
                 });
                 let texts = probe::texts(&shapes);
                 // (The rightmost so worded: "All-Time" is the heading too, of that span.)
@@ -1664,5 +2033,126 @@ mod rich_tests {
         assert_eq!(peak(&[(9, 10), (21, 10)]), 9);
         // Around midnight, the hours either side of it count (23 beside 0).
         assert_eq!(peak(&[(0, 10), (12, 10), (23, 3)]), 0);
+    }
+}
+
+/// The picture in each shape of a fixed size and each skin: nothing written over
+/// anything, nothing out of the card, no word too small for a phone, and the shape
+/// exactly the size it says.
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+    use crate::poster::{Format, SKINS, Skin};
+    use eframe::egui::Shape;
+
+    /// A text as drawn on a picture: its words, where, its size, and whether whole.
+    #[derive(Debug)]
+    struct Said {
+        text: String,
+        rect: Rect,
+        size: f32,
+        whole: bool,
+    }
+
+    fn walk(s: &Shape, clip: Rect, out: &mut Vec<Said>) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+            Shape::Text(t) => {
+                let laid = t.galley.rect.translate(t.pos.to_vec2());
+                let rect = laid.intersect(clip);
+                let text = t.galley.text().to_owned();
+                if rect.is_positive() && !text.trim().is_empty() {
+                    let size = t.galley.job.sections.iter().map(|s| s.format.font_id.size).fold(f32::INFINITY, f32::min);
+                    out.push(Said { text, whole: !t.galley.elided && (rect.width() - laid.width()).abs() <= 0.5 && (rect.height() - laid.height()).abs() <= 0.5, rect, size });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The picture of `card` in `format`, in the colours `skin` lends: its card's room
+    /// and what is written on it.
+    fn drawn(card: &Card, name: &str, format: Format, skin: &Skin) -> (Rect, Vec<Said>) {
+        let _lent = skin.palette().map(crate::theme::lend);
+        let size = format.points().unwrap();
+        let room = Rect::from_min_size(pos2(crate::poster::FRAME, crate::poster::FRAME), size - vec2(2.0, 2.0) * crate::poster::FRAME);
+        let shapes = probe::shapes(size, |ui| {
+            let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::top_down(egui::Align::Min)));
+            inner.set_clip_rect(room);
+            poster_fixed(&mut inner, name, None, card, format);
+        });
+        let mut out = Vec::new();
+        for cs in &shapes {
+            walk(&cs.shape, cs.clip_rect, &mut out);
+        }
+        (room, out)
+    }
+
+    fn cards() -> Vec<(&'static str, &'static str, Card)> {
+        let today = crate::stats::from_civil(2026, 12, 10);
+        let long = Card {
+            span: Span::Year,
+            today,
+            artists: vec![Pick { name: "Los Ángeles Azules & Natalia Lafourcade".into(), ..Default::default() }, Pick { name: "宇多田ヒカル".into(), ..Default::default() }, Pick { name: "Сергей Прокофьев".into(), ..Default::default() }],
+            songs: vec![Pick { name: "Nunca Es Suficiente (En Vivo Desde El Auditorio Nacional)".into(), by: "Los Ángeles Azules".into(), art: None }, Pick { name: "花に亡霊".into(), by: "ヨルシカ".into(), art: None }],
+            hours: Some(1874.0),
+            plays: Some(142_819),
+            streak: Some(1101),
+            ..probe::rich_card(1101)
+        };
+        vec![
+            ("full", "Kay", Card { span: Span::Week, ..probe::rich_card(12) }),
+            ("long", "Nguyễn Thị Minh Anh \u{2661} 東京の夜 and Many More Words", long),
+            ("sparse", "Kay", Card { span: Span::Week, today, plays: Some(1), hours: Some(0.1), ..Default::default() }),
+            ("empty", "Kay", Card { span: Span::Week, today, ..Default::default() }),
+        ]
+    }
+
+    #[test]
+    fn every_shape_in_every_skin_writes_nothing_over_anything_out_of_the_card_or_too_small() {
+        let skins: Vec<Skin> = std::iter::once(Skin::Now).chain(SKINS.iter().map(|n| Skin::Theme(n))).collect();
+        for format in [Format::Portrait, Format::Wide, Format::Story] {
+            for skin in &skins {
+                for (what, name, card) in cards() {
+                    let at = format!("{format:?} {} {what}", skin.label());
+                    let (room, texts) = drawn(&card, name, format, skin);
+                    let as_guard: Vec<crate::poster::guard::Text> = texts.iter().map(|t| crate::poster::guard::Text { text: t.text.clone(), rect: t.rect }).collect();
+                    let over = crate::poster::guard::overlaps(&as_guard);
+                    assert!(over.is_empty(), "{at}: {over:#?}");
+                    for t in &texts {
+                        assert!(room.contains_rect(t.rect), "{at}: {:?} at {:?} is out of the card {room:?}", t.text, t.rect);
+                        // (An icon is no word: a cover's stand-in, in the icons' own letters.)
+                        let icon = t.text.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c));
+                        assert!(icon || t.size >= format.least_text() - 0.01, "{at}: {:?} is {} points, under {}", t.text, t.size, format.least_text());
+                    }
+                    // Its title and its foot are always there, whole.
+                    let title = card.title();
+                    assert!(texts.iter().any(|t| t.text == title && t.whole), "{at}: no whole {title:?} among {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+                    assert!(texts.iter().any(|t| t.text == "noobify.xyz" && t.whole), "{at}");
+                    if what == "full" {
+                        // What matters most is never what is left out.
+                        for said in ["day streak", "Night Owl"] {
+                            assert!(texts.iter().any(|t| t.text == said && t.whole) || format == Format::Wide && said == "Night Owl", "{at}: {said:?} isn't whole among {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+                        }
+                    }
+                    if what == "sparse" || what == "empty" {
+                        for never in ["Night Owl", "Played from", "Your sound", "On repeat", "0%"] {
+                            assert!(!texts.iter().any(|t| t.text.contains(never)), "{at}: {never}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A part that doesn't fit is left out whole, the least wanted first, and the room
+    /// left over is shared between the rest.
+    #[test]
+    fn a_part_that_does_not_fit_is_left_out_whole() {
+        let part = |tall: f32, keep: u8| Part { tall, keep, draw: Box::new(|_, _| {}) };
+        let kept = placed(vec![part(100.0, 9), part(100.0, 3), part(100.0, 6), part(100.0, 3)], 330.0, 10.0);
+        assert_eq!(kept.iter().map(|(p, _)| p.keep).collect::<Vec<_>>(), [9, 3, 6]);
+        assert_eq!(kept.iter().map(|(_, top)| *top).collect::<Vec<_>>(), [0.0, 115.0, 230.0]);
+        assert!(placed(vec![part(500.0, 9)], 300.0, 10.0).is_empty());
     }
 }
