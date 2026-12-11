@@ -242,11 +242,12 @@ async function connectWs(env, door, ticket, ip) {
   const { env: qEnv, advanceRoom, advanceDir } = await makeFullEnv({ PUBLIC_CHAT_ENABLED: "1" });
   const cQ = await createRoom(qEnv, { title: "Quiet", tag: "chill", name: "Host", listed: false }, "198.51.100.51");
   const hQ = await connectWs(qEnv, cQ.data.door, cQ.data.ticket, "198.51.100.51");
-  // Advance 2h 15m in 30m steps (running room & directory alarms)
+  // Advance 2h 15m in 30m steps (running room & directory alarms), then trigger Directory pruneStale via GET /api/rooms
   for (let step = 0; step < 5; step++) {
     await advanceRoom(cQ.data.door, 27 * 60_000, addNow);
     await advanceDir(1, addNow);
   }
+  await worker.fetch(new Request("https://relay.example/api/rooms?sort=momentum", { headers: { "CF-Connecting-IP": "198.51.100.52" } }), qEnv);
   const killRes = await (await worker.fetch(new Request("https://relay.example/api/admin/chat-kill", {
     method: "POST",
     headers: { Authorization: `Bearer ${TEST_OWNER_SECRET}`, "content-type": "application/json" },
@@ -278,6 +279,138 @@ async function connectWs(env, door, ticket, ip) {
   const radInst = rEnv.PUBLIC_ROOMS._inst("radio_chill_0001");
   const radKeys = (await radInst.state.storage.list()).size;
   check(radKeys === 0, `R5-FU3: empty radio station hits 10-min hard cap despite periodic joins (storage keys=${radKeys})`);
+
+  // R5-FU4: Owner approve lifts permanent owner removal (delist -> approve -> room visible again)
+  {
+    const { env: oEnv } = await makeFullEnv();
+    const cr = await createRoom(oEnv, { title: "Lift Delist", tag: "chill", name: "Host" }, "198.51.100.60");
+    const h = await connectWs(oEnv, cr.data.door, cr.data.ticket, "198.51.100.60");
+    await worker.fetch(new Request("https://relay.example/api/admin/room-review", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TEST_OWNER_SECRET}`, "content-type": "application/json" },
+      body: JSON.stringify({ door: cr.data.door, action: "delist" }),
+    }), oEnv);
+    const l1 = await (await worker.fetch(new Request("https://relay.example/api/rooms?sort=momentum", { headers: { "CF-Connecting-IP": "198.51.100.61" } }), oEnv)).json();
+    await worker.fetch(new Request("https://relay.example/api/admin/room-review", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TEST_OWNER_SECRET}`, "content-type": "application/json" },
+      body: JSON.stringify({ door: cr.data.door, action: "approve" }),
+    }), oEnv);
+    addNow(40_000);
+    await h.inst.room.heartbeatDirectory(fakeNow, true);
+    const l2 = await (await worker.fetch(new Request("https://relay.example/api/rooms?sort=fresh", { headers: { "CF-Connecting-IP": "198.51.100.62" } }), oEnv)).json();
+    check(!l1.rooms.some((r) => r.door === cr.data.door) && l2.rooms.some((r) => r.door === cr.data.door), "R5-FU4: owner approve lifts permanent removal and restores room to lobby");
+  }
+
+  // R5-FU5: Heartbeat failure counting escalates backoff (60s -> 120s)
+  {
+    const { env: hbEnv } = await makeFullEnv();
+    const cr = await createRoom(hbEnv, { title: "HB Count", tag: "chill", name: "Host" }, "198.51.100.63");
+    const h = await connectWs(hbEnv, cr.data.door, cr.data.ticket, "198.51.100.63");
+    h.inst.room.env = { ...h.inst.room.env, DIRECTORY_SECRET: "short" };
+    await h.inst.room.heartbeatDirectory(fakeNow + 40_000, true);
+    const first = h.inst.room._nextHeartbeatIntervalMs();
+    await h.inst.room.heartbeatDirectory(fakeNow + 110_000, true);
+    const second = h.inst.room._nextHeartbeatIntervalMs();
+    check(first === 60_000 && second === 120_000, `R5-FU5: heartbeat failure counting escalates backoff (${first}ms -> ${second}ms)`);
+  }
+
+  // R5-FU6: Leaving during a failed receipt does NOT re-insert the leaver into the queue!
+  {
+    const { env: lvEnv } = await makeFullEnv();
+    const p1 = await (await worker.fetch(new Request("https://relay.example/api/match/rock/enqueue", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.70" },
+      body: JSON.stringify({ name: "Leaver" }),
+    }), lvEnv)).json();
+    const dirObj = lvEnv.DIRECTORY.get(lvEnv.DIRECTORY.idFromName("global"));
+    const origFetch = dirObj.fetch.bind(dirObj);
+    let release;
+    const gate = new Promise((r) => { release = r; });
+    let hit = false;
+    let reached;
+    const reachedP = new Promise((r) => { reached = r; });
+    lvEnv.DIRECTORY.get = () => ({
+      fetch: async (req) => {
+        if (!hit && new URL(req.url).pathname === "/internal/match-receipt") {
+          hit = true;
+          reached();
+          await gate;
+          return new Response("boom", { status: 500 });
+        }
+        return origFetch(req);
+      },
+    });
+    const p2P = worker.fetch(new Request("https://relay.example/api/match/rock/enqueue", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.71" },
+      body: JSON.stringify({ name: "Other" }),
+    }), lvEnv);
+    await reachedP;
+    await worker.fetch(new Request("https://relay.example/api/match/rock/leave", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.70" },
+      body: JSON.stringify({ queue_token: p1.queue_token }),
+    }), lvEnv);
+    release();
+    await p2P;
+    const st = await (await worker.fetch(new Request("https://relay.example/api/match/rock/status", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.70" },
+      body: JSON.stringify({ queue_token: p1.queue_token }),
+    }), lvEnv)).json();
+    check(st.status === "not_queued", `R5-FU6: leaving during failed receipt does not re-insert leaver (status=${st.status})`);
+  }
+
+  // R5-FU7: Empty-room 10-min hard cap survives PublicRoom DO eviction/restart!
+  {
+    const { env: evEnv, advanceRoom: advEv } = await makeFullEnv();
+    const cr = await createRoom(evEnv, { title: "Evict Cap", tag: "chill", name: "Host" }, "198.51.100.80");
+    for (let i = 0; i < 15; i++) {
+      await joinRoom(evEnv, cr.data.door, { name: `E${i}` }, `198.51.220.${i + 1}`);
+      await advEv(cr.data.door, 25_000, addNow);
+    }
+    evEnv.PUBLIC_ROOMS._evict(cr.data.door);
+    for (let i = 15; i < 30; i++) {
+      await joinRoom(evEnv, cr.data.door, { name: `E${i}` }, `198.51.220.${i + 1}`);
+      await advEv(cr.data.door, 25_000, addNow);
+    }
+    const keys = (await evEnv.PUBLIC_ROOMS._inst(cr.data.door).state.storage.list()).size;
+    check(keys === 0, `R5-FU7: empty-room 10-min hard cap survives DO eviction (storage keys=${keys})`);
+  }
+
+  // R5-FU8: Every single required limiter missing returns 503 on /api/rooms; ROOMS_CREATE does NOT burn OPENS!
+  {
+    const { REQUIRED_V060_LIMITERS, signInternalAuth } = await import("./src/auth_utils.js");
+    const { env: baseEnv } = await makeFullEnv();
+    let all503 = true;
+    for (const name of REQUIRED_V060_LIMITERS) {
+      const e = { ...baseEnv };
+      delete e[name];
+      const r = await worker.fetch(new Request("https://relay.example/api/rooms", { headers: { "CF-Connecting-IP": "198.51.100.85" } }), e);
+      if (r.status !== 503) all503 = false;
+    }
+    check(all503, `R5-FU8a: deleting each of ${REQUIRED_V060_LIMITERS.length} required limiters returns 503`);
+
+    // Public room creation uses ROOMS_CREATE, never touching OPENS!
+    let opensCalled = 0;
+    const { env: crEnv } = await makeFullEnv({
+      OPENS: { async limit() { opensCalled++; return { success: false }; } },
+    });
+    const crRes = await createRoom(crEnv, { title: "Separate Limiter", tag: "chill", name: "Host" }, "198.51.100.86");
+    check(crRes.status === 201 && opensCalled === 0, `R5-FU8b: /api/rooms/create uses ROOMS_CREATE and never touches OPENS (status=${crRes.status}, opensCalled=${opensCalled})`);
+
+    // Receipt naming an already-erased salt returns 409 salt_expired!
+    const dir = baseEnv.DIRECTORY.get(baseEnv.DIRECTORY.idFromName("global"));
+    const raw = JSON.stringify({ my_hash: "aa", peer_hash: "bb", peer_match_id: "peer12345678", salt_id: 99999 });
+    const sig = await signInternalAuth(baseEnv.DIRECTORY_SECRET, "match-block", "receipt", raw, fakeNow);
+    const badSaltRes = await dir.fetch(new Request("https://directory/internal/match-receipt", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
+      body: raw,
+    }));
+    check(badSaltRes.status === 409, `R5-FU8c: /internal/match-receipt refuses erased salt_id with 409 (got ${badSaltRes.status})`);
+  }
 }
 
 console.log(`\nRound 5 attacks: ${passed} passed, ${failed} failed`);

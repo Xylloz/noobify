@@ -390,13 +390,23 @@ async function connectWs(env, door, ticket, ip) {
   // B9-8: Expired salt referenced by a live block schedules next alarm at block expiry (> 1h ahead), NOT now+1000!
   {
     const { env: sEnv, advanceDir: advS } = await makeFullEnv();
-    // Seed salt at t=0
+    // Match & block at t=0 so salt 1 stays alive until its 24h expiry (not idle-pruned at 2m)
     await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
       method: "POST",
       headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.190.1" },
       body: JSON.stringify({ name: "S1" }),
     }), sEnv);
-    // Advance 20h, match & block -> block expires at t+44h, salt expires at t+24h
+    const sm0 = await (await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.190.2" },
+      body: JSON.stringify({ name: "S0" }),
+    }), sEnv)).json();
+    await worker.fetch(new Request("https://relay.example/api/match/chill/block", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.190.2" },
+      body: JSON.stringify({ queue_token: sm0.queue_token, peer_match_id: sm0.peer_match_id, match_receipt: sm0.match_receipt }),
+    }), sEnv);
+    // Advance 20h, match & block on salt 1 -> block expires at t+44h, salt 1 expires at t+24h
     addNow(20 * 3600_000);
     await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
       method: "POST",
