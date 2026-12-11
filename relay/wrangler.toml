@@ -115,3 +115,30 @@ new_sqlite_classes = ["StatsCounter"]
 [[r2_buckets]]
 binding = "RELEASES"
 bucket_name = "noobify-releases"
+
+# v0.6.0 Public Rooms, Directory, Matchmaker, and House Radio (OFF BY DEFAULT).
+# To enable:
+#   1. Uncomment the [vars] flags below (keep PUBLIC_CHAT_ENABLED = "0" until ready;
+#      flipping it to "0" stops chat in already-open rooms on next message).
+#   2. Uncomment the Durable Object bindings and the v3 SQLite migration below.
+#   3. Replace placeholder tracks in src/house_radio_manifest.js with owner-approved tracks.
+#
+# [vars]
+# PUBLIC_ROOMS_ENABLED = "1"
+# PUBLIC_CHAT_ENABLED = "0"
+#
+# [[durable_objects.bindings]]
+# name = "PUBLIC_ROOMS"
+# class_name = "PublicRoom"
+#
+# [[durable_objects.bindings]]
+# name = "DIRECTORY"
+# class_name = "Directory"
+#
+# [[durable_objects.bindings]]
+# name = "MATCHMAKER"
+# class_name = "Matchmaker"
+#
+# [[migrations]]
+# tag = "v3"
+# new_sqlite_classes = ["PublicRoom", "Directory", "Matchmaker"]

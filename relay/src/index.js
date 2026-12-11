@@ -72,6 +72,8 @@ import { releasesPage } from "./releases.js";
 import { feedback } from "./feedback.js";
 import { manifestFile, tally, statsRoute, isPreviewBot, hasNoStats } from "./stats.js";
 export { StatsCounter, isPreviewBot } from "./stats.js";
+import { routePublicRoom } from "./public_room.js";
+export { PublicRoom } from "./public_room.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -296,6 +298,10 @@ export default {
     }
     if (url.pathname.startsWith("/discord/")) {
       return await discord(request, env, url);
+    }
+    if (env && env.PUBLIC_ROOMS_ENABLED === "1") {
+      const pub = await routePublicRoom(request, env, url);
+      if (pub) return pub;
     }
     const match = url.pathname.match(/^\/room\/([^/]+)$/);
     if (!match) {
