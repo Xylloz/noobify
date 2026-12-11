@@ -1023,9 +1023,11 @@ class LocalDurableObjectNamespace {
   }
 }
 
-// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API (A3):
-// - Never evicts an active (unexpired) entry, so attackers cannot flood away their own block.
-// - At maxKeys, sweeps expired entries; if still full, fails closed (refuses newcomers).
+// Bounded-memory fixed-window rate limiter matching Cloudflare Workers ratelimits API (R2-1):
+// - Never evicts an active blocked entry (count >= limit), so attackers cannot flood away blocks.
+// - At maxKeys, sweeps all expired entries first, then evicts the oldest NOT-blocked entry
+//   (count < limit) so count=1 flood tokens push each other out instead of locking out newcomers.
+// - Only fails closed if every entry in the map is actively blocked.
 export class BoundedRateLimiter {
   constructor({ name, limit, period, maxKeys = 50_000, nowFn = () => Date.now() }) {
     this.name = name;
@@ -1034,6 +1036,15 @@ export class BoundedRateLimiter {
     this.maxKeys = maxKeys;
     this._now = nowFn;
     this._buckets = new Map(); // key -> { count, resetAt }
+  }
+
+  // Read-only pre-check for server.mjs (never mutates or double-charges honest callers).
+  isBlocked({ key }) {
+    if (typeof key !== "string" || key.length === 0) return true;
+    const rec = this._buckets.get(key);
+    if (!rec) return false;
+    if (this._now() >= rec.resetAt) return false;
+    return rec.count >= this.limitCount;
   }
 
   async limit({ key }) {
@@ -1050,16 +1061,27 @@ export class BoundedRateLimiter {
       return { success: true };
     }
     if (rec) {
-      // Existing entry expired: reuse slot cleanly.
+      // Existing entry expired: refresh slot in place.
       rec.count = 1;
       rec.resetAt = now + this.periodMs;
       return { success: true };
     }
     if (this._buckets.size >= this.maxKeys) {
-      this.sweepExpired(now, 256);
+      this.sweepExpired(now);
       if (this._buckets.size >= this.maxKeys) {
-        // A3: full limiter refuses newcomers and never evicts active limits.
-        return { success: false };
+        // Evict the oldest entry that is NOT blocked (count < limit).
+        let evicted = false;
+        for (const [k, v] of this._buckets) {
+          if (v.count < this.limitCount) {
+            this._buckets.delete(k);
+            evicted = true;
+            break;
+          }
+        }
+        if (!evicted) {
+          // Every slot is actively blocked: refuse newcomer without evicting any block.
+          return { success: false };
+        }
       }
     }
     this._buckets.set(key, { count: 1, resetAt: now + this.periodMs });

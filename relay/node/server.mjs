@@ -8,7 +8,7 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { constantTimeEqual, MIN_SECRET_LEN } from "../src/auth_utils.js";
+import { constantTimeEqual, MIN_SECRET_LEN, normalizeIp, normalizeIpForReport } from "../src/auth_utils.js";
 import {
   createNodeRuntime,
   DEFAULT_MAX_BUFFERED_BYTES,
@@ -327,6 +327,32 @@ export async function createRelayServer(options = {}) {
     return { ok: true };
   }
 
+  // R2-1: read-only address & /48 pre-check before dispatching to worker so made-up tokens
+  // cannot consume limiter slots for free; never charges honest callers twice.
+  function isPreBlockedByIp(pathname, clientIp) {
+    let binding = null;
+    if (pathname === "/api/rooms" || pathname === "/api/rooms/") binding = "ROOMS_LIST";
+    else if (pathname === "/api/rooms/create") binding = "ROOMS_CREATE";
+    else if (pathname.startsWith("/api/rooms/")) binding = "ROOMS_JOIN";
+    else if (pathname.startsWith("/api/match/")) {
+      if (pathname.endsWith("/block")) binding = "MATCH_BLOCK_IP";
+      else if (pathname.endsWith("/status") || pathname.endsWith("/leave")) binding = "MATCH_STATUS_IP";
+      else binding = "MATCH_ENQUEUE";
+    } else if (pathname === "/api/radio" || pathname === "/api/radio/" || pathname.startsWith("/api/radio/")) {
+      binding = "RADIO_JOIN";
+    } else if (pathname === "/api/admin/chat-kill" || pathname === "/api/admin/room-review") {
+      binding = "OWNER_ADMIN";
+    }
+    if (!binding) return false;
+    const lim = runtime.env[binding];
+    if (!lim || typeof lim.isBlocked !== "function") return false;
+    const ipKey = normalizeIp(clientIp);
+    if (lim.isBlocked({ key: ipKey })) return true;
+    const p48Key = normalizeIpForReport(clientIp);
+    if (p48Key !== ipKey && lim.isBlocked({ key: `p48:${p48Key}` })) return true;
+    return false;
+  }
+
   function buildWorkerRequest(req, clientIp, bodyBuffer) {
     const reqHost = req.headers.host || `${host}:${port}`;
     const url = `http://${reqHost}${req.url || "/"}`;
@@ -495,6 +521,12 @@ export async function createRelayServer(options = {}) {
         return;
       }
 
+      // R2-1: reject already-blocked IP / /48 before worker dispatch (0 double-charge).
+      if (isPreBlockedByIp(pathname, ipRes.ip)) {
+        writeJsonResponse(res, 429, { error: "rate_limited" });
+        return;
+      }
+
       const method = req.method || "GET";
       let bodyBuf = null;
       if (method !== "GET" && method !== "HEAD") {
@@ -580,6 +612,12 @@ export async function createRelayServer(options = {}) {
       const ipRes = resolveClientIp(req);
       if (!ipRes.ok) {
         writeRawUpgradeError(socket, ipRes.status, "Service Unavailable", { error: ipRes.error });
+        return;
+      }
+
+      // R2-1: reject already-blocked IP / /48 before worker dispatch.
+      if (isPreBlockedByIp(parsedUrl.pathname, ipRes.ip)) {
+        writeRawUpgradeError(socket, 429, "Too Many Requests", { error: "rate_limited" });
         return;
       }
 
