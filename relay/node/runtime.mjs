@@ -959,9 +959,10 @@ class DurableObjectHost {
     this.gate = new ObjectGate(bypassGate, maxObjectQueue);
     this.maxSocketQueue = maxSocketQueue;
     this.maxIpQueue = maxIpQueue;
-    this._socketPending = new Map(); // RelayWebSocket -> queued message count
-    this._ipPending = new Map(); // normalized client IP/64 -> total queued message count across sockets
+    this._socketPending = new Map(); // open RelayWebSocket -> queued message count
+    this._ipPending = new Map(); // normalized client IP/64 -> total open queued message count across sockets
     this._ipSockets = new Map(); // normalized client IP/64 -> Set<RelayWebSocket>
+    this._liveQueued = 0; // total queued messages across non-closed sockets
     this.sockets = new Set(); // RelayWebSocket
     this.lastActivityAt = Date.now();
     this.storage = storage;
@@ -1054,7 +1055,32 @@ class DurableObjectHost {
     });
   }
 
+  _subtractSocketPending(ws) {
+    const prev = this._socketPending.get(ws) || 0;
+    if (prev <= 0) return 0;
+    this._socketPending.delete(ws);
+    this._liveQueued = Math.max(0, this._liveQueued - prev);
+    const ipKey = ws._clientIpKey || null;
+    if (ipKey) {
+      const ipLeft = (this._ipPending.get(ipKey) || 0) - prev;
+      if (ipLeft <= 0) this._ipPending.delete(ipKey);
+      else this._ipPending.set(ipKey, ipLeft);
+    }
+    return prev;
+  }
+
   _evictSocket(targetWs, reason) {
+    // Release pending counts immediately so an already-closed socket can never
+    // inflate room/IP counts or keep winning "worst flooder" to shield another flooder.
+    this._subtractSocketPending(targetWs);
+    const ipKey = targetWs._clientIpKey || null;
+    if (ipKey) {
+      const set = this._ipSockets.get(ipKey);
+      if (set) {
+        set.delete(targetWs);
+        if (set.size === 0) this._ipSockets.delete(ipKey);
+      }
+    }
     try {
       targetWs.close(1008, reason);
     } catch {}
@@ -1063,75 +1089,89 @@ class DurableObjectHost {
     } catch {}
   }
 
-  // B4: on per-room queue overflow, evict the highest-pending flooding address (or socket),
-  // NEVER closing low-pending honest listeners! Returns true if `incomingWs` itself was evicted.
+  // B4: on per-room queue overflow, rank strictly by per-socket pending among OPEN sockets
+  // (never by address total, never closing sockets with 0 pending). Returns true if incomingWs was evicted.
   _evictTopFlooder(incomingWs, reason) {
-    let worstIp = null;
-    let worstIpCount = 0;
-    for (const [ip, cnt] of this._ipPending) {
-      if (cnt > worstIpCount) {
-        worstIpCount = cnt;
-        worstIp = ip;
-      }
-    }
+    const HIGH_SOCKET_PENDING = 8;
+    const incomingPending = this._socketPending.get(incomingWs) || 0;
     let evictedIncoming = false;
-    if (worstIp && worstIpCount > 8) {
-      const socks = this._ipSockets.get(worstIp);
-      if (socks && socks.size > 0) {
-        for (const s of [...socks]) {
-          if (s === incomingWs) evictedIncoming = true;
-          this._evictSocket(s, reason);
+    let evictedAny = false;
+    while (this._liveQueued >= this.gate.maxQueue) {
+      let worstWs = null;
+      let worstWsCount = 0;
+      for (const [s, cnt] of this._socketPending) {
+        if (s.readyState !== 3 && cnt > worstWsCount) {
+          worstWsCount = cnt;
+          worstWs = s;
         }
-        return evictedIncoming;
       }
-    }
-    let worstWs = null;
-    let worstWsCount = 0;
-    for (const [s, cnt] of this._socketPending) {
-      if (s.readyState !== 3 && cnt > worstWsCount) {
-        worstWsCount = cnt;
-        worstWs = s;
+      // Never evict a socket with 0 pending; evict if clearly flooding (> HIGH_SOCKET_PENDING)
+      // or strictly higher than both 2 and the incoming honest socket's pending count.
+      if (!worstWs || worstWsCount <= 0) break;
+      if (worstWsCount <= HIGH_SOCKET_PENDING && !(worstWsCount > 2 && worstWsCount > incomingPending)) {
+        break;
       }
-    }
-    if (worstWs && worstWsCount > 2) {
       if (worstWs === incomingWs) evictedIncoming = true;
       this._evictSocket(worstWs, reason);
-      return evictedIncoming;
+      evictedAny = true;
     }
-    return false;
+    return evictedIncoming || (!evictedAny && false);
   }
 
   async dispatchWebSocketMessage(ws, message) {
     if (ws.readyState === 3) return { dropped: true, reason: "closed" };
+    const HIGH_SOCKET_PENDING = 8;
     const ipKey = ws._clientIpKey || null;
     const pending = this._socketPending.get(ws) || 0;
-    const ipPending = ipKey ? (this._ipPending.get(ipKey) || 0) : 0;
+    let ipPending = ipKey ? (this._ipPending.get(ipKey) || 0) : 0;
 
     if (pending >= this.maxSocketQueue) {
       this._evictSocket(ws, "frame_flood");
       return { dropped: true, reason: "frame_flood" };
     }
     if (ipKey && ipPending >= this.maxIpQueue) {
+      // B4: act ONLY on open sockets on this address with a high pending count of their own;
+      // never close low/zero-pending bystanders sharing the same NAT address.
       const socks = this._ipSockets.get(ipKey);
-      if (socks) {
-        for (const s of [...socks]) this._evictSocket(s, "frame_flood");
-      } else {
-        this._evictSocket(ws, "frame_flood");
+      if (socks && socks.size > 0) {
+        const high = [];
+        for (const s of socks) {
+          if (s.readyState === 3) continue;
+          const cnt = this._socketPending.get(s) || 0;
+          if (cnt > HIGH_SOCKET_PENDING) high.push([s, cnt]);
+        }
+        high.sort((a, b) => b[1] - a[1]);
+        for (const [s] of high) {
+          if ((this._ipPending.get(ipKey) || 0) < this.maxIpQueue) break;
+          this._evictSocket(s, "frame_flood");
+        }
       }
-      return { dropped: true, reason: "frame_flood" };
+      if (ws.readyState === 3) {
+        return { dropped: true, reason: "frame_flood" };
+      }
+      ipPending = this._ipPending.get(ipKey) || 0;
+      if (ipPending >= this.maxIpQueue) {
+        // Total queued work for this address stays strictly bounded <= maxIpQueue by dropping
+        // the excess frame without disconnecting honest low-pending users sharing the address.
+        return { dropped: true, reason: "ip_queue_full" };
+      }
     }
-    if (!this.gate.bypass && this.gate.locked && this.gate.queue.length >= this.gate.maxQueue) {
+    if (!this.gate.bypass && this.gate.locked && this._liveQueued >= this.gate.maxQueue) {
       const wasSelf = this._evictTopFlooder(ws, "queue_overflow");
       if (wasSelf || ws.readyState === 3) {
         return { dropped: true, reason: "queue_overflow" };
       }
-      // Honest low-pending listener: never disconnect it; allow its frame onto the gate
-      // while the evicted flooder's queued callbacks drain immediately as no-ops.
+      if (this._liveQueued >= this.gate.maxQueue) {
+        // Room queue remains full with no single high-pending flooder: drop frame without closing honest ws.
+        return { dropped: true, reason: "queue_overflow" };
+      }
     }
 
-    this._socketPending.set(ws, pending + 1);
+    const curPending = this._socketPending.get(ws) || 0;
+    this._socketPending.set(ws, curPending + 1);
+    this._liveQueued++;
     if (ipKey) {
-      this._ipPending.set(ipKey, ipPending + 1);
+      this._ipPending.set(ipKey, (this._ipPending.get(ipKey) || 0) + 1);
       let set = this._ipSockets.get(ipKey);
       if (!set) {
         set = new Set();
@@ -1154,19 +1194,23 @@ class DurableObjectHost {
       );
       return { dropped: false };
     } finally {
-      const left = (this._socketPending.get(ws) || 1) - 1;
-      if (left <= 0) this._socketPending.delete(ws);
-      else this._socketPending.set(ws, left);
-      if (ipKey) {
-        const ipLeft = (this._ipPending.get(ipKey) || 1) - 1;
-        if (ipLeft <= 0) this._ipPending.delete(ipKey);
-        else this._ipPending.set(ipKey, ipLeft);
+      const prev = this._socketPending.get(ws);
+      if (prev !== undefined) {
+        const left = prev - 1;
+        if (left <= 0) this._socketPending.delete(ws);
+        else this._socketPending.set(ws, left);
+        this._liveQueued = Math.max(0, this._liveQueued - 1);
+        if (ipKey) {
+          const ipLeft = (this._ipPending.get(ipKey) || 1) - 1;
+          if (ipLeft <= 0) this._ipPending.delete(ipKey);
+          else this._ipPending.set(ipKey, ipLeft);
+        }
       }
     }
   }
 
   _forgetSocketTracking(ws) {
-    this._socketPending.delete(ws);
+    this._subtractSocketPending(ws);
     const ipKey = ws._clientIpKey || null;
     if (ipKey) {
       const set = this._ipSockets.get(ipKey);

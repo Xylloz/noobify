@@ -899,7 +899,12 @@ export class Directory {
     this.ensureSchema();
     this.pruneStale(now);
     const live = this.getLiveBlockSalts(now);
-    if (this._nextAlarmAt === null || this._nextAlarmAt <= now) {
+    const saltIdleAt = live.active ? now + SALT_IDLE_GRACE_MS : null;
+    if (
+      this._nextAlarmAt === null ||
+      this._nextAlarmAt <= now ||
+      (saltIdleAt !== null && saltIdleAt + 1 < this._nextAlarmAt)
+    ) {
       await this.scheduleAlarm(now);
     }
     return live;

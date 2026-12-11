@@ -273,6 +273,63 @@ const MUTATIONS = [
     find: "if (erasureStats[cKey] >= 2 && (lastBusyLogAt === 0 || now - lastBusyLogAt >= 60_000)) {",
     replace: "if (erasureStats[cKey] >= 2) {",
   },
+  // === Round 2 B4 + direct* DO checks + idle salt alarm mutations ===
+  {
+    name: "B4 subtract closed socket pending immediately on eviction (no closed-address shielding)",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    find: "  _subtractSocketPending(ws) {\n    const prev = this._socketPending.get(ws) || 0;\n    if (prev <= 0) return 0;",
+    replace: "  _subtractSocketPending(ws) {\n    return 0;\n    const prev = this._socketPending.get(ws) || 0;",
+  },
+  {
+    name: "B4 per-IP cap only evicts high-pending sockets (spares 0-pending NAT bystanders)",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    find: "          if (cnt > HIGH_SOCKET_PENDING) high.push([s, cnt]);",
+    replace: "          high.push([s, cnt]);",
+  },
+  {
+    name: "B4 room overflow ranks open sockets by per-socket pending",
+    file: "runtime.mjs",
+    suite: "test-round2-b4.mjs",
+    find: "        if (s.readyState !== 3 && cnt > worstWsCount) {",
+    replace: "        if (false && s.readyState !== 3 && cnt > worstWsCount) {",
+  },
+  {
+    name: "R2-1 directGetLiveSalts pulls alarm forward to 2-min salt idle_at",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: "      (saltIdleAt !== null && saltIdleAt + 1 < this._nextAlarmAt)",
+    replace: "      false",
+  },
+  {
+    name: "R2-2 directEnqueue enforces Origin allowlist",
+    file: "../src/matchmaker.js",
+    suite: "test-speed-paths.mjs",
+    find: "  async directEnqueue(request, parsed) {\n    const now = Date.now();\n    this.pruneMemory(now);\n    if (!isAllowedOrigin(request, this.env)) {",
+    replace: "  async directEnqueue(request, parsed) {\n    const now = Date.now();\n    this.pruneMemory(now);\n    if (false) {",
+  },
+  {
+    name: "R2-2 directInitDuetPair enforces filterName blocked_name check",
+    file: "../src/public_room.js",
+    suite: "test-speed-paths.mjs",
+    find: '    if (!checkA.ok || !checkB.ok) {\n      return { ok: false, status: 400, error: "blocked_name" };',
+    replace: '    if (false) {\n      return { ok: false, status: 400, error: "blocked_name" };',
+  },
+  {
+    name: "R2-2 directStoreMatchReceipts enforces 409 salt_expired",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '        if (!saltRow) {\n          return { ok: false, status: 409, error: "salt_expired" };',
+    replace: '        if (false) {\n          return { ok: false, status: 409, error: "salt_expired" };',
+  },
+  {
+    name: "R2-2 directCheckBlockedPairs enforces 140-char pair_key size cap",
+    file: "../src/directory.js",
+    suite: "test-speed-paths.mjs",
+    find: '      ? pairKeys.filter((k) => typeof k === "string" && k.length > 0 && k.length <= 140)',
+    replace: '      ? pairKeys.filter((k) => typeof k === "string" && k.length > 0)',
+  },
 ];
 
 let killed = 0;
@@ -282,12 +339,26 @@ for (const mut of MUTATIONS) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "noobify-mut-"));
   const tmpNode = path.join(tmpRoot, "node");
   fs.mkdirSync(tmpNode, { recursive: true });
-  fs.symlinkSync(path.join(relayDir, "src"), path.join(tmpRoot, "src"));
+  if (mut.file.startsWith("../src/")) {
+    const tmpSrc = path.join(tmpRoot, "src");
+    fs.cpSync(path.join(relayDir, "src"), tmpSrc, { recursive: true });
+    const relSrc = mut.file.slice("../src/".length);
+    const srcTarget = path.join(tmpSrc, relSrc);
+    let content = fs.readFileSync(srcTarget, "utf8");
+    if (!content.includes(mut.find)) {
+      console.error(`ERROR: mutation target not found in ${mut.file}: ${mut.name}`);
+      process.exit(2);
+    }
+    content = content.replace(mut.find, mut.replace);
+    fs.writeFileSync(srcTarget, content, "utf8");
+  } else {
+    fs.symlinkSync(path.join(relayDir, "src"), path.join(tmpRoot, "src"));
+  }
   fs.symlinkSync(path.join(relayDir, "wrangler.toml"), path.join(tmpRoot, "wrangler.toml"));
   fs.symlinkSync(path.join(__dirname, "node_modules"), path.join(tmpNode, "node_modules"));
   fs.symlinkSync(path.join(__dirname, "deploy"), path.join(tmpNode, "deploy"));
 
-  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "test-audit-r3.mjs", "package.json"]) {
+  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "test-audit-r3.mjs", "test-round2-b4.mjs", "test-speed-paths.mjs", "package.json"]) {
     let content = fs.readFileSync(path.join(__dirname, f), "utf8");
     if (f === mut.file) {
       if (!content.includes(mut.find)) {

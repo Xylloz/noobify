@@ -32,6 +32,13 @@ export function parsePositiveInt(raw, fallback) {
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : fallback;
 }
+
+export function parseNonNegativeInt(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === "string" && raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
 export const DEFAULT_MAX_RSS_MB = 2500;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024;
 export const DEFAULT_MAX_HTTP_BODY_BYTES = 64 * 1024;
@@ -176,7 +183,7 @@ function readNodeRequestBody(req, maxBytes) {
 export async function createRelayServer(options = {}) {
   const env = options.env || process.env;
   const host = options.host ?? env.HOST ?? DEFAULT_HOST;
-  const port = options.port !== undefined ? Number(options.port) : Number(env.PORT ?? DEFAULT_PORT);
+  const port = parseNonNegativeInt(options.port ?? env.PORT, DEFAULT_PORT);
   const trustCfProxy = (options.trustCfProxy ?? env.TRUST_CF_PROXY) === "1" || options.trustCfProxy === true;
   const allowLoopbackDirect = (options.allowLoopbackDirect ?? env.ALLOW_LOOPBACK_DIRECT) === "1" || options.allowLoopbackDirect === true;
 
@@ -192,14 +199,14 @@ export async function createRelayServer(options = {}) {
   const maxSocketQueue = parsePositiveInt(options.maxSocketQueue ?? env.MAX_SOCKET_QUEUE, DEFAULT_MAX_SOCKET_QUEUE);
   const maxIpQueue = parsePositiveInt(options.maxIpQueue ?? env.MAX_IP_QUEUE, DEFAULT_MAX_IP_QUEUE);
   const maxRssMb = parsePositiveInt(options.maxRssMb ?? env.MAX_RSS_MB, DEFAULT_MAX_RSS_MB);
-  const maxFrameBytes = Number(options.maxFrameBytes ?? env.MAX_FRAME_BYTES ?? DEFAULT_MAX_FRAME_BYTES);
-  const maxBufferedBytes = Number(options.maxBufferedBytes ?? env.MAX_BUFFERED_BYTES ?? DEFAULT_MAX_BUFFERED_BYTES);
-  const maxGlobalBufferedBytes = Number(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES ?? DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);
-  const listenBacklog = Number(options.listenBacklog ?? env.LISTEN_BACKLOG ?? DEFAULT_LISTEN_BACKLOG);
-  const drainMs = Number(options.drainMs ?? env.DRAIN_MS ?? DEFAULT_DRAIN_MS);
-  const hardShutdownMs = Number(options.hardShutdownMs ?? env.HARD_SHUTDOWN_MS ?? DEFAULT_HARD_SHUTDOWN_MS);
-  const wsPingIntervalMs = Number(options.wsPingIntervalMs ?? env.WS_PING_INTERVAL_MS ?? DEFAULT_WS_PING_INTERVAL_MS);
-  const reconnectJitterMs = Number(options.reconnectJitterMs ?? DEFAULT_RECONNECT_JITTER_MS);
+  const maxFrameBytes = parsePositiveInt(options.maxFrameBytes ?? env.MAX_FRAME_BYTES, DEFAULT_MAX_FRAME_BYTES);
+  const maxBufferedBytes = parsePositiveInt(options.maxBufferedBytes ?? env.MAX_BUFFERED_BYTES, DEFAULT_MAX_BUFFERED_BYTES);
+  const maxGlobalBufferedBytes = parsePositiveInt(options.maxGlobalBufferedBytes ?? env.MAX_GLOBAL_BUFFERED_BYTES, DEFAULT_MAX_GLOBAL_BUFFERED_BYTES);
+  const listenBacklog = parsePositiveInt(options.listenBacklog ?? env.LISTEN_BACKLOG, DEFAULT_LISTEN_BACKLOG);
+  const drainMs = parseNonNegativeInt(options.drainMs ?? env.DRAIN_MS, DEFAULT_DRAIN_MS);
+  const hardShutdownMs = parsePositiveInt(options.hardShutdownMs ?? env.HARD_SHUTDOWN_MS, DEFAULT_HARD_SHUTDOWN_MS);
+  const wsPingIntervalMs = parseNonNegativeInt(options.wsPingIntervalMs ?? env.WS_PING_INTERVAL_MS, DEFAULT_WS_PING_INTERVAL_MS);
+  const reconnectJitterMs = parseNonNegativeInt(options.reconnectJitterMs, DEFAULT_RECONNECT_JITTER_MS);
 
   // A5: require explicit DATA_DIR instead of falling back to a predictable /tmp path.
   const dataDir = options.dataDir || env.DATA_DIR || "";

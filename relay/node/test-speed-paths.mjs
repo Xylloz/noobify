@@ -8,9 +8,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
-import { createRelayServer } from "./server.mjs";
-import { DIRECT_DO_CALL } from "./runtime.mjs";
-import { DIRECTORY_NAME } from "../src/directory.js";
+import { createRelayServer, parsePositiveInt, parseNonNegativeInt } from "./server.mjs";
+import { createNodeRuntime, DIRECT_DO_CALL } from "./runtime.mjs";
+import { DIRECTORY_NAME, SALT_IDLE_GRACE_MS, MATCH_RECEIPT_TTL_MS } from "../src/directory.js";
 import { normalizeIp } from "../src/auth_utils.js";
 
 let passed = 0;
@@ -331,6 +331,140 @@ await test("Pre-framed broadcast delivers valid small (<126B) and medium (>=126B
 
     host.ws.close();
     for (const l of listeners) l.ws.close();
+  } finally {
+    await ctx.close();
+  }
+});
+
+await test("Item 1: directGetLiveSalts pulls forward a 1-hour alarm to 2-min salt idle_at and erases unused salt", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "noobify-salt-alarm-"));
+  let fakeNow = 1_780_600_000_000;
+  const origNow = Date.now;
+  Date.now = () => fakeNow;
+  const rt = await createNodeRuntime({
+    dataDir: dir,
+    nowFn: () => fakeNow,
+    idleSweepMs: 0,
+    erasureTruncateMs: 0,
+    env: {
+      PUBLIC_ROOMS_ENABLED: "1",
+      DIRECTORY_SECRET: DIR_SECRET,
+      OWNER_SECRET: OWNER_SECRET,
+      ALLOWED_ORIGINS: ORIGIN,
+    },
+  });
+  try {
+    const dirStub = rt.env.DIRECTORY.get(rt.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+    const dirHost = rt.env.DIRECTORY._getOrCreateHost(DIRECTORY_NAME);
+    dirHost.instance.ensureSchema();
+    // Arm a far-future 1-hour alarm (e.g. room_hide or 24h block) before requesting salts.
+    const oneHourLater = fakeNow + 3600_000;
+    await dirHost.storage.setAlarm(oneHourLater);
+    dirHost.instance._nextAlarmAt = oneHourLater;
+
+    const live = await dirStub[DIRECT_DO_CALL]("directGetLiveSalts", fakeNow);
+    assert.ok(live.active && typeof live.active.salt_id === "number");
+    const armedAt = await dirHost.storage.getAlarm();
+    assert.ok(
+      armedAt !== null && armedAt <= fakeNow + SALT_IDLE_GRACE_MS + 1000,
+      `alarm must be pulled forward to <= 2m idle_at, got delta=${armedAt ? armedAt - fakeNow : null}ms`,
+    );
+
+    // Advance past 2-minute idle grace + fire alarm -> unused salt must be erased!
+    fakeNow += SALT_IDLE_GRACE_MS + 2000;
+    await rt.fireDueAlarms();
+    const remaining = rt.dirDb.prepare("SELECT COUNT(*) AS c FROM match_block_salts").get().c;
+    assert.equal(remaining, 0, "unused salt must be erased after 2-minute idle grace");
+  } finally {
+    Date.now = origNow;
+    rt.checkpointAndClose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("Item 2: direct* DO methods enforce origin, name, size, door, receipt, and 30m TTL checks", async () => {
+  const ctx = await startServer();
+  try {
+    // 1) directEnqueue refuses disallowed Origin with 403.
+    const badOrigin = await fetch(`${ctx.base}/api/match/chill/enqueue`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://evil.example", "cf-connecting-ip": "198.51.100.40" },
+      body: JSON.stringify({ name: "Alice" }),
+    });
+    assert.equal(badOrigin.status, 403);
+    assert.equal((await badOrigin.json()).error, "origin_not_allowed");
+
+    // 2) directInitDuetPair refuses blocked nameA / nameB with 400 blocked_name.
+    const roomStub = ctx.srv.runtime.env.PUBLIC_ROOMS.get(ctx.srv.runtime.env.PUBLIC_ROOMS.idFromName("duet_testdirect01"));
+    const badDuetA = await roomStub[DIRECT_DO_CALL]("directInitDuetPair", {
+      door: "duet_testdirect01",
+      nameA: "fuck",
+      nameB: "Bob",
+      now: Date.now(),
+    });
+    assert.equal(badDuetA.ok, false);
+    assert.equal(badDuetA.status, 400);
+    assert.equal(badDuetA.error, "blocked_name");
+
+    // 3) directRegisterActiveRoom refuses invalid door with 400 bad_door.
+    const dirStub = ctx.srv.runtime.env.DIRECTORY.get(ctx.srv.runtime.env.DIRECTORY.idFromName(DIRECTORY_NAME));
+    const badDoor = await dirStub[DIRECT_DO_CALL]("directRegisterActiveRoom", "../bad", true, Date.now());
+    assert.equal(badDoor.ok, false);
+    assert.equal(badDoor.status, 400);
+    assert.equal(badDoor.error, "bad_door");
+
+    // 4) directCheckBlockedPairs ignores >140-char pair keys (size cap).
+    const hugeKey = "x".repeat(141);
+    ctx.srv.runtime.dirDb.prepare("INSERT INTO match_blocks (pair_key, blocker_hash, salt_id, expires_at) VALUES (?, ?, ?, ?)").run(
+      hugeKey,
+      "h".repeat(64),
+      1,
+      Date.now() + 60_000,
+    );
+    const blocked = await dirStub[DIRECT_DO_CALL]("directCheckBlockedPairs", [hugeKey], Date.now());
+    assert.deepEqual(blocked, [], ">140-char pair key must be filtered out by size cap");
+
+    // 5) directStoreMatchReceipts refuses invalid fields (400) and caps receipt TTL at 30 minutes.
+    const badRec = await dirStub[DIRECT_DO_CALL]("directStoreMatchReceipts", [{ my_hash: 123 }], Date.now());
+    assert.equal(badRec.ok, false);
+    assert.equal(badRec.status, 400);
+    const live = await dirStub[DIRECT_DO_CALL]("directGetLiveSalts", Date.now());
+    const tNow = Date.now();
+    const okRec = await dirStub[DIRECT_DO_CALL]("directStoreMatchReceipts", [
+      { my_hash: "a".repeat(64), peer_hash: "b".repeat(64), peer_match_id: "pm1234567890", salt_id: live.active.salt_id },
+    ], tNow);
+    assert.equal(okRec.ok, true);
+    assert.ok(okRec.expires_at <= tNow + MATCH_RECEIPT_TTL_MS, "receipt TTL must be capped at 30 minutes");
+  } finally {
+    await ctx.close();
+  }
+});
+
+await test("Item 3: parsePositiveInt / parseNonNegativeInt protect server buffer and frame limits from NaN", async () => {
+  assert.equal(parsePositiveInt("not-a-number", 16384), 16384);
+  assert.equal(parsePositiveInt("", 16384), 16384);
+  assert.equal(parsePositiveInt("0", 16384), 16384);
+  assert.equal(parsePositiveInt("-5", 16384), 16384);
+  assert.equal(parseNonNegativeInt("0", 5000), 0);
+  assert.equal(parseNonNegativeInt("not-a-number", 5000), 5000);
+  assert.equal(parseNonNegativeInt("", 5000), 5000);
+  assert.equal(parseNonNegativeInt("-1", 5000), 5000);
+
+  // Boot server with NaN / empty / negative buffer & frame env vars -> must start cleanly with defaults intact.
+  const ctx = await startServer({
+    MAX_FRAME_BYTES: "nan",
+    MAX_BUFFERED_BYTES: "",
+    MAX_GLOBAL_BUFFERED_BYTES: "-10",
+    LISTEN_BACKLOG: "0",
+    HARD_SHUTDOWN_MS: "bad",
+    DRAIN_MS: "0",
+    WS_PING_INTERVAL_MS: "0",
+  });
+  try {
+    const r = await fetch(`${ctx.base}/api/rooms`, {
+      headers: { origin: ORIGIN, "cf-connecting-ip": "198.51.100.55" },
+    });
+    assert.equal(r.status, 200);
   } finally {
     await ctx.close();
   }
