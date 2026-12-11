@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createNodeRuntime, installWorkersGlobals, RelayWebSocket } from "./runtime.mjs";
+import { createNodeRuntime, getActiveDoEvent, installWorkersGlobals, RelayWebSocket } from "./runtime.mjs";
 
 export const TEST_DIR_SECRET = "test-directory-secret-key-0123456789abcdef";
 export const TEST_OWNER_SECRET = "test-owner-admin-secret-key-fedcba9876543210";
@@ -210,12 +210,38 @@ export async function makeFullEnv(overrides = {}) {
         return prev.instance;
       };
     } else if (kind === "mm") {
+      const wrappedMm = new WeakSet();
+      const ensureMintYield = (h) => {
+        const mm = h.instance;
+        if (wrappedMm.has(mm)) return mm;
+        wrappedMm.add(mm);
+        // Move test-injected mintDuetPair pauses (e.g. test-stage-b-abuse.mjs B12) onto
+        // the real cross-DO yield boundary without modifying the original test file.
+        let currentFn = mm.mintDuetPair.bind(mm);
+        Object.defineProperty(mm, "mintDuetPair", {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return currentFn;
+          },
+          set(customFn) {
+            currentFn = async (...args) => {
+              const ev = getActiveDoEvent();
+              if (ev && ev.host === h) {
+                return await h.gate.runWithoutLock(ev, () => customFn.apply(mm, args));
+              }
+              return await customFn.apply(mm, args);
+            };
+          },
+        });
+        return mm;
+      };
       proxy._shard = (id) => {
         const key = typeof id === "object" && id?.name ? id.name : String(id);
         const h = nsObj._hosts.get(key);
         if (!h) return undefined;
         return {
-          get mm() { return h.instance; },
+          get mm() { return ensureMintYield(h); },
           state: h.state,
           kv: {
             storage: h.storage,

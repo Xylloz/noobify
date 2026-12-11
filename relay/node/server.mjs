@@ -242,14 +242,44 @@ export async function createRelayServer(options = {}) {
   let drainPromise = null;
 
   const activeSockets = new Set(); // ws instances
+  const slowSockets = new Set(); // RelayWebSocket instances with bufferedAmount > 0 (O(1) when healthy)
   const globalBudget = {
     maxTotalBytes: maxGlobalBufferedBytes,
+    noteSocket(relayWs) {
+      const b = relayWs._transport?.getBufferedAmount() || 0;
+      if (b > 0 && relayWs.readyState === 1) slowSockets.add(relayWs);
+      else slowSockets.delete(relayWs);
+    },
     currentBytes() {
       let total = 0;
-      for (const ws of activeSockets) {
-        total += ws.bufferedAmount || 0;
+      for (const s of slowSockets) {
+        if (s.readyState !== 1) {
+          slowSockets.delete(s);
+          continue;
+        }
+        const b = s._transport?.getBufferedAmount() || 0;
+        if (b <= 0) slowSockets.delete(s);
+        else total += b;
       }
       return total;
+    },
+    evictLargest(excludeWs) {
+      let worst = null;
+      let worstBytes = 0;
+      for (const s of slowSockets) {
+        if (s === excludeWs || s.readyState !== 1) continue;
+        const b = s._transport?.getBufferedAmount() || 0;
+        if (b > worstBytes) {
+          worstBytes = b;
+          worst = s;
+        }
+      }
+      if (worst) {
+        slowSockets.delete(worst);
+        worst._closeAsSlowReader();
+        return worstBytes;
+      }
+      return 0;
     },
   };
   const refusals = {
@@ -354,8 +384,10 @@ export async function createRelayServer(options = {}) {
   }
 
   function buildWorkerRequest(req, clientIp, bodyBuffer) {
-    const reqHost = req.headers.host || `${host}:${port}`;
-    const url = `http://${reqHost}${req.url || "/"}`;
+    // B3: always parse req.url against a fixed dummy host so a crafted Host header
+    // can never inject path segments or query strings to bypass route filters.
+    const parsed = new URL(req.url || "/", "http://relay.local");
+    const url = parsed.toString();
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {
       if (v === undefined) continue;
@@ -414,7 +446,8 @@ export async function createRelayServer(options = {}) {
 
   server.on("request", async (req, res) => {
     try {
-      const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+      // B3: fixed dummy host prevents Host-header path injection.
+      const parsedUrl = new URL(req.url || "/", "http://relay.local");
       const pathname = parsedUrl.pathname;
       const peer = req.socket?.remoteAddress || "";
       const loopback = isLoopbackPeer(peer);
@@ -487,9 +520,9 @@ export async function createRelayServer(options = {}) {
         return;
       }
 
-      // A2: serve ONLY v0.6.0 public routes; private parties, lists, sync stay on Cloudflare.
+      // A2 + B5: serve ONLY v0.6.0 public routes; close connection on 404 so refused bodies are not drained.
       if (!isV060PublicRoute(pathname)) {
-        writeJsonResponse(res, 404, { error: "not_found" });
+        writeJsonResponse(res, 404, { error: "not_found" }, { connection: "close" });
         return;
       }
 
@@ -585,8 +618,8 @@ export async function createRelayServer(options = {}) {
       socketClosed = true;
     });
     try {
-      // A2: only v0.6.0 public routes are served here.
-      const parsedUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+      // A2 + B3: only v0.6.0 public routes are served here; parse with fixed dummy host.
+      const parsedUrl = new URL(req.url || "/", "http://relay.local");
       if (!isV060PublicRoute(parsedUrl.pathname)) {
         writeRawUpgradeError(socket, 404, "Not Found", { error: "not_found" });
         return;

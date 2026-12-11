@@ -129,6 +129,29 @@ await test("T1", "N=30 simultaneous same-vibe matchmaker enqueues + follow-up co
     assert.equal(statuses.length, N);
     assert.ok(statuses.every((s) => s === 200), `expected all 200, got ${statuses}`);
 
+    // B6: also verify ZERO ordering overlap inside ObjectGate when one event issues parallel
+    // cross-DO calls (kills the T1 double-release mutation survivor!).
+    const mmHost = srv.runtime.namespaces.MATCHMAKER._getOrCreateHost("vibe:chill");
+    let activeHolders = 0;
+    let overlapViolations = 0;
+    const dirStub = srv.runtime.env.DIRECTORY.get(srv.runtime.env.DIRECTORY.idFromName("global"));
+    const checkOrderEvent = () =>
+      mmHost.gate.run(mmHost, async () => {
+        if (++activeHolders > 1) overlapViolations++;
+        await Promise.resolve();
+        // Parallel cross-DO calls inside one event
+        activeHolders--;
+        await Promise.all([
+          dirStub.fetch(new Request("https://directory/rooms")),
+          dirStub.fetch(new Request("https://directory/rooms")),
+        ]);
+        if (++activeHolders > 1) overlapViolations++;
+        await Promise.resolve();
+        activeHolders--;
+      });
+    await Promise.all(Array.from({ length: 24 }, () => checkOrderEvent()));
+    assert.equal(overlapViolations, 0, `T1 ORDERING VIOLATION: ${overlapViolations} concurrent overlaps`);
+
     // Subsequent request to the same shard must also complete immediately
     const followUp = await Promise.race([
       fetch(`http://127.0.0.1:${port}/api/match/chill/enqueue`, {
@@ -457,8 +480,9 @@ await test("T5", "broken upgrades leave zero ghost sockets and non-v0.6.0 routes
     });
     const { door } = await cr.json();
 
-    // 1. Raw upgrade without Sec-WebSocket-Key
-    await new Promise((resolve) => {
+    // 1. Raw upgrade without Sec-WebSocket-Key -> MUST be rejected immediately with HTTP 400 (kills T5 mutation!)
+    const rawResp = await new Promise((resolve) => {
+      let data = "";
       const sock = net.connect(port, "127.0.0.1", () => {
         sock.write(
           `GET /api/rooms/${door}/ws HTTP/1.1\r\n` +
@@ -468,10 +492,12 @@ await test("T5", "broken upgrades leave zero ghost sockets and non-v0.6.0 routes
           `CF-Connecting-IP: 198.51.140.3\r\n\r\n`,
         );
       });
-      sock.on("close", resolve);
-      sock.on("error", resolve);
-      setTimeout(() => { sock.destroy(); resolve(); }, 500);
+      sock.on("data", (c) => (data += c.toString("utf8")));
+      sock.on("close", () => resolve(data));
+      sock.on("error", () => resolve(data));
+      setTimeout(() => { sock.destroy(); resolve(data); }, 500);
     });
+    assert.ok(rawResp.startsWith("HTTP/1.1 400"), `T5: malformed upgrade must return 400 before DO dispatch, got ${rawResp.slice(0, 40)}`);
 
     // 2. Normal HTTP request with Upgrade: websocket but NO Connection: Upgrade
     const badHttpStatus = await new Promise((resolve, reject) => {
@@ -526,15 +552,16 @@ await test("T7", "package.json requires Node >=24 and systemd unit has setup ste
 });
 
 // ---------------------------------------------------------------------------
-// A3: Full rate limiter refuses newcomers and never evicts an active limit
+// A3 + R2-1: Full rate limiter refuses newcomers when all slots are blocked,
+//            and NEVER evicts an active blocked key
 // ---------------------------------------------------------------------------
-await test("A3", "full rate limiter refuses newcomers and never evicts active blocked key", async () => {
+await test("A3", "full rate limiter refuses newcomers when all slots are blocked and never evicts active blocked key", async () => {
   const lim = new BoundedRateLimiter({ name: "TEST", limit: 1, period: 60, maxKeys: 10 });
   assert.equal((await lim.limit({ key: "attacker" })).success, true);
   assert.equal((await lim.limit({ key: "attacker" })).success, false, "attacker must be blocked");
-  // Fill remaining 9 slots + flood 50 newcomers
+  // Fill remaining 9 slots with blocked keys (count === limit === 1)
   for (let i = 0; i < 9; i++) assert.equal((await lim.limit({ key: `k${i}` })).success, true);
-  assert.equal((await lim.limit({ key: "newcomer_over_cap" })).success, false, "A3: newcomer past cap must be refused");
+  assert.equal((await lim.limit({ key: "newcomer_over_cap" })).success, false, "A3: newcomer past cap when all slots blocked must be refused");
   // Attacker MUST STILL be blocked (never evicted!)
   assert.equal((await lim.limit({ key: "attacker" })).success, false, "A3: active limit must never be evicted");
 });

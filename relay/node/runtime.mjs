@@ -195,27 +195,42 @@ export class RelayWebSocket {
     if (!this._transport) return;
     const buffered = this._transport.getBufferedAmount();
     const payloadBytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : (data?.byteLength || 0);
-    const overPerSocket = buffered + payloadBytes > this._maxBufferedBytes;
-    const overGlobal = Boolean(
-      this._globalBudget &&
-      buffered > 0 &&
-      this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes,
-    );
-    if (overPerSocket || overGlobal) {
-      // Slow reader backpressure protection (per-socket + A4 global byte budget).
-      this.readyState = 3;
-      this._closedByServer = true;
-      if (this._onSlowClose) this._onSlowClose(this);
-      try {
-        if (typeof this._transport.terminate === "function") {
-          this._transport.terminate(1008, "slow_reader");
-        } else {
-          this._transport.close(1008, "slow_reader");
-        }
-      } catch {}
+    if (buffered + payloadBytes > this._maxBufferedBytes) {
+      // Per-socket slow reader backpressure protection.
+      this._closeAsSlowReader();
       return;
     }
+    if (this._globalBudget && this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes) {
+      // B2: evict the largest stuck slow-reader socket(s) first, sparing honest low-queue sockets.
+      if (typeof this._globalBudget.evictLargest === "function") {
+        for (let i = 0; i < 8; i++) {
+          if (this._globalBudget.currentBytes() + payloadBytes <= this._globalBudget.maxTotalBytes) break;
+          const freed = this._globalBudget.evictLargest(this);
+          if (freed <= 0) break;
+        }
+      }
+      if (buffered > 0 && this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes) {
+        this._closeAsSlowReader();
+        return;
+      }
+    }
     this._transport.send(data);
+    if (this._globalBudget && typeof this._globalBudget.noteSocket === "function") {
+      this._globalBudget.noteSocket(this);
+    }
+  }
+
+  _closeAsSlowReader() {
+    this.readyState = 3;
+    this._closedByServer = true;
+    if (this._onSlowClose) this._onSlowClose(this);
+    try {
+      if (typeof this._transport.terminate === "function") {
+        this._transport.terminate(1008, "slow_reader");
+      } else {
+        this._transport.close(1008, "slow_reader");
+      }
+    } catch {}
   }
 
   send(data) {
@@ -328,6 +343,8 @@ class ObjectGate {
     }
   }
 
+  // B4 invariant: cross-DO calls MUST form a DAG (Matchmaker -> PublicRoom -> Directory).
+  // Cyclic parallel cross-DO calls are prohibited by design and would risk AB-BA waiting.
   async runWithoutLock(ev, fn) {
     if (this.bypass || this.blockDepth > 0 || !ev || ev.ended) {
       return await fn();
@@ -652,6 +669,7 @@ class AlarmScheduler {
     this._markErasureDirty = markErasureDirty;
     this._timers = new Map(); // "ns\0id" -> Timeout
     this._attempts = new Map(); // "ns\0id" -> consecutive failure count
+    this._gen = new Map(); // "ns\0id" -> monotonic generation counter (B1: preserves same-ms re-arm)
     this._running = new Set(); // "ns\0id" currently executing
     this._closed = false;
 
@@ -678,8 +696,10 @@ class AlarmScheduler {
   }
 
   setAlarm(ns, objId, alarmMs) {
+    const k = this._key(ns, objId);
+    this._gen.set(k, (this._gen.get(k) || 0) + 1);
     this._stmtSet.run(ns, objId, alarmMs);
-    this._attempts.delete(this._key(ns, objId));
+    this._attempts.delete(k);
     this._scheduleTimer(ns, objId, alarmMs);
   }
 
@@ -708,11 +728,12 @@ class AlarmScheduler {
       return;
     }
     this._running.add(k);
+    const startGen = this._gen.get(k) || 0;
     try {
       await this._onFire(ns, objId);
-      // Compare-and-delete only if handler did not re-set alarm to a new timestamp.
+      // Compare-and-delete only if handler did not re-set alarm (even to the same millisecond).
       this._attempts.delete(k);
-      if (!this._closed) {
+      if (!this._closed && (this._gen.get(k) || 0) === startGen) {
         const info = this._stmtDelIfMatch.run(ns, objId, firedAt);
         if (Number(info?.changes || 0) > 0 && this._markErasureDirty) {
           this._markErasureDirty("kv");
@@ -728,6 +749,14 @@ class AlarmScheduler {
       }
     } finally {
       this._running.delete(k);
+      // B1: if an alarm was rescheduled and came due while this handler was still running,
+      // re-arm it with a >=100ms floor so it is neither lost nor able to spin.
+      if (!this._closed && !this._timers.has(k)) {
+        const remaining = this.getAlarm(ns, objId);
+        if (remaining !== null) {
+          this._scheduleDelay(ns, objId, Math.max(100, remaining - this._now()));
+        }
+      }
     }
   }
 
@@ -1168,6 +1197,10 @@ export const DEFAULT_RATE_LIMITS = {
   RADIO_JOIN: { limit: 60, period: 60 },
   OWNER_ADMIN: { limit: 30, period: 60 },
 };
+
+export function getActiveDoEvent() {
+  return activeDoContext.getStore();
+}
 
 export async function createNodeRuntime({
   dataDir,

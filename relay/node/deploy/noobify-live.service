@@ -51,6 +51,11 @@ LimitNOFILE=65536
 MemoryMax=3G
 
 # Filesystem & privilege hardening.
+# Note on verification: user-level systemd verified SystemCallFilter, RestrictAddressFamilies,
+# NoNewPrivileges, LockPersonality, RestrictRealtime, RestrictSUIDSGID, UMask, LimitNOFILE,
+# and MemoryMax. Directives requiring root systemd (CapabilityBoundingSet, AmbientCapabilities,
+# noobify account under full systemd, ProtectSystem/ReadWritePaths/StateDirectory, PrivateDevices)
+# remain unverified until first real VPS start.
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

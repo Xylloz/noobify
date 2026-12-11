@@ -128,20 +128,20 @@ const MUTATIONS = [
     replace: "if (false && !isV060PublicRoute(pathname)) {",
   },
   {
-    name: "A3 full rate limiter refuses newcomers without evicting active limits",
+    name: "A3 full rate limiter never evicts active blocked limits",
     file: "runtime.mjs",
     suite: "test-audit-r1.mjs",
     args: ["--only=A3"],
-    find: "if (this._buckets.size >= this.maxKeys) {\n        // A3: full limiter refuses newcomers and never evicts active limits.\n        return { success: false };\n      }",
-    replace: "if (this._buckets.size >= this.maxKeys) { this._buckets.delete(this._buckets.keys().next().value); }",
+    find: "if (!evicted) {\n          // Every slot is actively blocked: refuse newcomer without evicting any block.\n          return { success: false };\n        }",
+    replace: "if (!evicted) { this._buckets.delete(this._buckets.keys().next().value); }",
   },
   {
     name: "A4 global outbound message byte budget",
     file: "runtime.mjs",
     suite: "test-audit-r1.mjs",
     args: ["--only=A4"],
-    find: "if (overPerSocket || overGlobal) {",
-    replace: "if (overPerSocket) {",
+    find: "if (this._globalBudget && this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes) {",
+    replace: "if (false && this._globalBudget && this._globalBudget.currentBytes() + payloadBytes > this._globalBudget.maxTotalBytes) {",
   },
   {
     name: "A5 require explicit DATA_DIR",
@@ -150,6 +150,55 @@ const MUTATIONS = [
     args: ["--only=A5"],
     find: "if (!dataDir) {",
     replace: "if (false && !dataDir) {",
+  },
+  // Round 2 audit protections (R2-1, R2-2, R2-3, B1, B2, B3)
+  {
+    name: "R2-1 evict oldest unblocked key at limiter cap",
+    file: "runtime.mjs",
+    suite: "test-audit-r2.mjs",
+    args: ["--only=R2-1-limiter"],
+    find: "if (v.count < this.limitCount) {\n            this._buckets.delete(k);\n            evicted = true;\n            break;\n          }",
+    replace: "if (false && v.count < this.limitCount) { this._buckets.delete(k); evicted = true; break; }",
+  },
+  {
+    name: "R2-2 DO reset guard requires gate.inFlight === 1",
+    file: "runtime.mjs",
+    suite: "test-audit-r2.mjs",
+    args: ["--only=R2-2"],
+    find: "if (this.openSocketCount === 0 && this.gate.inFlight === 1 && this._onPoisoned) {",
+    replace: "if (this.openSocketCount === 0 && this._onPoisoned) {",
+  },
+  {
+    name: "R2-3 non-blocking busy_timeout=0 WAL checkpoint",
+    file: "runtime.mjs",
+    suite: "test-audit-r2.mjs",
+    args: ["--only=R2-3"],
+    find: 'db.exec("PRAGMA busy_timeout = 0;");',
+    replace: 'db.exec("PRAGMA busy_timeout = 5000;");',
+  },
+  {
+    name: "B1 reschedule due alarm in _executeAlarm finally",
+    file: "runtime.mjs",
+    suite: "test-audit-r2.mjs",
+    args: ["--only=B1"],
+    find: "if (!this._closed && !this._timers.has(k)) {",
+    replace: "if (false && !this._closed && !this._timers.has(k)) {",
+  },
+  {
+    name: "B2 global outbound budget evicts largest slow socket",
+    file: "runtime.mjs",
+    suite: "test-audit-r2.mjs",
+    args: ["--only=B2"],
+    find: 'if (typeof this._globalBudget.evictLargest === "function") {',
+    replace: 'if (false && typeof this._globalBudget.evictLargest === "function") {',
+  },
+  {
+    name: "B3 parse req.url with fixed dummy host (ignore Host header)",
+    file: "server.mjs",
+    suite: "test-audit-r2.mjs",
+    args: ["--only=B3-B5"],
+    find: 'const parsed = new URL(req.url || "/", "http://relay.local");',
+    replace: 'const parsed = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);',
   },
 ];
 
@@ -165,7 +214,7 @@ for (const mut of MUTATIONS) {
   fs.symlinkSync(path.join(__dirname, "node_modules"), path.join(tmpNode, "node_modules"));
   fs.symlinkSync(path.join(__dirname, "deploy"), path.join(tmpNode, "deploy"));
 
-  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "package.json"]) {
+  for (const f of ["runtime.mjs", "server.mjs", "test-node-runtime.mjs", "test-audit-r1.mjs", "test-audit-r2.mjs", "package.json"]) {
     let content = fs.readFileSync(path.join(__dirname, f), "utf8");
     if (f === mut.file) {
       if (!content.includes(mut.find)) {
