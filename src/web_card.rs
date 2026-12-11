@@ -721,6 +721,8 @@ struct Dialog {
     /// The links of this kind shared before that still work, as read when it opened and
     /// after each share or delete (not read from disk each frame).
     before: Vec<(String, Kept)>,
+    /// How tall their list is at most, for the window it is in (see `before_most`).
+    before_most: f32,
 }
 
 impl Dialog {
@@ -754,7 +756,7 @@ pub fn offer(kind: Kind, plain: Value, named: Option<(String, Value)>) {
         Some(kept) => At::Shared(kept),
         None => At::Asking,
     };
-    let mut d = Dialog { kind, plain, named, show_name: false, keep: Keep::default(), at, deleting: None, note: None, before: Vec::new() };
+    let mut d = Dialog { kind, plain, named, show_name: false, keep: Keep::default(), at, deleting: None, note: None, before: Vec::new(), before_most: BEFORE_MOST };
     d.reread(now);
     *OPEN.lock().unwrap() = Some(d);
 }
@@ -800,17 +802,55 @@ const PREVIEW_MOST: f32 = 240.0;
 const COPIED: &str = "Link copied: paste it anywhere to share it.";
 /// The smallest words in it.
 const SMALL: f32 = 12.5;
+/// Said under the preview when it holds more than is in sight.
+fn more_said(lines: usize) -> String {
+    format!("Scroll to see all {lines} lines \u{2193}")
+}
+
 /// What the dialog leaves of the window's height: its frame's margins, and a little
 /// of the window around it.
 const WINDOW_ROOM: f32 = 2.0 * 20.0 + 24.0;
 /// The rest of the dialog besides its preview, at its tallest (before links shared
 /// before): what the preview leaves room for.
-const BESIDE_PREVIEW: f32 = 340.0;
+const BESIDE_PREVIEW: f32 = 356.0;
 
 /// How tall the preview is at most in a window `high` points high: `PREVIEW_MOST`
 /// where there is the room, less in a small window, never under a few lines.
 fn preview_most(high: f32) -> f32 {
-    (high - WINDOW_ROOM - BESIDE_PREVIEW).clamp(96.0, PREVIEW_MOST)
+    (high - WINDOW_ROOM - BESIDE_PREVIEW).clamp(PREVIEW_LEAST, PREVIEW_MOST)
+}
+
+/// The fewest points the preview has: two or three lines (its cue under them).
+const PREVIEW_LEAST: f32 = 56.0;
+/// One row of the links shared before, and their line and heading over them.
+const BEFORE_ROW: f32 = 26.0;
+const BEFORE_HEAD: f32 = 12.0;
+
+/// How many links shared before the dialog lists (`d.before`, but for this card's own).
+fn before_count(d: &Dialog) -> usize {
+    let mine = key_of(d.kind, d.card());
+    d.before.iter().filter(|(k, _)| *k != mine).count()
+}
+
+/// How tall the list of links shared before is at most in a window `high` points high,
+/// for `n` of them: all, to `BEFORE_MOST`, where there is the room; in a small window
+/// what the preview's fewest leave, one row at least (it scrolls, its bar in sight,
+/// its heading saying how many).
+fn before_most(high: f32, n: usize) -> f32 {
+    if n == 0 {
+        return 0.0;
+    }
+    let room = high - WINDOW_ROOM - BESIDE_PREVIEW - PREVIEW_LEAST - BEFORE_HEAD - 4.0;
+    room.clamp(BEFORE_ROW, BEFORE_MOST).min(n as f32 * BEFORE_ROW)
+}
+
+/// The preview's most in a window `high` points high, for the dialog as it is now: as
+/// `preview_most`, with room kept for the links shared before.
+fn preview_cap(high: f32, d: &Dialog) -> f32 {
+    match before_count(d) {
+        0 => preview_most(high),
+        n => (high - WINDOW_ROOM - BESIDE_PREVIEW - BEFORE_HEAD - before_most(high, n)).clamp(PREVIEW_LEAST, PREVIEW_MOST),
+    }
 }
 
 /// How tall the links shared before are at most before they scroll (three rows and a half).
@@ -838,12 +878,20 @@ fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> O
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 4.0;
         ui.label(RichText::new("The page shows").size(SMALL).color(p.dim));
-        egui::ScrollArea::vertical().max_height(preview_most).auto_shrink([false, true]).show(ui, |ui| {
-            for (i, line) in said(d.kind, d.card()).into_iter().enumerate() {
+        // (All of it, or plainly more than is in sight: its bar there at rest, not only
+        // under the pointer, and said under it. The page is no more than what is here.)
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let lines = said(d.kind, d.card());
+        let n = lines.len();
+        let seen = egui::ScrollArea::vertical().id_salt("page shows").max_height(preview_most).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
+            for (i, line) in lines.into_iter().enumerate() {
                 let text = if i == 0 { RichText::new(line).size(14.0).strong().color(p.text) } else { RichText::new(line).size(13.0).color(p.text) };
                 ui.add(egui::Label::new(text).wrap());
             }
         });
+        if seen.content_size.y > seen.inner_rect.height() + 0.5 {
+            ui.label(RichText::new(more_said(n)).size(SMALL).color(p.accent2));
+        }
     });
     match &d.at {
         At::Asking | At::Sending | At::Failed(_) => {
@@ -903,7 +951,9 @@ fn body(ui: &mut Ui, d: &Dialog, now: u64, online: bool, preview_most: f32) -> O
     if !before.is_empty() {
         ui.separator();
         ui.label(RichText::new(format!("Shared before, still working ({})", before.len())).size(SMALL).color(p.dim));
-        egui::ScrollArea::vertical().id_salt("shared before").max_height(BEFORE_MOST).auto_shrink([false, true]).show(ui, |ui| {
+        // (Its bar in sight at rest, as the preview's: there may be more than shows.)
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical().id_salt("shared before").max_height(d.before_most).auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded).show(ui, |ui| {
             for (key, kept) in before {
                 ui.horizontal(|ui| {
                     let deleting = d.deleting.as_deref() == Some(key.as_str());
@@ -944,8 +994,9 @@ pub fn ui(ctx: &egui::Context) -> Option<String> {
     // `preview_most`. A scroll around all of it, around the preview's own, would not
     // size itself in a modal: it showed the dialog cut short under its preview.)
     let high = ctx.content_rect().height();
+    d.before_most = before_most(high, before_count(d));
     let modal = egui::Modal::new(egui::Id::unique("web-card-share")).frame(frame).backdrop_color(Color32::from_black_alpha(140)).show(ctx, |ui| {
-        act = body(ui, d, now, crate::net::up(), preview_most(high));
+        act = body(ui, d, now, crate::net::up(), preview_cap(high, d));
     });
     if modal.should_close() && !matches!(d.at, At::Sending) {
         act = Some(Act::Close);
@@ -1421,7 +1472,7 @@ mod tests {
     fn dialog(at: At) -> Dialog {
         let plain = stats(&card(), None, &Places::of(&plays())).unwrap();
         let named = stats(&card(), Some("Alex"), &Places::of(&plays())).unwrap();
-        Dialog { kind: Kind::Stats, plain, named: Some(("Alex".into(), named)), show_name: false, keep: Keep::Week, at, deleting: None, note: None, before: Vec::new() }
+        Dialog { kind: Kind::Stats, plain, named: Some(("Alex".into(), named)), show_name: false, keep: Keep::Week, at, deleting: None, note: None, before: Vec::new(), before_most: BEFORE_MOST }
     }
 
     fn kept_at(id: &str, title: &str, days: u64) -> Kept {
@@ -1455,6 +1506,50 @@ mod tests {
             }
         }
         assert_eq!(preview_most(720.0 + 400.0), PREVIEW_MOST);
+    }
+
+    /// A preview that holds more than is in sight says so at rest, not only under the
+    /// pointer: its bar is drawn, and "Scroll to see all N lines" is under it. One that
+    /// shows all of it says neither.
+    #[test]
+    fn a_preview_with_more_than_in_sight_says_so() {
+        let d = dialog(At::Asking);
+        let lines = said(d.kind, d.card()).len();
+        for (most, more) in [(preview_most(crate::scale::FULL_MIN.y), true), (PREVIEW_MOST, true), (f32::INFINITY, false)] {
+            let shapes = crate::stats_card::probe::shapes(vec2(WIDE + 60.0, 2000.0), |ui| {
+                body(ui, &d, crate::now_secs(), true, most);
+            });
+            let texts = crate::stats_card::probe::texts(&shapes);
+            let cue = texts.iter().find(|t| t.text.starts_with("Scroll to see all"));
+            assert_eq!(cue.is_some(), more, "at {most}: {:?}", texts.iter().map(|t| &t.text).collect::<Vec<_>>());
+            if let Some(cue) = cue {
+                assert_eq!(cue.text, format!("Scroll to see all {lines} lines \u{2193}"));
+                assert!(cue.whole && cue.tall >= SMALL);
+                // (Its bar: a thin upright handle, drawn at rest, at the preview's right.)
+                let bar = crate::stats_card::probe::leaves(&shapes).into_iter().any(|(s, _)| matches!(s, egui::Shape::Rect(r) if r.rect.width() <= 12.0 && r.rect.height() >= 20.0 && r.rect.height() < most && r.rect.left() > WIDE - 40.0));
+                assert!(bar, "at {most}: no scroll bar drawn at rest");
+            }
+        }
+    }
+
+    /// With links shared before, several of them, the dialog still fits the smallest
+    /// window: its preview shorter, every link's row there to delete.
+    #[test]
+    fn the_dialog_fits_the_smallest_window_with_links_shared_before() {
+        let high = crate::scale::FULL_MIN.y;
+        for n in [1, 3, 6] {
+            let mut d = dialog(At::Asking);
+            d.before = (1..=n).map(|i| (format!("stats:{i:016x}"), kept_at(&format!("Before{i:07}"), &format!("Card {i}"), i as u64 + 1))).collect();
+            d.before_most = before_most(high, n);
+            let shapes = crate::stats_card::probe::shapes(vec2(crate::scale::FULL_MIN.x, 2000.0), |ui| {
+                body(ui, &d, crate::now_secs(), true, preview_cap(high, &d));
+            });
+            let bottom = crate::stats_card::probe::bounds(&shapes).iter().map(|r| r.max.y).fold(0.0, f32::max);
+            assert!(bottom <= high - WINDOW_ROOM, "{n} shared before: {bottom} tall, in {high}");
+            let texts = crate::stats_card::probe::texts(&shapes);
+            assert!(texts.iter().any(|t| t.text.starts_with(&format!("Shared before, still working ({n})"))));
+            assert!(texts.iter().any(|t| t.text.starts_with("Scroll to see all")), "its preview, cut, says so");
+        }
     }
 
     /// A share that comes back for another card than the dialog is of now lands in no
