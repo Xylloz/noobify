@@ -171,11 +171,19 @@ export async function makeFullEnv(overrides = {}) {
     doRequests: 0,
   };
 
+  const passLimiter = { async limit() { return { success: true }; } };
   const env = {
     PUBLIC_ROOMS_ENABLED: "1",
     PUBLIC_CHAT_ENABLED: "0",
     DIRECTORY_SECRET: TEST_DIR_SECRET,
     OWNER_SECRET: TEST_OWNER_SECRET,
+    ROOMS_LIST: passLimiter,
+    ROOMS_JOIN: passLimiter,
+    OPENS: passLimiter,
+    MATCH_ENQUEUE: passLimiter,
+    MATCH_STATUS: passLimiter,
+    RADIO_JOIN: passLimiter,
+    OWNER_ADMIN: passLimiter,
     ...overrides,
   };
 

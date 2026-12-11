@@ -51,8 +51,9 @@ export const ALLOWED_URI_RE = /^(?:youtube|soundcloud|spotify|local|noobify):[A-
 
 export const TICKET_TTL_MS = 30_000;
 export const AUTH_TIMEOUT_MS = 5_000;
-export const MAX_UNAUTH_SOCKETS = 32;
-export const MAX_UNAUTH_PER_IP = 4;
+export const MAX_UNAUTH_SOCKETS = 128;
+export const MAX_UNAUTH_PER_IP = 36;
+export const MAX_SEATS_PER_IP = 32;
 export const REACT_BATCH_MS = 500;
 export const MAX_FRAME_BYTES = 8 * 1024;
 export const MAX_NOW_BYTES = 7600;
@@ -60,6 +61,8 @@ export const MAX_CHAT_CHARS = 240;
 export const MAX_CHAT_HISTORY = 50;
 export const EMPTY_GRACE_MS = 30_000;
 export const NEVER_JOINED_TTL_MS = 5 * 60_000;
+// R4-B7: hard cap on total time an empty room may stay alive regardless of ticket mints.
+export const MAX_EMPTY_LIFETIME_MS = 10 * 60_000;
 export const HEARTBEAT_INTERVAL_MS = 30_000;
 export const HEARTBEAT_MAX_BACKOFF_MS = 5 * 60_000;
 export const MAX_START_FUTURE_SKEW_MS = 60_000;
@@ -137,12 +140,14 @@ export function validateTrack(track) {
   if (typeof track.name !== "string") return { ok: false, error: "missing_track_name" };
   const name = sanitizePlainText(track.name, 200);
   if (!name) return { ok: false, error: "missing_track_name" };
-  if (containsSlur(name)) return { ok: false, error: "blocked_text" };
+  // R4-B8: never join spaced letters in track titles/artists (e.g. "Prelude in F, A, G").
+  if (containsSlur(name, { joinSpacedLetters: false })) return { ok: false, error: "blocked_text" };
   const out = { name };
   if (track.uri !== undefined) {
     if (typeof track.uri !== "string" || !ALLOWED_URI_RE.test(track.uri)) {
       return { ok: false, error: "invalid_uri" };
     }
+    if (containsSlur(track.uri, { joinSpacedLetters: false })) return { ok: false, error: "blocked_text" };
     out.uri = track.uri;
   }
   if (track.artists !== undefined) {
@@ -152,14 +157,14 @@ export function validateTrack(track) {
         if (typeof a !== "string") return { ok: false, error: "invalid_artists" };
         const ca = sanitizePlainText(a, 100);
         if (ca) {
-          if (containsSlur(ca)) return { ok: false, error: "blocked_text" };
+          if (containsSlur(ca, { joinSpacedLetters: false })) return { ok: false, error: "blocked_text" };
           cleaned.push(ca);
         }
       }
       out.artists = cleaned;
     } else if (typeof track.artists === "string") {
       const ca = sanitizePlainText(track.artists, 200);
-      if (containsSlur(ca)) return { ok: false, error: "blocked_text" };
+      if (containsSlur(ca, { joinSpacedLetters: false })) return { ok: false, error: "blocked_text" };
       out.artists = ca;
     } else {
       return { ok: false, error: "invalid_artists" };
@@ -185,6 +190,7 @@ export function validateTrack(track) {
   if (track.sc_url !== undefined) {
     const sc = validateSoundCloudUrl(track.sc_url);
     if (!sc) return { ok: false, error: "invalid_sc_url" };
+    if (containsSlur(sc, { joinSpacedLetters: false })) return { ok: false, error: "blocked_text" };
     out.sc_url = sc;
   }
   return { ok: true, track: out };
@@ -277,6 +283,8 @@ export class PublicRoom {
     this.radioEpochMs = 0;
     this.rosterSeq = 0;
     this.emptyDeadline = null;
+    this.emptySince = null;
+    this.hideSynced = true;
     this.lastHeartbeatAt = 0;
     this.lastHeartbeatAttemptAt = 0;
     this.heartbeatFailures = 0;
@@ -323,6 +331,8 @@ export class PublicRoom {
       this.chatKilledAt = typeof meta.chatKilledAt === "number" ? meta.chatKilledAt : 0;
       this.ended = meta.ended === true;
       this.emptyDeadline = typeof meta.emptyDeadline === "number" ? meta.emptyDeadline : null;
+      this.emptySince = typeof meta.emptySince === "number" ? meta.emptySince : null;
+      this.hideSynced = meta.hideSynced !== false;
       this.lastHeartbeatAt = typeof meta.lastHeartbeatAt === "number" ? meta.lastHeartbeatAt : 0;
       this.lastHeartbeatAttemptAt = typeof meta.lastHeartbeatAttemptAt === "number" ? meta.lastHeartbeatAttemptAt : 0;
       this.heartbeatFailures = typeof meta.heartbeatFailures === "number" ? meta.heartbeatFailures : 0;
@@ -358,6 +368,8 @@ export class PublicRoom {
       chatKilledAt: this.chatKilledAt,
       ended: this.ended,
       emptyDeadline: this.emptyDeadline,
+      emptySince: this.emptySince,
+      hideSynced: this.hideSynced,
       lastHeartbeatAt: this.lastHeartbeatAt,
       lastHeartbeatAttemptAt: this.lastHeartbeatAttemptAt,
       heartbeatFailures: this.heartbeatFailures,
@@ -560,17 +572,25 @@ export class PublicRoom {
   }
 
   async hideForReviewInDirectory() {
-    if (!this.door || !this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) return;
+    this.hideSynced = false;
+    await this.saveMeta();
+    if (!this.door || !this.env?.DIRECTORY || typeof this.env.DIRECTORY_SECRET !== "string" || this.env.DIRECTORY_SECRET.length < MIN_SECRET_LEN) return false;
     const raw = JSON.stringify({ door: this.door });
     try {
       const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "hide-review", this.door, raw);
       const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
-      await stub.fetch(new Request("https://directory/internal/hide-review", {
+      const res = await stub.fetch(new Request("https://directory/internal/hide-review", {
         method: "POST",
         headers: { "content-type": "application/json", "X-Noobify-Room-Auth": sig },
         body: raw,
       }));
+      if (res && res.ok) {
+        this.hideSynced = true;
+        await this.saveMeta();
+        return true;
+      }
     } catch {}
+    return false;
   }
 
   async delistInDirectory(remove = false) {
@@ -636,12 +656,13 @@ export class PublicRoom {
       createdAt: now,
     };
     await this.state.storage.put("tk:" + hash, rec);
-    // Advisory fix: extend emptyDeadline past ticket expiry so a listener joining in the
-    // final second of the 30 s grace period never gets 410'd before authenticating!
+    // R4-B7: extend emptyDeadline past ticket expiry, but NEVER past emptySince + MAX_EMPTY_LIFETIME_MS!
     if (this.authedSockets().length === 0) {
-      const minDeadline = exp + 5_000;
+      if (this.emptySince === null) this.emptySince = now;
+      const hardCap = this.emptySince + MAX_EMPTY_LIFETIME_MS;
+      const minDeadline = Math.min(exp + 5_000, hardCap);
       if (this.emptyDeadline === null) {
-        this.emptyDeadline = Math.max(now + NEVER_JOINED_TTL_MS, minDeadline);
+        this.emptyDeadline = Math.min(Math.max(now + NEVER_JOINED_TTL_MS, minDeadline), hardCap);
       } else if (this.emptyDeadline < minDeadline) {
         this.emptyDeadline = minDeadline;
       }
@@ -741,8 +762,9 @@ export class PublicRoom {
     }
 
     // Internal configuration (duet/radio setup; HMAC tag: "config").
+    // R4-B5: allow up to 64 KB for signed internal radio station playlists.
     if (url.pathname === "/internal/config" && request.method === "POST") {
-      const parsed = await readJsonBody(request);
+      const parsed = await readJsonBody(request, 65_536);
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
       const auth = request.headers.get("X-Noobify-Room-Auth") || "";
       if (!(await verifyInternalAuth(secret, "config", this.door || "", auth, parsed.raw, now))) {
@@ -755,6 +777,7 @@ export class PublicRoom {
         // Blocker 7 fix: reset ended AND clear stale emptyDeadline so warm radio stations never self-wipe!
         this.ended = false;
         this.emptyDeadline = null;
+        this.emptySince = null;
         if (Array.isArray(b.tracks)) {
           this.radioTracks = b.tracks;
           this.radioEpochMs = typeof b.epoch_ms === "number" ? b.epoch_ms : 0;
@@ -825,6 +848,10 @@ export class PublicRoom {
       if (!(await verifyInternalAuth(secret, "chat-kill", this.door || "", auth, parsed.raw, now))) {
         return jsonResponse({ error: "forbidden" }, 403);
       }
+      // Advisory fix: never write to an already-closed or uncreated room; return 410 so Directory prunes it!
+      if (!this.created || this.ended) {
+        return jsonResponse({ error: "room_ended" }, 410);
+      }
       await this.setChatKilled(parsed.body.disabled !== false, now);
       return jsonResponse({ ok: true, chatEnabled: await this.isChatEnabled(now) });
     }
@@ -886,24 +913,24 @@ export class PublicRoom {
         return jsonResponse({ error: "room_full", cap: this.cap }, 429);
       }
 
-      const normIp = clientIpFromRequest(request);
-      const ipHmac = await this._preKeyIp(normIp, "ws-ip");
-      const salt = await this.state.storage.get("mod:salt");
-      if (salt) {
-        const ipHash = await this.moderation.hashPreKeyed(this.state.storage, ipHmac, secret);
-        if (await this.moderation.isHashBanned(this.state.storage, ipHash)) {
-          return jsonResponse({ error: "banned" }, 403);
-        }
-      }
-
       let role = "listener";
-      const suppliedHostKey = request.headers.get("X-Noobify-Host-Key") || "";
+      const suppliedHostKey = request.headers.get("X-Noobify-Host-Key") || safeString(body.host_key);
       if (suppliedHostKey && this.hostKeyHash) {
         const suppliedHash = await sha256Hex(suppliedHostKey);
         if (constantTimeEqual(suppliedHash, this.hostKeyHash)) {
           role = "host";
         } else {
           return jsonResponse({ error: "invalid_host_key" }, 403);
+        }
+      }
+
+      const normIp = clientIpFromRequest(request);
+      const ipHmac = await this._preKeyIp(normIp, "ws-ip");
+      const salt = await this.state.storage.get("mod:salt");
+      if (salt && role !== "host") {
+        const ipHash = await this.moderation.hashPreKeyed(this.state.storage, ipHmac, secret);
+        if (await this.moderation.isHashBanned(this.state.storage, ipHash)) {
+          return jsonResponse({ error: "banned" }, 403);
         }
       }
 
@@ -1141,16 +1168,27 @@ export class PublicRoom {
     const ipHash = seen.ipHmac ? await this.moderation.hashPreKeyed(this.state.storage, seen.ipHmac, secret) : null;
     const reportHash = seen.repHmac ? await this.moderation.hashPreKeyed(this.state.storage, seen.repHmac, secret) : ipHash;
 
-    if (ipHash && (await this.moderation.isHashBanned(this.state.storage, ipHash))) {
+    if (ipHash && rec.role !== "host" && (await this.moderation.isHashBanned(this.state.storage, ipHash))) {
       ws.send(JSON.stringify({ error: "banned" }));
       ws.close(4003, "banned");
       return;
     }
 
-    if (this.authedSockets().length >= this.cap) {
+    const authedNow = this.authedSockets();
+    if (authedNow.length >= this.cap) {
       ws.send(JSON.stringify({ error: "room_full" }));
       ws.close(4008, "room full");
       return;
+    }
+    // R4-B2b: cap seats per address hash (32) so 30 honest classmates behind one NAT can join,
+    // while one abuser at one IP cannot fill a 50-seat room or a 500-seat radio station!
+    if (ipHash && rec.role !== "host") {
+      const sameIpSeats = authedNow.filter((s) => s.deserializeAttachment()?.ipHash === ipHash).length;
+      if (sameIpSeats >= MAX_SEATS_PER_IP) {
+        ws.send(JSON.stringify({ error: "ip_seat_cap" }));
+        ws.close(4008, "ip seat cap");
+        return;
+      }
     }
 
     let name = rec.name;
@@ -1183,8 +1221,9 @@ export class PublicRoom {
       rlReact: null,
     });
 
-    if (this.emptyDeadline !== null) {
+    if (this.emptyDeadline !== null || this.emptySince !== null) {
       this.emptyDeadline = null;
+      this.emptySince = null;
       await this.saveMeta();
     }
 
@@ -1267,7 +1306,7 @@ export class PublicRoom {
       return;
     }
     const rlCopy = { rlChat: (ws.deserializeAttachment() || seen).rlChat };
-    const tok = this.moderation.takeChatToken(seen.id, now, rlCopy);
+    const tok = this.moderation.takeChatToken(seen.id, now, rlCopy, seen.ipHash);
     this._patchAttachment(ws, { rlChat: rlCopy.rlChat });
     if (!tok.ok) {
       ws.send(JSON.stringify({ error: tok.error }));
@@ -1387,10 +1426,16 @@ export class PublicRoom {
     }
     const occupied = this.authedSockets().length > 0;
     if (occupied && !this.ended) {
+      if (this.moderation.reviewPending && !this.hideSynced) {
+        await this.hideForReviewInDirectory();
+      }
       await this.heartbeatDirectory(now);
     } else if (!occupied && !this.ended) {
+      if (this.emptySince === null) {
+        this.emptySince = now;
+      }
       if (this.emptyDeadline === null) {
-        this.emptyDeadline = now + EMPTY_GRACE_MS;
+        this.emptyDeadline = Math.min(now + EMPTY_GRACE_MS, this.emptySince + MAX_EMPTY_LIFETIME_MS);
         await this.saveMeta();
       } else if (now >= this.emptyDeadline) {
         await this.closeRoom();

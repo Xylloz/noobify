@@ -22,6 +22,7 @@ import {
   constantTimeEqual,
   signInternalAuth,
   clientIpFromRequest,
+  normalizeIpForReport,
   readJsonBody,
   jsonResponse,
   safeString,
@@ -36,6 +37,7 @@ export const WAIT_TIMEOUT_MS = 30_000;
 export const REPAIR_COOLDOWN_MS = 5 * 60_000;
 export const MAX_QUEUE_DEPTH = 500;
 export const MAX_QUEUE_SLOTS_PER_IP = 32;
+export const MAX_QUEUE_SLOTS_PER_48 = 32;
 export const MAX_ENQUEUES_PER_WINDOW = 250;
 export const RATE_WINDOW_MS = 1_000;
 export const CIRCUIT_RETRY_AFTER_S = 5;
@@ -62,6 +64,7 @@ export class Matchmaker {
     this.sessionBlocks = new Set(); // used ONLY when blockTtlMs === 0 (nothing written to SQLite)
     this.recentPairs = new Map();
     this.ipBuckets = new Map();
+    this.prefix48Buckets = new Map();
     this.windowTimestamps = [];
     this.circuitOpenUntil = 0;
     this.maxQueueDepth = Number(this.env.MATCH_MAX_QUEUE) || MAX_QUEUE_DEPTH;
@@ -209,6 +212,9 @@ export class Matchmaker {
     for (const [k, b] of this.ipBuckets) {
       if (!b || now - b.l > 60_000) this.ipBuckets.delete(k);
     }
+    for (const [k, b] of this.prefix48Buckets) {
+      if (!b || now - b.l > 60_000) this.prefix48Buckets.delete(k);
+    }
   }
 
   checkCircuit(now) {
@@ -226,6 +232,9 @@ export class Matchmaker {
   canPairLocal(a, b, now) {
     if (a.queueToken === b.queueToken) return false;
     if (a.ipHash === b.ipHash) return false;
+    // Advisory fix: also check in-memory normalized IP so a daily salt rotation never pairs
+    // someone with their own address!
+    if (a.normIp && b.normIp && a.normIp === b.normIp) return false;
     if (this.inFlight.has(a.queueToken) || this.inFlight.has(b.queueToken)) return false;
     const key = pairKey(a.ipHash, b.ipHash);
     const cooldownExp = this.recentPairs.get(key);
@@ -295,6 +304,7 @@ export class Matchmaker {
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
 
       const normIp = clientIpFromRequest(request);
+      const prefix48 = normalizeIpForReport(request.headers.get("CF-Connecting-IP") || "");
       let ipHash;
       let saltId;
       let hashesBySalt;
@@ -311,6 +321,15 @@ export class Matchmaker {
       if (!ipRes.allowed) {
         return jsonResponse({ error: "rate_limited", retry_after: 2 }, 429, { "retry-after": "2" });
       }
+      // R4-B2a: also rate-limit per IPv6 /48 so 1 abuser with 8 /64s in one home prefix
+      // cannot flood the vibe or trip the circuit breaker!
+      if (prefix48 && prefix48 !== normIp) {
+        const p48Res = takeBucketToken(this.prefix48Buckets.get(prefix48), ipBurst, ipRate, now, 1);
+        this.prefix48Buckets.set(prefix48, p48Res.state);
+        if (!p48Res.allowed) {
+          return jsonResponse({ error: "rate_limited", retry_after: 2 }, 429, { "retry-after": "2" });
+        }
+      }
 
       const cb = this.checkCircuit(now);
       if (cb.open) {
@@ -326,8 +345,6 @@ export class Matchmaker {
       if (containsBlockedWord(name)) {
         return jsonResponse({ error: "blocked_name" }, 400);
       }
-
-      this.windowTimestamps.push(now);
 
       // If caller presents their own existing queue_token, refresh their slot.
       const suppliedTok = safeString(parsed.body.queue_token);
@@ -346,15 +363,24 @@ export class Matchmaker {
         }
       }
 
-      // Blocker 5 fix: allow up to MAX_QUEUE_SLOTS_PER_IP (32) concurrent slots per shared address
-      // so 30 honest classmates/household users behind one IP can all enqueue with distinct tokens!
+      // Blocker 5 + R4-B2a fix: allow up to 32 concurrent slots per shared address AND per /48
+      // so 30 honest classmates behind one IP succeed while 8 /64s in one /48 cannot shut a vibe!
       const sameIpSlots = this.queue.filter((q) => q.ipHash === ipHash).length;
       if (sameIpSlots >= MAX_QUEUE_SLOTS_PER_IP) {
         return jsonResponse({ error: "too_many_queued_from_ip" }, 429);
       }
+      if (prefix48 && prefix48 !== normIp) {
+        const same48Slots = this.queue.filter((q) => q.prefix48 === prefix48).length;
+        if (same48Slots >= MAX_QUEUE_SLOTS_PER_48) {
+          return jsonResponse({ error: "too_many_queued_from_prefix" }, 429);
+        }
+      }
+
+      // R4-B2a: count ONLY accepted enqueues toward the vibe circuit breaker!
+      this.windowTimestamps.push(now);
 
       const queueToken = randomToken(32);
-      const entry = { queueToken, ipHash, saltId, hashesBySalt, name, enqueuedAt: now, expiresAt: now + WAIT_TIMEOUT_MS };
+      const entry = { queueToken, ipHash, normIp, prefix48, saltId, hashesBySalt, name, enqueuedAt: now, expiresAt: now + WAIT_TIMEOUT_MS };
 
       // Check ALL eligible local candidates across ALL live salts in batches of 25!
       const localCandidates = this.queue.filter((q) => this.canPairLocal(q, entry, now));
@@ -432,6 +458,36 @@ export class Matchmaker {
           );
         }
 
+        // R4-B3: keep partner & entry in inFlight through receipt storage so /status reports
+        // "matching", /leave during receipt storage cancels cleanly, and receipt failures
+        // catch and restore partner to the queue!
+        const aPeerMatchId = randomToken(12);
+        const bPeerMatchId = randomToken(12);
+
+        let aReceiptId;
+        let bReceiptId;
+        if (!this.cancelledInFlight.has(partner.queueToken)) {
+          try {
+            [aReceiptId, bReceiptId] = await Promise.all([
+              this._storeOpaqueReceipt(partner.ipHash, entry.ipHash, aPeerMatchId, partner.saltId, now),
+              this._storeOpaqueReceipt(entry.ipHash, partner.ipHash, bPeerMatchId, entry.saltId, now),
+            ]);
+          } catch {
+            this.inFlight.delete(partner.queueToken);
+            this.inFlight.delete(entry.queueToken);
+            if (!this.cancelledInFlight.has(partner.queueToken)) {
+              this.queue.unshift(partner);
+            }
+            this.cancelledInFlight.delete(partner.queueToken);
+            this.cancelledInFlight.delete(entry.queueToken);
+            return jsonResponse(
+              { error: "matchmaker_busy", retry_after: CIRCUIT_RETRY_AFTER_S },
+              503,
+              { "retry-after": String(CIRCUIT_RETRY_AFTER_S) },
+            );
+          }
+        }
+
         this.inFlight.delete(partner.queueToken);
         this.inFlight.delete(entry.queueToken);
 
@@ -449,16 +505,6 @@ export class Matchmaker {
           });
         }
         this.cancelledInFlight.delete(entry.queueToken);
-
-        const aPeerMatchId = randomToken(12);
-        const bPeerMatchId = randomToken(12);
-
-        // Blocker 4 fix: store opaque random receipt IDs server-side in Directory;
-        // NO address hash or salt_id EVER reaches a client!
-        const [aReceiptId, bReceiptId] = await Promise.all([
-          this._storeOpaqueReceipt(partner.ipHash, entry.ipHash, aPeerMatchId, partner.saltId, now),
-          this._storeOpaqueReceipt(entry.ipHash, partner.ipHash, bPeerMatchId, entry.saltId, now),
-        ]);
 
         this.recentPairs.set(pairKey(partner.ipHash, entry.ipHash), now + REPAIR_COOLDOWN_MS);
         this.matchReceipts.set(partner.queueToken, {
@@ -552,6 +598,11 @@ export class Matchmaker {
         });
       }
 
+      // R4-B3: report "matching" while partner is in-flight so polling never returns not_queued!
+      if (this.inFlight.has(queueToken)) {
+        return jsonResponse({ status: "matching", epoch: this.epoch });
+      }
+
       return jsonResponse({ status: "not_queued", recover: "rejoin", epoch: this.epoch }, 404);
     }
 
@@ -628,15 +679,24 @@ export async function routeMatchmaker(request, env, url) {
   if (!VIBE_SET.has(vibe)) {
     return jsonResponse({ error: "invalid_vibe", vibes: VIBES }, 400);
   }
-  // Dedicated per-route rate limiters (Blocker 5: 2s status polling never collides with enqueue/join!).
-  const limiterBinding = action === "status" ? "MATCH_STATUS" : "MATCH_ENQUEUE";
-  const ip = clientIpFromRequest(request);
-  if (!(await checkRouteRateLimit(env, limiterBinding, ip))) {
-    return jsonResponse({ error: "rate_limited" }, 429);
-  }
   const parsed = request.method === "POST" ? await readJsonBody(request) : null;
   if (parsed && !parsed.ok) {
     return jsonResponse({ error: parsed.error }, parsed.status);
+  }
+  // R4-B1a: key status/leave/block rate limiting on queue_token or match_receipt when present
+  // so 30 honest people behind one NAT polling every 2s never lock each other out!
+  const limiterBinding = (action === "status" || action === "leave") ? "MATCH_STATUS" : "MATCH_ENQUEUE";
+  const ip = clientIpFromRequest(request);
+  let rateKey = ip;
+  if (parsed && parsed.body) {
+    if ((action === "status" || action === "leave") && TOKEN_RE.test(safeString(parsed.body.queue_token))) {
+      rateKey = `tok:${parsed.body.queue_token}`;
+    } else if (action === "block" && TOKEN_RE.test(safeString(parsed.body.match_receipt || parsed.body.queue_token))) {
+      rateKey = `blk:${parsed.body.match_receipt || parsed.body.queue_token}`;
+    }
+  }
+  if (!(await checkRouteRateLimit(env, limiterBinding, rateKey))) {
+    return jsonResponse({ error: "rate_limited" }, 429);
   }
   const stub = env.MATCHMAKER.get(env.MATCHMAKER.idFromName(`vibe:${vibe}`));
   const target = new URL(`https://matchmaker/${action}`);

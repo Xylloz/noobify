@@ -55,7 +55,12 @@ const CONFUSABLES = new Map([
 
 const SLUR_SET = new Set(SLUR_ROOTS);
 const ALL_BLOCKED_SET = new Set([...SLUR_ROOTS, ...PROFANITY_ROOTS]);
-const SUFFIXES = ["ing", "ers", "ies", "ed", "er", "es", "s", "y", "in"];
+const SUFFIXES = ["ing", "ers", "ies", "ed", "er", "es", "ez", "s", "z", "y", "in"];
+
+const CLEAN_PHRASES = [
+  /\bcripple\s+creek\b/gi,
+  /\bvan\s+dyke\b/gi,
+];
 
 const CLEAN_ALLOWLIST = new Set([
   "peacock", "peacocks", "cockpit", "cockpits", "cocktail", "cocktails",
@@ -96,6 +101,12 @@ function matchesRootSet(rawWord, rootSet) {
   const dedup = alpha.replace(/(.)\1{2,}/g, "$1");
   if (rootSet.has(alpha) || rootSet.has(dedup)) return true;
 
+  // Strip decorative x-padding (e.g. "xxx<word>xxx") when wrapped in x's.
+  if (alpha.length >= 6 && (alpha.startsWith("x") || alpha.endsWith("x"))) {
+    const unpadded = alpha.replace(/^x+|x+$/g, "");
+    if (unpadded.length >= 3 && unpadded !== alpha && matchesRootSet(unpadded, rootSet)) return true;
+  }
+
   for (const suf of SUFFIXES) {
     if (alpha.length > suf.length + 2 && alpha.endsWith(suf)) {
       const stem = alpha.slice(0, -suf.length);
@@ -119,41 +130,48 @@ function matchesRootSet(rawWord, rootSet) {
   return false;
 }
 
-function checkTextAgainstSet(text, rootSet) {
-  const folded = foldConfusables(text);
+function checkTextAgainstSet(text, rootSet, { joinSpacedLetters = true } = {}) {
+  let scrubbed = safeString(text);
+  for (const re of CLEAN_PHRASES) {
+    scrubbed = scrubbed.replace(re, " ");
+  }
+  const folded = foldConfusables(scrubbed);
   const rawTokens = folded.split(/[^a-z0-9]+/).filter(Boolean);
   for (const w of rawTokens) {
     if (matchesRootSet(w, rootSet)) return true;
   }
   // Also check tokens with trailing digits stripped BEFORE leet-folding (so e.g. "<word>1" or "<word>0"
   // isn't turned into "<word>i" / "<word>o" and missed).
-  const preTokens = String(text || "").normalize("NFKC").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const preTokens = scrubbed.normalize("NFKC").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   for (const w of preTokens) {
     const stripped = w.replace(/[0-9]+$/g, "");
     if (stripped && stripped !== w && matchesRootSet(foldConfusables(stripped), rootSet)) return true;
   }
-  // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k").
-  let run = "";
-  for (let i = 0; i <= rawTokens.length; i++) {
-    const tok = rawTokens[i];
-    if (tok && tok.length === 1 && /^[a-z]$/.test(tok)) {
-      run += tok;
-    } else {
-      if (run.length >= 3 && matchesRootSet(run, rootSet)) return true;
-      run = "";
+  if (joinSpacedLetters) {
+    // Collapse runs of 3+ single-letter tokens separated by punctuation/spaces (e.g. "f.u.c.k").
+    // Disabled for track titles/artists so e.g. "Prelude in F, A, G" is never false-positived!
+    let run = "";
+    for (let i = 0; i <= rawTokens.length; i++) {
+      const tok = rawTokens[i];
+      if (tok && tok.length === 1 && /^[a-z]$/.test(tok)) {
+        run += tok;
+      } else {
+        if (run.length >= 3 && matchesRootSet(run, rootSet)) return true;
+        run = "";
+      }
     }
   }
   return false;
 }
 
 // Slurs only (used for room titles, track titles, track artists, plus names & chat).
-export function containsSlur(text) {
-  return checkTextAgainstSet(text, SLUR_SET);
+export function containsSlur(text, opts) {
+  return checkTextAgainstSet(text, SLUR_SET, opts);
 }
 
 // Full filter: slurs + ordinary profanity (used for user names and chat).
-export function containsBlockedWord(text) {
-  return checkTextAgainstSet(text, ALL_BLOCKED_SET);
+export function containsBlockedWord(text, opts) {
+  return checkTextAgainstSet(text, ALL_BLOCKED_SET, opts);
 }
 
 // Fixed-point plain-text sanitizer (Blocker 6 fix): loops until stable (max 5 passes) so
@@ -223,6 +241,8 @@ export class RoomModeration {
     this.delisted = false;
     this.onDelist = options.onDelist || null;
     this.chatBucket = new TokenBucket(options.chatBurst || 5, options.chatRate || 0.75);
+    // R4-B2c: per-address-hash chat bucket so reconnecting cannot reset chat rate limits!
+    this.ipChatBucket = new TokenBucket(options.ipChatBurst || 8, options.ipChatRate || 1.5);
     this.reactBucket = new TokenBucket(options.reactBurst || 8, options.reactRate || 4);
     this.pendingPressure = 0;
     this.trackValidator = options.trackValidator || null;
@@ -344,9 +364,14 @@ export class RoomModeration {
   }
 
   // Synchronous chat token consumption (Blocker 8 fix: called BEFORE awaiting Directory!).
-  takeChatToken(memberId, now, wsAttachment = null) {
+  // Enforces BOTH per-socket bucket and per-address-hash bucket (R4-B2c) so reconnecting
+  // never resets the chat limit for an abuser.
+  takeChatToken(memberId, now, wsAttachment = null, ipHash = null) {
     if (this.pendingPressure >= MAX_BACKPRESSURE_PENDING) {
       return { ok: false, error: "backpressure" };
+    }
+    if (ipHash && !this.ipChatBucket.take(ipHash, now, 1)) {
+      return { ok: false, error: "rate_limited" };
     }
     if (wsAttachment) {
       const res = takeBucketToken(wsAttachment.rlChat, 5, 0.75, now, 1);
@@ -475,6 +500,7 @@ export class RoomModeration {
   }
 
   voteSkip(member, activeCount, { tier = "room", currentTrackOwnerId = null, trackKey = "" } = {}) {
+    if (tier === "radio") return { ok: false, error: "radio_skip_disabled" };
     if (trackKey) this.bindTrack(trackKey);
 
     if (tier === "duet") {

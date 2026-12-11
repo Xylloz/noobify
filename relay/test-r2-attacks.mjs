@@ -375,8 +375,8 @@ async function connectWs(env, door, ticket, ip) {
     body: JSON.stringify({ queue_token: r2.queue_token, peer_match_id: r2.peer_match_id, match_receipt: r2.match_receipt }),
   }), env)).json();
 
-  // Advance 12 hours and re-block -> expiry MUST NOT be extended!
-  addNow(12 * 3600_000);
+  // Advance 10 minutes (within 30m receipt window) and re-block -> expiry MUST NOT be extended!
+  addNow(10 * 60_000);
   const b2 = await (await worker.fetch(new Request("https://relay.example/api/match/chill/block", {
     method: "POST",
     headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.82" },
@@ -385,7 +385,7 @@ async function connectWs(env, door, ticket, ip) {
   check(b2.expires_at === b1.expires_at && b2.extended === false, "R2-Dec: re-blocking does NOT extend expiry");
 
   // Advance past 24h -> BOTH match_blocks rows AND expired salt row are erased!
-  await advanceDir(13 * 3600_000, addNow);
+  await advanceDir(24 * 3600_000, addNow);
   const dir = env.DIRECTORY._obj();
   const blockRows = dir.sql.exec("SELECT COUNT(*) AS c FROM match_blocks").toArray()[0].c;
   const saltRows = dir.sql.exec("SELECT COUNT(*) AS c FROM match_block_salts").toArray()[0].c;

@@ -185,8 +185,18 @@ export function clientIpFromRequest(request) {
   return normalizeIp(request?.headers?.get?.("CF-Connecting-IP") || "");
 }
 
-// Fail-closed readiness gate for v0.6.0 public features: every required binding must be
-// present, DIRECTORY_SECRET >= 32 chars, and OWNER_SECRET (when set) must differ from DIRECTORY_SECRET.
+export const REQUIRED_V060_LIMITERS = [
+  "ROOMS_LIST",
+  "ROOMS_JOIN",
+  "OPENS",
+  "MATCH_ENQUEUE",
+  "MATCH_STATUS",
+  "RADIO_JOIN",
+  "OWNER_ADMIN",
+];
+
+// Fail-closed readiness gate for v0.6.0 public features: every required binding and rate limiter
+// must be present, DIRECTORY_SECRET >= 32 chars, and OWNER_SECRET (when set) must differ from DIRECTORY_SECRET.
 export function checkV060Ready(env) {
   if (!env || env.PUBLIC_ROOMS_ENABLED !== "1") return { ok: false, reason: "disabled" };
   if (!env.PUBLIC_ROOMS || !env.DIRECTORY || !env.MATCHMAKER) {
@@ -197,6 +207,11 @@ export function checkV060Ready(env) {
   }
   if (typeof env.OWNER_SECRET === "string" && env.OWNER_SECRET.length > 0 && constantTimeEqual(env.OWNER_SECRET, env.DIRECTORY_SECRET)) {
     return { ok: false, reason: "secrets_must_differ" };
+  }
+  for (const name of REQUIRED_V060_LIMITERS) {
+    if (!env[name] || typeof env[name].limit !== "function") {
+      return { ok: false, reason: `missing_rate_limiter:${name}` };
+    }
   }
   return { ok: true };
 }
@@ -246,15 +261,15 @@ export async function safeSetAlarm(storage, targetMs, now = Date.now(), minDelay
   return due;
 }
 
-// Per-route Cloudflare rate limit helper (uses dedicated route binding; never shares one
-// tight 12/min bucket across unrelated public endpoints).
+// Per-route Cloudflare rate limit helper (uses dedicated route binding; fails CLOSED if
+// the limiter binding is missing or throws).
 export async function checkRouteRateLimit(env, bindingName, key) {
   const lim = env?.[bindingName];
-  if (!lim || typeof lim.limit !== "function") return true;
+  if (!lim || typeof lim.limit !== "function") return false;
   try {
-    return (await lim.limit({ key })).success;
+    return (await lim.limit({ key })).success === true;
   } catch {
-    return true;
+    return false;
   }
 }
 

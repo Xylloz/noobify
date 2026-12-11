@@ -129,7 +129,10 @@ bucket_name = "noobify-releases"
 #      existing [vars] table above. Flipping PUBLIC_CHAT_ENABLED to "0" or calling
 #      POST /api/admin/chat-kill stops chat immediately in already-open rooms.
 #   3. Uncomment the Durable Object bindings and v3 SQLite migration below.
-#   4. Replace placeholder tracks in src/house_radio_manifest.js and set approved: true.
+#   4. Uncomment ALL SIX [[ratelimits]] blocks below (ROOMS_LIST, ROOMS_JOIN, MATCH_ENQUEUE,
+#      MATCH_STATUS, RADIO_JOIN, OWNER_ADMIN). checkV060Ready refuses to start (503) if any
+#      of these six or OPENS is missing, and checkRouteRateLimit fails closed on errors.
+#   5. Replace placeholder tracks in src/house_radio_manifest.js and set approved: true.
 #
 # [[durable_objects.bindings]]
 # name = "PUBLIC_ROOMS"

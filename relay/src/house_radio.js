@@ -312,11 +312,14 @@ export async function routeRadio(request, env, url) {
     const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
     const cfgRaw = JSON.stringify({ door, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now, tracks: stManifest.tracks, epoch_ms: 0 });
     const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", door, cfgRaw);
-    await stub.fetch(new Request("https://public-room/internal/config", {
+    const cfgRes = await stub.fetch(new Request("https://public-room/internal/config", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": cfgSig },
       body: cfgRaw,
     }));
+    if (!cfgRes || !cfgRes.ok) {
+      return jsonResponse({ error: "station_config_failed", status: cfgRes?.status || 500 }, 503);
+    }
     const joinRaw = JSON.stringify({ role: "listener", name: safeString(parsed.body.name, "Listener") });
     const joinSig = await signInternalAuth(env.DIRECTORY_SECRET, "internal-join", door, joinRaw);
     const res = await stub.fetch(new Request("https://public-room/internal/join", {

@@ -36,7 +36,10 @@ export const REVIEW_HIDE_TTL_MS = 60 * 60_000;
 // Single configurable lifetime constant for cross-vibe matchmaker blocks AND salt rotation
 // (24 hours by default; set env.MATCH_BLOCK_TTL_MS = "0" for session-only with zero DB writes).
 export const MATCH_BLOCK_TTL_MS = 24 * 3600_000;
-export const MAX_BLOCKS_PER_USER = 50;
+// Match receipts live at most 30 minutes (R4-B4: never 24h when nobody blocks!).
+export const MATCH_RECEIPT_TTL_MS = 30 * 60_000;
+export const ACTIVE_ROOM_TTL_MS = 2 * 3600_000;
+export const MAX_BLOCKS_PER_USER = 250;
 export const MAX_TOTAL_BLOCKS = 100_000;
 export const QUICK_JOIN_MIN_LISTENERS = 2;
 export const QUICK_JOIN_MAX_FILL_RATIO = 0.8;
@@ -183,9 +186,11 @@ export class Directory {
       silentCutoff,
     );
     this.sql.exec("DELETE FROM room_hides WHERE expires_at <= ?", now);
-    this.sql.exec("DELETE FROM delist_tombstones WHERE expires_at <= ?", now);
+    // expires_at = 0 means permanent owner delist (only removed on owner approve!).
+    this.sql.exec("DELETE FROM delist_tombstones WHERE expires_at > 0 AND expires_at <= ?", now);
     this.sql.exec("DELETE FROM match_blocks WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM match_receipts WHERE expires_at <= ?", now);
+    this.sql.exec("DELETE FROM active_rooms WHERE updated_at < ?", now - ACTIVE_ROOM_TTL_MS);
     // Erase expired salts no longer referenced by any live block or live receipt!
     this.sql.exec(
       `DELETE FROM match_block_salts
@@ -197,6 +202,9 @@ export class Directory {
   }
 
   async scheduleAlarm(now) {
+    // Advisory fix: prune any already-expired rows first so another route can NEVER cancel
+    // the alarm while expired block/receipt rows remain!
+    this.pruneStale(now);
     const r1 = this.sql.exec(
       "SELECT MIN(last_heartbeat) AS min_hb, MIN(CASE WHEN playing = 0 THEN last_playing_at ELSE NULL END) AS min_silent FROM rooms",
     ).toArray()[0];
@@ -383,13 +391,13 @@ export class Directory {
         this.sql.exec("UPDATE rooms SET delisted = 0 WHERE door = ?", door);
         this.sql.exec("DELETE FROM delist_tombstones WHERE door = ?", door);
       } else {
+        // Owner delist is permanent (expires_at = 0) until the owner explicitly restores it!
         this.sql.exec("UPDATE rooms SET delisted = 1 WHERE door = ?", door);
         this.sql.exec(
-          `INSERT INTO delist_tombstones (door, delisted_at, expires_at) VALUES (?, ?, ?)
-           ON CONFLICT(door) DO UPDATE SET delisted_at = excluded.delisted_at, expires_at = excluded.expires_at`,
+          `INSERT INTO delist_tombstones (door, delisted_at, expires_at) VALUES (?, ?, 0)
+           ON CONFLICT(door) DO UPDATE SET delisted_at = excluded.delisted_at, expires_at = 0`,
           door,
           now,
-          now + DELIST_TOMBSTONE_MS,
         );
       }
       await this.scheduleAlarm(now);
@@ -427,7 +435,8 @@ export class Directory {
         return jsonResponse({ error: "invalid_receipt" }, 400);
       }
       const receiptId = randomToken(32);
-      const exp = now + ttl;
+      // R4-B4: receipts expire in at most 30 minutes on their own schedule (never 24h!).
+      const exp = now + Math.min(ttl, MATCH_RECEIPT_TTL_MS);
       this.sql.exec(
         "INSERT INTO match_receipts (receipt_id, my_hash, peer_hash, peer_match_id, salt_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
         receiptId,
@@ -557,11 +566,18 @@ export class Directory {
       }
 
       this.pruneStale(now);
-      const tomb = this.sql.exec("SELECT 1 AS hit FROM delist_tombstones WHERE door = ? AND expires_at > ?", door, now).toArray()[0];
+      const tomb = this.sql.exec("SELECT 1 AS hit FROM delist_tombstones WHERE door = ? AND (expires_at = 0 OR expires_at > ?)", door, now).toArray()[0];
       if (tomb) {
         this.sql.exec("DELETE FROM rooms WHERE door = ?", door);
         return jsonResponse({ ok: true, door, delisted: true });
       }
+      // Refresh active_rooms heartbeat timestamp so live rooms stay on the kill fan-out list.
+      this.sql.exec(
+        `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+         ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+        door,
+        now,
+      );
 
       const title = clean(safeString(body.title, "Public Room"), 48) || "Public Room";
       const rawTag = safeString(body.tag).toLowerCase();
@@ -643,13 +659,13 @@ export class Directory {
         this.sql.exec("DELETE FROM rooms WHERE door = ?", door);
         this.sql.exec("DELETE FROM active_rooms WHERE door = ?", door);
       } else {
+        // Owner delist is permanent (expires_at = 0) until the owner explicitly restores it!
         this.sql.exec("UPDATE rooms SET delisted = 1 WHERE door = ?", door);
         this.sql.exec(
-          `INSERT INTO delist_tombstones (door, delisted_at, expires_at) VALUES (?, ?, ?)
-           ON CONFLICT(door) DO UPDATE SET delisted_at = excluded.delisted_at, expires_at = excluded.expires_at`,
+          `INSERT INTO delist_tombstones (door, delisted_at, expires_at) VALUES (?, ?, 0)
+           ON CONFLICT(door) DO UPDATE SET delisted_at = excluded.delisted_at, expires_at = 0`,
           door,
           now,
-          now + DELIST_TOMBSTONE_MS,
         );
       }
       await this.scheduleAlarm(now);
@@ -778,7 +794,7 @@ function checkOwnerBearer(request, env) {
   return { ok: true };
 }
 
-async function deliverChatKillWithRetry(env, door, raw) {
+async function deliverChatKillWithRetry(env, stub, door, raw) {
   const roomStub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(door));
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -788,10 +804,23 @@ async function deliverChatKillWithRetry(env, door, raw) {
         headers: { "content-type": "application/json", "X-Noobify-Door": door, "X-Noobify-Room-Auth": rSig },
         body: raw,
       }));
-      if (res && res.ok) return true;
+      if (res && res.ok) return { ok: true, gone: false };
+      if (res && (res.status === 404 || res.status === 410)) {
+        // Advisory fix: room is already closed/gone; remove it from active_rooms so the kill list never grows unbounded!
+        try {
+          const delRaw = JSON.stringify({ door, active: false });
+          const delSig = await signInternalAuth(env.DIRECTORY_SECRET, "active-room", door, delRaw);
+          await stub.fetch(new Request("https://directory/internal/active-room", {
+            method: "POST",
+            headers: { "content-type": "application/json", "X-Noobify-Room-Auth": delSig },
+            body: delRaw,
+          }));
+        } catch {}
+        return { ok: false, gone: true };
+      }
     } catch {}
   }
-  return false;
+  return { ok: false, gone: false };
 }
 
 export async function routeDirectory(request, env, ctx, url) {
@@ -829,14 +858,16 @@ export async function routeDirectory(request, env, ctx, url) {
     const data = await dirRes.json();
     // Fan out to ALL active rooms (listed, unlisted, duets), retry once, count ONLY real deliveries!
     const activeDoors = Array.isArray(data.active_doors) ? data.active_doors : [];
-    const results = await Promise.all(activeDoors.map((door) => deliverChatKillWithRetry(env, door, raw)));
-    const notifiedRooms = results.filter(Boolean).length;
+    const results = await Promise.all(activeDoors.map((door) => deliverChatKillWithRetry(env, stub, door, raw)));
+    const notifiedRooms = results.filter((r) => r.ok).length;
+    const prunedRooms = results.filter((r) => r.gone).length;
     return jsonResponse({
       ok: true,
       chat_killed: data.chat_killed,
       updated_at: data.updated_at,
       notified_rooms: notifiedRooms,
-      failed_rooms: activeDoors.length - notifiedRooms,
+      failed_rooms: activeDoors.length - notifiedRooms - prunedRooms,
+      pruned_rooms: prunedRooms,
     });
   }
 
@@ -887,14 +918,11 @@ export async function routeDirectory(request, env, ctx, url) {
     return res;
   }
 
-  // GET /api/rooms (dedicated ROOMS_LIST rate limiter + 5 s Cache API edge TTL)
+  // GET /api/rooms (5 s Cache API edge TTL checked BEFORE ROOMS_LIST rate limiter so
+  // 30 honest users behind one NAT refreshing the cached lobby never get locked out!)
   if (url.pathname === "/api/rooms" || url.pathname === "/api/rooms/") {
     if (request.method !== "GET") {
       return new Response("GET only\n", { status: 405, headers: { allow: "GET" } });
-    }
-    const ip = clientIpFromRequest(request);
-    if (!(await checkRouteRateLimit(env, "ROOMS_LIST", ip))) {
-      return jsonResponse({ error: "rate_limited" }, 429);
     }
     const { url: canonUrl, unknownTag, limit, offset } = normalizeRoomsCacheUrl(url);
     const cache = globalThis.caches?.default;
@@ -902,6 +930,10 @@ export async function routeDirectory(request, env, ctx, url) {
     if (cache) {
       const hit = await cache.match(cacheKey);
       if (hit) return hit;
+    }
+    const ip = clientIpFromRequest(request);
+    if (!(await checkRouteRateLimit(env, "ROOMS_LIST", ip))) {
+      return jsonResponse({ error: "rate_limited" }, 429);
     }
 
     let res;
