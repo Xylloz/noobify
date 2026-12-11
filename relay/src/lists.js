@@ -275,8 +275,8 @@ export async function listPage(request, env, url, id) {
 <link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
 <style>
 ${style(art)}
-.list{list-style:none;padding:0;margin:4px 0 16px;max-height:340px;overflow:auto;border-top:1px solid var(--line)}
-.list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--line);font-size:15px}
+.list{list-style:none;padding:0;margin:4px 0 16px;max-height:340px;overflow:auto;border-top:1px solid var(--border-strong)}
+.list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--border);font-size:15px}
 .list .n{color:var(--dim);min-width:2ch;text-align:right;font-variant-numeric:tabular-nums}
 .list .tt{overflow-wrap:anywhere}
 .list .ta{display:block;color:var(--dim);font-size:13px}

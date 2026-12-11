@@ -6,6 +6,7 @@
 //   - any text drawn reads under 4.5:1 (3:1 for large text) against what is drawn
 //     behind it: measured on the pixels, every glyph box's background as painted with
 //     the words taken away, over gradients, pictures and the hero's wall too,
+//   - a word is broken across two lines (as a narrow table can, mid-word),
 //   - an old link no longer leads anywhere,
 // and writes every shot, full size, and a contact sheet of them to OUT:
 //   PLAYWRIGHT=/path/to/node_modules/playwright OUT=/tmp/shots node site/tools/shots.mjs
@@ -133,6 +134,25 @@ const CALM = `*, *::before, *::after { transition: none !important; animation-pl
 
 // Pictures that show nothing: a box whose pixels barely vary (a blank, a black frame)
 // is one. `boxes` are every picture and clip that should be seen.
+// Words broken across two lines: a run of letters (with any comma or full stop after
+// it) whose own glyphs sit on more than one line. Hyphenated and slashed words may break
+// where they join; code wraps where it must.
+const SPLIT = () => {
+  const out = [];
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    const el = n.parentElement;
+    if (!el || el.closest("code, pre, kbd, script, style, [hidden], .sr") || !el.getClientRects().length) continue;
+    for (const m of n.textContent.matchAll(/[\p{L}\p{N}'’]+[,.;:]?/gu)) {
+      if (m[0].length < 2) continue;
+      const r = document.createRange();
+      r.setStart(n, m.index); r.setEnd(n, m.index + m[0].length);
+      const tops = new Set([...r.getClientRects()].filter((q) => q.width > 0).map((q) => Math.round(q.top)));
+      if (tops.size > 1) out.push(m[0]);
+    }
+  }
+  return out;
+};
 const BLANK = async ({ shot, boxes }) => {
   const img = new Image();
   img.src = shot;
@@ -302,6 +322,8 @@ for (const theme of themes) {
       const media = await ruler.evaluate(BLANK, { shot: png(whole), boxes: await page.evaluate(MEDIA) });
       const blank = media.filter((m) => m.sd < 4);
       check(late.length === 0 && blank.length === 0, `${tag}: all ${media.length} pictures and clips show something${late.length ? "; still loading: " + late.join(", ") : ""}${blank.length ? "; blank: " + blank.map((m) => `${m.clip || m.what} (${m.sd.toFixed(1)})`).join(", ") : ""}`);
+      const split = await page.evaluate(SPLIT);
+      check(split.length === 0, `${tag}: no word broken across two lines${split.length ? ": " + split.slice(0, 8).join(", ") : ""}`);
       const boxes = await page.evaluate(BOXES);
       await lay(page, HIDE);
       await page.waitForTimeout(60);

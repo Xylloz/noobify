@@ -228,7 +228,9 @@ in the app or on the website: nothing reports what you play. See
 
 noobify is written in Rust with [egui](https://github.com/emilk/egui).
 
-You need Windows and Rust stable (2024 edition):
+You need Rust stable (2024 edition). It builds on Windows, macOS (Apple Silicon) and
+Linux x86_64; on Linux, install ALSA's and OpenSSL's headers first (on Ubuntu:
+`sudo apt install libasound2-dev libssl-dev pkg-config`):
 
 ```
 git clone https://github.com/Xylloz/noobify
@@ -237,7 +239,8 @@ cargo build --release
 ```
 
 noobify plays YouTube and SoundCloud through yt-dlp, ffmpeg and Deno. A release ships
-them in `tools\` next to `noobify.exe`. Your own build uses winget's copies instead:
+them in `tools\` next to `noobify.exe`. Your own build on Windows uses winget's copies
+instead (on macOS and Linux, your package manager's):
 
 ```
 winget install yt-dlp.yt-dlp
@@ -247,12 +250,14 @@ winget install DenoLand.Deno
 
 Add `--offscreen` to keep a test window off your desktop and unfocused.
 
-To build what's handed to other people, run `./package.sh` in WSL or Git Bash: it builds
+To build the Windows release, run `./package.sh` in WSL or Git Bash: it builds
 with the `dist` profile and makes `dist/Noobify-<version>.zip` (portable) and, when
 [Inno Setup 6](https://jrsoftware.org/isinfo.php) is installed
 (`winget install JRSoftware.InnoSetup`), `dist/Noobify-<version>-setup.exe`. Either way it
 comes with yt-dlp, ffmpeg and Deno, so nothing else has to be installed to run it.
 `./package.sh --check` only says which Inno Setup and tools a build would use.
+The macOS and Linux releases come from `scripts/package-macos.sh` and
+`scripts/package-linux.sh`, as [the release workflow](.github/workflows/release.yml) runs them.
 
 ### Demo mode
 

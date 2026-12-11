@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>noobify: all your music, one quiet player</title>
-<meta name="description" content="A free, open-source music player, native and written in Rust: Windows first, with macOS (Apple Silicon, preview) and Linux builds. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no analytics.">
+<meta name="description" content="A free, open-source music player, native and written in Rust: Windows first, with macOS (Apple Silicon, preview) and Linux builds. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No ads, no account, no third-party analytics.">
 <link rel="canonical" href="https://noobify.xyz/">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#000000">
@@ -48,7 +48,7 @@
     {
       "@type": "SoftwareApplication",
       "name": "Noobify",
-      "description": "A lightweight, open-source desktop music player, native and written in Rust: Windows first, with an unsigned macOS (Apple Silicon) preview and a Linux x86_64 build. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no analytics.",
+      "description": "A lightweight, open-source desktop music player, native and written in Rust: Windows first, with an unsigned macOS (Apple Silicon) preview and a Linux x86_64 build. Your own music files, YouTube, SoundCloud and your Spotify library and playlists in one library that plays offline, with timed lyrics, music videos lined up with the record and Discord listening parties. No ads, no account, no third-party analytics.",
       "softwareVersion": "0.5.5",
       "operatingSystem": "Windows 10, Windows 11, macOS (Apple Silicon, preview), Linux (x86_64, glibc 2.39+)",
       "applicationCategory": "MultimediaApplication",
@@ -91,7 +91,7 @@
         {
           "@type": "Question",
           "name": "What data do you keep?",
-          "acceptedAnswer": { "@type": "Answer", "text": "Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (%APPDATA%\\noobify). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The privacy page has the details." }
+          "acceptedAnswer": { "@type": "Answer", "text": "Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (%APPDATA%\\noobify). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The relay also counts downloads as a plain total, and update checks once a day per address through a salted hash deleted at the day's end. The privacy page has the details." }
         },
         {
           "@type": "Question",
@@ -140,7 +140,7 @@
       <a href="#faq">FAQ</a>
     </nav>
     <details class="theme-menu">
-      <summary aria-label="Theme for this page"><span class="sw sw-now" aria-hidden="true"></span><span data-theme-name>Midnight</span></summary>
+      <summary><span class="sw sw-now" aria-hidden="true"></span><span class="sr">Theme: </span><span data-theme-name>Midnight</span></summary>
       <div class="theme-list" role="group" aria-label="Paint this page in a theme">
           <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
           <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
@@ -338,7 +338,7 @@
           <div class="tile-copy">
             <p class="tag">Listening parties</p>
             <h3>Press play together.</h3>
-            <p>Send a link and listen in sync with up to 10 friends. One shared queue, live reactions, and a chaptered recap card when the night ends. Friends need only noobify: no noobify account required.</p>
+            <p>Send a link and listen in sync with up to nine friends. One shared queue, live reactions, and a chaptered recap card when the night ends. Friends need only noobify: no noobify account required.</p>
             <p>With Discord open, your profile shows the song, its cover and how far in you are, and a party gives your status a button to join it. One switch in Settings turns it off.</p>
           </div>
           <div class="clip clip-party" data-clip="party">
@@ -496,21 +496,22 @@
         </article>
       </div>
 
-      <div class="row r-trio">
-        <article class="tile t-foryou reveal">
-          <div class="tile-copy">
-            <p class="tag">Discovery</p>
-            <h3>More ways in.</h3>
-            <p>YouTube's autoplay only asks YouTube. noobify asks YouTube, what Last.fm's listeners play next to the song, the music catalog and, if you're signed in, Spotify. A radio never plays a song twice, and it spaces each artist out.</p>
-          </div>
-          <dl class="rows">
-            <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
-            <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
-            <div><dt>Smart shuffle</dt><dd>Mixes songs like the playlist into your shuffle, one after every two or three of yours, marked so you see them coming.</dd></div>
-            <div><dt>Autoplay</dt><dd>When your queue ends, about ten songs picked for you are always waiting in Next up.</dd></div>
-            <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
-          </dl>
-        </article>
+      <article class="tile t-foryou t-wide reveal">
+        <div class="tile-copy">
+          <p class="tag">Discovery</p>
+          <h3>More ways in.</h3>
+          <p>YouTube's autoplay only asks YouTube. noobify asks YouTube, what Last.fm's listeners play next to the song, the music catalog and, if you're signed in, Spotify. A radio never plays a song twice, and it spaces each artist out.</p>
+        </div>
+        <dl class="rows">
+          <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
+          <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
+          <div><dt>Smart shuffle</dt><dd>Mixes songs like the playlist into your shuffle, one after every two or three of yours, marked so you see them coming.</dd></div>
+          <div><dt>Autoplay</dt><dd>When your queue ends, about ten songs picked for you are always waiting in Next up.</dd></div>
+          <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
+        </dl>
+      </article>
+
+      <div class="row r-pair r-small">
         <article class="tile t-mini reveal">
           <div class="tile-copy">
             <p class="tag">Mini player</p>
@@ -553,12 +554,11 @@
         <div><dt>Last.fm</dt><dd>Scrobbles what you play, if you want it to.</dd></div>
         <div><dt>Your size and font</dt><dd>Default, Large or Larger (Ctrl+= and Ctrl+-), in Segoe UI, JetBrains Mono, Cascadia Code or Bahnschrift.</dd></div>
         <div><dt>Your formats</dt><dd>MP3, FLAC, ALAC, WAV, M4A, AAC, OGG, Opus, WMA and AIFF.</dd></div>
-        <div><dt>Updates itself</dt><dd>Each update is checked before it's installed. Never asks for admin rights.</dd></div>
+        <div><dt>Updates itself</dt><dd>Each update is checked before it's installed, never asks for admin rights, and Settings can put an earlier version back.</dd></div>
         <div><dt>Keeps playing</dt><dd>Cached tracks play offline instantly, and SoundCloud fills in automatically if YouTube hiccups.</dd></div>
         <div><dt>One artist, one page</dt><dd>An artist on Spotify, YouTube and SoundCloud gets a single page, followed once.</dd></div>
         <div><dt>Follow anyone</dt><dd>YouTube channels and SoundCloud profiles too, each with its own artist radio.</dd></div>
         <div><dt>Party recap</dt><dd>When a party ends: who came, who picked the most, its anthem and every song played.</dd></div>
-        <div><dt>Version rollback</dt><dd>Don't like an update? Settings puts an earlier one back.</dd></div>
         <div><dt>60-second tour</dt><dd>A short walkthrough of the app that lights up each part as it explains it.</dd></div>
       </dl>
     </div>
@@ -692,7 +692,7 @@
           </tr>
           <tr>
             <th scope="row">Listening parties and Discord status</th>
-            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Up to 10, with Discord status</span></td>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>You and 9 friends, on Discord too</span></td>
             <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Spotify listeners only</span></td>
             <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
             <td data-col="local"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No</span></td>
@@ -701,7 +701,7 @@
             <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Send a link and listen in sync: one shared queue, live reactions and a recap at the end. Friends need only noobify, and your Discord status shows the song and a button to join.</p></details></td>
           </tr>
           <tr>
-            <th scope="row">A real Windows app</th>
+            <th scope="row">A native desktop app</th>
             <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, native</span></td>
             <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Chromium inside</span></td>
             <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, a web app</span></td>
@@ -715,7 +715,7 @@
             <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually none</span></td>
           </tr>
           <tr class="why">
-            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no analytics. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>noobify is open source under the GPL-3.0, with no noobify account, no ads and no third-party analytics. Signing in to Spotify is optional, only to bring your Spotify library over.</p></details></td>
           </tr>
           <tr>
             <th scope="row">Phone apps</th>
@@ -753,11 +753,11 @@
       <p class="no-js-note">With JavaScript on, the seven themes here repaint the page. Without it, it stays in Midnight.</p>
       <div class="theme-side">
         <dl class="readout" aria-label="The colours of the theme this page wears, from the app">
-          <div><i class="rc-bg" aria-hidden="true"></i><span><dt>ground</dt><dd data-token="bg">#000000</dd></span></div>
-          <div><i class="rc-text" aria-hidden="true"></i><span><dt>text</dt><dd data-token="text">#dddee2</dd></span></div>
-          <div><i class="rc-dim" aria-hidden="true"></i><span><dt>dim</dt><dd data-token="dim">#80838c</dd></span></div>
-          <div><i class="rc-accent" aria-hidden="true"></i><span><dt>accent</dt><dd data-token="accent">#606ef5</dd></span></div>
-          <div><i class="rc-accent-2" aria-hidden="true"></i><span><dt>accent 2</dt><dd data-token="accent-2">#7aa2ff</dd></span></div>
+          <div class="rc-bg"><dt>ground</dt><dd data-token="bg">#000000</dd></div>
+          <div class="rc-text"><dt>text</dt><dd data-token="text">#dddee2</dd></div>
+          <div class="rc-dim"><dt>dim</dt><dd data-token="dim">#80838c</dd></div>
+          <div class="rc-accent"><dt>accent</dt><dd data-token="accent">#606ef5</dd></div>
+          <div class="rc-accent-2"><dt>accent 2</dt><dd data-token="accent-2">#7aa2ff</dd></div>
         </dl>
         <p class="theme-about" aria-live="polite"><span data-theme-about>Midnight: Pure black, deep blue.</span> The app at the top of the page wears it where it has been captured.</p>
       </div>
@@ -790,7 +790,7 @@
         </div>
         <dl class="rows">
           <div><dt>A noobify account</dt><dd>There isn't one, and there never will be.</dd></div>
-          <div><dt>Ads, trackers or analytics</dt><dd>None in the app or on this page. Nothing reports what you play.</dd></div>
+          <div><dt>Ads or third-party analytics</dt><dd>None in the app or on this page. Nothing reports what you play.</dd></div>
           <div><dt>Changes to your Spotify</dt><dd>noobify reads your playlists, likes and albums, and never writes.</dd></div>
         </dl>
       </article>
@@ -850,11 +850,11 @@
         </details>
         <details>
           <summary>What data do you keep?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
+          <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. The relay also counts downloads as a plain total, and update checks once a day per address through a salted hash deleted at the day's end. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
         </details>
         <details>
           <summary>How is it different from Spotify's app?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Spotify's desktop app is a web page running on Chromium, and it plays Spotify. noobify is a native Windows program with no browser inside. It plays your Spotify library beside your own files, YouTube and SoundCloud, with no ads of its own, and it keeps your library on your disk.</p>
+          <p>Spotify's desktop app is a web page running on Chromium, and it plays Spotify. noobify is a native program with no browser inside. It plays your Spotify library beside your own files, YouTube and SoundCloud, with no ads of its own, and it keeps your library on your disk.</p>
         </details>
         <details>
           <summary>How much memory does it use?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>

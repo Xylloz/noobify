@@ -402,13 +402,29 @@ kbd {
   .r-media > .tile > .clip, .r-media > .tile > .crop { align-self: start; }
   /* Widths in proportion to the pictures' shapes, so their heights match. */
   .r-pair:has(.t-viz) { --cols: minmax(0, 2.192fr) minmax(0, 2.093fr); }
-  /* Three to a row: two across on a tablet, the third under them. */
+  /* Three to a row: two across on a tablet, the third under them, across the row with
+     its words beside its picture, so no half of a row is left empty. */
   .r-trio { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: auto auto auto auto; }
+  .r-trio > .tile:nth-child(3) {
+    grid-column: 1 / -1; grid-row: auto; grid-template-rows: auto;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); align-items: center;
+  }
+  .r-trio > .tile:nth-child(3) > .clip, .r-trio > .tile:nth-child(3) > .crop { align-self: stretch; border-width: 0 0 0 1px; border-left: 1px solid var(--border); }
+  /* The mini player's picture in the middle of the space the shortcuts beside it take. */
+  .r-small .mini-shot { align-self: center; }
   /* Online speed's clip beside the disk tile's listing: the clip sets the height. */
   .r-pair:has(.t-speed-net) > .tile > .clip { align-self: start; }
 }
+/* On a tablet, lyrics beside party: widths in their pictures' proportions too. */
+@media (min-width: 720px) and (max-width: 1079px) {
+  .r-trio:has(.t-party) { grid-template-columns: minmax(0, 1.475fr) minmax(0, 1.096fr); }
+}
 @media (min-width: 1080px) {
   .r-trio { grid-template-columns: var(--cols, repeat(3, minmax(0, 1fr))); grid-template-rows: auto auto; }
+  .r-trio > .tile:nth-child(3) { grid-column: auto; grid-row: span 2; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr); align-items: stretch; }
+  .r-trio > .tile:nth-child(3) > .clip, .r-trio > .tile:nth-child(3) > .crop { align-self: start; border-width: 1px 0 0; border-left: 0; border-top: 1px solid var(--border); }
+  /* A tile as wide as the row: its list's five rows side by side under its words. */
+  .t-wide > .rows { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); column-gap: 24px; }
   /* Lyrics, party and search: widths in their pictures' proportions, heights alike. */
   .r-trio:has(.t-party) { --cols: minmax(0, 1.475fr) minmax(0, 1.096fr) minmax(0, 1.007fr); }
 }
@@ -532,8 +548,9 @@ kbd {
   display: grid; gap: 1px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   background: var(--border); border: 1px solid var(--border); border-radius: var(--r-tile); overflow: hidden;
 }
-.readout div { display: flex; align-items: center; gap: 10px; padding: 12px 14px; background: var(--tile); }
-.readout i { flex: none; width: 18px; height: 18px; border-radius: var(--r-ctl); background: var(--c); box-shadow: inset 0 0 0 1px rgba(140, 140, 150, 0.45); }
+.readout div { display: grid; grid-template-columns: 18px minmax(0, 1fr); column-gap: 10px; align-items: center; padding: 12px 14px; background: var(--tile); }
+.readout div::before { content: ""; grid-row: 1 / 3; width: 18px; height: 18px; border-radius: var(--r-ctl); background: var(--c); box-shadow: inset 0 0 0 1px rgba(140, 140, 150, 0.45); }
+.readout dt, .readout dd { grid-column: 2; }
 .readout dt { font: 500 0.75rem/1.2 var(--mono); color: var(--dim); }
 .readout dd { font: 600 0.875rem/1.3 var(--mono); color: var(--text); }
 .theme-side { display: grid; gap: 12px; align-content: start; }
@@ -648,6 +665,12 @@ kbd {
   font: 500 0.8125rem/1.5 var(--mono); color: var(--text); white-space: pre;
 }
 .cmd .c { color: var(--dim); }
+/* A phone: long lines fold, at a hyphen or a dot where they can, so none is cut off. */
+@media (max-width: 599px) { .cmd { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.75rem; } }
+/* The plate in the theme a returning visitor picked, from the first paint: theme.js
+   sets data-theme in the head, so its capture shows before noobify.js runs. */
+[data-theme="ember"] .plate-shot[data-shot="ember"], [data-theme="skyline"] .plate-shot[data-shot="skyline"] { display: block; }
+[data-theme="ember"] .plate-shot[data-shot="midnight"], [data-theme="skyline"] .plate-shot[data-shot="midnight"] { display: none; }
 
 /* A page of words (privacy) and the page that isn't there (404). */
 .page { padding: 56px 0 96px; }
@@ -879,6 +902,10 @@ kbd {
   .spec-list { grid-template-columns: minmax(0, 1fr); }
   .get-spec { grid-template-columns: minmax(0, 1fr); }
   .vs label { padding: 0 6px; font-size: 0.8125rem; }
+}
+/* Under 480px three answers across would break words in two, so each question goes
+   over its two answers. */
+@media (max-width: 479px) {
   .compare thead th, .compare thead .us { padding-inline: 6px; font-size: 0.875rem; }
   .us-name img { width: 16px; height: 16px; }
   .compare tbody td.us, .compare tr.why td { padding-inline: 6px; }

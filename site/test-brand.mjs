@@ -79,6 +79,13 @@ const read = (f) => readFileSync(new URL(f, root), "utf8");
     check(src.includes("rootVars()") || src.includes("style(null)"), `relay/src/${f}: its page wears brand.js's tokens`);
   }
   check(vars.includes("--bg: #000000;") && vars.includes("--accent: #606ef5;"), "and they are Midnight's");
+  // Every custom property the relay's pages use is one brand.js defines, or one the page
+  // sets itself: an old name (such as --line) would draw nothing.
+  for (const f of ["page.js", "lists.js", "releases.js", "discord.js"]) {
+    const src = read(`relay/src/${f}`);
+    const unknown = [...new Set([...src.matchAll(/var\((--[a-z0-9-]+)/g)].map((m) => m[1]))].filter((v) => !vars.includes(`${v}:`) && !src.includes(`${v}:`));
+    check(unknown.length === 0, `relay/src/${f}: every var() it uses is defined${unknown.length ? ": not " + unknown.join(", ") : ""}`);
+  }
 }
 
 // ---- Contrast of every pair the pages draw words in. ------------------------------------
