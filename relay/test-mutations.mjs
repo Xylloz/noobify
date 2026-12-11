@@ -1,10 +1,10 @@
-// Comprehensive single-rule mutation runner (Round 3 Blocker 11):
-// Tests 130 security rules across all 7 v0.6.0 source files (every signature check,
+// Comprehensive single-rule mutation runner (Round 4 Blocker 9):
+// Tests all 145 security rules across all 7 v0.6.0 source files (every signature check,
 // role gate, cap, limit, filter, expiry, erase, alarm guard, and fail-closed branch).
 // Hardened runner:
 //   1. Runs a clean baseline of every referenced test file FIRST (aborts on any baseline failure).
-//   2. Missing file, missing target string, no-op replacement, or syntax error (`node --check`)
-//      is recorded as an ERROR — NEVER counted as KILLED.
+//   2. Missing file, missing target string, no-op replacement, syntax error (`node --check`),
+//      or test TIMEOUT (exit 124) is recorded as an ERROR — NEVER counted as KILLED.
 //   3. Runs in isolated temp directories (never mutates the working tree).
 //   nice -n 19 node relay/test-mutations.mjs
 
@@ -28,13 +28,13 @@ const MUTATIONS = [
   { id: "R07_checkV060Ready_same_secret", file: "src/auth_utils.js", find: 'if (typeof env.OWNER_SECRET === "string" && env.OWNER_SECRET.length > 0 && constantTimeEqual(env.OWNER_SECRET, env.DIRECTORY_SECRET)) {', replace: "if (false) {", test: "test-rules-coverage.mjs" },
   { id: "R08_readJsonBody_4kb_cap", file: "src/auth_utils.js", find: "if (ENCODER.encode(text).byteLength > maxBytes) {", replace: "if (false) {", test: "test-stage-b-abuse.mjs" },
   { id: "R09_safeSetAlarm_refuse_past", file: "src/auth_utils.js", find: "const due = Math.max(floor, Math.floor(targetMs));", replace: "const due = Math.floor(targetMs);", test: "test-r3-coverage.mjs" },
-  { id: "R10_checkRouteRateLimit_enforce", file: "src/auth_utils.js", find: "return (await lim.limit({ key })).success;", replace: "return true;", test: "test-r3-coverage.mjs" },
+  { id: "R10_checkRouteRateLimit_enforce", file: "src/auth_utils.js", find: "return (await lim.limit({ key })).success === true;", replace: "return true;", test: "test-r3-coverage.mjs" },
 
   // === public_room.js (R11..R70) ===
   { id: "R11_isAllowedOrigin", file: "src/public_room.js", find: "if (DEFAULT_ORIGINS.has(origin)) return true;", replace: "return true;", test: "test-public-room.mjs" },
   { id: "R12_validateArtUrl_allowlist", file: "src/public_room.js", find: "if (!ALLOWED_ART_HOSTS.has(u.hostname.toLowerCase())) return null;", replace: "if (false) return null;", test: "test-stage-b-abuse.mjs" },
   { id: "R13_validateSoundCloudUrl", file: "src/public_room.js", find: 'if (u.hostname !== "soundcloud.com" && u.hostname !== "www.soundcloud.com") return null;', replace: "if (false) return null;", test: "test-public-room.mjs" },
-  { id: "R14_validateTrack_slur_name", file: "src/public_room.js", find: 'if (containsSlur(name)) return { ok: false, error: "blocked_text" };', replace: 'if (false) return { ok: false, error: "blocked_text" };', test: "test-stage-b-abuse.mjs" },
+  { id: "R14_validateTrack_slur_name", file: "src/public_room.js", find: 'if (containsSlur(name, { joinSpacedLetters: false })) return { ok: false, error: "blocked_text" };', replace: 'if (false) return { ok: false, error: "blocked_text" };', test: "test-stage-b-abuse.mjs" },
   { id: "R15_validateTrack_uri_allowlist", file: "src/public_room.js", find: 'if (typeof track.uri !== "string" || !ALLOWED_URI_RE.test(track.uri)) {', replace: "if (false) {", test: "test-r2-attacks.mjs" },
   { id: "R16_validateTrack_yt_id", file: "src/public_room.js", find: 'if (typeof track.yt_id !== "string" || !YT_ID_RE.test(track.yt_id)) {', replace: "if (false) {", test: "test-public-room.mjs" },
   { id: "R17_validateNow_7600_cap", file: "src/public_room.js", find: "if (ENCODER.encode(JSON.stringify({ now })).byteLength > MAX_NOW_BYTES) {", replace: "if (false) {", test: "test-rules-coverage.mjs" },
@@ -77,13 +77,13 @@ const MUTATIONS = [
   { id: "R54_auth_ticket_deleted_bool", file: "src/public_room.js", find: "if (!rec || !deleted || rec.room !== this.door || now > rec.exp) {", replace: "if (!rec || rec.room !== this.door || now > rec.exp) {", test: "test-rules-coverage.mjs" },
   { id: "R55_auth_ticket_room_check", file: "src/public_room.js", find: "if (!rec || !deleted || rec.room !== this.door || now > rec.exp) {", replace: "if (!rec || !deleted || now > rec.exp) {", test: "test-rules-coverage.mjs" },
   { id: "R56_auth_ticket_expiry", file: "src/public_room.js", find: "if (!rec || !deleted || rec.room !== this.door || now > rec.exp) {", replace: "if (!rec || !deleted || rec.room !== this.door) {", test: "test-rules-coverage.mjs" },
-  { id: "R57_auth_ip_ban_check", file: "src/public_room.js", find: "if (ipHash && (await this.moderation.isHashBanned(this.state.storage, ipHash))) {", replace: "if (false) {", test: "test-rules-coverage.mjs" },
-  { id: "R58_auth_seat_cap", file: "src/public_room.js", find: 'if (this.authedSockets().length >= this.cap) {\n      ws.send(JSON.stringify({ error: "room_full" }));', replace: 'if (false) {\n      ws.send(JSON.stringify({ error: "room_full" }));', test: "test-rules-coverage.mjs" },
+  { id: "R57_auth_ip_ban_check", file: "src/public_room.js", find: 'if (ipHash && rec.role !== "host" && (await this.moderation.isHashBanned(this.state.storage, ipHash))) {', replace: "if (false) {", test: "test-rules-coverage.mjs" },
+  { id: "R58_auth_seat_cap", file: "src/public_room.js", find: 'if (authedNow.length >= this.cap) {\n      ws.send(JSON.stringify({ error: "room_full" }));', replace: 'if (false) {\n      ws.send(JSON.stringify({ error: "room_full" }));', test: "test-rules-coverage.mjs" },
   { id: "R59_auth_name_filter", file: "src/public_room.js", find: "if (!filtered.ok) {\n        ws.send(JSON.stringify({ error: filtered.error }));", replace: "if (false) {\n        ws.send(JSON.stringify({ error: filtered.error }));", test: "test-rules-coverage.mjs" },
   { id: "R60_chat_sync_token_before_dir", file: "src/public_room.js", find: "if (!tok.ok) {\n      ws.send(JSON.stringify({ error: tok.error }));", replace: "if (false) {\n      ws.send(JSON.stringify({ error: tok.error }));", test: "test-r3-attacks.mjs" },
   { id: "R61_react_token_bucket", file: "src/public_room.js", find: "if (!this.moderation.allowReaction(seen.id, now, rlCopy)) {", replace: "if (false) {", test: "test-rules-coverage.mjs" },
   { id: "R62_roster_no_iphash_leak", file: "src/public_room.js", find: "role: a.role,\n        ...(a.pseudonym ? { pseudonym: a.pseudonym } : {}),", replace: "role: a.role,\n        ipHash: a.ipHash,\n        ...(a.pseudonym ? { pseudonym: a.pseudonym } : {}),", test: "test-rules-coverage.mjs" },
-  { id: "R63_deploy_drop_empty_deadline", file: "src/public_room.js", find: "if (this.emptyDeadline === null) {\n        this.emptyDeadline = now + EMPTY_GRACE_MS;", replace: "if (false) {\n        this.emptyDeadline = now + EMPTY_GRACE_MS;", test: "test-r3-coverage.mjs" },
+  { id: "R63_deploy_drop_empty_deadline", file: "src/public_room.js", find: "if (this.emptyDeadline === null) {\n        this.emptyDeadline = Math.min(now + EMPTY_GRACE_MS, this.emptySince + MAX_EMPTY_LIFETIME_MS);", replace: "if (false) {\n        this.emptyDeadline = Math.min(now + EMPTY_GRACE_MS, this.emptySince + MAX_EMPTY_LIFETIME_MS);", test: "test-r3-coverage.mjs" },
   { id: "R64_expireTickets_chunk_128", file: "src/public_room.js", find: "await deleteKeysInChunks(this.state.storage, expired, 128);", replace: "await this.state.storage.delete(expired);", test: "test-stage-b-abuse.mjs" },
   { id: "R65_closeRoom_deleteAll", file: "src/public_room.js", find: "await this.state.storage.deleteAll();", replace: "// deleted wipe", test: "test-stage-a-security.mjs" },
   { id: "R66_route_opens_rate_limit", file: "src/public_room.js", find: 'if (!(await checkRouteRateLimit(env, "OPENS", ip))) {', replace: "if (false) {", test: "test-r3-coverage.mjs" },
@@ -138,7 +138,7 @@ const MUTATIONS = [
   { id: "R109_mm_max_queue_slots_per_ip", file: "src/matchmaker.js", find: "if (sameIpSlots >= MAX_QUEUE_SLOTS_PER_IP) {", replace: "if (false) {", test: "test-r3-coverage.mjs" },
   { id: "R110_mm_bad_name_no_breaker_trip", file: "src/matchmaker.js", find: "if (err && err.clientError) {", replace: "if (false) {", test: "test-r3-coverage.mjs" },
   { id: "R111_mm_restore_failed_mint", file: "src/matchmaker.js", find: "if (!this.cancelledInFlight.has(partner.queueToken)) {\n            this.queue.unshift(partner);\n          }", replace: "if (false) { this.queue.unshift(partner); }", test: "test-rules-coverage.mjs" },
-  { id: "R112_mm_route_rate_limit", file: "src/matchmaker.js", find: "if (!(await checkRouteRateLimit(env, limiterBinding, ip))) {", replace: "if (false) {", test: "test-r3-coverage.mjs" },
+  { id: "R112_mm_route_rate_limit", file: "src/matchmaker.js", find: "if (!(await checkRouteRateLimit(env, limiterBinding, rateKey))) {", replace: "if (false) {", test: "test-r3-coverage.mjs" },
 
   // === house_radio.js (R113..R116) ===
   { id: "R113_radio_owner_approval", file: "src/house_radio.js", find: "if (!this.approved || !check.ok) {", replace: "if (!check.ok) {", test: "test-rules-coverage.mjs" },
@@ -152,6 +152,32 @@ const MUTATIONS = [
   { id: "R119_pseudo_room_relay_mismatch", file: "src/pseudonym.js", find: 'if (ch.room !== roomDoor || ch.relay !== this.relayOrigin) return { ok: false, error: "challenge_mismatch" };', replace: 'if (false) return { ok: false, error: "challenge_mismatch" };', test: "test-pseudonym.mjs" },
   { id: "R120_pseudo_nonce", file: "src/pseudonym.js", find: 'if (proof.nonce !== ch.nonce) return { ok: false, error: "nonce_mismatch" };', replace: 'if (false) return { ok: false, error: "nonce_mismatch" };', test: "test-rules-coverage.mjs" },
   { id: "R121_pseudo_canonical_b64", file: "src/pseudonym.js", find: "if (base64UrlEncode(bytes) !== str) return null;", replace: "if (false) return null;", test: "test-pseudonym.mjs" },
+
+  // === Round 4 & Blocker 9 rules (R122..R145) ===
+  { id: "R122_checkV060Ready_limiters", file: "src/auth_utils.js", find: 'if (!env[name] || typeof env[name].limit !== "function") {', replace: "if (false) {", test: "test-r4-attacks.mjs" },
+  { id: "R123_checkRouteRateLimit_fail_closed", file: "src/auth_utils.js", find: "} catch {\n    return false;\n  }", replace: "} catch {\n    return true;\n  }", test: "test-r4-attacks.mjs" },
+  { id: "R124_dir_receipt_30m_cap", file: "src/directory.js", find: "const exp = now + Math.min(ttl, MATCH_RECEIPT_TTL_MS);", replace: "const exp = now + ttl;", test: "test-r4-attacks.mjs" },
+  { id: "R125_dir_salt_alarm_future_only", file: "src/directory.js", find: 'const r4 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_block_salts WHERE expires_at > ?", now).toArray()[0];', replace: 'const r4 = this.sql.exec("SELECT MIN(expires_at) AS min_exp FROM match_block_salts WHERE ? >= 0", now).toArray()[0];', test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R126_dir_block_receipt_peer_match_id", file: "src/directory.js", find: "if (!rec || rec.peer_match_id !== peerMatchId) {", replace: "if (!rec) {", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R127_dir_prune_match_receipts", file: "src/directory.js", find: 'this.sql.exec("DELETE FROM match_receipts WHERE expires_at <= ?", now);', replace: "// skipped receipt prune", test: "test-r4-attacks.mjs" },
+  { id: "R128_dir_owner_delist_permanent", file: "src/directory.js", find: 'this.sql.exec("DELETE FROM delist_tombstones WHERE expires_at > 0 AND expires_at <= ?", now);', replace: 'this.sql.exec("DELETE FROM delist_tombstones WHERE expires_at <= ?", now);', test: "test-r4-attacks.mjs" },
+  { id: "R129_dir_owner_approve_restores", file: "src/directory.js", find: 'this.sql.exec("DELETE FROM room_hides WHERE door = ?", door);', replace: "// skipped unhide", test: "test-r3-coverage.mjs" },
+  { id: "R130_dir_quick_join_rate_limit", file: "src/directory.js", find: 'if (!(await checkRouteRateLimit(env, "ROOMS_JOIN", ip))) {\n      return jsonResponse({ error: "rate_limited" }, 429);\n    }\n    const parsed = await readJsonBody(request);', replace: 'if (false) {\n      return jsonResponse({ error: "rate_limited" }, 429);\n    }\n    const parsed = await readJsonBody(request);', test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R131_dir_quick_join_delisted_check", file: "src/directory.js", find: 'const baseWhere = "WHERE delisted = 0 AND door NOT IN (SELECT door FROM room_hides WHERE expires_at > ?) AND playing = 1 AND listeners >= ? AND (listeners * 100) < (cap * 80)";', replace: 'const baseWhere = "WHERE delisted >= 0 AND door NOT IN (SELECT door FROM room_hides WHERE expires_at > ?) AND playing = 1 AND listeners >= ? AND (listeners * 100) < (cap * 80)";', test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R132_pr_heartbeat_attempt_time", file: "src/public_room.js", find: "this.lastHeartbeatAttemptAt = now;", replace: "// skipped attempt timestamp", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R133_pr_empty_hard_cap", file: "src/public_room.js", find: "const minDeadline = Math.min(exp + 5_000, hardCap);", replace: "const minDeadline = exp + 5_000;", test: "test-r4-attacks.mjs" },
+  { id: "R134_pr_ip_seat_cap", file: "src/public_room.js", find: "if (sameIpSeats >= MAX_SEATS_PER_IP) {", replace: "if (false) {", test: "test-r4-attacks.mjs" },
+  { id: "R135_pr_host_exempt_from_ban", file: "src/public_room.js", find: 'if (salt && role !== "host") {', replace: "if (salt) {", test: "test-r4-attacks.mjs" },
+  { id: "R136_pr_join_name_filter", file: "src/public_room.js", find: "const nameCheck = this.moderation.filterName(rawName);\n      if (!nameCheck.ok) {", replace: "const nameCheck = this.moderation.filterName(rawName);\n      if (false) {", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R137_pr_radio_config_64kb", file: "src/public_room.js", find: "const parsed = await readJsonBody(request, 65_536);", replace: "const parsed = await readJsonBody(request);", test: "test-r4-attacks.mjs" },
+  { id: "R138_mod_ip_chat_bucket", file: "src/moderation.js", find: "if (ipHash && !this.ipChatBucket.take(ipHash, now, 1)) {", replace: "if (false) {", test: "test-r4-attacks.mjs" },
+  { id: "R139_mod_radio_skip_disabled", file: "src/moderation.js", find: 'if (tier === "radio") return { ok: false, error: "radio_skip_disabled" };', replace: "if (false) return { ok: false, error: \"radio_skip_disabled\" };", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R140_mm_prefix48_rate_limit", file: "src/matchmaker.js", find: "if (!p48Res.allowed) {", replace: "if (false) {", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R141_mm_name_filter", file: "src/matchmaker.js", find: 'if (containsBlockedWord(name)) {\n        return jsonResponse({ error: "blocked_name" }, 400);', replace: 'if (false) {\n        return jsonResponse({ error: "blocked_name" }, 400);', test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R142_mm_refresh_same_ip_check", file: "src/matchmaker.js", find: "const idx = this.queue.findIndex((q) => q.ipHash === ipHash && constantTimeEqual(suppliedTok, q.queueToken));", replace: "const idx = this.queue.findIndex((q) => constantTimeEqual(suppliedTok, q.queueToken));", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R143_mm_inflight_matching_status", file: "src/matchmaker.js", find: 'if (this.inFlight.has(queueToken)) {\n        return jsonResponse({ status: "matching", epoch: this.epoch });', replace: 'if (false) {\n        return jsonResponse({ status: "matching", epoch: this.epoch });', test: "test-r4-attacks.mjs" },
+  { id: "R144_mm_session_block_enforce", file: "src/matchmaker.js", find: "if (this.sessionBlocks.has(k)) blocked.add(k);", replace: "if (false) blocked.add(k);", test: "test-r4-goals-and-coverage.mjs" },
+  { id: "R145_mm_ttl_zero_no_receipt", file: "src/matchmaker.js", find: "if (getBlockTtlMs(this.env) <= 0) {\n      return randomToken(32);", replace: "if (false) {\n      return randomToken(32);", test: "test-r4-attacks.mjs" },
 ];
 
 function runProc(args, timeoutMs = 15_000) {
@@ -220,7 +246,9 @@ async function workerLoop() {
       }
       const code = await runProc([testPath], 15_000);
       writeFileSync(targetPath, orig, "utf8");
-      results[idx] = { id: m.id, status: code !== 0 ? "KILLED" : "SURVIVED", test: m.test };
+      // R4-B9: timeout (124) is an ERROR, NEVER counted as KILLED!
+      const status = code === 124 ? "ERR_TIMEOUT" : code !== 0 ? "KILLED" : "SURVIVED";
+      results[idx] = { id: m.id, status, test: m.test };
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });

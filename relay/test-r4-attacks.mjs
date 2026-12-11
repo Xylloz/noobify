@@ -333,8 +333,9 @@ async function connectWs(env, door, ticket, ip) {
   const rcCount = Number(dir.sql.exec("SELECT COUNT(*) AS c FROM match_receipts").toArray()[0].c);
   check(rcCount === 0, `R4-B4a: match_receipts erased within 30 min when nobody blocks (got ${rcCount} rows at 35 min)`);
 
-  // TTL=0 writes NO receipts
-  const { env: envZero } = await makeFullEnv({ MATCH_BLOCK_TTL_MS: "0" });
+  // TTL=0 writes NO receipts AND makes 0 /internal/match-receipt calls to Directory!
+  const { env: envZero, counters: cZero } = await makeFullEnv({ MATCH_BLOCK_TTL_MS: "0" });
+  const reqsBefore = cZero.doRequests;
   await worker.fetch(new Request("https://relay.example/api/match/phonk/enqueue", {
     method: "POST",
     headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.33" },
@@ -348,7 +349,8 @@ async function connectWs(env, door, ticket, ip) {
   const dirZero = envZero.DIRECTORY._obj();
   dirZero.ensureSchema();
   const zeroRc = Number(dirZero.sql.exec("SELECT COUNT(*) AS c FROM match_receipts").toArray()[0].c);
-  check(zeroRc === 0, `R4-B4b: MATCH_BLOCK_TTL_MS=0 writes 0 match_receipts rows (got ${zeroRc})`);
+  // 2 matchmaker enqueues + 1 duet-init + 1 active-room = 4 DO requests (0 Directory receipt requests; 6 if receipts called!)
+  check(zeroRc === 0 && cZero.doRequests - reqsBefore <= 4, `R4-B4b: MATCH_BLOCK_TTL_MS=0 writes 0 match_receipts rows & skips Directory receipt calls (rows=${zeroRc}, doReqs=${cZero.doRequests - reqsBefore})`);
 }
 
 // =========================================================================
@@ -459,12 +461,13 @@ async function connectWs(env, door, ticket, ip) {
   const host = await connectWs(env, door, ticket, houseIp);
   const guestJoin = await joinRoom(env, door, { name: "Housemate" }, houseIp);
   const guest = await connectWs(env, door, guestJoin.data.ticket, houseIp);
-  const guestId = guest.ws.got[0].id;
-  await host.inst.room.webSocketMessage(host.ws, JSON.stringify({ mod: { action: "ban", target_id: guestId } }));
-  // Host reconnects with valid host_key from same IP -> MUST succeed on BOTH /join AND /ws auth!
+  const guestId = guest.ws.got[0].self.id;
+  await host.inst.room.webSocketMessage(host.ws, JSON.stringify({ mod: { action: "ban", targetId: guestId } }));
+  // Verify another guest at same IP IS banned, while host with valid host_key is NOT!
+  const bannedGuest = await joinRoom(env, door, { name: "Housemate2" }, houseIp);
   const hostRejoin = await joinRoom(env, door, { name: "Host", host_key }, houseIp);
   const hostWs = hostRejoin.status === 200 ? await connectWs(env, door, hostRejoin.data.ticket, houseIp) : { ws: null };
-  check(hostRejoin.status === 200 && hostWs.ws?.got[0]?.authed === true, `R4-ADV1: host with valid host_key not locked out by housemate ban (join=${hostRejoin.status}, authed=${hostWs.ws?.got[0]?.authed})`);
+  check(bannedGuest.status === 403 && hostRejoin.status === 200 && hostWs.ws?.got[0]?.authed === true, `R4-ADV1: host with valid host_key not locked out by housemate ban (guest=${bannedGuest.status}, join=${hostRejoin.status}, authed=${hostWs.ws?.got[0]?.authed})`);
 
   // ADV-2: Owner delist stays permanently until owner restores (survives 25h+)!
   const { env: env2, advanceDir: advDir2 } = await makeFullEnv();
