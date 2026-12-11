@@ -76,12 +76,14 @@ const read = (f) => readFileSync(new URL(f, root), "utf8");
   const vars = rootVars();
   for (const f of ["page.js", "releases.js", "discord.js"]) {
     const src = read(`relay/src/${f}`);
-    check(src.includes("rootVars()") || src.includes("style(null)"), `relay/src/${f}: its page wears brand.js's tokens`);
+    check(src.includes("rootVars()") || src.includes("style(null)") || src.includes("${SHELL_CSS}"), `relay/src/${f}: its page wears brand.js's tokens`);
   }
+  // (shell.js: the bar and the seven themes the party, song, playlist and releases pages share.)
+  check(read("relay/src/shell.js").includes("${tokensCss()}"), "relay/src/shell.js: every theme's tokens, from brand.js");
   check(vars.includes("--bg: #000000;") && vars.includes("--accent: #606ef5;"), "and they are Midnight's");
   // Every custom property the relay's pages use is one brand.js defines, or one the page
   // sets itself: an old name (such as --line) would draw nothing.
-  for (const f of ["page.js", "lists.js", "releases.js", "discord.js"]) {
+  for (const f of ["page.js", "lists.js", "releases.js", "discord.js", "shell.js"]) {
     const src = read(`relay/src/${f}`);
     const unknown = [...new Set([...src.matchAll(/var\((--[a-z0-9-]+)/g)].map((m) => m[1]))].filter((v) => !vars.includes(`${v}:`) && !src.includes(`${v}:`));
     check(unknown.length === 0, `relay/src/${f}: every var() it uses is defined${unknown.length ? ": not " + unknown.join(", ") : ""}`);
@@ -132,9 +134,8 @@ const read = (f) => readFileSync(new URL(f, root), "utf8");
   const home = read("site/public/index.html");
   const text = (h) => h.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/\s+/g, " ");
   const all = ["site/public/index.html", "site/public/privacy.html", "site/public/llms.txt", "README.md"].map(read).join("\n");
-  // (The privacy page keeps its own words, as written: its lede's "no tracking" is its
-  // legal statement, read beside the counting it spells out; the rest say less.)
-  const claims = ["site/public/index.html", "site/public/llms.txt", "README.md"].map(read).join("\n");
+  // (The privacy page says "no third-party tracking": true, beside the counting it spells out.)
+  const claims = ["site/public/index.html", "site/public/privacy.html", "site/public/llms.txt", "README.md"].map(read).join("\n");
   check(!/private beta|TestFlight|on Android/i.test(all) && !/\bApp Store\b|\bGoogle Play\b/.test(all), "no phone app is said to be out, in a beta or on a store");
   check(text(home).includes("iPhone app in development") && /no public build/i.test(text(home)), "the phone is in development, with no public build");
   check(!/zero[- ]knowledge|zero tracking|no tracking|100% private|virus[- ]free|safe because/i.test(claims), "no claim stronger than the code: not zero-knowledge, not 'no tracking' (the relay counts), not 'safe because'");
@@ -152,7 +153,7 @@ const read = (f) => readFileSync(new URL(f, root), "utf8");
 {
   const files = [
     ...readdirSync(new URL("site/public/", root), { recursive: true }).map((f) => `site/public/${String(f).replace(/\\/g, "/")}`).filter((f) => /\.(html|css|js|txt|xml|webmanifest|svg)$|_headers$/.test(f)),
-    ...["page.js", "lists.js", "releases.js", "discord.js", "brand.js"].map((f) => `relay/src/${f}`),
+    ...["page.js", "lists.js", "releases.js", "discord.js", "brand.js", "shell.js"].map((f) => `relay/src/${f}`),
     "README.md",
     "site/tools/shots.mjs",
     "site/tools/serve.mjs",

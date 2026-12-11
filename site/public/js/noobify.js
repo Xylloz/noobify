@@ -285,10 +285,29 @@
     settle();
   }
 
+  // ---- Copy: a command to the clipboard, said in the button for a moment. -----------------
+  // (Without a clipboard to write to, the buttons stay hidden: the code is selectable.)
+  function copies() {
+    if (!navigator.clipboard) return root.classList.add("no-copy");
+    for (const b of document.querySelectorAll("button.copy[data-copy]")) {
+      const label = b.innerHTML;
+      b.addEventListener("click", () =>
+        navigator.clipboard.writeText(b.dataset.copy).then(
+          () => {
+            b.textContent = "Copied";
+            setTimeout(() => (b.innerHTML = label), 1500);
+          },
+          () => {},
+        ),
+      );
+    }
+  }
+
   function start() {
     menus();
     bar();
     reveals();
+    copies();
     stage();
   }
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", start);
