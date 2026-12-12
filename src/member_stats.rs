@@ -1048,6 +1048,7 @@ pub fn own_ui(ctx: &egui::Context) -> Option<Did> {
     let pic = crate::profile::picture();
     let who = Who { name: &name, pic: pic.as_ref(), own: true };
     // (No frame of its own: the card is framed, as beside the party's list.)
+    crate::views::opened_by(ctx, own_open_id().with("modal"));
     let modal = egui::Modal::new(own_open_id().with("modal")).frame(egui::Frame::NONE).show(ctx, |ui| {
         ui.set_width(340.0);
         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);

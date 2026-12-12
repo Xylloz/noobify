@@ -390,14 +390,17 @@ pub(crate) fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
 }
 
 /// One of a few as a segmented control: the choices side by side on one dark pill
-/// track, the one picked lit in the accent. The one clicked, if another.
+/// track, the one picked lit in the accent. The one clicked, if another. Each choice
+/// is a control of its own, as a radio button is: Tab reaches it (ringed), Space or
+/// Enter picks it, and ← and → move to the one beside it and pick that. (One click sense covered
+/// the track, the choice read from where the pointer was: the keys could not pick one,
+/// and nothing showed they were on it.)
 pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
     let p = theme::pal();
     let font = egui::FontId::proportional(12.5);
     let (height, pad) = (28.0, 3.0);
     let widths: Vec<f32> = names.iter().map(|n| ui.painter().layout_no_wrap((*n).to_owned(), font.clone(), p.text).size().x + 22.0).collect();
-    let (track, resp) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * pad, height), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (track, whole) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * pad, height), Sense::hover());
     let mut x = track.left() + pad;
     let cells: Vec<egui::Rect> = widths
         .iter()
@@ -407,27 +410,59 @@ pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize
             cell
         })
         .collect();
+    let resps: Vec<egui::Response> = cells
+        .iter()
+        .zip(names)
+        .enumerate()
+        .map(|(i, (cell, name))| {
+            let resp = ui.interact(*cell, whole.id.with(("choice", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), i == now, *name));
+            resp
+        })
+        .collect();
     let painter = ui.painter();
     painter.rect(track, height / 2.0, p.hover, egui::Stroke::new(1.0, theme::control_edge()), egui::StrokeKind::Inside);
-    let hovered = resp.hover_pos().and_then(|at| cells.iter().position(|c| c.contains(at)));
     if let Some(lit) = cells.get(now) {
         // (Slid from where it was, measured from the track, so scrolling never moves it.)
-        let left = ui.ctx().animate_value_with_time(resp.id.with("left"), lit.left() - track.left(), theme::secs(0.12));
-        let right = ui.ctx().animate_value_with_time(resp.id.with("right"), lit.right() - track.left(), theme::secs(0.12));
+        let left = ui.ctx().animate_value_with_time(whole.id.with("left"), lit.left() - track.left(), theme::secs(0.12));
+        let right = ui.ctx().animate_value_with_time(whole.id.with("right"), lit.right() - track.left(), theme::secs(0.12));
         let shown = egui::Rect::from_x_y_ranges(track.left() + left..=track.left() + right, lit.y_range());
         painter.rect_filled(shown, shown.height() / 2.0, p.accent);
     }
-    for (i, (cell, name)) in cells.iter().zip(names).enumerate() {
-        if hovered == Some(i) && i != now {
+    let mut picked = None;
+    // (Which has the keys, read once: one moved to by an arrow has them at once, and
+    // would take the same press on to the next.)
+    let keyed = resps.iter().position(|r| r.has_focus());
+    for (i, ((cell, name), resp)) in cells.iter().zip(names).zip(&resps).enumerate() {
+        if resp.hovered() && i != now {
             painter.rect_filled(*cell, cell.height() / 2.0, p.text.gamma_multiply(0.06));
         }
         let galley = painter.layout_no_wrap((*name).to_owned(), font.clone(), if i == now { p.on_accent() } else { p.text });
         let at = cell.center() - galley.size() / 2.0;
         let px = ui.pixels_per_point();
         painter.galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, p.text);
+        if keyed == Some(i) {
+            crate::views::ring_for_keys(ui, *cell, cell.height() / 2.0, i == now);
+            // ← and → are its own while it has the keys: egui moves the keys on from
+            // it by them to whatever is beside it on screen, and here they move to the
+            // next choice instead. (No shortcut of one key is read while a control has
+            // the keys: see `keys::pressed`.)
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            let by = ui.input(|i| {
+                let plain = !i.modifiers.any();
+                (plain && i.key_pressed(egui::Key::ArrowRight)) as isize - (plain && i.key_pressed(egui::Key::ArrowLeft)) as isize
+            });
+            let to = i as isize + by;
+            if by != 0 && (0..names.len() as isize).contains(&to) {
+                resps[to as usize].request_focus();
+                picked = Some(to as usize);
+            }
+        }
+        if resp.clicked() {
+            picked = Some(i);
+        }
     }
-    let clicked = if resp.clicked() { resp.interact_pointer_pos().and_then(|at| cells.iter().position(|c| c.contains(at))) } else { None };
-    clicked.filter(|i| *i != now)
+    picked.filter(|i| *i != now)
 }
 
 /// A fold's line: a triangle (pointing down while open), its name and what is in it.
@@ -451,6 +486,9 @@ fn fold(ui: &mut Ui, name: &str, holds: &str, open: bool) -> bool {
     if after + words.size().x <= rect.right() - 8.0 {
         ui.painter().galley(pos2(after, rect.center().y - words.size().y / 2.0), words, p.dim);
     }
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, rect, 8.0, false);
+    }
     resp.clicked()
 }
 
@@ -466,6 +504,7 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
         for v in &crate::vibe::VIBES {
             let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 22.0), Sense::click());
             let on = kept == Some(v.name);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, v.name));
             let painter = ui.painter_at(rect.expand(3.0));
             // The four colours side by side, in a pill: the ends rounded.
             for (i, c) in v.colors.iter().enumerate() {
@@ -484,6 +523,10 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
             let mut name = v.name.to_owned();
             if let Some(first) = name.get_mut(0..1) {
                 first.make_ascii_uppercase();
+            }
+            if resp.has_focus() {
+                // (Clear of the ring that says which is picked, and of the next swatch.)
+                crate::views::ring_for_keys(ui, rect.expand(3.5), 14.5, false);
             }
             if resp.on_hover_text(format!("{name}: {}", v.feel)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                 picked = Some(v.name);
@@ -510,6 +553,7 @@ fn accent_swatches(ui: &mut Ui, o: &mut theme::ThemeOverrides) {
         for (name, accent, second) in theme::ACCENTS {
             let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 22.0), Sense::click());
             let on = picked == (Some(accent), Some(second));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             let painter = ui.painter_at(rect.expand(3.0));
             let (r, mid) = (11u8, rect.left() + rect.width() * 0.62);
             let rgb = |c: theme::Rgb| egui::Color32::from_rgb(c[0], c[1], c[2]);
@@ -517,6 +561,10 @@ fn accent_swatches(ui: &mut Ui, o: &mut theme::ThemeOverrides) {
             painter.rect_filled(egui::Rect::from_x_y_ranges(mid..=rect.right(), rect.y_range()), egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r }, rgb(second));
             let ring = if on { egui::Stroke::new(2.0, p.text) } else if resp.hovered() { egui::Stroke::new(1.5, p.dim) } else { egui::Stroke::NONE };
             painter.rect_stroke(rect.expand(2.5), 13.5, ring, egui::StrokeKind::Inside);
+            if resp.has_focus() {
+                // (Clear of the ring that says which is picked, and of the next swatch.)
+                crate::views::ring_for_keys(ui, rect.expand(3.5), 14.5, false);
+            }
             if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                 o.set(Slot::Accent, Some(accent));
                 o.set(Slot::Secondary, Some(second));
@@ -761,6 +809,10 @@ fn rail_item(ui: &mut Ui, name: &str, on: bool) -> bool {
     }
     let font = egui::FontId::new(13.0, if on { theme::bold() } else { egui::FontFamily::Proportional });
     ui.painter().text(pos2(rect.left() + RAIL_PAD, rect.center().y), egui::Align2::LEFT_CENTER, name, font, if on { p.accent } else { p.text });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, rect, 6.0, false);
+    }
     resp.clicked()
 }
 
@@ -4722,6 +4774,110 @@ mod tests {
     /// The written-out theme of that name.
     fn named(name: &str) -> theme::Palette {
         theme::THEMES.iter().find(|t| t.name == name).and_then(|t| t.palette).unwrap()
+    }
+
+    /// A key pressed with the keys on whatever `draw` draws: `events` after a frame
+    /// to settle, Tab to reach it and a frame on it. What `draw` gave back each frame,
+    /// what the shortcuts made of the last, and where the keys are then.
+    fn keyed<R>(draw: impl FnMut(&mut Ui) -> R, events: Vec<Vec<egui::Event>>) -> (Vec<R>, Vec<crate::keys::Act>, Option<egui::Id>) {
+        let ctx = egui::Context::default();
+        let mut draw = draw;
+        let mut got = Vec::new();
+        let mut acts = Vec::new();
+        let key = |key: egui::Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let all: Vec<Vec<egui::Event>> = [vec![], vec![key(egui::Key::Tab)], vec![]].into_iter().chain(events).collect();
+        for (n, events) in all.into_iter().enumerate() {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(1.0 + n as f64 * 0.05), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                got.push(draw(ui));
+                acts = crate::keys::pressed(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        (got, acts, ctx.memory(|m| m.focused()))
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    /// A segmented control is worked by the keys as a set of radio buttons is: Tab
+    /// lands on a choice, ← and → pick the one beside it (and are not the song's
+    /// seek while they do), and Space or Enter picks the one the keys are on (and does
+    /// not play or pause too). Before,
+    /// one click sense covered the track and read the choice from the pointer, so a key
+    /// picked nothing (Normalize, Crossfade, Autoplay, Lyrics, Video, Discord could not
+    /// be changed from the keyboard).
+    #[test]
+    fn a_segmented_control_is_worked_by_the_keys() {
+        let names = ["Off", "Normal", "Loud"];
+        // → from the first: the second picked, and the song not sought on.
+        let mut now = 0;
+        let (picks, acts, _) = keyed(
+            |ui| {
+                let pick = segmented(ui, &names, now);
+                if let Some(i) = pick {
+                    now = i;
+                }
+                pick
+            },
+            vec![vec![key(egui::Key::ArrowRight)], vec![]],
+        );
+        assert_eq!(picks.iter().flatten().copied().collect::<Vec<_>>(), [1], "{picks:?}");
+        assert_eq!(now, 1);
+        let (_, acts_on, _) = keyed(|ui| segmented(ui, &names, 0), vec![vec![key(egui::Key::ArrowRight)]]);
+        assert!(!acts_on.contains(&crate::keys::Act::Ahead5), "→ on a segmented control sought too: {acts_on:?}");
+        let _ = acts;
+        // ← from the first goes nowhere (no wrapping round to the last).
+        let (picks, _, _) = keyed(|ui| segmented(ui, &names, 0), vec![vec![key(egui::Key::ArrowLeft)], vec![]]);
+        assert!(picks.iter().all(Option::is_none), "{picks:?}");
+        // Space and Enter on the choice the keys are on, when it is not the one picked
+        // (here the keys reach "Off" while "Loud" is picked): it is picked, and Space
+        // does not play or pause too.
+        for k in [egui::Key::Space, egui::Key::Enter] {
+            let (picks, acts, _) = keyed(|ui| segmented(ui, &names, 2), vec![vec![key(k)], vec![]]);
+            assert_eq!(picks.iter().flatten().copied().collect::<Vec<_>>(), [0], "{k:?}: {picks:?}");
+            assert!(!acts.contains(&crate::keys::Act::PlayPause), "{k:?}: {acts:?}");
+        }
+        // With no control under the keys, Space and → are the song's as ever.
+        let (_, acts, on) = keyed(|ui| ui.label("words"), vec![vec![key(egui::Key::Space), key(egui::Key::ArrowRight)]]);
+        assert_eq!(on, None);
+        assert!(acts.contains(&crate::keys::Act::PlayPause) && acts.contains(&crate::keys::Act::Ahead5), "{acts:?}");
+        // On a switch, Space is the switch's, and no key of the song's is read while it
+        // has the keys (as with any control: `keys::pressed`).
+        let (flips, acts, _) = keyed(|ui| switch(ui, false), vec![vec![key(egui::Key::Space), key(egui::Key::ArrowRight)]]);
+        assert!(flips.iter().any(|f| *f), "Space did not flip the switch");
+        assert!(acts.is_empty(), "{acts:?}");
+    }
+
+    /// The keys go back to the control a window was opened from once it closes: they
+    /// were left nowhere, and Tab started again from the top of the page.
+    #[test]
+    fn closing_a_window_gives_the_keys_back_to_what_opened_it() {
+        let open = std::cell::Cell::new(false);
+        let opener = std::cell::Cell::new(egui::Id::NULL);
+        let mut was_open = false;
+        let (_, _, on) = keyed(
+            |ui| {
+                let b = ui.button("Open");
+                opener.set(b.id);
+                if b.clicked() {
+                    open.set(!was_open);
+                }
+                if open.get() {
+                    let shown = crate::views::centered_modal_for_tests(ui.ctx(), "probe window", |ui| ui.button("Inside"));
+                    if shown.should_close() {
+                        open.set(false);
+                    }
+                }
+                was_open = open.get();
+                crate::views::give_back_focus(ui.ctx());
+            },
+            // Enter opens it; Tab into it; Escape closes it.
+            vec![vec![key(egui::Key::Enter)], vec![], vec![key(egui::Key::Tab)], vec![], vec![key(egui::Key::Escape)], vec![], vec![]],
+        );
+        assert!(!open.get(), "the window did not close");
+        assert_eq!(on, Some(opener.get()), "the keys were not given back to the button it was opened from");
     }
 
     /// No control moves, nor moves what is beside it, as it is pointed at, pressed or

@@ -145,7 +145,7 @@ pub(crate) fn look(shapes: &[egui::Shape], rect: Rect, surface: Color32) -> Look
     let mut strokes = Vec::new();
     for s in shapes {
         match s {
-            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 && near.contains_rect(r.rect) && r.rect.width() >= rect.width() * 0.5 => {
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color.a() > 0 && near.contains_rect(r.rect) && r.rect.width() >= rect.width() * 0.25 => {
                 strokes.push((r.rect, r.stroke.color, r.stroke_kind == egui::StrokeKind::Outside));
             }
             egui::Shape::Circle(c) if c.stroke.width > 0.0 && c.stroke.color.a() > 0 && near.contains(c.center) && c.radius * 2.0 >= rect.height() * 0.8 => {
@@ -154,7 +154,9 @@ pub(crate) fn look(shapes: &[egui::Shape], rect: Rect, surface: Color32) -> Look
             _ => {}
         }
     }
-    let edge = strokes.iter().filter(|(r, _, outside)| !outside && r.width() <= rect.width() + 1.0).last().map(|(_, c, _)| over(*c, body));
+    // (Its edge goes all round it: a ring on one of its parts, as on one choice of a
+    // segmented control, is not.)
+    let edge = strokes.iter().filter(|(r, _, outside)| !outside && r.width() <= rect.width() + 1.0 && r.width() >= rect.width() * 0.9).last().map(|(_, c, _)| over(*c, body));
     let mut words = Vec::new();
     for s in shapes {
         let egui::Shape::Text(t) = s else { continue };

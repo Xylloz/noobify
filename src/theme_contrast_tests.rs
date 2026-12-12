@@ -783,8 +783,9 @@ fn every_control_state_reads_in_all_eleven_themes() {
     type Draw = fn(&mut egui::Ui) -> Vec<egui::Rect>;
     // (Name, how it is drawn, whether it is told apart by its edge, whether the keys
     // can be on it alone.) Words alone tell a button or a chip of the other pages from
-    // the page; those are held to the rest. (The segmented control took the keys as a
-    // whole, and nothing showed them: see `segmented`.)
+    // the page; those are held to the rest. (The keys land on a segmented control's
+    // first choice, the one picked here: before, they took the track as a whole, and
+    // nothing showed them.)
     let families: [(&str, Draw, bool, bool); 9] = [
         ("button", |ui| vec![ui.button("Open").rect], false, true),
         ("primary pill", |ui| vec![crate::views::pill_enabled(ui, "Play", true, true, "", "").rect], false, true),
@@ -792,7 +793,7 @@ fn every_control_state_reads_in_all_eleven_themes() {
         ("small chip", |ui| vec![crate::views::chip_response(ui, "Albums", false).rect], false, true),
         ("Settings chip", |ui| vec![crate::views::control_chip(ui, "Normal", false).rect], true, true),
         ("Settings chip, lit", |ui| vec![crate::views::control_chip(ui, "Normal", true).rect], false, true),
-        ("segmented", |ui| vec![ui.scope(|ui| crate::settings::segmented(ui, &["Off", "Normal", "Loud"], 0)).response.rect], true, false),
+        ("segmented", |ui| vec![ui.scope(|ui| crate::settings::segmented(ui, &["Off", "Normal", "Loud"], 0)).response.rect], true, true),
         ("switch", |ui| vec![ui.scope(|ui| crate::settings::switch(ui, false)).response.rect], true, true),
         ("combo box", |ui| {
             let mut at = 0usize;

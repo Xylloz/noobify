@@ -795,6 +795,7 @@ impl eframe::App for App {
         self.shortcuts_ui(&ctx);
         self.toast_ui(&ctx, bar.response.rect);
         point_at_clickable(&ctx);
+        give_back_focus(&ctx);
     }
 }
 
@@ -9054,10 +9055,52 @@ pub(crate) fn modal_width(viewport_w: f32, margin: f32, min_w: f32, max_w: f32) 
 
 /// Centered `egui::Modal` using the unified `dialog_frame()` chrome and dimmed backdrop.
 fn centered_modal<R>(ctx: &egui::Context, id: &'static str, add: impl FnOnce(&mut Ui) -> R) -> egui::ModalResponse<R> {
+    opened_by(ctx, egui::Id::unique(id));
     egui::Modal::new(egui::Id::unique(id))
         .frame(dialog_frame())
         .backdrop_color(Color32::from_black_alpha(120))
         .show(ctx, add)
+}
+
+/// `centered_modal`, for the tests of what reads it.
+#[cfg(test)]
+pub(crate) fn centered_modal_for_tests<R>(ctx: &egui::Context, id: &'static str, add: impl FnOnce(&mut Ui) -> R) -> egui::ModalResponse<R> {
+    centered_modal(ctx, id, add)
+}
+
+/// Said by a window over the app each frame it is shown, before it is: the control
+/// the keys were on as it opened (the button pressed with Enter) is kept, to be given
+/// them back once it closes (`give_back_focus`). They were left nowhere, and Tab
+/// started again from the top of the page.
+pub(crate) fn opened_by(ctx: &egui::Context, id: egui::Id) {
+    let (frame, on) = (ctx.cumulative_frame_nr(), ctx.memory(|m| m.focused()));
+    ctx.data_mut(|d| {
+        let open = d.get_temp_mut_or_default::<Vec<(egui::Id, Option<egui::Id>, u64)>>(openers_id());
+        match open.iter_mut().find(|w| w.0 == id) {
+            Some(w) => w.2 = frame,
+            None => open.push((id, on, frame)),
+        }
+    });
+}
+
+/// Where `opened_by` keeps the windows open, each with what opened it.
+fn openers_id() -> egui::Id {
+    egui::Id::unique("windows open, and the control each was opened from")
+}
+
+/// Once a frame, after every window over the app is drawn: the keys back on the
+/// control each window closed this frame was opened from.
+pub(crate) fn give_back_focus(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let closed: Vec<(egui::Id, Option<egui::Id>, u64)> = ctx.data_mut(|d| {
+        let open = d.get_temp_mut_or_default::<Vec<(egui::Id, Option<egui::Id>, u64)>>(openers_id());
+        let (closed, still) = std::mem::take(open).into_iter().partition(|w| w.2 != frame);
+        *open = still;
+        closed
+    });
+    for opener in closed.into_iter().filter_map(|w| w.1) {
+        ctx.memory_mut(|m| m.request_focus(opener));
+    }
 }
 
 /// Whether `local_edit_ui` allows saving: a non-blank title is required.
