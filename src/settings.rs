@@ -312,7 +312,7 @@ fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
 /// the middle of its height.
 fn text_box(text: &mut String, width: f32, height: f32) -> egui::TextEdit<'_> {
     let p = theme::pal();
-    let frame = egui::Frame::new().fill(p.hover).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(CONTROL_RADIUS).inner_margin(egui::Margin::symmetric(8, 0));
+    let frame = egui::Frame::new().fill(p.hover).stroke(egui::Stroke::new(1.0, theme::control_edge())).corner_radius(CONTROL_RADIUS).inner_margin(egui::Margin::symmetric(8, 0));
     egui::TextEdit::singleline(text).desired_width(width).min_size(vec2(width, height)).align(egui::Align2::LEFT_CENTER).frame(frame)
 }
 
@@ -320,15 +320,9 @@ fn text_box(text: &mut String, width: f32, height: f32) -> egui::TextEdit<'_> {
 /// soft band of it outside, so the box being typed in is never in doubt. On whole
 /// pixels, as the box is.
 fn focus_ring(ui: &Ui, resp: &egui::Response) {
-    use egui::emath::GuiRounding as _;
-    if !resp.has_focus() {
-        return;
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, resp.rect, f32::from(CONTROL_RADIUS), false);
     }
-    let accent = theme::pal().accent;
-    let rect = resp.rect.round_to_pixels(ui.pixels_per_point());
-    let r = f32::from(CONTROL_RADIUS);
-    ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
-    ui.painter().rect_stroke(rect, r + 2.0, egui::Stroke::new(2.0, accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
 }
 
 /// A one-line text box for a saved setting, as tall as a chip (`CONTROL_HEIGHT`).
@@ -361,15 +355,24 @@ fn field_wide(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool, size
     (None, resp)
 }
 
-/// An on/off switch. True when it was clicked.
+/// An on/off switch: its track a step lighter pointed at and another pressed (as a
+/// chip's fill is, `theme::control_look`), ringed with the keys on it. It tells a
+/// screen reader whether it is on. True when it was clicked.
 pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
     let p = theme::pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
-    ui.painter().rect_filled(rect, 10.0, p.hover.lerp_to_gamma(p.accent, t));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), on, ""));
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, theme::secs(0.12));
+    let (hover, down) = (resp.hovered(), resp.is_pointer_button_down_on());
+    let (off, lit) = (theme::control_look(false, hover, down), theme::control_look(true, hover, down));
+    // Off, its edge stands 3:1 off what it lies on, as a chip's does.
+    ui.painter().rect(rect, 10.0, off.fill.lerp_to_gamma(lit.fill, t), egui::Stroke::new(1.0, off.edge.lerp_to_gamma(lit.edge, t)), egui::StrokeKind::Inside);
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
     ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, p.dim.lerp_to_gamma(p.on_accent(), t));
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, rect, 10.0, on);
+    }
     resp.clicked()
 }
 
@@ -387,14 +390,17 @@ pub(crate) fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
 }
 
 /// One of a few as a segmented control: the choices side by side on one dark pill
-/// track, the one picked lit in the accent. The one clicked, if another.
+/// track, the one picked lit in the accent. The one clicked, if another. Each choice
+/// is a control of its own, as a radio button is: Tab reaches it (ringed), Space or
+/// Enter picks it, and ← and → move to the one beside it and pick that. (One click sense covered
+/// the track, the choice read from where the pointer was: the keys could not pick one,
+/// and nothing showed they were on it.)
 pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
     let p = theme::pal();
     let font = egui::FontId::proportional(12.5);
     let (height, pad) = (28.0, 3.0);
     let widths: Vec<f32> = names.iter().map(|n| ui.painter().layout_no_wrap((*n).to_owned(), font.clone(), p.text).size().x + 22.0).collect();
-    let (track, resp) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * pad, height), Sense::click());
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (track, whole) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * pad, height), Sense::hover());
     let mut x = track.left() + pad;
     let cells: Vec<egui::Rect> = widths
         .iter()
@@ -404,27 +410,59 @@ pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize
             cell
         })
         .collect();
+    let resps: Vec<egui::Response> = cells
+        .iter()
+        .zip(names)
+        .enumerate()
+        .map(|(i, (cell, name))| {
+            let resp = ui.interact(*cell, whole.id.with(("choice", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), i == now, *name));
+            resp
+        })
+        .collect();
     let painter = ui.painter();
-    painter.rect(track, height / 2.0, p.hover, egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-    let hovered = resp.hover_pos().and_then(|at| cells.iter().position(|c| c.contains(at)));
+    painter.rect(track, height / 2.0, p.hover, egui::Stroke::new(1.0, theme::control_edge()), egui::StrokeKind::Inside);
     if let Some(lit) = cells.get(now) {
         // (Slid from where it was, measured from the track, so scrolling never moves it.)
-        let left = ui.ctx().animate_value_with_time(resp.id.with("left"), lit.left() - track.left(), 0.12);
-        let right = ui.ctx().animate_value_with_time(resp.id.with("right"), lit.right() - track.left(), 0.12);
+        let left = ui.ctx().animate_value_with_time(whole.id.with("left"), lit.left() - track.left(), theme::secs(0.12));
+        let right = ui.ctx().animate_value_with_time(whole.id.with("right"), lit.right() - track.left(), theme::secs(0.12));
         let shown = egui::Rect::from_x_y_ranges(track.left() + left..=track.left() + right, lit.y_range());
         painter.rect_filled(shown, shown.height() / 2.0, p.accent);
     }
-    for (i, (cell, name)) in cells.iter().zip(names).enumerate() {
-        if hovered == Some(i) && i != now {
+    let mut picked = None;
+    // (Which has the keys, read once: one moved to by an arrow has them at once, and
+    // would take the same press on to the next.)
+    let keyed = resps.iter().position(|r| r.has_focus());
+    for (i, ((cell, name), resp)) in cells.iter().zip(names).zip(&resps).enumerate() {
+        if resp.hovered() && i != now {
             painter.rect_filled(*cell, cell.height() / 2.0, p.text.gamma_multiply(0.06));
         }
         let galley = painter.layout_no_wrap((*name).to_owned(), font.clone(), if i == now { p.on_accent() } else { p.text });
         let at = cell.center() - galley.size() / 2.0;
         let px = ui.pixels_per_point();
         painter.galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, p.text);
+        if keyed == Some(i) {
+            crate::views::ring_for_keys(ui, *cell, cell.height() / 2.0, i == now);
+            // ← and → are its own while it has the keys: egui moves the keys on from
+            // it by them to whatever is beside it on screen, and here they move to the
+            // next choice instead. (No shortcut of one key is read while a control has
+            // the keys: see `keys::pressed`.)
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            let by = ui.input(|i| {
+                let plain = !i.modifiers.any();
+                (plain && i.key_pressed(egui::Key::ArrowRight)) as isize - (plain && i.key_pressed(egui::Key::ArrowLeft)) as isize
+            });
+            let to = i as isize + by;
+            if by != 0 && (0..names.len() as isize).contains(&to) {
+                resps[to as usize].request_focus();
+                picked = Some(to as usize);
+            }
+        }
+        if resp.clicked() {
+            picked = Some(i);
+        }
     }
-    let clicked = if resp.clicked() { resp.interact_pointer_pos().and_then(|at| cells.iter().position(|c| c.contains(at))) } else { None };
-    clicked.filter(|i| *i != now)
+    picked.filter(|i| *i != now)
 }
 
 /// A fold's line: a triangle (pointing down while open), its name and what is in it.
@@ -436,7 +474,7 @@ fn fold(ui: &mut Ui, name: &str, holds: &str, open: bool) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.hover.gamma_multiply(0.5));
     }
-    let turn = ui.ctx().animate_bool_with_time(resp.id, open, 0.12) * std::f32::consts::FRAC_PI_2;
+    let turn = ui.ctx().animate_bool_with_time(resp.id, open, theme::secs(0.12)) * std::f32::consts::FRAC_PI_2;
     let mid = pos2(rect.left() + 14.0, rect.center().y);
     let (sin, cos) = turn.sin_cos();
     let points = [(-3.0f32, -5.0f32), (4.0, 0.0), (-3.0, 5.0)].map(|(x, y)| pos2(mid.x + x * cos - y * sin, mid.y + x * sin + y * cos)).to_vec();
@@ -447,6 +485,9 @@ fn fold(ui: &mut Ui, name: &str, holds: &str, open: bool) -> bool {
     let words = ui.painter().layout_no_wrap(holds.to_owned(), egui::FontId::proportional(11.5), p.dim);
     if after + words.size().x <= rect.right() - 8.0 {
         ui.painter().galley(pos2(after, rect.center().y - words.size().y / 2.0), words, p.dim);
+    }
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, rect, 8.0, false);
     }
     resp.clicked()
 }
@@ -463,6 +504,7 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
         for v in &crate::vibe::VIBES {
             let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 22.0), Sense::click());
             let on = kept == Some(v.name);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, v.name));
             let painter = ui.painter_at(rect.expand(3.0));
             // The four colours side by side, in a pill: the ends rounded.
             for (i, c) in v.colors.iter().enumerate() {
@@ -481,6 +523,10 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
             let mut name = v.name.to_owned();
             if let Some(first) = name.get_mut(0..1) {
                 first.make_ascii_uppercase();
+            }
+            if resp.has_focus() {
+                // (Clear of the ring that says which is picked, and of the next swatch.)
+                crate::views::ring_for_keys(ui, rect.expand(3.5), 14.5, false);
             }
             if resp.on_hover_text(format!("{name}: {}", v.feel)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                 picked = Some(v.name);
@@ -507,6 +553,7 @@ fn accent_swatches(ui: &mut Ui, o: &mut theme::ThemeOverrides) {
         for (name, accent, second) in theme::ACCENTS {
             let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 22.0), Sense::click());
             let on = picked == (Some(accent), Some(second));
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, name));
             let painter = ui.painter_at(rect.expand(3.0));
             let (r, mid) = (11u8, rect.left() + rect.width() * 0.62);
             let rgb = |c: theme::Rgb| egui::Color32::from_rgb(c[0], c[1], c[2]);
@@ -514,6 +561,10 @@ fn accent_swatches(ui: &mut Ui, o: &mut theme::ThemeOverrides) {
             painter.rect_filled(egui::Rect::from_x_y_ranges(mid..=rect.right(), rect.y_range()), egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r }, rgb(second));
             let ring = if on { egui::Stroke::new(2.0, p.text) } else if resp.hovered() { egui::Stroke::new(1.5, p.dim) } else { egui::Stroke::NONE };
             painter.rect_stroke(rect.expand(2.5), 13.5, ring, egui::StrokeKind::Inside);
+            if resp.has_focus() {
+                // (Clear of the ring that says which is picked, and of the next swatch.)
+                crate::views::ring_for_keys(ui, rect.expand(3.5), 14.5, false);
+            }
             if resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
                 o.set(Slot::Accent, Some(accent));
                 o.set(Slot::Secondary, Some(second));
@@ -623,8 +674,7 @@ fn theme_row(ui: &mut Ui, hint: &str, now: usize) -> Option<usize> {
 /// it, Enter or Space picks it, it is ringed while the keys are on it, and it tells a
 /// screen reader its theme's name and whether it is the one picked. The place of the
 /// one clicked, if another.
-fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
-    let p = theme::pal();
+pub(crate) fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
     let names = theme::LISTED.map(|t| theme::theme(t).name);
     // (A dot, and how far the next starts after it: they overlap, as in the title bar.)
     let (dot, step, after) = (8.0, 5.0, 6.0);
@@ -641,16 +691,15 @@ fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<
         let resp = ui.interact(cell, ui.scope_id().with(("theme chip", at)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip(at));
         let on = at == now;
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, *name));
-        let fill = if on { p.accent } else if resp.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover };
-        ui.painter().rect(cell, CONTROL_RADIUS, fill, egui::Stroke::new(1.0, if on { fill } else { p.border }), egui::StrokeKind::Inside);
+        // As every chip of Settings is drawn (`theme::control_look`).
+        let look = theme::control_look(on, resp.hovered(), resp.is_pointer_button_down_on());
+        ui.painter().rect(cell, CONTROL_RADIUS, look.fill, egui::Stroke::new(1.0, look.edge), egui::StrokeKind::Inside);
         // The keys on it: its edge and a soft band outside it, as a box typed in has
         // (`focus_ring`), in the accent, or on the chip lit in the accent, in its ink.
         if resp.has_focus() {
-            let ring = if on { p.on_accent() } else { p.accent };
-            ui.painter().rect_stroke(cell, CONTROL_RADIUS, egui::Stroke::new(1.0, ring), egui::StrokeKind::Inside);
-            ui.painter().rect_stroke(cell, f32::from(CONTROL_RADIUS) + 2.0, egui::Stroke::new(2.0, p.accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+            crate::views::ring_for_keys(ui, cell, f32::from(CONTROL_RADIUS), on);
         }
-        let ink = if on { p.on_accent() } else { p.text };
+        let ink = look.ink;
         let mut x = cell.left() + 10.0 + dot / 2.0;
         for colour in theme::theme(theme::LISTED[at]).swatch {
             ui.painter().circle(pos2(x, cell.center().y), dot / 2.0, colour, egui::Stroke::new(1.0, ink.gamma_multiply(0.45)));
@@ -669,6 +718,19 @@ fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<
 /// (see `theme::FALLBACKS`), so it is called that.
 fn font_names(windows: bool) -> [&'static str; 4] {
     [if windows { "Segoe UI" } else { "System" }, "JetBrains", "Cascadia", "Bahnschrift"]
+}
+
+/// Reduce motion: no fades, slides or eased scrolling. As the system has it (Windows'
+/// "Animation effects") until it is set here.
+fn motion_row(ui: &mut Ui) {
+    let e = entry(Row::Motion);
+    let still = theme::still();
+    let mut flip = false;
+    row(ui, e.title, e.about, |ui| flip = switch(ui, still));
+    if flip {
+        theme::set_still(ui.ctx(), !still);
+        config::update(|c| c.reduce_motion = Some(!still));
+    }
 }
 
 /// A smaller heading inside a chapter, over a card: a group of rows that belong together.
@@ -720,10 +782,11 @@ fn columns(rest: egui::Rect, rail_w: f32) -> Columns {
 
 /// The page under its name, from `y` down `rest`, scrolling in `area`: what `add`
 /// draws in its column (given where the page starts).
-fn page_scroll<R>(ui: &mut Ui, rest: egui::Rect, at: &Columns, y: f32, area: egui::ScrollArea, add: impl FnOnce(&mut Ui, f32) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+fn page_scroll<R>(ui: &mut Ui, rest: egui::Rect, at: &Columns, y: f32, area: egui::ScrollArea, lead: crate::views::Lead, add: impl FnOnce(&mut Ui, f32) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
     let body = egui::Rect::from_min_max(pos2(at.left + at.rail, y), rest.max);
     let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings page").max_rect(body));
     area.show(&mut page, |ui| {
+        lead.apply(ui);
         let top = ui.cursor().top();
         ui.vertical(|ui| {
             ui.set_width(at.column);
@@ -746,6 +809,10 @@ fn rail_item(ui: &mut Ui, name: &str, on: bool) -> bool {
     }
     let font = egui::FontId::new(13.0, if on { theme::bold() } else { egui::FontFamily::Proportional });
     ui.painter().text(pos2(rect.left() + RAIL_PAD, rect.center().y), egui::Align2::LEFT_CENTER, name, font, if on { p.accent } else { p.text });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, name));
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, rect, 6.0, false);
+    }
     resp.clicked()
 }
 
@@ -821,6 +888,7 @@ pub(crate) enum Row {
     VizBar,
     VizColors,
     LowPower,
+    Motion,
     Folders,
     Import,
     Hidden,
@@ -880,7 +948,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 57] = [
+static ROWS: [Entry; 58] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
@@ -903,6 +971,7 @@ static ROWS: [Entry; 57] = [
     e(Row::VizBar, Tab::Appearance, "Player bar visualizer", "The spectrum behind the player bar.", "visualiser wave bars"),
     e(Row::VizColors, Tab::Appearance, "Visualizer colors", "Each song's own colors, one set you pick, or the theme's.", "visualiser colours vibe palette"),
     e(Row::LowPower, Tab::Appearance, "Low-power mode", "Turns off videos and visualizers, and rests while you're elsewhere.", "performance battery ram memory cpu lightest slow older pc"),
+    e(Row::Motion, Tab::Appearance, "Reduce motion", "No fades, slides or eased scrolling.", "animation animations motion reduced accessibility smooth scrolling fade slide still vestibular"),
     e(Row::Folders, Tab::Library, "Local music folders", "Each folder becomes a playlist and stays in step. Drop folders on the window too.", "files mp3 flac directory pc disk drive add"),
     e(Row::Import, Tab::Library, "Import", "Apple Music (Library.xml / privacy ZIP), CSV, M3U or Spotify ZIP. Or drop it anywhere.", "export itunes m3u8 json playlists listening history data takeout drag"),
     e(Row::Hidden, Tab::Library, "Hidden playlists", "Hidden here only; nothing changes on Spotify.", "hide unhide show again"),
@@ -1780,12 +1849,21 @@ impl App {
         }
 
         // Every chapter on one page that scrolls; what a search finds scrolls on its own.
+        // (The place kept for Back is the page's, never the search's: what a search
+        // finds starts at its top.)
         let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit, filter.searching)).auto_shrink([false, false]);
+        if !filter.searching {
+            area = self.page_scroll.area(area, self.visit);
+        }
         // `--settings 400` shows the page scrolled that far down, for looking at it.
         if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);
         }
-        let shown = page_scroll(ui, rest, &across, y, area, |ui, top| self.settings_body(ui, &ctx, &cfg, filter, top));
+        let lead = self.page_scroll.lead(&ctx);
+        let shown = page_scroll(ui, rest, &across, y, area, lead, |ui, top| self.settings_body(ui, &ctx, &cfg, filter, top));
+        if !filter.searching {
+            self.page_scroll.shown(ui, self.visit, &shown);
+        }
         // The rail lights the chapter being read, or the one jumped to while the page
         // goes there.
         if !filter.searching {
@@ -2027,7 +2105,7 @@ impl App {
                 let mut forgive_one: Option<(crate::taste::CooledKind, String)> = None;
                 let mut forgive_all = false;
                 egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("skips_cooled").max_height(200.0).show(ui, |ui| {
+                    crate::views::inner_list(ui, egui::ScrollArea::vertical().id_salt("skips_cooled").max_height(200.0), |ui| {
                         for item in &cooled {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
@@ -2067,8 +2145,15 @@ impl App {
             sub(ui, "Visualizers");
             card(ui, |ui| self.visualizer_rows(ui, cfg, f));
         }
-        if f.shows(Row::LowPower) {
-            card(ui, |ui| self.low_power_row(ui));
+        if f.any(&[Row::LowPower, Row::Motion]) {
+            card(ui, |ui| {
+                if f.shows(Row::LowPower) {
+                    self.low_power_row(ui);
+                }
+                if f.shows(Row::Motion) {
+                    motion_row(ui);
+                }
+            });
         }
     }
 
@@ -3522,7 +3607,7 @@ fn taken_back(ui: &mut Ui, id: &str, items: &[(String, String)], word: &str) -> 
     let p = theme::pal();
     let mut back = None;
     egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt(id).max_height(200.0).show(ui, |ui| {
+        crate::views::inner_list(ui, egui::ScrollArea::vertical().id_salt(id).max_height(200.0), |ui| {
             for (key, name) in items {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name.chars().take(60).collect::<String>()).size(12.5).color(p.text));
@@ -4300,8 +4385,8 @@ mod tests {
         }
     }
 
-    /// A box being typed in is ringed in the accent, its edge and a soft band outside
-    /// it; one that isn't has only its hairline edge.
+    /// A box being typed in is ringed in the accent, its edge and a band outside it;
+    /// one that isn't has only its hairline edge.
     #[test]
     fn a_box_being_typed_in_is_ringed_in_the_accent() {
         let ctx = egui::Context::default();
@@ -4342,7 +4427,9 @@ mod tests {
         assert!(focused, "a click in the box doesn't start typing in it");
         assert_eq!(rings.len(), 2, "{rings:?}");
         assert!(rings.iter().any(|(rect, width, colour)| *width == 1.0 && *colour == accent && (rect.width() - boxed.width()).abs() <= 1.0), "{rings:?}");
-        assert!(rings.iter().any(|(_, width, colour)| *width == 2.0 && *colour == accent.gamma_multiply(0.35)), "{rings:?}");
+        // (A band of the accent itself: a soft one stood 2.3:1 off the page beside an
+        // edge as strong as a control's.)
+        assert!(rings.iter().any(|(rect, width, colour)| *width == 2.0 && *colour == accent && (rect.width() - boxed.width()).abs() <= 1.0), "{rings:?}");
     }
 
     /// "Edit profile" in the account menu: the Account chapter lit, no search left
@@ -4413,7 +4500,7 @@ mod tests {
         let (mut code, mut toast) = (String::new(), None);
         let across = columns(rest, rail_wide(ui));
         let area = egui::ScrollArea::vertical().id_salt("look test").auto_shrink([false, false]);
-        page_scroll(ui, rest, &across, rest.top() + 56.0, area, |ui, _| {
+        page_scroll(ui, rest, &across, rest.top() + 56.0, area, Default::default(), |ui, _| {
             drawn = card(ui, |ui| {
                 inside = ui.max_rect().x_range();
                 theme_row(ui, entry(Row::Theme).about, now);
@@ -4687,5 +4774,181 @@ mod tests {
             assert_eq!(ringed, 2, "{key:?}: the chip the keys are on isn't ringed (its edge, and a band outside it)");
             assert!(at != 3 && picked == Some(at), "{key:?} on {:?} picks {picked:?}", names[at]);
         }
+    }
+
+    /// The written-out theme of that name.
+    fn named(name: &str) -> theme::Palette {
+        theme::THEMES.iter().find(|t| t.name == name).and_then(|t| t.palette).unwrap()
+    }
+
+    /// A key pressed with the keys on whatever `draw` draws: `events` after a frame
+    /// to settle, Tab to reach it and a frame on it. What `draw` gave back each frame,
+    /// what the shortcuts made of the last, and where the keys are then.
+    fn keyed<R>(draw: impl FnMut(&mut Ui) -> R, events: Vec<Vec<egui::Event>>) -> (Vec<R>, Vec<crate::keys::Act>, Option<egui::Id>) {
+        let ctx = egui::Context::default();
+        let mut draw = draw;
+        let mut got = Vec::new();
+        let mut acts = Vec::new();
+        let key = |key: egui::Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let all: Vec<Vec<egui::Event>> = [vec![], vec![key(egui::Key::Tab)], vec![]].into_iter().chain(events).collect();
+        for (n, events) in all.into_iter().enumerate() {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(1.0 + n as f64 * 0.05), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                got.push(draw(ui));
+                acts = crate::keys::pressed(ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        (got, acts, ctx.memory(|m| m.focused()))
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    /// A segmented control is worked by the keys as a set of radio buttons is: Tab
+    /// lands on a choice, ← and → pick the one beside it (and are not the song's
+    /// seek while they do), and Space or Enter picks the one the keys are on (and does
+    /// not play or pause too). Before,
+    /// one click sense covered the track and read the choice from the pointer, so a key
+    /// picked nothing (Normalize, Crossfade, Autoplay, Lyrics, Video, Discord could not
+    /// be changed from the keyboard).
+    #[test]
+    fn a_segmented_control_is_worked_by_the_keys() {
+        let names = ["Off", "Normal", "Loud"];
+        // → from the first: the second picked, and the song not sought on.
+        let mut now = 0;
+        let (picks, acts, _) = keyed(
+            |ui| {
+                let pick = segmented(ui, &names, now);
+                if let Some(i) = pick {
+                    now = i;
+                }
+                pick
+            },
+            vec![vec![key(egui::Key::ArrowRight)], vec![]],
+        );
+        assert_eq!(picks.iter().flatten().copied().collect::<Vec<_>>(), [1], "{picks:?}");
+        assert_eq!(now, 1);
+        let (_, acts_on, _) = keyed(|ui| segmented(ui, &names, 0), vec![vec![key(egui::Key::ArrowRight)]]);
+        assert!(!acts_on.contains(&crate::keys::Act::Ahead5), "→ on a segmented control sought too: {acts_on:?}");
+        let _ = acts;
+        // ← from the first goes nowhere (no wrapping round to the last).
+        let (picks, _, _) = keyed(|ui| segmented(ui, &names, 0), vec![vec![key(egui::Key::ArrowLeft)], vec![]]);
+        assert!(picks.iter().all(Option::is_none), "{picks:?}");
+        // Space and Enter on the choice the keys are on, when it is not the one picked
+        // (here the keys reach "Off" while "Loud" is picked): it is picked, and Space
+        // does not play or pause too.
+        for k in [egui::Key::Space, egui::Key::Enter] {
+            let (picks, acts, _) = keyed(|ui| segmented(ui, &names, 2), vec![vec![key(k)], vec![]]);
+            assert_eq!(picks.iter().flatten().copied().collect::<Vec<_>>(), [0], "{k:?}: {picks:?}");
+            assert!(!acts.contains(&crate::keys::Act::PlayPause), "{k:?}: {acts:?}");
+        }
+        // With no control under the keys, Space and → are the song's as ever.
+        let (_, acts, on) = keyed(|ui| ui.label("words"), vec![vec![key(egui::Key::Space), key(egui::Key::ArrowRight)]]);
+        assert_eq!(on, None);
+        assert!(acts.contains(&crate::keys::Act::PlayPause) && acts.contains(&crate::keys::Act::Ahead5), "{acts:?}");
+        // On a switch, Space is the switch's, and no key of the song's is read while it
+        // has the keys (as with any control: `keys::pressed`).
+        let (flips, acts, _) = keyed(|ui| switch(ui, false), vec![vec![key(egui::Key::Space), key(egui::Key::ArrowRight)]]);
+        assert!(flips.iter().any(|f| *f), "Space did not flip the switch");
+        assert!(acts.is_empty(), "{acts:?}");
+    }
+
+    /// The keys go back to the control a window was opened from once it closes: they
+    /// were left nowhere, and Tab started again from the top of the page.
+    #[test]
+    fn closing_a_window_gives_the_keys_back_to_what_opened_it() {
+        let open = std::cell::Cell::new(false);
+        let opener = std::cell::Cell::new(egui::Id::NULL);
+        let mut was_open = false;
+        let (_, _, on) = keyed(
+            |ui| {
+                let b = ui.button("Open");
+                opener.set(b.id);
+                if b.clicked() {
+                    open.set(!was_open);
+                }
+                if open.get() {
+                    let shown = crate::views::centered_modal_for_tests(ui.ctx(), "probe window", |ui| ui.button("Inside"));
+                    if shown.should_close() {
+                        open.set(false);
+                    }
+                }
+                was_open = open.get();
+                crate::views::give_back_focus(ui.ctx());
+            },
+            // Enter opens it; Tab into it; Escape closes it.
+            vec![vec![key(egui::Key::Enter)], vec![], vec![key(egui::Key::Tab)], vec![], vec![key(egui::Key::Escape)], vec![], vec![]],
+        );
+        assert!(!open.get(), "the window did not close");
+        assert_eq!(on, Some(opener.get()), "the keys were not given back to the button it was opened from");
+    }
+
+    /// No control moves, nor moves what is beside it, as it is pointed at, pressed or
+    /// given the keys: a Settings chip came out 2 px narrower in each of those (a 1 px
+    /// edge put back over egui's own, which is none at rest), so in a row laid out from
+    /// the right every chip to its left jumped 2 px sideways, at every scale.
+    #[test]
+    fn no_control_moves_on_hover_press_or_focus() {
+        use crate::ui_probe::{Probe, states};
+        type Draw = fn(&mut Ui) -> Vec<egui::Rect>;
+        fn pill(ui: &mut Ui, words: &str, on: bool) -> egui::Rect {
+            crate::views::pill_enabled(ui, words, on, true, "", "").rect
+        }
+        let families: [(&str, Draw); 11] = [
+            ("Settings chip", |ui| vec![chip_response(ui, "Normal", false).rect, chip_response(ui, "Quiet", true).rect, chip_response(ui, "Loud", false).rect]),
+            ("Settings chip, lit", |ui| vec![chip_response(ui, "Normal", true).rect, chip_response(ui, "Quiet", false).rect, chip_response(ui, "Loud", false).rect]),
+            ("small chip", |ui| vec![small_chip_response(ui, "Songs", false).rect, small_chip_response(ui, "Albums", true).rect, small_chip_response(ui, "Artists", false).rect]),
+            ("button", |ui| vec![ui.button("Open").rect, ui.button("Save").rect, ui.button("Close").rect]),
+            ("pill", |ui| vec![pill(ui, "Play", true), pill(ui, "Shuffle", false), pill(ui, "More", false)]),
+            ("pill, off", |ui| vec![pill(ui, "Shuffle", false), pill(ui, "Play", true), pill(ui, "More", false)]),
+            ("segmented", |ui| vec![ui.scope(|ui| segmented(ui, &["Off", "Normal", "Loud"], 1)).response.rect, chip_response(ui, "Beside", false).rect]),
+            ("switch", |ui| vec![ui.scope(|ui| switch(ui, false)).response.rect, chip_response(ui, "Beside", false).rect]),
+            ("theme grid", |ui| {
+                let grid = ui.scope(|ui| {
+                    ui.set_width(560.0);
+                    theme_grid(ui, 2, |_| String::new())
+                });
+                vec![grid.response.rect, ui.label("after").rect]
+            }),
+            ("combo box", |ui| {
+                let mut at = 0usize;
+                let combo = egui::ComboBox::from_id_salt("probe combo").selected_text("Speakers").show_ui(ui, |ui| ui.selectable_value(&mut at, 1, "Headphones")).response;
+                vec![combo.rect, ui.button("Test").rect]
+            }),
+            ("player bar control", |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(72.0, 32.0), Sense::hover());
+                let a = crate::views::ctl_at(ui, egui::Rect::from_min_size(rect.right_top() - vec2(32.0, 0.0), vec2(32.0, 32.0)), "probe a", "\u{f04b}", 16.0, theme::pal().dim, "");
+                let b = crate::views::ctl_at(ui, egui::Rect::from_min_size(rect.min, vec2(32.0, 32.0)), "probe b", "\u{f04e}", 16.0, theme::pal().dim, "");
+                vec![a.rect, b.rect]
+            }),
+        ];
+        let mut moved = Vec::new();
+        for px in [1.0, 1.25, 1.5, 1.75] {
+            for name in ["Dark", "Light"] {
+                let palette = named(name);
+                let _lent = theme::lend(palette);
+                for (family, draw) in families {
+                    let mut probe = Probe::new(px);
+                    theme::style(&probe.ctx, palette);
+                    probe.no_tooltips();
+                    // A row of Settings: laid out from the right edge, the first drawn rightmost.
+                    let seen = states(&mut probe, 0, |ui| {
+                        ui.allocate_ui_with_layout(vec2(600.0, 40.0), Layout::right_to_left(Align::Center), |ui| draw(ui)).inner
+                    });
+                    let rest = &seen[0];
+                    for s in &seen[1..] {
+                        for (i, (a, b)) in rest.rects.iter().zip(&s.rects).enumerate() {
+                            let d = (b.min - a.min).abs().max_elem().max((b.max - a.max).abs().max_elem());
+                            if d > 0.001 {
+                                moved.push(format!("{family} at {px}x in {name}, {:?}: control {i} ({}) moved {:+.2} px wide, {:+.2} px across ({a:?} -> {b:?})", s.state, if i == 0 { "the one in that state" } else { "beside it" }, b.width() - a.width(), b.min.x - a.min.x));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{} moved:\n{}", moved.len(), moved.join("\n"));
     }
 }

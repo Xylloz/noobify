@@ -314,6 +314,7 @@ impl App {
             .stroke(Stroke::new(1.0, p.border))
             .corner_radius(16.0)
             .shadow(egui::Shadow { offset: [0, 10], blur: 34, spread: 0, color: Color32::from_black_alpha(120) });
+        crate::views::opened_by(ctx, egui::Id::unique("party-recap"));
         let modal = egui::Modal::new(egui::Id::unique("party-recap")).frame(frame).backdrop_color(Color32::from_black_alpha(130)).show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);

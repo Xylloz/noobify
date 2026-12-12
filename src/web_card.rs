@@ -995,6 +995,7 @@ pub fn ui(ctx: &egui::Context) -> Option<String> {
     // size itself in a modal: it showed the dialog cut short under its preview.)
     let high = ctx.content_rect().height();
     d.before_most = before_most(high, before_count(d));
+    crate::views::opened_by(ctx, egui::Id::unique("web-card-share"));
     let modal = egui::Modal::new(egui::Id::unique("web-card-share")).frame(frame).backdrop_color(Color32::from_black_alpha(140)).show(ctx, |ui| {
         act = body(ui, d, now, crate::net::up(), preview_cap(high, d));
     });

@@ -29,6 +29,8 @@ mod sync;
 mod export;
 #[cfg(test)]
 mod stress;
+#[cfg(test)]
+mod ui_probe;
 mod bank;
 mod bank_place;
 mod jobs;
@@ -819,8 +821,10 @@ struct App {
     /// The song last written to the history.
     heard_uri: String,
     nav: Option<Nav>,
-    back: Vec<Nav>,
-    forward: Vec<Nav>,
+    back: Vec<Been>,
+    forward: Vec<Been>,
+    /// How far down the page on screen is scrolled, for Back and Forward to return to.
+    page_scroll: views::PageScroll,
     page: Page,
     page_error: Option<String>,
     /// The page on screen was (or is still being) got while offline: got again once
@@ -2817,16 +2821,51 @@ fn same_page(a: &Nav, b: &Nav) -> bool {
     }
 }
 
-/// Leaving `cur` for `to` by a click (see `App::open`): the page left is kept for the
-/// back button, and what was ahead is let go of. Not when `to` is the page already
-/// open (an artist's own name on their page, the Dig's filters changed): that is the
-/// same place shown again, and going back from it leads where it led before.
-fn leave_for(back: &mut Vec<Nav>, forward: &mut Vec<Nav>, cur: Option<&Nav>, to: &Nav) {
+/// A page Back or Forward goes to, and how far down it was scrolled when it was left.
+#[derive(Clone)]
+struct Been {
+    nav: Nav,
+    down: f32,
+}
+
+impl From<Nav> for Been {
+    fn from(nav: Nav) -> Self {
+        Been { nav, down: 0.0 }
+    }
+}
+
+/// Leaving `cur` (scrolled `down` far) for `to` by a click (see `App::open`): the page
+/// left is kept for the back button, and what was ahead is let go of. Not when `to` is
+/// the page already open (an artist's own name on their page, the Dig's filters
+/// changed): that is the same place shown again, and going back from it leads where it
+/// led before.
+fn leave_for(back: &mut Vec<Been>, forward: &mut Vec<Been>, cur: Option<&Nav>, down: f32, to: &Nav) {
     if cur.is_some_and(|cur| same_page(cur, to)) {
         return;
     }
-    back.extend(cur.cloned());
+    back.extend(cur.map(|nav| Been { nav: nav.clone(), down }));
+    keep_to_the_limit(back);
     forward.clear();
+}
+
+/// How many pages Back (and Forward) keep: as many as a browser's menu shows a long
+/// way back, and no more, so a long session browsing does not hold on to every page
+/// it passed through. The oldest go first.
+const HISTORY_KEPT: usize = 100;
+
+fn keep_to_the_limit(list: &mut Vec<Been>) {
+    if list.len() > HISTORY_KEPT {
+        list.drain(..list.len() - HISTORY_KEPT);
+    }
+}
+
+/// A step back (`from` the back list, `to` the forward one) or forward (the other way
+/// round), leaving `cur` scrolled `down` far: the page to go to, if there is one.
+fn step(from: &mut Vec<Been>, to: &mut Vec<Been>, cur: Option<Nav>, down: f32) -> Option<Been> {
+    let next = from.pop()?;
+    to.extend(cur.map(|nav| Been { nav, down }));
+    keep_to_the_limit(to);
+    Some(next)
 }
 
 /// Whether what a worker found for the page loading under `id` is still wanted: that
@@ -3489,6 +3528,7 @@ impl App {
 
         let (tx, rx) = channel();
         let cfg = config::load();
+        theme::set_still(ctx, cfg.reduce_motion.unwrap_or_else(theme::system_still));
         let mut app = Self {
             tx,
             rx,
@@ -3652,6 +3692,7 @@ impl App {
             nav: None,
             back: Vec::new(),
             forward: Vec::new(),
+            page_scroll: Default::default(),
             page: Page::default(),
             page_error: None,
             page_offline: false,
@@ -4028,7 +4069,7 @@ impl App {
         }
         self.lists_changed();
         for way in [&mut self.back, &mut self.forward] {
-            way.retain(|nav| !shows_list(Some(nav), None, &c.id));
+            way.retain(|been| !shows_list(Some(&been.nav), None, &c.id));
         }
         if shows_list(self.nav.as_ref(), self.page.playlist_id.as_deref(), &c.id) {
             self.go(ctx, Nav::Home);
@@ -4174,7 +4215,7 @@ impl App {
 
     /// Navigates to `nav`, remembering the current page for the back button.
     fn open(&mut self, ctx: &egui::Context, nav: Nav) {
-        leave_for(&mut self.back, &mut self.forward, self.nav.as_ref(), &nav);
+        leave_for(&mut self.back, &mut self.forward, self.nav.as_ref(), self.page_scroll.left(self.visit), &nav);
         self.go(ctx, nav);
     }
 
@@ -4304,16 +4345,18 @@ impl App {
     }
 
     fn go_back(&mut self, ctx: &egui::Context) {
-        if let Some(prev) = self.back.pop() {
-            self.forward.extend(self.nav.take());
-            self.go(ctx, prev);
+        let down = self.page_scroll.left(self.visit);
+        if let Some(prev) = step(&mut self.back, &mut self.forward, self.nav.clone(), down) {
+            self.go(ctx, prev.nav);
+            self.page_scroll.back_to(self.visit, prev.down);
         }
     }
 
     fn go_forward(&mut self, ctx: &egui::Context) {
-        if let Some(next) = self.forward.pop() {
-            self.back.extend(self.nav.take());
-            self.go(ctx, next);
+        let down = self.page_scroll.left(self.visit);
+        if let Some(next) = step(&mut self.forward, &mut self.back, self.nav.clone(), down) {
+            self.go(ctx, next.nav);
+            self.page_scroll.back_to(self.visit, next.down);
         }
     }
 
@@ -6687,7 +6730,7 @@ impl App {
                     library::delete(&id);
                     // Nor is it gone back or forward to.
                     for way in [&mut self.back, &mut self.forward] {
-                        way.retain(|nav| !matches!(nav, Nav::Playlist(c) if c.id == id));
+                        way.retain(|been| !matches!(&been.nav, Nav::Playlist(c) if c.id == id));
                     }
                     "Playlist deleted".to_owned()
                 } else {
@@ -9035,9 +9078,9 @@ mod navigation_race_tests {
 mod history_tests {
     use super::*;
 
-    fn keys(navs: &[Nav]) -> Vec<String> {
+    fn keys(navs: &[Been]) -> Vec<String> {
         navs.iter()
-            .map(|n| match n {
+            .map(|b| match &b.nav {
                 Nav::Search(q) => format!("search {q}"),
                 Nav::YouTube(u) => u.clone(),
                 other => page_key(other).unwrap_or_default(),
@@ -9057,9 +9100,9 @@ mod history_tests {
         let song = Track { uri: "youtube:dQw4w9WgXcQ".into(), name: "Song".into(), album_id: "al-1".into(), ..Default::default() };
         let Msg::Open(asked_in, to) = find_album_msg(&song, Some(song.clone()), 4) else { panic!("an album found is opened") };
         assert!(still_wanted(asked_in, 4));
-        let (mut back, mut forward) = (vec![Nav::Home], vec![Nav::Liked]);
+        let (mut back, mut forward) = (vec![Been::from(Nav::Home)], vec![Been::from(Nav::Liked)]);
         let cur = Nav::Search("song".into());
-        leave_for(&mut back, &mut forward, Some(&cur), &to);
+        leave_for(&mut back, &mut forward, Some(&cur), 0.0, &to);
         assert_eq!(keys(&back), ["home", "search song"]);
         assert!(forward.is_empty(), "a click lets go of what was ahead");
         // Found after the listener went elsewhere (each page gone to is a new visit):
@@ -9083,29 +9126,139 @@ mod history_tests {
         assert!(then.contains("self.open(ui.ctx(), nav);") && !then.contains("self.go("), "{then}");
     }
 
+    /// Back and Forward keep the last `HISTORY_KEPT` pages, the oldest let go of
+    /// first: they grew without end, one page more for every click of a long session.
+    #[test]
+    fn back_and_forward_keep_a_limited_number_of_pages() {
+        let (mut back, mut forward) = (Vec::new(), Vec::new());
+        let page = |n: usize| artist(&format!("ar-{n}"), &format!("Artist {n}"));
+        let mut cur = page(0);
+        for n in 1..=HISTORY_KEPT + 30 {
+            let to = page(n);
+            leave_for(&mut back, &mut forward, Some(&cur), 0.0, &to);
+            cur = to;
+        }
+        assert_eq!(back.len(), HISTORY_KEPT);
+        assert_eq!(keys(&back)[0], "artist-ar-30", "the oldest went first");
+        assert_eq!(keys(&back)[HISTORY_KEPT - 1], format!("artist-ar-{}", HISTORY_KEPT + 29));
+        // All the way back: Forward holds as many, no more.
+        while !back.is_empty() {
+            cur = step(&mut back, &mut forward, Some(cur), 0.0).unwrap().nav;
+        }
+        assert_eq!(forward.len(), HISTORY_KEPT);
+        // (Forward again, then away by a link: ahead let go of, back as before.)
+        let been = step(&mut forward, &mut back, Some(cur), 0.0).unwrap();
+        assert_eq!(back.len(), 1);
+        leave_for(&mut back, &mut forward, Some(&been.nav), 0.0, &page(999));
+        assert!(forward.is_empty() && back.len() == 2);
+    }
+
     /// Opening the page already open (an artist's own credit on their page, the Dig's
     /// filter chips) is not a step in the history: Back leads where it led before.
     #[test]
     fn opening_the_page_already_open_is_no_step_in_the_history() {
-        let (mut back, mut forward) = (vec![Nav::Home], vec![Nav::Liked]);
+        let (mut back, mut forward) = (vec![Been::from(Nav::Home)], vec![Been::from(Nav::Liked)]);
         let ye = artist("ar-1", "Ye");
         // Their own name on their own page, as a song's credit gives it.
-        leave_for(&mut back, &mut forward, Some(&ye), &Nav::artist(Card { id: "ar-1".into(), name: "Ye".into(), sub: "Artist".into(), ..Default::default() }));
+        leave_for(&mut back, &mut forward, Some(&ye), 0.0, &Nav::artist(Card { id: "ar-1".into(), name: "Ye".into(), sub: "Artist".into(), ..Default::default() }));
         assert_eq!((keys(&back), keys(&forward)), (vec!["home".to_owned()], vec!["liked".to_owned()]));
         // The Dig drawn again for other filters, however often.
         let dig = Nav::YouTube("crates:dig".into());
         for _ in 0..3 {
-            leave_for(&mut back, &mut forward, Some(&dig), &dig.clone());
+            leave_for(&mut back, &mut forward, Some(&dig), 0.0, &dig.clone());
         }
         assert_eq!(back.len(), 1);
         // Anywhere else is a step: the page left is kept, what was ahead let go of.
-        leave_for(&mut back, &mut forward, Some(&ye), &artist("ar-2", "Jay-Z"));
+        leave_for(&mut back, &mut forward, Some(&ye), 0.0, &artist("ar-2", "Jay-Z"));
         assert_eq!(keys(&back), ["home", "artist-ar-1"]);
         assert!(forward.is_empty());
         // (The first page of a run leaves none behind.)
         let (mut back, mut forward) = (Vec::new(), Vec::new());
-        leave_for(&mut back, &mut forward, None, &Nav::Home);
+        leave_for(&mut back, &mut forward, None, 0.0, &Nav::Home);
         assert!(back.is_empty());
+    }
+
+    /// The page's list in `visit`, `tall` points of it so far (a page fills in as it
+    /// loads), drawn one frame with `events` through what keeps its place: how far down
+    /// it is.
+    fn page_frame(ctx: &egui::Context, time: &mut f64, scroll: &mut views::PageScroll, visit: u64, tall: f32, events: Vec<egui::Event>) -> f32 {
+        *time += 1.0 / 60.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(screen), time: Some(*time), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
+        let mut down = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let area = scroll.area(egui::ScrollArea::vertical().id_salt(("page", visit)).auto_shrink([false, false]), visit);
+            let shown = area.show(ui, |ui| {
+                ui.allocate_space(egui::vec2(ui.available_width(), tall));
+            });
+            scroll.shown(ui, visit, &shown);
+            down = shown.state.clamped_offset().y;
+        });
+        out.textures_delta.clear();
+        down
+    }
+
+    /// Back and Forward return to where the page was scrolled: Back after scrolling a
+    /// page 1000 down came back at the top (each visit a new list, and nothing kept of
+    /// the old one's place). Its list as it loads in, from a little to all of it; a
+    /// page never scrolled comes back at its top, and one opened anew (not by Back)
+    /// starts at its top, as it always did (see `every_scrolling_list_keeps_its_own_place`).
+    #[test]
+    fn back_and_forward_return_to_the_same_scroll_offset() {
+        let ctx = egui::Context::default();
+        let (mut time, mut scroll, mut visit) = (1.0, views::PageScroll::default(), 1u64);
+        let (mut back, mut forward): (Vec<Been>, Vec<Been>) = (Vec::new(), Vec::new());
+        let (a, b) = (Nav::Liked, Nav::Stats);
+        // On A, scrolled down with the wheel.
+        page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        for n in 0..90 {
+            let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -40.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() };
+            page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, if n < 25 { vec![wheel] } else { vec![] });
+        }
+        let scrolled = page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, vec![]);
+        assert!((scrolled - 1000.0).abs() <= 1.0, "scrolled to {scrolled}");
+        // A link to B.
+        leave_for(&mut back, &mut forward, Some(&a), scroll.left(visit), &b);
+        visit += 1;
+        for _ in 0..3 {
+            page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, vec![]);
+        }
+        // Back to A, its list filling in over half a second.
+        let been = step(&mut back, &mut forward, Some(b.clone()), scroll.left(visit)).expect("a way back");
+        assert!(same_page(&been.nav, &a));
+        visit += 1;
+        scroll.back_to(visit, been.down);
+        let mut down = 0.0;
+        for n in 0..40 {
+            down = page_frame(&ctx, &mut time, &mut scroll, visit, (100.0 + 100.0 * n as f32).min(3000.0), vec![]);
+        }
+        assert!((down - scrolled).abs() <= 1.0, "Back came to {down}, not {scrolled}");
+        // Forward to B, never scrolled: its top.
+        let been = step(&mut forward, &mut back, Some(a.clone()), scroll.left(visit)).expect("a way forward");
+        assert!(same_page(&been.nav, &b));
+        visit += 1;
+        scroll.back_to(visit, been.down);
+        for _ in 0..5 {
+            down = page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, vec![]);
+        }
+        assert_eq!(down, 0.0, "Forward came to {down}");
+        // And Back again to A, as far down as before.
+        let been = step(&mut back, &mut forward, Some(b.clone()), scroll.left(visit)).expect("a way back");
+        visit += 1;
+        scroll.back_to(visit, been.down);
+        for _ in 0..5 {
+            down = page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, vec![]);
+        }
+        assert!((down - scrolled).abs() <= 1.0, "Back again came to {down}, not {scrolled}");
+        // A opened anew, by a link: its top.
+        leave_for(&mut back, &mut forward, Some(&a), scroll.left(visit), &b);
+        visit += 1;
+        leave_for(&mut back, &mut forward, Some(&b), scroll.left(visit), &a);
+        visit += 1;
+        for _ in 0..5 {
+            down = page_frame(&ctx, &mut time, &mut scroll, visit, 3000.0, vec![]);
+        }
+        assert_eq!(down, 0.0, "A opened anew came to {down}");
     }
 
     #[test]

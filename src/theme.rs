@@ -1167,9 +1167,72 @@ impl Palette {
     /// `grounds`: the theme's edge colour, moved until it stands 3:1 off what the
     /// control lies on, as the edge of something to click or type in must. (The
     /// edges of tiles and the lines between things stay the theme's own, faint.)
+    /// A control's edge pointed at, in `tone` (see the free `lit_edge`).
+    pub fn lit_edge(&self, tone: Color32, grounds: &[Color32]) -> Color32 {
+        let edge = self.control_edge(grounds);
+        if contrast(tone, edge) >= 1.5 { tone } else { edge.lerp_to_gamma(self.text, 0.6) }
+    }
+
     pub fn control_edge(&self, grounds: &[Color32]) -> Color32 {
         let on = self.surfaces(grounds.first().copied().unwrap_or(self.bg))[0];
         self.reads(over(self.border, on), grounds, MARK_CONTRAST)
+    }
+
+    /// How a chip of Settings is drawn (see `views::control_chip`), lit (`on`, the
+    /// one picked) or not, pointed at (`hover`) and pressed (`down`), the tiles over
+    /// `grounds`. Off: the pointed-at fill, its edge standing 3:1 off what it lies on
+    /// (`control_edge`), a step toward its words pointed at and another pressed. Lit:
+    /// the accent, a step away from its words pointed at (see `step_off`), its words on it.
+    pub fn control_look(&self, grounds: &[Color32], on: bool, hover: bool, down: bool) -> ControlLook {
+        let step = if down { 2.0 } else if hover { 1.0 } else { 0.0 };
+        if on {
+            let ink = self.on_accent();
+            let fill = if step > 0.0 { self.step_off(self.accent, ink, step) } else { self.accent };
+            return ControlLook { fill, edge: fill, ink };
+        }
+        // (Over a bright wallpaper the fill has little room to lighten and keep its
+        // words: the edge says it too, going toward the words.)
+        let text = Color32::from_rgb(self.text.r(), self.text.g(), self.text.b());
+        let fill = self.wash(self.hover, text, 0.08 * step, self.text, grounds);
+        let edge = self.control_edge(grounds);
+        ControlLook { fill, edge: if step > 0.0 { edge.lerp_to_gamma(text, 0.75) } else { edge }, ink: self.text }
+    }
+
+    /// `fill` pointed at (`steps` 1) or pressed (2), with `ink` on it: moved away from
+    /// the ink, so its words read better than at rest, never worse, far enough to be
+    /// seen (1.1:1 off itself a step); where it can go no further that way (white on
+    /// white), toward the ink as far as keeps the words at 4.5:1.
+    pub fn step_off(&self, fill: Color32, ink: Color32, steps: f32) -> Color32 {
+        let solid = |c: Color32| Color32::from_rgb(c.r(), c.g(), c.b());
+        let (fill, ink) = (solid(fill), solid(ink));
+        let away = if luminance(ink) > luminance(fill) { Color32::BLACK } else { Color32::WHITE };
+        let want = 1.1f32.powf(steps);
+        let mut k = 0.0;
+        while k < 0.6 && contrast(fill.lerp_to_gamma(away, k), fill) < want {
+            k += 0.02;
+        }
+        let moved = fill.lerp_to_gamma(away, k);
+        if contrast(moved, fill) >= want - 0.005 {
+            return moved;
+        }
+        let mut k = 0.0;
+        while k < 0.6 && contrast(fill.lerp_to_gamma(ink, k + 0.02), ink) >= TEXT_CONTRAST && contrast(fill.lerp_to_gamma(ink, k), fill) < want {
+            k += 0.02;
+        }
+        fill.lerp_to_gamma(ink, k)
+    }
+
+    /// `base` washed `k` of the way to `tone` (an unlit control pointed at), or as
+    /// much less as keeps `ink` on it readable over every surface the tiles over
+    /// `grounds` give (the secondary pill's words were 3.74:1 over a white wallpaper).
+    pub fn wash(&self, base: Color32, tone: Color32, k: f32, ink: Color32, grounds: &[Color32]) -> Color32 {
+        let all: Vec<Color32> = grounds.iter().flat_map(|g| self.surfaces(*g)).collect();
+        let reads = |k: f32| all.iter().all(|on| contrast(ink, over(base.lerp_to_gamma(tone, k), *on)) >= TEXT_CONTRAST);
+        let mut k = k;
+        while k > 0.0 && !reads(k) {
+            k = (k - 0.01).max(0.0);
+        }
+        base.lerp_to_gamma(tone, k)
     }
 
     /// The fill of text boxes: a step darker than the tiles either way.
@@ -1236,6 +1299,10 @@ fn grounds_now(p: &Palette) -> Vec<Color32> {
 
 /// The current theme as its tiles are filled now.
 fn pal_now() -> (Palette, Vec<Color32>) {
+    #[cfg(test)]
+    if let Some(ground) = LENT_GROUND.with(|g| g.get()) {
+        return (pal(), vec![ground]);
+    }
     let mut p = pal();
     let grounds = grounds_now(&p);
     p.tile = tile_fill(&p);
@@ -1263,10 +1330,37 @@ pub fn quiet(k: f32) -> Color32 {
     p.quiet(k, &grounds)
 }
 
+/// How a control is drawn in one state: its fill, its edge and its words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlLook {
+    pub fill: Color32,
+    pub edge: Color32,
+    pub ink: Color32,
+}
+
+/// How a chip of Settings is drawn now (see `Palette::control_look`).
+pub fn control_look(on: bool, hover: bool, down: bool) -> ControlLook {
+    let (p, grounds) = pal_now();
+    p.control_look(&grounds, on, hover, down)
+}
+
+/// `base` washed toward `tone` under `ink`, now (see `Palette::wash`).
+pub fn wash(base: Color32, tone: Color32, k: f32, ink: Color32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.wash(base, tone, k, ink, &grounds)
+}
+
 /// The edge of a control, now (see `Palette::control_edge`).
 pub fn control_edge() -> Color32 {
     let (p, grounds) = pal_now();
     p.control_edge(&grounds)
+}
+
+/// A control's edge pointed at, in `tone`: the tone, or where it is too close to the
+/// edge it rests with to show (under 1.5:1), toward the words' colour instead.
+pub fn lit_edge(tone: Color32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.lit_edge(tone, &grounds)
 }
 
 /// The edge of what is drawn on a card, now (see `Palette::card_edge`).
@@ -1714,6 +1808,30 @@ impl Drop for Lent {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the tiles lie over, lent with the colours (see `lend_on`).
+    static LENT_GROUND: std::cell::Cell<Option<Color32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `lend` for a test: the colours as a theme is on screen (its tile as solid as it is
+/// over `ground`), and `ground` as what its tiles lie over, so what is drawn works out
+/// its edges and inks as it would over that wallpaper or picture.
+#[cfg(test)]
+pub(crate) struct LentOn(#[allow(dead_code)] Lent, Option<Color32>);
+
+#[cfg(test)]
+pub(crate) fn lend_on(palette: Palette, ground: Color32) -> LentOn {
+    LentOn(lend(palette), LENT_GROUND.with(|g| g.replace(Some(ground))))
+}
+
+#[cfg(test)]
+impl Drop for LentOn {
+    fn drop(&mut self) {
+        LENT_GROUND.with(|g| g.set(self.1));
+    }
+}
+
 /// The colours a picture gives.
 fn palette_of(img: &image::RgbImage) -> Palette {
     // Two hue votes over a thumbnail: `area` finds the colour that covers the most of
@@ -1787,6 +1905,41 @@ fn mean_sat(sat_sum: f32, area: f32) -> f32 {
 /// Makes `palette` current and restyles egui's widgets to match.
 /// The theme as chosen, before any fade or drift is mixed in.
 static BASE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
+/// Whether motion is reduced (Reduce motion in Settings; until that is set, Windows'
+/// own "Animation effects"): no fades, slides or eased scrolling anywhere.
+static STILL: AtomicBool = AtomicBool::new(false);
+
+/// Whether motion is reduced now.
+pub fn still() -> bool {
+    STILL.load(Ordering::Relaxed)
+}
+
+/// Reduces motion or lets it be, and draws egui's own widgets so (see `style`).
+pub fn set_still(ctx: &egui::Context, on: bool) {
+    STILL.store(on, Ordering::Relaxed);
+    style(ctx, pal());
+    ctx.request_repaint();
+}
+
+/// How long a fade or slide of `secs` takes: none with motion reduced.
+pub fn secs(secs: f32) -> f32 {
+    if still() { 0.0 } else { secs }
+}
+
+/// Whether the system asks for no animations: Windows' "Animation effects"
+/// (Accessibility, Visual effects). Elsewhere it is not known, and is no.
+pub fn system_still() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+        ok != 0 && on == 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// A change of theme in progress: the colours it started from, and when.
 static FADE: std::sync::Mutex<Option<(Palette, std::time::Instant)>> = std::sync::Mutex::new(None);
 /// Switches to `palette`, fading from the colours on screen now.
@@ -1808,7 +1961,7 @@ pub fn tick(ctx: &egui::Context) {
     let mut fade = FADE.locked();
     let Some((from, began)) = *fade else { return };
     let base = *BASE.read().unwrap();
-    let k = began.elapsed().as_secs_f32() / FADE_SECS;
+    let k = if still() { 1.0 } else { began.elapsed().as_secs_f32() / FADE_SECS };
     let p = if k >= 1.0 {
         *fade = None;
         glass::show(base.base.a() < 255);
@@ -1842,6 +1995,16 @@ pub(crate) fn style(ctx: &egui::Context, palette: Palette) {
         // Lists sit on see-through tiles over a picture, so there is no single colour
         // for their ends to fade into; a fade would show as a band.
         s.spacing.scroll.fade.strength = 0.0;
+        // A list's bar shows faintly at rest, so a list that goes on can be told from
+        // one that doesn't (none showed until pointed at); pointed at, it widens to be
+        // grabbed, and its handle is never too short to grab.
+        s.spacing.scroll.dormant_handle_opacity = 0.35;
+        s.spacing.scroll.floating_width = 3.0;
+        s.spacing.scroll.handle_min_length = 24.0;
+        // Motion reduced: egui's own fades and eased scrolling too.
+        let still = still();
+        s.animation_time = if still { 0.0 } else { 0.2 };
+        s.scroll_animation = if still { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
     });
 }
 
@@ -1875,11 +2038,22 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
         w.corner_radius = radius;
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    // An edge as wide at rest as in every other state, only clear: egui keeps a
+    // control's size whatever its edge is by taking the edge's width from its padding,
+    // so with none at rest and one pointed at, a button that drew an edge of its own
+    // came out 2 px narrower pointed at, pressed or with the keys on it, and every
+    // chip beside it in a row of Settings jumped 2 px sideways. And an edge a control's
+    // (3:1 off what it lies on): a plain button, a chip of the pages and a drop-down box
+    // were told from the page by their words alone.
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.control_edge(grounds));
     v.widgets.inactive.bg_fill = p.hover;
     v.widgets.inactive.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.accent.gamma_multiply(0.35);
-    v.widgets.hovered.weak_bg_fill = p.accent.gamma_multiply(0.25);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    // (As much less than a quarter as keeps a button's words readable on it: 4.13:1
+    // over a white wallpaper.)
+    v.widgets.hovered.weak_bg_fill = p.under_text(0.25, grounds);
+    // (Pointed at, an edge that shows against the one it rests with.)
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.lit_edge(p.accent, grounds));
     v.widgets.active.bg_fill = p.under_text(0.5, grounds);
     v.widgets.active.weak_bg_fill = p.under_text(0.4, grounds);
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);

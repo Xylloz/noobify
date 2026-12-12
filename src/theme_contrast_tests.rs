@@ -711,7 +711,8 @@ fn the_ink_on_any_fill_reads_whatever_the_fill() {
     let chip = &views[views.find("fn chip_drawn(").unwrap()..];
     assert!(chip[..300].contains("if on { p.on_accent() } else { p.text }"));
     let play = &views[views.find("fn paint_play(").unwrap()..views.find("fn play_button(").unwrap()];
-    assert_eq!(play.matches("p.on_accent()").count(), 3);
+    // (Its face, its spinner, and the step its fill takes off it lit.)
+    assert_eq!(play.matches("p.on_accent()").count(), 4);
     assert!(!play.contains("p.bg"));
     assert!(views.contains("tone, p.on(tone))"));
     let segmented = &settings[settings.find("fn segmented(").unwrap()..settings.find("fn fold(").unwrap()];
@@ -765,4 +766,213 @@ fn custom_words_that_are_hard_to_read_are_said_and_left_as_picked() {
     let settings = include_str!("settings.rs");
     let tray = &settings[settings.find("fn custom_tray(").unwrap()..settings.find("fn visualizer_rows(").unwrap()];
     assert!(tray.contains("if let Some((what, ratio)) = theme::faint_words()") && tray.contains("is hard to read here"));
+}
+
+/// Every state of every control reads in every theme as it is on screen (the Desktop
+/// spread over a black, a mid and a white wallpaper among them), drawn by the real
+/// controls and read back from what they drew: its words at 4.5:1 on what is under
+/// them, resting, pointed at, pressed and with the keys on it; pointing at it changes
+/// how it looks; the keys on it ring it at 3:1; and one that is told apart by its
+/// edge (a chip of Settings, a pill that is off, a segmented track, a switch) stands
+/// 3:1 off what it is on. Before: Light's primary pill pointed at was 4.11:1, egui's
+/// own button pointed at 4.13:1 over a white wallpaper, a Settings chip looked the
+/// same pointed at as not (1.000:1) and had no ring with the keys on it, and resting
+/// edges were 1.10 to 2.80:1.
+#[test]
+fn every_control_state_reads_in_all_eleven_themes() {
+    use crate::ui_probe::{Probe, State, look, states};
+    type Draw = fn(&mut egui::Ui) -> Vec<egui::Rect>;
+    // (Name, how it is drawn, whether it is told apart by its edge, whether the keys
+    // can be on it alone, whether it can be clicked.) Every control with words or a
+    // face that can be clicked stands off the page by its edge too: a plain button, a
+    // chip of the pages and a drop-down box were held only to their words, their edge
+    // clear. (The keys land on a segmented control's first choice, the one picked
+    // here: before, they took the track as a whole, and nothing showed them.)
+    let families: [(&str, Draw, bool, bool, bool); 20] = [
+        ("button", |ui| vec![ui.button("Open").rect], true, true, true),
+        ("primary pill", |ui| vec![crate::views::pill_enabled(ui, "Play", true, true, "", "").rect], false, true, true),
+        ("secondary pill", |ui| vec![crate::views::pill_enabled(ui, "Shuffle", false, true, "", "").rect], true, true, true),
+        ("destructive pill", |ui| vec![ui.scope(|ui| crate::views::pill_danger(ui, "Delete", "")).response.rect], false, true, true),
+        ("disabled pill", |ui| vec![crate::views::pill_enabled(ui, "Shuffle", false, false, "", "").rect], false, false, false),
+        ("disabled pill, on", |ui| vec![crate::views::pill_enabled(ui, "Play", true, false, "", "").rect], false, false, false),
+        ("outline pill", |ui| vec![ui.scope(|ui| crate::views::outline_pill(ui, "\u{f019}", "Download", crate::theme::pal().text, "")).response.rect], true, true, true),
+        ("status pill", |ui| {
+            let tally = crate::downloads::Tally { done: 3, total: 10, ..Default::default() };
+            vec![ui.scope(|ui| crate::views::status_pill(ui, tally, Some(crate::downloads::Standing::Coming), "3 of 10", "")).response.rect]
+        }, true, true, true),
+        ("play button", |ui| vec![ui.scope(|ui| crate::views::play_button(ui, "")).response.rect], false, true, true),
+        ("react button", |ui| vec![crate::views::react_button(ui).rect], true, true, true),
+        ("round more", |ui| vec![crate::views::round_more(ui, "probe more", "").rect], true, true, true),
+        // (In the quiet colour its callers pass; its ground a little taller than it.)
+        ("icon button", |ui| vec![ui.scope(|ui| crate::views::icon_button(ui, "\u{f074}", 17.0, crate::theme::pal().dim, "")).response.rect.expand2(egui::vec2(0.0, 2.0))], false, true, true),
+        ("player bar control", |ui| vec![crate::views::ctl(ui, "\u{f048}", 14.0, crate::theme::quiet(0.6), "").rect], false, true, true),
+        ("small chip", |ui| vec![crate::views::chip_response(ui, "Albums", false).rect], true, true, true),
+        ("Settings chip", |ui| vec![crate::views::control_chip(ui, "Normal", false).rect], true, true, true),
+        ("Settings chip, lit", |ui| vec![crate::views::control_chip(ui, "Normal", true).rect], false, true, true),
+        ("segmented", |ui| vec![ui.scope(|ui| crate::settings::segmented(ui, &["Off", "Normal", "Loud"], 0)).response.rect], true, true, true),
+        ("switch", |ui| vec![ui.scope(|ui| crate::settings::switch(ui, false)).response.rect], true, true, true),
+        ("theme grid", |ui| {
+            // (One to a row: as wide as a chip, its middle on a chip, not between two.)
+            ui.set_max_width(130.0);
+            vec![ui.scope(|ui| crate::settings::theme_grid(ui, 0, |_| String::new())).response.rect]
+        }, true, true, true),
+        ("combo box", |ui| {
+            let mut at = 0usize;
+            vec![egui::ComboBox::from_id_salt("probe combo").selected_text("Speakers").show_ui(ui, |ui| ui.selectable_value(&mut at, 1, "Headphones")).response.rect]
+        }, true, true, true),
+    ];
+    let mut faults = Vec::new();
+    let mut least = (f32::MAX, String::new());
+    for s in shown() {
+        let (p, plain) = s.now();
+        let [tile, _, popup, _] = p.surfaces(plain[0]);
+        let _lent = lend_on(p, plain[0]);
+        for (family, draw, edged, keys, live) in families {
+            let mut probe = Probe::new(1.0);
+            probe.ctx.set_visuals(visuals(p, &plain));
+            probe.no_tooltips();
+            let seen = states(&mut probe, 0, |ui| {
+                ui.add_space(40.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(40.0);
+                    draw(ui)
+                })
+                .inner
+            });
+            for (on_name, surface) in [("a tile", tile), ("a popup", popup)] {
+                let looks: Vec<_> = seen.iter().map(|x| (x.state, look(&x.shapes, x.rects[0], surface))).collect();
+                let at = |state: State| &looks.iter().find(|(s, _)| *s == state).unwrap().1;
+                let name = format!("{}, {family} on {on_name}", s.name);
+                for (state, l) in &looks {
+                    for (ink, under) in &l.words {
+                        let got = contrast(*ink, *under);
+                        if got < least.0 {
+                            least = (got, format!("{name} {state:?}"));
+                        }
+                        if got < TEXT_CONTRAST - 0.01 {
+                            faults.push(format!("{name}, {state:?}: words {got:.2}:1"));
+                        }
+                    }
+                }
+                let (rest, hover, focus) = (at(State::Rest), at(State::Hover), at(State::Focus));
+                // The play button's face is drawn as shapes, not words: its colour on
+                // the fill, in every state (lit toward white, Light's fell short).
+                if family == "play button" {
+                    for (state, l) in &looks {
+                        let got = contrast(p.on_accent(), l.body);
+                        if got < TEXT_CONTRAST - 0.01 {
+                            faults.push(format!("{name}, {state:?}: its face {got:.2}:1"));
+                        }
+                    }
+                }
+                if !live {
+                    continue;
+                }
+                if edged {
+                    for (state, l) in [(State::Rest, rest), (State::Focus, focus)] {
+                        let got = contrast(l.body, surface).max(l.edge.map_or(0.0, |e| contrast(e, surface)));
+                        if got < MARK_CONTRAST - 0.01 {
+                            faults.push(format!("{name}, {state:?}: its edge {got:.2}:1"));
+                        }
+                    }
+                }
+                let body = contrast(hover.body, rest.body);
+                let edge = match (rest.edge, hover.edge) {
+                    (Some(r), Some(h)) => contrast(r, h),
+                    (None, Some(h)) => contrast(h, hover.body),
+                    _ => 1.0,
+                };
+                if body < 1.1 && edge < 1.5 {
+                    faults.push(format!("{name}: pointed at it looks as at rest (body {body:.3}:1, edge {edge:.3}:1)"));
+                }
+                let ring = focus.shows_off(rest, surface);
+                if keys && ring < MARK_CONTRAST - 0.01 {
+                    faults.push(format!("{name}: with the keys on it, no ring that shows ({ring:.2}:1)"));
+                }
+            }
+        }
+    }
+    eprintln!("the least words of any control: {:.2}:1 ({})", least.0, least.1);
+    assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+
+/// The icon buttons of a page's header (Shuffle at 17, Filter and Refresh at 13, in
+/// the quiet colour their callers pass, Filter in the accent while it filters) hold
+/// their whole glyph: pointed at, the ground lit behind it goes round all of its ink,
+/// as far on each side, and with the keys on it, so does the ring. Their icons'
+/// ink reaches well past the font's narrow advance (Shuffle 5.5 px to the right at
+/// 17), and the box was measured from the advance: it cut through the glyph's right
+/// side and left 4 px clear on its left. And a quiet icon is lifted to the words'
+/// colour pointed at, as the player bar's are.
+#[test]
+fn an_icon_button_holds_its_whole_glyph() {
+    use crate::ui_probe::{Probe, State, states};
+    let s = shown().into_iter().find(|s| s.name == "Light").unwrap();
+    let (p, plain) = s.now();
+    let _lent = lend_on(p, plain[0]);
+    let mut faults = Vec::new();
+    for (icon, size, colour, name) in [("\u{f074}", 17.0, p.dim, "Shuffle"), ("\u{f0b0}", 13.0, p.dim, "Filter"), ("\u{f0b0}", 13.0, p.accent, "Filter, filtering"), ("\u{f021}", 13.0, p.dim, "Refresh")] {
+        for px in [1.0, 1.25, 1.5] {
+            let mut probe = Probe::new(px);
+            probe.ctx.set_fonts(fonts_for(0));
+            probe.ctx.set_visuals(visuals(p, &plain));
+            probe.no_tooltips();
+            let seen = states(&mut probe, 0, |ui| {
+                ui.add_space(40.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(40.0);
+                    vec![ui.scope(|ui| crate::views::icon_button(ui, icon, size, colour, "")).response.rect]
+                })
+                .inner
+            });
+            let name = format!("{name} at {px}x");
+            for x in &seen {
+                let Some((ink, colour_drawn)) = x.shapes.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if !t.galley.is_empty() => Some((t.galley.mesh_bounds.translate(t.pos.to_vec2()), t.override_text_color.or(t.galley.job.sections.first().map(|s| s.format.color)).unwrap_or(t.fallback_color))),
+                    _ => None,
+                }) else {
+                    faults.push(format!("{name}, {:?}: no glyph drawn", x.state));
+                    continue;
+                };
+                if matches!(x.state, State::Hover | State::Focus) {
+                    let ground = x.shapes.iter().filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.intersects(ink) => Some(r.rect),
+                        _ => None,
+                    }).last();
+                    match ground {
+                        None => faults.push(format!("{name}, {:?}: no ground lit behind it", x.state)),
+                        Some(g) => {
+                            if !g.shrink(1.0).contains_rect(ink) {
+                                faults.push(format!("{name}, {:?}: the ground {g:?} cuts through the glyph's ink {ink:?}", x.state));
+                            }
+                            let (left, right) = (ink.left() - g.left(), g.right() - ink.right());
+                            if (left - right).abs() > 1.5 {
+                                faults.push(format!("{name}, {:?}: {left:.1} px clear on the left, {right:.1} on the right", x.state));
+                            }
+                        }
+                    }
+                    if colour == p.dim && theme_contrast(colour_drawn, p.text) >= theme_contrast(p.dim, p.text) {
+                        faults.push(format!("{name}, {:?}: a quiet icon not lifted ({colour_drawn:?})", x.state));
+                    }
+                }
+                if x.state == State::Focus {
+                    let ring = x.shapes.iter().filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke_kind == egui::StrokeKind::Inside && r.stroke.color == p.accent => Some(r.rect),
+                        _ => None,
+                    }).last();
+                    match ring {
+                        None => faults.push(format!("{name}: no ring with the keys on it")),
+                        Some(r) if !r.shrink(1.0).contains_rect(ink) => faults.push(format!("{name}: the ring {r:?} cuts through the glyph's ink {ink:?}")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+fn theme_contrast(a: Color32, b: Color32) -> f32 {
+    contrast(a, b)
 }
