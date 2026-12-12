@@ -4,7 +4,7 @@
 // - the tabs are WAI-ARIA tabs: a tablist of three, each controlling its panel, one
 //   chosen, the arrow keys, Home and End moving between them, every target 44 px;
 // - nothing of a film is fetched before the spotlight comes near, and then only the
-//   chosen tab's (a phone's -m file on a phone); a tab left is paused at once;
+//   chosen tab's (a phone's own 4:3 cut, -p.mp4, under 768 px); a tab left is paused at once;
 // - with reduced motion, and with no script, only the poster: no film fetched or shown;
 // - the pause button sits on the caption row under the film, not over it, and holds the film (and fetches nothing new while held), and a page
 //   out of sight plays nothing;
@@ -234,7 +234,8 @@ for (const [w, h] of [[1440, 900], [390, 844]]) await part(`no shift at ${w}`, a
   const { ctx, page, errors } = await open({ width: w, height: h });
   const box = () => page.evaluate(() => { const f = document.querySelector("#side-watch figure").getBoundingClientRect(); const n = document.querySelector("#side-watch + article, #side-watch ~ article")?.getBoundingClientRect(); return { h: Math.round(f.height * 10) / 10, next: n ? Math.round((n.top + scrollY) * 10) / 10 : null }; });
   const shape = await page.evaluate(() => [...document.querySelectorAll("#side-watch .demo .clip")].map((c) => getComputedStyle(c).aspectRatio));
-  check(shape.length === 3 && shape.every((a) => a.replace(/\s/g, "") === "16/9"), `${w}: every film's box keeps 16:9 before anything loads (${shape.join(", ")})`);
+  const want = w < 768 ? "4/3" : "16/9";
+  check(shape.length === 3 && shape.every((a) => a.replace(/\s/g, "") === want), `${w}: every film's box keeps ${want} before anything loads (${shape.join(", ")})`);
   await toSpot(page);
   const at = await box();
   await page.waitForFunction(() => { const v = document.querySelector("#side-watch .demo:not([hidden]) video"); return v && !v.paused && v.readyState > 2; }, null, { timeout: 15000 }).catch(() => {});
@@ -267,7 +268,8 @@ for (const [w, h] of [[1440, 900], [390, 844]]) await part(`no shift at ${w}`, a
   check(row.top >= row.clipBottom && Math.abs(row.mid - row.lineMid) <= 2 && Math.abs(row.right - row.clipRight) <= 1 && row.left > row.wordsRight, `${w}: the pause button sits on the caption row, right-aligned, clear of the film and the theme's name (${JSON.stringify(Object.fromEntries(Object.entries(row).map(([k, v]) => [k, Math.round(v * 10) / 10])))})`);
   if (w === 390) {
     const src = (await state(page))[0]?.src || "";
-    check(/-m\.(webm|mp4)/.test(src), `390: a phone gets the lighter -m film (${src.replace(/^.*\/demos\//, "")})`);
+    const offered = await page.evaluate(() => [...document.querySelectorAll("#side-watch .demo:not([hidden]) video source")].map((x) => x.type));
+    check(/-p\.mp4(\?|$)/.test(src) && offered.join() === "video/mp4", `390: a phone gets its own 4:3 cut, offered as MP4 (H.264) alone (${src.replace(/^.*\/demos\//, "")}; ${offered.join(", ")})`);
   }
   check(!errors.length, `${w}: no console errors (${errors.slice(0, 3).join(" | ")})`);
   await ctx.close();

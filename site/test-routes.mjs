@@ -219,7 +219,14 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   const home = read("./public/index.html");
   check(home.includes('<link rel="canonical" href="https://noobify.xyz/">') && /<meta name="description" content="[^"]{50,}">/.test(home), "the page names its canonical address and describes itself");
   const image = (home.match(/<meta property="og:image" content="https:\/\/noobify\.xyz(\/[^"]+)">/) || [])[1];
-  check(image && read(`./public${image}`).length > 0 && home.includes(`<meta name="twitter:image" content="https://noobify.xyz${image}">`), "its share picture is a file of the site's");
+  const isFile = (f) => {
+    try {
+      return read(f).length > 0;
+    } catch {
+      return false;
+    }
+  };
+  check(image && isFile(`./public${image}`) && home.includes(`<meta name="twitter:image" content="https://noobify.xyz${image}">`), "its share picture is a file of the site's");
   const ld = [...home.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
   const graph = ld.flatMap((d) => d["@graph"] || [d]);
   const app = graph.find((n) => n["@type"] === "SoftwareApplication") || {};
@@ -304,6 +311,125 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
     const { by } = await ask(path);
     check(by === "site" && !runs(path) && !script.includes(path), `${path} stays downloads.noobify.xyz-only (not forwarded on noobify.xyz)`);
   }
+}
+
+// The share picture: every page that unfurls names the same one, under a versioned path
+// (/img/vN/…: scrapers keep a picture by its address, so a new one gets a new name and
+// is never written over an old one), and it is a 1200x630 JPEG under 250 KB, as the
+// platforms want it. The site's pages as written, and the relay's that have no cover of
+// their own to show (/releases, a shared playlist, a song with no art).
+{
+  const read = (f) => readFileSync(here(f));
+  const metas = (html) => ({
+    og: (html.match(/<meta property="og:image" content="([^"]+)">/) || [])[1],
+    tw: (html.match(/<meta name="twitter:image" content="([^"]+)">/) || [])[1],
+    card: (html.match(/<meta name="twitter:card" content="([^"]+)">/) || [])[1],
+    w: (html.match(/<meta property="og:image:width" content="(\d+)">/) || [])[1],
+    h: (html.match(/<meta property="og:image:height" content="(\d+)">/) || [])[1],
+  });
+  // A JPEG's size, from its frame header (SOF0..SOF15, not DHT/JPG/DAC).
+  const jpegSize = (b) => {
+    if (b[0] !== 0xff || b[1] !== 0xd8) return null;
+    for (let i = 2; i + 9 < b.length; ) {
+      if (b[i] !== 0xff) return null;
+      const m = b[i + 1];
+      const len = b.readUInt16BE(i + 2);
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7) };
+      i += 2 + len;
+    }
+    return null;
+  };
+  const was = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url) === "https://downloads.noobify.xyz/releases.json" ? new Response(JSON.stringify({ releases: [{ version: "0.5.5", url: "https://downloads.noobify.xyz/v0.5.5/Noobify-0.5.5-setup.exe", sha256: "ab".repeat(32), prerelease: false, published_at: "2026-12-10T12:00:00Z", notes: "x" }] })) : new Response("{}", { status: 404 }));
+  const made = await ask("/api/lists", { method: "POST", body: JSON.stringify({ title: "Mine", ttl: 86400, tracks: [{ u: "soundcloud:123456", t: "A", a: "B" }] }), headers: { "content-type": "application/json" } });
+  const listId = made.answer.status === 201 ? (await made.answer.json()).id : "none";
+  const pages = [
+    ["/", read("./public/index.html").toString()],
+    ["/privacy", read("./public/privacy.html").toString()],
+    ["/404", read("./public/404.html").toString()],
+    ["/releases", await (await ask("/releases")).answer.text()],
+    ["/l/<id> with no cover", await (await ask(`/l/${listId}`)).answer.text()],
+    ["/song with no cover", await (await ask("/song?u=soundcloud:123456&t=A&a=B")).answer.text()],
+  ];
+  globalThis.fetch = was;
+  const seen = new Set();
+  for (const [route, html] of pages) {
+    const m = metas(html);
+    const path = (m.og || "").replace(/^https:\/\/noobify\.xyz/, "");
+    seen.add(path);
+    const versioned = /^\/img\/v\d+\/[a-z0-9-]+\.jpg$/.test(path) && m.og.startsWith("https://noobify.xyz/");
+    check(versioned && m.tw === m.og && m.card === "summary_large_image" && m.w === "1200" && m.h === "630", `${route}: its share picture is versioned (${path || "none"}), the same for X, a large card, said to be 1200x630`);
+    let file = null;
+    try {
+      file = read(`./public${path}`);
+    } catch {
+      /* missing: said below */
+    }
+    const size = file && jpegSize(file);
+    check(!!file && size && size.w === 1200 && size.h === 630 && file.length < 250_000, `${route}: that picture is a 1200x630 JPEG under 250 KB (${file ? `${size ? `${size.w}x${size.h}` : "not a JPEG"}, ${file.length} B` : "missing"})`);
+  }
+  check(seen.size === 1, `every route names the same share picture (${[...seen].join(", ")})`);
+  // The old address, already in chats' unfurls, still answers.
+  check(read("./public/img/og.jpg").length > 0, "the old share picture's address (/img/og.jpg) still answers, for links shared before");
+}
+
+// No page asks for a file that isn't there: every address of the site's own in its pages,
+// styles and scripts, the relay's pages, the films /js/clips.js builds from a clip's
+// data-clip / data-src (with its phone cut, -m or -p), and the README's pictures.
+{
+  const pub = here("./public/");
+  const textual = /\.(html|css|js|webmanifest)$/;
+  const files = readdirSync(pub, { recursive: true }).map((f) => String(f).replace(/\\/g, "/")).filter((f) => textual.test(f));
+  const relayFiles = readdirSync(here("../relay/src/")).filter((f) => f.endsWith(".js")).map((f) => `../relay/src/${f}`);
+  const missing = new Set();
+  const exists = (p) => {
+    try {
+      return readFileSync(new URL(`./public${p}`, import.meta.url)) && true;
+    } catch {
+      return false;
+    }
+  };
+  const want = (p, from) => {
+    p = decodeURIComponent(p.split(/[?#]/)[0]);
+    if (!p || p === "/" || p.endsWith("/")) return;
+    if (!/\.[a-z0-9]+$/i.test(p)) return; // a page or a relay path, not a file
+    if (!exists(p)) missing.add(`${p} (${from})`);
+  };
+  let named = 0;
+  const scan = (text, from, base) => {
+    const urls = [
+      ...[...text.matchAll(/(?:href|src|content)="([^"]+)"/g)].map((m) => m[1]),
+      ...[...text.matchAll(/srcset="([^"]+)"/g)].flatMap((m) => m[1].split(",").map((s) => s.trim().split(/\s+/)[0])),
+      ...[...text.matchAll(/url\(["']?([^"')]+)["']?\)/g)].map((m) => m[1]),
+      ...[...text.matchAll(/["'`](https:\/\/noobify\.xyz\/[^"'`$\s]+)["'`]/g)].map((m) => m[1]),
+    ];
+    for (let u of urls) {
+      if (u.startsWith("https://noobify.xyz/")) u = u.slice("https://noobify.xyz".length);
+      else if (/^[a-z]+:|^\/\/|^#|\$\{/.test(u)) continue;
+      else if (!u.startsWith("/")) u = `/${base}${u}`;
+      named++;
+      want(u, from);
+    }
+    // The clips' films, as /js/clips.js names them.
+    for (const m of from.endsWith(".html") ? text.matchAll(/<div class="clip[^"]*"([^>]*data-clip=[^>]*)>/g) : []) {
+      const attr = (n) => (m[1].match(new RegExp(`${n}="([^"]*)"`)) || [])[1];
+      const src = attr("data-src");
+      const base = src || `/img/clips/${attr("data-clip")}-${attr("data-tone") || "dark"}`;
+      const cuts = ["", "-m"].concat(m[1].includes("data-phone") ? ["-p"] : []);
+      for (const cut of cuts) for (const ext of cut === "-p" ? ["mp4"] : ["webm", "mp4"]) {
+        named++;
+        want(`${base}${cut}.${ext}`, from);
+      }
+    }
+  };
+  for (const f of files) scan(readFileSync(new URL(`./public/${f}`, import.meta.url), "utf8"), f, f.includes("/") ? f.slice(0, f.lastIndexOf("/") + 1) : "");
+  for (const f of relayFiles) scan(readFileSync(here(f), "utf8"), f.replace("../", ""), "");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  for (const m of readme.matchAll(/(?:src|href)="site\/public(\/[^"]+)"/g)) {
+    named++;
+    want(m[1], "README.md");
+  }
+  check(named > 300 && missing.size === 0, `every one of the ${named} files the site, the relay and the README name is there${missing.size ? ": missing " + [...missing].join(", ") : ""}`);
 }
 
 console.log(failed ? `${failed} failed` : "all ok");

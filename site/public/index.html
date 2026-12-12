@@ -17,17 +17,17 @@
 <meta property="og:url" content="https://noobify.xyz/">
 <meta property="og:title" content="noobify: all your music in one free player">
 <meta property="og:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
-<meta property="og:image" content="https://noobify.xyz/img/og.jpg">
+<meta property="og:image" content="https://noobify.xyz/img/v6/og-home.jpg">
 <meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
+<meta property="og:image:alt" content="The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it">
 <meta property="og:locale" content="en_US">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="noobify: all your music in one free player">
 <meta name="twitter:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. Free and open source, no account, no ads.">
-<meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
-<meta name="twitter:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
+<meta name="twitter:image" content="https://noobify.xyz/img/v6/og-home.jpg">
+<meta name="twitter:image:alt" content="The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it">
 <link rel="preload" href="/fonts/selawik.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/selawik-semibold.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
@@ -35,6 +35,7 @@
 <link rel="stylesheet" href="/css/noobify.css">
 <link rel="stylesheet" href="/css/clips.css">
 <link rel="stylesheet" href="/css/bench.css">
+<link rel="stylesheet" href="/css/mobile.css" media="(max-width: 767px)">
 <script src="/js/theme.js"></script>
 <script src="/js/noobify.js" defer></script>
 <script src="/js/clips.js" defer></script>
@@ -57,7 +58,7 @@
       "downloadUrl": "https://noobify.xyz/download",
       "codeRepository": "https://github.com/Xylloz/noobify",
       "sameAs": ["https://github.com/Xylloz/noobify"],
-      "image": "https://noobify.xyz/img/og.jpg",
+      "image": "https://noobify.xyz/img/v6/og-home.jpg",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
     },
     {
@@ -119,6 +120,17 @@
       <a href="#verify">Is it safe?</a>
       <a href="#faq">FAQ</a>
     </nav>
+    <details class="jump">
+      <summary>Sections<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+      <nav class="jump-list" aria-label="Sections">
+        <a href="#features">Features</a>
+        <a href="#memory">Memory</a>
+        <a href="#platforms">Platforms</a>
+        <a href="#themes">Themes</a>
+        <a href="#verify">Is it safe?</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+    </details>
     <details class="theme-menu">
       <summary><span class="sw sw-now" aria-hidden="true"></span><span class="sr">Theme: </span><span data-theme-name>Midnight</span></summary>
       <div class="theme-list" role="group" aria-label="Paint this page in a theme">
@@ -154,15 +166,19 @@
   </div>
   <div class="hero-shade" aria-hidden="true"></div>
   <div class="wrap hero-copy">
-    <p class="kicker"><i aria-hidden="true"></i><span><b>noobify 0.5.5</b> · free &amp; open source desktop music player</span></p>
+    <div class="hero-first">
+    <p class="kicker"><i aria-hidden="true"></i><span><b>noobify 0.5.5</b> · free &amp; open source<span class="k-more"> desktop music player</span></span></p>
     <h1 id="cover-h"><span>All your music.</span> <span>One fast, <em>native</em> player.</span></h1>
-    <p class="lede">Play your own files alongside Spotify, YouTube and SoundCloud in one library on your disk. Synced lyrics, official music videos and free Discord listening parties, in a native app with no ads and no account.</p>
+    <p class="lede">Play your own files alongside Spotify, YouTube and SoundCloud in one library on your disk.<span class="lede-more"> Synced lyrics, official music videos and free Discord listening parties, in a native app with no ads and no account.</span></p>
+    <div class="hero-room" aria-hidden="true"></div>
     <div class="cta">
       <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send the link to my PC</button>
       <a class="btn btn-lg dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
       <a class="btn btn-lg btn-quiet" href="#platforms">macOS &amp; Linux</a>
+      <a class="btn btn-lg see" href="#side-watch">See it play</a>
     </div>
     <p class="sent" role="status"></p>
+    </div>
     <ul class="strip" aria-label="Before you download">
       <li><a href="https://github.com/Xylloz/noobify"><svg aria-hidden="true" width="16" height="16"><use href="#i-code"/></svg>Source on GitHub · GPL-3.0</a></li>
       <li><a href="#verify"><svg aria-hidden="true" width="16" height="16"><use href="#i-check"/></svg>Why Windows warns, and how to check</a></li>
@@ -185,6 +201,8 @@
       <div class="plate-shot" data-shot="midnight">
         <div class="clip clip-still">
           <picture>
+            <source media="(max-width: 767px)" type="image/avif" srcset="/img/v6/now-midnight-p-720.avif 720w, /img/v6/now-midnight-p-1080.avif 1080w" sizes="calc(100vw - 32px)">
+            <source media="(max-width: 767px)" type="image/webp" srcset="/img/v6/now-midnight-p-720.webp 720w, /img/v6/now-midnight-p-1080.webp 1080w" sizes="calc(100vw - 32px)">
             <source type="image/avif" srcset="/img/v6/now-midnight-800.avif 800w, /img/v6/now-midnight-1200.avif 1200w, /img/v6/now-midnight-1600.avif 1600w, /img/v6/now-midnight-2400.avif 2400w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
             <source type="image/webp" srcset="/img/v6/now-midnight-800.webp 800w, /img/v6/now-midnight-1200.webp 1200w, /img/v6/now-midnight-1600.webp 1600w, /img/v6/now-midnight-2400.webp 2400w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
             <img src="/img/v6/now-midnight-1200.png" width="2560" height="1600" decoding="async" fetchpriority="high" alt="noobify's Now Playing in the Midnight theme: The Less I Know The Better by Tame Impala, its cover beside its synced lyrics with the line being sung lit, the Stage visualizer's wall of light under them, and the queue on the right.">
@@ -195,6 +213,8 @@
       <div class="plate-shot" data-shot="ember" hidden>
         <div class="clip clip-still">
           <picture>
+            <source media="(max-width: 767px)" type="image/avif" srcset="/img/v6/now-ember-p-720.avif 720w, /img/v6/now-ember-p-1080.avif 1080w" sizes="calc(100vw - 32px)">
+            <source media="(max-width: 767px)" type="image/webp" srcset="/img/v6/now-ember-p-720.webp 720w, /img/v6/now-ember-p-1080.webp 1080w" sizes="calc(100vw - 32px)">
             <source type="image/avif" srcset="/img/hero-ember-640.avif 640w, /img/hero-ember-1024.avif 1024w, /img/hero-ember-1600.avif 1600w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
             <source type="image/webp" srcset="/img/hero-ember-640.webp 640w, /img/hero-ember-1024.webp 1024w, /img/hero-ember-1600.webp 1600w" sizes="(min-width: 1232px) 1200px, calc(100vw - 32px)">
             <img src="/img/hero-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Now Playing in the Ember theme: the official music video beside its synced lyrics, the visualizer under them and the queue on the right.">
@@ -203,10 +223,10 @@
         <p class="cap">Now Playing, in Ember: the video beside its lyrics, the visualizer under them.</p>
       </div>
       <div class="plate-shot" data-shot="skyline" hidden>
-      <div class="clip clip-hero" data-clip="hero" data-tone="dark">
+      <div class="clip clip-hero" data-clip="hero" data-tone="dark" data-phone>
         <picture>
-          <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/hero-dark-m.avif?v=8">
-          <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/hero-dark-m.webp?v=8">
+          <source media="(max-width: 767px)" type="image/avif" srcset="/img/clips/hero-dark-p.avif?v=8">
+          <source media="(max-width: 767px)" type="image/webp" srcset="/img/clips/hero-dark-p.webp?v=8">
           <source type="image/avif" srcset="/img/clips/hero-dark.avif?v=8">
           <img src="/img/clips/hero-dark.webp?v=8" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Now Playing page in the Skyline theme: The Less I Know The Better by Tame Impala, its cover beside its lyrics, the line being sung lit in amber, the Aurora visualizer under them and the listening party's queue on the right, as noodle asks to listen along. Filmed, the lyrics' timing opens under Sync, then the playlist on repeat with the visualizer carrying on behind it and a link to share it, then the party's panel with everyone in it, and Now Playing again.">
         </picture>
@@ -269,10 +289,10 @@
         </div>
         <div class="demo-stage">
           <div class="demo" role="tabpanel" id="demo-p-theater" aria-labelledby="demo-t-theater" tabindex="0">
-            <div class="clip clip-demo" data-clip="theater-midnight" data-src="/demos/theater-midnight" data-v="1">
+            <div class="clip clip-demo" data-clip="theater-midnight" data-src="/demos/theater-midnight" data-v="1" data-phone>
               <picture>
-                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/theater-midnight-m.avif?v=1">
-                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/theater-midnight-m.webp?v=1">
+                <source media="(max-width: 767px)" type="image/avif" srcset="/demos/theater-midnight-p.avif?v=1">
+                <source media="(max-width: 767px)" type="image/webp" srcset="/demos/theater-midnight-p.webp?v=1">
                 <source type="image/avif" srcset="/demos/theater-midnight.avif?v=1">
                 <img src="/demos/theater-midnight.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify in Theater mode, Midnight theme, playing the official video for CAN'T SAY by Travis Scott: a biker pulls a wheelie through a tunnel with a pack of bikes behind him, then a horse gallops past. Beside the video the synced lyrics light up in blue line by line, the visualizer moves behind the whole window, and the queue sits on the right.">
               </picture>
@@ -281,10 +301,10 @@
             <p class="theme-k">Midnight theme</p>
           </div>
           <div class="demo" role="tabpanel" id="demo-p-video" aria-labelledby="demo-t-video" tabindex="0" hidden>
-            <div class="clip clip-demo" data-clip="video-ember" data-src="/demos/video-ember" data-v="2">
+            <div class="clip clip-demo" data-clip="video-ember" data-src="/demos/video-ember" data-v="2" data-phone>
               <picture>
-                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/video-ember-m.avif?v=2">
-                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/video-ember-m.webp?v=2">
+                <source media="(max-width: 767px)" type="image/avif" srcset="/demos/video-ember-p.avif?v=2">
+                <source media="(max-width: 767px)" type="image/webp" srcset="/demos/video-ember-p.webp?v=2">
                 <source type="image/avif" srcset="/demos/video-ember.avif?v=2">
                 <img src="/demos/video-ember.webp?v=2" width="1280" height="720" loading="lazy" decoding="async" alt="noobify's Now Playing in Video mode, Ember theme, playing the official video for HIGHEST IN THE ROOM by Travis Scott: an office of men in suits and coloured ski masks, Travis Scott in a skull-print jacket facing them, then beside the man in the orange mask. Beside the video the synced lyrics light up in orange line by line, over the visualizer's wave along the bottom.">
               </picture>
@@ -293,10 +313,10 @@
             <p class="theme-k">Ember theme</p>
           </div>
           <div class="demo" role="tabpanel" id="demo-p-glow" aria-labelledby="demo-t-glow" tabindex="0" hidden>
-            <div class="clip clip-demo" data-clip="theater-sakura" data-src="/demos/theater-sakura" data-v="1">
+            <div class="clip clip-demo" data-clip="theater-sakura" data-src="/demos/theater-sakura" data-v="1" data-phone>
               <picture>
-                <source media="(max-width: 599px)" type="image/avif" srcset="/demos/theater-sakura-m.avif?v=1">
-                <source media="(max-width: 599px)" type="image/webp" srcset="/demos/theater-sakura-m.webp?v=1">
+                <source media="(max-width: 767px)" type="image/avif" srcset="/demos/theater-sakura-p.avif?v=1">
+                <source media="(max-width: 767px)" type="image/webp" srcset="/demos/theater-sakura-p.webp?v=1">
                 <source type="image/avif" srcset="/demos/theater-sakura.avif?v=1">
                 <img src="/demos/theater-sakura.webp?v=1" width="1280" height="720" loading="lazy" decoding="async" alt="noobify in Theater mode, Sakura theme, playing the official video for SICKO MODE by Travis Scott with Drake: Drake stands under a huge eclipsed sun by railway tracks, then a lone figure walks along the tracks toward it. Beside the video the synced lyrics light up in pink line by line, with the visualizer glowing behind the whole window.">
               </picture>
@@ -321,6 +341,8 @@
       <figure class="spot-fig stack stack-party">
         <div class="stack-pics">
           <picture class="s-main">
+            <source media="(max-width: 767px)" type="image/avif" srcset="/img/v6/party-sakura-p-720.avif 720w, /img/v6/party-sakura-p-1080.avif 1080w" sizes="calc((100vw - 32px) * 0.88)">
+            <source media="(max-width: 767px)" type="image/webp" srcset="/img/v6/party-sakura-p-720.webp 720w, /img/v6/party-sakura-p-1080.webp 1080w" sizes="calc((100vw - 32px) * 0.88)">
             <source type="image/avif" srcset="/img/v6/party-sakura-800.avif 800w, /img/v6/party-sakura-1200.avif 1200w, /img/v6/party-sakura-1600.avif 1600w, /img/v6/party-sakura-2560.avif 2560w" sizes="(min-width: 1232px) 660px, (min-width: 960px) 54vw, calc(100vw - 32px)">
             <source type="image/webp" srcset="/img/v6/party-sakura-800.webp 800w, /img/v6/party-sakura-1200.webp 1200w, /img/v6/party-sakura-1600.webp 1600w, /img/v6/party-sakura-2560.webp 2560w" sizes="(min-width: 1232px) 660px, (min-width: 960px) 54vw, calc(100vw - 32px)">
             <img src="/img/v6/party-sakura-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Sakura theme during a listening party: the library down the left, Home in the middle, and the party on the right, rae hosting juno, rafa.wav, kenji and lou, with Heat Waves by Glass Animals playing in the bar along the bottom.">
@@ -347,11 +369,15 @@
       <figure class="spot-fig stack stack-find">
         <div class="stack-pics">
           <picture class="s-main">
+            <source media="(max-width: 767px)" type="image/avif" srcset="/img/v6/library-moss-p-720.avif 720w, /img/v6/library-moss-p-1080.avif 1080w" sizes="calc((100vw - 32px) * 0.88)">
+            <source media="(max-width: 767px)" type="image/webp" srcset="/img/v6/library-moss-p-720.webp 720w, /img/v6/library-moss-p-1080.webp 1080w" sizes="calc((100vw - 32px) * 0.88)">
             <source type="image/avif" srcset="/img/v6/library-moss-800.avif 800w, /img/v6/library-moss-1200.avif 1200w, /img/v6/library-moss-1600.avif 1600w, /img/v6/library-moss-2560.avif 2560w" sizes="(min-width: 1232px) 613px, (min-width: 960px) 50vw, (min-width: 720px) 70vw, calc(100vw - 32px)">
             <source type="image/webp" srcset="/img/v6/library-moss-800.webp 800w, /img/v6/library-moss-1200.webp 1200w, /img/v6/library-moss-1600.webp 1600w, /img/v6/library-moss-2560.webp 2560w" sizes="(min-width: 1232px) 613px, (min-width: 960px) 50vw, (min-width: 720px) 70vw, calc(100vw - 32px)">
             <img src="/img/v6/library-moss-1200.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Moss theme: the library down the left, the playlist on repeat in the middle, Glass Animals, Tame Impala, Childish Gambino, Daft Punk and more in one list, each song with a coloured dot for where it plays from, the queue on the right, and Heat Waves playing in the bar along the bottom.">
           </picture>
           <picture class="s-over">
+            <source media="(max-width: 767px)" type="image/avif" srcset="/img/v6/crates-nord-p-605.avif">
+            <source media="(max-width: 767px)" type="image/webp" srcset="/img/v6/crates-nord-p-605.webp">
             <source type="image/avif" srcset="/img/v6/crates-nord-480.avif 480w, /img/v6/crates-nord-720.avif 720w, /img/v6/crates-nord-960.avif 960w, /img/v6/crates-nord-1280.avif 1280w" sizes="(min-width: 1232px) 392px, (min-width: 960px) 32vw, (min-width: 720px) 44vw, 60vw">
             <source type="image/webp" srcset="/img/v6/crates-nord-480.webp 480w, /img/v6/crates-nord-720.webp 720w, /img/v6/crates-nord-960.webp 960w, /img/v6/crates-nord-1280.webp 1280w" sizes="(min-width: 1232px) 392px, (min-width: 960px) 32vw, (min-width: 720px) 44vw, 60vw">
             <img src="/img/v6/crates-nord-720.png" width="2560" height="1600" loading="lazy" decoding="async" alt="noobify's whole window in the Nord theme with its accents changed to amber and teal, on Crates by sound: Funk &amp; soul crates, Afrobeat, Nigeria, 1970s, Afro-funk, Benin &amp; Togo, 1970s, and Makossa, Cameroon, 1970s to 80s, drawn as records beside the queue.">
@@ -373,24 +399,24 @@
       <div class="cards">
         <figure class="spot-fig card-story">
           <a href="/img/v6/story-midnight-1080.webp"><picture>
-            <source type="image/avif" srcset="/img/v6/story-midnight-300.avif 300w, /img/v6/story-midnight-450.avif 450w, /img/v6/story-midnight-600.avif 600w, /img/v6/story-midnight-1080.avif 1080w" sizes="(min-width: 960px) 270px, 44vw">
-            <source type="image/webp" srcset="/img/v6/story-midnight-300.webp 300w, /img/v6/story-midnight-450.webp 450w, /img/v6/story-midnight-600.webp 600w, /img/v6/story-midnight-1080.webp 1080w" sizes="(min-width: 960px) 270px, 44vw">
+            <source type="image/avif" srcset="/img/v6/story-midnight-300.avif 300w, /img/v6/story-midnight-450.avif 450w, /img/v6/story-midnight-600.avif 600w, /img/v6/story-midnight-1080.avif 1080w" sizes="(min-width: 960px) 270px, (max-width: 767px) calc((100vw - 32px) * 0.54), 44vw">
+            <source type="image/webp" srcset="/img/v6/story-midnight-300.webp 300w, /img/v6/story-midnight-450.webp 450w, /img/v6/story-midnight-600.webp 600w, /img/v6/story-midnight-1080.webp 1080w" sizes="(min-width: 960px) 270px, (max-width: 767px) calc((100vw - 32px) * 0.54), 44vw">
             <img src="/img/v6/story-midnight-450.png" width="1080" height="1920" loading="lazy" decoding="async" alt="A weekly stats card saved as a 9:16 story in Midnight: 14 hours, 268 plays, a 12-day streak, the listening rhythm Night Owl with its 24-hour bars peaking at 23:00, top artists Frank Ocean, Tame Impala and SZA, and top songs.">
           </picture></a>
           <figcaption class="theme-k">Midnight · 9:16 story</figcaption>
         </figure>
         <figure class="spot-fig card-year">
           <a href="/img/v6/year-skyline-1080.webp"><picture>
-            <source type="image/avif" srcset="/img/v6/year-skyline-340.avif 340w, /img/v6/year-skyline-510.avif 510w, /img/v6/year-skyline-680.avif 680w, /img/v6/year-skyline-1080.avif 1080w" sizes="(min-width: 960px) 300px, 44vw">
-            <source type="image/webp" srcset="/img/v6/year-skyline-340.webp 340w, /img/v6/year-skyline-510.webp 510w, /img/v6/year-skyline-680.webp 680w, /img/v6/year-skyline-1080.webp 1080w" sizes="(min-width: 960px) 300px, 44vw">
+            <source type="image/avif" srcset="/img/v6/year-skyline-340.avif 340w, /img/v6/year-skyline-510.avif 510w, /img/v6/year-skyline-680.avif 680w, /img/v6/year-skyline-1080.avif 1080w" sizes="(min-width: 960px) 300px, (max-width: 767px) calc((100vw - 32px) * 0.54), 44vw">
+            <source type="image/webp" srcset="/img/v6/year-skyline-340.webp 340w, /img/v6/year-skyline-510.webp 510w, /img/v6/year-skyline-680.webp 680w, /img/v6/year-skyline-1080.webp 1080w" sizes="(min-width: 960px) 300px, (max-width: 767px) calc((100vw - 32px) * 0.54), 44vw">
             <img src="/img/v6/year-skyline-510.png" width="1080" height="1350" loading="lazy" decoding="async" alt="A year card in Skyline's colours: 2026 in music, 612 hours, 9,870 plays, a 41-day streak, Night Owl peaking at 23:00, and the top three artists.">
           </picture></a>
           <figcaption class="theme-k">Skyline · year card</figcaption>
         </figure>
         <figure class="spot-fig card-web">
           <a href="/img/v6/webcard-896.webp"><picture>
-            <source type="image/avif" srcset="/img/v6/webcard-300.avif 300w, /img/v6/webcard-450.avif 450w, /img/v6/webcard-600.avif 600w, /img/v6/webcard-896.avif 896w" sizes="(min-width: 960px) 270px, 44vw">
-            <source type="image/webp" srcset="/img/v6/webcard-300.webp 300w, /img/v6/webcard-450.webp 450w, /img/v6/webcard-600.webp 600w, /img/v6/webcard-896.webp 896w" sizes="(min-width: 960px) 270px, 44vw">
+            <source type="image/avif" srcset="/img/v6/webcard-300.avif 300w, /img/v6/webcard-450.avif 450w, /img/v6/webcard-600.avif 600w, /img/v6/webcard-896.avif 896w" sizes="(min-width: 960px) 270px, (max-width: 767px) calc((100vw - 32px) * 0.54), 44vw">
+            <source type="image/webp" srcset="/img/v6/webcard-300.webp 300w, /img/v6/webcard-450.webp 450w, /img/v6/webcard-600.webp 600w, /img/v6/webcard-896.webp 896w" sizes="(min-width: 960px) 270px, (max-width: 767px) calc((100vw - 32px) * 0.54), 44vw">
             <img src="/img/v6/webcard-450.png" width="896" height="1240" loading="lazy" decoding="async" alt="The page a shared card opens on, in a browser: rae's month, 6.8 hours, 134 plays, a 5-day streak, the listening rhythm Round the Clock peaking at 3 AM, and top artists Tame Impala, Travis Scott and Childish Gambino.">
           </picture></a>
           <figcaption class="theme-k">The shared link, in a browser</figcaption>

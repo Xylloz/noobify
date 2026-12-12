@@ -25,10 +25,13 @@
 
 import { clean } from "./clean.js";
 import { COVER_DOMAINS, coverOf } from "./cards.js";
-import { rootVars } from "./brand.js";
+import { rootVars, shareTags } from "./brand.js";
 import { SHELL_CSS, bar, boot, foot } from "./shell.js";
 
 export const LOGO = "https://noobify.xyz/icon-512.png";
+// The picture a link to this page unfurls with: its cover, small; or, with none (`art`
+// is the logo), the site's card, large (brand.js).
+export const shareImage = (art) => shareTags(art === LOGO ? "" : escape(art));
 const IMG_SRC = ["https://noobify.xyz", ...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
 // What noobify is and how to install it (the download page's README).
 export const GET = "https://noobify.xyz/";
@@ -243,7 +246,7 @@ async function songPage(url, shared, live) {
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
 <meta property="og:description" content="${party ? "In a listening party on noobify. Ask to join." : along ? "Listening now on noobify. Ask to listen along." : blurb}">
-<meta property="og:image" content="${escape(art)}">`,
+${shareImage(art)}`,
     art: artOf(art, uri.startsWith("youtube:"), party ? "Between songs" : ""),
     below: pills ? `<div class="pills">${pills}</div>` : "",
     side: `<p class="kicker">${kicker}</p>
@@ -324,7 +327,7 @@ export async function partyPage(url, door, live) {
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
 <meta property="og:description" content="${escape(unfurl)}">
-<meta property="og:image" content="${escape(art)}">`,
+${shareImage(art)}`,
     art: artOf(art, uri.startsWith("youtube:"), rest),
     below: `${pills ? `<div class="pills">${pills}</div>` : ""}${song ? `<p class="now"><span class="now-k">${live.playing ? "Playing now" : "Paused on"}</span><b>${escape(title)}</b>${artist ? `<span class="by">${escape(artist)}</span>` : ""}</p>` : ""}`,
     side: `<p class="kicker">${ended ? "Party over" : none ? "Listening party" : "You're invited"}</p>
@@ -403,10 +406,10 @@ h1{margin:-6px 0 0;font:650 clamp(26px,4vw,38px)/1.12 var(--font-display);letter
 .web-k{flex:none;font:600 11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--catch);border:1px solid currentColor;border-radius:999px;padding:1px 8px}
 .new{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px;margin:auto 0 0;padding-top:14px;border-top:1px solid var(--border);font-size:14px;color:var(--dim)}
 .new a{display:inline-flex;align-items:center;min-height:40px;color:var(--accent-2-ink)}
-@media (max-width:719px){.new{gap:0 16px}.new>span[aria-hidden]{display:none}}
+@media (max-width:767px){.new{gap:0 16px}.new>span[aria-hidden]{display:none}.new a{min-height:44px}}
 .kept{margin:16px auto 0;max-width:46em;text-align:center;color:var(--dim);font-size:13px}
 @media (min-width:760px){.stage{grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:40px;padding:28px}.stage-side{padding:8px 0 0}}
-@media (max-width:440px){.room{padding-top:20px}.stage{padding:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}.new a{min-height:44px}}`;
+@media (max-width:440px){.room{padding-top:20px}.stage{padding:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}}`;
 
 // The Discord connection's look (discord.js): noobify.xyz's own (Midnight, from
 // brand.js, written into the page so it needs nothing from the site), with the theme's

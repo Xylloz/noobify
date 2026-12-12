@@ -83,8 +83,8 @@ ${THEMES.map((t) => `.dot-${t.id}{--s1:${hex(t.bg)};--s2:${hex(t.accent)};--s3:$
 .foot p{margin:0 auto 0 0;color:var(--dim);font-size:14px}
 .foot a{display:inline-flex;align-items:center;min-height:44px;font-size:14px;color:var(--dim)}
 .foot a:hover{color:var(--text)}
-@media (max-width:719px){.bar-in{padding:2px 0}.nav{order:3;flex-basis:100%;margin:0 0 2px -8px}.dots{margin-left:auto}.bar .btn-sm{display:none}}
-@media (min-width:720px){.btn-sm{min-height:40px}}
+@media (min-width:768px){.btn-sm{min-height:40px}}
+@media (max-width:767px){.bar-in{padding:2px 0}.nav{margin:0 -8px 0 auto}.dots{order:3;flex-basis:100%;gap:0;margin:0 0 2px -14px}.dot{width:44px}.bar .btn-sm{display:none}.btn-sm{min-height:44px}}
 @media (prefers-reduced-motion:reduce){.dot::before{transition:none}}`;
 
 // The foot: what noobify is, in one line, and where else to go.

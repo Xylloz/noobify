@@ -121,6 +121,26 @@ export const THEMES = [
 export const DEFAULT = "midnight";
 export const IDS = THEMES.map((t) => t.id);
 
+// The site's share card (site/tools/og-card.mjs), for a page with no cover of its own to
+// show. Versioned by its path: a new card is a new name, never written over this one.
+export const OG_CARD = "https://noobify.xyz/img/v6/og-home.jpg";
+export const OG_CARD_ALT = "The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it";
+
+// The picture a link to a page unfurls with: its cover (already escaped for an
+// attribute), small, as cover art is; or, with none, the site's card, large.
+export const shareTags = (cover) =>
+  cover
+    ? `<meta property="og:image" content="${cover}">
+<meta name="twitter:card" content="summary">`
+    : `<meta property="og:image" content="${OG_CARD}">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="${OG_CARD_ALT}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="${OG_CARD}">
+<meta name="twitter:image:alt" content="${OG_CARD_ALT}">`;
+
 // sRGB colour sums (WCAG 2.x).
 const lin = (c) => {
   const s = c / 255;
