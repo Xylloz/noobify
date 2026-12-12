@@ -6397,24 +6397,16 @@ impl App {
 
         ui.separator();
         ui.label(RichText::new("Output device").size(12.0).strong().color(p.dim));
-        // (Listed as the popover opens and every few seconds while it's open, not
-        // every frame.)
-        let key = egui::Id::unique("audio-devices");
-        let now_s = ui.input(|i| i.time);
-        let listed = match ui.ctx().data(|d| d.get_temp::<(f64, Vec<String>)>(key)) {
-            Some((at, names)) if now_s - at < 3.0 && now_s >= at => names,
-            _ => {
-                let names = crate::output::output_devices();
-                ui.ctx().data_mut(|d| d.insert_temp(key, (now_s, names.clone())));
-                names
-            }
-        };
+        // (Listed in the background while the popover is open, every few seconds: the
+        // window never waits for Windows to answer. Not known yet, the pick is shown as
+        // it is kept.)
+        let listed = crate::output::listed_devices();
         let chosen = crate::output::chosen_device();
         let wanted = config::load().output_device;
         let mut set: Option<String> = None;
         egui::ScrollArea::vertical().id_salt("audio-devices").max_height(150.0).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            for row in device_rows(&chosen, &wanted, &listed) {
+            for row in device_rows(&chosen, &wanted, listed.as_deref()) {
                 let words = match &row.note {
                     Some(note) => format!("{}  \u{b7} {note}", row.label),
                     None => row.label.clone(),
@@ -6425,6 +6417,9 @@ impl App {
                 if ui.add(egui::Button::selectable(row.on, words)).clicked() && (!row.on || forgets) {
                     set = Some(row.name.clone());
                 }
+            }
+            if listed.is_none() {
+                ui.label(RichText::new("Loading\u{2026}").size(11.0).color(p.dim));
             }
         });
         if let Some(name) = set {
@@ -15082,8 +15077,21 @@ struct DeviceRow {
 /// `listed`. `chosen` is the pick in use (`output::chosen_device`), `wanted` the one
 /// kept in the settings. Sound goes to the pick only while it's listed: else (empty,
 /// unplugged, or failed to open, which lets the pick go for this run) to Windows'
-/// default, which is lit, and the pick, not there, is said to be so.
-fn device_rows(chosen: &str, wanted: &str, listed: &[String]) -> Vec<DeviceRow> {
+/// default, which is lit, and the pick, not there, is said to be so. Not listed yet
+/// (`None`), nothing is said to be missing: the pick in use is lit, and one let go of
+/// for failing to open says so.
+fn device_rows(chosen: &str, wanted: &str, listed: Option<&[String]>) -> Vec<DeviceRow> {
+    let Some(listed) = listed else {
+        let row = |name: &str, note: Option<&str>, on: bool| DeviceRow { name: name.to_owned(), label: name.to_owned(), note: note.map(str::to_owned), on };
+        let mut rows = vec![DeviceRow { name: String::new(), label: "System default".to_owned(), note: None, on: chosen.is_empty() }];
+        if !chosen.is_empty() {
+            rows.push(row(chosen, None, true));
+        }
+        if !wanted.is_empty() && wanted != chosen {
+            rows.push(row(wanted, chosen.is_empty().then_some("couldn't be opened"), false));
+        }
+        return rows;
+    };
     let playing = if !chosen.is_empty() && listed.iter().any(|n| n == chosen) { chosen } else { "" };
     let mut rows = vec![DeviceRow { name: String::new(), label: "System default".to_owned(), note: None, on: playing.is_empty() }];
     rows.extend(listed.iter().map(|n| DeviceRow { name: n.clone(), label: n.clone(), note: (n == wanted && playing != n).then(|| "couldn't be opened".to_owned()), on: playing == n }));
@@ -17595,23 +17603,32 @@ mod popups_part2_tests {
         let listed = vec!["Speakers".to_owned(), "Headphones".to_owned()];
         let on = |rows: &[DeviceRow]| rows.iter().filter(|r| r.on).map(|r| r.label.clone()).collect::<Vec<_>>();
         // No pick: System default, then each device.
-        let rows = device_rows("", "", &listed);
+        let rows = device_rows("", "", Some(listed.as_slice()));
         assert_eq!(rows.len(), 3);
         assert_eq!(on(&rows), ["System default"]);
         assert_eq!(rows[0].name, "");
         // Picked and plugged in: lit.
-        assert_eq!(on(&device_rows("Headphones", "Headphones", &listed)), ["Headphones"]);
+        assert_eq!(on(&device_rows("Headphones", "Headphones", Some(listed.as_slice()))), ["Headphones"]);
         // Picked but unplugged: System default lit, the pick said not to be there.
-        let gone = device_rows("USB DAC", "USB DAC", &listed);
+        let gone = device_rows("USB DAC", "USB DAC", Some(listed.as_slice()));
         assert_eq!(on(&gone), ["System default"]);
         assert_eq!(gone.last().map(|r| (r.label.as_str(), r.note.as_deref())), Some(("USB DAC", Some("not plugged in"))));
         // Failed to open (the pick let go of for this run): System default, the pick noted.
-        let failed = device_rows("", "Headphones", &listed);
+        let failed = device_rows("", "Headphones", Some(listed.as_slice()));
         assert_eq!(on(&failed), ["System default"]);
         assert_eq!(failed[2].note.as_deref(), Some("couldn't be opened"));
         // No devices at all: still System default, alone and lit.
-        assert_eq!(on(&device_rows("Headphones", "", &[])), ["System default"]);
-        assert_eq!(device_rows("", "", &[]).len(), 1);
+        assert_eq!(on(&device_rows("Headphones", "", Some(&[]))), ["System default"]);
+        assert_eq!(device_rows("", "", Some(&[])).len(), 1);
+        // Not listed yet (asked in the background): nothing is said to be missing, the
+        // pick in use is lit, and one let go of for failing to open says so.
+        let unknown = device_rows("Headphones", "Headphones", None);
+        assert_eq!((on(&unknown), unknown.iter().all(|r| r.note.is_none())), (vec!["Headphones".to_owned()], true));
+        assert_eq!(on(&device_rows("", "", None)), ["System default"]);
+        assert_eq!(device_rows("", "", None).len(), 1);
+        let failed = device_rows("", "Headphones", None);
+        assert_eq!(on(&failed), ["System default"]);
+        assert_eq!(failed.last().map(|r| (r.label.as_str(), r.note.as_deref())), Some(("Headphones", Some("couldn't be opened"))));
         // Listing the PC's devices never panics, whatever there is.
         let _ = crate::output::output_devices();
     }

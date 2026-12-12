@@ -1357,6 +1357,55 @@ pub fn output_devices() -> Vec<String> {
     names
 }
 
+/// The sound output devices as last listed, for the window, which never waits for
+/// them: listed again in the background (one question out at a time) once the last
+/// answer is a few seconds old. A question Windows never answers leaves the window
+/// with the last list it had.
+pub(crate) struct DeviceList(Mutex<Listed>);
+
+struct Listed {
+    /// The last answer (none yet: never listed).
+    names: Option<Vec<String>>,
+    /// When it came.
+    at: Option<Instant>,
+    /// A question is out.
+    asking: bool,
+}
+
+impl DeviceList {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(Listed { names: None, at: None, asking: false }))
+    }
+
+    /// The devices as last listed (none: not known yet), never waited for. Asks again
+    /// with `ask`, on a pool thread, when the last answer is `every` old or there is
+    /// none, unless a question is out; `told` once it is answered.
+    pub(crate) fn get(&'static self, every: Duration, ask: impl FnOnce() -> Vec<String> + Send + 'static, told: impl FnOnce() + Send + 'static) -> Option<Vec<String>> {
+        let mut listed = self.0.locked();
+        if !listed.asking && listed.at.is_none_or(|at| at.elapsed() >= every) {
+            listed.asking = true;
+            drop(crate::pool::spawn(move || {
+                let names = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)).ok();
+                let mut listed = self.0.locked();
+                if names.is_some() {
+                    listed.names = names;
+                }
+                (listed.at, listed.asking) = (Some(Instant::now()), false);
+                drop(listed);
+                told();
+            }));
+        }
+        listed.names.clone()
+    }
+}
+
+/// The PC's sound output devices for the Audio popover (see `DeviceList`): none while
+/// not known yet; listed every three seconds while asked for.
+pub fn listed_devices() -> Option<Vec<String>> {
+    static LISTED: DeviceList = DeviceList::new();
+    LISTED.get(Duration::from_secs(3), output_devices, crate::remote::repaint)
+}
+
 /// Which device to play through, of `listed` (by name) for the one picked
 /// (`chosen`): it, if it's there; else (empty, unplugged, renamed) none, for
 /// Windows' default.
@@ -2033,6 +2082,60 @@ mod tests {
         // Its panic is still the asker's, and the thread goes on.
         assert!(asked_of_devices(|| asked_of_devices(|| -> u32 { panic!("on purpose") }).is_err()).unwrap());
         assert_eq!(asked_of_devices(|| 8).unwrap(), 8);
+    }
+
+    /// The popover's list: a question that never answers keeps nobody waiting and is
+    /// never asked a second time while out; its answer, once it comes, is the list.
+    #[test]
+    fn the_device_list_is_asked_in_the_background_one_question_at_a_time() {
+        let list: &'static DeviceList = Box::leak(Box::new(DeviceList::new()));
+        let asked = Arc::new(AtomicU32::new(0));
+        let told = Arc::new(AtomicU32::new(0));
+        let (answer, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let get = || {
+            let (asked, told, held) = (asked.clone(), told.clone(), held.clone());
+            list.get(
+                Duration::ZERO,
+                move || {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    // (Not answered until the test says so.)
+                    let _ = held.locked().recv();
+                    vec!["Speakers".to_owned()]
+                },
+                move || {
+                    told.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+        };
+        let began = Instant::now();
+        for _ in 0..50 {
+            assert_eq!(get(), None, "a list before any answer");
+        }
+        assert!(began.elapsed() < Duration::from_secs(2), "the window waited: {:?}", began.elapsed());
+        let started = Instant::now();
+        while asked.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a second question while one was out");
+        assert_eq!(told.load(Ordering::SeqCst), 0);
+        // Answered: the list is it, and the window is told.
+        answer.send(()).unwrap();
+        let started = Instant::now();
+        let mut got = None;
+        while got.is_none() && started.elapsed() < Duration::from_secs(10) {
+            got = list.0.locked().names.clone();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(got, Some(vec!["Speakers".to_owned()]));
+        while told.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        // (The next question, due at once here, is let go of with the test.)
+        assert_eq!(get(), Some(vec!["Speakers".to_owned()]));
+        drop(answer);
     }
 
     /// Nothing asks cpal's sound system but through `host`, on the kept thread.
