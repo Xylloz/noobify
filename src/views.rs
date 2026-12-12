@@ -264,17 +264,40 @@ fn test_point(raw: &mut egui::RawInput) {
     }
 }
 
+/// How the wheel has been turning, for `wheel_feel`: when a notch last came and the
+/// speed built up, and when a hand on a touchpad was last seen.
+pub(crate) struct Spin {
+    last: f64,
+    speed: f32,
+    fine: f64,
+}
+
+impl Spin {
+    pub(crate) const NEW: Spin = Spin { last: f64::NEG_INFINITY, speed: 0.0, fine: f64::NEG_INFINITY };
+}
+
+/// How long after a touchpad was last seen whole steps are still taken as its own.
+const FINE_HOLD: f64 = 0.6;
+
 /// Wheel scrolling that covers ground (see `raw_input_hook`): the wheel's events in
-/// `events`, at `now` (seconds), with how fast it was spinning (`spin`: when it last
-/// turned, and its speed). A notch of a mouse wheel (a whole line) moves a little
-/// further than stock, and notches in quick succession build up speed (up to four
-/// times), so a long list can be crossed in a couple of flicks; egui then eases each
-/// step in. What moves less than a notch at a time (a precision touchpad, as fractions
-/// of a line on Windows or as points elsewhere, or a wheel that turns freely) is taken
-/// as it comes, one for one: counted as a wheel spun fast it went four times as far,
-/// and the list ran away from the fingers. With motion `reduced`, a notch lands at once
-/// (as steps egui takes without easing).
-pub(crate) fn wheel_feel(events: &mut Vec<egui::Event>, spin: &mut Option<(f64, f32)>, now: f64, reduced: bool) {
+/// `events`, at `now` (seconds), with how it has been turning (`spin`). A notch of a
+/// mouse wheel moves a little further than stock, and notches in quick succession build
+/// up speed (up to four times), so a long list can be crossed in a couple of flicks;
+/// egui then eases each step in. Anything a touchpad sends is taken as it comes, one
+/// for one, whole steps included: counted as a wheel spun fast it went up to 4.3 times
+/// as far, and the list ran away from the fingers. With motion `reduced`, a notch lands
+/// at once (as steps egui takes without easing).
+///
+/// What tells a touchpad from a wheel, as egui-winit 0.37 on winit 0.30 reports it:
+/// - macOS: the source itself (`Trackpad`, `Momentum` or `Wheel`).
+/// - Wayland: a wheel sends whole lines; a touchpad sends points, its swipe begun and
+///   ended (`TouchPhase::Start`, `End`), and the source is `Unknown`.
+/// - Windows and X11: the source is always `Unknown`, the phase always `Move`, and both
+///   send lines. This cannot be told for sure there: a touchpad's swipe starts slow, in
+///   fractions of a line, so whole steps within `FINE_HOLD` of a fraction are taken as
+///   the touchpad's. A touchpad that sent only whole steps from a standstill would still
+///   be taken for a wheel.
+pub(crate) fn wheel_feel(events: &mut Vec<egui::Event>, spin: &mut Spin, now: f64, reduced: bool) {
     let mut out = Vec::with_capacity(events.len());
     for event in events.drain(..) {
         let egui::Event::MouseWheel { unit, delta, modifiers, phase, source } = event else {
@@ -285,16 +308,28 @@ pub(crate) fn wheel_feel(events: &mut Vec<egui::Event>, spin: &mut Option<(f64, 
             out.push(event); // zooming, not scrolling
             continue;
         }
-        let notch = unit == egui::MouseWheelUnit::Line && delta.abs().max_elem() >= 0.99;
+        let whole = |d: f32| (d - d.round()).abs() < 0.001;
+        let fine_hand = matches!(source, egui::MouseWheelSource::Trackpad | egui::MouseWheelSource::Momentum)
+            || matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::End | egui::TouchPhase::Cancel)
+            || (unit == egui::MouseWheelUnit::Line && !(whole(delta.x) && whole(delta.y)));
+        if fine_hand {
+            spin.fine = now;
+        }
+        let notch = unit == egui::MouseWheelUnit::Line
+            && delta.abs().max_elem() >= 0.99
+            && matches!(source, egui::MouseWheelSource::Wheel | egui::MouseWheelSource::Unknown)
+            && now - spin.fine > FINE_HOLD;
         let gain = if notch {
-            let speed = match *spin {
-                // Notches in quick succession add momentum; a pause lets it go.
-                Some((last, speed)) if now - last < 0.110 => (speed + 0.3).min(3.0),
-                Some((last, speed)) if now - last < 0.220 => speed * 0.5,
-                _ => 0.0,
+            // Notches in quick succession add momentum; a pause lets it go.
+            spin.speed = if now - spin.last < 0.110 {
+                (spin.speed + 0.3).min(3.0)
+            } else if now - spin.last < 0.220 {
+                spin.speed * 0.5
+            } else {
+                0.0
             };
-            *spin = Some((now, speed));
-            1.3 + speed
+            spin.last = now;
+            1.3 + spin.speed
         } else {
             1.0
         };
@@ -331,7 +366,8 @@ pub(crate) struct PageScroll {
     content: Rect,
     /// A page gone back or forward to: its visit, how far down it was left, and since
     /// when it is drawn (its first frame). Held there while it fills in as it loads,
-    /// until it is that far down, the listener scrolls or clicks, or 5 s have gone by.
+    /// until it is that far down, the listener scrolls, clicks, presses a key or
+    /// touches it, or 5 s have gone by.
     back_to: Option<(u64, f32, Option<f64>)>,
 }
 
@@ -404,7 +440,15 @@ impl PageScroll {
         self.view = shown.inner_rect;
         self.content = Rect::from_min_size(shown.inner_rect.min - shown.state.clamped_offset(), shown.content_size);
         let Some((v, want, since)) = self.back_to else { return };
-        let (now, moved) = ui.input(|i| (i.time, i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) || i.pointer.any_pressed()));
+        // The listener taking it over ends it: the wheel, a press anywhere (the
+        // scrollbar's drag begins with one), any key (PgUp, Home, an arrow, Tab moving the
+        // keys on), a touch. Held on, Home or PgUp snapped back to the old place.
+        let (now, moved) = ui.input(|i| {
+            let theirs = i.raw.events.iter().any(|e| {
+                matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Touch { .. } | egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. })
+            });
+            (i.time, theirs || i.pointer.any_pressed())
+        });
         let since = since.unwrap_or(now);
         // (Held until it is shown that far down: it is asked for no further than the list
         // reached the frame before, so the frame it first fits in, it is not there yet.)
@@ -481,7 +525,7 @@ impl eframe::App for App {
             crate::discord::touched();
         }
         crate::record::keys(raw);
-        static SPIN: std::sync::Mutex<Option<(f64, f32)>> = std::sync::Mutex::new(None);
+        static SPIN: std::sync::Mutex<Spin> = std::sync::Mutex::new(Spin::NEW);
         static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
         wheel_feel(&mut raw.events, &mut SPIN.lock().unwrap(), now, theme::still());
@@ -796,6 +840,7 @@ impl eframe::App for App {
         self.toast_ui(&ctx, bar.response.rect);
         point_at_clickable(&ctx);
         give_back_focus(&ctx);
+        ring_the_rest(&ctx);
     }
 }
 
@@ -8107,16 +8152,14 @@ fn artist_nav(t: &Track) -> Nav {
 
 /// A glyph to click (a page's shuffle, filter or refresh), as large as its glyph:
 /// lit behind pointed at, a step further pressed, ringed with the keys on it.
-fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
-    let p = pal();
+pub(crate) fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
     let behind = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false));
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
     let down = pressed(ui, &resp);
     let room = resp.rect.expand2(vec2(4.0, 2.0));
     if lit > 0.0 || down > 0.0 {
-        let fill = p.hover.lerp_to_gamma(Color32::from_rgb(p.text.r(), p.text.g(), p.text.b()), 0.08 * down);
-        ui.painter().set(behind, egui::Shape::rect_filled(snap(ui, room), 5.0, fill.gamma_multiply(lit.max(down))));
+        ui.painter().set(behind, egui::Shape::rect_filled(snap(ui, room), 5.0, frameless_fill(down).gamma_multiply(lit.max(down))));
     }
     if resp.has_focus() {
         ring_for_keys(ui, room, 5.0, false);
@@ -10232,11 +10275,50 @@ pub(crate) fn control_chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response
 /// it, 3:1 off what it lies on (a soft band was 2.3:1 beside an edge as strong as a
 /// control's), so where the keys are is never in doubt. On whole pixels.
 pub(crate) fn ring_for_keys(ui: &Ui, rect: Rect, radius: f32, lit: bool) {
-    let p = pal();
     let rect = snap(ui, rect);
+    ring_on(ui.painter(), rect, radius, lit);
+    // (Said, so `ring_the_rest` does not ring it again.)
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| {
+        let ringed = d.get_temp_mut_or_default::<(u64, Vec<Rect>)>(ringed_id());
+        if ringed.0 != frame {
+            *ringed = (frame, Vec::new());
+        }
+        ringed.1.push(rect);
+    });
+}
+
+fn ring_on(painter: &egui::Painter, rect: Rect, radius: f32, lit: bool) {
+    let p = pal();
     let ring = if lit { p.on_accent() } else { p.accent };
-    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
-    ui.painter().rect_stroke(rect, radius + 2.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+    painter.rect_stroke(rect, radius, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
+    painter.rect_stroke(rect, radius + 2.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
+}
+
+/// Where `ring_for_keys` has drawn this frame.
+fn ringed_id() -> egui::Id {
+    egui::Id::unique("controls ringed for the keys this frame")
+}
+
+/// Once a frame, after everything is drawn: the ring of `ring_for_keys` round the
+/// control the keys are on, if it drew none of its own (egui's own: a plain button, a
+/// chip of the pages, a drop-down box, a tick box). Their edge in the accent was all
+/// that showed it, 1.9:1 off the edge they rest with. A text box has its own.
+pub(crate) fn ring_the_rest(ctx: &egui::Context) {
+    let Some(id) = ctx.memory(|m| m.focused()) else { return };
+    if ctx.text_edit_focused() {
+        return;
+    }
+    let Some(resp) = ctx.read_response(id) else { return };
+    let frame = ctx.cumulative_frame_nr();
+    let ringed = ctx.data(|d| d.get_temp::<(u64, Vec<Rect>)>(ringed_id())).filter(|r| r.0 == frame).map(|r| r.1).unwrap_or_default();
+    if ringed.iter().any(|r| r.intersects(resp.rect)) {
+        return;
+    }
+    let px = ctx.pixels_per_point();
+    let rect = Rect::from_min_max((resp.rect.min * px).round() / px, (resp.rect.max * px).round() / px);
+    let radius = f32::from(ctx.global_style().visuals.widgets.active.corner_radius.nw);
+    ring_on(&ctx.layer_painter(resp.layer_id).with_clip_rect(resp.interact_rect.expand(3.0)), rect, radius, false);
 }
 
 /// How wide `control_chip` comes out for `label`: its words, its padding and its edge.
@@ -12341,6 +12423,14 @@ fn popup_open_for(resp: &egui::Response) -> bool {
     egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(resp))
 }
 
+/// The ground of a control with no frame (`icon_button`, `paint_ctl`) lit, `down`
+/// how far pressed: the tiles' hover a little toward the words, as far as keeps them
+/// readable (the hover alone was 1.10:1 off Midnight's tile: no change to see).
+fn frameless_fill(down: f32) -> Color32 {
+    let p = pal();
+    theme::wash(p.hover, p.text, 0.06 + 0.06 * down, p.text)
+}
+
 /// A player-bar control: lit pointed at (or with the keys on it, or its menu open),
 /// a step further pressed, ringed with the keys on it.
 fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, color: Color32) {
@@ -12348,14 +12438,17 @@ fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, 
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus() || popup_open_for(resp), theme::secs(0.12));
     let down = pressed(ui, resp);
     if lit > 0.0 || down > 0.0 {
-        let fill = p.hover.lerp_to_gamma(Color32::from_rgb(p.text.r(), p.text.g(), p.text.b()), 0.08 * down);
-        ui.painter().rect_filled(rect.shrink(1.0), 5.0, fill.gamma_multiply(lit.max(down)));
+        ui.painter().rect_filled(rect.shrink(1.0), 5.0, frameless_fill(down).gamma_multiply(lit.max(down)));
     }
     if resp.has_focus() {
         ring_for_keys(ui, rect.shrink(1.0), 5.0, false);
     }
     let size = size * (1.0 - 0.1 * down);
-    let color = if color == p.dim { p.dim.lerp_to_gamma(p.text, lit) } else { color };
+    // Quiet ink goes to the words' colour lit (quiet as it rests, it was 3.3 to 3.9:1
+    // on the fill lit or pressed).
+    // (An accent, the second one or the warning colour says something: kept.)
+    let toned = [p.accent, p.accent2, theme::danger()].contains(&color);
+    let color = if toned { color } else { color.lerp_to_gamma(p.text, lit.max(down)) };
     icon_at(ui, rect.center(), icon, size, color);
 }
 
@@ -13269,19 +13362,30 @@ pub(crate) fn search_field_as(ui: &mut Ui, text: &mut String, hint: &str, width:
 
 /// A pill drawn as a line around an icon and words, lit on hover as `pill` is (the
 /// playlist's Download).
-fn outline_pill(ui: &mut Ui, icon: &str, words: &str, color: Color32, hint: &str) -> bool {
-    let p = pal();
+pub(crate) fn outline_pill(ui: &mut Ui, icon: &str, words: &str, color: Color32, hint: &str) -> bool {
     let font = FontId::new(12.5, egui::TextStyle::Button.resolve(ui.style()).family);
     let line = ui.painter().layout_no_wrap(format!("{icon}  {words}"), font, color);
     let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + 24.0, 28.0), Sense::click());
     let rect = snap(ui, rect);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
-    let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
-    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, color.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
+    outlined(ui, rect, &resp, color);
     let at = rect.center() - line.size() / 2.0;
     let px = ui.pixels_per_point();
     ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), line, color);
     hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
+}
+
+/// An outlined pill's ground (`outline_pill`, `status_pill`): clear at rest inside an
+/// edge as a control's (3:1 off what it lies on; tinted, it was 1.2 to 2.4:1), a wash
+/// of the accent as much as keeps `ink` readable pointed at or with the keys on it, its
+/// edge then the accent; and the ring for the keys.
+fn outlined(ui: &Ui, rect: Rect, resp: &egui::Response, ink: Color32) {
+    let p = pal();
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
+    let fill = Color32::TRANSPARENT.lerp_to_gamma(theme::wash(p.hover, p.accent, 0.18, ink), lit);
+    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, theme::control_edge().lerp_to_gamma(theme::lit_edge(p.accent), lit)), egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        ring_for_keys(ui, rect, rect.height() / 2.0, false);
+    }
 }
 
 /// The colour a downloaded page's standing is drawn in.
@@ -13315,7 +13419,7 @@ fn ask_songs(missing: usize, total: usize) -> String {
 /// couldn't come), and a few words. `standing` None for a list not kept: the ring,
 /// quiet, shows how many are here anyway, around the download arrow. Lit on hover as
 /// the other pills are.
-fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: Option<crate::downloads::Standing>, words: &str, hint: &str) -> bool {
+pub(crate) fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: Option<crate::downloads::Standing>, words: &str, hint: &str) -> bool {
     use crate::downloads::Standing;
     let p = pal();
     let font = FontId::new(12.5, egui::TextStyle::Button.resolve(ui.style()).family);
@@ -13323,10 +13427,8 @@ fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: Option<cra
     let ring = 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + ring + 30.0, 28.0), Sense::click());
     let rect = snap(ui, rect);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
     let ink = standing.map_or(p.dim, standing_ink);
-    let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
-    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, ink.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
+    outlined(ui, rect, &resp, p.text);
     let c = pos2(rect.left() + 12.0 + ring / 2.0, rect.center().y);
     let r = ring / 2.0 - 1.0;
     ui.painter().circle_stroke(c, r, Stroke::new(2.0, p.border));
@@ -13610,7 +13712,7 @@ pub(crate) fn pill_width(ui: &Ui, words: &str) -> f32 {
 }
 
 /// Destructive confirmation pill styled with `theme::danger()`.
-fn pill_danger(ui: &mut Ui, words: &str, hint: &str) -> bool {
+pub(crate) fn pill_danger(ui: &mut Ui, words: &str, hint: &str) -> bool {
     pill_colored(ui, words, true, true, theme::danger(), hint, hint).clicked()
 }
 
@@ -13628,15 +13730,16 @@ fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32
     // a little back pressed, as it shrinks. Off: a wash of the tone, as much as keeps
     // its words readable, its edge as a control's (3:1 off what it lies on).
     let (fill, edge, ink) = if !enabled {
-        (p.hover.gamma_multiply(0.45), p.border.gamma_multiply(0.6), p.dim.gamma_multiply(0.55))
+        // Disabled, faded but its words still read (4.5:1; faded too they were 1.8 to
+        // 3.4:1): its fill and edge say it can't be clicked, with no hover.
+        (p.hover.gamma_multiply(0.45), p.border.gamma_multiply(0.6), theme::quiet(0.75))
     } else if on {
         (tone.lerp_to_gamma(p.step_off(tone, p.on(tone), 1.0), lit * (1.0 - 0.5 * down)), tone, p.on(tone))
     } else {
         let edge = theme::control_edge();
         // (Its edge goes to the tone pointed at, or toward its words where the tone is
         // too close to the edge to show.)
-        let hot = if theme::contrast(tone, edge) >= 1.5 { tone } else { edge.lerp_to_gamma(p.text, 0.6) };
-        (theme::wash(p.hover, tone, 0.18 * lit, p.text), edge.lerp_to_gamma(hot, lit), p.text)
+        (theme::wash(p.hover, tone, 0.18 * lit, p.text), edge.lerp_to_gamma(theme::lit_edge(tone), lit), p.text)
     };
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     if enabled && resp.has_focus() {
@@ -13845,20 +13948,25 @@ fn party_shows(what: &str) -> bool {
 
 /// The round button that opens the reaction picker (see `reactions::picker`), lit
 /// while it is open.
-fn react_button(ui: &mut Ui) -> egui::Response {
+pub(crate) fn react_button(ui: &mut Ui) -> egui::Response {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
     let down = pressed(ui, &resp);
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
-    let (fill, edge, ink) = if open { (p.accent, p.accent, p.on_accent()) } else { (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text) };
+    // (Off, as a control is: its edge 3:1 off what it lies on, a wash of the accent
+    // that keeps its face readable pointed at.)
+    let (fill, edge, ink) = if open { (p.accent, p.accent, p.on_accent()) } else { (theme::wash(p.hover, p.accent, 0.18 * lit, p.text), theme::control_edge().lerp_to_gamma(theme::lit_edge(p.accent), lit), p.text) };
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        ring_for_keys(ui, rect, rect.height() / 2.0, open);
+    }
     icon_at(ui, rect.center(), "\u{f118}", 13.0 - 0.6 * down, ink);
     hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), "React: send a heart or an emoji to everyone in the party. Hold one down to send a stream")
 }
 
-fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
+pub(crate) fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let rect = snap(ui, rect);
     paint_ctl(ui, rect, &resp, icon, size, color);
@@ -14114,12 +14222,17 @@ enum PlayGlyph {
 fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
     let p = pal();
     let down = pressed(ui, resp);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
     let rect = snap(ui, rect).shrink(1.5 * down);
-    let fill = p.accent.lerp_to_gamma(Color32::WHITE, 0.14 * lit * (1.0 - down)).gamma_multiply(1.0 - 0.18 * down);
+    // Lit, a step off its glyph as a lit pill is (`pill_colored`): toward white it went
+    // toward the glyph in Light, and pressed it turned see-through.
+    let fill = p.accent.lerp_to_gamma(p.step_off(p.accent, p.on_accent(), 1.0), lit * (1.0 - 0.5 * down));
     ui.painter().rect_filled(rect, 7.0, fill);
     // Thin light rim on top of the fill gives the button a defined edge.
     ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.28)), egui::StrokeKind::Inside);
+    if resp.has_focus() {
+        ring_for_keys(ui, rect, 7.0, true);
+    }
     let c = rect.center();
     let s = rect.height() * 0.17;
     if glyph == PlayGlyph::Loading {
@@ -14143,7 +14256,7 @@ fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
 }
 
 /// The accent play button, laid out by the surrounding `ui`.
-fn play_button(ui: &mut Ui, hint: &str) -> bool {
+pub(crate) fn play_button(ui: &mut Ui, hint: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
     let rect = snap(ui, rect);
     paint_play(ui, rect, &resp, PlayGlyph::Play);
@@ -14711,14 +14824,18 @@ fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
 
 /// A page's round ⋯ button (its menu opens from it): ringed softly, filled on
 /// hover and while its menu is open.
-fn round_more(ui: &mut Ui, id: &str, hint: &str) -> egui::Response {
+pub(crate) fn round_more(ui: &mut Ui, id: &str, hint: &str) -> egui::Response {
     let p = pal();
     let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     let rect = snap(ui, rect);
     let open = popup_open_for(&resp);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, theme::secs(0.12));
-    ui.painter().circle(rect.center(), rect.width() / 2.0 - 1.0, p.hover.gamma_multiply(lit), Stroke::new(1.0, p.border.lerp_to_gamma(p.text, 0.25 * lit)));
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus() || open, theme::secs(0.12));
+    // (Its edge as a control's, 3:1 off what it lies on; toward its words lit.)
+    ui.painter().circle(rect.center(), rect.width() / 2.0 - 1.0, p.hover.gamma_multiply(lit), Stroke::new(1.0, theme::control_edge().lerp_to_gamma(theme::lit_edge(p.text), lit)));
+    if resp.has_focus() {
+        ring_for_keys(ui, rect.shrink(1.0), rect.width() / 2.0 - 1.0, false);
+    }
     icon_at(ui, rect.center(), crate::songs::MORE, 14.0, p.dim.lerp_to_gamma(p.text, lit));
     hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint)
 }
@@ -18138,15 +18255,20 @@ mod wheel_tests {
     struct Wheel {
         ctx: egui::Context,
         time: f64,
-        spin: Option<(f64, f32)>,
+        spin: Spin,
     }
 
     impl Wheel {
         fn new() -> Self {
-            let mut w = Wheel { ctx: egui::Context::default(), time: 1.0, spin: None };
+            let mut w = Wheel { ctx: egui::Context::default(), time: 1.0, spin: Spin::NEW };
             w.frame(vec![(0.0, egui::Event::PointerMoved(pos2(400.0, 300.0)))], false);
             w.frame(vec![], false);
             w
+        }
+
+        /// A frame with the events as they came, not through `wheel_feel`.
+        fn frame_untouched(&mut self, events: Vec<(f64, egui::Event)>) -> (f32, Duration) {
+            self.frame_of(events.into_iter().map(|(_, e)| e).collect())
         }
 
         fn frame(&mut self, events: Vec<(f64, egui::Event)>, reduced: bool) -> (f32, Duration) {
@@ -18156,6 +18278,10 @@ mod wheel_tests {
                 wheel_feel(&mut one, &mut self.spin, self.time + at, reduced);
                 all.extend(one);
             }
+            self.frame_of(all)
+        }
+
+        fn frame_of(&mut self, all: Vec<egui::Event>) -> (f32, Duration) {
             self.time += 1.0 / 60.0;
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), predicted_dt: 1.0 / 60.0, events: all, ..Default::default() };
             let mut down = 0.0;
@@ -18236,15 +18362,158 @@ mod wheel_tests {
         assert!(first > 0.0 && (last - first).abs() <= 0.01, "with motion reduced a notch went {first}, then on to {last}");
     }
 
+    fn wheel_from(unit: egui::MouseWheelUnit, dy: f32, source: egui::MouseWheelSource, phase: egui::TouchPhase) -> egui::Event {
+        egui::Event::MouseWheel { unit, delta: vec2(0.0, dy), phase, source, modifiers: Default::default() }
+    }
+
+    /// How far a run of wheel events goes, one list of events a frame at 120 a second
+    /// (two to a frame), then settled: through `wheel_feel`, or (`untouched`) as egui
+    /// takes them as they come.
+    fn run_as(stream: Vec<egui::Event>, untouched: bool) -> f32 {
+        let mut w = Wheel::new();
+        let mut down = 0.0;
+        for pair in stream.chunks(2) {
+            let events = pair.iter().enumerate().map(|(k, e)| (k as f64 / 120.0, e.clone())).collect();
+            down = if untouched { w.frame_untouched(events).0 } else { w.frame(events, false).0 };
+        }
+        for _ in 0..40 {
+            down = w.frame(vec![], false).0;
+        }
+        down
+    }
+
+    fn run(stream: Vec<egui::Event>) -> f32 {
+        run_as(stream, false)
+    }
+
+    /// A touchpad swiped fast sends whole lines too, and they are taken one for one
+    /// like the rest of what it sends: as egui-winit marks it on macOS (`Trackpad`, and
+    /// `Momentum` as it coasts), as Wayland marks a swipe (begun and ended), and on
+    /// Windows and X11, where nothing marks it, by the fractions its swipe starts and
+    /// ends with. Before, 40 whole lines of a fast swipe went up to 4.3 times as far.
+    /// A mouse wheel, notch by notch, still builds up speed, and a notch well after the
+    /// touchpad is let go of is a notch again.
+    #[test]
+    fn whole_lines_from_a_touchpad_are_taken_one_for_one() {
+        use egui::{MouseWheelSource as Src, MouseWheelUnit::Line, TouchPhase as Ph};
+        let line = |dy: f32, src: Src, ph: Ph| wheel_from(Line, dy, src, ph);
+        // macOS: a trackpad, then its coasting.
+        // (One for one: as far as egui takes the same events untouched.)
+        let one_for_one = |name: &str, stream: Vec<egui::Event>| {
+            let (got, as_is) = (run(stream.clone()), run_as(stream, true));
+            assert!(as_is > 0.0 && (got - as_is).abs() <= 1.0, "{name}: went {got}, {:.2} times as far as egui takes it ({as_is})", got / as_is);
+        };
+        let mac: Vec<_> = (0..30).map(|_| line(-1.0, Src::Trackpad, Ph::Move)).chain((0..10).map(|_| line(-1.0, Src::Momentum, Ph::Move))).collect();
+        one_for_one("macOS trackpad, 40 lines", mac);
+        // Marked as a swipe, begun, moved and ended.
+        let marked: Vec<_> = std::iter::once(line(-1.0, Src::Unknown, Ph::Start)).chain((0..38).map(|_| line(-1.0, Src::Unknown, Ph::Move))).chain(std::iter::once(line(-1.0, Src::Unknown, Ph::End))).collect();
+        one_for_one("a swipe begun and ended, 40 lines", marked);
+        // Windows and X11: nothing marks it; it starts and ends in fractions.
+        let bare: Vec<_> = (0..4)
+            .map(|_| line(-0.25, Src::Unknown, Ph::Move))
+            .chain((0..40).map(|_| line(-1.0, Src::Unknown, Ph::Move)))
+            .chain((0..4).map(|_| line(-0.25, Src::Unknown, Ph::Move)))
+            .collect();
+        one_for_one("an unmarked swipe, 42 lines", bare);
+        // A mouse wheel spun: more than a line a notch, and building up.
+        let wheel: Vec<_> = (0..10).map(|_| line(-1.0, Src::Unknown, Ph::Move)).collect();
+        let got = run(wheel);
+        assert!(got > 10.0 * NOTCH * 1.5, "a wheel spun went only {got}");
+        let wheel: Vec<_> = (0..10).map(|_| line(-1.0, Src::Wheel, Ph::Move)).collect();
+        assert!(run(wheel) > 10.0 * NOTCH * 1.5);
+        // A notch a second after the touchpad: a notch.
+        let mut spin = Spin::NEW;
+        let mut events = vec![line(-0.25, Src::Unknown, Ph::Move)];
+        wheel_feel(&mut events, &mut spin, 1.0, false);
+        let mut events = vec![line(-1.0, Src::Unknown, Ph::Move)];
+        wheel_feel(&mut events, &mut spin, 1.3, false);
+        assert!(matches!(events[0], egui::Event::MouseWheel { delta, .. } if delta.y == -1.0), "{events:?}");
+        let mut events = vec![line(-1.0, Src::Unknown, Ph::Move)];
+        wheel_feel(&mut events, &mut spin, 2.0, false);
+        assert!(matches!(events[0], egui::Event::MouseWheel { delta, .. } if (delta.y + 1.3).abs() < 0.001), "{events:?}");
+    }
+
+    /// A page gone back to that is shorter than where it was left, or still filling
+    /// in, is let go of as soon as the listener takes over: Home, PgUp, Tab, a press
+    /// (as a scrollbar's drag begins), the wheel. Before, it was pulled back to the old
+    /// place every frame for up to 5 s, so Home and PgUp snapped back. And Settings'
+    /// search results start at their top, not at the page's kept place.
+    #[test]
+    fn a_kept_place_is_let_go_of_when_the_listener_takes_over() {
+        let key = |key: Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let press = |down: bool| egui::Event::PointerButton { pos: pos2(790.0, 300.0), button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        let spin = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 4.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() };
+        for (name, events, expect) in [
+            ("Home", vec![key(Key::Home)], Some(0.0)),
+            ("PgUp", vec![key(Key::PageUp)], None),
+            ("Tab", vec![key(Key::Tab)], None),
+            ("a press", vec![egui::Event::PointerMoved(pos2(790.0, 300.0)), press(true), press(false)], None),
+            ("the wheel", vec![egui::Event::PointerMoved(pos2(400.0, 300.0)), spin], None),
+        ] {
+            let ctx = egui::Context::default();
+            let mut page = PageScroll::default();
+            page.back_to(1, 2500.0);
+            let mut time = 1.0;
+            let mut tall = 100.0f32;
+            let mut frame = |events: Vec<egui::Event>, page: &mut PageScroll, tall: f32| -> f32 {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), predicted_dt: 1.0 / 60.0, events, ..Default::default() };
+                let mut down = 0.0;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let lead = page.lead(ui.ctx());
+                    let shown = page.area(egui::ScrollArea::vertical().id_salt("kept place test").auto_shrink([false, false]).animated(false), 1).show(ui, |ui| {
+                        lead.apply(ui);
+                        ui.allocate_space(vec2(ui.available_width(), tall));
+                    });
+                    page.shown(ui, 1, &shown);
+                    down = shown.state.clamped_offset().y;
+                });
+                out.textures_delta.clear();
+                down
+            };
+            // Filling in to 1800 (shorter than 2500 + the window): held at its end.
+            let mut down = 0.0;
+            for _ in 0..20 {
+                tall = (tall + 100.0).min(1800.0);
+                down = frame(vec![], &mut page, tall);
+            }
+            assert!((down - 1200.0).abs() <= 1.0, "{name}: held at {down}");
+            let then = frame(events, &mut page, tall);
+            let mut after = then;
+            for _ in 0..40 {
+                tall = (tall + 100.0).min(4000.0);
+                after = frame(vec![], &mut page, tall);
+            }
+            if let Some(at) = expect {
+                assert!((after - at).abs() <= 1.0, "{name}: went to {after}, not {at}");
+            }
+            assert!(after < 2500.0 - 1.0 && (after - then).abs() <= 60.0, "{name}: pulled on to {after} after {then}");
+        }
+        // (Settings: its search's list is no page with a kept place.)
+        let settings = include_str!("settings.rs");
+        let at = settings.find("area = self.page_scroll.area(area, self.visit);").expect("the page's area");
+        assert!(settings[at - 80..at].contains("if !filter.searching {"), "{}", &settings[at - 80..at]);
+    }
+
     /// PgDn, PgUp, Home and End move the page (a screen less a little, or all the way),
-    /// and a text box with the focus keeps them: there they are the box's own.
+    /// with nothing under the keys, and with a button or a switch under them (before,
+    /// any control with the keys held them back); a text box with the focus keeps them:
+    /// there they are the box's own. (No other control here moves by them.)
     #[test]
     fn page_keys_move_the_page_but_not_from_a_text_box() {
+        // Which control has the keys: none, the text box, a button, a switch.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum On {
+            Nothing,
+            TextBox,
+            Button,
+            Switch,
+        }
         let ctx = egui::Context::default();
         let mut page = PageScroll::default();
         let mut words = String::from("typed");
         let mut time = 1.0;
-        let mut frame = |key: Option<Key>, focus_box: bool, page: &mut PageScroll| -> f32 {
+        let mut frame = |key: Option<Key>, on: On, page: &mut PageScroll| -> f32 {
             time += 0.05;
             let events = key.map_or_else(Vec::new, |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
@@ -18254,10 +18523,21 @@ mod wheel_tests {
                 let shown = page.area(egui::ScrollArea::vertical().id_salt("page keys test").auto_shrink([false, false]), 0).show(ui, |ui| {
                     lead.apply(ui);
                     let field = ui.text_edit_singleline(&mut words);
-                    if focus_box {
-                        field.request_focus();
-                    } else {
-                        field.surrender_focus();
+                    let button = ui.button("A button");
+                    let switch = ui.scope(|ui| crate::settings::switch(ui, false)).response;
+                    let _ = switch;
+                    let switch_id = ui.ctx().memory(|m| m.focused()).filter(|id| *id != field.id && *id != button.id);
+                    match on {
+                        On::Nothing => ui.ctx().memory_mut(|m| m.stop_text_input()),
+                        On::TextBox => field.request_focus(),
+                        On::Button => button.request_focus(),
+                        On::Switch => {
+                            if switch_id.is_none() {
+                                // (Tab from the button: the switch is next.)
+                                button.request_focus();
+                                ui.ctx().memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+                            }
+                        }
                     }
                     ui.allocate_space(vec2(ui.available_width(), 5000.0));
                 });
@@ -18267,22 +18547,29 @@ mod wheel_tests {
             out.textures_delta.clear();
             down
         };
-        let settle = |frame: &mut dyn FnMut(Option<Key>, bool, &mut PageScroll) -> f32, focus: bool, page: &mut PageScroll| (0..30).fold(0.0, |_, _| frame(None, focus, page));
-        let top = settle(&mut frame, false, &mut page);
-        assert_eq!(top, 0.0);
-        frame(Some(Key::PageDown), false, &mut page);
-        let one = settle(&mut frame, false, &mut page);
-        assert!((one - 600.0 * 0.9).abs() <= 2.0, "PgDn went {one}");
-        frame(Some(Key::End), false, &mut page);
-        let end = settle(&mut frame, false, &mut page);
-        assert!(end >= 5000.0 - 600.0 - 1.0, "End went to {end}");
-        frame(Some(Key::Home), false, &mut page);
-        assert_eq!(settle(&mut frame, false, &mut page), 0.0, "Home");
-        // A text box has the keys: they stay its own.
-        settle(&mut frame, true, &mut page);
+        let settle = |frame: &mut dyn FnMut(Option<Key>, On, &mut PageScroll) -> f32, on: On, page: &mut PageScroll| (0..30).fold(0.0, |_, _| frame(None, on, page));
+        // With nothing, a button and a switch under the keys: they move the page.
+        for on in [On::Nothing, On::Button, On::Switch] {
+            frame(Some(Key::Home), on, &mut page);
+            let top = settle(&mut frame, on, &mut page);
+            assert_eq!(top, 0.0, "{on:?}");
+            frame(Some(Key::PageDown), on, &mut page);
+            let one = settle(&mut frame, on, &mut page);
+            assert!((one - 600.0 * 0.9).abs() <= 2.0, "{on:?}: PgDn went {one}");
+            frame(Some(Key::PageUp), on, &mut page);
+            assert_eq!(settle(&mut frame, on, &mut page), 0.0, "{on:?}: PgUp");
+            frame(Some(Key::End), on, &mut page);
+            let end = settle(&mut frame, on, &mut page);
+            assert!(end >= 5000.0 - 600.0 - 1.0, "{on:?}: End went to {end}");
+            frame(Some(Key::Home), on, &mut page);
+            assert_eq!(settle(&mut frame, on, &mut page), 0.0, "{on:?}: Home");
+            assert_eq!(ctx.memory(|m| m.focused()).is_some(), on != On::Nothing, "{on:?}: the keys left it");
+        }
+        // A text box has the keys: they stay its own (Home and End move along its line).
+        settle(&mut frame, On::TextBox, &mut page);
         for key in [Key::PageDown, Key::End] {
-            frame(Some(key), true, &mut page);
-            assert_eq!(settle(&mut frame, true, &mut page), 0.0, "{key:?} moved the page from a text box");
+            frame(Some(key), On::TextBox, &mut page);
+            assert_eq!(settle(&mut frame, On::TextBox, &mut page), 0.0, "{key:?} moved the page from a text box");
         }
     }
 }

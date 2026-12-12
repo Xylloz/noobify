@@ -1167,6 +1167,12 @@ impl Palette {
     /// `grounds`: the theme's edge colour, moved until it stands 3:1 off what the
     /// control lies on, as the edge of something to click or type in must. (The
     /// edges of tiles and the lines between things stay the theme's own, faint.)
+    /// A control's edge pointed at, in `tone` (see the free `lit_edge`).
+    pub fn lit_edge(&self, tone: Color32, grounds: &[Color32]) -> Color32 {
+        let edge = self.control_edge(grounds);
+        if contrast(tone, edge) >= 1.5 { tone } else { edge.lerp_to_gamma(self.text, 0.6) }
+    }
+
     pub fn control_edge(&self, grounds: &[Color32]) -> Color32 {
         let on = self.surfaces(grounds.first().copied().unwrap_or(self.bg))[0];
         self.reads(over(self.border, on), grounds, MARK_CONTRAST)
@@ -1348,6 +1354,13 @@ pub fn wash(base: Color32, tone: Color32, k: f32, ink: Color32) -> Color32 {
 pub fn control_edge() -> Color32 {
     let (p, grounds) = pal_now();
     p.control_edge(&grounds)
+}
+
+/// A control's edge pointed at, in `tone`: the tone, or where it is too close to the
+/// edge it rests with to show (under 1.5:1), toward the words' colour instead.
+pub fn lit_edge(tone: Color32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.lit_edge(tone, &grounds)
 }
 
 /// The edge of what is drawn on a card, now (see `Palette::card_edge`).
@@ -2029,15 +2042,18 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     // control's size whatever its edge is by taking the edge's width from its padding,
     // so with none at rest and one pointed at, a button that drew an edge of its own
     // came out 2 px narrower pointed at, pressed or with the keys on it, and every
-    // chip beside it in a row of Settings jumped 2 px sideways.
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::TRANSPARENT);
+    // chip beside it in a row of Settings jumped 2 px sideways. And an edge a control's
+    // (3:1 off what it lies on): a plain button, a chip of the pages and a drop-down box
+    // were told from the page by their words alone.
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.control_edge(grounds));
     v.widgets.inactive.bg_fill = p.hover;
     v.widgets.inactive.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.accent.gamma_multiply(0.35);
     // (As much less than a quarter as keeps a button's words readable on it: 4.13:1
     // over a white wallpaper.)
     v.widgets.hovered.weak_bg_fill = p.under_text(0.25, grounds);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
+    // (Pointed at, an edge that shows against the one it rests with.)
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.lit_edge(p.accent, grounds));
     v.widgets.active.bg_fill = p.under_text(0.5, grounds);
     v.widgets.active.weak_bg_fill = p.under_text(0.4, grounds);
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);

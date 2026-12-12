@@ -2844,7 +2844,19 @@ fn leave_for(back: &mut Vec<Been>, forward: &mut Vec<Been>, cur: Option<&Nav>, d
         return;
     }
     back.extend(cur.map(|nav| Been { nav: nav.clone(), down }));
+    keep_to_the_limit(back);
     forward.clear();
+}
+
+/// How many pages Back (and Forward) keep: as many as a browser's menu shows a long
+/// way back, and no more, so a long session browsing does not hold on to every page
+/// it passed through. The oldest go first.
+const HISTORY_KEPT: usize = 100;
+
+fn keep_to_the_limit(list: &mut Vec<Been>) {
+    if list.len() > HISTORY_KEPT {
+        list.drain(..list.len() - HISTORY_KEPT);
+    }
 }
 
 /// A step back (`from` the back list, `to` the forward one) or forward (the other way
@@ -2852,6 +2864,7 @@ fn leave_for(back: &mut Vec<Been>, forward: &mut Vec<Been>, cur: Option<&Nav>, d
 fn step(from: &mut Vec<Been>, to: &mut Vec<Been>, cur: Option<Nav>, down: f32) -> Option<Been> {
     let next = from.pop()?;
     to.extend(cur.map(|nav| Been { nav, down }));
+    keep_to_the_limit(to);
     Some(next)
 }
 
@@ -9111,6 +9124,33 @@ mod history_tests {
         let at = code.find("crate::member_stats::show(ui.ctx(), &party)").expect("the member's card");
         let then = &code[at..at + 200];
         assert!(then.contains("self.open(ui.ctx(), nav);") && !then.contains("self.go("), "{then}");
+    }
+
+    /// Back and Forward keep the last `HISTORY_KEPT` pages, the oldest let go of
+    /// first: they grew without end, one page more for every click of a long session.
+    #[test]
+    fn back_and_forward_keep_a_limited_number_of_pages() {
+        let (mut back, mut forward) = (Vec::new(), Vec::new());
+        let page = |n: usize| artist(&format!("ar-{n}"), &format!("Artist {n}"));
+        let mut cur = page(0);
+        for n in 1..=HISTORY_KEPT + 30 {
+            let to = page(n);
+            leave_for(&mut back, &mut forward, Some(&cur), 0.0, &to);
+            cur = to;
+        }
+        assert_eq!(back.len(), HISTORY_KEPT);
+        assert_eq!(keys(&back)[0], "artist-ar-30", "the oldest went first");
+        assert_eq!(keys(&back)[HISTORY_KEPT - 1], format!("artist-ar-{}", HISTORY_KEPT + 29));
+        // All the way back: Forward holds as many, no more.
+        while !back.is_empty() {
+            cur = step(&mut back, &mut forward, Some(cur), 0.0).unwrap().nav;
+        }
+        assert_eq!(forward.len(), HISTORY_KEPT);
+        // (Forward again, then away by a link: ahead let go of, back as before.)
+        let been = step(&mut forward, &mut back, Some(cur), 0.0).unwrap();
+        assert_eq!(back.len(), 1);
+        leave_for(&mut back, &mut forward, Some(&been.nav), 0.0, &page(999));
+        assert!(forward.is_empty() && back.len() == 2);
     }
 
     /// Opening the page already open (an artist's own credit on their page, the Dig's

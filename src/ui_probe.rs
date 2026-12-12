@@ -40,7 +40,11 @@ impl Probe {
         self.time += 0.05;
         let input = egui::RawInput { screen_rect: Some(SCREEN), time: Some(self.time), predicted_dt: 0.05, focused: true, events, ..Default::default() };
         let mut drawn = None;
-        let mut out = self.ctx.run_ui(input, |ui| drawn = Some(draw(ui)));
+        // (As the app ends each frame: the ring round a control of egui's with the keys.)
+        let mut out = self.ctx.run_ui(input, |ui| {
+            drawn = Some(draw(ui));
+            crate::views::ring_the_rest(ui.ctx());
+        });
         // (No painter here to take the font pictures: let go of them on purpose.)
         out.textures_delta.clear();
         (drawn.expect("drawn"), out)
@@ -156,7 +160,8 @@ pub(crate) fn look(shapes: &[egui::Shape], rect: Rect, surface: Color32) -> Look
     }
     // (Its edge goes all round it: a ring on one of its parts, as on one choice of a
     // segmented control, is not.)
-    let edge = strokes.iter().filter(|(r, _, outside)| !outside && r.width() <= rect.width() + 1.0 && r.width() >= rect.width() * 0.9).last().map(|(_, c, _)| over(*c, body));
+    // (Of a grid of them, the one under its middle.)
+    let edge = strokes.iter().filter(|(r, _, outside)| !outside && r.width() <= rect.width() + 1.0 && r.width() >= rect.width() * 0.9 && r.contains(rect.center())).last().map(|(_, c, _)| over(*c, body));
     let mut words = Vec::new();
     for s in shapes {
         let egui::Shape::Text(t) = s else { continue };

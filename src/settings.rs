@@ -674,7 +674,7 @@ fn theme_row(ui: &mut Ui, hint: &str, now: usize) -> Option<usize> {
 /// it, Enter or Space picks it, it is ringed while the keys are on it, and it tells a
 /// screen reader its theme's name and whether it is the one picked. The place of the
 /// one clicked, if another.
-fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
+pub(crate) fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
     let names = theme::LISTED.map(|t| theme::theme(t).name);
     // (A dot, and how far the next starts after it: they overlap, as in the title bar.)
     let (dot, step, after) = (8.0, 5.0, 6.0);
@@ -1849,7 +1849,12 @@ impl App {
         }
 
         // Every chapter on one page that scrolls; what a search finds scrolls on its own.
-        let mut area = self.page_scroll.area(egui::ScrollArea::vertical().id_salt(("settings", self.visit, filter.searching)).auto_shrink([false, false]), self.visit);
+        // (The place kept for Back is the page's, never the search's: what a search
+        // finds starts at its top.)
+        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit, filter.searching)).auto_shrink([false, false]);
+        if !filter.searching {
+            area = self.page_scroll.area(area, self.visit);
+        }
         // `--settings 400` shows the page scrolled that far down, for looking at it.
         if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);

@@ -532,10 +532,20 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Act> {
     acts
 }
 
+/// The page's own keys (PgDn, PgUp, Home, End): held back only while text is edited.
+fn moves_the_page(act: Act) -> bool {
+    matches!(act, Act::ScrollDown | Act::ScrollUp | Act::ScrollTop | Act::ScrollEnd)
+}
+
 /// `pressed`, whatever is open over the app. Only for what handles those windows
 /// itself (`App::keys`: the shortcuts sheet is closed by its own shortcut).
 pub fn pressed_anywhere(ctx: &egui::Context) -> Vec<Act> {
+    // Any control with the keys on it (a button reached by Tab) keeps the single keys
+    // (Space presses it); the page's own keys are kept only by a text box, the one
+    // control that moves by them (to the start and end of its line). They stopped
+    // working once a button or a switch had the keys.
     let typing = ctx.egui_wants_keyboard_input();
+    let editing = typing && ctx.text_edit_focused();
     ctx.input(|i| {
         let m = i.modifiers;
         let held = if m.command && !m.alt && !m.shift {
@@ -550,7 +560,7 @@ pub fn pressed_anywhere(ctx: &egui::Context) -> Vec<Act> {
             None
         };
         ALL.iter()
-            .filter(|s| (s.typing || !typing) && Some(s.held) == held && i.key_pressed(s.key))
+            .filter(|s| (s.typing || !(if moves_the_page(s.act) { editing } else { typing })) && Some(s.held) == held && i.key_pressed(s.key))
             .map(|s| s.act)
             .collect()
     })

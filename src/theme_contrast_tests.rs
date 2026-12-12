@@ -711,7 +711,8 @@ fn the_ink_on_any_fill_reads_whatever_the_fill() {
     let chip = &views[views.find("fn chip_drawn(").unwrap()..];
     assert!(chip[..300].contains("if on { p.on_accent() } else { p.text }"));
     let play = &views[views.find("fn paint_play(").unwrap()..views.find("fn play_button(").unwrap()];
-    assert_eq!(play.matches("p.on_accent()").count(), 3);
+    // (Its face, its spinner, and the step its fill takes off it lit.)
+    assert_eq!(play.matches("p.on_accent()").count(), 4);
     assert!(!play.contains("p.bg"));
     assert!(views.contains("tone, p.on(tone))"));
     let segmented = &settings[settings.find("fn segmented(").unwrap()..settings.find("fn fold(").unwrap()];
@@ -782,23 +783,43 @@ fn every_control_state_reads_in_all_eleven_themes() {
     use crate::ui_probe::{Probe, State, look, states};
     type Draw = fn(&mut egui::Ui) -> Vec<egui::Rect>;
     // (Name, how it is drawn, whether it is told apart by its edge, whether the keys
-    // can be on it alone.) Words alone tell a button or a chip of the other pages from
-    // the page; those are held to the rest. (The keys land on a segmented control's
-    // first choice, the one picked here: before, they took the track as a whole, and
-    // nothing showed them.)
-    let families: [(&str, Draw, bool, bool); 9] = [
-        ("button", |ui| vec![ui.button("Open").rect], false, true),
-        ("primary pill", |ui| vec![crate::views::pill_enabled(ui, "Play", true, true, "", "").rect], false, true),
-        ("secondary pill", |ui| vec![crate::views::pill_enabled(ui, "Shuffle", false, true, "", "").rect], true, true),
-        ("small chip", |ui| vec![crate::views::chip_response(ui, "Albums", false).rect], false, true),
-        ("Settings chip", |ui| vec![crate::views::control_chip(ui, "Normal", false).rect], true, true),
-        ("Settings chip, lit", |ui| vec![crate::views::control_chip(ui, "Normal", true).rect], false, true),
-        ("segmented", |ui| vec![ui.scope(|ui| crate::settings::segmented(ui, &["Off", "Normal", "Loud"], 0)).response.rect], true, true),
-        ("switch", |ui| vec![ui.scope(|ui| crate::settings::switch(ui, false)).response.rect], true, true),
+    // can be on it alone, whether it can be clicked.) Every control with words or a
+    // face that can be clicked stands off the page by its edge too: a plain button, a
+    // chip of the pages and a drop-down box were held only to their words, their edge
+    // clear. (The keys land on a segmented control's first choice, the one picked
+    // here: before, they took the track as a whole, and nothing showed them.)
+    let families: [(&str, Draw, bool, bool, bool); 20] = [
+        ("button", |ui| vec![ui.button("Open").rect], true, true, true),
+        ("primary pill", |ui| vec![crate::views::pill_enabled(ui, "Play", true, true, "", "").rect], false, true, true),
+        ("secondary pill", |ui| vec![crate::views::pill_enabled(ui, "Shuffle", false, true, "", "").rect], true, true, true),
+        ("destructive pill", |ui| vec![ui.scope(|ui| crate::views::pill_danger(ui, "Delete", "")).response.rect], false, true, true),
+        ("disabled pill", |ui| vec![crate::views::pill_enabled(ui, "Shuffle", false, false, "", "").rect], false, false, false),
+        ("disabled pill, on", |ui| vec![crate::views::pill_enabled(ui, "Play", true, false, "", "").rect], false, false, false),
+        ("outline pill", |ui| vec![ui.scope(|ui| crate::views::outline_pill(ui, "\u{f019}", "Download", crate::theme::pal().text, "")).response.rect], true, true, true),
+        ("status pill", |ui| {
+            let tally = crate::downloads::Tally { done: 3, total: 10, ..Default::default() };
+            vec![ui.scope(|ui| crate::views::status_pill(ui, tally, Some(crate::downloads::Standing::Coming), "3 of 10", "")).response.rect]
+        }, true, true, true),
+        ("play button", |ui| vec![ui.scope(|ui| crate::views::play_button(ui, "")).response.rect], false, true, true),
+        ("react button", |ui| vec![crate::views::react_button(ui).rect], true, true, true),
+        ("round more", |ui| vec![crate::views::round_more(ui, "probe more", "").rect], true, true, true),
+        // (Its ground reaches past the glyph it is clicked by.)
+        ("icon button", |ui| vec![ui.scope(|ui| crate::views::icon_button(ui, "\u{f074}", 15.0, crate::theme::pal().text, "")).response.rect.expand2(egui::vec2(4.0, 2.0))], false, true, true),
+        ("player bar control", |ui| vec![crate::views::ctl(ui, "\u{f048}", 14.0, crate::theme::quiet(0.6), "").rect], false, true, true),
+        ("small chip", |ui| vec![crate::views::chip_response(ui, "Albums", false).rect], true, true, true),
+        ("Settings chip", |ui| vec![crate::views::control_chip(ui, "Normal", false).rect], true, true, true),
+        ("Settings chip, lit", |ui| vec![crate::views::control_chip(ui, "Normal", true).rect], false, true, true),
+        ("segmented", |ui| vec![ui.scope(|ui| crate::settings::segmented(ui, &["Off", "Normal", "Loud"], 0)).response.rect], true, true, true),
+        ("switch", |ui| vec![ui.scope(|ui| crate::settings::switch(ui, false)).response.rect], true, true, true),
+        ("theme grid", |ui| {
+            // (One to a row: as wide as a chip, its middle on a chip, not between two.)
+            ui.set_max_width(130.0);
+            vec![ui.scope(|ui| crate::settings::theme_grid(ui, 0, |_| String::new())).response.rect]
+        }, true, true, true),
         ("combo box", |ui| {
             let mut at = 0usize;
             vec![egui::ComboBox::from_id_salt("probe combo").selected_text("Speakers").show_ui(ui, |ui| ui.selectable_value(&mut at, 1, "Headphones")).response.rect]
-        }, false, true),
+        }, true, true, true),
     ];
     let mut faults = Vec::new();
     let mut least = (f32::MAX, String::new());
@@ -806,7 +827,7 @@ fn every_control_state_reads_in_all_eleven_themes() {
         let (p, plain) = s.now();
         let [tile, _, popup, _] = p.surfaces(plain[0]);
         let _lent = lend_on(p, plain[0]);
-        for (family, draw, edged, keys) in families {
+        for (family, draw, edged, keys, live) in families {
             let mut probe = Probe::new(1.0);
             probe.ctx.set_visuals(visuals(p, &plain));
             probe.no_tooltips();
@@ -834,6 +855,19 @@ fn every_control_state_reads_in_all_eleven_themes() {
                     }
                 }
                 let (rest, hover, focus) = (at(State::Rest), at(State::Hover), at(State::Focus));
+                // The play button's face is drawn as shapes, not words: its colour on
+                // the fill, in every state (lit toward white, Light's fell short).
+                if family == "play button" {
+                    for (state, l) in &looks {
+                        let got = contrast(p.on_accent(), l.body);
+                        if got < TEXT_CONTRAST - 0.01 {
+                            faults.push(format!("{name}, {state:?}: its face {got:.2}:1"));
+                        }
+                    }
+                }
+                if !live {
+                    continue;
+                }
                 if edged {
                     for (state, l) in [(State::Rest, rest), (State::Focus, focus)] {
                         let got = contrast(l.body, surface).max(l.edge.map_or(0.0, |e| contrast(e, surface)));
@@ -861,3 +895,4 @@ fn every_control_state_reads_in_all_eleven_themes() {
     eprintln!("the least words of any control: {:.2}:1 ({})", least.0, least.1);
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
 }
+
