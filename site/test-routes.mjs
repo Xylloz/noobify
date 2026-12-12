@@ -373,5 +373,64 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   check(read("./public/img/og.jpg").length > 0, "the old share picture's address (/img/og.jpg) still answers, for links shared before");
 }
 
+// No page asks for a file that isn't there: every address of the site's own in its pages,
+// styles and scripts, the relay's pages, the films /js/clips.js builds from a clip's
+// data-clip / data-src (with its phone cut, -m or -p), and the README's pictures.
+{
+  const pub = here("./public/");
+  const textual = /\.(html|css|js|webmanifest)$/;
+  const files = readdirSync(pub, { recursive: true }).map((f) => String(f).replace(/\\/g, "/")).filter((f) => textual.test(f));
+  const relayFiles = readdirSync(here("../relay/src/")).filter((f) => f.endsWith(".js")).map((f) => `../relay/src/${f}`);
+  const missing = new Set();
+  const exists = (p) => {
+    try {
+      return readFileSync(new URL(`./public${p}`, import.meta.url)) && true;
+    } catch {
+      return false;
+    }
+  };
+  const want = (p, from) => {
+    p = decodeURIComponent(p.split(/[?#]/)[0]);
+    if (!p || p === "/" || p.endsWith("/")) return;
+    if (!/\.[a-z0-9]+$/i.test(p)) return; // a page or a relay path, not a file
+    if (!exists(p)) missing.add(`${p} (${from})`);
+  };
+  let named = 0;
+  const scan = (text, from, base) => {
+    const urls = [
+      ...[...text.matchAll(/(?:href|src|content)="([^"]+)"/g)].map((m) => m[1]),
+      ...[...text.matchAll(/srcset="([^"]+)"/g)].flatMap((m) => m[1].split(",").map((s) => s.trim().split(/\s+/)[0])),
+      ...[...text.matchAll(/url\(["']?([^"')]+)["']?\)/g)].map((m) => m[1]),
+      ...[...text.matchAll(/["'`](https:\/\/noobify\.xyz\/[^"'`$\s]+)["'`]/g)].map((m) => m[1]),
+    ];
+    for (let u of urls) {
+      if (u.startsWith("https://noobify.xyz/")) u = u.slice("https://noobify.xyz".length);
+      else if (/^[a-z]+:|^\/\/|^#|\$\{/.test(u)) continue;
+      else if (!u.startsWith("/")) u = `/${base}${u}`;
+      named++;
+      want(u, from);
+    }
+    // The clips' films, as /js/clips.js names them.
+    for (const m of from.endsWith(".html") ? text.matchAll(/<div class="clip[^"]*"([^>]*data-clip=[^>]*)>/g) : []) {
+      const attr = (n) => (m[1].match(new RegExp(`${n}="([^"]*)"`)) || [])[1];
+      const src = attr("data-src");
+      const base = src || `/img/clips/${attr("data-clip")}-${attr("data-tone") || "dark"}`;
+      const cuts = ["", "-m"].concat(m[1].includes("data-phone") ? ["-p"] : []);
+      for (const cut of cuts) for (const ext of cut === "-p" ? ["mp4"] : ["webm", "mp4"]) {
+        named++;
+        want(`${base}${cut}.${ext}`, from);
+      }
+    }
+  };
+  for (const f of files) scan(readFileSync(new URL(`./public/${f}`, import.meta.url), "utf8"), f, f.includes("/") ? f.slice(0, f.lastIndexOf("/") + 1) : "");
+  for (const f of relayFiles) scan(readFileSync(here(f), "utf8"), f.replace("../", ""), "");
+  const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  for (const m of readme.matchAll(/(?:src|href)="site\/public(\/[^"]+)"/g)) {
+    named++;
+    want(m[1], "README.md");
+  }
+  check(named > 300 && missing.size === 0, `every one of the ${named} files the site, the relay and the README name is there${missing.size ? ": missing " + [...missing].join(", ") : ""}`);
+}
+
 console.log(failed ? `${failed} failed` : "all ok");
 process.exit(failed ? 1 : 0);
