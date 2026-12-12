@@ -3466,17 +3466,32 @@ fn refusal_of(error: &str) -> Option<crate::limits::Why> {
 /// Videos YouTube said are gone: taken down, private, or never there.
 static GONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Whether YouTube said this video is gone for this computer, this session.
-fn gone_now(id: &str) -> bool {
+/// Whether YouTube said this video is gone for this computer, this session: for its
+/// sound and for its picture alike (see `video::gone`).
+pub(crate) fn gone_now(id: &str) -> bool {
     GONE.lock().unwrap().iter().any(|g| g == id)
+}
+
+/// Notes that YouTube said the video `id` is gone for this computer (see
+/// `gone_for_good`); whether that is news.
+pub(crate) fn mark_gone(id: &str) -> bool {
+    let mut gone = GONE.lock().unwrap();
+    let news = !gone.iter().any(|g| g == id);
+    if news {
+        gone.push(id.to_owned());
+    }
+    news
 }
 
 /// Whether asking for this video again is no use: YouTube wanted a sign-in for it
 /// lately (the last ten minutes, as `note_refusal` counts them), or said it is gone.
 fn gated(source: &Source) -> bool {
-    let Source::Video(id, _) = source else { return false };
+    let Source::Video(id, named) = source else { return false };
     let now = crate::now_secs();
-    GATED.lock().unwrap().iter().any(|(g, at)| g == id && now.saturating_sub(*at) < 600) || gone_now(id)
+    // (Gone or not is said of the upload asked: the one swapped in, where the listener
+    // swapped it, see `download`.)
+    let asked = named.as_ref().and_then(|_| chosen(&key_of(source))).unwrap_or_else(|| id.clone());
+    GATED.lock().unwrap().iter().any(|(g, at)| g == id && now.saturating_sub(*at) < 600) || gone_now(&asked)
 }
 
 /// Why a song from YouTube is taking long to start, for the player bar to say while
@@ -5830,15 +5845,12 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                 if let (Source::Video(id, _) | Source::Match(id, ..), true) = (source, !sound && error.contains("[youtube]")) {
                     // Gone for this computer (taken down, private, an age check, blocked here,
                     // for members): not asked again this session, the next fit or another
-                    // upload in its place (see `download`, `gated`). (A match's own id
-                    // is the words searched: the upload asked is what is gone.)
+                    // upload in its place (see `download`, `gated`). Only the upload asked
+                    // is: YouTube said nothing of the one a listener swapped it for, nor
+                    // is a match's own id (the words searched) a video's.
                     if ["is unavailable", "Private video", "has been removed", "no longer available"].iter().any(|w| error.contains(w)) || gone_for_good(error) {
-                        let mut gone = GONE.lock().unwrap();
-                        let own = matches!(source, Source::Video(..)).then(|| id.clone());
-                        for id in own.into_iter().chain(asked) {
-                            if !gone.contains(&id) {
-                                gone.push(id);
-                            }
+                        if let Some(asked) = asked {
+                            mark_gone(&asked);
                         }
                     }
                     saw_error(&pass, id, error);
@@ -7742,6 +7754,26 @@ mod tests {
             assert!(why.starts_with("YouTube keeps this video behind an age check"), "{why}");
             assert_eq!(gone_asked("gone6agevid"), 1, "a video gone for good asked again");
             assert_eq!(gone_asked("ytsearch1:"), 0);
+        });
+    }
+
+    /// An upload the listener swapped for another (Wrong version?), the one swapped in
+    /// gone for good: it alone is marked gone (YouTube said nothing of the one swapped
+    /// out), it is asked once, and another upload of the song stands in, as for an
+    /// upload played by its id (the one swapped out not among them, as before: the
+    /// listener chose against it).
+    #[test]
+    fn a_swapped_in_upload_gone_for_good_alone_is_marked_and_asked_once() {
+        let upload = gone_upload(7, "gone7orig01");
+        gone_run(&[(7, upload.clone())], || {
+            std::fs::write(bank().join(key_of(&upload)).with_extension("pick"), "gone7swap01").unwrap();
+            gone_fits(7, &["gone7orig01", "gone7audio1"], vec![("gone7swap01", gone_age("gone7swap01")), ("gone7orig01", "echo the one swapped out".into()), ("gone7audio1", "echo the official audio".into())]);
+            assert_eq!(gone_brought(upload.clone()), "got");
+            assert_eq!(read(&key_of(&upload), "audio").as_deref(), Some("the official audio"));
+            assert_eq!(gone_asked("gone7swap01"), 1, "the upload swapped in asked again");
+            assert_eq!(gone_asked("gone7orig01"), 0);
+            assert!(gone_now("gone7swap01"), "the upload swapped in not noted gone");
+            assert!(!gone_now("gone7orig01"), "the upload swapped out noted gone, though YouTube said nothing of it");
         });
     }
 

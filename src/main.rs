@@ -5873,9 +5873,14 @@ impl App {
         for words in youtube::notices() {
             self.say(words.to_owned(), None);
         }
-        // (And of a music video YouTube said is gone for good: the song plays on.)
-        for words in video::notices() {
-            self.say(words, None);
+        // (And of a music video YouTube said is gone for good, while the song that
+        // would show it plays: one fetched ahead for the next song waits for it.)
+        if video::notices_waiting() {
+            let track = self.player.as_ref().and_then(|p| p.state.locked().current().cloned());
+            let showing = track.as_ref().and_then(|t| video::known_picture(t).map(|p| p.id).or_else(|| t.uri.strip_prefix("youtube:").map(str::to_owned)));
+            for words in video::notices_for(showing.as_deref()) {
+                self.say(words, None);
+            }
         }
         // What the listener's "Try now" found, said once. (Its being back is said above.)
         static CHECKED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
