@@ -137,9 +137,10 @@
   .clip.clip-demo { --ar: 4 / 3; }
 
   /* ---- Rows that scroll sideways: a spotlight's two pictures, the cards, the tiles. -----
-     Each card the column's width less a peek of the next, snapping to its start. Each row
-     holds what is positioned in it (a copy button's hidden words, say), or that would
-     stand out past the screen's edge, once a card's reveal lets go of its transform. */
+     Each card the column's width less a peek of the next, snapping to its start, and as
+     tall as what it holds. Each row holds what is positioned in it (a copy button's
+     hidden words, say), or that would stand out past the screen's edge once a card's
+     reveal lets go of its transform. */
   .stack-pics, .cards, .trio, .checks {
     --card: calc((100vw - 2 * var(--gutter)) * 0.88);
     position: relative; display: flex; gap: 10px; align-items: flex-start;
@@ -161,7 +162,7 @@
   .cards { --card: max(196px, (100vw - 2 * var(--gutter)) * 0.54); align-items: flex-end; }
   .cards > .spot-fig, .cards .card-web { width: var(--card); max-width: none; margin-left: 0; }
   .spots .cards { max-width: none; margin-inline: calc(-1 * var(--gutter)); }
-  .trio, .checks { align-items: stretch; }
+  .trio, .checks { align-items: flex-start; }
   .trio > .tile, .checks > li { width: var(--card); }
   .checks { margin-top: 12px; }
 
