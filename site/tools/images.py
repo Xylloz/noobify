@@ -9,7 +9,8 @@
 # (see showcase_party.py), at 1600x1000; their names are the keys of SHOTS below. The
 # other pictures come from elsewhere: the v6 set and the phone crops from
 # phone_crops.mjs, the share card from og-card.mjs. /img/og.jpg, the share card before
-# those, is kept as it is for links already shared, and nothing here writes it.
+# those, is kept for links already shared (its last, cut lyric line painted out by hand),
+# and nothing here writes it.
 import os, sys
 from PIL import Image
 

@@ -8,8 +8,11 @@
 //   PLAYWRIGHT=/path/to/playwright-core SHARP=/path/to/sharp node site/tools/og-card.mjs
 //     [--frame demos/theater-midnight.mp4] [--at 1.5]
 //     [--box 0.0172,0.1167,0.7422,0.7278 | --focus 0.442,0.486 --span 0.736]
-//     [--out site/public/img/v6/og-home.jpg]
-// --frame  a picture (png, jpg, webp) or a film (mp4, webm), relative to site/public/ or absolute
+//     [--out site/public/img/v6/og-home.jpg] [--line "All your music.|One native player."]
+// --frame  a picture (png, jpg, webp) or a film (mp4, webm), relative to site/public/ or absolute;
+//          none for no frame: the logo, the name and the line in the middle (the iPhone
+//          pages' card: --frame none --line "For iPhone.|In development." --out site/public/img/v6/og-ios.jpg)
+// --line   the line under the name, "|" between its two lines
 // --at     for a film, the moment in seconds
 // --box    the part of the frame to show, whole: left, top, width and height as fractions
 //          of the frame's; a box wider or taller than 16:10 is laid on black to fill it,
@@ -17,6 +20,8 @@
 //          its chips to the song's name, with the lyrics beside it.
 // --focus  instead of --box, a 16:10 crop around this centre (fractions of width, height)
 // --span   with --focus, the crop's height, as a fraction of the frame's
+// Nothing may be cut at the edge of the part shown: its outer EDGE_BAND pixels, all round,
+// stay as dark as the player's own black (grey at most EDGE_MAX), or the card is not written.
 // Everything load-bearing stays inside the 1000x525 safe zone in the middle, since
 // X, Discord, iMessage and LinkedIn each crop the edges their own way. A new card is
 // written under a new name (og-home-2.jpg, ...), never over one already shared.
@@ -36,6 +41,8 @@ const sharp = require(process.env.SHARP || "sharp");
 const pub = fileURLToPath(new URL("../public/", import.meta.url));
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
 const FRAME = args.frame || "demos/theater-midnight.mp4";
+const NO_FRAME = FRAME === "none";
+const LINE = (args.line || "All your music.|One native player.").split("|").map((l) => l.replace(/&/g, "&amp;").replace(/</g, "&lt;")).join("<br>");
 const AT = Number(args.at ?? 1.5);
 const BOX = args.focus ? null : (args.box || "0.0172,0.1167,0.7422,0.7278").split(",").map(Number);
 const [FX, FY] = (args.focus || "0.5,0.5").split(",").map(Number);
@@ -48,10 +55,30 @@ const BUDGET = 250_000;
 const FRAME_W = 620;
 const FRAME_H = 388;
 const STAGE_T = 41.3;
+const EDGE_BAND = 2;
+const EDGE_MAX = 40;
 const badBox = BOX && (BOX.length !== 4 || !BOX.every(Number.isFinite) || BOX[0] < 0 || BOX[1] < 0 || BOX[2] <= 0 || BOX[3] <= 0 || BOX[0] + BOX[2] > 1.0001 || BOX[1] + BOX[3] > 1.0001);
 if (badBox || ![FX, FY, SPAN, AT].every(Number.isFinite) || FX < 0 || FX > 1 || FY < 0 || FY > 1 || SPAN <= 0 || SPAN > 1) {
   console.error("og-card: --box wants four fractions (left, top, width, height), --focus two (0..1), --span a fraction (0..1], --at seconds");
   process.exit(2);
+}
+
+// The edges of the part shown that something bright touches (a word, the film), by name.
+async function cutEdges(part) {
+  const { data, info } = await part.clone().greyscale().raw().toBuffer({ resolveWithObject: true });
+  const { width: w, height: h } = info;
+  const max = { top: 0, bottom: 0, left: 0, right: 0 };
+  for (let d = 0; d < EDGE_BAND; d++) {
+    for (let x = 0; x < w; x++) {
+      max.top = Math.max(max.top, data[d * w + x]);
+      max.bottom = Math.max(max.bottom, data[(h - 1 - d) * w + x]);
+    }
+    for (let y = 0; y < h; y++) {
+      max.left = Math.max(max.left, data[y * w + d]);
+      max.right = Math.max(max.right, data[y * w + w - 1 - d]);
+    }
+  }
+  return Object.keys(max).filter((k) => max[k] > EDGE_MAX);
 }
 
 // The frame: a still of the film (or the picture), cropped 16:10 around its focal point.
@@ -69,20 +96,32 @@ async function frame() {
     if (BOX) {
       const [l, t, bw, bh] = [Math.round(BOX[0] * width), Math.round(BOX[1] * height), Math.round(BOX[2] * width), Math.round(BOX[3] * height)];
       const box = { left: l, top: t, width: Math.min(bw, width - l), height: Math.min(bh, height - t) };
+      await noCut(img.clone().extract(box));
       return await img.extract(box).resize(FRAME_W * 2, FRAME_H * 2, { fit: "contain", position: "centre", background: { r: 0, g: 0, b: 0, alpha: 1 }, kernel: "lanczos3" }).flatten({ background: "#000000" }).png().toBuffer();
     }
     const h = Math.min(height, Math.round(height * SPAN));
     const w = Math.min(width, Math.round((h * 16) / 10));
     const left = Math.max(0, Math.min(width - w, Math.round(width * FX - w / 2)));
     const top = Math.max(0, Math.min(height - h, Math.round(height * FY - h / 2)));
+    await noCut(img.clone().extract({ left, top, width: w, height: h }));
     return await img.extract({ left, top, width: w, height: h }).resize(FRAME_W * 2, FRAME_H * 2, { fit: "cover", kernel: "lanczos3" }).png().toBuffer();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
+async function noCut(part) {
+  const cut = await cutEdges(part);
+  if (cut.length) {
+    console.error(`og-card: the part of the frame shown cuts something at its ${cut.join(", ")} edge: move or widen --box (or --focus/--span)`);
+    process.exit(1);
+  }
+}
+
 // The card, as a page: the site's colours (tokens.css, Midnight), fonts and Stage.
 const LOGO = `<svg class="logo" viewBox="0 0 100 100" width="96" height="96" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg)"/><rect width="100" height="100" rx="27" fill="url(#ll)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc)"/><path d="M32 32.5V70M68 50v20"/></g></svg>`;
+const MIDDLE = NO_FRAME ? `.side { left: 0; right: 0; top: 118px; width: auto; text-align: center; } .side .logo { display: block; margin: 0 auto; }
+.glow { background: radial-gradient(46% 62% at 50% 40%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%); }` : "";
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <link rel="stylesheet" href="/css/tokens.css">
 <style>
@@ -102,14 +141,15 @@ canvas.stage { position: absolute; left: 0; right: 0; bottom: 0; width: ${W}px; 
   border-radius: 14px; overflow: hidden; outline: 1px solid rgba(255, 255, 255, 0.1); outline-offset: -1px;
   box-shadow: 0 30px 70px -24px rgba(0, 0, 0, 0.9), 0 0 120px -30px var(--glow); }
 .frame img { display: block; width: 100%; height: 100%; }
+${MIDDLE}
 </style></head><body><div class="card">
 <div class="glow"></div>
 <canvas class="stage"></canvas>
-<div class="side">${LOGO}<p class="name">noob<span>ify</span></p><p class="line">All your music.<br>One native player.</p></div>
-<div class="frame"><img src="/__og/frame.png" alt=""></div>
+<div class="side">${LOGO}<p class="name">noob<span>ify</span></p><p class="line">${LINE}</p></div>
+${NO_FRAME ? "" : '<div class="frame"><img src="/__og/frame.png" alt=""></div>'}
 </div><script src="/js/noobify.js"></script></body></html>`;
 
-const framePng = await frame();
+const framePng = NO_FRAME ? null : await frame();
 const server = await serve(0);
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true });
@@ -131,7 +171,7 @@ try {
   const page = await ctx.newPage();
   await page.goto(`${origin}/__og/card`, { waitUntil: "load" });
   await page.evaluate(() => document.fonts.ready);
-  const ready = await page.evaluate(() => document.fonts.check('600 64px "Selawik"') && document.fonts.check('500 26px "JetBrains Mono"') && document.querySelector("canvas.stage").width > 0 && document.querySelector(".frame img").complete);
+  const ready = await page.evaluate(() => document.fonts.check('600 64px "Selawik"') && document.fonts.check('500 26px "JetBrains Mono"') && document.querySelector("canvas.stage").width > 0 && (!document.querySelector(".frame img") || document.querySelector(".frame img").complete));
   if (!ready) throw new Error("og-card: fonts, the Stage or the frame did not load");
   png = await page.screenshot({ type: "png", clip: { x: 0, y: 0, width: W, height: H } });
 } finally {
