@@ -5873,6 +5873,10 @@ impl App {
         for words in youtube::notices() {
             self.say(words.to_owned(), None);
         }
+        // (And of a music video YouTube said is gone for good: the song plays on.)
+        for words in video::notices() {
+            self.say(words, None);
+        }
         // What the listener's "Try now" found, said once. (Its being back is said above.)
         static CHECKED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
         if let Some(limits::Check::Found(found, at)) = limits::YOUTUBE.check()
@@ -6084,7 +6088,7 @@ impl App {
                 self.video_kind.keep_while_asking(&track.uri, picture);
             } else {
                 self.video_kind.set(&track.uri, Some(picture.clone()));
-                return Some(picture);
+                return Some(picture).filter(|p| !video::gone(&p.id));
             }
         }
         let checks = || youtube::checks_left_for(youtube::Spend::Playing(&track.uri)) > 0;
@@ -6099,7 +6103,9 @@ impl App {
         if let Some(after) = again {
             ctx.request_repaint_after(after);
         }
-        picture
+        // A video YouTube said is gone for this computer isn't shown: the song plays on
+        // as one with no video (see `video::note_gone`).
+        picture.filter(|p| !video::gone(&p.id))
     }
 
     /// Notes that `track` is playing, in the history the Recent tab shows, with the
