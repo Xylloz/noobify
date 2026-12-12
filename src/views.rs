@@ -476,7 +476,10 @@ impl PageScroll {
     /// just gone to (Tab), brought into view if it is on the page but out of sight.
     pub(crate) fn lead(&self, ctx: &egui::Context) -> Lead {
         let page = (self.view.height() * 0.9).max(40.0);
-        let by = keys::pressed(ctx).into_iter().find_map(|act| match act {
+        // (Not under an open drop-down or menu: the keys are its, and the page behind
+        // it went on scrolling. Space and the other shortcuts are as ever.)
+        let open = egui::Popup::is_any_open(ctx);
+        let by = keys::pressed(ctx).into_iter().filter(|_| !open).find_map(|act| match act {
             Hot::ScrollDown => Some(-page),
             Hot::ScrollUp => Some(page),
             Hot::ScrollTop => Some(self.content.height().max(page)),
@@ -8153,18 +8156,30 @@ fn artist_nav(t: &Track) -> Nav {
 /// A glyph to click (a page's shuffle, filter or refresh), as large as its glyph:
 /// lit behind pointed at, a step further pressed, ringed with the keys on it.
 pub(crate) fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
-    let behind = ui.painter().add(egui::Shape::Noop);
-    let resp = ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false));
+    let p = pal();
+    // Its room from the glyph's own ink, as wide on each side, not from the font's
+    // advance: the icons' ink reaches well past it (Shuffle's 5.5 px to the right at
+    // 17), and the ground and the ring cut through the glyph's right side, 4 px clear on
+    // its left. As tall as a button stands in its row.
+    let galley = ui.painter().layout_no_wrap(icon.to_owned(), FontId::proportional(size), color);
+    let ink = if galley.mesh_bounds.is_finite() && galley.mesh_bounds.width() > 0.0 { galley.mesh_bounds.size() } else { galley.size() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ink.x + 8.0, ui.spacing().interact_size.y.max(ink.y)), Sense::click());
+    let words = hint.split_once('\t').map_or(hint, |(w, _)| w);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), words));
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
     let down = pressed(ui, &resp);
-    let room = resp.rect.expand2(vec2(4.0, 2.0));
+    let room = snap(ui, rect.expand2(vec2(0.0, 2.0)));
     if lit > 0.0 || down > 0.0 {
-        ui.painter().set(behind, egui::Shape::rect_filled(snap(ui, room), 5.0, frameless_fill(down).gamma_multiply(lit.max(down))));
+        ui.painter().rect_filled(room, 5.0, frameless_fill(down).gamma_multiply(lit.max(down)));
     }
     if resp.has_focus() {
         ring_for_keys(ui, room, 5.0, false);
     }
-    hover(resp, hint).clicked()
+    // A quiet icon is lifted to the words' colour lit, as the player bar's are
+    // (`paint_ctl`); one in a colour that says something keeps it.
+    let toned = [p.accent, p.accent2, theme::danger()].contains(&color);
+    icon_at(ui, rect.center(), icon, size, if toned { color } else { color.lerp_to_gamma(p.text, lit.max(down)) });
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
 }
 
 /// A cover image. YouTube thumbnails are wide, so only their middle square is shown.
@@ -10310,6 +10325,19 @@ pub(crate) fn ring_the_rest(ctx: &egui::Context) {
         return;
     }
     let Some(resp) = ctx.read_response(id) else { return };
+    // Out of sight (scrolled past its list's edge), nothing; partly, drawn only inside
+    // the edge it is cut by. Its clip widened on every side, one scrolled just past the
+    // top of a list drew a sliver of the accent over what is above it, and one half out
+    // of sight drew its ring 3 px over the list's edge.
+    let (seen, whole) = (resp.interact_rect, resp.rect);
+    if !seen.is_positive() {
+        return;
+    }
+    let room = |at: f32, of: f32| if (at - of).abs() < 0.01 { 3.0 } else { 0.0 };
+    let clip = Rect::from_min_max(
+        pos2(seen.min.x - room(seen.min.x, whole.min.x), seen.min.y - room(seen.min.y, whole.min.y)),
+        pos2(seen.max.x + room(seen.max.x, whole.max.x), seen.max.y + room(seen.max.y, whole.max.y)),
+    );
     let frame = ctx.cumulative_frame_nr();
     let ringed = ctx.data(|d| d.get_temp::<(u64, Vec<Rect>)>(ringed_id())).filter(|r| r.0 == frame).map(|r| r.1).unwrap_or_default();
     if ringed.iter().any(|r| r.intersects(resp.rect)) {
@@ -10318,7 +10346,7 @@ pub(crate) fn ring_the_rest(ctx: &egui::Context) {
     let px = ctx.pixels_per_point();
     let rect = Rect::from_min_max((resp.rect.min * px).round() / px, (resp.rect.max * px).round() / px);
     let radius = f32::from(ctx.global_style().visuals.widgets.active.corner_radius.nw);
-    ring_on(&ctx.layer_painter(resp.layer_id).with_clip_rect(resp.interact_rect.expand(3.0)), rect, radius, false);
+    ring_on(&ctx.layer_painter(resp.layer_id).with_clip_rect(clip), rect, radius, false);
 }
 
 /// How wide `control_chip` comes out for `label`: its words, its padding and its edge.
@@ -18493,6 +18521,115 @@ mod wheel_tests {
         let settings = include_str!("settings.rs");
         let at = settings.find("area = self.page_scroll.area(area, self.visit);").expect("the page's area");
         assert!(settings[at - 80..at].contains("if !filter.searching {"), "{}", &settings[at - 80..at]);
+    }
+
+    /// The ring round a control of egui's with the keys (`ring_the_rest`) stays inside
+    /// the list it is in: on one scrolled just past the list's top, nothing of it shows
+    /// (a sliver of the accent was drawn over what is above the list, as its clip was
+    /// widened back into view), and on one half out of sight, none of it reaches past
+    /// the list's edge (it went 3 px over).
+    #[test]
+    fn a_ring_for_the_keys_stays_inside_its_list() {
+        let ctx = egui::Context::default();
+        let accent = pal().accent;
+        let mut time = 1.0;
+        // (Frames of a list of 20 buttons under a header 100 tall, `down` scrolled; the
+        // fifth with the keys. What was drawn, the list's window, the fifth's place.)
+        let mut frame = |down: f32, focus: bool| -> (Vec<egui::epaint::ClippedShape>, Rect, Rect) {
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), ..Default::default() };
+            let (mut view, mut fifth) = (Rect::NOTHING, Rect::NOTHING);
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.add_space(100.0);
+                let shown = egui::ScrollArea::vertical().id_salt("ring test").max_height(200.0).auto_shrink([false, false]).vertical_scroll_offset(down).animated(false).show(ui, |ui| {
+                    for n in 0..20 {
+                        let b = ui.button(format!("Button {n}"));
+                        if n == 5 {
+                            if focus {
+                                b.request_focus();
+                            }
+                            fifth = b.rect;
+                        }
+                    }
+                });
+                view = shown.inner_rect;
+                ring_the_rest(ui.ctx());
+            });
+            out.textures_delta.clear();
+            (out.shapes, view, fifth)
+        };
+        frame(0.0, true);
+        let (_, view, fifth) = frame(0.0, false);
+        let at = fifth.top() - view.top();
+        // Just past the top (its foot 3 px above the list), and half out of sight.
+        for (name, down) in [("just out of sight", at + fifth.height() + 3.0), ("half out of sight", at + fifth.height() / 2.0)] {
+            frame(down, false);
+            let (shapes, view, _) = frame(down, false);
+            assert!(ctx.memory(|m| m.focused()).is_some(), "{name}: the keys left it");
+            let mut rings = 0;
+            for clipped in &shapes {
+                let egui::Shape::Rect(r) = &clipped.shape else { continue };
+                if r.stroke.width <= 0.0 || r.stroke.color != accent {
+                    continue;
+                }
+                rings += 1;
+                let reach = if r.stroke_kind == egui::StrokeKind::Outside { r.rect.expand(r.stroke.width) } else { r.rect };
+                let seen = reach.intersect(clipped.clip_rect);
+                if seen.is_positive() && !view.expand(0.01).contains_rect(seen) {
+                    panic!("{name}: the ring shows at {seen:?}, past the list's window {view:?}");
+                }
+            }
+            if name == "half out of sight" {
+                assert!(rings > 0, "{name}: no ring drawn");
+            }
+        }
+    }
+
+    /// With a drop-down open over the page, PgDn and End are the drop-down's: the page
+    /// behind it stays (it went on scrolling under the open list). Closed, they move it.
+    #[test]
+    fn page_keys_leave_the_page_be_under_an_open_drop_down() {
+        let ctx = egui::Context::default();
+        let mut page = PageScroll::default();
+        let mut time = 1.0;
+        let mut combo = Rect::NOTHING;
+        let mut frame = |events: Vec<egui::Event>, page: &mut PageScroll, combo: &mut Rect| -> f32 {
+            time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
+            let mut down = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let lead = page.lead(ui.ctx());
+                let shown = page.area(egui::ScrollArea::vertical().id_salt("drop-down keys test").auto_shrink([false, false]).animated(false), 0).show(ui, |ui| {
+                    lead.apply(ui);
+                    let mut at = 0usize;
+                    *combo = egui::ComboBox::from_id_salt("drop-down").selected_text("Speakers").show_ui(ui, |ui| ui.selectable_value(&mut at, 1, "Headphones")).response.rect;
+                    ui.allocate_space(vec2(ui.available_width(), 5000.0));
+                });
+                page.shown(ui, 0, &shown);
+                down = shown.state.clamped_offset().y;
+            });
+            out.textures_delta.clear();
+            down
+        };
+        let key = |key: Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let click = |at: egui::Pos2| vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }, egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }];
+        frame(vec![], &mut page, &mut combo);
+        frame(vec![], &mut page, &mut combo);
+        frame(click(combo.center()), &mut page, &mut combo);
+        frame(vec![], &mut page, &mut combo);
+        assert!(egui::Popup::is_any_open(&ctx), "the drop-down did not open");
+        for k in [Key::PageDown, Key::End] {
+            let down = frame(vec![key(k)], &mut page, &mut combo);
+            let down = (0..5).fold(down, |_, _| frame(vec![], &mut page, &mut combo));
+            assert_eq!(down, 0.0, "{k:?} scrolled the page under the open drop-down");
+        }
+        // Closed (a click away), PgDn moves the page again.
+        frame(click(egui::pos2(700.0, 500.0)), &mut page, &mut combo);
+        frame(vec![], &mut page, &mut combo);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        frame(vec![key(Key::PageDown)], &mut page, &mut combo);
+        let down = (0..5).fold(0.0, |_, _| frame(vec![], &mut page, &mut combo));
+        assert!(down > 100.0, "closed, PgDn went {down}");
     }
 
     /// PgDn, PgUp, Home and End move the page (a screen less a little, or all the way),

@@ -803,8 +803,8 @@ fn every_control_state_reads_in_all_eleven_themes() {
         ("play button", |ui| vec![ui.scope(|ui| crate::views::play_button(ui, "")).response.rect], false, true, true),
         ("react button", |ui| vec![crate::views::react_button(ui).rect], true, true, true),
         ("round more", |ui| vec![crate::views::round_more(ui, "probe more", "").rect], true, true, true),
-        // (Its ground reaches past the glyph it is clicked by.)
-        ("icon button", |ui| vec![ui.scope(|ui| crate::views::icon_button(ui, "\u{f074}", 15.0, crate::theme::pal().text, "")).response.rect.expand2(egui::vec2(4.0, 2.0))], false, true, true),
+        // (In the quiet colour its callers pass; its ground a little taller than it.)
+        ("icon button", |ui| vec![ui.scope(|ui| crate::views::icon_button(ui, "\u{f074}", 17.0, crate::theme::pal().dim, "")).response.rect.expand2(egui::vec2(0.0, 2.0))], false, true, true),
         ("player bar control", |ui| vec![crate::views::ctl(ui, "\u{f048}", 14.0, crate::theme::quiet(0.6), "").rect], false, true, true),
         ("small chip", |ui| vec![crate::views::chip_response(ui, "Albums", false).rect], true, true, true),
         ("Settings chip", |ui| vec![crate::views::control_chip(ui, "Normal", false).rect], true, true, true),
@@ -896,3 +896,83 @@ fn every_control_state_reads_in_all_eleven_themes() {
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
 }
 
+
+/// The icon buttons of a page's header (Shuffle at 17, Filter and Refresh at 13, in
+/// the quiet colour their callers pass, Filter in the accent while it filters) hold
+/// their whole glyph: pointed at, the ground lit behind it goes round all of its ink,
+/// as far on each side, and with the keys on it, so does the ring. Their icons'
+/// ink reaches well past the font's narrow advance (Shuffle 5.5 px to the right at
+/// 17), and the box was measured from the advance: it cut through the glyph's right
+/// side and left 4 px clear on its left. And a quiet icon is lifted to the words'
+/// colour pointed at, as the player bar's are.
+#[test]
+fn an_icon_button_holds_its_whole_glyph() {
+    use crate::ui_probe::{Probe, State, states};
+    let s = shown().into_iter().find(|s| s.name == "Light").unwrap();
+    let (p, plain) = s.now();
+    let _lent = lend_on(p, plain[0]);
+    let mut faults = Vec::new();
+    for (icon, size, colour, name) in [("\u{f074}", 17.0, p.dim, "Shuffle"), ("\u{f0b0}", 13.0, p.dim, "Filter"), ("\u{f0b0}", 13.0, p.accent, "Filter, filtering"), ("\u{f021}", 13.0, p.dim, "Refresh")] {
+        for px in [1.0, 1.25, 1.5] {
+            let mut probe = Probe::new(px);
+            probe.ctx.set_fonts(fonts_for(0));
+            probe.ctx.set_visuals(visuals(p, &plain));
+            probe.no_tooltips();
+            let seen = states(&mut probe, 0, |ui| {
+                ui.add_space(40.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(40.0);
+                    vec![ui.scope(|ui| crate::views::icon_button(ui, icon, size, colour, "")).response.rect]
+                })
+                .inner
+            });
+            let name = format!("{name} at {px}x");
+            for x in &seen {
+                let Some((ink, colour_drawn)) = x.shapes.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if !t.galley.is_empty() => Some((t.galley.mesh_bounds.translate(t.pos.to_vec2()), t.override_text_color.or(t.galley.job.sections.first().map(|s| s.format.color)).unwrap_or(t.fallback_color))),
+                    _ => None,
+                }) else {
+                    faults.push(format!("{name}, {:?}: no glyph drawn", x.state));
+                    continue;
+                };
+                if matches!(x.state, State::Hover | State::Focus) {
+                    let ground = x.shapes.iter().filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.intersects(ink) => Some(r.rect),
+                        _ => None,
+                    }).last();
+                    match ground {
+                        None => faults.push(format!("{name}, {:?}: no ground lit behind it", x.state)),
+                        Some(g) => {
+                            if !g.shrink(1.0).contains_rect(ink) {
+                                faults.push(format!("{name}, {:?}: the ground {g:?} cuts through the glyph's ink {ink:?}", x.state));
+                            }
+                            let (left, right) = (ink.left() - g.left(), g.right() - ink.right());
+                            if (left - right).abs() > 1.5 {
+                                faults.push(format!("{name}, {:?}: {left:.1} px clear on the left, {right:.1} on the right", x.state));
+                            }
+                        }
+                    }
+                    if colour == p.dim && theme_contrast(colour_drawn, p.text) >= theme_contrast(p.dim, p.text) {
+                        faults.push(format!("{name}, {:?}: a quiet icon not lifted ({colour_drawn:?})", x.state));
+                    }
+                }
+                if x.state == State::Focus {
+                    let ring = x.shapes.iter().filter_map(|s| match s {
+                        egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke_kind == egui::StrokeKind::Inside && r.stroke.color == p.accent => Some(r.rect),
+                        _ => None,
+                    }).last();
+                    match ring {
+                        None => faults.push(format!("{name}: no ring with the keys on it")),
+                        Some(r) if !r.shrink(1.0).contains_rect(ink) => faults.push(format!("{name}: the ring {r:?} cuts through the glyph's ink {ink:?}")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+}
+
+fn theme_contrast(a: Color32, b: Color32) -> f32 {
+    contrast(a, b)
+}
