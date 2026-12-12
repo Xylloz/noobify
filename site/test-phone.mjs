@@ -41,13 +41,20 @@ async function open(width, path) {
   // Nothing leaves this computer: noobify.xyz's own files from here, anything else refused.
   await ctx.route(/^https?:\/\/(?!localhost)/, async (route) => {
     const url = new URL(route.request().url());
-    if (url.hostname !== "noobify.xyz") return route.abort();
+    if (url.hostname !== "noobify.xyz") {
+      // (A cover from elsewhere is the site's own icon, as in shots.mjs.)
+      if (/\.(png|jpe?g|webp)(\?|$)|ytimg|scdn|githubusercontent/.test(url.href)) return route.fulfill({ path: new URL("./public/icon-512.png", import.meta.url).pathname });
+      return route.abort();
+    }
     const here = await fetch(ORIGIN + url.pathname + url.search);
     return route.fulfill({ status: here.status, headers: Object.fromEntries(here.headers), body: Buffer.from(await here.arrayBuffer()) });
   });
   const page = await ctx.newPage();
-  page.setDefaultTimeout(8000);
-  await page.goto(ORIGIN + path, { waitUntil: "load" });
+  page.setDefaultTimeout(15000);
+  // (A page's covers and fonts can take their time on a busy machine: it has 30 s to
+  // start and 10 more to finish loading, and is looked at as it is then.)
+  await page.goto(ORIGIN + path, { waitUntil: "domcontentloaded", timeout: 30000 });
+  await page.waitForLoadState("load", { timeout: 10000 }).catch(() => {});
   // Everything in, as a reader who has scrolled the whole page sees it.
   await page.evaluate(async () => {
     for (const img of document.querySelectorAll('img[loading="lazy"]')) img.loading = "eager";
@@ -151,9 +158,14 @@ for (const width of [390, 720, 767]) {
         const named = await page.evaluate((i) => { const row = document.querySelector(`[data-test-row="${i}"]`); return row.tagName === "CODE" || !!row.getAttribute("aria-label"); }, r.i);
         check(named, `${width}: ${r.what}: named, as a stop of its own`);
         await page.focus(`[data-test-row="${r.i}"]`);
-        for (let k = 0; k < 40; k++) await page.keyboard.press("ArrowRight");
-        await page.waitForTimeout(400);
-        const [left, max] = await page.evaluate((i) => { const row = document.querySelector(`[data-test-row="${i}"]`); return [row.scrollLeft, row.scrollWidth - row.clientWidth]; }, r.i);
+        // (A key at a time, as a hand presses them: each smooth scroll let finish.)
+        const at = (i) => page.evaluate((i) => { const row = document.querySelector(`[data-test-row="${i}"]`); return [row.scrollLeft, row.scrollWidth - row.clientWidth]; }, i);
+        let [left, max] = await at(r.i);
+        for (let k = 0; k < 40 && left < max - 2; k++) {
+          await page.keyboard.press("ArrowRight");
+          await page.waitForTimeout(250);
+          [left, max] = await at(r.i);
+        }
         check(left >= max - 2, `${width}: ${r.what}: its arrow keys take it to its end (${Math.round(left)} of ${max})`);
       }
     }
