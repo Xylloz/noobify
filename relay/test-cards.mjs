@@ -174,8 +174,12 @@ let id, token;
   check(!html.includes('"><script') && !html.includes(' onerror='), "its name never leaves an attribute");
   check(html.includes("&#34;&#62;&#60;script&#62;") && !html.includes("evil.example"), "it says the name as written, and sends a browser nowhere it names");
   const long = await share({ kind: "stats", card: { title: "This week", name: "x".repeat(500), songs: [{ t: "y".repeat(5000) }] } });
-  const lc = JSON.parse(env.PLAYLISTS.kept.get(`card:${(await long.json()).id}`)).card;
+  const longId = (await long.json()).id;
+  const lc = JSON.parse(env.PLAYLISTS.kept.get(`card:${longId}`)).card;
   check(lc.name.length === 40 && lc.songs[0].t.length === 120, "names cut short");
+  // With no cover anywhere in it, its link unfurls with the site's share card, large.
+  const [, plain] = await pageOf(`/c/${longId}`);
+  check(plain.includes('<meta property="og:image" content="https://noobify.xyz/img/v6/og-home.jpg">') && plain.includes('<meta name="twitter:card" content="summary_large_image">') && plain.includes('<meta property="og:image:width" content="1200">') && !plain.includes("icon-512.png"), "a card with no cover unfurls with the site's share card, not the logo");
   for (const [what, body] of [
     ["no kind", { card }],
     ["another kind", { kind: "list", card }],

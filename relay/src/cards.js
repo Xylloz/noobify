@@ -25,6 +25,7 @@
 // for shared playlists), which forgets it.
 
 import { clean } from "./clean.js";
+import { shareTags } from "./brand.js";
 
 // ---- Midnight: noobify's own look (src/theme.rs, MIDNIGHT), its tokens in one block ----
 // (Held to the app's by a test there: `web_card::tests`. One block, to be joined with
@@ -58,9 +59,8 @@ export async function styleHashOf(cssBody) {
   return `sha256-${btoa(String.fromCharCode(...new Uint8Array(digest)))}`;
 }
 
-// noobify's own picture for an unfurl with no cover, from its own site (a crawler's ask,
-// not a visitor's); on the page the logo is drawn in it (`MARK`): fetched from no one.
-const LOGO = "https://noobify.xyz/icon-512.png";
+// (An unfurl with no cover gets the site's share card, from its own site: a crawler's
+// ask, not a visitor's. On the page the logo is drawn in it, `MARK`: fetched from no one.)
 // site/public/favicon.svg's mark, drawn small: its gradient, its "n".
 const MARK = `<svg viewBox="0 0 100 100" width="22" height="22" aria-hidden="true"><defs><linearGradient id="nb-b" x1="0" y1="0" x2="1" y2="1"><stop offset=".15" stop-color="#9b7dff"/><stop offset=".85" stop-color="#78c8ff"/></linearGradient><linearGradient id="nb-l" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="nb-t"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#nb-b)"/><rect width="100" height="100" rx="27" fill="url(#nb-l)"/><g fill="none" stroke="#0e0e12" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#nb-t)"/><path d="M32 32.5V70M68 50v20"/></g></svg>`;
 const GET = "https://noobify.xyz/";
@@ -521,7 +521,7 @@ export async function cardPage(request, env, url, under, id) {
   if (!c || KINDS[c.kind] !== under) return Response.redirect(GET, 302);
   const card = c.card;
   const { title, line } = heading(c.kind, card);
-  const art = (card.album && card.album.art) || (card.artists && (card.artists.find((a) => a.art) || {}).art) || (card.songs && (card.songs.find((s) => s.art) || {}).art) || LOGO;
+  const art = (card.album && card.album.art) || (card.artists && (card.artists.find((a) => a.art) || {}).art) || (card.songs && (card.songs.find((s) => s.art) || {}).art) || "";
   const styleHash = await cardStyleHash();
   const cta = funnel(env);
   const page = new URL(`/${under}/${id}`, url).href;
@@ -537,8 +537,7 @@ export async function cardPage(request, env, url, under, id) {
 <meta property="og:url" content="${escape(page)}">
 <meta property="og:title" content="${escape(title)}">
 <meta property="og:description" content="${escape(line)}">
-<meta property="og:image" content="${escape(art)}">
-<meta name="twitter:card" content="summary">
+${shareTags(art && escape(art))}
 <meta name="twitter:title" content="${escape(title)}">
 <meta name="twitter:description" content="${escape(line)}">
 <meta name="theme-color" content="${MIDNIGHT.bg}">

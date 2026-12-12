@@ -25,29 +25,13 @@
 
 import { clean } from "./clean.js";
 import { COVER_DOMAINS, coverOf } from "./cards.js";
-import { rootVars } from "./brand.js";
+import { rootVars, shareTags } from "./brand.js";
 import { SHELL_CSS, bar, boot, foot } from "./shell.js";
 
 export const LOGO = "https://noobify.xyz/icon-512.png";
-// The site's share card (site/tools/og-card.mjs), for a page with no cover of its own to
-// show. Versioned by its path: a new card is a new name, never written over this one.
-export const OG_CARD = "https://noobify.xyz/img/v6/og-home.jpg";
-export const OG_CARD_ALT = "The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it";
-
-// The picture a link to this page unfurls with: its cover, small, as cover art is; or,
-// with none (`art` is the logo), the site's card, large.
-export const shareImage = (art) =>
-  art === LOGO
-    ? `<meta property="og:image" content="${OG_CARD}">
-<meta property="og:image:type" content="image/jpeg">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="${OG_CARD_ALT}">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="${OG_CARD}">
-<meta name="twitter:image:alt" content="${OG_CARD_ALT}">`
-    : `<meta property="og:image" content="${escape(art)}">
-<meta name="twitter:card" content="summary">`;
+// The picture a link to this page unfurls with: its cover, small; or, with none (`art`
+// is the logo), the site's card, large (brand.js).
+export const shareImage = (art) => shareTags(art === LOGO ? "" : escape(art));
 const IMG_SRC = ["https://noobify.xyz", ...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
 // What noobify is and how to install it (the download page's README).
 export const GET = "https://noobify.xyz/";
