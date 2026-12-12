@@ -39,7 +39,7 @@ const check = (ok, what) => {
 // A shared playlist, for its page.
 const made = await (await fetch(`${ORIGIN}/api/lists`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "Friday night", ttl: 86400, tracks: [{ u: "youtube:dQw4w9WgXcQ", t: "Never Gonna Give You Up", a: "Rick Astley" }, { u: "youtube:9bZkp7q19f0", t: "Gangnam Style", a: "PSY" }, { u: "youtube:kJQP7kiw5Fk", t: "Despacito", a: "Luis Fonsi" }] }) })).json();
 
-const SITE = ["/", "/privacy", "/nope"];
+const SITE = ["/", "/privacy", "/nope", "/ios/", "/ios/support", "/ios/privacy"];
 // (A party's page as it is live, between songs, and with its room not answering: serve.mjs's rooms.)
 const PARTY = { live: "/p/LiveParty0123456789ab", idle: "/p/IdleParty0123456789ab", private: "/p/PrivParty0123456789ab" };
 const RELAY = ["/releases", "/discord/connect", PARTY.live, PARTY.idle, PARTY.private, `/l/${made.id}`, "/song?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna%20Give%20You%20Up&a=Rick%20Astley"];

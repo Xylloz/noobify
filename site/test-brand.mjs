@@ -64,7 +64,7 @@ const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"
     const want = Object.fromEntries(tokens(t));
     check(m && m[1] === want.bg && m[2] === want.accent && m[3] === want["accent-2"], `${t.name}'s swatch is its ground and two accents`);
   }
-  for (const page of ["index.html", "privacy.html", "404.html"]) {
+  for (const page of ["index.html", "privacy.html", "404.html", "ios/index.html", "ios/support.html", "ios/privacy.html"]) {
     const html = read(`site/public/${page}`);
     const order = [...html.matchAll(/data-wear="(\w+)"/g)].map((m) => m[1]);
     const menus = (html.match(/class="theme-list"/g) || []).length + (html.match(/class="swatches"/g) || []).length;
@@ -156,6 +156,33 @@ const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"
   check(/Link Phone/.test(privacy) && /30 days after the last change/.test(privacy) && /opens your stats card/.test(privacy) && /NetEase/.test(privacy), "the privacy page names the phone sync, stats shown in a party, and NetEase's lyrics");
 }
 
+// ---- The iPhone pages speak of the iPhone app alone. ----------------------------------------
+// Everything under site/public/ios/, its header, footer, share card, structured data and
+// links included: no word of the desktop app's online sources or its downloads, and no
+// link to its source. And nothing said that the app's code doesn't back yet: no store, no
+// beta to join, no Lock Screen or AirPods controls, no list of formats, no "nothing
+// collected" (see the claims in the pages' commit).
+{
+  const FOREIGN = /yt-dlp|youtube|soundcloud|spotify|download|\bstream(s|ing|ed)?\b|export folder|github\.com\/Xylloz\/noobify/i;
+  const UNBACKED = /\bApp Store\b|TestFlight|available now|out now|join the beta|lock ?screen|airpods|\b(mp3|flac|alac|aac|wav|ogg|opus|m4a)\b|no data (is )?collected|collects? no data|no analytics|no tracking/i;
+  const dir = new URL("site/public/ios/", root);
+  const pages = existsSync(dir) ? readdirSync(dir, { recursive: true }).map((f) => `site/public/ios/${String(f).replace(/\\/g, "/")}`).filter((f) => !f.endsWith("/")) : [];
+  check(["index.html", "support.html", "privacy.html"].every((f) => pages.includes(`site/public/ios/${f}`)), `the three iPhone pages are there (${pages.length} files under site/public/ios/)`);
+  const said = (f) => (/\.(html|txt|xml|css|js|json|svg)$/.test(f) ? read(f) : "");
+  const foreign = pages.filter((f) => FOREIGN.test(said(f))).map((f) => `${f}: ${said(f).match(FOREIGN)[0]}`);
+  check(pages.length > 0 && foreign.length === 0, `no page under site/public/ios/ names yt-dlp, YouTube, SoundCloud, Spotify, downloads, streaming, Export folder or the desktop source${foreign.length ? ": " + foreign.join(", ") : ""}`);
+  const unbacked = pages.filter((f) => UNBACKED.test(said(f))).map((f) => `${f}: ${said(f).match(UNBACKED)[0]}`);
+  check(unbacked.length === 0, `the iPhone pages claim no store, beta, Lock Screen or AirPods controls, formats or "nothing collected"${unbacked.length ? ": " + unbacked.join(", ") : ""}`);
+  const html = pages.filter((f) => f.endsWith(".html")).map(read);
+  check(html.length === 3 && html.every((h) => h.includes('<p class="state state-dev">In development</p>')), "each iPhone page says In development");
+  // The one contact: support@noobify.xyz, a mailto link on the help and privacy pages, and no other address.
+  const MAIL = '<a class="link" href="mailto:support@noobify.xyz">support@noobify.xyz</a>';
+  const [support, privacyIos] = ["site/public/ios/support.html", "site/public/ios/privacy.html"].map((f) => (pages.includes(f) ? read(f) : ""));
+  const addresses = [...new Set(html.flatMap((h) => [...h.matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}/g)].map((m) => m[0])))];
+  check(support.includes(MAIL) && privacyIos.includes(MAIL) && addresses.join() === "support@noobify.xyz", `the help and privacy pages give support@noobify.xyz as a mailto link, and no other address (${addresses.join(", ") || "none"})`);
+  check(!html.some((h) => /respon(d|se)|reply within|get back to you|\bhours?\b|business days?/i.test(h)), "nothing is promised about answering");
+}
+
 // ---- Nothing private in what's public. ----------------------------------------------------
 {
   const files = [
@@ -172,7 +199,7 @@ const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"
     /[A-Z]:\\Users\\(?!\[user\]|Alice|<)/,
     /\bClaude(?![-A-Za-z])/,
     /ctx_[0-9a-f]{6}|task_[0-9a-f]{6}/,
-    /[A-Za-z0-9._%+-]+@(?!example\.com)[A-Za-z0-9.-]+\.[a-z]{2,}/,
+    /[A-Za-z0-9._%+-]+@(?!example\.com)(?!noobify\.xyz\b)[A-Za-z0-9.-]+\.[a-z]{2,}|(?<!support)@noobify\.xyz\b/,
     /\b(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+(\.\d+)?\b/,
   ];
   const hits = files.flatMap((f) => {

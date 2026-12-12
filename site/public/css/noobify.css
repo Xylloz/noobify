@@ -136,7 +136,7 @@ b, strong { font-weight: 600; }
   font: 400 0.9rem var(--font); color: var(--dim);
 }
 .bar-nav a:hover { color: var(--text); background: var(--hover); }
-.bar .dl { margin-left: 8px; }
+.bar .dl, .bar .bar-link { margin-left: 8px; }
 /* The sections, for a phone's bar (see /css/mobile.css); a wide one has .bar-nav. */
 .jump { display: none; }
 .bar-in > .theme-menu { margin-left: auto; }

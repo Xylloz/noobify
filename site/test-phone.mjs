@@ -32,7 +32,7 @@ async function part(what, fn) {
 
 // A shared playlist, for its page; a party's page as it is live (serve.mjs's rooms).
 const made = await (await fetch(`${ORIGIN}/api/lists`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ title: "Friday night", ttl: 86400, tracks: [{ u: "youtube:dQw4w9WgXcQ", t: "Never Gonna Give You Up", a: "Rick Astley" }, { u: "youtube:9bZkp7q19f0", t: "Gangnam Style", a: "PSY" }] }) })).json();
-const PAGES = ["/", "/privacy", "/nope", "/releases", `/l/${made.id}`, "/p/LiveParty0123456789ab", "/song?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna%20Give%20You%20Up&a=Rick%20Astley"];
+const PAGES = ["/", "/privacy", "/nope", "/ios/", "/ios/support", "/ios/privacy", "/releases", `/l/${made.id}`, "/p/LiveParty0123456789ab", "/song?u=youtube:dQw4w9WgXcQ&t=Never%20Gonna%20Give%20You%20Up&a=Rick%20Astley"];
 const WIDTHS = [320, 390, 480, 600, 720, 767, 768];
 const ROWS = ".hero .strip, .stack-pics, .cards, .trio, .checks, .swatches, .readout, .cmds code";
 

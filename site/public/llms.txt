@@ -17,6 +17,7 @@
 - [macOS and Linux files](https://github.com/Xylloz/noobify-releases/releases/latest): the newest release on GitHub, every file with its SHA-256
 - [Releases](https://noobify.xyz/releases): every version, what changed in it, and its installer's SHA-256
 - [Privacy](https://noobify.xyz/privacy): everything noobify talks to, and what the listening-party relay keeps
+- [noobify for iPhone](https://noobify.xyz/ios/): the iPhone app in development, with its [support](https://noobify.xyz/ios/support) and [privacy](https://noobify.xyz/ios/privacy) pages
 - [Source code](https://github.com/Xylloz/noobify): the GPL-3.0 source on GitHub
 
 ## Memory and speed

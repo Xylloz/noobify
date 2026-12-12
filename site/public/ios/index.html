@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>noobify for iPhone</title>
+<meta name="description" content="noobify for iPhone, in development: an offline player for the music files on your phone and in iCloud Drive, with synced lyrics, the Aurora visualizer and an optional end-to-end encrypted sync.">
+<link rel="canonical" href="https://noobify.xyz/ios/">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="noobify">
+<meta property="og:url" content="https://noobify.xyz/ios/">
+<meta property="og:title" content="noobify for iPhone">
+<meta property="og:description" content="noobify for iPhone, in development: an offline player for the music files on your phone and in iCloud Drive, with synced lyrics, the Aurora visualizer and an optional end-to-end encrypted sync.">
+<meta property="og:image" content="https://noobify.xyz/img/v6/og-ios.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The noobify logo over “For iPhone. In development.”, with the Stage visualizer glowing under it, in the Midnight theme">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="noobify for iPhone">
+<meta name="twitter:description" content="noobify for iPhone, in development: an offline player for the music files on your phone and in iCloud Drive, with synced lyrics, the Aurora visualizer and an optional end-to-end encrypted sync.">
+<meta name="twitter:image" content="https://noobify.xyz/img/v6/og-ios.jpg">
+<meta name="twitter:image:alt" content="The noobify logo over “For iPhone. In development.”, with the Stage visualizer glowing under it, in the Midnight theme">
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik-semibold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/noobify.css">
+<link rel="stylesheet" href="/css/mobile.css" media="(max-width: 767px)">
+<script src="/js/theme.js"></script>
+<script src="/js/noobify.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "WebPage",
+  "name": "noobify for iPhone",
+  "url": "https://noobify.xyz/ios/",
+  "description": "noobify for iPhone, in development: an offline player for the music files on your phone and in iCloud Drive, with synced lyrics, the Aurora visualizer and an optional end-to-end encrypted sync.",
+  "isPartOf": {
+    "@type": "WebSite",
+    "name": "noobify",
+    "url": "https://noobify.xyz/"
+  }
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar page-bar" id="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="28" height="28" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+    <details class="theme-menu">
+      <summary><span class="sw sw-now" aria-hidden="true"></span><span class="sr">Theme: </span><span data-theme-name>Midnight</span></summary>
+      <div class="theme-list" role="group" aria-label="Paint this page in a theme">
+          <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
+          <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span>Ember</span></button>
+          <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span>Sakura</span></button>
+          <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span>Moss</span></button>
+          <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span>Nord</span></button>
+          <button type="button" data-wear="skyline" aria-pressed="false" data-about="Skyline: City at night, lamplight."><span class="sw sw-skyline" aria-hidden="true"></span><span>Skyline</span></button>
+      </div>
+    </details>
+    <a class="btn btn-sm btn-quiet bar-link" href="/ios/support">Support</a>
+  </div>
+</header>
+
+<main id="main" class="page">
+  <div class="wrap narrow prose">
+    <p class="eyebrow">iPhone app</p>
+    <h1>noobify for iPhone</h1>
+    <p class="state state-dev">In development</p>
+    <p class="lede">An offline player for the music files you keep on your iPhone and in iCloud Drive. It is being built now. There is no public build or beta yet, and no date to promise.</p>
+
+    <h2>Your own files, offline</h2>
+    <p>noobify plays the audio files on your iPhone with no connection needed. Songs you keep in iCloud Drive, in the Files app, play too, and any of them can be pinned for offline so it stays on the phone. Settings shows how many songs are on the phone, in iCloud Drive and pinned.</p>
+
+    <h2>Synced lyrics</h2>
+    <p>When a song has timed lyrics, the line being sung lights up, word by word.</p>
+
+    <h2>The Aurora visualizer and your themes</h2>
+    <p>The Aurora visualizer from noobify on the computer glows behind the player. Midnight, Dusk, Sakura, Moss, Nord and Skyline are the same themes as on the computer, picked in Settings.</p>
+
+    <h2>Sync, only if you want it</h2>
+    <p>If you use noobify on your computer, your phone can pair with it by scanning a QR code: no account, no sign-up. Your playlists and liked songs then come over, sealed end to end with a key only your computer and phone share. Our relay keeps only that sealed copy, which it can't read, and forgets it 30 days after the last change. <a class="link" href="/ios/privacy">What the sync holds</a>.</p>
+
+    <h2>More</h2>
+    <ul>
+      <li><a class="link" href="/ios/support">Support</a>: your files, iCloud Drive, sync, and how to reach us.</li>
+      <li><a class="link" href="/ios/privacy">Privacy</a>: what the iPhone app keeps and sends.</li>
+    </ul>
+  </div>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand">
+      <a class="brand" href="/"><svg class="logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+      <p>noobify for iPhone is in development. It plays the music files you keep on your phone.</p>
+    </div>
+    <nav class="foot-nav" aria-label="More">
+      <div>
+        <p class="tag">iPhone</p>
+        <ul>
+          <li><a href="/ios/" aria-current="page">The iPhone app</a></li>
+          <li><a href="/ios/support">Support</a></li>
+          <li><a href="/ios/privacy">Privacy</a></li>
+        </ul>
+      </div>
+      <div>
+        <p class="tag">noobify</p>
+        <ul>
+          <li><a href="/">noobify.xyz</a></li>
+        </ul>
+      </div>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

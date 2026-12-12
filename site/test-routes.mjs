@@ -172,6 +172,34 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
   check(by === "site" && !runs(path), `${path} is the site's`);
 }
 
+// The iPhone app's pages: files of the site's (public/ios/: /ios/ its index, /ios/support
+// and /ios/privacy beside it), never the relay's, each naming its own address, linked to
+// one another, listed in the sitemap, and unfurling with the iPhone card (og-ios.jpg).
+{
+  const IOS = { "/ios/": "./public/ios/index.html", "/ios/support": "./public/ios/support.html", "/ios/privacy": "./public/ios/privacy.html" };
+  for (const path of ["/ios", ...Object.keys(IOS), "/ios/support.html", "/ios/privacy.html"]) {
+    const { by } = await ask(path);
+    check(by === "site" && !runs(path), `${path} is the site's`);
+  }
+  const sitemap = readFileSync(here("./public/sitemap.xml"), "utf8");
+  for (const [path, file] of Object.entries(IOS)) {
+    let html = "";
+    try {
+      html = readFileSync(here(file), "utf8");
+    } catch {
+      /* missing: said below */
+    }
+    const url = `https://noobify.xyz${path}`;
+    const links = new Set([...html.matchAll(/href="([^"#]+)/g)].map((m) => m[1]));
+    check(html.includes(`<link rel="canonical" href="${url}">`) && html.includes(`<meta property="og:url" content="${url}">`), `${path}: ${file.slice(9)} is there and names ${url} as its address`);
+    check(Object.keys(IOS).every((p) => links.has(p)), `${path}: links the other iPhone pages`);
+    check(sitemap.includes(`<loc>${url}</loc>`), `${path}: in the sitemap`);
+    const ld = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
+    check(ld.length === 1 && ld[0]["@type"] === "WebPage" && ld[0].url === url, `${path}: its structured data is a WebPage at its own address`);
+  }
+  check(readFileSync(here("./public/index.html"), "utf8").includes('href="/ios/"'), "the home page's iPhone tile links /ios/");
+}
+
 // What search engines and AI search read: robots.txt, the sitemap and llms.txt are the
 // site's own files, said in UTF-8 with the type _headers gives them (Cloudflare serves a
 // file with the headers _headers names over its own; the file being there in public/ and
@@ -369,6 +397,18 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
     check(!!file && size && size.w === 1200 && size.h === 630 && file.length < 250_000, `${route}: that picture is a 1200x630 JPEG under 250 KB (${file ? `${size ? `${size.w}x${size.h}` : "not a JPEG"}, ${file.length} B` : "missing"})`);
   }
   check(seen.size === 1, `every route names the same share picture (${[...seen].join(", ")})`);
+  // The iPhone pages unfurl with their own card, not the home page's music video.
+  for (const f of ["ios/index.html", "ios/support.html", "ios/privacy.html"]) {
+    const m = metas(read(`./public/${f}`).toString());
+    let file = null;
+    try {
+      file = read("./public/img/v6/og-ios.jpg");
+    } catch {
+      /* missing: said below */
+    }
+    const size = file && jpegSize(file);
+    check(m.og === "https://noobify.xyz/img/v6/og-ios.jpg" && m.tw === m.og && m.card === "summary_large_image" && m.w === "1200" && m.h === "630" && !!size && size.w === 1200 && size.h === 630 && file.length < 250_000, `${f}: unfurls with /img/v6/og-ios.jpg, a 1200x630 JPEG under 250 KB (${file ? `${file.length} B` : "missing"})`);
+  }
   // The old address, already in chats' unfurls, still answers.
   check(read("./public/img/og.jpg").length > 0, "the old share picture's address (/img/og.jpg) still answers, for links shared before");
 }
