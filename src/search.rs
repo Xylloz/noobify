@@ -567,10 +567,10 @@ fn plain_title(s: &str) -> String {
 }
 
 /// Whether the search is a song's title rather than the artist `m`, who shares it. Only
-/// when the record service itself says so, both ways: the first record titled exactly
-/// as the search (the whole title) is by the artist that same service answered first
-/// among the artists for these words, above `m`; and not one of the records is `m`'s
-/// own. Asked for "paint the town red", "blinding lights", "bad guy" or "creep", Deezer
+/// when the record services themselves say so, both ways: the first record titled
+/// exactly as the search (the whole title) is by the artist Spotify or the catalogue
+/// answered first among the artists for these words; and not one of the records is
+/// `m`'s own. Asked for "paint the town red", "blinding lights", "bad guy" or "creep", Deezer
 /// answers the song's artist first and the namesake lower; asked for "tim mcgraw" or
 /// "bad company", the artist themselves first. No following is compared (two services
 /// count it differently). Anything not said, or said by two services, leaves `m`
@@ -581,11 +581,20 @@ fn a_song_is_meant(q: &str, m: &Meant, records: &[Track], answers: [&[Card]; 2])
     if !m.exact {
         return false;
     }
-    // The answer `m` is from. (Were `m` its first, the song would be theirs: see below.)
-    let Some(answer) = answers.into_iter().find(|a| a.iter().any(|c| c.id == m.card.id && c.name == m.card.name)) else { return false };
+    // `m` must be one a record service answered with.
+    if !answers.iter().any(|a| a.iter().any(|c| c.id == m.card.id && c.name == m.card.name)) {
+        return false;
+    }
+    // (A search of symbols only, "$$$", is a name but no title.)
     let want = plain_title(q);
+    if want.is_empty() {
+        return false;
+    }
     let Some(song) = records.iter().find(|t| plain_title(&t.name) == want) else { return false };
-    let by_top = credits_of(song).first().is_some_and(|&(id, name)| credited_as(&answer[0], id, name));
+    // By the artist either service answered first: Spotify's own order may put the
+    // namesake first where the catalogue puts the song's artist (names compare across
+    // the two, see `credited_as`). Were `m` that first, the song would be theirs.
+    let by_top = credits_of(song).first().is_some_and(|&(id, name)| answers.iter().filter_map(|a| a.first()).any(|top| credited_as(top, id, name)));
     let theirs = |t: &Track| credits_of(t).into_iter().any(|(id, name)| credited_as(&m.card, id, name));
     by_top && !records.iter().any(theirs)
 }
@@ -2263,5 +2272,63 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert_eq!(picked("paint the town red", src).0, "song:Paint The Town Red by Doja Cat");
+    }
+
+    #[test]
+    fn a_search_of_symbols_names_no_song_titled_in_symbols() {
+        // "$$$" reads as "sss" for a name, but a title has nothing to compare it by.
+        let src = Canned {
+            catalogue: vec![rec("deezer:1", "Someone", "deezer:a", "???")],
+            catalogue_artists: vec![named_artist("deezer:a", "Someone"), named_artist("deezer:b", "$$$")],
+            ..Default::default()
+        };
+        assert_eq!(picked("$$$", src).0, "artist:$$$");
+    }
+
+    /// Signed in to Spotify: its answer for "paint the town red" with the namesake first
+    /// (Spotify's order here is a stand-in, as are its ids), its first song Doja Cat's;
+    /// the catalogue's artists as Deezer answered them, or none (`deezer`).
+    fn signed_in_paint(deezer: Vec<Card>) -> Canned {
+        Canned {
+            spotify: Some(vec![rec("spotify:track:1", "Doja Cat", "sp-doja", "Paint The Town Red"), rec("spotify:track:2", "Doja Cat", "sp-doja", "Agora Hills")]),
+            spotify_artists: vec![named_artist("sp-pttr", "Paint The Town Red"), named_artist("sp-doja", "Doja Cat")],
+            catalogue_artists: deezer,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn signed_in_the_song_wins_when_either_service_answers_its_artist_first() {
+        let deezer = vec![named_artist("deezer:5578942", "Doja Cat"), named_artist("deezer:1326410", "Paint The Town Red")];
+        assert_eq!(picked("paint the town red", signed_in_paint(deezer)).0, "song:Paint The Town Red by Doja Cat");
+        // No artists from the catalogue: nothing says Doja Cat comes first, the artist stays.
+        assert_eq!(picked("paint the town red", signed_in_paint(Vec::new())).0, "artist:Paint The Town Red");
+    }
+
+    #[test]
+    fn signed_in_an_artist_with_songs_of_their_own_stays_whoever_is_answered_first() {
+        // (Spotify's ids and orders are stand-ins; the catalogue's are as Deezer answered.)
+        let signed_in = |q: &str, spotify_artists: Vec<Card>, songs: Vec<Track>, deezer: Vec<Card>| picked(q, Canned { spotify: Some(songs), spotify_artists, catalogue_artists: deezer, ..Default::default() }).0;
+        let sp = |id: &str, name: &str| named_artist(id, name);
+        // Taylor Swift's "Tim McGraw" first, his own songs after.
+        let tim = vec![rec("spotify:track:1", "Taylor Swift", "sp-ts", "Tim McGraw"), rec("spotify:track:2", "Tim McGraw", "sp-tm", "Humble And Kind")];
+        assert_eq!(signed_in("tim mcgraw", vec![sp("sp-tm", "Tim McGraw")], tim.clone(), tim_mcgraw_answered()), "artist:Tim McGraw");
+        // Even were Taylor Swift the first artist of either answer.
+        assert_eq!(signed_in("tim mcgraw", vec![sp("sp-ts", "Taylor Swift"), sp("sp-tm", "Tim McGraw")], tim.clone(), vec![named_artist("deezer:ts", "Taylor Swift"), named_artist("deezer:333", "Tim McGraw")]), "artist:Tim McGraw");
+        // Five Finger Death Punch's "Bad Company" first, the band's own after.
+        let company = vec![rec("spotify:track:1", "Five Finger Death Punch", "sp-ffdp", "Bad Company"), rec("spotify:track:2", "Bad Company", "sp-bc", "Feel Like Makin' Love")];
+        let deezer = vec![named_artist("deezer:3613", "Bad Company"), named_artist("deezer:3381", "Journey"), named_artist("deezer:2210", "Peter Frampton")];
+        assert_eq!(signed_in("bad company", vec![sp("sp-bc", "Bad Company")], company.clone(), deezer), "artist:Bad Company");
+        assert_eq!(signed_in("bad company", vec![sp("sp-bc", "Bad Company")], company, vec![named_artist("deezer:158710", "Five Finger Death Punch")]), "artist:Bad Company");
+        // Drake, and Weezer with their self-titled song.
+        let drake = vec![rec("spotify:track:1", "Small Rapper", "sp-sr", "Drake"), rec("spotify:track:2", "Drake", "sp-d", "God's Plan")];
+        assert_eq!(signed_in("drake", vec![sp("sp-d", "Drake")], drake, vec![named_artist("deezer:sr", "Small Rapper"), named_artist("deezer:d", "Drake")]), "artist:Drake");
+        let weezer = vec![rec("spotify:track:1", "Weezer", "sp-wz", "Weezer"), rec("spotify:track:2", "Someone Else", "sp-se", "Weezer")];
+        assert_eq!(signed_in("weezer", vec![sp("sp-wz", "Weezer")], weezer, vec![named_artist("deezer:se", "Someone Else"), named_artist("deezer:wz", "Weezer")]), "artist:Weezer");
+        // A famous artist only Spotify knows, the catalogue answering another first (or
+        // only another), whose song of that name leads Spotify's songs.
+        let famous = vec![rec("spotify:track:1", "Other", "sp-o", "Famous"), rec("spotify:track:2", "Famous", "sp-f", "Big Hit")];
+        assert_eq!(signed_in("famous", vec![sp("sp-f", "Famous")], famous.clone(), vec![named_artist("deezer:o", "Other"), named_artist("deezer:f", "Famous")]), "artist:Famous");
+        assert_eq!(signed_in("famous", vec![sp("sp-f", "Famous")], famous, vec![named_artist("deezer:o", "Other")]), "artist:Famous");
     }
 }
