@@ -1172,6 +1172,46 @@ impl Palette {
         self.reads(over(self.border, on), grounds, MARK_CONTRAST)
     }
 
+    /// How a chip of Settings is drawn (see `views::control_chip`), lit (`on`, the
+    /// one picked) or not, pointed at (`hover`) and pressed (`down`), the tiles over
+    /// `grounds`. Off: the pointed-at fill, its edge standing 3:1 off what it lies on
+    /// (`control_edge`), a step toward its words pointed at and another pressed. Lit:
+    /// the accent, a step away from its words pointed at (see `step_off`), its words on it.
+    pub fn control_look(&self, grounds: &[Color32], on: bool, hover: bool, down: bool) -> ControlLook {
+        let step = if down { 2.0 } else if hover { 1.0 } else { 0.0 };
+        if on {
+            let ink = self.on_accent();
+            let fill = if step > 0.0 { self.step_off(self.accent, ink, step) } else { self.accent };
+            return ControlLook { fill, edge: fill, ink };
+        }
+        let fill = self.hover.lerp_to_gamma(Color32::from_rgb(self.text.r(), self.text.g(), self.text.b()), 0.08 * step);
+        ControlLook { fill, edge: self.control_edge(grounds), ink: self.text }
+    }
+
+    /// `fill` pointed at (`steps` 1) or pressed (2), with `ink` on it: moved away from
+    /// the ink, so its words read better than at rest, never worse, far enough to be
+    /// seen (1.1:1 off itself a step); where it can go no further that way (white on
+    /// white), toward the ink as far as keeps the words at 4.5:1.
+    pub fn step_off(&self, fill: Color32, ink: Color32, steps: f32) -> Color32 {
+        let solid = |c: Color32| Color32::from_rgb(c.r(), c.g(), c.b());
+        let (fill, ink) = (solid(fill), solid(ink));
+        let away = if luminance(ink) > luminance(fill) { Color32::BLACK } else { Color32::WHITE };
+        let want = 1.1f32.powf(steps);
+        let mut k = 0.0;
+        while k < 0.6 && contrast(fill.lerp_to_gamma(away, k), fill) < want {
+            k += 0.02;
+        }
+        let moved = fill.lerp_to_gamma(away, k);
+        if contrast(moved, fill) >= want - 0.005 {
+            return moved;
+        }
+        let mut k = 0.0;
+        while k < 0.6 && contrast(fill.lerp_to_gamma(ink, k + 0.02), ink) >= TEXT_CONTRAST && contrast(fill.lerp_to_gamma(ink, k), fill) < want {
+            k += 0.02;
+        }
+        fill.lerp_to_gamma(ink, k)
+    }
+
     /// The fill of text boxes: a step darker than the tiles either way.
     pub fn field(&self) -> Color32 {
         if self.light() { self.hover } else { self.bg.gamma_multiply(0.8) }
@@ -1261,6 +1301,20 @@ pub fn mark(colour: Color32) -> Color32 {
 pub fn quiet(k: f32) -> Color32 {
     let (p, grounds) = pal_now();
     p.quiet(k, &grounds)
+}
+
+/// How a control is drawn in one state: its fill, its edge and its words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlLook {
+    pub fill: Color32,
+    pub edge: Color32,
+    pub ink: Color32,
+}
+
+/// How a chip of Settings is drawn now (see `Palette::control_look`).
+pub fn control_look(on: bool, hover: bool, down: bool) -> ControlLook {
+    let (p, grounds) = pal_now();
+    p.control_look(&grounds, on, hover, down)
 }
 
 /// The edge of a control, now (see `Palette::control_edge`).
@@ -1875,6 +1929,12 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
         w.corner_radius = radius;
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+    // An edge as wide at rest as in every other state, only clear: egui keeps a
+    // control's size whatever its edge is by taking the edge's width from its padding,
+    // so with none at rest and one pointed at, a button that drew an edge of its own
+    // came out 2 px narrower pointed at, pressed or with the keys on it, and every
+    // chip beside it in a row of Settings jumped 2 px sideways.
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::TRANSPARENT);
     v.widgets.inactive.bg_fill = p.hover;
     v.widgets.inactive.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.accent.gamma_multiply(0.35);

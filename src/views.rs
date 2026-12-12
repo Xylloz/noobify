@@ -7903,8 +7903,23 @@ fn artist_nav(t: &Track) -> Nav {
     crate::artist_page(t)
 }
 
+/// A glyph to click (a page's shuffle, filter or refresh), as large as its glyph:
+/// lit behind pointed at, a step further pressed, ringed with the keys on it.
 fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
-    hover(ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false)), hint).clicked()
+    let p = pal();
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let resp = ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false));
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), 0.12);
+    let down = pressed(ui, &resp);
+    let room = resp.rect.expand2(vec2(4.0, 2.0));
+    if lit > 0.0 || down > 0.0 {
+        let fill = p.hover.lerp_to_gamma(Color32::from_rgb(p.text.r(), p.text.g(), p.text.b()), 0.08 * down);
+        ui.painter().set(behind, egui::Shape::rect_filled(snap(ui, room), 5.0, fill.gamma_multiply(lit.max(down))));
+    }
+    if resp.has_focus() {
+        ring_for_keys(ui, room, 5.0, false);
+    }
+    hover(resp, hint).clicked()
 }
 
 /// A cover image. YouTube thumbnails are wide, so only their middle square is shown.
@@ -9944,9 +9959,40 @@ pub(crate) const CONTROL_RADIUS: u8 = 6;
 
 /// A chip as Settings draws its own: `CONTROL_HEIGHT` tall, with a hairline edge, as
 /// its text boxes are (see `settings::field`). (The chips of the other pages keep
-/// their own, lower height: see `chip`.)
+/// their own, lower height: see `chip`.) As wide as `control_chip_w` reckons in every
+/// state, so neither it nor what is beside it moves as it is pointed at, pressed or
+/// given the keys; each of those has a look of its own (`theme::control_look`), and the
+/// keys on it ring it (`ring_for_keys`). It tells a screen reader its words and whether
+/// it is the one picked.
 pub(crate) fn control_chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
-    chip_drawn(ui, label, on, true, true)
+    let (rect, resp) = ui.allocate_exact_size(vec2(control_chip_w(ui, label), CONTROL_HEIGHT), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, label));
+    if ui.is_rect_visible(rect) {
+        let look = theme::control_look(on, resp.hovered(), resp.is_pointer_button_down_on());
+        let rect = snap(ui, rect);
+        ui.painter().rect(rect, CONTROL_RADIUS, look.fill, Stroke::new(1.0, look.edge), egui::StrokeKind::Inside);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.0), look.ink);
+        let at = rect.center() - galley.size() / 2.0;
+        let px = ui.pixels_per_point();
+        ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, look.ink);
+        if resp.has_focus() {
+            ring_for_keys(ui, rect, f32::from(CONTROL_RADIUS), on);
+        }
+    }
+    resp
+}
+
+/// The ring round a control the keys are on (Tab went to it): its edge in the accent
+/// (on one lit in the accent, in its words' colour) and a soft band of the accent
+/// outside it, as a box being typed in has, so where the keys are is never in doubt.
+/// On whole pixels.
+pub(crate) fn ring_for_keys(ui: &Ui, rect: Rect, radius: f32, lit: bool) {
+    let p = pal();
+    let rect = snap(ui, rect);
+    let ring = if lit { p.on_accent() } else { p.accent };
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(rect, radius + 2.0, Stroke::new(2.0, p.accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
 }
 
 /// How wide `control_chip` comes out for `label`: its words, its padding and its edge.
@@ -9959,11 +10005,12 @@ const CHIP_PADDING: egui::Vec2 = vec2(9.0, 4.0);
 
 /// A chip that can't be clicked for now (`enabled` false): greyed, as egui greys it.
 fn chip_enabled(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Response {
-    chip_drawn(ui, label, on, enabled, false)
+    chip_drawn(ui, label, on, enabled)
 }
 
-/// A chip; `control`: one of Settings' own (see `control_chip`).
-fn chip_drawn(ui: &mut Ui, label: &str, on: bool, enabled: bool, control: bool) -> egui::Response {
+/// A chip of the pages (see `chip`). Its edge is egui's: none at rest, the accent
+/// pointed at, pressed or with the keys on it, as wide in each (see `theme::visuals`).
+fn chip_drawn(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.on_accent() } else { p.text });
     let fill = if on { p.accent } else { p.hover };
@@ -9971,10 +10018,7 @@ fn chip_drawn(ui: &mut Ui, label: &str, on: bool, enabled: bool, control: bool) 
     // room left in the row, so a row of chips that wraps never wrapped (the last one
     // ran off the page instead, widening it for the list below).
     let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, CHIP_PADDING);
-    let mut button = egui::Button::new(text).fill(fill).corner_radius(CONTROL_RADIUS).wrap_mode(egui::TextWrapMode::Extend);
-    if control {
-        button = button.min_size(vec2(0.0, CONTROL_HEIGHT)).stroke(Stroke::new(1.0, if on { fill } else { p.border }));
-    }
+    let button = egui::Button::new(text).fill(fill).corner_radius(CONTROL_RADIUS).wrap_mode(egui::TextWrapMode::Extend);
     let resp = ui.add_enabled(enabled, button);
     ui.spacing_mut().button_padding = padding;
     resp
@@ -12053,13 +12097,20 @@ fn popup_open_for(resp: &egui::Response) -> bool {
     egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(resp))
 }
 
+/// A player-bar control: lit pointed at (or with the keys on it, or its menu open),
+/// a step further pressed, ringed with the keys on it.
 fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, color: Color32) {
     let p = pal();
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || popup_open_for(resp), 0.12);
-    if lit > 0.0 {
-        ui.painter().rect_filled(rect.shrink(1.0), 5.0, p.hover.gamma_multiply(lit));
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus() || popup_open_for(resp), 0.12);
+    let down = pressed(ui, resp);
+    if lit > 0.0 || down > 0.0 {
+        let fill = p.hover.lerp_to_gamma(Color32::from_rgb(p.text.r(), p.text.g(), p.text.b()), 0.08 * down);
+        ui.painter().rect_filled(rect.shrink(1.0), 5.0, fill.gamma_multiply(lit.max(down)));
     }
-    let size = size * (1.0 - 0.1 * pressed(ui, resp));
+    if resp.has_focus() {
+        ring_for_keys(ui, rect.shrink(1.0), 5.0, false);
+    }
+    let size = size * (1.0 - 0.1 * down);
     let color = if color == p.dim { p.dim.lerp_to_gamma(p.text, lit) } else { color };
     icon_at(ui, rect.center(), icon, size, color);
 }

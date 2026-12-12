@@ -320,15 +320,9 @@ fn text_box(text: &mut String, width: f32, height: f32) -> egui::TextEdit<'_> {
 /// soft band of it outside, so the box being typed in is never in doubt. On whole
 /// pixels, as the box is.
 fn focus_ring(ui: &Ui, resp: &egui::Response) {
-    use egui::emath::GuiRounding as _;
-    if !resp.has_focus() {
-        return;
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, resp.rect, f32::from(CONTROL_RADIUS), false);
     }
-    let accent = theme::pal().accent;
-    let rect = resp.rect.round_to_pixels(ui.pixels_per_point());
-    let r = f32::from(CONTROL_RADIUS);
-    ui.painter().rect_stroke(rect, r, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
-    ui.painter().rect_stroke(rect, r + 2.0, egui::Stroke::new(2.0, accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
 }
 
 /// A one-line text box for a saved setting, as tall as a chip (`CONTROL_HEIGHT`).
@@ -361,15 +355,23 @@ fn field_wide(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool, size
     (None, resp)
 }
 
-/// An on/off switch. True when it was clicked.
+/// An on/off switch: its track a step lighter pointed at and another pressed (as a
+/// chip's fill is, `theme::control_look`), ringed with the keys on it. It tells a
+/// screen reader whether it is on. True when it was clicked.
 pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
     let p = theme::pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), on, ""));
     let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
-    ui.painter().rect_filled(rect, 10.0, p.hover.lerp_to_gamma(p.accent, t));
+    let (hover, down) = (resp.hovered(), resp.is_pointer_button_down_on());
+    let (off, lit) = (theme::control_look(false, hover, down), theme::control_look(true, hover, down));
+    ui.painter().rect_filled(rect, 10.0, off.fill.lerp_to_gamma(lit.fill, t));
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
     ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, p.dim.lerp_to_gamma(p.on_accent(), t));
+    if resp.has_focus() {
+        crate::views::ring_for_keys(ui, rect, 10.0, on);
+    }
     resp.clicked()
 }
 
@@ -624,7 +626,6 @@ fn theme_row(ui: &mut Ui, hint: &str, now: usize) -> Option<usize> {
 /// screen reader its theme's name and whether it is the one picked. The place of the
 /// one clicked, if another.
 fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
-    let p = theme::pal();
     let names = theme::LISTED.map(|t| theme::theme(t).name);
     // (A dot, and how far the next starts after it: they overlap, as in the title bar.)
     let (dot, step, after) = (8.0, 5.0, 6.0);
@@ -641,16 +642,15 @@ fn theme_grid(ui: &mut Ui, now: usize, tip: impl Fn(usize) -> String) -> Option<
         let resp = ui.interact(cell, ui.scope_id().with(("theme chip", at)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip(at));
         let on = at == now;
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, *name));
-        let fill = if on { p.accent } else if resp.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover };
-        ui.painter().rect(cell, CONTROL_RADIUS, fill, egui::Stroke::new(1.0, if on { fill } else { p.border }), egui::StrokeKind::Inside);
+        // As every chip of Settings is drawn (`theme::control_look`).
+        let look = theme::control_look(on, resp.hovered(), resp.is_pointer_button_down_on());
+        ui.painter().rect(cell, CONTROL_RADIUS, look.fill, egui::Stroke::new(1.0, look.edge), egui::StrokeKind::Inside);
         // The keys on it: its edge and a soft band outside it, as a box typed in has
         // (`focus_ring`), in the accent, or on the chip lit in the accent, in its ink.
         if resp.has_focus() {
-            let ring = if on { p.on_accent() } else { p.accent };
-            ui.painter().rect_stroke(cell, CONTROL_RADIUS, egui::Stroke::new(1.0, ring), egui::StrokeKind::Inside);
-            ui.painter().rect_stroke(cell, f32::from(CONTROL_RADIUS) + 2.0, egui::Stroke::new(2.0, p.accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+            crate::views::ring_for_keys(ui, cell, f32::from(CONTROL_RADIUS), on);
         }
-        let ink = if on { p.on_accent() } else { p.text };
+        let ink = look.ink;
         let mut x = cell.left() + 10.0 + dot / 2.0;
         for colour in theme::theme(theme::LISTED[at]).swatch {
             ui.painter().circle(pos2(x, cell.center().y), dot / 2.0, colour, egui::Stroke::new(1.0, ink.gamma_multiply(0.45)));
@@ -4687,5 +4687,77 @@ mod tests {
             assert_eq!(ringed, 2, "{key:?}: the chip the keys are on isn't ringed (its edge, and a band outside it)");
             assert!(at != 3 && picked == Some(at), "{key:?} on {:?} picks {picked:?}", names[at]);
         }
+    }
+
+    /// The written-out theme of that name.
+    fn named(name: &str) -> theme::Palette {
+        theme::THEMES.iter().find(|t| t.name == name).and_then(|t| t.palette).unwrap()
+    }
+
+    /// No control moves, nor moves what is beside it, as it is pointed at, pressed or
+    /// given the keys: a Settings chip came out 2 px narrower in each of those (a 1 px
+    /// edge put back over egui's own, which is none at rest), so in a row laid out from
+    /// the right every chip to its left jumped 2 px sideways, at every scale.
+    #[test]
+    fn no_control_moves_on_hover_press_or_focus() {
+        use crate::ui_probe::{Probe, states};
+        type Draw = fn(&mut Ui) -> Vec<egui::Rect>;
+        fn pill(ui: &mut Ui, words: &str, on: bool) -> egui::Rect {
+            crate::views::pill_enabled(ui, words, on, true, "", "").rect
+        }
+        let families: [(&str, Draw); 11] = [
+            ("Settings chip", |ui| vec![chip_response(ui, "Normal", false).rect, chip_response(ui, "Quiet", true).rect, chip_response(ui, "Loud", false).rect]),
+            ("Settings chip, lit", |ui| vec![chip_response(ui, "Normal", true).rect, chip_response(ui, "Quiet", false).rect, chip_response(ui, "Loud", false).rect]),
+            ("small chip", |ui| vec![small_chip_response(ui, "Songs", false).rect, small_chip_response(ui, "Albums", true).rect, small_chip_response(ui, "Artists", false).rect]),
+            ("button", |ui| vec![ui.button("Open").rect, ui.button("Save").rect, ui.button("Close").rect]),
+            ("pill", |ui| vec![pill(ui, "Play", true), pill(ui, "Shuffle", false), pill(ui, "More", false)]),
+            ("pill, off", |ui| vec![pill(ui, "Shuffle", false), pill(ui, "Play", true), pill(ui, "More", false)]),
+            ("segmented", |ui| vec![ui.scope(|ui| segmented(ui, &["Off", "Normal", "Loud"], 1)).response.rect, chip_response(ui, "Beside", false).rect]),
+            ("switch", |ui| vec![ui.scope(|ui| switch(ui, false)).response.rect, chip_response(ui, "Beside", false).rect]),
+            ("theme grid", |ui| {
+                let grid = ui.scope(|ui| {
+                    ui.set_width(560.0);
+                    theme_grid(ui, 2, |_| String::new())
+                });
+                vec![grid.response.rect, ui.label("after").rect]
+            }),
+            ("combo box", |ui| {
+                let mut at = 0usize;
+                let combo = egui::ComboBox::from_id_salt("probe combo").selected_text("Speakers").show_ui(ui, |ui| ui.selectable_value(&mut at, 1, "Headphones")).response;
+                vec![combo.rect, ui.button("Test").rect]
+            }),
+            ("player bar control", |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(72.0, 32.0), Sense::hover());
+                let a = crate::views::ctl_at(ui, egui::Rect::from_min_size(rect.right_top() - vec2(32.0, 0.0), vec2(32.0, 32.0)), "probe a", "\u{f04b}", 16.0, theme::pal().dim, "");
+                let b = crate::views::ctl_at(ui, egui::Rect::from_min_size(rect.min, vec2(32.0, 32.0)), "probe b", "\u{f04e}", 16.0, theme::pal().dim, "");
+                vec![a.rect, b.rect]
+            }),
+        ];
+        let mut moved = Vec::new();
+        for px in [1.0, 1.25, 1.5, 1.75] {
+            for name in ["Dark", "Light"] {
+                let palette = named(name);
+                let _lent = theme::lend(palette);
+                for (family, draw) in families {
+                    let mut probe = Probe::new(px);
+                    theme::style(&probe.ctx, palette);
+                    probe.no_tooltips();
+                    // A row of Settings: laid out from the right edge, the first drawn rightmost.
+                    let seen = states(&mut probe, 0, |ui| {
+                        ui.allocate_ui_with_layout(vec2(600.0, 40.0), Layout::right_to_left(Align::Center), |ui| draw(ui)).inner
+                    });
+                    let rest = &seen[0];
+                    for s in &seen[1..] {
+                        for (i, (a, b)) in rest.rects.iter().zip(&s.rects).enumerate() {
+                            let d = (b.min - a.min).abs().max_elem().max((b.max - a.max).abs().max_elem());
+                            if d > 0.001 {
+                                moved.push(format!("{family} at {px}x in {name}, {:?}: control {i} ({}) moved {:+.2} px wide, {:+.2} px across ({a:?} -> {b:?})", s.state, if i == 0 { "the one in that state" } else { "beside it" }, b.width() - a.width(), b.min.x - a.min.x));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{} moved:\n{}", moved.len(), moved.join("\n"));
     }
 }

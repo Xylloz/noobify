@@ -29,6 +29,8 @@ mod sync;
 mod export;
 #[cfg(test)]
 mod stress;
+#[cfg(test)]
+mod ui_probe;
 mod bank;
 mod bank_place;
 mod jobs;
