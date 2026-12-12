@@ -22,7 +22,7 @@
 import { clean } from "./clean.js";
 import { upTo, SHARE_PAGE_CACHE_CONTROL, styleHashOf } from "./cards.js";
 import { SHELL_CSS } from "./shell.js";
-import { PLAYABLE, LOGO, GET, escape, cover, respond, stagePage, STAGE_CSS, artOf, WATCH, WEB, helper, missing } from "./page.js";
+import { PLAYABLE, LOGO, GET, shareImage, escape, cover, respond, stagePage, STAGE_CSS, artOf, WATCH, WEB, helper, missing } from "./page.js";
 
 const LIST_CSS = `.list{list-style:none;padding:0;margin:0;max-height:340px;overflow:auto;border-top:1px solid var(--border-strong)}
 .list li{display:flex;gap:12px;align-items:baseline;padding:8px 2px;border-bottom:1px solid var(--border);font-size:15px}
@@ -287,7 +287,7 @@ export async function listPage(request, env, url, id) {
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}">
 <meta property="og:description" content="${escape(`${about}. Open it in noobify, the free music player for Windows, macOS and Linux.`)}">
-<meta property="og:image" content="${escape(art)}">`,
+${shareImage(art)}`,
     css: LIST_CSS,
     art: artOf(art, !!(first && first.u.startsWith("youtube:")), ""),
     below: `<p class="now"><span class="now-k">Playlist</span><b>${escape(count)}</b>${list.mix ? '<span class="by">A Mix</span>' : ""}</p>`,

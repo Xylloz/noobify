@@ -29,6 +29,25 @@ import { rootVars } from "./brand.js";
 import { SHELL_CSS, bar, boot, foot } from "./shell.js";
 
 export const LOGO = "https://noobify.xyz/icon-512.png";
+// The site's share card (site/tools/og-card.mjs), for a page with no cover of its own to
+// show. Versioned by its path: a new card is a new name, never written over this one.
+export const OG_CARD = "https://noobify.xyz/img/v6/og-home.jpg";
+export const OG_CARD_ALT = "The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it";
+
+// The picture a link to this page unfurls with: its cover, small, as cover art is; or,
+// with none (`art` is the logo), the site's card, large.
+export const shareImage = (art) =>
+  art === LOGO
+    ? `<meta property="og:image" content="${OG_CARD}">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="${OG_CARD_ALT}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="${OG_CARD}">
+<meta name="twitter:image:alt" content="${OG_CARD_ALT}">`
+    : `<meta property="og:image" content="${escape(art)}">
+<meta name="twitter:card" content="summary">`;
 const IMG_SRC = ["https://noobify.xyz", ...COVER_DOMAINS.flatMap((d) => [`https://${d}`, `https://*.${d}`])].join(" ");
 // What noobify is and how to install it (the download page's README).
 export const GET = "https://noobify.xyz/";
@@ -243,7 +262,7 @@ async function songPage(url, shared, live) {
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
 <meta property="og:description" content="${party ? "In a listening party on noobify. Ask to join." : along ? "Listening now on noobify. Ask to listen along." : blurb}">
-<meta property="og:image" content="${escape(art)}">`,
+${shareImage(art)}`,
     art: artOf(art, uri.startsWith("youtube:"), party ? "Between songs" : ""),
     below: pills ? `<div class="pills">${pills}</div>` : "",
     side: `<p class="kicker">${kicker}</p>
@@ -324,7 +343,7 @@ export async function partyPage(url, door, live) {
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
 <meta property="og:description" content="${escape(unfurl)}">
-<meta property="og:image" content="${escape(art)}">`,
+${shareImage(art)}`,
     art: artOf(art, uri.startsWith("youtube:"), rest),
     below: `${pills ? `<div class="pills">${pills}</div>` : ""}${song ? `<p class="now"><span class="now-k">${live.playing ? "Playing now" : "Paused on"}</span><b>${escape(title)}</b>${artist ? `<span class="by">${escape(artist)}</span>` : ""}</p>` : ""}`,
     side: `<p class="kicker">${ended ? "Party over" : none ? "Listening party" : "You're invited"}</p>

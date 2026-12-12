@@ -1,0 +1,138 @@
+// The share card: the picture a link to noobify.xyz unfurls with (og:image, twitter:image),
+// 1200x630, an sRGB JPEG under 250 KB. Midnight's black ground; on the left the logo, the
+// name and one line; on the right a frame of noobify itself (by default Theater mode in
+// Midnight, from the home page's first film); along the bottom the hero's Stage wall,
+// drawn by the site's own /js/noobify.js at one fixed moment. Laid out and drawn in
+// headless Chromium with the site's own fonts and colours, then encoded by sharp, so the
+// same inputs make the same file, byte for byte.
+//   PLAYWRIGHT=/path/to/playwright-core SHARP=/path/to/sharp node site/tools/og-card.mjs
+//     [--frame demos/theater-midnight.mp4] [--at 1.5] [--focus 0.442,0.486] [--span 0.736]
+//     [--out site/public/img/v6/og-home.jpg]
+// --frame  a picture (png, jpg, webp) or a film (mp4, webm), relative to site/public/ or absolute
+// --at     for a film, the moment in seconds
+// --focus  the crop's centre, as fractions of the frame's width and height
+// --span   the crop's height, as a fraction of the frame's (its width follows, at 16:10)
+// Everything load-bearing stays inside the 1000x525 safe zone in the middle, since
+// X, Discord, iMessage and LinkedIn each crop the edges their own way. A new card is
+// written under a new name (og-home-2.jpg, ...), never over one already shared.
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { serve } from "./serve.mjs";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
+const sharp = require(process.env.SHARP || "sharp");
+
+const pub = fileURLToPath(new URL("../public/", import.meta.url));
+const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
+const FRAME = args.frame || "demos/theater-midnight.mp4";
+const AT = Number(args.at ?? 1.5);
+const [FX, FY] = (args.focus || "0.442,0.486").split(",").map(Number);
+const SPAN = Number(args.span ?? 0.736);
+const OUT = args.out ? (isAbsolute(args.out) ? args.out : join(process.cwd(), args.out)) : join(pub, "img/v6/og-home.jpg");
+const W = 1200;
+const H = 630;
+const BUDGET = 250_000;
+// The frame on the card, 16:10, and the moment of the Stage wall drawn under it.
+const FRAME_W = 620;
+const FRAME_H = 388;
+const STAGE_T = 41.3;
+if (![FX, FY, SPAN, AT].every(Number.isFinite) || FX < 0 || FX > 1 || FY < 0 || FY > 1 || SPAN <= 0 || SPAN > 1) {
+  console.error("og-card: --focus wants two fractions (0..1), --span a fraction (0..1], --at seconds");
+  process.exit(2);
+}
+
+// The frame: a still of the film (or the picture), cropped 16:10 around its focal point.
+async function frame() {
+  const src = isAbsolute(FRAME) ? FRAME : join(pub, FRAME);
+  let still = src;
+  const dir = mkdtempSync(join(tmpdir(), "og-card-"));
+  try {
+    if (/\.(mp4|webm|mov)$/i.test(src)) {
+      still = join(dir, "frame.png");
+      execFileSync("ffmpeg", ["-v", "error", "-y", "-ss", String(AT), "-i", src, "-frames:v", "1", "-fflags", "+bitexact", still], { stdio: "inherit", windowsHide: true });
+    }
+    const img = sharp(readFileSync(still));
+    const { width, height } = await img.metadata();
+    const h = Math.min(height, Math.round(height * SPAN));
+    const w = Math.min(width, Math.round((h * 16) / 10));
+    const left = Math.max(0, Math.min(width - w, Math.round(width * FX - w / 2)));
+    const top = Math.max(0, Math.min(height - h, Math.round(height * FY - h / 2)));
+    return await img.extract({ left, top, width: w, height: h }).resize(FRAME_W * 2, FRAME_H * 2, { fit: "cover", kernel: "lanczos3" }).png().toBuffer();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// The card, as a page: the site's colours (tokens.css, Midnight), fonts and Stage.
+const LOGO = `<svg class="logo" viewBox="0 0 100 100" width="96" height="96" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg)"/><rect width="100" height="100" rx="27" fill="url(#ll)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc)"/><path d="M32 32.5V70M68 50v20"/></g></svg>`;
+const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<link rel="stylesheet" href="/css/tokens.css">
+<style>
+@font-face { font-family: "Selawik"; src: url("/fonts/selawik-semibold.woff2") format("woff2"); font-weight: 600; }
+@font-face { font-family: "JetBrains Mono"; src: url("/fonts/jetbrains-mono.woff2") format("woff2"); font-weight: 100 800; }
+html, body { margin: 0; width: ${W}px; height: ${H}px; overflow: hidden; background: #000; }
+.card { position: relative; width: ${W}px; height: ${H}px; overflow: hidden; background: #000; }
+canvas.stage { position: absolute; left: 0; right: 0; bottom: 0; width: ${W}px; height: 190px; z-index: 0;
+  -webkit-mask-image: linear-gradient(0deg, #000 70%, transparent 100%); mask-image: linear-gradient(0deg, #000 70%, transparent 100%); }
+.glow { position: absolute; inset: 0; z-index: 0; background: radial-gradient(48% 60% at 74% 44%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%); }
+.side { position: absolute; left: 100px; top: 128px; width: 420px; z-index: 1; }
+.logo .from { stop-color: var(--accent); } .logo .to { stop-color: var(--accent-2); } .logo .n { stroke: var(--on-accent); }
+.name { margin: 26px 0 0; font: 600 64px/1 "Selawik", sans-serif; letter-spacing: -0.02em; color: #dddee2; }
+.name span { color: var(--accent-ink); }
+.line { margin: 22px 0 0; font: 500 26px/1.35 "JetBrains Mono", monospace; color: #80838c; }
+.frame { position: absolute; left: ${1100 - FRAME_W}px; top: 92px; width: ${FRAME_W}px; height: ${FRAME_H}px; z-index: 2;
+  border-radius: 14px; overflow: hidden; outline: 1px solid rgba(255, 255, 255, 0.1); outline-offset: -1px;
+  box-shadow: 0 30px 70px -24px rgba(0, 0, 0, 0.9), 0 0 120px -30px var(--glow); }
+.frame img { display: block; width: 100%; height: 100%; }
+</style></head><body><div class="card">
+<div class="glow"></div>
+<canvas class="stage"></canvas>
+<div class="side">${LOGO}<p class="name">noob<span>ify</span></p><p class="line">All your music.<br>One native player.</p></div>
+<div class="frame"><img src="/__og/frame.png" alt=""></div>
+</div><script src="/js/noobify.js"></script></body></html>`;
+
+const framePng = await frame();
+const server = await serve(0);
+const origin = `http://127.0.0.1:${server.address().port}`;
+const browser = await chromium.launch({ headless: true });
+let png;
+try {
+  const ctx = await browser.newContext({ viewport: { width: W, height: H }, deviceScaleFactor: 1, reducedMotion: "no-preference", colorScheme: "dark" });
+  // One moment of the Stage, always the same: the clock held still, no frame after the first.
+  await ctx.addInitScript((t) => {
+    performance.now = () => t * 1000;
+    window.requestAnimationFrame = () => 0;
+  }, STAGE_T);
+  await ctx.route("**/*", (route) => {
+    const u = new URL(route.request().url());
+    if (u.origin !== origin) return route.abort();
+    if (u.pathname === "/__og/card") return route.fulfill({ contentType: "text/html", body: PAGE });
+    if (u.pathname === "/__og/frame.png") return route.fulfill({ contentType: "image/png", body: framePng });
+    return route.continue();
+  });
+  const page = await ctx.newPage();
+  await page.goto(`${origin}/__og/card`, { waitUntil: "load" });
+  await page.evaluate(() => document.fonts.ready);
+  const ready = await page.evaluate(() => document.fonts.check('600 64px "Selawik"') && document.fonts.check('500 26px "JetBrains Mono"') && document.querySelector("canvas.stage").width > 0 && document.querySelector(".frame img").complete);
+  if (!ready) throw new Error("og-card: fonts, the Stage or the frame did not load");
+  png = await page.screenshot({ type: "png", clip: { x: 0, y: 0, width: W, height: H } });
+} finally {
+  await browser.close();
+  server.close();
+}
+
+const jpg = await sharp(png).removeAlpha().toColourspace("srgb").withIccProfile("srgb").jpeg({ quality: 82, mozjpeg: true, chromaSubsampling: "4:2:0", progressive: true }).toBuffer();
+const meta = await sharp(jpg).metadata();
+if (meta.width !== W || meta.height !== H || jpg.length >= BUDGET || meta.space !== "srgb") {
+  console.error(`og-card: ${meta.width}x${meta.height} ${meta.space}, ${jpg.length} B: wants ${W}x${H} sRGB under ${BUDGET} B`);
+  process.exit(1);
+}
+writeFileSync(OUT, jpg);
+console.log(`${OUT}: ${W}x${H}, ${jpg.length} B, sha256 ${createHash("sha256").update(jpg).digest("hex")}`);
+process.exit(0);

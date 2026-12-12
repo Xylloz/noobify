@@ -15,7 +15,7 @@
 // `?channel=stable` or `?channel=experimental` shows only that kind in the timeline, so
 // the filter works with no script; with one, the filter changes in place.
 import { clean } from "./clean.js";
-import { escape, respond } from "./page.js";
+import { LOGO, escape, respond, shareImage } from "./page.js";
 import { SHELL_CSS, bar, boot, foot } from "./shell.js";
 
 // Every version's tag in noobify's source (release.sh tags each one v<version>), and the
@@ -305,6 +305,13 @@ function page(body, status, cache) {
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Releases · noobify</title>
 <meta name="description" content="Every version of noobify, the free, open-source music player for Windows (with macOS and Linux builds): what each one brought, its installer, its portable zip and their SHA-256.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="noobify">
+<meta property="og:url" content="https://noobify.xyz/releases">
+<meta property="og:title" content="Releases · noobify">
+<meta property="og:description" content="Every version of noobify, what each one brought, and each installer's SHA-256 to check it by.">
+${shareImage(LOGO)}
+<meta name="twitter:title" content="Releases · noobify">
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
