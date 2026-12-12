@@ -5875,11 +5875,22 @@ impl App {
         }
         // (And of a music video YouTube said is gone for good, while the song that
         // would show it plays: one fetched ahead for the next song waits for it.)
-        if video::notices_waiting() {
+        // (Looked at once a second at most, or as the song or the notes change: looking
+        // reads the song's notes from disk. See `video::look_for_notices`.)
+        static LOOKED: std::sync::Mutex<Option<(String, usize, Instant)>> = std::sync::Mutex::new(None);
+        let waiting = video::notices_waiting();
+        if waiting > 0 {
             let track = self.player.as_ref().and_then(|p| p.state.locked().current().cloned());
-            let showing = track.as_ref().and_then(|t| video::known_picture(t).map(|p| p.id).or_else(|| t.uri.strip_prefix("youtube:").map(str::to_owned)));
-            for words in video::notices_for(showing.as_deref()) {
-                self.say(words, None);
+            let uri = track.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+            let now = Instant::now();
+            let mut looked = LOOKED.lock().unwrap();
+            if video::look_for_notices(looked.as_ref(), &uri, waiting, now) {
+                *looked = Some((uri, waiting, now));
+                drop(looked);
+                let showing = track.as_ref().and_then(|t| video::known_picture(t).map(|p| p.id).or_else(|| t.uri.strip_prefix("youtube:").map(str::to_owned)));
+                for words in video::notices_for(showing.as_deref()) {
+                    self.say(words, None);
+                }
             }
         }
         // What the listener's "Try now" found, said once. (Its being back is said above.)

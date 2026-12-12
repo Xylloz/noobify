@@ -2436,8 +2436,25 @@ impl Fetch {
 
 /// What there is to tell the listener of music videos gone for good (see `note_gone`),
 /// by the video: each said once, while the song that shows it plays (see
-/// `notices_for`). The last few at most wait.
-static NOTICES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// `notices_for`), with when it was noted. The last few at most wait, for an hour at
+/// most (see `still_told`): the song may never play.
+static NOTICES: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a note of a music video gone for good waits for its song to play.
+const NOTE_WAITS: Duration = Duration::from_secs(3600);
+
+/// Whether a note made `noted` still waits to be told `now` (see `NOTE_WAITS`).
+fn still_told(noted: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(noted) < NOTE_WAITS
+}
+
+/// Whether to look again which video the song playing (`uri`) would show, for the
+/// notes waiting (`waiting` of them): at once when the song or the notes changed since
+/// the last look (`last`: the song, the notes, when), else once a second at most.
+/// (Looking reads the song's notes from disk.)
+pub fn look_for_notices(last: Option<&(String, usize, Instant)>, uri: &str, waiting: usize, now: Instant) -> bool {
+    last.is_none_or(|(song, notes, at)| song != uri || *notes != waiting || now.saturating_duration_since(*at) >= Duration::from_secs(1))
+}
 
 /// Whether YouTube said the video `id` is gone for this computer (an age check,
 /// private, taken down, blocked here: see `youtube::gone_for_good`), this session.
@@ -2455,14 +2472,18 @@ fn note_gone(id: &str, error: &str) {
     }
     crate::trace(&format!("video: {id} is gone for this computer ({error}); the song plays on without it"));
     let mut notices = NOTICES.lock().unwrap();
-    notices.push((id.to_owned(), format!("{}. The song plays on without its music video", crate::youtube::reason(error))));
+    notices.push((id.to_owned(), format!("{}. The song plays on without its music video", crate::youtube::reason(error)), Instant::now()));
     let over = notices.len().saturating_sub(16);
     notices.drain(..over);
 }
 
-/// Whether anything is waiting to be told (see `notices_for`).
-pub fn notices_waiting() -> bool {
-    !NOTICES.lock().unwrap().is_empty()
+/// How many notes wait to be told (see `notices_for`); one waiting over an hour is
+/// let go of.
+pub fn notices_waiting() -> usize {
+    let mut notices = NOTICES.lock().unwrap();
+    let now = Instant::now();
+    notices.retain(|(_, _, noted)| still_told(*noted, now));
+    notices.len()
 }
 
 /// What there is to tell the listener now, the song playing being the one that would
@@ -2471,9 +2492,9 @@ pub fn notices_waiting() -> bool {
 pub fn notices_for(showing: Option<&str>) -> Vec<String> {
     let Some(showing) = showing else { return Vec::new() };
     let mut notices = NOTICES.lock().unwrap();
-    let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *notices).into_iter().partition(|(id, _)| id == showing);
+    let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *notices).into_iter().partition(|(id, ..)| id == showing);
     *notices = later;
-    now.into_iter().map(|(_, words)| words).collect()
+    now.into_iter().map(|(_, words, _)| words).collect()
 }
 
 /// yt-dlp's last error in `said` (what it printed to its error output), when it says
@@ -3313,15 +3334,33 @@ mod tests {
         // One fetched ahead, for the next song: said only once that song plays, the one
         // that would show it.
         note_gone("mvgonenext1", "ERROR: [youtube] mvgonenext1: Private video. Sign in if you've been granted access to this video");
-        assert!(notices_waiting());
+        assert_eq!(notices_waiting(), 1);
         assert!(notices_for(Some("mvplaying01")).is_empty(), "said of a song not playing");
         assert!(notices_for(None).is_empty(), "said with nothing playing");
         assert_eq!(notices_for(Some("mvgonenext1")), ["This video is private. The song plays on without its music video"]);
-        assert!(!notices_waiting());
+        assert_eq!(notices_waiting(), 0);
         // Opened again: failed at once, nothing asked of YouTube.
         crate::youtube::ASKED_HERE.with(|here| here.borrow_mut().clear());
         assert!(work(&Shared::new(0, 360.0), "mvgoneage01", &|| {}).is_none());
         assert!(crate::youtube::ASKED_HERE.with(|here| here.borrow().is_empty()), "YouTube asked for a video gone for good");
+    }
+
+    /// While a note of a music video gone for good waits for its song, which video the
+    /// song playing would show is looked at once a second at most (it reads the song's
+    /// notes from disk), or at once when the song or the notes waiting change; and a
+    /// note waiting an hour is let go of (its song may never play).
+    #[test]
+    fn a_waiting_note_is_looked_after_at_most_once_a_second_and_kept_an_hour() {
+        let at = Instant::now();
+        let last = ("spotify:track:a".to_owned(), 1, at);
+        assert!(look_for_notices(None, "spotify:track:a", 1, at), "never looked");
+        assert!(!look_for_notices(Some(&last), "spotify:track:a", 1, at));
+        assert!(!look_for_notices(Some(&last), "spotify:track:a", 1, at + Duration::from_millis(999)), "looked twice in a second");
+        assert!(look_for_notices(Some(&last), "spotify:track:a", 1, at + Duration::from_secs(1)));
+        assert!(look_for_notices(Some(&last), "spotify:track:b", 1, at + Duration::from_millis(16)), "another song not looked at");
+        assert!(look_for_notices(Some(&last), "spotify:track:a", 2, at + Duration::from_millis(16)), "a new note not looked at");
+        assert!(still_told(at, at) && still_told(at, at + Duration::from_secs(3599)));
+        assert!(!still_told(at, at + Duration::from_secs(3600)), "kept past an hour");
     }
 
     /// A picture whose yt-dlp says a lot on its error output (warnings, an ffmpeg it
