@@ -6,6 +6,23 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.6.0-beta.1
+
+Shareable Stats Cards and Party Recaps, Taste Match with Blend Queue in parties, end-to-end encrypted Phone Sync, keyboard & focus polish across all 11 themes, and sharper Search and Artist rankings.
+
+### New
+- **Shareable Stats Cards & Party Recaps**: Turn your listening stats (week, year, or all-time) or a Party Recap into an unlisted shareable web card, or save a poster in post, wide, or story format across seven skins.
+- **Taste Match & Blend Queue**: Open a friend's stats card in a listening party to see how much of your taste overlaps and queue a blended mix together.
+- **End-to-End Encrypted Phone Sync**: Pair a phone from **Settings → Phone** with a QR or pairing code so your library syncs end-to-end encrypted without ever uploading your local audio files.
+
+### Improved
+- **Keyboard Navigation, Focus & Scrolling**: Consistent focus rings across every control, keyboard support for segmented controls, smooth touchpad scrolling, saved scroll positions per page, and reduced-motion support.
+- **Control States & Contrast**: Controls stay steady on hover, press, and focus with readable contrast across all eleven themes.
+- **Theater Mode Visuals**: The audio visualizer stays live behind the entire Theater window with its own lyric wash for better readability.
+
+### Fixed
+- **Search & Artist Pages**: Famous songs now outrank lesser-known artists sharing the same name, empty artists without releases are no longer promoted as top results, and artists without listed best-known songs fall back to their newest release cleanly.
+
 ## 0.5.5
 
 Crates with real covers, Auto (DJ) and Playlist Mix, unified song menus across every page, 11 themes with a color customizer, native macOS and Linux builds, and steadier listening parties.
