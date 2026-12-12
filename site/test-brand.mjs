@@ -17,7 +17,7 @@ const check = (ok, what) => {
   if (!ok) failed++;
 };
 const root = new URL("../", import.meta.url);
-const read = (f) => readFileSync(new URL(f, root), "utf8");
+const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n");
 
 // ---- The app's colours (src/theme.rs). ---------------------------------------------------
 {

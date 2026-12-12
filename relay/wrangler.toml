@@ -81,12 +81,10 @@ simple = { limit = 10, period = 60 }
 
 # Phones' synced libraries (src/sync.js): end-to-end encrypted blobs the relay can't
 # read, each kept 30 days past its last write (a sliding expirationTtl). A namespace of
-# its own, never PLAYLISTS. The id below is a placeholder: make the namespace once with
-#   npx wrangler@4 kv namespace create SYNC
-# and put the id it gives here before deploying.
+# its own, never PLAYLISTS.
 [[kv_namespaces]]
 binding = "SYNC"
-id = "00000000000000000000000000000000"
+id = "de615f394c534f8b8fbcb2a6e686d76b"
 
 # How often one address may read, write or delete a synced library (/api/sync/<id>):
 # counted by Cloudflare and forgotten by it, as SHARES is.

@@ -18,30 +18,38 @@ const scriptPath = fileURLToPath(new URL("./preflight-deploy.mjs", import.meta.u
 const tomlPath = fileURLToPath(new URL("./wrangler.toml", import.meta.url));
 const rawToml = readFileSync(tomlPath, "utf8").replace(/\r\n/g, "\n");
 
-// 1. Placeholder is still present in relay/wrangler.toml.
-check(rawToml.includes('binding = "SYNC"') && rawToml.includes('id = "00000000000000000000000000000000"'), "D1: wrangler.toml keeps all-zero SYNC placeholder");
+// 1. relay/wrangler.toml has a real non-zero SYNC KV namespace id (distinct from PLAYLISTS).
+check(
+  rawToml.includes('binding = "SYNC"') && !rawToml.includes('id = "00000000000000000000000000000000"'),
+  "D1: wrangler.toml has provisioned non-zero SYNC KV id"
+);
 
-// 2. checkWranglerToml refuses the current wrangler.toml.
+// 2. checkWranglerToml accepts the current wrangler.toml.
 const res = checkWranglerToml(rawToml);
-check(!res.ok && res.errors.some((e) => e.includes("SYNC")), "D1: checkWranglerToml refuses all-zero SYNC id");
+check(res.ok && res.errors.length === 0, "D1: checkWranglerToml accepts provisioned wrangler.toml");
 
-// 3. CLI exits non-zero on relay/wrangler.toml.
-let cliFailed = false;
-try {
-  execFileSync(process.execPath, [scriptPath], { stdio: "pipe" });
-} catch (err) {
-  cliFailed = err.status === 1 && String(err.stderr || "").includes("SYNC");
-}
-check(cliFailed, "D1: CLI exits 1 on relay/wrangler.toml with all-zero SYNC id");
+// 3. CLI exits 0 on relay/wrangler.toml.
+const liveOut = execFileSync(process.execPath, [scriptPath], { encoding: "utf8" });
+check(liveOut.includes("PREFLIGHT OK"), "D1: CLI exits 0 on provisioned relay/wrangler.toml");
 
-// 4. CLI exits 0 when SYNC id is a real non-zero id (and normalizes CRLF).
+// 4. checkWranglerToml and CLI refuse an all-zero SYNC placeholder (with CRLF normalized).
 const dir = mkdtempSync(join(tmpdir(), "noobify-preflight-"));
 try {
-  const fixedPath = join(dir, "wrangler.toml");
-  const fixedToml = rawToml.replace('id = "00000000000000000000000000000000"', 'id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"').replace(/\n/g, "\r\n");
-  writeFileSync(fixedPath, fixedToml, "utf8");
-  const out = execFileSync(process.execPath, [scriptPath, fixedPath], { encoding: "utf8" });
-  check(out.includes("PREFLIGHT OK"), "D1: CLI exits 0 when SYNC id is non-zero (CRLF normalized)");
+  const brokenPath = join(dir, "wrangler.toml");
+  const brokenToml = rawToml.replace(
+    /binding = "SYNC"\nid = "[0-9a-f]+"/,
+    'binding = "SYNC"\nid = "00000000000000000000000000000000"'
+  ).replace(/\n/g, "\r\n");
+  const brokenRes = checkWranglerToml(brokenToml);
+  check(!brokenRes.ok && brokenRes.errors.some((e) => e.includes("SYNC")), "D1: checkWranglerToml refuses all-zero SYNC id");
+  writeFileSync(brokenPath, brokenToml, "utf8");
+  let cliFailed = false;
+  try {
+    execFileSync(process.execPath, [scriptPath, brokenPath], { stdio: "pipe" });
+  } catch (err) {
+    cliFailed = err.status === 1 && String(err.stderr || "").includes("SYNC");
+  }
+  check(cliFailed, "D1: CLI exits 1 on all-zero SYNC id (CRLF normalized)");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
