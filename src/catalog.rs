@@ -296,9 +296,24 @@ pub fn one_artist(a: &[String], b: &[String]) -> bool {
     whole(a, b) || whole(b, a)
 }
 
-/// An artist's best known songs.
+/// An artist's best known songs (none when the catalogue could not be asked).
 pub fn top(artist: &str, count: usize) -> Vec<Track> {
-    list(&get(&format!("artist/{}/top?limit={count}", number(artist)))).filter_map(|v| track(v, None)).collect()
+    try_top(artist, count).unwrap_or_default()
+}
+
+/// An artist's best known songs, or None when the catalogue did not answer with a list
+/// of them (no answer, offline with none kept, an error such as "too many questions"):
+/// a list that is empty is the catalogue's answer, and an artist may have no songs
+/// best known (see `top_or_newest`).
+pub fn try_top(artist: &str, count: usize) -> Option<Vec<Track>> {
+    top_of(&get(&format!("artist/{}/top?limit={count}", number(artist))))
+}
+
+/// The best known songs an answer lists, when it lists any: its data a list. (A song of
+/// it that can't be read, with no id, title or artist, is left out as `top` always
+/// has; a list of only those is an answer with none to list.)
+fn top_of(v: &Value) -> Option<Vec<Track>> {
+    Some(v["data"].as_array()?.iter().filter_map(|v| track(v, None)).collect())
 }
 
 /// The artists whose listeners are this artist's listeners, nearest first.
@@ -372,18 +387,31 @@ const NEWEST_TRIED: usize = 3;
 /// How many songs of the newest release an artist's songs are then, at most.
 const NEWEST_SONGS: usize = 10;
 
-/// An artist's songs: `top`, their best known, as it is; when it is empty, the songs
-/// of their newest release that has any to play (`true` with them: they are not their
-/// best known). Their releases (`kinds`: albums, singles and EPs, compilations, as
-/// `discography` files them) are looked inside in that order, each kind newest first
-/// (one without a date after those with one, those of one date as filed), by `album`
-/// (one release's songs, in its order), at most `NEWEST_TRIED` of them, none once
-/// `alive` says the songs are no longer wanted. At most `NEWEST_SONGS`, each once (see
-/// `youtube::same_song`).
-pub fn top_or_newest(top: Vec<Track>, kinds: &[&[Card]; 3], alive: &dyn Fn() -> bool, album: &mut dyn FnMut(&str) -> Vec<Track>) -> (Vec<Track>, bool) {
-    if !top.is_empty() {
-        return (top, false);
+/// An artist's songs: `top`, their best known as the catalogue answered (None: it
+/// didn't), asked `again` once when it didn't; then `false` with them. When the
+/// catalogue answered that there are none, the songs of their newest release that has
+/// any to play (see `newest`), `true` with them: they are not their best known. Their
+/// releases (`kinds`) are asked for only then. Without an answer at all, none, as ever:
+/// no release is asked for, and nothing is said to be their newest release's.
+pub fn top_or_newest(top: Option<Vec<Track>>, again: &mut dyn FnMut() -> Option<Vec<Track>>, kinds: &mut dyn FnMut() -> [Vec<Card>; 3], alive: &dyn Fn() -> bool, album: &mut dyn FnMut(&str) -> Vec<Track>) -> (Vec<Track>, bool) {
+    match top.or_else(again) {
+        Some(top) if !top.is_empty() => (top, false),
+        Some(_) => {
+            let songs = newest(&kinds(), alive, album);
+            let found = !songs.is_empty();
+            (songs, found)
+        }
+        None => (Vec::new(), false),
     }
+}
+
+/// The songs of an artist's newest release that has any to play. Their releases
+/// (`kinds`: albums, singles and EPs, compilations, as `discography` files them) are
+/// looked inside in that order, each kind newest first (one without a date after
+/// those with one, those of one date as filed), by `album` (one release's songs, in
+/// its order), at most `NEWEST_TRIED` of them, none once `alive` says the songs are no
+/// longer wanted. At most `NEWEST_SONGS`, each once (see `youtube::same_song`).
+fn newest(kinds: &[Vec<Card>; 3], alive: &dyn Fn() -> bool, album: &mut dyn FnMut(&str) -> Vec<Track>) -> Vec<Track> {
     let mut order: Vec<&Card> = Vec::new();
     for kind in kinds {
         let mut cards: Vec<&Card> = kind.iter().collect();
@@ -403,21 +431,17 @@ pub fn top_or_newest(top: Vec<Track>, kinds: &[&[Card]; 3], alive: &dyn Fn() -> 
             }
         }
         if !songs.is_empty() {
-            return (songs, true);
+            return songs;
         }
     }
-    (Vec::new(), false)
+    Vec::new()
 }
 
-/// An artist's best known songs, `count` at most, or when the catalogue has none, those
-/// of their newest release (see `top_or_newest`): what playing the artist plays.
+/// An artist's best known songs, `count` at most, or when the catalogue answers that
+/// there are none, those of their newest release (see `top_or_newest`): what playing
+/// the artist plays. Asked once, as ever; without an answer, none.
 pub fn songs_of(artist: &str, count: usize) -> Vec<Track> {
-    let top = top(artist, count);
-    if !top.is_empty() {
-        return top;
-    }
-    let [albums, singles, compilations] = discography(artist);
-    top_or_newest(top, &[&albums, &singles, &compilations], &|| true, &mut |id| album(id).map(|a| a.1).unwrap_or_default()).0
+    top_or_newest(try_top(artist, count), &mut || None, &mut || discography(artist), &|| true, &mut |id| album(id).map(|a| a.1).unwrap_or_default()).0
 }
 
 /// The album a release's title says its song is from: "COUNT UP (from GTAVI: The
@@ -1050,15 +1074,45 @@ mod tests {
     fn release(id: &str, date: &str) -> Card {
         Card { id: format!("deezer:{id}"), name: id.into(), date: date.into(), ..Default::default() }
     }
-    /// `top_or_newest` with each release's songs as `shelf` has them, and the releases
-    /// it asked for, in turn.
+    /// What `top_or_newest` came to, and what it asked for on the way.
+    struct Chose {
+        songs: Vec<Track>,
+        newest: bool,
+        /// The releases asked for, in turn.
+        asked: Vec<String>,
+        /// How many times the best known songs were asked for again.
+        again: usize,
+        /// How many times the releases were listed (a request of the card's own).
+        listed: usize,
+    }
+    /// `top_or_newest` with the best known songs answered `first` (None: no answer),
+    /// then `again` when asked again, the releases `kinds`, each one's songs as `shelf`
+    /// has them.
+    fn chose(first: Option<Vec<Track>>, again: Option<Vec<Track>>, kinds: [Vec<Card>; 3], shelf: &[(&str, Vec<Track>)], alive: bool) -> Chose {
+        let (mut asked, mut agains, mut listed) = (Vec::new(), 0, 0);
+        let (songs, newest) = top_or_newest(
+            first,
+            &mut || {
+                agains += 1;
+                again.clone()
+            },
+            &mut || {
+                listed += 1;
+                kinds.clone()
+            },
+            &|| alive,
+            &mut |id| {
+                asked.push(id.trim_start_matches("deezer:").to_owned());
+                shelf.iter().find(|(r, _)| format!("deezer:{r}") == id).map(|(_, t)| t.clone()).unwrap_or_default()
+            },
+        );
+        Chose { songs, newest, asked, again: agains, listed }
+    }
+    /// `chose` with the best known songs answered at once (`top`): never asked again.
     fn chosen(top: Vec<Track>, kinds: [Vec<Card>; 3], shelf: &[(&str, Vec<Track>)], alive: bool) -> (Vec<Track>, bool, Vec<String>) {
-        let mut asked = Vec::new();
-        let (songs, newest) = top_or_newest(top, &[&kinds[0], &kinds[1], &kinds[2]], &|| alive, &mut |id| {
-            asked.push(id.trim_start_matches("deezer:").to_owned());
-            shelf.iter().find(|(r, _)| format!("deezer:{r}") == id).map(|(_, t)| t.clone()).unwrap_or_default()
-        });
-        (songs, newest, asked)
+        let c = chose(Some(top), None, kinds, shelf, alive);
+        assert_eq!(c.again, 0);
+        (c.songs, c.newest, c.asked)
     }
     fn names(songs: &[Track]) -> Vec<&str> {
         songs.iter().map(|t| t.name.as_str()).collect()
@@ -1125,5 +1179,53 @@ mod tests {
         let kinds = [vec![release("undated", ""), release("old", "1999-01-01")], vec![], vec![]];
         let (songs, _, asked) = chosen(Vec::new(), kinds, &[("undated", vec![on("9", 1, "Undated")]), ("old", vec![on("8", 1, "Old")])], true);
         assert_eq!((asked, names(&songs)), (vec!["old".to_owned()], vec!["Old"]));
+    }
+
+    /// Only an answer that lists songs (its data a list) is an answer: none at all,
+    /// an error ("too many questions" among them) is no answer, not an empty list. A
+    /// list of songs none of which can be read is an answer with none in it, as `top`
+    /// always took it.
+    #[test]
+    fn a_failed_top_is_no_answer_an_empty_one_is_an_answer() {
+        use serde_json::json;
+        assert!(top_of(&Value::Null).is_none());
+        assert!(top_of(&json!({"error": {"type": "Exception", "message": "Quota limit exceeded", "code": 4}})).is_none());
+        assert!(top_of(&json!({"error": {"code": 800, "message": "no data"}})).is_none());
+        assert!(top_of(&json!({"data": "?"})).is_none());
+        assert_eq!(top_of(&json!({"data": [], "total": 0})).map(|t| t.len()), Some(0));
+        assert_eq!(top_of(&json!({"data": [{"id": 0, "title": "x"}, {"title": "no id"}]})).map(|t| t.len()), Some(0));
+        let song = json!({"data": [{"id": 659935032u64, "title": "Rez Life", "artist": {"id": 1326410, "name": "Paint The Town Red"}, "album": {"id": 92523622, "title": "The Grand Entry"}, "duration": 255}]});
+        assert_eq!(top_of(&song).map(|t| names(&t).iter().map(|n| n.to_string()).collect::<Vec<_>>()), Some(vec!["Rez Life".to_owned()]));
+    }
+
+    /// The catalogue not answering for the best known songs is not their having none:
+    /// asked again once (the page; the card asks once, its `again` none), and without
+    /// an answer then, no songs, no release listed or asked for, nothing said to be the
+    /// newest release's: as before there was any newest release.
+    #[test]
+    fn no_answer_asks_for_no_release() {
+        let kinds = || [vec![release("92523622", "2019-03-30")], vec![], vec![]];
+        let shelf = [("92523622", vec![on("92523622", 1, "Intro")])];
+        let c = chose(None, None, kinds(), &shelf, true);
+        assert!(c.songs.is_empty() && !c.newest && c.asked.is_empty());
+        assert_eq!((c.again, c.listed), (1, 0));
+        // An answer that there are none, on the second try: the newest release.
+        let c = chose(None, Some(Vec::new()), kinds(), &shelf, true);
+        assert!(c.newest && names(&c.songs) == ["Intro"]);
+        assert_eq!((c.again, c.listed, c.asked.len()), (1, 1, 1));
+        // An answer that there are none, at once: the newest release, not asked again.
+        let c = chose(Some(Vec::new()), Some(vec![on("777", 1, "Hit")]), kinds(), &shelf, true);
+        assert!(c.newest && names(&c.songs) == ["Intro"] && c.again == 0);
+    }
+
+    /// A first try that failed and a second that answered: their best known songs, as
+    /// before, and no release asked for.
+    #[test]
+    fn a_failed_first_try_and_a_good_second_shows_the_best_known() {
+        let top: Vec<Track> = (1..=3).map(|i| on("777", i, &format!("Hit {i}"))).collect();
+        let c = chose(None, Some(top), [vec![release("92523622", "2019-03-30")], vec![], vec![]], &[("92523622", vec![on("92523622", 1, "Intro")])], true);
+        assert_eq!(names(&c.songs), ["Hit 1", "Hit 2", "Hit 3"]);
+        assert!(!c.newest && c.asked.is_empty());
+        assert_eq!((c.again, c.listed), (1, 0));
     }
 }

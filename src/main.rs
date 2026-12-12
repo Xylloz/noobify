@@ -1939,19 +1939,20 @@ fn catalogue_artist(c: &Card, id: u64, put: Put, alive: &dyn Fn() -> bool) -> Re
     let known = about.is_some();
     let (name, art, followers) = about.unwrap_or((c.name.clone(), None, None));
     let art = art.or(c.art.clone());
-    let top = catalog::top(&c.id, 10);
-    put(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: top.clone(), ..Default::default() }));
+    let top = catalog::try_top(&c.id, 10);
+    put(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: top.clone().unwrap_or_default(), ..Default::default() }));
     let [albums, singles, compilations] = catalog::discography(&c.id);
     // Offline with nothing of the page kept from before: that is said, so what this
     // PC has of them is shown instead of an empty page (see `artists::offline_page`).
-    if artists::came_to_nothing(net::up(), known, top.len() + albums.len() + singles.len() + compilations.len()) {
+    if artists::came_to_nothing(net::up(), known, top.as_ref().map_or(0, Vec::len) + albums.len() + singles.len() + compilations.len()) {
         return Err(net::OFFLINE.into());
     }
     // The same line as every artist page has.
     let since = first_year(&albums.iter().chain(&singles).chain(&compilations).collect::<Vec<_>>());
     let facts = artist_facts(since, [albums.len(), singles.len(), compilations.len(), 0], followers);
-    // (With none best known, the songs of their newest release: see `catalog::top_or_newest`.)
-    let (tracks, newest) = catalog::top_or_newest(catalog::top(&c.id, 10), &[&albums, &singles, &compilations], alive, &mut |id| catalog::album(id).map(|a| a.1).unwrap_or_default());
+    // Their best known songs, asked again when the catalogue didn't answer; with none
+    // best known, the songs of their newest release (see `catalog::top_or_newest`).
+    let (tracks, newest) = catalog::top_or_newest(top, &mut || catalog::try_top(&c.id, 10), &mut || [albums.clone(), singles.clone(), compilations.clone()], alive, &mut |id| catalog::album(id).map(|a| a.1).unwrap_or_default());
     put(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks, newest, ..Default::default() }));
     let station = vec![artist_radio(&c.id, &name, art)];
     let rows = [("Albums", Kind::Album, albums), ("Singles and EPs", Kind::Album, singles), ("Compilations", Kind::Album, compilations), ("Radio", Kind::Radio, station), ("Fans also like", Kind::Artist, catalog::related(&c.id))];
@@ -8549,6 +8550,91 @@ mod artist_link_tests {
     }
 }
 
+/// The catalogue's artist page and an artist card's songs, answered by kept answers
+/// (a test's own, see `youtube::kept`) and counted by the requests that came to
+/// Deezer's gate (see `limits::wanted`): a request not kept fails in the tests, as one
+/// that times out, is refused or finds the catalogue offline does.
+#[cfg(test)]
+mod catalogue_artist_songs {
+    use super::{Card, Page, catalogue_artist, mirror};
+    use serde_json::{Value, json};
+
+    /// Keeps `answer` as the catalogue's to `path`, for this run.
+    fn keep(path: &str, answer: Value) {
+        crate::youtube::kept_anew(&format!("deezer {path}"), |_: &Value| false, || answer);
+    }
+    /// An artist `n` with one album, its song "Intro", and kept answers for all but
+    /// the best known songs (`top`: kept as given when there is one) and those like them.
+    fn artist(n: u64, top: Option<Value>) -> Card {
+        keep(&format!("artist/{n}"), json!({"id": n, "name": "Paint The Town Red", "nb_fan": 120}));
+        keep(&format!("artist/{n}/albums?limit=100"), json!({"data": [{"id": n * 10, "title": "The Grand Entry", "record_type": "album", "release_date": "2019-03-30", "artist": {"id": n, "name": "Paint The Town Red"}}]}));
+        keep(&format!("album/{}", n * 10), json!({"id": n * 10, "title": "The Grand Entry", "tracks": {"data": [{"id": n * 10 + 1, "title": "Intro", "duration": 62, "artist": {"id": n, "name": "Paint The Town Red"}}]}}));
+        for count in [10, 20] {
+            if let Some(top) = &top {
+                keep(&format!("artist/{n}/top?limit={count}"), top.clone());
+            }
+        }
+        Card { id: format!("deezer:{n}"), name: "Paint The Town Red".into(), ..Default::default() }
+    }
+    /// Runs `f` as a run of its own: what it came to, and how many requests came to
+    /// Deezer's gate.
+    fn counted<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let run = crate::dig::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let out = f();
+            (out, crate::limits::wanted("Deezer").iter().map(|w| w.1).sum())
+        })
+    }
+    fn page_of(c: &Card) -> Page {
+        let mut page = Page::default();
+        let done = catalogue_artist(c, 1, &mut |m| mirror(&mut page, &m), &|| true);
+        assert!(done.is_ok());
+        page
+    }
+    fn names(t: &[crate::api::Track]) -> Vec<&str> {
+        t.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    /// The catalogue not answering for the best known songs (no answer kept: the test's
+    /// request fails): the page asks for them twice, as it always did, and for those
+    /// like them, and for no album; no songs, none said to be the newest release's.
+    /// The card asks for them once and for nothing else.
+    #[test]
+    fn no_answer_for_the_best_known_asks_for_no_album() {
+        let (page, asked) = counted(|| page_of(&artist(91_000_001, None)));
+        assert!(page.tracks.is_empty() && !page.newest);
+        assert_eq!(page.title, "Paint The Town Red");
+        // The best known twice, those like them once.
+        assert_eq!(asked, 3);
+        let (songs, asked) = counted(|| crate::catalog::songs_of(&artist(91_000_002, None).id, 20));
+        assert!(songs.is_empty());
+        assert_eq!(asked, 1);
+    }
+
+    /// The catalogue answering that there are none: the newest release's songs, said
+    /// to be that; the best known asked for once, the album's songs kept (asked for
+    /// once otherwise), those like them asked for.
+    #[test]
+    fn none_best_known_gives_the_newest_release() {
+        let (page, asked) = counted(|| page_of(&artist(91_000_003, Some(json!({"data": [], "total": 0})))));
+        assert!(page.newest && names(&page.tracks) == ["Intro"]);
+        assert_eq!(asked, 1);
+        let (songs, asked) = counted(|| crate::catalog::songs_of(&artist(91_000_004, Some(json!({"data": [], "total": 0}))).id, 20));
+        assert_eq!((names(&songs), asked), (vec!["Intro"], 0));
+    }
+
+    /// An artist with best known songs: those, asked for once, no album asked for.
+    #[test]
+    fn best_known_songs_ask_for_no_album() {
+        let top = |n: u64| json!({"data": [{"id": n * 10 + 7, "title": "Rez Life", "duration": 255, "artist": {"id": n, "name": "Paint The Town Red"}, "album": {"id": n * 10, "title": "The Grand Entry"}}]});
+        let (page, asked) = counted(|| page_of(&artist(91_000_005, Some(top(91_000_005)))));
+        assert!(!page.newest && names(&page.tracks) == ["Rez Life"]);
+        assert_eq!(asked, 1);
+        let (songs, asked) = counted(|| crate::catalog::songs_of(&artist(91_000_006, Some(top(91_000_006))).id, 20));
+        assert_eq!((names(&songs), asked), (vec!["Rez Life"], 0));
+    }
+}
+
 #[cfg(test)]
 mod kin_pages {
     use super::{Card, Kind, Page, Section, Track, assemble, shelf};
@@ -8634,7 +8720,7 @@ mod kin_pages {
             let at = src.find(&format!("\nfn {name}(")).unwrap() + 1;
             &src[at..at + src[at..].find("\n}\n").unwrap()]
         };
-        assert!(body("catalogue_artist").contains("let (tracks, newest) = catalog::top_or_newest(catalog::top(&c.id, 10), &[&albums, &singles, &compilations], alive, &mut |id| catalog::album(id).map(|a| a.1).unwrap_or_default());"));
+        assert!(body("catalogue_artist").contains("let (tracks, newest) = catalog::top_or_newest(top, &mut || catalog::try_top(&c.id, 10), &mut || [albums.clone(), singles.clone(), compilations.clone()], alive, &mut |id| catalog::album(id).map(|a| a.1).unwrap_or_default());"));
         assert!(body("catalogue_artist").contains("tracks, newest, ..Default::default() }));"));
         assert!(body("card_songs").contains("Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::songs_of(&c.id, 20)),"));
         assert!(body("assemble").contains("newest: based.is_some_and(|p| p.newest),"));

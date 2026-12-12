@@ -161,12 +161,12 @@ mod tests {
             assert_eq!((page.tracks.len(), page.title.as_str()), (2, "Burial"));
         }
         // The loader asks through `asked`, with whether this PC is online.
-        let src = include_str!("main.rs");
+        let src = include_str!("main.rs").replace("\r\n", "\n");
         assert!(src.contains("let Some(found) = artists::asked(net::up(), || named_in(&c.name, |name| artist_named(&api, spotify, name))) else {"));
         // By the catalogue's id: nothing loaded and offline is a failure, not a page.
         assert!(came_to_nothing(false, false, 0));
         assert!(!came_to_nothing(false, true, 0) && !came_to_nothing(false, false, 3) && !came_to_nothing(true, false, 0));
-        let fails = src.find("if artists::came_to_nothing(net::up(), known, top.len() + albums.len() + singles.len() + compilations.len()) {\n        return Err(net::OFFLINE.into());").expect("the catalogue's page says it is offline");
+        let fails = src.find("if artists::came_to_nothing(net::up(), known, top.as_ref().map_or(0, Vec::len) + albums.len() + singles.len() + compilations.len()) {\n        return Err(net::OFFLINE.into());").expect("the catalogue's page says it is offline");
         assert!(src[..fails].rfind("fn catalogue_artist(").is_some_and(|at| !src[at..fails].contains("\nfn ")));
         // And the failure is answered with what this PC has of them.
         assert!(src.contains("match loaded.as_ref().err().and_then(|_| artists::offline_page(&shown, &artists::pool(), net::up())) {"));
