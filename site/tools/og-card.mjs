@@ -6,12 +6,17 @@
 // headless Chromium with the site's own fonts and colours, then encoded by sharp, so the
 // same inputs make the same file, byte for byte.
 //   PLAYWRIGHT=/path/to/playwright-core SHARP=/path/to/sharp node site/tools/og-card.mjs
-//     [--frame demos/theater-midnight.mp4] [--at 1.5] [--focus 0.442,0.486] [--span 0.736]
+//     [--frame demos/theater-midnight.mp4] [--at 1.5]
+//     [--box 0.0172,0.1167,0.7422,0.7278 | --focus 0.442,0.486 --span 0.736]
 //     [--out site/public/img/v6/og-home.jpg]
 // --frame  a picture (png, jpg, webp) or a film (mp4, webm), relative to site/public/ or absolute
 // --at     for a film, the moment in seconds
-// --focus  the crop's centre, as fractions of the frame's width and height
-// --span   the crop's height, as a fraction of the frame's (its width follows, at 16:10)
+// --box    the part of the frame to show, whole: left, top, width and height as fractions
+//          of the frame's; a box wider or taller than 16:10 is laid on black to fill it,
+//          so no word at its edge is cut. The default is the player in Theater mode, from
+//          its chips to the song's name, with the lyrics beside it.
+// --focus  instead of --box, a 16:10 crop around this centre (fractions of width, height)
+// --span   with --focus, the crop's height, as a fraction of the frame's
 // Everything load-bearing stays inside the 1000x525 safe zone in the middle, since
 // X, Discord, iMessage and LinkedIn each crop the edges their own way. A new card is
 // written under a new name (og-home-2.jpg, ...), never over one already shared.
@@ -32,8 +37,9 @@ const pub = fileURLToPath(new URL("../public/", import.meta.url));
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1]]] : acc), []));
 const FRAME = args.frame || "demos/theater-midnight.mp4";
 const AT = Number(args.at ?? 1.5);
-const [FX, FY] = (args.focus || "0.442,0.486").split(",").map(Number);
-const SPAN = Number(args.span ?? 0.736);
+const BOX = args.focus ? null : (args.box || "0.0172,0.1167,0.7422,0.7278").split(",").map(Number);
+const [FX, FY] = (args.focus || "0.5,0.5").split(",").map(Number);
+const SPAN = Number(args.span ?? 1);
 const OUT = args.out ? (isAbsolute(args.out) ? args.out : join(process.cwd(), args.out)) : join(pub, "img/v6/og-home.jpg");
 const W = 1200;
 const H = 630;
@@ -42,8 +48,9 @@ const BUDGET = 250_000;
 const FRAME_W = 620;
 const FRAME_H = 388;
 const STAGE_T = 41.3;
-if (![FX, FY, SPAN, AT].every(Number.isFinite) || FX < 0 || FX > 1 || FY < 0 || FY > 1 || SPAN <= 0 || SPAN > 1) {
-  console.error("og-card: --focus wants two fractions (0..1), --span a fraction (0..1], --at seconds");
+const badBox = BOX && (BOX.length !== 4 || !BOX.every(Number.isFinite) || BOX[0] < 0 || BOX[1] < 0 || BOX[2] <= 0 || BOX[3] <= 0 || BOX[0] + BOX[2] > 1.0001 || BOX[1] + BOX[3] > 1.0001);
+if (badBox || ![FX, FY, SPAN, AT].every(Number.isFinite) || FX < 0 || FX > 1 || FY < 0 || FY > 1 || SPAN <= 0 || SPAN > 1) {
+  console.error("og-card: --box wants four fractions (left, top, width, height), --focus two (0..1), --span a fraction (0..1], --at seconds");
   process.exit(2);
 }
 
@@ -59,6 +66,11 @@ async function frame() {
     }
     const img = sharp(readFileSync(still));
     const { width, height } = await img.metadata();
+    if (BOX) {
+      const [l, t, bw, bh] = [Math.round(BOX[0] * width), Math.round(BOX[1] * height), Math.round(BOX[2] * width), Math.round(BOX[3] * height)];
+      const box = { left: l, top: t, width: Math.min(bw, width - l), height: Math.min(bh, height - t) };
+      return await img.extract(box).resize(FRAME_W * 2, FRAME_H * 2, { fit: "contain", position: "centre", background: { r: 0, g: 0, b: 0, alpha: 1 }, kernel: "lanczos3" }).flatten({ background: "#000000" }).png().toBuffer();
+    }
     const h = Math.min(height, Math.round(height * SPAN));
     const w = Math.min(width, Math.round((h * 16) / 10));
     const left = Math.max(0, Math.min(width - w, Math.round(width * FX - w / 2)));
