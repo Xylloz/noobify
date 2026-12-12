@@ -1400,17 +1400,19 @@ const DEVICES_THREAD: &str = "sound-devices";
 /// cpal's sound system, asked only on the thread kept for it (`asked_of_devices`).
 fn host() -> cpal::Host {
     #[cfg(test)]
-    tests::HOST_ASKED_ON.locked().push(std::thread::current().name().map(str::to_owned));
+    tests::HOST_ASKED_ON.locked().push((std::thread::current().name().map(str::to_owned), std::thread::current().id()));
     cpal::default_host()
 }
 
 /// `ask` (which devices there are, which is the default), asked on one thread kept for
 /// the whole run, whoever asks; its panic is the asker's. Windows: cpal makes the
-/// object it asks Windows through once, for good, in the COM of whichever thread asks
-/// first, and closes each thread's COM as the thread ends. Made on a thread that comes
-/// and goes (a stream's, a test's), it can outlive every COM in the process, and the
-/// next question then calls into code Windows may have unloaded. This thread's COM is
-/// never closed.
+/// object it asks Windows through once, for good, and starts COM for it only on the
+/// thread that makes it, closing it as that thread ends; whoever asks after, on another
+/// thread, has no COM of its own. Made on a thread that came and went (a stream's, a
+/// test's), the object outlived its COM, and the next question called into it from a
+/// thread with none, possibly with no COM left in the process (or into code Windows may
+/// have unloaded). Here it is made and asked on this thread alone, whose COM is never
+/// closed.
 fn asked_of_devices<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> std::thread::Result<T> {
     type Ask = Box<dyn FnOnce() + Send>;
     static ASKS: Mutex<Option<std::sync::mpsc::Sender<Ask>>> = Mutex::new(None);
@@ -1438,7 +1440,12 @@ fn asked_of_devices<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static)
                 *asks = Some(send);
             }
         }
-        asks.as_ref().is_some_and(|asks| asks.send(job).is_ok())
+        let sent = asks.as_ref().is_some_and(|asks| asks.send(job).is_ok());
+        // (The thread is gone: the next question starts another.)
+        if !sent {
+            *asks = None;
+        }
+        sent
     };
     if !sent {
         return Err(Box::new("the sound devices could not be asked"));
@@ -1984,8 +1991,8 @@ fn show(from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32) {
 mod tests {
     use super::*;
 
-    /// The thread each question for cpal's sound system was asked on, by name.
-    pub(super) static HOST_ASKED_ON: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+    /// The thread each question for cpal's sound system was asked on: its name and id.
+    pub(super) static HOST_ASKED_ON: Mutex<Vec<(Option<String>, std::thread::ThreadId)>> = Mutex::new(Vec::new());
 
     /// The sound devices are asked about on the one thread kept for it, never on the
     /// thread that wants to know, which may end at once (a test's, a stream's): asked
@@ -2004,7 +2011,10 @@ mod tests {
         }
         let asked = HOST_ASKED_ON.locked().clone();
         assert!(asked.len() >= 3 * 3, "{asked:?}");
-        assert!(asked.iter().all(|on| on.as_deref() == Some(DEVICES_THREAD)), "{asked:?}");
+        assert!(asked.iter().all(|(name, _)| name.as_deref() == Some(DEVICES_THREAD)), "{asked:?}");
+        // One thread, not one of that name for each question.
+        let kept = asked_of_devices(|| std::thread::current().id()).unwrap();
+        assert!(asked.iter().all(|(_, id)| *id == kept), "{asked:?}");
         // Its panic is the asker's, and the thread goes on.
         assert!(asked_of_devices(|| -> u32 { panic!("on purpose") }).is_err());
         assert_eq!(asked_of_devices(|| std::thread::current().name().map(str::to_owned)).unwrap().as_deref(), Some(DEVICES_THREAD));
