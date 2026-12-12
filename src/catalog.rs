@@ -149,10 +149,31 @@ fn empty_stub(v: &Value) -> bool {
     too_few_fans(v["nb_fan"].as_u64(), picture(v, &["picture_big", "picture_medium"]).is_some())
 }
 
+/// How many releases the artists the catalogue's last answers named have, by id: its
+/// `nb_album`, which counts every release (albums, singles and EPs alike), the same
+/// list an artist's page shows (see `discography`).
+static RELEASES: crate::api::Fans = crate::api::Fans::new();
+
+/// How many releases this artist has in the catalogue, when one of its answers said.
+pub(crate) fn releases(artist: &str) -> Option<u64> {
+    RELEASES.of(artist)
+}
+
+/// Whether the catalogue lists no release at all for an artist (`nb_album` 0). That
+/// alone doesn't mean nothing of theirs plays: some such artists have songs all the
+/// same (see `search::on_the_records`). One whose count isn't said (`None`) is not
+/// taken for none, and one with a single has one release.
+pub(crate) fn lists_no_releases(releases: Option<u64>) -> bool {
+    releases == Some(0)
+}
+
 fn artist_card(v: &Value) -> Option<Card> {
     let id = id_of(v)?;
     if let Some(n) = v["nb_fan"].as_u64() {
         FANS.note(&id, n);
+    }
+    if let Some(n) = v["nb_album"].as_u64() {
+        RELEASES.note(&id, n);
     }
     Some(Card { id, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: picture(v, &["picture_big", "picture_medium"]), by: Vec::new(), date: String::new(), added: 0, explicit: false })
 }
@@ -599,7 +620,7 @@ pub fn album_songs(id: &str) -> Vec<Track> {
 
 /// The artists of a search's answer, without the entries that have nothing behind
 /// them (see `empty_stub`).
-fn found_artists(v: &Value) -> Vec<Card> {
+pub(crate) fn found_artists(v: &Value) -> Vec<Card> {
     list(v).filter(|a| !empty_stub(a)).filter_map(artist_card).collect()
 }
 
@@ -951,5 +972,19 @@ mod tests {
         // An entry that doesn't say how many follow it isn't taken for empty.
         let unsaid = serde_json::json!({"data": [{"id": 9_000_008u64, "name": "Unsaid", "picture_big": "https://cdn-images.dzcdn.net/images/artist//500x500-000000-80-0-0.jpg"}]});
         assert_eq!(super::found_artists(&unsaid).len(), 1);
+    }
+
+    #[test]
+    fn how_many_releases_an_artist_has_is_kept_and_unsaid_is_not_none() {
+        let found = serde_json::json!({"data": [
+            entry(9_100_001, "Has Albums", 12, 50_000, "5b4a7d84536a2f0edde7eca15469057e"),
+            entry(9_100_002, "Only A Single", 1, 300, "5b4a7d84536a2f0edde7eca15469057f"),
+            entry(9_100_003, "Nothing Out", 0, 300, "5b4a7d84536a2f0edde7eca154690570"),
+            {"id": 9_100_004u64, "name": "Count Unsaid", "nb_fan": 300, "picture_big": "https://cdn-images.dzcdn.net/images/artist/5b4a7d84536a2f0edde7eca154690571/500x500-000000-80-0-0.jpg"},
+        ]});
+        assert_eq!(super::found_artists(&found).len(), 4);
+        let releases = ["deezer:9100001", "deezer:9100002", "deezer:9100003", "deezer:9100004"].map(super::releases);
+        assert_eq!(releases, [Some(12), Some(1), Some(0), None]);
+        assert_eq!(releases.map(super::lists_no_releases), [false, false, true, false]);
     }
 }

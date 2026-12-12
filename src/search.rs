@@ -27,6 +27,11 @@ pub trait Sources: Send + Sync {
     fn fans(&self, _artist: &str) -> Option<u64> {
         None
     }
+    /// How many releases an artist one of the answers named has (by their card's id),
+    /// when the service said: nothing further is asked for it.
+    fn releases(&self, _artist: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// The real sources, Spotify through this account (when there is one).
@@ -53,6 +58,9 @@ impl Sources for Web {
     }
     fn fans(&self, artist: &str) -> Option<u64> {
         if catalog::is_found(artist) { catalog::fans(artist) } else { crate::api::fans(artist) }
+    }
+    fn releases(&self, artist: &str) -> Option<u64> {
+        catalog::is_found(artist).then(|| catalog::releases(artist)).flatten()
     }
 }
 
@@ -132,6 +140,11 @@ fn asked(src: Arc<dyn Sources>, q: &str, youtube: bool, every_upload: bool, firs
     // (The catalogue's albums are kept either way: they say which album a search
     // names, however it is typed.)
     let (records, albums, artists) = records.join().unwrap_or_default();
+    // An artist the catalogue lists no release for, and none of whose songs this search
+    // found either, is neither named nor recommended: nothing shows there is anything of
+    // theirs to play. (One whose count it doesn't say stays.)
+    let songs_found: Vec<Track> = records.iter().chain(spotify.iter().flat_map(|f| &f.tracks)).cloned().collect();
+    let artists: Vec<Card> = artists.into_iter().filter(|a| !catalog::lists_no_releases(src.releases(&a.id)) || on_the_records(a, &songs_found)).collect();
     let records = if from_catalogue { records } else { Vec::new() };
     // A search that names an album ("iceman", "drake icemans") is answered with its
     // songs too, the most played first, two for each other song, and the album itself
@@ -222,11 +235,13 @@ impl Answered {
         }
         let from_youtube = tracks.len();
         // (Naming an album, its songs lead: up to 15 records before YouTube's.)
+        let records = known.clone();
         let (tracks, lead) = order(known, tracks, if meant.is_some() { 15 } else { 5 });
         // The artist the search names: from what has been answered already, never a
         // further request (so nothing more is asked while a service limits noobify).
+        // Not one whose name is the title of a better known song (see `a_song_is_meant`).
         let spotify_artists = found.as_ref().map(|f| f.artists.as_slice()).unwrap_or_default();
-        let artist = meant_artist_by(q, spotify_artists, &self.artists, &tracks, fans).map(with_face);
+        let artist = meant_artist_by(q, spotify_artists, &self.artists, &tracks, fans).filter(|m| !a_song_is_meant(q, m, &records, [spotify_artists, &self.artists])).map(with_face);
         Songs { tracks, lead, from_spotify, from_youtube, from_catalogue: self.from_catalogue, meant, spotify: found, albums: self.albums.clone(), artists: self.artists.clone(), artist }
     }
 }
@@ -515,6 +530,73 @@ pub fn meant_artist_by(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &
     let mut card = same[0].2.clone();
     card.art = card.art.or_else(|| same.iter().find_map(|n| n.2.art.clone()));
     Some(Meant { card, exact: matches!(how.0, 0 | 2 | 4), on_record: matches!(same[0].0, Said::Spotify | Said::Catalogue) })
+}
+
+/// Whether the artist `a` is the one credited as `id` and `name`: by the id when the
+/// credit and the artist are of one service (the catalogue's ids are never Spotify's);
+/// by the name (`name_key`) when either id is empty or the two are of two services.
+fn credited_as(a: &Card, id: &str, name: &str) -> bool {
+    if id.is_empty() || a.id.is_empty() || catalog::is_found(id) != catalog::is_found(&a.id) {
+        let key = name_key(&a.name);
+        !key.is_empty() && name_key(name) == key
+    } else {
+        id == a.id
+    }
+}
+
+/// Each artist a record credits, as (id, name); the first named for one that lists no
+/// credits, by the id it carries.
+fn credits_of(t: &Track) -> Vec<(&str, &str)> {
+    match t.credits.is_empty() {
+        false => t.credits.iter().map(|c| (c.1.as_str(), c.0.as_str())).collect(),
+        true => t.artists.split(", ").enumerate().map(|(i, n)| (if i == 0 { t.artist_id.as_str() } else { "" }, n)).collect(),
+    }
+}
+
+/// Whether any of `records` is by the artist `a` (see `credited_as`), so an artist is
+/// never left out for a service that didn't say, or said in its own ids, whose a song is.
+fn on_the_records(a: &Card, records: &[Track]) -> bool {
+    records.iter().any(|t| credits_of(t).into_iter().any(|(id, name)| credited_as(a, id, name)))
+}
+
+/// A title as written, only folded (letter case, accents) and its letters and digits
+/// kept: "Creep (Acoustic)" and "bad guy (with Justin Bieber)" stay apart from "creep"
+/// and "bad guy", as `lyrics::norm` would not keep them.
+fn plain_title(s: &str) -> String {
+    crate::fold::fold(s).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Whether the search is a song's title rather than the artist `m`, who shares it. Only
+/// when the record services themselves say so, both ways: the first record titled
+/// exactly as the search (the whole title) is by the artist Spotify or the catalogue
+/// answered first among the artists for these words; and not one of the records is
+/// `m`'s own. Asked for "paint the town red", "blinding lights", "bad guy" or "creep", Deezer
+/// answers the song's artist first and the namesake lower; asked for "tim mcgraw" or
+/// "bad company", the artist themselves first. No following is compared (two services
+/// count it differently). Anything not said, or said by two services, leaves `m`
+/// meant. Only an artist spelled as the search is (`Meant::exact`) gives way: one a slip
+/// of the keys away already gives way to the listener's own playlist spelled so (see
+/// `top_result`).
+fn a_song_is_meant(q: &str, m: &Meant, records: &[Track], answers: [&[Card]; 2]) -> bool {
+    if !m.exact {
+        return false;
+    }
+    // `m` must be one a record service answered with.
+    if !answers.iter().any(|a| a.iter().any(|c| c.id == m.card.id && c.name == m.card.name)) {
+        return false;
+    }
+    // (A search of symbols only, "$$$", is a name but no title.)
+    let want = plain_title(q);
+    if want.is_empty() {
+        return false;
+    }
+    let Some(song) = records.iter().find(|t| plain_title(&t.name) == want) else { return false };
+    // By the artist either service answered first: Spotify's own order may put the
+    // namesake first where the catalogue puts the song's artist (names compare across
+    // the two, see `credited_as`). Were `m` that first, the song would be theirs.
+    let by_top = credits_of(song).first().is_some_and(|&(id, name)| answers.iter().filter_map(|a| a.first()).any(|top| credited_as(top, id, name)));
+    let theirs = |t: &Track| credits_of(t).into_iter().any(|(id, name)| credited_as(&m.card, id, name));
+    by_top && !records.iter().any(theirs)
 }
 
 /// The artist's picture when no answer that named them had one: one seen already
@@ -1083,6 +1165,9 @@ pub(crate) mod tests {
         pub spotify: Option<Vec<Track>>,
         pub spotify_artists: Vec<Card>,
         pub catalogue_artists: Vec<Card>,
+        /// How many follow, and how many releases, each artist has (by id), where said.
+        pub fans: Vec<(&'static str, u64)>,
+        pub releases: Vec<(&'static str, u64)>,
         pub asked: Mutex<Vec<(&'static str, String)>>,
     }
 
@@ -1118,6 +1203,12 @@ pub(crate) mod tests {
         }
         fn catalogue_album(&self, _: &str) -> Vec<Track> {
             Vec::new()
+        }
+        fn fans(&self, id: &str) -> Option<u64> {
+            self.fans.iter().find(|f| f.0 == id).map(|f| f.1)
+        }
+        fn releases(&self, id: &str) -> Option<u64> {
+            self.releases.iter().find(|f| f.0 == id).map(|f| f.1)
         }
     }
 
@@ -1855,5 +1946,403 @@ pub(crate) mod tests {
         let src = Arc::new(Canned { youtube: vec![song("youtube:aaaaaaaaaaa", "Vela", "Low Tide", 180)], ..Default::default() });
         let (found, _) = songs_as_found(src, "vela low tide", true, count).unwrap();
         assert_eq!((found.tracks.len(), called.load(std::sync::atomic::Ordering::Relaxed)), (1, 0));
+    }
+
+    /// A record of the catalogue's by one artist, credited by their id there.
+    fn rec(uri: &str, by: &str, by_id: &str, name: &str) -> Track {
+        Track { artist_id: by_id.into(), credits: vec![(by.into(), by_id.into())], ..song(uri, by, name, 200) }
+    }
+
+    /// An artist as the catalogue's search answers with them, under its id.
+    fn named_artist(id: &str, name: &str) -> Card {
+        Card { id: id.into(), ..artist(name) }
+    }
+
+    /// What the whole search (the catalogue answering, no Spotify, no YouTube) makes its
+    /// top result, as "artist:", "album:", "song:… by …" or "playlist:"; and the artists
+    /// it recommends (the Artists shelf).
+    fn picked(q: &str, src: Canned) -> (String, Vec<String>) {
+        picked_beside(q, src, &[])
+    }
+
+    /// `picked`, with the listener's own playlists that match the search (`own`).
+    fn picked_beside(q: &str, src: Canned, own: &[Card]) -> (String, Vec<String>) {
+        let (found, _) = songs(Arc::new(src), q, false).unwrap();
+        let top = top_cards(q, found.meant.as_ref().map(|m| &m.0), found.artist.as_ref());
+        let c = candidates(&top, found.artist.as_ref(), &found.tracks, &[], own);
+        let i = top_result(q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).expect(q);
+        let what = match &c[i].1 {
+            Pick::Card(true, k) => format!("artist:{}", k.name),
+            Pick::Card(false, k) => format!("album:{}", k.name),
+            Pick::Song(t) => format!("song:{} by {}", t.name, t.artists),
+            Pick::List(k) => format!("playlist:{}", k.name),
+        };
+        (what, found.artists.iter().map(|a| a.name.clone()).collect())
+    }
+
+    /// "paint the town red", cut down: the catalogue's first song is Doja Cat's, its first
+    /// artist Doja Cat, and second an artist called "Paint The Town Red" with as many
+    /// releases as `namesake_releases` says and no song among the records.
+    fn paint_the_town_red(namesake_releases: Option<u64>) -> Canned {
+        Canned {
+            catalogue: vec![rec("deezer:1", "Doja Cat", "deezer:a1", "Paint The Town Red"), rec("deezer:2", "Doja Cat", "deezer:a1", "Agora Hills")],
+            catalogue_artists: vec![named_artist("deezer:a1", "Doja Cat"), named_artist("deezer:a2", "Paint The Town Red")],
+            releases: [("deezer:a1", Some(40)), ("deezer:a2", namesake_releases)].into_iter().filter_map(|(id, n)| Some((id, n?))).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_artist_with_no_release_listed_and_no_song_found_is_left_out() {
+        let (top, shelf) = picked("paint the town red", paint_the_town_red(Some(0)));
+        assert_eq!(top, "song:Paint The Town Red by Doja Cat");
+        assert_eq!(shelf, ["Doja Cat"]);
+    }
+
+    #[test]
+    fn a_famous_song_beats_a_little_known_artist_of_its_name() {
+        // "blinding lights" as Deezer answered it (2026-12-12): The Weeknd first among the
+        // artists, the namesake (40 releases, 1,446 following) second; his song first
+        // among the records, then others' songs of the name.
+        let blinding = |artists: Vec<Card>| Canned {
+            catalogue: vec![rec("deezer:1", "The Weeknd", "deezer:4050205", "Blinding Lights"), rec("deezer:2", "Teddy Swims", "deezer:64927672", "Blinding Lights"), rec("deezer:3", "Loi", "deezer:128991072", "Blinding Lights")],
+            catalogue_artists: artists,
+            releases: vec![("deezer:4050205", 91), ("deezer:992603", 40), ("deezer:5144372", 7)],
+            fans: vec![("deezer:4050205", 14_868_459), ("deezer:992603", 1_446), ("deezer:5144372", 174)],
+            ..Default::default()
+        };
+        let answered = vec![named_artist("deezer:4050205", "The Weeknd"), named_artist("deezer:992603", "Blinding Lights"), named_artist("deezer:5144372", "The Blinding Lights")];
+        let (top, shelf) = picked("blinding lights", blinding(answered));
+        assert_eq!((top.as_str(), shelf), ("song:Blinding Lights by The Weeknd", vec!["The Weeknd".to_owned(), "Blinding Lights".to_owned(), "The Blinding Lights".to_owned()]), "a namesake with releases is still recommended");
+        // Without The Weeknd among the artists answered, nothing says the namesake is
+        // the lesser: they stay.
+        assert_eq!(picked("blinding lights", blinding(vec![named_artist("deezer:992603", "Blinding Lights")])).0, "artist:Blinding Lights");
+        // "bad guy" as answered: Billie Eilish first, then "Badguy", "The Bad Guy", "Bad Guy".
+        let bad_guy = |artists: Vec<Card>| Canned {
+            catalogue: vec![rec("deezer:1", "Billie Eilish", "deezer:9635624", "bad guy"), rec("deezer:2", "Falling in Reverse", "deezer:1346116", "Bad Guy"), rec("deezer:3", "Billie Eilish", "deezer:9635624", "bad guy (with Justin Bieber)")],
+            catalogue_artists: artists,
+            ..Default::default()
+        };
+        let answered = vec![named_artist("deezer:9635624", "Billie Eilish"), named_artist("deezer:10966880", "Badguy"), named_artist("deezer:11452296", "The Bad Guy"), named_artist("deezer:806906", "Bad Guy")];
+        assert_eq!(picked("bad guy", bad_guy(answered)).0, "song:bad guy by Billie Eilish");
+        // A namesake the service answers first stays, however followed the other.
+        assert_eq!(picked("bad guy", bad_guy(vec![named_artist("deezer:806906", "Bad Guy"), named_artist("deezer:9635624", "Billie Eilish")])).0, "artist:Bad Guy");
+        // And Doja Cat's, with a namesake that has a release or two.
+        assert_eq!(picked("paint the town red", paint_the_town_red(Some(2))).0, "song:Paint The Town Red by Doja Cat");
+    }
+
+    #[test]
+    fn a_search_for_an_artist_still_finds_the_artist() {
+        // A song titled as the search, by someone the artist outranks, leads the records.
+        let drake = Canned {
+            catalogue: vec![rec("deezer:1", "Small Rapper", "deezer:s", "Drake"), rec("deezer:2", "Drake", "deezer:d", "God's Plan")],
+            catalogue_artists: vec![named_artist("deezer:d", "Drake"), named_artist("deezer:x", "Drake Bell")],
+            fans: vec![("deezer:d", 30_000_000)],
+            ..Default::default()
+        };
+        assert_eq!(picked("drake", drake).0, "artist:Drake");
+        let doja = Canned { catalogue: vec![rec("deezer:1", "Doja Cat", "deezer:a1", "Say So")], catalogue_artists: vec![named_artist("deezer:a1", "Doja Cat")], ..Default::default() };
+        assert_eq!(picked("doja cat", doja).0, "artist:Doja Cat");
+        let frank = Canned {
+            catalogue: vec![rec("deezer:1", "Tribute Band", "deezer:t", "Frank Ocean"), rec("deezer:2", "Frank Ocean", "deezer:f", "Pink + White")],
+            catalogue_artists: vec![named_artist("deezer:f", "Frank Ocean")],
+            fans: vec![("deezer:f", 5_000_000), ("deezer:t", 300)],
+            ..Default::default()
+        };
+        assert_eq!(picked("frank ocean", frank).0, "artist:Frank Ocean");
+        let sexy = Canned {
+            catalogue: vec![rec("deezer:1", "Sexyy Red", "id-sexyyred", "Pound Town")],
+            catalogue_artists: vec![artist("Sexyy Red"), Card { art: None, ..artist("Sexy Red") }],
+            fans: vec![("id-sexyyred", 80_865), ("id-sexyred", 3)],
+            ..Default::default()
+        };
+        assert_eq!(picked("sexy red", sexy).0, "artist:Sexyy Red");
+        // A song of the name far down the records, by nobody answered first, doesn't take
+        // the place of an artist spelled as searched.
+        let sunflower = Canned {
+            catalogue: vec![rec("deezer:1", "Someone", "deezer:x", "Sunflower Seeds"), rec("deezer:2", "Another", "deezer:y", "Yellow"), rec("deezer:3", "Nobody Known", "deezer:z", "Sunflower")],
+            catalogue_artists: vec![named_artist("deezer:sf", "Sunflower")],
+            ..Default::default()
+        };
+        assert_eq!(picked("sunflower", sunflower).0, "artist:Sunflower");
+    }
+
+    #[test]
+    fn an_artist_whose_count_is_unsaid_or_who_has_only_singles_stays() {
+        // Not said is not none: kept, and recommended.
+        let (top, shelf) = picked("paint the town red", paint_the_town_red(None));
+        assert_eq!((top.as_str(), shelf), ("song:Paint The Town Red by Doja Cat", vec!["Doja Cat".to_owned(), "Paint The Town Red".to_owned()]));
+        // A single is a release (the catalogue's count is of every release).
+        assert_eq!(picked("paint the town red", paint_the_town_red(Some(1))).1, ["Doja Cat", "Paint The Town Red"]);
+        // And searched for by name, either is the top result.
+        for releases in [vec![], vec![("deezer:v", 1)]] {
+            let vela = Canned { catalogue: vec![rec("deezer:1", "Vela", "deezer:v", "Low Tide")], catalogue_artists: vec![named_artist("deezer:v", "Vela")], releases, ..Default::default() };
+            assert_eq!(picked("vela", vela), ("artist:Vela".to_owned(), vec!["Vela".to_owned()]));
+        }
+    }
+
+    #[test]
+    fn a_self_titled_song_leaves_the_artist_the_top_result() {
+        let src = Canned {
+            catalogue: vec![rec("deezer:1", "Bad Company", "deezer:bc", "Bad Company"), rec("deezer:2", "Bad Company", "deezer:bc", "Feel Like Makin' Love")],
+            catalogue_artists: vec![named_artist("deezer:bc", "Bad Company")],
+            releases: vec![("deezer:bc", 30)],
+            ..Default::default()
+        };
+        assert_eq!(picked("bad company", src).0, "artist:Bad Company");
+        // Their song credited to a second entry of their name, followed more: still them.
+        let twice = Canned {
+            catalogue: vec![rec("deezer:1", "Bad Company", "deezer:bc2", "Bad Company")],
+            catalogue_artists: vec![named_artist("deezer:bc", "Bad Company")],
+            fans: vec![("deezer:bc", 500_000), ("deezer:bc2", 600_000)],
+            ..Default::default()
+        };
+        assert_eq!(picked("bad company", twice).0, "artist:Bad Company");
+        // Leading the records by a song of the same name, the artist the service puts first is still who is meant.
+        let weezer = Canned {
+            catalogue: vec![rec("deezer:1", "Weezer", "deezer:wz", "Weezer"), rec("deezer:2", "Someone Else", "deezer:se", "Weezer")],
+            catalogue_artists: vec![named_artist("deezer:wz", "Weezer"), named_artist("deezer:se", "Someone Else")],
+            ..Default::default()
+        };
+        assert_eq!(picked("weezer", weezer).0, "artist:Weezer");
+    }
+
+    #[test]
+    fn an_artist_with_no_release_listed_but_songs_found_stays() {
+        // Thierry Hazard: 17,570 following, no release listed, his songs in the answers.
+        let hazard = |credit_id: &str| Canned {
+            catalogue: vec![rec("deezer:1", "Thierry Hazard", credit_id, "Le jerk"), rec("deezer:2", "Thierry Hazard", credit_id, "Poupée psychédélique")],
+            catalogue_artists: vec![named_artist("deezer:th", "Thierry Hazard")],
+            releases: vec![("deezer:th", 0)],
+            fans: vec![("deezer:th", 17_570)],
+            ..Default::default()
+        };
+        assert_eq!(picked("thierry hazard", hazard("deezer:th")), ("artist:Thierry Hazard".to_owned(), vec!["Thierry Hazard".to_owned()]));
+        // A song whose credit carries no id is theirs by name.
+        assert_eq!(picked("thierry hazard", hazard("")), ("artist:Thierry Hazard".to_owned(), vec!["Thierry Hazard".to_owned()]));
+        // Credited by id to someone else of that name: not theirs, and they go.
+        assert_eq!(picked("thierry hazard", hazard("deezer:other")).1, Vec::<String>::new());
+        // No release listed and none of their songs found: left out, named or not.
+        let nobody = Canned {
+            catalogue: vec![rec("deezer:1", "Someone Else", "deezer:se", "Nobody Here At All")],
+            catalogue_artists: vec![named_artist("deezer:nh", "Nobody Here"), named_artist("deezer:se", "Someone Else")],
+            releases: vec![("deezer:nh", 0), ("deezer:se", 3)],
+            ..Default::default()
+        };
+        let (top, shelf) = picked("nobody here", nobody);
+        assert_ne!(top, "artist:Nobody Here");
+        assert_eq!(shelf, ["Someone Else"]);
+    }
+
+    /// "paint the town red" as Deezer answered it (2026-12-12): its artist search, in
+    /// order, with each one's id, releases (`nb_album`), following and whether it had a
+    /// picture of its own; and its song search, Doja Cat's song first and four of the
+    /// first five hers, one by Ned Gee. (The other songs' titles and ids, Ned Gee's id
+    /// and place, and whether Red House Painters and Paint The Town Rad! had pictures
+    /// weren't noted: those are stand-ins, marked.)
+    #[test]
+    fn paint_the_town_red_as_the_catalogue_answers_it() {
+        let pic = |p: &str| format!("https://cdn-images.dzcdn.net/images/artist/{p}/500x500-000000-80-0-0.jpg");
+        let answer = serde_json::json!({"data": [
+            {"id": 5578942u64, "name": "Doja Cat", "nb_album": 56, "nb_fan": 2_538_167u64, "picture_big": pic("00000000000000000000000000000001"), "type": "artist"},
+            {"id": 1326410u64, "name": "Paint The Town Red", "nb_album": 2, "nb_fan": 138, "picture_big": pic("00000000000000000000000000000002"), "type": "artist"},
+            {"id": 420004702u64, "name": "Paint The Town Red", "nb_album": 1, "nb_fan": 0, "picture_big": pic(""), "type": "artist"},
+            // (Stand-in: no picture said for these two.)
+            {"id": 2068u64, "name": "Red House Painters", "nb_album": 8, "nb_fan": 9064, "type": "artist"},
+            {"id": 171390417u64, "name": "Paint The Town Rad!", "nb_album": 2, "nb_fan": 6, "type": "artist"},
+        ]});
+        let doja = |uri: &str, name: &str| rec(uri, "Doja Cat", "deezer:5578942", name);
+        let src = Canned {
+            catalogue: vec![
+                doja("deezer:t1", "Paint The Town Red"),
+                // (Stand-ins: titles and ids.)
+                doja("deezer:t2", "Paint The Town Red (Clean)"),
+                doja("deezer:t3", "Paint The Town Red (Sped Up)"),
+                doja("deezer:t4", "Paint The Town Red (Instrumental)"),
+                rec("deezer:t5", "Ned Gee", "", "Paint The Town Red"),
+            ],
+            catalogue_artists: catalog::found_artists(&answer),
+            fans: vec![("deezer:5578942", 2_538_167), ("deezer:1326410", 138), ("deezer:420004702", 0), ("deezer:2068", 9064), ("deezer:171390417", 6)],
+            releases: vec![("deezer:5578942", 56), ("deezer:1326410", 2), ("deezer:420004702", 1), ("deezer:2068", 8), ("deezer:171390417", 2)],
+            ..Default::default()
+        };
+        let (top, shelf) = picked("paint the town red", src);
+        assert_eq!(top, "song:Paint The Town Red by Doja Cat");
+        // The namesake with two albums and a picture stays among the artists; the one
+        // nobody follows with the grey stand-in, and the six-following one without a
+        // picture, are left out as before (`catalog::too_few_fans`).
+        assert_eq!(shelf, ["Doja Cat", "Paint The Town Red", "Red House Painters"]);
+    }
+
+    #[test]
+    fn a_playlist_of_ones_own_named_as_searched_wins_where_it_did() {
+        let own = [Card { id: "own:1".into(), name: "Lumen".into(), ..Default::default() }];
+        let lumen = |artists: Vec<Card>| Canned {
+            catalogue: vec![rec("deezer:1", "Big Artist", "deezer:big", "Lumen")],
+            catalogue_artists: artists,
+            fans: vec![("deezer:big", 1_000_000), ("deezer:ls", 400)],
+            ..Default::default()
+        };
+        // No artist of the name: a song spelled as searched and the listener's playlist
+        // spelled so tie, and the song leads (as it did before any of this).
+        assert_eq!(picked_beside("lumen", lumen(vec![]), &own).0, "song:Lumen by Big Artist");
+        // An artist only a slip of the keys away ("Lumens") never outranked that playlist,
+        // and still doesn't: the playlist, not the song.
+        let lumens = vec![named_artist("deezer:big", "Big Artist"), named_artist("deezer:ls", "Lumens")];
+        assert_eq!(picked_beside("lumen", lumen(lumens), &own).0, "playlist:Lumen");
+    }
+
+    /// An artist the catalogue lists no release for, whose songs this search found on
+    /// Spotify: Spotify credits them by its own id (non-empty), which is never the
+    /// catalogue's, so the name says whose they are. (The Spotify id is a stand-in.)
+    #[test]
+    fn an_artist_with_no_release_listed_stays_for_songs_of_theirs_from_spotify() {
+        let src = Canned {
+            spotify: Some(vec![rec("spotify:track:1", "Thierry Hazard", "3RqVQbFQhUjB5kCJQjZBkM", "Le jerk")]),
+            catalogue_artists: vec![named_artist("deezer:th", "Thierry Hazard")],
+            releases: vec![("deezer:th", 0)],
+            ..Default::default()
+        };
+        assert_eq!(picked("thierry hazard", src), ("artist:Thierry Hazard".to_owned(), vec!["Thierry Hazard".to_owned()]));
+    }
+
+    /// "tim mcgraw": Deezer's artists as it answered them (2026-12-12), Tim McGraw first.
+    fn tim_mcgraw_answered() -> Vec<Card> {
+        [("deezer:333", "Tim McGraw"), ("deezer:347", "Kenny Chesney"), ("deezer:8638", "Blake Shelton"), ("deezer:4770", "Brooks & Dunn"), ("deezer:2554", "Brad Paisley"), ("deezer:281865", "The Chicks")].iter().map(|(id, n)| named_artist(id, n)).collect()
+    }
+
+    #[test]
+    fn an_artist_answered_first_keeps_their_name_against_a_famous_song_of_it() {
+        // Taylor Swift's "Tim McGraw" leading the records (a stand-in: Deezer led with
+        // Post Malone's "Wrong Ones", then Tim McGraw's own), her following (a stand-in)
+        // far above his. Tim McGraw is the artist the catalogue answered first.
+        let tim = |artists: Vec<Card>| Canned {
+            catalogue: vec![rec("deezer:s1", "Taylor Swift", "deezer:ts", "Tim McGraw"), rec("deezer:s2", "Tim McGraw", "deezer:333", "Don't Take The Girl"), rec("deezer:s3", "Tim McGraw", "deezer:333", "Humble And Kind")],
+            catalogue_artists: artists,
+            fans: vec![("deezer:333", 380_977), ("deezer:ts", 12_000_000)],
+            releases: vec![("deezer:333", 46)],
+            ..Default::default()
+        };
+        assert_eq!(picked("tim mcgraw", tim(tim_mcgraw_answered())).0, "artist:Tim McGraw");
+        // Even answered below her, songs of his own among the records keep him.
+        assert_eq!(picked("tim mcgraw", tim(vec![named_artist("deezer:ts", "Taylor Swift"), named_artist("deezer:333", "Tim McGraw")])).0, "artist:Tim McGraw");
+        // The records as Deezer answered them: his own.
+        let real = Canned { catalogue: vec![rec("deezer:r1", "Post Malone", "deezer:7543848", "Wrong Ones"), rec("deezer:r2", "Tim McGraw", "deezer:333", "Don't Take The Girl")], catalogue_artists: tim_mcgraw_answered(), ..Default::default() };
+        assert_eq!(picked("tim mcgraw", real).0, "artist:Tim McGraw");
+    }
+
+    #[test]
+    fn a_spotify_artist_answered_first_keeps_their_name_with_nothing_said_of_following() {
+        // Spotify's answer: the artist first, no following said, and the only record of
+        // the name someone else's whom Spotify didn't answer at all. (Stand-in ids.)
+        let src = Canned {
+            spotify: Some(vec![rec("spotify:track:1", "Taylor Swift", "06HL4z0CvFAxyc27GXpf02", "Tim McGraw")]),
+            spotify_artists: vec![named_artist("6roFdX1y5BYSbp60OTJWMd", "Tim McGraw")],
+            ..Default::default()
+        };
+        assert_eq!(picked("tim mcgraw", src).0, "artist:Tim McGraw");
+    }
+
+    #[test]
+    fn a_remix_or_cover_titled_after_an_artist_is_not_the_song_meant() {
+        // "Creep (Acoustic)" is not "Creep", even by the artist answered first.
+        let creep = |songs: Vec<Track>| Canned {
+            catalogue: songs,
+            catalogue_artists: vec![named_artist("deezer:399", "Radiohead"), named_artist("deezer:13046819", "Creepy Nuts"), named_artist("deezer:490681", "Creep")],
+            releases: vec![("deezer:399", 45), ("deezer:13046819", 44), ("deezer:490681", 79)],
+            ..Default::default()
+        };
+        assert_eq!(picked("creep", creep(vec![rec("deezer:1", "Radiohead", "deezer:399", "Creep (Acoustic)"), rec("deezer:2", "Creepy Nuts", "deezer:13046819", "Otonoke")])).0, "artist:Creep");
+        // Radiohead's "Creep" itself, as Deezer answered it first: the song.
+        assert_eq!(picked("creep", creep(vec![rec("deezer:1", "Radiohead", "deezer:399", "Creep"), rec("deezer:2", "Stone Temple Pilots", "deezer:4435", "Creep")])).0, "song:Creep by Radiohead");
+        // The first "Creep" by someone the service didn't answer first: the artist.
+        assert_eq!(picked("creep", creep(vec![rec("deezer:1", "Stone Temple Pilots", "deezer:4435", "Creep"), rec("deezer:2", "Radiohead", "deezer:399", "Creep")])).0, "artist:Creep");
+        // A cover named after the artist, by someone not answered: the artist.
+        let drake = Canned { catalogue: vec![rec("deezer:1", "Cover Kids", "deezer:ck", "Drake (Cover)")], catalogue_artists: vec![named_artist("deezer:d", "Drake")], ..Default::default() };
+        assert_eq!(picked("drake", drake).0, "artist:Drake");
+    }
+
+    #[test]
+    fn a_credit_without_an_id_is_not_taken_for_an_artist_without_one() {
+        // Spotify's answer with no id said for the namesake, nor for the credit of Doja
+        // Cat's song: an empty id is nobody's, so her song is not the namesake's.
+        let src = Canned {
+            spotify: Some(vec![rec("spotify:track:1", "Doja Cat", "", "Paint The Town Red")]),
+            spotify_artists: vec![named_artist("5cj0lLjcoR7YOSnhnX0Po5", "Doja Cat"), named_artist("", "Paint The Town Red")],
+            ..Default::default()
+        };
+        assert_eq!(picked("paint the town red", src).0, "song:Paint The Town Red by Doja Cat");
+    }
+
+    #[test]
+    fn a_search_of_symbols_names_no_song_titled_in_symbols() {
+        // "$$$" reads as "sss" for a name, but a title has nothing to compare it by.
+        let src = Canned {
+            catalogue: vec![rec("deezer:1", "Someone", "deezer:a", "???")],
+            catalogue_artists: vec![named_artist("deezer:a", "Someone"), named_artist("deezer:b", "$$$")],
+            ..Default::default()
+        };
+        assert_eq!(picked("$$$", src).0, "artist:$$$");
+    }
+
+    /// Signed in to Spotify: its answer for "paint the town red" with the namesake first
+    /// (Spotify's order here is a stand-in, as are its ids), its first song Doja Cat's;
+    /// the catalogue's artists as Deezer answered them, or none (`deezer`).
+    fn signed_in_paint(deezer: Vec<Card>) -> Canned {
+        Canned {
+            spotify: Some(vec![rec("spotify:track:1", "Doja Cat", "sp-doja", "Paint The Town Red"), rec("spotify:track:2", "Doja Cat", "sp-doja", "Agora Hills")]),
+            spotify_artists: vec![named_artist("sp-pttr", "Paint The Town Red"), named_artist("sp-doja", "Doja Cat")],
+            catalogue_artists: deezer,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn signed_in_the_song_wins_when_either_service_answers_its_artist_first() {
+        let deezer = vec![named_artist("deezer:5578942", "Doja Cat"), named_artist("deezer:1326410", "Paint The Town Red")];
+        assert_eq!(picked("paint the town red", signed_in_paint(deezer)).0, "song:Paint The Town Red by Doja Cat");
+        // No artists from the catalogue: nothing says Doja Cat comes first, the artist stays.
+        assert_eq!(picked("paint the town red", signed_in_paint(Vec::new())).0, "artist:Paint The Town Red");
+    }
+
+    #[test]
+    fn signed_in_an_artist_with_songs_of_their_own_stays_whoever_is_answered_first() {
+        // (Spotify's ids and orders are stand-ins; the catalogue's are as Deezer answered.)
+        let signed_in = |q: &str, spotify_artists: Vec<Card>, songs: Vec<Track>, deezer: Vec<Card>| picked(q, Canned { spotify: Some(songs), spotify_artists, catalogue_artists: deezer, ..Default::default() }).0;
+        let sp = |id: &str, name: &str| named_artist(id, name);
+        // Taylor Swift's "Tim McGraw" first, his own songs after.
+        let tim = vec![rec("spotify:track:1", "Taylor Swift", "sp-ts", "Tim McGraw"), rec("spotify:track:2", "Tim McGraw", "sp-tm", "Humble And Kind")];
+        assert_eq!(signed_in("tim mcgraw", vec![sp("sp-tm", "Tim McGraw")], tim.clone(), tim_mcgraw_answered()), "artist:Tim McGraw");
+        // Even were Taylor Swift the first artist of either answer.
+        assert_eq!(signed_in("tim mcgraw", vec![sp("sp-ts", "Taylor Swift"), sp("sp-tm", "Tim McGraw")], tim.clone(), vec![named_artist("deezer:ts", "Taylor Swift"), named_artist("deezer:333", "Tim McGraw")]), "artist:Tim McGraw");
+        // Five Finger Death Punch's "Bad Company" first, the band's own after.
+        let company = vec![rec("spotify:track:1", "Five Finger Death Punch", "sp-ffdp", "Bad Company"), rec("spotify:track:2", "Bad Company", "sp-bc", "Feel Like Makin' Love")];
+        let deezer = vec![named_artist("deezer:3613", "Bad Company"), named_artist("deezer:3381", "Journey"), named_artist("deezer:2210", "Peter Frampton")];
+        assert_eq!(signed_in("bad company", vec![sp("sp-bc", "Bad Company")], company.clone(), deezer), "artist:Bad Company");
+        assert_eq!(signed_in("bad company", vec![sp("sp-bc", "Bad Company")], company, vec![named_artist("deezer:158710", "Five Finger Death Punch")]), "artist:Bad Company");
+        // Drake, and Weezer with their self-titled song.
+        let drake = vec![rec("spotify:track:1", "Small Rapper", "sp-sr", "Drake"), rec("spotify:track:2", "Drake", "sp-d", "God's Plan")];
+        assert_eq!(signed_in("drake", vec![sp("sp-d", "Drake")], drake, vec![named_artist("deezer:sr", "Small Rapper"), named_artist("deezer:d", "Drake")]), "artist:Drake");
+        let weezer = vec![rec("spotify:track:1", "Weezer", "sp-wz", "Weezer"), rec("spotify:track:2", "Someone Else", "sp-se", "Weezer")];
+        assert_eq!(signed_in("weezer", vec![sp("sp-wz", "Weezer")], weezer, vec![named_artist("deezer:se", "Someone Else"), named_artist("deezer:wz", "Weezer")]), "artist:Weezer");
+        // A famous artist only Spotify knows, the catalogue answering another first (or
+        // only another), whose song of that name leads Spotify's songs.
+        let famous = vec![rec("spotify:track:1", "Other", "sp-o", "Famous"), rec("spotify:track:2", "Famous", "sp-f", "Big Hit")];
+        assert_eq!(signed_in("famous", vec![sp("sp-f", "Famous")], famous.clone(), vec![named_artist("deezer:o", "Other"), named_artist("deezer:f", "Famous")]), "artist:Famous");
+        assert_eq!(signed_in("famous", vec![sp("sp-f", "Famous")], famous, vec![named_artist("deezer:o", "Other")]), "artist:Famous");
+    }
+
+    #[test]
+    fn an_artist_only_an_uploads_service_knows_is_not_weighed_against_a_song() {
+        // A channel called "Paint The Town Red" is not one of the record services'
+        // artists: nothing they answered says how it stands against Doja Cat's song.
+        let channel = Meant { card: Card { id: "https://www.youtube.com/channel/UCpaintthetownred".into(), name: "Paint The Town Red".into(), sub: "YouTube".into(), ..Default::default() }, exact: true, on_record: false };
+        let records = vec![rec("deezer:1", "Doja Cat", "deezer:5578942", "Paint The Town Red")];
+        let deezer = vec![named_artist("deezer:5578942", "Doja Cat")];
+        assert!(!a_song_is_meant("paint the town red", &channel, &records, [&[], &deezer]));
+        // The same name as the catalogue's own artist, second there: it is.
+        let theirs = Meant { card: named_artist("deezer:1326410", "Paint The Town Red"), exact: true, on_record: true };
+        let deezer = vec![named_artist("deezer:5578942", "Doja Cat"), theirs.card.clone()];
+        assert!(a_song_is_meant("paint the town red", &theirs, &records, [&[], &deezer]));
     }
 }
