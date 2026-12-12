@@ -159,10 +159,11 @@ pub(crate) fn releases(artist: &str) -> Option<u64> {
     RELEASES.of(artist)
 }
 
-/// Whether the catalogue says an artist has nothing out at all (`nb_album` 0): their
-/// page would have nothing to play. One whose count isn't said (`None`) is not taken
-/// for empty, and one with a single has one release.
-pub(crate) fn nothing_out(releases: Option<u64>) -> bool {
+/// Whether the catalogue lists no release at all for an artist (`nb_album` 0). That
+/// alone doesn't mean nothing of theirs plays: some such artists have songs all the
+/// same (see `search::on_the_records`). One whose count isn't said (`None`) is not
+/// taken for none, and one with a single has one release.
+pub(crate) fn lists_no_releases(releases: Option<u64>) -> bool {
     releases == Some(0)
 }
 
@@ -619,7 +620,7 @@ pub fn album_songs(id: &str) -> Vec<Track> {
 
 /// The artists of a search's answer, without the entries that have nothing behind
 /// them (see `empty_stub`).
-fn found_artists(v: &Value) -> Vec<Card> {
+pub(crate) fn found_artists(v: &Value) -> Vec<Card> {
     list(v).filter(|a| !empty_stub(a)).filter_map(artist_card).collect()
 }
 
@@ -984,6 +985,6 @@ mod tests {
         assert_eq!(super::found_artists(&found).len(), 4);
         let releases = ["deezer:9100001", "deezer:9100002", "deezer:9100003", "deezer:9100004"].map(super::releases);
         assert_eq!(releases, [Some(12), Some(1), Some(0), None]);
-        assert_eq!(releases.map(super::nothing_out), [false, false, true, false]);
+        assert_eq!(releases.map(super::lists_no_releases), [false, false, true, false]);
     }
 }
