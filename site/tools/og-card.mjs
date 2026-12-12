@@ -93,18 +93,26 @@ async function frame() {
     }
     const img = sharp(readFileSync(still));
     const { width, height } = await img.metadata();
+    let part;
     if (BOX) {
       const [l, t, bw, bh] = [Math.round(BOX[0] * width), Math.round(BOX[1] * height), Math.round(BOX[2] * width), Math.round(BOX[3] * height)];
       const box = { left: l, top: t, width: Math.min(bw, width - l), height: Math.min(bh, height - t) };
-      await noCut(img.clone().extract(box));
-      return await img.extract(box).resize(FRAME_W * 2, FRAME_H * 2, { fit: "contain", position: "centre", background: { r: 0, g: 0, b: 0, alpha: 1 }, kernel: "lanczos3" }).flatten({ background: "#000000" }).png().toBuffer();
+      part = img.extract(box).resize(FRAME_W * 2, FRAME_H * 2, { fit: "contain", position: "centre", background: { r: 0, g: 0, b: 0, alpha: 1 }, kernel: "lanczos3" });
+    } else {
+      // A 16:10 crop: as tall as --span asks, or, in a frame narrower than 16:10, as wide as
+      // the frame and as tall as 16:10 allows (so the resize below crops nothing more).
+      let h = Math.min(height, Math.round(height * SPAN));
+      let w = Math.round((h * 16) / 10);
+      if (w > width) [w, h] = [width, Math.round((width * 10) / 16)];
+      const left = Math.max(0, Math.min(width - w, Math.round(width * FX - w / 2)));
+      const top = Math.max(0, Math.min(height - h, Math.round(height * FY - h / 2)));
+      part = img.extract({ left, top, width: w, height: h }).resize(FRAME_W * 2, FRAME_H * 2, { fit: "cover", kernel: "lanczos3" });
     }
-    const h = Math.min(height, Math.round(height * SPAN));
-    const w = Math.min(width, Math.round((h * 16) / 10));
-    const left = Math.max(0, Math.min(width - w, Math.round(width * FX - w / 2)));
-    const top = Math.max(0, Math.min(height - h, Math.round(height * FY - h / 2)));
-    await noCut(img.clone().extract({ left, top, width: w, height: h }));
-    return await img.extract({ left, top, width: w, height: h }).resize(FRAME_W * 2, FRAME_H * 2, { fit: "cover", kernel: "lanczos3" }).png().toBuffer();
+    // What goes into the card, on black (a see-through edge is the card's black), is what is
+    // looked at for anything cut.
+    const png = await part.flatten({ background: "#000000" }).png().toBuffer();
+    await noCut(sharp(png));
+    return png;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
