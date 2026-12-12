@@ -312,7 +312,7 @@ fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
 /// the middle of its height.
 fn text_box(text: &mut String, width: f32, height: f32) -> egui::TextEdit<'_> {
     let p = theme::pal();
-    let frame = egui::Frame::new().fill(p.hover).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(CONTROL_RADIUS).inner_margin(egui::Margin::symmetric(8, 0));
+    let frame = egui::Frame::new().fill(p.hover).stroke(egui::Stroke::new(1.0, theme::control_edge())).corner_radius(CONTROL_RADIUS).inner_margin(egui::Margin::symmetric(8, 0));
     egui::TextEdit::singleline(text).desired_width(width).min_size(vec2(width, height)).align(egui::Align2::LEFT_CENTER).frame(frame)
 }
 
@@ -366,7 +366,8 @@ pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
     let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
     let (hover, down) = (resp.hovered(), resp.is_pointer_button_down_on());
     let (off, lit) = (theme::control_look(false, hover, down), theme::control_look(true, hover, down));
-    ui.painter().rect_filled(rect, 10.0, off.fill.lerp_to_gamma(lit.fill, t));
+    // Off, its edge stands 3:1 off what it lies on, as a chip's does.
+    ui.painter().rect(rect, 10.0, off.fill.lerp_to_gamma(lit.fill, t), egui::Stroke::new(1.0, off.edge.lerp_to_gamma(lit.edge, t)), egui::StrokeKind::Inside);
     let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
     ui.painter().circle_filled(pos2(x, rect.center().y), 7.0, p.dim.lerp_to_gamma(p.on_accent(), t));
     if resp.has_focus() {
@@ -407,7 +408,7 @@ pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize
         })
         .collect();
     let painter = ui.painter();
-    painter.rect(track, height / 2.0, p.hover, egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    painter.rect(track, height / 2.0, p.hover, egui::Stroke::new(1.0, theme::control_edge()), egui::StrokeKind::Inside);
     let hovered = resp.hover_pos().and_then(|at| cells.iter().position(|c| c.contains(at)));
     if let Some(lit) = cells.get(now) {
         // (Slid from where it was, measured from the track, so scrolling never moves it.)
@@ -4300,8 +4301,8 @@ mod tests {
         }
     }
 
-    /// A box being typed in is ringed in the accent, its edge and a soft band outside
-    /// it; one that isn't has only its hairline edge.
+    /// A box being typed in is ringed in the accent, its edge and a band outside it;
+    /// one that isn't has only its hairline edge.
     #[test]
     fn a_box_being_typed_in_is_ringed_in_the_accent() {
         let ctx = egui::Context::default();
@@ -4342,7 +4343,9 @@ mod tests {
         assert!(focused, "a click in the box doesn't start typing in it");
         assert_eq!(rings.len(), 2, "{rings:?}");
         assert!(rings.iter().any(|(rect, width, colour)| *width == 1.0 && *colour == accent && (rect.width() - boxed.width()).abs() <= 1.0), "{rings:?}");
-        assert!(rings.iter().any(|(_, width, colour)| *width == 2.0 && *colour == accent.gamma_multiply(0.35)), "{rings:?}");
+        // (A band of the accent itself: a soft one stood 2.3:1 off the page beside an
+        // edge as strong as a control's.)
+        assert!(rings.iter().any(|(rect, width, colour)| *width == 2.0 && *colour == accent && (rect.width() - boxed.width()).abs() <= 1.0), "{rings:?}");
     }
 
     /// "Edit profile" in the account menu: the Account chapter lit, no search left

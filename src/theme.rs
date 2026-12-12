@@ -1184,8 +1184,12 @@ impl Palette {
             let fill = if step > 0.0 { self.step_off(self.accent, ink, step) } else { self.accent };
             return ControlLook { fill, edge: fill, ink };
         }
-        let fill = self.hover.lerp_to_gamma(Color32::from_rgb(self.text.r(), self.text.g(), self.text.b()), 0.08 * step);
-        ControlLook { fill, edge: self.control_edge(grounds), ink: self.text }
+        // (Over a bright wallpaper the fill has little room to lighten and keep its
+        // words: the edge says it too, going toward the words.)
+        let text = Color32::from_rgb(self.text.r(), self.text.g(), self.text.b());
+        let fill = self.wash(self.hover, text, 0.08 * step, self.text, grounds);
+        let edge = self.control_edge(grounds);
+        ControlLook { fill, edge: if step > 0.0 { edge.lerp_to_gamma(text, 0.75) } else { edge }, ink: self.text }
     }
 
     /// `fill` pointed at (`steps` 1) or pressed (2), with `ink` on it: moved away from
@@ -1210,6 +1214,19 @@ impl Palette {
             k += 0.02;
         }
         fill.lerp_to_gamma(ink, k)
+    }
+
+    /// `base` washed `k` of the way to `tone` (an unlit control pointed at), or as
+    /// much less as keeps `ink` on it readable over every surface the tiles over
+    /// `grounds` give (the secondary pill's words were 3.74:1 over a white wallpaper).
+    pub fn wash(&self, base: Color32, tone: Color32, k: f32, ink: Color32, grounds: &[Color32]) -> Color32 {
+        let all: Vec<Color32> = grounds.iter().flat_map(|g| self.surfaces(*g)).collect();
+        let reads = |k: f32| all.iter().all(|on| contrast(ink, over(base.lerp_to_gamma(tone, k), *on)) >= TEXT_CONTRAST);
+        let mut k = k;
+        while k > 0.0 && !reads(k) {
+            k = (k - 0.01).max(0.0);
+        }
+        base.lerp_to_gamma(tone, k)
     }
 
     /// The fill of text boxes: a step darker than the tiles either way.
@@ -1276,6 +1293,10 @@ fn grounds_now(p: &Palette) -> Vec<Color32> {
 
 /// The current theme as its tiles are filled now.
 fn pal_now() -> (Palette, Vec<Color32>) {
+    #[cfg(test)]
+    if let Some(ground) = LENT_GROUND.with(|g| g.get()) {
+        return (pal(), vec![ground]);
+    }
     let mut p = pal();
     let grounds = grounds_now(&p);
     p.tile = tile_fill(&p);
@@ -1315,6 +1336,12 @@ pub struct ControlLook {
 pub fn control_look(on: bool, hover: bool, down: bool) -> ControlLook {
     let (p, grounds) = pal_now();
     p.control_look(&grounds, on, hover, down)
+}
+
+/// `base` washed toward `tone` under `ink`, now (see `Palette::wash`).
+pub fn wash(base: Color32, tone: Color32, k: f32, ink: Color32) -> Color32 {
+    let (p, grounds) = pal_now();
+    p.wash(base, tone, k, ink, &grounds)
 }
 
 /// The edge of a control, now (see `Palette::control_edge`).
@@ -1768,6 +1795,30 @@ impl Drop for Lent {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What the tiles lie over, lent with the colours (see `lend_on`).
+    static LENT_GROUND: std::cell::Cell<Option<Color32>> = const { std::cell::Cell::new(None) };
+}
+
+/// `lend` for a test: the colours as a theme is on screen (its tile as solid as it is
+/// over `ground`), and `ground` as what its tiles lie over, so what is drawn works out
+/// its edges and inks as it would over that wallpaper or picture.
+#[cfg(test)]
+pub(crate) struct LentOn(#[allow(dead_code)] Lent, Option<Color32>);
+
+#[cfg(test)]
+pub(crate) fn lend_on(palette: Palette, ground: Color32) -> LentOn {
+    LentOn(lend(palette), LENT_GROUND.with(|g| g.replace(Some(ground))))
+}
+
+#[cfg(test)]
+impl Drop for LentOn {
+    fn drop(&mut self) {
+        LENT_GROUND.with(|g| g.set(self.1));
+    }
+}
+
 /// The colours a picture gives.
 fn palette_of(img: &image::RgbImage) -> Palette {
     // Two hue votes over a thumbnail: `area` finds the colour that covers the most of
@@ -1938,7 +1989,9 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     v.widgets.inactive.bg_fill = p.hover;
     v.widgets.inactive.weak_bg_fill = p.hover;
     v.widgets.hovered.bg_fill = p.accent.gamma_multiply(0.35);
-    v.widgets.hovered.weak_bg_fill = p.accent.gamma_multiply(0.25);
+    // (As much less than a quarter as keeps a button's words readable on it: 4.13:1
+    // over a white wallpaper.)
+    v.widgets.hovered.weak_bg_fill = p.under_text(0.25, grounds);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
     v.widgets.active.bg_fill = p.under_text(0.5, grounds);
     v.widgets.active.weak_bg_fill = p.under_text(0.4, grounds);

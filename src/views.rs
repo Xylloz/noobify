@@ -9984,15 +9984,15 @@ pub(crate) fn control_chip(ui: &mut Ui, label: &str, on: bool) -> egui::Response
 }
 
 /// The ring round a control the keys are on (Tab went to it): its edge in the accent
-/// (on one lit in the accent, in its words' colour) and a soft band of the accent
-/// outside it, as a box being typed in has, so where the keys are is never in doubt.
-/// On whole pixels.
+/// (on one lit in the accent, in its words' colour) and a band of the accent outside
+/// it, 3:1 off what it lies on (a soft band was 2.3:1 beside an edge as strong as a
+/// control's), so where the keys are is never in doubt. On whole pixels.
 pub(crate) fn ring_for_keys(ui: &Ui, rect: Rect, radius: f32, lit: bool) {
     let p = pal();
     let rect = snap(ui, rect);
     let ring = if lit { p.on_accent() } else { p.accent };
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
-    ui.painter().rect_stroke(rect, radius + 2.0, Stroke::new(2.0, p.accent.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+    ui.painter().rect_stroke(rect, radius + 2.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Outside);
 }
 
 /// How wide `control_chip` comes out for `label`: its words, its padding and its edge.
@@ -13380,14 +13380,24 @@ fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), enabled && (resp.hovered() || resp.has_focus()), 0.12);
     let down = if enabled { pressed(ui, &resp) } else { 0.0 };
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
+    // Lit pointed at: a step off its words (never toward them: Light's was 4.11:1);
+    // a little back pressed, as it shrinks. Off: a wash of the tone, as much as keeps
+    // its words readable, its edge as a control's (3:1 off what it lies on).
     let (fill, edge, ink) = if !enabled {
         (p.hover.gamma_multiply(0.45), p.border.gamma_multiply(0.6), p.dim.gamma_multiply(0.55))
     } else if on {
-        (tone.lerp_to_gamma(Color32::WHITE, 0.12 * lit - 0.08 * down), tone, p.on(tone))
+        (tone.lerp_to_gamma(p.step_off(tone, p.on(tone), 1.0), lit * (1.0 - 0.5 * down)), tone, p.on(tone))
     } else {
-        (p.hover.lerp_to_gamma(tone, 0.18 * lit), p.border.lerp_to_gamma(tone, lit), p.text)
+        let edge = theme::control_edge();
+        // (Its edge goes to the tone pointed at, or toward its words where the tone is
+        // too close to the edge to show.)
+        let hot = if theme::contrast(tone, edge) >= 1.5 { tone } else { edge.lerp_to_gamma(p.text, 0.6) };
+        (theme::wash(p.hover, tone, 0.18 * lit, p.text), edge.lerp_to_gamma(hot, lit), p.text)
     };
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    if enabled && resp.has_focus() {
+        ring_for_keys(ui, rect, rect.height() / 2.0, on);
+    }
     if icon_only {
         icon_at(ui, rect.center(), words, 12.5 - 0.6 * down, ink);
         let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
