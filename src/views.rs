@@ -3062,7 +3062,7 @@ impl App {
             // (A search lists its songs in full only on its Songs tab.)
             if !shown.is_empty() && (!searching || self.search_tab.1 == 1) {
                 if round {
-                    ui.label(RichText::new(if channel { "Latest uploads" } else if top_five { "Popular" } else { concat!("On ", crate::os::this_pc!()) }).size(19.0).strong().family(theme::bold()));
+                    ui.label(RichText::new(if channel { "Latest uploads" } else if top_five && self.page.newest { "Songs" } else if top_five { "Popular" } else { concat!("On ", crate::os::this_pc!()) }).size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
                 }
                 // A playlist made here, in its own order: its songs can be dragged about.
@@ -10608,10 +10608,12 @@ fn an_artist_s_page_from_this_pc_lists_all_that_is_here() {
         let page = crate::artists::offline_page(&r, &pool, false).unwrap();
         assert!(page.here && page.tracks.len() == 7 && !top_five(Some(&r.id), page.here));
     }
-    let src = include_str!("views.rs");
+    // (A page whose songs are an artist's newest release's, none best known, heads
+    // them "Songs", as a search does: they are not their most played.) CRLF or LF.
+    let src = include_str!("views.rs").replace("\r\n", "\n");
     let code = &src[..src.find("#[cfg(test)]").unwrap()];
     assert!(code.contains("let top_five = top_five(artist.as_deref(), self.page.here);"));
-    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five { \"Popular\" } else { concat!(\"On \", crate::os::this_pc!()) }"));
+    assert!(code.contains("if channel { \"Latest uploads\" } else if top_five && self.page.newest { \"Songs\" } else if top_five { \"Popular\" } else { concat!(\"On \", crate::os::this_pc!()) }"));
 }
 
 /// For You with nothing to list says why. Off the internet that is the reason, by

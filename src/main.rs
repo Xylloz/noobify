@@ -364,6 +364,11 @@ struct Page {
     /// `artists::ArtistViewModel`): all of them are listed, as what is here.
     #[serde(skip)]
     here: bool,
+    /// An artist's page whose songs are those of their newest release, the catalogue
+    /// having none of theirs as best known (see `catalog::top_or_newest`): they are
+    /// listed as "Songs", not as "Popular".
+    #[serde(default)]
+    newest: bool,
     /// Quick-access tiles at the top of Home.
     tiles: Vec<(Kind, Card)>,
     tracks: Vec<Track>,
@@ -1945,7 +1950,9 @@ fn catalogue_artist(c: &Card, id: u64, put: Put, alive: &dyn Fn() -> bool) -> Re
     // The same line as every artist page has.
     let since = first_year(&albums.iter().chain(&singles).chain(&compilations).collect::<Vec<_>>());
     let facts = artist_facts(since, [albums.len(), singles.len(), compilations.len(), 0], followers);
-    put(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
+    // (With none best known, the songs of their newest release: see `catalog::top_or_newest`.)
+    let (tracks, newest) = catalog::top_or_newest(catalog::top(&c.id, 10), &[&albums, &singles, &compilations], alive, &mut |id| catalog::album(id).map(|a| a.1).unwrap_or_default());
+    put(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks, newest, ..Default::default() }));
     let station = vec![artist_radio(&c.id, &name, art)];
     let rows = [("Albums", Kind::Album, albums), ("Singles and EPs", Kind::Album, singles), ("Compilations", Kind::Album, compilations), ("Radio", Kind::Radio, station), ("Fans also like", Kind::Artist, catalog::related(&c.id))];
     for (title, kind, cards) in rows {
@@ -2048,6 +2055,7 @@ const POPULAR: usize = 10;
 ///   catalogue's): no banner, no "Channel". Otherwise it is the channel's, as ever.
 /// - Popular: the best known songs of the first entry that has any, topped up with
 ///   the Topic channel's songs not among them (each song once, see `youtube::same_song`).
+///   When that entry's are its newest release's instead (`Page::newest`), so is the page.
 /// - Then the releases (the catalogue's albums when Spotify's entry has none), the
 ///   channels' uploads ("Videos"), the SoundCloud profile's ("On SoundCloud"), the
 ///   radio and those fans also like.
@@ -2057,7 +2065,8 @@ fn assemble(me: &str, parts: Vec<(kinship::Member, Page)>) -> Page {
     let profiles: Vec<&(kinship::Member, Page)> = parts.iter().filter(|(m, p)| m.profile() && loaded(p)).collect();
     let artist = !profiles.is_empty();
     let head = parts.iter().find(|(_, p)| loaded(p)).map(|(_, p)| p).unwrap_or(&own);
-    let base = if artist { profiles.iter().map(|(_, p)| &p.tracks).find(|t| !t.is_empty()).cloned().unwrap_or_default() } else { own.tracks.clone() };
+    let based = if artist { profiles.iter().map(|(_, p)| p).find(|p| !p.tracks.is_empty()) } else { Some(&own) };
+    let base = based.map(|p| p.tracks.clone()).unwrap_or_default();
     let topic: Vec<Track> = if artist { parts.iter().filter(|(m, _)| m.rank == 4).flat_map(|(_, p)| p.tracks.iter().cloned()).collect() } else { Vec::new() };
     let mut tracks: Vec<Track> = Vec::new();
     for (extra, t) in base.into_iter().map(|t| (false, t)).chain(topic.into_iter().map(|t| (true, t))) {
@@ -2113,6 +2122,8 @@ fn assemble(me: &str, parts: Vec<(kinship::Member, Page)>) -> Page {
         banner: if artist { None } else { own.banner.clone() },
         link: own.link.clone(),
         tracks,
+        // (Songs of the newest release, as the entry they are from says.)
+        newest: based.is_some_and(|p| p.newest),
         sections,
         kin: parts.iter().filter(|(m, _)| m.id != me).map(|(m, _)| m.clone()).collect(),
         ..Default::default()
@@ -2396,7 +2407,8 @@ fn behind(kind: Kind, id: &str) -> Behind<'_> {
 }
 
 /// The songs behind a card, without opening its page: a playlist's (one made here,
-/// or Spotify's less those taken out here), an album's, an artist's best known, a
+/// or Spotify's less those taken out here), an album's, an artist's best known (the
+/// catalogue's newest release's songs when it has none: see `catalog::songs_of`), a
 /// crate's, a YouTube or SoundCloud playlist's, Liked Songs (those liked here, and
 /// Spotify's as last seen). What its cover's play button plays, and what a list's
 /// radio is found around when opened from its card.
@@ -2444,7 +2456,7 @@ fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: 
             None => youtube::music_only(youtube::playlist_counted(&c.id).into_iter().map(|(t, _)| t).collect()),
         }),
         Kind::Album if catalog::is_found(&c.id) => catalog::album(&c.id).map(|a| a.1).ok_or("That album could not be found".to_owned()),
-        Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::top(&c.id, 20)),
+        Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::songs_of(&c.id, 20)),
         Kind::Album => match session_player.map(|p| p.album(&c.id)) {
             Some(Ok(album)) => Ok(album.tracks),
             _ => need().and_then(|api| api.album(&c.id)).map(|a| a.tracks),
@@ -8594,6 +8606,38 @@ mod kin_pages {
         assert_eq!(p.tracks[0].name, "Paper Moons");
         assert_eq!(p.sections[0].cards[0].id, "BLOOM Albums");
         assert_eq!(p.sections[1].title, "Singles and EPs");
+        assert!(!p.newest);
+    }
+
+    /// The catalogue's songs of an artist's newest release (none best known) stay
+    /// said to be that on the page put together, and only where they are its songs.
+    #[test]
+    fn songs_of_the_newest_release_stay_so_when_put_together() {
+        let spotify = page("artist", "Bloom", "Since 2014", Vec::new(), &["Albums"]);
+        let deezer = Page { newest: true, ..page("artist", "BLOOM", "1,200 followers", vec![rec("Intro", 1)], &["Albums"]) };
+        let p = assemble(&kinship::kin_id(SPOTIFY), vec![(member(SPOTIFY, 0), spotify.clone()), (member("deezer:7", 1), deezer.clone())]);
+        assert!(p.newest && p.tracks[0].name == "Intro");
+        // Spotify's best known come first, and are best known.
+        let spotify = Page { tracks: vec![rec("Glass River", 1)], ..spotify };
+        let p = assemble(&kinship::kin_id(SPOTIFY), vec![(member(SPOTIFY, 0), spotify), (member("deezer:7", 1), deezer)]);
+        assert!(!p.newest && p.tracks[0].name == "Glass River");
+    }
+
+    /// The catalogue's artist page and an artist card's play button take their songs
+    /// through `catalog::top_or_newest` (the page while it is still wanted); the
+    /// artist's page sends on whether they are the newest release's. (CRLF or LF.)
+    #[test]
+    fn the_catalogues_artist_songs_go_through_top_or_newest() {
+        let src = include_str!("main.rs").replace("\r\n", "\n");
+        // (Each function's own text: this test's would match anything.)
+        let body = |name: &str| {
+            let at = src.find(&format!("\nfn {name}(")).unwrap() + 1;
+            &src[at..at + src[at..].find("\n}\n").unwrap()]
+        };
+        assert!(body("catalogue_artist").contains("let (tracks, newest) = catalog::top_or_newest(catalog::top(&c.id, 10), &[&albums, &singles, &compilations], alive, &mut |id| catalog::album(id).map(|a| a.1).unwrap_or_default());"));
+        assert!(body("catalogue_artist").contains("tracks, newest, ..Default::default() }));"));
+        assert!(body("card_songs").contains("Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::songs_of(&c.id, 20)),"));
+        assert!(body("assemble").contains("newest: based.is_some_and(|p| p.newest),"));
     }
 
     /// Without an artist's entry among them, a channel's page stays a channel's: its

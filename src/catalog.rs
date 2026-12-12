@@ -366,6 +366,60 @@ pub fn album(id: &str) -> Option<(Card, Vec<Track>)> {
     Some((card, tracks))
 }
 
+/// How many of an artist's releases are looked inside for songs when the catalogue
+/// has none of theirs as best known (see `top_or_newest`).
+const NEWEST_TRIED: usize = 3;
+/// How many songs of the newest release an artist's songs are then, at most.
+const NEWEST_SONGS: usize = 10;
+
+/// An artist's songs: `top`, their best known, as it is; when it is empty, the songs
+/// of their newest release that has any to play (`true` with them: they are not their
+/// best known). Their releases (`kinds`: albums, singles and EPs, compilations, as
+/// `discography` files them) are looked inside in that order, each kind newest first
+/// (one without a date after those with one, those of one date as filed), by `album`
+/// (one release's songs, in its order), at most `NEWEST_TRIED` of them, none once
+/// `alive` says the songs are no longer wanted. At most `NEWEST_SONGS`, each once (see
+/// `youtube::same_song`).
+pub fn top_or_newest(top: Vec<Track>, kinds: &[&[Card]; 3], alive: &dyn Fn() -> bool, album: &mut dyn FnMut(&str) -> Vec<Track>) -> (Vec<Track>, bool) {
+    if !top.is_empty() {
+        return (top, false);
+    }
+    let mut order: Vec<&Card> = Vec::new();
+    for kind in kinds {
+        let mut cards: Vec<&Card> = kind.iter().collect();
+        // (Newest first; "" is less than any date, so one without comes after.)
+        cards.sort_by(|a, b| b.date.cmp(&a.date));
+        order.extend(cards);
+    }
+    for release in order.into_iter().take(NEWEST_TRIED) {
+        if !alive() {
+            break;
+        }
+        let mut songs: Vec<Track> = Vec::new();
+        for t in album(&release.id) {
+            let playable = crate::link::playable(&t.uri) && !crate::lyrics::norm(&t.name).is_empty();
+            if songs.len() < NEWEST_SONGS && playable && !songs.iter().any(|o| o.uri == t.uri || crate::youtube::same_song(o, &t)) {
+                songs.push(t);
+            }
+        }
+        if !songs.is_empty() {
+            return (songs, true);
+        }
+    }
+    (Vec::new(), false)
+}
+
+/// An artist's best known songs, `count` at most, or when the catalogue has none, those
+/// of their newest release (see `top_or_newest`): what playing the artist plays.
+pub fn songs_of(artist: &str, count: usize) -> Vec<Track> {
+    let top = top(artist, count);
+    if !top.is_empty() {
+        return top;
+    }
+    let [albums, singles, compilations] = discography(artist);
+    top_or_newest(top, &[&albums, &singles, &compilations], &|| true, &mut |id| album(id).map(|a| a.1).unwrap_or_default()).0
+}
+
 /// The album a release's title says its song is from: "COUNT UP (from GTAVI: The
 /// Album)" is from "GTAVI: The Album". A song put out on its own ahead of its album is
 /// often named so, as is its one-song release.
@@ -986,5 +1040,90 @@ mod tests {
         let releases = ["deezer:9100001", "deezer:9100002", "deezer:9100003", "deezer:9100004"].map(super::releases);
         assert_eq!(releases, [Some(12), Some(1), Some(0), None]);
         assert_eq!(releases.map(super::lists_no_releases), [false, false, true, false]);
+    }
+
+
+    /// A song of the catalogue's on release `album`, `n`th of it.
+    fn on(album: &str, n: u32, name: &str) -> Track {
+        Track { uri: format!("deezer:{album}{n:02}"), name: name.into(), artists: "Paint The Town Red".into(), album_id: format!("deezer:{album}"), duration_ms: 200_000 + n * 7_000, ..Default::default() }
+    }
+    fn release(id: &str, date: &str) -> Card {
+        Card { id: format!("deezer:{id}"), name: id.into(), date: date.into(), ..Default::default() }
+    }
+    /// `top_or_newest` with each release's songs as `shelf` has them, and the releases
+    /// it asked for, in turn.
+    fn chosen(top: Vec<Track>, kinds: [Vec<Card>; 3], shelf: &[(&str, Vec<Track>)], alive: bool) -> (Vec<Track>, bool, Vec<String>) {
+        let mut asked = Vec::new();
+        let (songs, newest) = top_or_newest(top, &[&kinds[0], &kinds[1], &kinds[2]], &|| alive, &mut |id| {
+            asked.push(id.trim_start_matches("deezer:").to_owned());
+            shelf.iter().find(|(r, _)| format!("deezer:{r}") == id).map(|(_, t)| t.clone()).unwrap_or_default()
+        });
+        (songs, newest, asked)
+    }
+    fn names(songs: &[Track]) -> Vec<&str> {
+        songs.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    /// An artist with albums and no best known songs (Paint The Town Red, artist 1326410:
+    /// two albums, an empty top) has the songs of their newest album, in its order, each
+    /// once, ten at most, and they are said to be that, not their best known.
+    #[test]
+    fn no_best_known_songs_gives_the_newest_albums() {
+        let mut grand: Vec<Track> = ["Intro", "Rez Life", "Weastcoastin", "Used & Abused", "Don't Hate the Player", "No Tomorrow", "The Remedy", "Raise It Up", "Call'em What'chu Want", "Re-Educate", "Ride or Die", "Get Wild"].iter().zip(1..).map(|(n, i)| on("92523622", i, n)).collect();
+        // The same song twice on it (another id) is listed once.
+        grand.insert(2, Track { uri: "deezer:9252362299".into(), ..grand[1].clone() });
+        let older = vec![on("1095284", 1, "Home Is Where The Hate Is")];
+        let kinds = [vec![release("1095284", "2005-02-15"), release("92523622", "2019-03-30")], vec![], vec![]];
+        let (songs, newest, asked) = chosen(Vec::new(), kinds, &[("92523622", grand), ("1095284", older)], true);
+        assert!(newest);
+        assert_eq!(asked, ["92523622"]);
+        assert_eq!(names(&songs), ["Intro", "Rez Life", "Weastcoastin", "Used & Abused", "Don't Hate the Player", "No Tomorrow", "The Remedy", "Raise It Up", "Call'em What'chu Want", "Re-Educate"]);
+    }
+
+    /// An artist with best known songs has those, as they are, and no release is asked for.
+    #[test]
+    fn best_known_songs_stay_as_they_are() {
+        let top: Vec<Track> = (1..=10).map(|i| on("777", i, &format!("Hit {i}"))).collect();
+        let kinds = [vec![release("92523622", "2019-03-30")], vec![release("5", "2024-01-01")], vec![]];
+        let (songs, newest, asked) = chosen(top.clone(), kinds, &[("92523622", vec![on("92523622", 1, "Intro")])], true);
+        assert!(!newest && asked.is_empty());
+        assert_eq!(songs.iter().map(|t| &t.uri).collect::<Vec<_>>(), top.iter().map(|t| &t.uri).collect::<Vec<_>>());
+    }
+
+    /// A newest release with nothing to play (no songs, or none with an id or a title)
+    /// gives way to the next: albums newest first, then singles and EPs, then
+    /// compilations; three releases asked for at most.
+    #[test]
+    fn an_unplayable_release_gives_way_to_the_next_three_at_most() {
+        let broken = vec![Track { uri: String::new(), name: "No id".into(), ..Default::default() }, Track { name: "  ".into(), ..on("2", 1, "") }];
+        let kinds = [vec![release("1", "2020-01-01"), release("2", "2019-01-01")], vec![release("3", "2024-05-05")], vec![release("4", "2025-01-01")]];
+        let (songs, newest, asked) = chosen(Vec::new(), kinds.clone(), &[("2", broken.clone()), ("3", vec![on("3", 1, "Single")]), ("4", vec![on("4", 1, "Hits")])], true);
+        assert_eq!(asked, ["1", "2", "3"]);
+        assert!(newest && names(&songs) == ["Single"]);
+        // With the third as empty as the first two, the fourth is never asked for.
+        let (songs, newest, asked) = chosen(Vec::new(), kinds, &[("2", broken), ("4", vec![on("4", 1, "Hits")])], true);
+        assert_eq!(asked, ["1", "2", "3"]);
+        assert!(!newest && songs.is_empty());
+    }
+
+    /// Nothing at all (no best known, no releases), or the page left before a release
+    /// is asked for: no songs, nothing asked.
+    #[test]
+    fn nothing_at_all_or_left_asks_nothing() {
+        assert_eq!(chosen(Vec::new(), Default::default(), &[], true).2.len(), 0);
+        let (songs, newest, asked) = chosen(Vec::new(), [vec![release("1", "2020-01-01")], vec![], vec![]], &[("1", vec![on("1", 1, "Intro")])], false);
+        assert!(songs.is_empty() && !newest && asked.is_empty());
+    }
+
+    /// A release without a date comes after those with one; releases of one date are
+    /// tried as the catalogue filed them.
+    #[test]
+    fn dates_missing_or_equal() {
+        let kinds = [vec![release("undated", ""), release("a", "2019-03-30"), release("b", "2019-03-30")], vec![], vec![]];
+        let (_, _, asked) = chosen(Vec::new(), kinds, &[], true);
+        assert_eq!(asked, ["a", "b", "undated"]);
+        let kinds = [vec![release("undated", ""), release("old", "1999-01-01")], vec![], vec![]];
+        let (songs, _, asked) = chosen(Vec::new(), kinds, &[("undated", vec![on("9", 1, "Undated")]), ("old", vec![on("8", 1, "Old")])], true);
+        assert_eq!((asked, names(&songs)), (vec!["old".to_owned()], vec!["Old"]));
     }
 }
