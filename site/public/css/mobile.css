@@ -1,0 +1,200 @@
+/* noobify.xyz on a phone: its own layout under 768 px, not the desktop's column squeezed.
+   Linked with media="(max-width: 767px)" and written inside the same query, so a wider
+   screen never applies a rule of it (the desktop page is drawn as it was without it).
+
+   The first screen is one portrait composition, the height of the screen at its
+   smallest (100svh: Safari with its toolbars showing): the kicker, the headline, one
+   line, the Stage wall playing large in the middle, and one button. The trust strip
+   and the platform line come right after it. Further down, every picture of the app is
+   a crop a phone can read (site/tools/phone_crops.mjs), side-by-side tiles become rows
+   that scroll sideways, and every control is 44 px. */
+@media (max-width: 767px) {
+  /* ---- The bar: the sections in a menu, the theme as its swatch alone. ---------------- */
+  .jump { display: block; position: relative; }
+  .bar-in > .jump { margin-left: auto; }
+  .jump + .theme-menu { margin-left: 6px; }
+  .jump > summary {
+    display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 10px 0 14px;
+    border-radius: var(--r-chip); border: 1px solid var(--border-strong); cursor: pointer; list-style: none;
+    font: 500 0.875rem var(--font); color: var(--text); background: color-mix(in srgb, var(--bg) 70%, transparent);
+  }
+  .jump > summary::-webkit-details-marker { display: none; }
+  .jump > summary svg { flex: none; color: var(--dim); transition: transform 0.2s ease; }
+  .jump[open] > summary svg { transform: rotate(180deg); }
+  .jump-list {
+    position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; width: 220px;
+    display: grid; gap: 2px; padding: 6px;
+    background: var(--tile); border: 1px solid var(--border-strong); border-radius: var(--r-menu);
+    box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.8);
+  }
+  .jump-list a {
+    display: flex; align-items: center; min-height: 44px; padding: 0 12px;
+    border-radius: var(--r-menu); text-decoration: none; color: var(--text); font-size: 0.9375rem;
+  }
+  .jump-list a:hover { background: var(--hover); }
+  .theme-menu > summary { justify-content: center; width: 44px; min-height: 44px; padding: 0; }
+  .theme-menu > summary [data-theme-name] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .theme-list button { min-height: 44px; }
+
+  /* ---- The first screen. -------------------------------------------------------------
+     .hero-first is the screen at its smallest height (100svh), a column: the words at
+     the top, the button at the foot (no taller than 1000 px, for a window stood on end), and between them .hero-room, which takes what is
+     left. The wall stands in that room (anchored to it where the browser can; else
+     where the room falls on a phone held upright), the screen's full width, nothing
+     over it. The trust strip and the platforms follow, after the fold. */
+  .hero { display: block; min-height: 0; padding: 0 0 16px; }
+  .ground { position: static; }
+  .ground::before, .city { z-index: -1; bottom: auto; height: min(100svh, 1000px); }
+  .hero-first {
+    position: relative; display: flex; flex-direction: column;
+    min-height: min(100svh, 1000px); padding-top: calc(var(--bar-h) + 14px);
+  }
+  .hero .kicker .k-more { display: none; }
+  .hero h1 { margin-top: 12px; font-size: clamp(2.25rem, 10.5vw, 2.75rem); }
+  .hero .lede { margin-top: 12px; font-size: 1.0625rem; line-height: 1.5; }
+  .hero .lede .lede-more { display: none; }
+  .hero-room { display: block; flex: 1 0 190px; anchor-name: --stage-room; }
+  .stage, .stage-still {
+    position: absolute; z-index: -1; left: 0; right: 0; bottom: auto; width: 100%;
+    top: calc(56svh - 74px); height: 44svh;
+    -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 18%);
+    mask-image: linear-gradient(180deg, transparent 0%, #000 18%);
+  }
+  @supports (anchor-name: --a) {
+    /* A canvas keeps its own shape when only top and bottom are set: give it the room's height. */
+    .stage, .stage-still { top: anchor(--stage-room top); height: anchor-size(--stage-room height); }
+  }
+  :root[data-theme="skyline"] .stage, :root[data-theme="skyline"] .stage-still { opacity: 0.9; }
+  .hero-shade { display: none; }
+  /* Skyline's city stays behind the words, laid back there only: whole under every line
+     of them, fading out in the first 56 px of the wall's room. */
+  :root[data-theme="skyline"] .hero-shade {
+    display: block; bottom: auto; height: calc(56svh - 74px + 56px);
+    background: linear-gradient(180deg, color-mix(in srgb, var(--bg) 90%, transparent) 0%, color-mix(in srgb, var(--bg) 86%, transparent) calc(100% - 56px), transparent 100%);
+  }
+  @supports (anchor-name: --a) {
+    :root[data-theme="skyline"] .hero-shade { bottom: calc(anchor(--stage-room top) - 56px); height: auto; }
+  }
+  .hero .cta { margin: 12px 0 max(18px, env(safe-area-inset-bottom)); }
+  .hero .cta .btn { flex: 1 1 100%; }
+  /* One button. On a phone, noobify can't be installed: the button sends the page on
+     to a PC (/js/send.js), or without script shows the films. A desktop's narrow
+     window keeps the download. */
+  .hero .btn-quiet, .hero .send, .hero .see { display: none; }
+  .can-send .hero .cta .dl { background: var(--accent); color: var(--on-accent); border-color: transparent; }
+  /* "Link copied": said over the foot of the wall, where the eye already is. */
+  .hero .sent:not(:empty) {
+    position: absolute; left: 50%; bottom: 86px; transform: translateX(-50%); z-index: 1; margin: 0; white-space: nowrap;
+    padding: 8px 14px; border-radius: var(--r-chip); border: 1px solid var(--border-strong); background: var(--tile);
+  }
+  /* Right after the first screen: what to know before downloading, in one row. */
+  .hero .strip {
+    position: relative;
+    flex-wrap: nowrap; max-width: none; margin: 4px calc(-1 * var(--gutter)) 0; padding: 0 var(--gutter) 4px; gap: 6px;
+    overflow-x: auto; scrollbar-width: none;
+  }
+  .hero .strip::-webkit-scrollbar { display: none; }
+  .strip li, .strip a { flex: none; min-height: 44px; white-space: nowrap; }
+  .hero .plat { margin-top: 10px; }
+
+  /* ---- The app, under the hero: the phone's crop of it, whole. -------------------------- */
+  .plate { margin-top: 0; }
+  .plate-fig .clip.clip-still, .plate-fig .clip.clip-hero { --ar: 4 / 3; }
+
+  /* ---- Rhythm: closer sections, no band of nothing between them. ------------------------ */
+  .sec { padding: 22px 0; }
+  .sec-head { margin-bottom: 16px; }
+  .sec-head h2 { font-size: 1.625rem; }
+  .sec-head p { margin-top: 8px; font-size: 1rem; line-height: 1.5; }
+  #memory { padding-bottom: 12px; }
+  .spots { padding-top: 14px; }
+  .bench .chart-h { margin-bottom: 12px; }
+  .bench .bench-rows { gap: 12px; }
+  .rows > div, .rows > li { padding: 9px 0; }
+  .compare th, .compare td { padding-top: 9px; padding-bottom: 9px; }
+  .compare thead th { padding-top: 12px; padding-bottom: 10px; }
+  .foot { padding-bottom: 28px; }
+  .faq summary { min-height: 48px; padding-block: 12px; }
+  .get-card { padding-top: 24px; }
+  .get-main .cta { margin-top: 16px; }
+  .get-spec div { padding: 12px 14px; }
+  .foot-in { gap: 24px; }
+  .spots { padding-bottom: 28px; }
+  .spot { gap: 16px; margin-top: 30px; }
+  .spots-head + .spot { margin-top: 20px; }
+  /* A spotlight's callouts: each its label then its line, run in. */
+  .calls { gap: 10px; margin-top: 10px; }
+  .calls dt, .calls dd { display: inline; }
+  .calls dt::after { content: " "; }
+  .calls dd { margin: 0; }
+  .get { padding: 12px 0 28px; }
+  .cmp-foot { margin-top: 14px; }
+  .foot { padding-top: 28px; }
+  .get-main .cta .btn:not(.send) { flex: 1 1 40%; padding-inline: 10px; }
+  .cmds code { white-space: nowrap; overflow-x: auto; overflow-wrap: normal; scrollbar-width: none; }
+
+  /* ---- Spotlight 1: each film the phone's 4:3 cut of it (the video and its lyrics). ---- */
+  .clip.clip-demo { --ar: 4 / 3; }
+
+  /* ---- Rows that scroll sideways: a spotlight's two pictures, the cards, the tiles. -----
+     Each card the column's width less a peek of the next, snapping to its start. Each row
+     holds what is positioned in it (a copy button's hidden words, say), or that would
+     stand out past the screen's edge, once a card's reveal lets go of its transform. */
+  .stack-pics, .cards, .trio, .checks {
+    --card: calc((100vw - 2 * var(--gutter)) * 0.88);
+    position: relative; display: flex; gap: 10px; align-items: flex-start;
+    overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x mandatory;
+    margin-inline: calc(-1 * var(--gutter)); padding: 0 var(--gutter) 8px; scroll-padding-inline: var(--gutter);
+    scrollbar-width: none;
+  }
+  .stack-pics::-webkit-scrollbar, .cards::-webkit-scrollbar, .trio::-webkit-scrollbar, .checks::-webkit-scrollbar { display: none; }
+  .stack-pics > *, .cards > *, .trio > *, .checks > * { flex: none; scroll-snap-align: start; }
+  .stack-pics > picture { width: var(--card); margin: 0; }
+  /* (Over the desktop's overlap, which starts at 720 px.) */
+  .stack .s-over { position: static; margin: 0; }
+  .stack-party .stack-pics, .stack-find .stack-pics { padding-top: 0; padding-bottom: 8px; }
+  .stack-find .s-main { width: var(--card); }
+  .stack .s-main img, .stack-find .s-over img { aspect-ratio: 5 / 4; object-fit: cover; }
+  .stack-party .s-over { width: calc(var(--card) * 0.8 * 682 / 743); }
+  .stack-find .s-over { width: var(--card); }
+  .stack .theme-k span { display: block; }
+  .cards { --card: max(196px, (100vw - 2 * var(--gutter)) * 0.54); align-items: flex-end; }
+  .cards > .spot-fig, .cards .card-web { width: var(--card); max-width: none; margin-left: 0; }
+  .spots .cards { max-width: none; margin-inline: calc(-1 * var(--gutter)); }
+  .trio, .checks { align-items: stretch; }
+  .trio > .tile, .checks > li { width: var(--card); }
+  .checks { margin-top: 12px; }
+
+  /* Themes: the seven swatches, and the five colours, each a row of its own. */
+  .js .swatches, .readout {
+    position: relative;
+    display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
+    margin-inline: calc(-1 * var(--gutter)); padding: 0 var(--gutter) 4px; scroll-padding-inline: var(--gutter);
+  }
+  .swatches::-webkit-scrollbar, .readout::-webkit-scrollbar { display: none; }
+  .swatches button { flex: none; }
+  .readout { gap: 6px; background: none; border: 0; border-radius: 0; }
+  .readout div { flex: none; border: 1px solid var(--border); border-radius: var(--r-tile); padding: 8px 12px; }
+
+  /* ---- Controls at 44 px. -------------------------------------------------------------- */
+  .cmds .copy { min-height: 44px; }
+  .check-foot a { min-height: 44px; }
+  .p-foot a.link { display: inline-flex; align-items: center; min-height: 44px; }
+
+  /* /404: the words, then the foot, with no screen of nothing between. */
+  .lost { min-height: 0; }
+}
+
+/* A phone (a touch screen with no hover) under 768 px, whatever its system: never the
+   Windows download as the button, here or in the bar (/privacy and /404 have no
+   send.js to say so). */
+@media (max-width: 767px) and (hover: none) and (pointer: coarse) {
+  .hero .dl, .bar .dl { display: none; }
+  .hero .see { display: inline-flex; }
+  .can-send .hero .see { display: none; }
+  .can-send .hero .send { display: inline-flex; }
+}
+
+@media (max-width: 767px) and (prefers-reduced-motion: reduce) {
+  .jump > summary svg { transition: none; }
+}

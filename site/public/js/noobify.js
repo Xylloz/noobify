@@ -4,6 +4,8 @@
 (() => {
   const root = document.documentElement;
   const still = matchMedia("(prefers-reduced-motion: reduce)");
+  // A phone's layout (see /css/mobile.css): the Stage drawn at the screen's full density.
+  const narrow = matchMedia("(max-width: 767px)");
   const KEY = "noobify-theme";
 
   // ---- Themes: <html data-theme>, kept in this browser alone. --------------------------
@@ -86,6 +88,21 @@
       });
       document.addEventListener("click", (e) => {
         if (menu.open && !menu.contains(e.target)) menu.open = false;
+      });
+    }
+    // A phone's bar: the sections, in a menu that closes once one is picked, on Escape
+    // and on a click anywhere else.
+    for (const jump of document.querySelectorAll("details.jump")) {
+      const shut = () => (jump.open = false);
+      for (const a of jump.querySelectorAll("a")) a.addEventListener("click", shut);
+      jump.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && jump.open) {
+          shut();
+          jump.querySelector("summary").focus();
+        }
+      });
+      document.addEventListener("click", (e) => {
+        if (jump.open && !jump.contains(e.target)) shut();
       });
     }
     // Another tab picked one: this one follows.
@@ -183,7 +200,7 @@
     }
 
     function draw() {
-      const dpr = Math.min(devicePixelRatio || 1, 2);
+      const dpr = Math.min(devicePixelRatio || 1, narrow.matches ? 3 : 2);
       const w = Math.round(canvas.clientWidth * dpr);
       const h = Math.round(canvas.clientHeight * dpr);
       if (!w || !h) return;

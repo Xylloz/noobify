@@ -19,6 +19,10 @@
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const day = matchMedia("(prefers-color-scheme: light)");
   const phone = matchMedia("(max-width: 599px)");
+  // Under 768 px a clip marked data-phone plays its phone cut instead: NAME-p.mp4, a 4:3
+  // crop on what a phone can read (site/tools/phone_crops.mjs), H.264 alone, so iOS
+  // Safari decodes it in hardware; its poster's sources say (max-width: 767px).
+  const narrow = matchMedia("(max-width: 767px)");
   // Every theme the site wears is dark (see /css/tokens.css), so its clips are the dark
   // takes; a clip can still keep to one with data-tone, as the gallery's do.
   const tone = () => "dark";
@@ -32,7 +36,8 @@
   // The clip's video in the colours wanted, from where it had got to.
   function load(c) {
     // (A clip can keep to one, data-tone="dark" or "light", as the gallery's do.)
-    const m = phone.matches ? "-m" : "";
+    const cut = "phone" in c.el.dataset && narrow.matches;
+    const m = cut ? "-p" : phone.matches ? "-m" : "";
     const want = c.el.dataset.src ? m : (c.el.dataset.tone || tone()) + m;
     if (c.tone === want) return;
     const at = c.tone !== null ? c.video.currentTime : 0;
@@ -40,10 +45,13 @@
     const base = c.el.dataset.src ? c.el.dataset.src + want : `/img/clips/${c.name}-${want}`;
     const take = c.el.dataset.v || TAKE;
     c.video.replaceChildren(
-      ...[
-        ["webm", "video/webm"],
-        ["mp4", "video/mp4"],
-      ].map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}?v=${take}`, type })),
+      ...(cut
+        ? [["mp4", "video/mp4"]]
+        : [
+            ["webm", "video/webm"],
+            ["mp4", "video/mp4"],
+          ]
+      ).map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}?v=${take}`, type })),
     );
     c.video.load();
     if (at) c.video.addEventListener("loadedmetadata", () => (c.video.currentTime = at), { once: true });
@@ -130,6 +138,7 @@
     still.addEventListener("change", all);
     day.addEventListener("change", all);
     phone.addEventListener("change", all);
+    narrow.addEventListener("change", all);
     new MutationObserver(all).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
   }
 

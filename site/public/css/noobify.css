@@ -137,10 +137,12 @@ b, strong { font-weight: 600; }
 }
 .bar-nav a:hover { color: var(--text); background: var(--hover); }
 .bar .dl { margin-left: 8px; }
+/* The sections, for a phone's bar (see /css/mobile.css); a wide one has .bar-nav. */
+.jump { display: none; }
 .bar-in > .theme-menu { margin-left: auto; }
 @media (min-width: 1000px) {
   .bar-nav { display: flex; }
-  .bar-nav + .theme-menu { margin-left: 4px; }
+  .bar-nav + .theme-menu, .bar-nav + .jump + .theme-menu { margin-left: 4px; }
 }
 
 /* Buttons, as the app's: the accent filled for the one to press, the hover fill for
@@ -272,6 +274,10 @@ b, strong { font-weight: 600; }
 :root[data-theme="skyline"] .stage, :root[data-theme="skyline"] .stage-still { opacity: 0.55; }
 
 .hero-copy { position: relative; }
+/* (A phone's first screen and the room the wall stands in, see /css/mobile.css; here
+   they are nothing.) */
+.hero-first { display: contents; }
+.hero-room { display: none; }
 .kicker {
   display: flex; align-items: baseline; gap: 10px;
   font: 500 0.8125rem/1.4 var(--mono); letter-spacing: 0.02em; color: var(--dim);
@@ -756,7 +762,7 @@ kbd {
    there to answer it; everywhere else the download link is the button. The note it
    leaves ("Link copied") is said under the buttons. (Once on a screen: the hero's,
    and the last section's far below it; the bar has none.) */
-.send, .why { display: none; }
+.send, .why, .see { display: none; }
 
 /* ------------------------------------------------------------------------------------
    A phone, drawn for one: under 600 px every section is laid out for a thumb and a

@@ -189,7 +189,18 @@ const BLANK = async ({ shot, boxes }) => {
 const MEDIA = () =>
   [...document.querySelectorAll(".clip, .crop, .spot-fig img, .city img, .art img")]
     .filter((e) => e.checkVisibility({ visibilityProperty: true }))
-    .map((e) => { const r = e.getBoundingClientRect(); return { x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height, what: e.className || e.tagName.toLowerCase(), clip: e.closest("[data-clip]")?.dataset.clip || "" }; })
+    .map((e) => {
+      // (Only what a row that scrolls sideways shows: on a phone the cards after the
+      // first wait past its edge for a swipe, and are no part of the shot.)
+      const r = e.getBoundingClientRect();
+      let left = r.left, right = r.right;
+      for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
+        if (getComputedStyle(p).overflowX === "visible") continue;
+        const q = p.getBoundingClientRect();
+        [left, right] = [Math.max(left, q.left), Math.min(right, q.right)];
+      }
+      return { x: left + scrollX, y: r.top + scrollY, w: right - left, h: r.height, what: e.className || e.tagName.toLowerCase(), clip: e.closest("[data-clip]")?.dataset.clip || "" };
+    })
     .filter((b) => b.w > 20 && b.h > 20);
 // Everything in: each picture loaded and, where a clip plays, its film on a frame of its
 // own (a clip shows its film once it plays; until then its still).
