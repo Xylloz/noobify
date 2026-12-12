@@ -12,6 +12,7 @@
 // - active_rooms table tracks listed, unlisted, and duet rooms for real kill-switch fan-out
 //   with retry and accurate delivery counting.
 
+import { MATCH_VIBES, LEGACY_VIBES, canonicalVibe, vibeSpellings } from "./vibes.js";
 import { clean } from "./clean.js";
 import {
   MIN_SECRET_LEN,
@@ -110,7 +111,13 @@ export const MAX_PAGE_LIMIT = 50;
 export const DEFAULT_PAGE_LIMIT = 20;
 export const MAX_PAGE_OFFSET = 200;
 
-export const KNOWN_TAGS = new Set(["anything", "chill", "hiphop", "house", "citypop", "phonk", "rock"]);
+// Room tags: "anything" plus the six shared vibes (vibes.js). Older tags are read as the
+// vibe that replaced them; rows stored under an older tag still list under the new one.
+export const KNOWN_TAGS = new Set([...MATCH_VIBES, ...Object.keys(LEGACY_VIBES)]);
+
+export function canonicalTag(raw) {
+  return canonicalVibe(raw) || "";
+}
 
 const DOOR_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const RECEIPT_RE = /^[A-Za-z0-9_-]{24,64}$/;
@@ -135,7 +142,7 @@ export async function verifyRoomAuth(secret, door, header, rawBody, now = Date.n
 export function normalizeRoomsCacheUrl(url) {
   const rawTag = (url.searchParams.get("tag") || "").trim().toLowerCase();
   const unknownTag = rawTag.length > 0 && !KNOWN_TAGS.has(rawTag);
-  const tag = unknownTag ? "_other" : rawTag;
+  const tag = unknownTag ? "_other" : canonicalTag(rawTag);
   const rawSort = (url.searchParams.get("sort") || "momentum").trim().toLowerCase();
   const sort = SORTS.has(rawSort) ? rawSort : "momentum";
   const limit = Math.min(MAX_PAGE_LIMIT, Math.max(1, Number.parseInt(url.searchParams.get("limit") || String(DEFAULT_PAGE_LIMIT), 10) || DEFAULT_PAGE_LIMIT));
@@ -238,6 +245,15 @@ export class Directory {
       )
     `);
     this.sql.exec("CREATE INDEX IF NOT EXISTS idx_match_receipts_exp ON match_receipts(expires_at)");
+    // R2-B4: salts a live duet may still report under. A pin lasts only while its door is in
+    // active_rooms, so a closed or silent duet frees its salt for erasure as before.
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS salt_pins (
+        door TEXT NOT NULL,
+        salt_id INTEGER NOT NULL,
+        PRIMARY KEY (door, salt_id)
+      )
+    `);
     this._initialized = true;
     this._lastPruneAt = 0;
     this._nextAlarmAt = null;
@@ -261,16 +277,37 @@ export class Directory {
     this.sql.exec("DELETE FROM match_blocks WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM match_receipts WHERE expires_at <= ?", now);
     this.sql.exec("DELETE FROM active_rooms WHERE updated_at < ?", now - ACTIVE_ROOM_TTL_MS);
-    // Erase expired OR idle-past-grace salts no longer referenced by any live block or live receipt!
+    this.sql.exec("DELETE FROM salt_pins WHERE door NOT IN (SELECT door FROM active_rooms)");
+    // Erase expired OR idle-past-grace salts no longer referenced by any live block, live receipt
+    // or live duet (R2-B4: a duet reported after 32 minutes or 24 hours still finds its salt).
     this.sql.exec(
       `DELETE FROM match_block_salts
        WHERE (expires_at <= ? OR (idle_at > 0 AND idle_at <= ?))
          AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_blocks)
-         AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_receipts)`,
+         AND salt_id NOT IN (SELECT DISTINCT salt_id FROM match_receipts)
+         AND salt_id NOT IN (SELECT DISTINCT salt_id FROM salt_pins)`,
       now,
       now,
     );
     return true;
+  }
+
+  _forgetActiveDoor(door) {
+    this.sql.exec("DELETE FROM active_rooms WHERE door = ?", door);
+    this.sql.exec("DELETE FROM salt_pins WHERE door = ?", door);
+  }
+
+  _pinSalts(door, saltIds) {
+    if (!door || !DOOR_ID.test(door)) return;
+    for (const sid of new Set(saltIds)) {
+      if (!Number.isInteger(sid)) continue;
+      this.sql.exec(
+        `INSERT OR IGNORE INTO salt_pins (door, salt_id)
+         SELECT ?, salt_id FROM match_block_salts WHERE salt_id = ?`,
+        door,
+        sid,
+      );
+    }
   }
 
   async scheduleAlarm(now) {
@@ -392,7 +429,7 @@ export class Directory {
         return jsonResponse({ error: "forbidden" }, 403);
       }
       if (parsed.body.active === false) {
-        this.sql.exec("DELETE FROM active_rooms WHERE door = ?", door);
+        this._forgetActiveDoor(door);
       } else {
         this.sql.exec(
           `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
@@ -400,6 +437,8 @@ export class Directory {
           door,
           now,
         );
+        // R3-B4: a duet back on the list pins its salts again, if they still exist.
+        if (Array.isArray(parsed.body.pin_salts)) this._pinSalts(door, parsed.body.pin_salts.slice(0, 8));
       }
       return jsonResponse({ ok: true });
     }
@@ -533,6 +572,17 @@ export class Directory {
       if (!saltRow) {
         return jsonResponse({ error: "salt_expired" }, 409);
       }
+      const activeDoor = safeString(parsed.body.active_door);
+      if (activeDoor && DOOR_ID.test(activeDoor)) {
+        this.sql.exec(
+          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
+           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,
+          activeDoor,
+          now,
+        );
+        const extra = Array.isArray(parsed.body.pin_salts) ? parsed.body.pin_salts.slice(0, 8) : [];
+        this._pinSalts(activeDoor, [salt_id, ...extra]);
+      }
       const receiptId = randomToken(32);
       // R4-B4: receipts expire in at most 30 minutes on their own schedule (never 24h!).
       const exp = now + Math.min(ttl, MATCH_RECEIPT_TTL_MS);
@@ -621,6 +671,10 @@ export class Directory {
       if (!pairKey || pairKey.length > 140 || !blockerHash || blockerHash.length > 64) {
         return jsonResponse({ error: "invalid_block" }, 400);
       }
+      // R2-B4: never write a block under an erased salt (it could never match again).
+      if (!this.sql.exec("SELECT salt_id FROM match_block_salts WHERE salt_id = ?", saltId).toArray()[0]) {
+        return jsonResponse({ error: "salt_expired" }, 409);
+      }
       const existing = this.sql.exec("SELECT expires_at FROM match_blocks WHERE pair_key = ? AND expires_at > ?", pairKey, now).toArray()[0];
       if (existing) {
         return jsonResponse({ ok: true, expires_at: Number(existing.expires_at), extended: false });
@@ -690,7 +744,7 @@ export class Directory {
 
       const title = clean(safeString(body.title, "Public Room"), 48) || "Public Room";
       const rawTag = safeString(body.tag).toLowerCase();
-      const tag = KNOWN_TAGS.has(rawTag) ? rawTag : "anything";
+      const tag = canonicalTag(rawTag) || "anything";
       const tier = body.tier === "radio" || body.tier === "duet" ? body.tier : "room";
       const cap = Number.isInteger(body.cap) && body.cap >= 2 && body.cap <= 500 ? body.cap : 50;
       const listeners = Number.isInteger(body.listeners) && body.listeners >= 0 ? Math.min(body.listeners, cap) : 0;
@@ -769,7 +823,7 @@ export class Directory {
       }
       if (body.remove === true) {
         this.sql.exec("DELETE FROM rooms WHERE door = ?", door);
-        this.sql.exec("DELETE FROM active_rooms WHERE door = ?", door);
+        this._forgetActiveDoor(door);
       } else {
         // Owner delist is permanent (expires_at = 0) until the owner explicitly restores it!
         this.sql.exec("UPDATE rooms SET delisted = 1 WHERE door = ?", door);
@@ -805,12 +859,13 @@ export class Directory {
             : "ORDER BY momentum DESC, listeners DESC, created_at DESC";
 
       const baseWhere = "WHERE delisted = 0 AND door NOT IN (SELECT door FROM room_hides WHERE expires_at > ?)";
-      const whereSql = tag ? `${baseWhere} AND tag = ?` : baseWhere;
-      const countArgs = tag ? [now, tag] : [now];
+      const spellings = tag ? vibeSpellings(tag) : [];
+      const whereSql = tag ? `${baseWhere} AND tag IN (${spellings.map(() => "?").join(", ")})` : baseWhere;
+      const countArgs = tag ? [now, ...spellings] : [now];
       const totalRow = this.sql.exec(`SELECT COUNT(*) AS cnt FROM rooms ${whereSql}`, ...countArgs).toArray()[0];
       const total = Number(totalRow?.cnt || 0);
 
-      const queryArgs = tag ? [now, tag, limit, offset] : [now, limit, offset];
+      const queryArgs = tag ? [now, ...spellings, limit, offset] : [now, limit, offset];
       const rows = this.sql.exec(
         `SELECT door, title, tag, tier, listeners, cap, playing, momentum, track_name, created_at
          FROM rooms ${whereSql} ${orderSql} LIMIT ? OFFSET ?`,
@@ -820,7 +875,7 @@ export class Directory {
       const rooms = rows.map((r) => ({
         door: r.door,
         title: r.title,
-        tag: r.tag,
+        tag: canonicalTag(r.tag) || r.tag,
         tier: r.tier,
         listeners: Number(r.listeners),
         cap: Number(r.cap),
@@ -844,14 +899,15 @@ export class Directory {
       if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
       const body = parsed.body;
       const rawTag = safeString(body.tag).trim().toLowerCase();
-      const tag = KNOWN_TAGS.has(rawTag) ? rawTag : "";
+      const tag = canonicalTag(rawTag);
       const exclude = Array.isArray(body.exclude)
         ? new Set(body.exclude.filter((d) => typeof d === "string" && DOOR_ID.test(d)).slice(0, 50))
         : new Set();
 
       const baseWhere = "WHERE delisted = 0 AND door NOT IN (SELECT door FROM room_hides WHERE expires_at > ?) AND playing = 1 AND listeners >= ? AND (listeners * 100) < (cap * 80)";
-      const whereSql = tag ? `${baseWhere} AND tag = ?` : baseWhere;
-      const args = tag ? [now, QUICK_JOIN_MIN_LISTENERS, tag] : [now, QUICK_JOIN_MIN_LISTENERS];
+      const spellings = tag ? vibeSpellings(tag) : [];
+      const whereSql = tag ? `${baseWhere} AND tag IN (${spellings.map(() => "?").join(", ")})` : baseWhere;
+      const args = tag ? [now, QUICK_JOIN_MIN_LISTENERS, ...spellings] : [now, QUICK_JOIN_MIN_LISTENERS];
       const candidates = this.sql.exec(
         `SELECT door, title, tag, tier, listeners, cap, playing, momentum, track_name, created_at
          FROM rooms ${whereSql}
@@ -869,7 +925,7 @@ export class Directory {
         room: {
           door: pick.door,
           title: pick.title,
-          tag: pick.tag,
+          tag: canonicalTag(pick.tag) || pick.tag,
           tier: pick.tier,
           listeners: Number(pick.listeners),
           cap: Number(pick.cap),
@@ -924,12 +980,12 @@ export class Directory {
     return blocked;
   }
 
-  directRegisterActiveRoom(door, active, now = Date.now()) {
+  directRegisterActiveRoom(door, active, now = Date.now(), pinSalts = []) {
     this.ensureSchema();
     const d = safeString(door);
     if (!DOOR_ID.test(d)) return { ok: false, status: 400, error: "bad_door" };
     if (active === false) {
-      this.sql.exec("DELETE FROM active_rooms WHERE door = ?", d);
+      this._forgetActiveDoor(d);
     } else {
       this.sql.exec(
         `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)
@@ -937,11 +993,13 @@ export class Directory {
         d,
         now,
       );
+      // R3-B4: a duet back on the list pins its salts again, if they still exist.
+      if (Array.isArray(pinSalts)) this._pinSalts(d, pinSalts.slice(0, 8));
     }
     return { ok: true };
   }
 
-  async directStoreMatchReceipts(items, now = Date.now(), activeDoor = null) {
+  async directStoreMatchReceipts(items, now = Date.now(), activeDoor = null, pinSaltIds = []) {
     this.ensureSchema();
     const ttl = getBlockTtlMs(this.env);
     if (ttl <= 0) {
@@ -989,6 +1047,10 @@ export class Directory {
           activeDoor,
           now,
         );
+      }
+      if (activeDoor && DOOR_ID.test(activeDoor)) {
+        const extra = Array.isArray(pinSaltIds) ? pinSaltIds.slice(0, 8) : [];
+        this._pinSalts(activeDoor, [...checkedSalts, ...extra]);
       }
       for (let i = 0; i < items.length; i++) {
         const it = items[i];

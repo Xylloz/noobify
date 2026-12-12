@@ -1,17 +1,34 @@
 // Always-on House Radio stations:
-// - 5 official stations: chill, house, hiphop, citypop, phonk.
-// - Deterministic clock-based schedule from a validated manifest so an empty station
-//   costs nothing (zero timers, zero alarms, zero DO wakeups).
+// - 6 official stations, one per shared vibe (vibes.js): study, afterhours, hiphop, club,
+//   indie, hype. Older station names still resolve.
+// - Deterministic clock-based schedule (radio_clock.js: daily-seeded shuffle, dead-track
+//   skips) from a validated manifest so an empty station costs nothing (zero timers,
+//   zero alarms, zero DO wakeups).
 // - Refuses to start on placeholder or unapproved manifests until the owner supplies
 //   real, approved tracks.
 // - Supports guest queueing and vote-skip when listeners are inside.
 
 import { DEFAULT_RADIO_MANIFEST } from "./house_radio_manifest.js";
+import { VIBE_IDS, canonicalVibe, vibeDef } from "./vibes.js";
+import { stationPosition } from "./radio_clock.js";
 import { validateTrack, YT_ID_RE, isAllowedOrigin } from "./public_room.js";
 import { RoomModeration, MAX_TRACK_DURATION_MS } from "./moderation.js";
 import { signInternalAuth, readJsonBody, safeString, checkV060Ready, clientIpFromRequest, normalizeIpForReport, checkLayeredRateLimit } from "./auth_utils.js";
 
-export const STATION_IDS = Object.freeze(["chill", "house", "hiphop", "citypop", "phonk"]);
+// One station per shared vibe (vibes.js). A manifest may still name a station by an older
+// vibe name (chill, house, citypop, phonk); it is read as the vibe that replaced it.
+export const STATION_IDS = VIBE_IDS;
+
+export function stationIdOf(id) {
+  const c = canonicalVibe(id);
+  return c && STATION_IDS.includes(c) ? c : null;
+}
+
+export function findStation(manifest, id) {
+  const want = stationIdOf(id);
+  if (!want) return null;
+  return (manifest?.stations || []).find((s) => stationIdOf(s?.id) === want) || null;
+}
 export const MIN_RADIO_TRACK_MS = 10_000;
 
 function jsonResponse(body, status = 200, headers = {}) {
@@ -35,7 +52,7 @@ export function validateStationManifest(station) {
   if (!station || typeof station !== "object") {
     return { ok: false, hasPlaceholders: false, errors: ["station must be an object"] };
   }
-  if (!STATION_IDS.includes(station.id)) {
+  if (!stationIdOf(station.id)) {
     errors.push(`unknown station id: ${station.id}`);
   }
   if (typeof station.title !== "string" || !station.title.trim()) {
@@ -89,39 +106,12 @@ export function validateManifest(manifest) {
     const res = validateStationManifest(st);
     if (res.hasPlaceholders) hasPlaceholders = true;
     if (!res.ok) errors.push(...res.errors.map((e) => `${st?.id || "?"}: ${e}`));
-    if (st?.id) seen.add(st.id);
+    if (stationIdOf(st?.id)) seen.add(stationIdOf(st.id));
   }
   for (const reqId of STATION_IDS) {
     if (!seen.has(reqId)) errors.push(`missing required station: ${reqId}`);
   }
   return { ok: errors.length === 0 && !hasPlaceholders, hasPlaceholders, errors };
-}
-
-// Pure deterministic clock-based schedule calculation: O(N) over station tracks, zero I/O.
-// `start` is ALWAYS relative to real wall-clock `nowMs` (never shifted into the future by skipOffsetMs!).
-export function computeSchedulePosition(tracks, nowMs, epochMs = 0, skipOffsetMs = 0) {
-  let totalMs = 0;
-  for (const t of tracks) totalMs += t.duration_ms;
-  if (totalMs <= 0) return null;
-  const elapsed = nowMs + skipOffsetMs - epochMs;
-  const offset = ((elapsed % totalMs) + totalMs) % totalMs;
-  let cursor = 0;
-  for (let i = 0; i < tracks.length; i++) {
-    const dur = tracks[i].duration_ms;
-    if (offset < cursor + dur) {
-      const position_ms = offset - cursor;
-      return {
-        index: i,
-        track: tracks[i],
-        position_ms,
-        start: nowMs - position_ms,
-        remaining_ms: dur - position_ms,
-      };
-    }
-    cursor += dur;
-  }
-  const last = tracks[tracks.length - 1];
-  return { index: tracks.length - 1, track: last, position_ms: 0, start: nowMs, remaining_ms: last.duration_ms };
 }
 
 export class HouseRadioStation {
@@ -134,6 +124,16 @@ export class HouseRadioStation {
     // Active override when listeners are inside (guest track or vote-skip offset).
     this.guestPlaying = null; // { track, start, endsAt, by, byName }
     this.scheduleSkipOffsetMs = 0;
+  }
+
+  // The station's clock (radio_clock.js); a vote-skip moves the anchor back past the song.
+  _pos(nowMs) {
+    return stationPosition({
+      tracks: this.manifest.tracks,
+      stationId: stationIdOf(this.manifest.id) || this.manifest.id,
+      nowMs,
+      anchorMs: this.epochMs - this.scheduleSkipOffsetMs,
+    });
   }
 
   start() {
@@ -159,7 +159,7 @@ export class HouseRadioStation {
       // Empty station: clear any transient in-memory override and compute purely from clock.
       this.guestPlaying = null;
       this.scheduleSkipOffsetMs = 0;
-      const pos = computeSchedulePosition(this.manifest.tracks, nowMs, this.epochMs);
+      const pos = this._pos(nowMs);
       return {
         ok: true,
         source: "schedule",
@@ -202,7 +202,7 @@ export class HouseRadioStation {
       };
     }
 
-    const pos = computeSchedulePosition(this.manifest.tracks, nowMs, this.epochMs, this.scheduleSkipOffsetMs);
+    const pos = this._pos(nowMs);
     return {
       ok: true,
       source: "schedule",
@@ -251,7 +251,7 @@ export class HouseRadioStation {
       this._promoteGuestIfAny(nowMs);
     } else {
       // Advance schedule past the remaining duration of the current scheduled track.
-      const pos = computeSchedulePosition(this.manifest.tracks, nowMs, this.epochMs, this.scheduleSkipOffsetMs);
+      const pos = this._pos(nowMs);
       this.scheduleSkipOffsetMs += pos.remaining_ms + 1;
     }
     return { ...res, state: this.currentState(nowMs, activeListeners) };
@@ -269,10 +269,12 @@ export async function routeRadio(request, env, url) {
     const stations = (manifest.stations || []).map((st) => {
       const sc = validateStationManifest(st);
       const ready = manifest.approved === true && sc.ok;
+      const id = stationIdOf(st.id) || st.id;
       return {
-        id: st.id,
+        id,
         title: st.title,
-        tag: st.tag,
+        tag: id,
+        theme: vibeDef(id)?.theme || null,
         ready,
         ...(ready ? {} : { reason: sc.hasPlaceholders || !manifest.approved ? "placeholder_manifest" : "invalid_manifest" }),
       };
@@ -297,9 +299,9 @@ export async function routeRadio(request, env, url) {
     }
     const ready = checkV060Ready(env);
     if (!ready.ok) return jsonResponse({ error: ready.reason }, 503);
-    const id = joinMatch[1];
-    const stManifest = (manifest.stations || []).find((s) => s.id === id);
+    const stManifest = findStation(manifest, joinMatch[1]);
     if (!stManifest) return jsonResponse({ error: "station_not_found" }, 404);
+    const id = stManifest.id;
     const station = new HouseRadioStation(stManifest, { approved: manifest.approved === true });
     const started = station.start();
     if (!started.ok) {
@@ -315,7 +317,7 @@ export async function routeRadio(request, env, url) {
     for (let hop = 0; hop <= 10; hop++) {
       const stub = env.PUBLIC_ROOMS.get(env.PUBLIC_ROOMS.idFromName(targetDoor));
       if (hop === 0) {
-        const cfgRaw = JSON.stringify({ door: targetDoor, tier: "radio", cap: 500, title: stManifest.title, tag: stManifest.tag, listed: true, now: state.now, tracks: stManifest.tracks, epoch_ms: 0 });
+        const cfgRaw = JSON.stringify({ door: targetDoor, tier: "radio", cap: 500, title: stManifest.title, tag: stationIdOf(stManifest.id), listed: true, now: state.now, tracks: stManifest.tracks, epoch_ms: 0, station: stationIdOf(stManifest.id) });
         const cfgSig = await signInternalAuth(env.DIRECTORY_SECRET, "config", targetDoor, cfgRaw);
         const cfgRes = await stub.fetch(new Request("https://public-room/internal/config", {
           method: "POST",
@@ -342,8 +344,8 @@ export async function routeRadio(request, env, url) {
         ...data,
         door: targetDoor,
         ...(targetDoor !== baseDoor ? { overflow_from: baseDoor } : {}),
-        station: { id, title: stManifest.title },
-        now: state.now,
+        station: { id: stationIdOf(id), title: stManifest.title, theme: vibeDef(id)?.theme || null },
+        now: data.now || state.now,
       });
     }
     return jsonResponse({ error: "room_full", cap: 500 }, 429);
@@ -354,9 +356,9 @@ export async function routeRadio(request, env, url) {
     if (request.method !== "GET") {
       return new Response("GET only\n", { status: 405, headers: { allow: "GET" } });
     }
-    const id = m[1];
-    const stManifest = (manifest.stations || []).find((s) => s.id === id);
+    const stManifest = findStation(manifest, m[1]);
     if (!stManifest) return jsonResponse({ error: "station_not_found" }, 404);
+    const id = stManifest.id;
     const station = new HouseRadioStation(stManifest, { approved: manifest.approved === true });
     const started = station.start();
     if (!started.ok) {
@@ -368,7 +370,7 @@ export async function routeRadio(request, env, url) {
     }
     const state = station.currentState(Date.now(), 0);
     return jsonResponse({
-      station: { id: stManifest.id, title: stManifest.title, tag: stManifest.tag },
+      station: { id: stationIdOf(stManifest.id), title: stManifest.title, tag: stationIdOf(stManifest.id), theme: vibeDef(stManifest.id)?.theme || null },
       ...state,
     });
   }

@@ -496,8 +496,8 @@ await test("Item 2: direct* DO methods enforce origin, name, size, door, receipt
     assert.equal(prunedRow, undefined, "directStoreMatchReceipts must prune expired receipts");
 
     // 6) directEnqueue returns 503 not_configured when a required binding (PUBLIC_ROOMS) is missing.
-    const mmStub = ctx.srv.runtime.env.MATCHMAKER.get(ctx.srv.runtime.env.MATCHMAKER.idFromName("vibe:chill"));
-    const mmHost = ctx.srv.runtime.env.MATCHMAKER._getOrCreateHost("vibe:chill");
+    const mmStub = ctx.srv.runtime.env.MATCHMAKER.get(ctx.srv.runtime.env.MATCHMAKER.idFromName("vibe:study"));
+    const mmHost = ctx.srv.runtime.env.MATCHMAKER._getOrCreateHost("vibe:study");
     const savedRooms = mmHost.instance.env.PUBLIC_ROOMS;
     mmHost.instance.env.PUBLIC_ROOMS = null;
     try {

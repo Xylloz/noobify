@@ -8,12 +8,14 @@
 //   node relay/test-house-radio.mjs
 
 import worker from "./src/index.js";
+import { stationPosition } from "./src/radio_clock.js";
 import { DEFAULT_RADIO_MANIFEST } from "./src/house_radio_manifest.js";
+import { measureStation, looksDamaged } from "./tools/curate-radio.mjs";
+import * as radioClock from "./src/radio_clock.js";
 import {
   STATION_IDS,
   validateManifest,
   validateStationManifest,
-  computeSchedulePosition,
   HouseRadioStation,
 } from "./src/house_radio.js";
 
@@ -42,11 +44,12 @@ function makeTestApprovedManifest() {
     version: 1,
     approved: true,
     stations: [
-      { id: "chill", title: "Chill / Study Lo-Fi", tag: "chill", tracks: mkTracks("testCH") },
-      { id: "house", title: "House / Club", tag: "house", tracks: mkTracks("testHO") },
-      { id: "hiphop", title: "Hip-Hop", tag: "hiphop", tracks: mkTracks("testHH") },
-      { id: "citypop", title: "City Pop / Late Night", tag: "citypop", tracks: mkTracks("testCP") },
-      { id: "phonk", title: "Phonk / High Energy", tag: "phonk", tracks: mkTracks("testPH") },
+      { id: "study", title: "Lo-Fi & Focus", tag: "study", tracks: mkTracks("testST") },
+      { id: "afterhours", title: "Late Night R&B & Soul", tag: "afterhours", tracks: mkTracks("testAH") },
+      { id: "hiphop", title: "Hip-Hop & Melodic Rap", tag: "hiphop", tracks: mkTracks("testHH") },
+      { id: "club", title: "House, Electronic & Synth", tag: "club", tracks: mkTracks("testCL") },
+      { id: "indie", title: "Indie, Alt & City Pop", tag: "indie", tracks: mkTracks("testIN") },
+      { id: "hype", title: "Gaming, Gym & Phonk", tag: "hype", tracks: mkTracks("testHY") },
     ],
   };
 }
@@ -57,25 +60,44 @@ function makeTestApprovedManifest() {
   check(r.status === 404 && (await r.text()) === "noobify listen-along relay\n", "flag off: GET /api/radio returns exact 404");
 }
 
-// 2. Shipped placeholder manifest: 5 stations present, validator flags placeholders, station refuses to start!
+// 2. Shipped manifest: 6 stations present, unapproved, validator flags placeholders, station refuses to start!
 {
-  check(DEFAULT_RADIO_MANIFEST.stations.length === 5, "default manifest defines all 5 stations");
+  check(DEFAULT_RADIO_MANIFEST.stations.length === 6 && STATION_IDS.every((id) => DEFAULT_RADIO_MANIFEST.stations.some((s) => s.id === id)), "default manifest defines all 6 vibe stations");
   const v = validateManifest(DEFAULT_RADIO_MANIFEST);
-  check(!v.ok && v.hasPlaceholders === true, "validator flags default manifest as containing placeholders");
+  check(!v.ok && DEFAULT_RADIO_MANIFEST.approved === false, "validator refuses the shipped manifest until the owner approves it");
 
+  // Curated tracks: each station either fully verified (no placeholder, passes the station
+  // validator, one yt id used once) or still all placeholders; never a mix.
+  const ids = new Set();
+  let dup = 0;
+  for (const s of DEFAULT_RADIO_MANIFEST.stations) {
+    const real = s.tracks.filter((t) => t.placeholder === false);
+    if (real.length > 0) {
+      check(real.length === s.tracks.length && validateStationManifest(s).ok, `curated station ${s.id}: ${real.length} verified tracks pass the validator`);
+      check(real.every((t) => t.duration_ms >= 90_000 && t.duration_ms <= 600_000), `curated station ${s.id}: every track 90-600 s`);
+      // Every credited artist counts: at most 3 songs, and >= 15 songs apart on the real clock.
+      const ms = measureStation(s.tracks, s.id, radioClock);
+      check(ms.max_per_artist <= 3 && ms.min_artist_gap >= 15, `curated station ${s.id}: every credited artist at most 3 songs (${ms.max_per_artist}) and >= 15 apart (${ms.min_artist_gap})`);
+      const damaged = s.tracks.filter((t) => looksDamaged(t.name) || looksDamaged(t.artists));
+      check(damaged.length === 0, `curated station ${s.id}: no title or artist damaged at the source${damaged.length ? " " + JSON.stringify(damaged.map((t) => t.artists)) : ""}`);
+    }
+    for (const t of s.tracks) if (t.yt_id) { if (ids.has(t.yt_id)) dup++; ids.add(t.yt_id); }
+  }
+  check(dup === 0, "curated manifest: no video appears twice across stations");
   const st = new HouseRadioStation(DEFAULT_RADIO_MANIFEST.stations[0], { approved: false });
   const startRes = st.start();
   check(!startRes.ok && startRes.error === "placeholder_manifest", "station refuses to start on placeholder manifest");
   check(!st.currentState(fakeNow, 0).ok, "unstarted station refuses to serve currentState");
 
   // Even if someone flips approved: true without replacing placeholders, station still refuses!
-  const sneaky = new HouseRadioStation(DEFAULT_RADIO_MANIFEST.stations[0], { approved: true });
+  const sneakyStation = { ...DEFAULT_RADIO_MANIFEST.stations[0], tracks: [{ name: "Placeholder", artists: "None", duration_ms: 200_000, yt_id: "abcdefghijk", placeholder: true }] };
+  const sneaky = new HouseRadioStation(sneakyStation, { approved: true });
   check(!sneaky.start().ok && sneaky.start().error === "placeholder_manifest", "station refuses to start even if approved=true when tracks are placeholders");
 
   // HTTP route returns 503 on placeholder station, and GET /api/radio reports ready=false.
   const env = { PUBLIC_ROOMS_ENABLED: "1" };
   const listRes = await (await worker.fetch(new Request("https://relay.example/api/radio"), env)).json();
-  check(listRes.approved === false && listRes.stations.length === 5 && listRes.stations.every((s) => s.ready === false && s.reason === "placeholder_manifest"), "GET /api/radio reports all 5 placeholder stations not ready");
+  check(listRes.approved === false && listRes.stations.length === 6 && listRes.stations.every((s) => s.ready === false && s.reason === "placeholder_manifest"), "GET /api/radio reports all 6 stations not ready until approved");
   const stRes = await worker.fetch(new Request("https://relay.example/api/radio/chill"), env);
   check(stRes.status === 503 && (await stRes.json()).error === "placeholder_manifest", "GET /api/radio/chill refuses to start with 503 placeholder_manifest");
 }
@@ -100,16 +122,20 @@ function makeTestApprovedManifest() {
   const approved = makeTestApprovedManifest();
   check(validateManifest(approved).ok, "approved manifest with valid tracks passes validator");
 
-  // Station total = 120s + 180s = 300s (300_000 ms).
+  // Station total = 120s + 180s = 300s (300_000 ms); the day's shuffle picks which plays first.
   const tracks = approved.stations[0].tracks;
-  const p0 = computeSchedulePosition(tracks, 0, 0);
-  const p1 = computeSchedulePosition(tracks, 60_000, 0);
-  const p2 = computeSchedulePosition(tracks, 150_000, 0);
-  const pWrap = computeSchedulePosition(tracks, 300_000, 0);
-  check(p0.index === 0 && p0.position_ms === 0 && p0.start === 0, "clock t=0 plays track 0 at 0ms");
-  check(p1.index === 0 && p1.position_ms === 60_000 && p1.start === 0, "clock t=60s plays track 0 at 60s with exact start=0");
-  check(p2.index === 1 && p2.position_ms === 30_000 && p2.start === 120_000, "clock t=150s plays track 1 at 30s with exact start=120s");
-  check(pWrap.index === 0 && pWrap.position_ms === 0 && pWrap.start === 300_000, "clock wraps deterministically at total duration");
+  const at = (t) => stationPosition({ tracks, stationId: "study", nowMs: t, anchorMs: 0 });
+  const p0 = at(0);
+  const p1 = at(60_000);
+  const p2 = at(150_000);
+  const pWrap = at(300_000);
+  const firstDur = p0.track.duration_ms;
+  check(p0.position_ms === 0 && p0.start === 0, "clock t=0 starts the cycle's first track at 0ms");
+  check(p1.index === p0.index && p1.position_ms === 60_000 && p1.start === 0, "clock t=60s plays the first track at 60s with exact start=0");
+  check(firstDur === 120_000
+    ? p2.index !== p0.index && p2.position_ms === 30_000 && p2.start === 120_000
+    : p2.index === p0.index && p2.position_ms === 150_000 && p2.start === 0, "clock t=150s is exactly where the cycle's order puts it");
+  check(pWrap.position_ms === 0 && pWrap.start === 300_000, "clock wraps deterministically at total duration");
 
   // HTTP route serves live deterministic state for approved manifest.
   const env = { PUBLIC_ROOMS_ENABLED: "1", RADIO_MANIFEST: approved };

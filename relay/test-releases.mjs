@@ -95,7 +95,7 @@ const how = { setupFrom, newer, order };
   check(csp.startsWith("default-src 'none'") && csp.includes("frame-ancestors 'none'") && csp.includes("form-action 'none'") && csp.includes("base-uri 'none'") && !csp.includes("connect-src"), "nothing on it may run, load or send anything it wasn't given");
   check(!!nonce && (html.match(/<script/g) || []).length === 1 && html.includes(`<script nonce="${nonce}">`), "its one script (the Copy buttons) is the one allowed");
   check(!/fetch\(|XMLHttpRequest|sendBeacon|WebSocket|EventSource|<form|<iframe|<link rel="(?!icon|apple-touch-icon)/.test(html), "and it tells nobody it was read");
-  check(answer.headers.get("x-content-type-options") === "nosniff" && answer.headers.get("x-frame-options") === "DENY" && answer.headers.get("referrer-policy") === "no-referrer", "never inside another page, and where it leads isn't told where from");
+  check(answer.headers.get("x-content-type-options") === "nosniff" && answer.headers.get("x-frame-options") === "DENY" && answer.headers.get("referrer-policy") === "strict-origin-when-cross-origin", "never inside another page, and where it leads is told only this origin, never the address");
   const slashed = await get(list(one("0.4.5")), {}, "/releases/");
   check(slashed.answer.status === 200 && slashed.html.includes("<h2>0.4.5</h2>"), "with a slash after it too");
   check(html.includes('<a href="/releases" aria-current="page">Releases</a>') && html.includes('<a href="https://github.com/Xylloz/noobify">GitHub</a>') && html.includes('<a class="btn btn-sm" href="/download">Download</a>'), "noobify.xyz's bar: Home, Releases, GitHub and Download");

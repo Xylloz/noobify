@@ -7,6 +7,15 @@
 //   state while preserving storage and live sockets.
 
 import { DatabaseSync } from "node:sqlite";
+import { canonicalVibe } from "./src/vibes.js";
+const _resetProcessPairBlocks = (await import("./src/pair_blocks.js").catch(() => ({})))._resetProcessPairBlocks || (() => {});
+
+// Matchmaker shards are keyed by the current vibe id; tests may name a shard by an older
+// vibe name ("vibe:chill"), which is the same shard.
+const shardId = (id) => {
+  const m = /^vibe:(.+)$/.exec(String(id));
+  return m && canonicalVibe(m[1]) ? `vibe:${canonicalVibe(m[1])}` : id;
+};
 
 export const TEST_DIR_SECRET = "test-directory-secret-key-0123456789abcdef";
 export const TEST_OWNER_SECRET = "test-owner-admin-secret-key-fedcba9876543210";
@@ -158,6 +167,9 @@ export function makeSqlStorage(counters) {
 }
 
 export async function makeFullEnv(overrides = {}) {
+  // A fresh env stands for a fresh relay process: no pair blocks carried over in memory.
+  if (overrides.keepProcessBlocks !== true) _resetProcessPairBlocks();
+  delete overrides.keepProcessBlocks;
   installGlobals();
   const { PublicRoom } = await import("./src/public_room.js");
   const { Directory } = await import("./src/directory.js");
@@ -259,7 +271,8 @@ export async function makeFullEnv(overrides = {}) {
   };
   env.MATCHMAKER = {
     idFromName: (name) => name,
-    get: (id) => {
+    get: (rawId) => {
+      const id = shardId(rawId);
       if (!mmShards.has(id)) mmShards.set(id, makeMmInst());
       const inst = mmShards.get(id);
       return {
@@ -269,9 +282,9 @@ export async function makeFullEnv(overrides = {}) {
         },
       };
     },
-    _shard: (id) => mmShards.get(id),
+    _shard: (id) => mmShards.get(shardId(id)),
     _evict: (id) => {
-      const prev = mmShards.get(id);
+      const prev = mmShards.get(shardId(id));
       if (!prev) return null;
       prev.mm = new Matchmaker(prev.state, env);
       return prev.mm;
@@ -311,7 +324,7 @@ export async function makeFullEnv(overrides = {}) {
     },
     advanceMm: async (vibe, ms, setNow) => {
       setNow(ms);
-      const sh = mmShards.get(`vibe:${vibe}`);
+      const sh = mmShards.get(shardId(`vibe:${vibe}`));
       if (!sh) return;
       const windowStart = Date.now();
       let firesInSec = 0;

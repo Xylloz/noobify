@@ -13,8 +13,10 @@
 //   circuit breaker. Uses safeSetAlarm and dedicated per-route rate limiters.
 
 import { isAllowedOrigin } from "./public_room.js";
-import { sanitizePlainText, containsBlockedWord, takeBucketToken } from "./moderation.js";
+import { sanitizePlainText, containsBlockedWord, containsContactPivot, containsMediaUrl, takeBucketToken } from "./moderation.js";
+import { isProcessPairBlocked } from "./pair_blocks.js";
 import { DIRECTORY_NAME, getBlockTtlMs } from "./directory.js";
+import { MATCH_VIBES, canonicalVibe } from "./vibes.js";
 import {
   MIN_SECRET_LEN,
   randomToken,
@@ -30,7 +32,8 @@ import {
   checkLayeredRateLimit,
 } from "./auth_utils.js";
 
-export const VIBES = Object.freeze(["anything", "chill", "hiphop", "house", "citypop", "phonk", "rock"]);
+// "anything" plus the six shared vibes (vibes.js); older names map onto them.
+export const VIBES = MATCH_VIBES;
 export const VIBE_SET = new Set(VIBES);
 
 export const WAIT_TIMEOUT_MS = 30_000;
@@ -43,6 +46,10 @@ export const RATE_WINDOW_MS = 1_000;
 export const CIRCUIT_RETRY_AFTER_S = 5;
 export const PER_IP_ENQUEUE_BURST = 35;
 export const PER_IP_ENQUEUE_RATE = 5;
+// Next cooldown: pairings per address (per vibe) in a rolling minute before its enqueues
+// are refused with next_cooldown. Sized for a shared address, not one person.
+export const NEXT_WINDOW_MS = 60_000;
+export const NEXT_MAX_PER_WINDOW = 30;
 const BLOCK_CHECK_BATCH = 25;
 
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
@@ -65,6 +72,7 @@ export class Matchmaker {
     this.sessionBlocks = new Set(); // used ONLY when blockTtlMs === 0 (nothing written to SQLite)
     this.recentPairs = new Map();
     this.ipBuckets = new Map();
+    this.recentMatches = new Map(); // ipHash -> pairing times in the last NEXT_WINDOW_MS
     this.prefix48Buckets = new Map();
     this.windowTimestamps = [];
     this.circuitOpenUntil = 0;
@@ -176,11 +184,16 @@ export class Matchmaker {
     return blocked;
   }
 
-  async _storeOpaqueReceipt(myHash, peerHash, peerMatchId, saltId, now) {
+  async _storeOpaqueReceipt(myHash, peerHash, peerMatchId, saltId, now, activeDoor = null, pinSaltIds = []) {
     if (getBlockTtlMs(this.env) <= 0) {
       return randomToken(32);
     }
-    const raw = JSON.stringify({ my_hash: myHash, peer_hash: peerHash, peer_match_id: peerMatchId, salt_id: saltId });
+    const body = { my_hash: myHash, peer_hash: peerHash, peer_match_id: peerMatchId, salt_id: saltId };
+    if (activeDoor) {
+      body.active_door = activeDoor;
+      body.pin_salts = pinSaltIds;
+    }
+    const raw = JSON.stringify(body);
     const sig = await signInternalAuth(this.env.DIRECTORY_SECRET, "match-block", "receipt", raw, now);
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
     const res = await stub.fetch(new Request("https://directory/internal/match-receipt", {
@@ -193,17 +206,17 @@ export class Matchmaker {
     return data.receipt_id;
   }
 
-  async _storeOpaqueReceiptsPair(items, now, activeDoor = null) {
+  async _storeOpaqueReceiptsPair(items, now, activeDoor = null, pinSaltIds = []) {
     const stub = this.env.DIRECTORY.get(this.env.DIRECTORY.idFromName(DIRECTORY_NAME));
     if (typeof stub[DIRECT_DO_CALL] === "function") {
-      const res = await stub[DIRECT_DO_CALL]("directStoreMatchReceipts", items, now, activeDoor);
+      const res = await stub[DIRECT_DO_CALL]("directStoreMatchReceipts", items, now, activeDoor, pinSaltIds);
       if (!res || !res.ok || !Array.isArray(res.receipt_ids)) {
         throw new Error("receipt_store_failed");
       }
       return res.receipt_ids;
     }
     return await Promise.all(
-      items.map((it) => this._storeOpaqueReceipt(it.my_hash, it.peer_hash, it.peer_match_id, it.salt_id, now)),
+      items.map((it) => this._storeOpaqueReceipt(it.my_hash, it.peer_hash, it.peer_match_id, it.salt_id, now, activeDoor, pinSaltIds)),
     );
   }
 
@@ -239,6 +252,9 @@ export class Matchmaker {
     for (const [k, b] of this.ipBuckets) {
       if (!b || now - b.l > 60_000) this.ipBuckets.delete(k);
     }
+    for (const [k, times] of this.recentMatches) {
+      if (!times.length || now - times[times.length - 1] >= NEXT_WINDOW_MS) this.recentMatches.delete(k);
+    }
     for (const [k, b] of this.prefix48Buckets) {
       if (!b || now - b.l > 60_000) this.prefix48Buckets.delete(k);
     }
@@ -266,7 +282,20 @@ export class Matchmaker {
     const key = pairKey(a.ipHash, b.ipHash);
     const cooldownExp = this.recentPairs.get(key);
     if (cooldownExp && now < cooldownExp) return false;
+    // A pair one of them reported in a duet (any vibe) is never matched again in this process.
+    if (a.procHash && b.procHash && isProcessPairBlocked(pairKey(a.procHash, b.procHash), now)) return false;
     return true;
+  }
+
+  // What the duet room needs to block this pair if one reports the other: the pair key and
+  // each side's hash under every live salt they share, and the process-wide pair key.
+  _duetBlockInfo(a, b) {
+    const keys = [];
+    for (const [sid, hA] of Object.entries(a.hashesBySalt || {})) {
+      const hB = b.hashesBySalt?.[sid];
+      if (hA && hB) keys.push({ k: pairKey(hA, hB), s: Number(sid), a: hA, b: hB });
+    }
+    return { keys: keys.slice(0, 8), proc: a.procHash && b.procHash ? pairKey(a.procHash, b.procHash) : "" };
   }
 
   async mintDuetPair(a, b, now) {
@@ -281,6 +310,7 @@ export class Matchmaker {
         door,
         nameA: a.name,
         nameB: b.name,
+        block: this._duetBlockInfo(a, b),
         now,
         skipDirectoryRegister: typeof dirStub[DIRECT_DO_CALL] === "function",
       });
@@ -300,7 +330,7 @@ export class Matchmaker {
     }
     const secret = this.env.DIRECTORY_SECRET;
 
-    const raw = JSON.stringify({ door, name_a: a.name, name_b: b.name });
+    const raw = JSON.stringify({ door, name_a: a.name, name_b: b.name, block: this._duetBlockInfo(a, b) });
     const sig = await signInternalAuth(secret, "duet-init", door, raw, now);
     const res = await stub.fetch(new Request("https://public-room/internal/duet-init", {
       method: "POST",
@@ -383,6 +413,13 @@ export class Matchmaker {
         return jsonResponse({ error: "not_configured" }, 503);
       }
 
+      const nextMax = Number(this.env.MATCH_NEXT_MAX) || NEXT_MAX_PER_WINDOW;
+      const recent = (this.recentMatches.get(ipHash) || []).filter((t) => now - t < NEXT_WINDOW_MS);
+      if (recent.length >= nextMax) {
+        const retry = Math.max(1, Math.ceil((recent[0] + NEXT_WINDOW_MS - now) / 1000));
+        return jsonResponse({ error: "next_cooldown", retry_after: retry }, 429, { "retry-after": String(retry) });
+      }
+
       const ipBurst = Number(this.env.MATCH_IP_BURST) || PER_IP_ENQUEUE_BURST;
       const ipRate = Number(this.env.MATCH_IP_RATE) || PER_IP_ENQUEUE_RATE;
       const ipRes = takeBucketToken(this.ipBuckets.get(ipHash), ipBurst, ipRate, now, 1);
@@ -411,7 +448,7 @@ export class Matchmaker {
 
       const rawName = safeString(parsed.body.name, "Stranger");
       const name = sanitizePlainText(rawName, 32) || "Stranger";
-      if (containsBlockedWord(name)) {
+      if (containsBlockedWord(name) || containsContactPivot(name) || containsMediaUrl(name)) {
         return jsonResponse({ error: "blocked_name" }, 400);
       }
 
@@ -449,7 +486,9 @@ export class Matchmaker {
       this.windowTimestamps.push(now);
 
       const queueToken = randomToken(32);
-      const entry = { queueToken, ipHash, normIp, prefix48, saltId, hashesBySalt, name, enqueuedAt: now, expiresAt: now + WAIT_TIMEOUT_MS };
+      // Same in every vibe and across salts: the key a reported pair is blocked under in this process.
+      const procHash = await hmacSha256Hex(this.env.DIRECTORY_SECRET, `mb-proc\0${normIp}`);
+      const entry = { queueToken, ipHash, normIp, prefix48, saltId, hashesBySalt, procHash, name, enqueuedAt: now, expiresAt: now + WAIT_TIMEOUT_MS };
 
       // Check ALL eligible local candidates across ALL live salts in batches of 25!
       const localCandidates = this.queue.filter((q) => this.canPairLocal(q, entry, now));
@@ -555,7 +594,7 @@ export class Matchmaker {
             [aReceiptId, bReceiptId] = await this._storeOpaqueReceiptsPair([
               { my_hash: finalPartnerHash, peer_hash: entry.ipHash, peer_match_id: aPeerMatchId, salt_id: sharedSaltId },
               { my_hash: entry.ipHash, peer_hash: finalPartnerHash, peer_match_id: bPeerMatchId, salt_id: sharedSaltId },
-            ], now, pair.door);
+            ], now, pair.door, this._duetBlockInfo(entry, partner).keys.map((x) => x.s));
           } catch {
             this.inFlight.delete(partner.queueToken);
             this.inFlight.delete(entry.queueToken);
@@ -591,6 +630,11 @@ export class Matchmaker {
         this.cancelledInFlight.delete(entry.queueToken);
 
         this.recentPairs.set(pairKey(finalPartnerHash, entry.ipHash), now + REPAIR_COOLDOWN_MS);
+        for (const h of [finalPartnerHash, entry.ipHash]) {
+          const times = (this.recentMatches.get(h) || []).filter((t) => now - t < NEXT_WINDOW_MS);
+          times.push(now);
+          this.recentMatches.set(h, times);
+        }
         this.matchReceipts.set(partner.queueToken, {
           receiptId: aReceiptId,
           peerMatchId: aPeerMatchId,
@@ -760,8 +804,10 @@ export class Matchmaker {
 export async function routeMatchmaker(request, env, url) {
   const m = url.pathname.match(/^\/api\/match\/([a-z]+)\/(enqueue|status|leave|block)$/);
   if (!m) return null;
-  const [, vibe, action] = m;
-  if (!VIBE_SET.has(vibe)) {
+  const [, rawVibe, action] = m;
+  // Older names (chill, house, citypop, rock, phonk) share the queue of their new vibe.
+  const vibe = canonicalVibe(rawVibe);
+  if (!vibe || !VIBE_SET.has(vibe)) {
     return jsonResponse({ error: "invalid_vibe", vibes: VIBES }, 400);
   }
   const parsed = request.method === "POST" ? await readJsonBody(request) : null;

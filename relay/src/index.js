@@ -74,6 +74,7 @@ import { feedback } from "./feedback.js";
 import { manifestFile, tally, statsRoute, isPreviewBot, hasNoStats } from "./stats.js";
 export { StatsCounter, isPreviewBot } from "./stats.js";
 import { routePublicRoom } from "./public_room.js";
+import { routeLiveHandoff } from "./live_handoff.js";
 export { PublicRoom } from "./public_room.js";
 import { routeDirectory } from "./directory.js";
 export { Directory } from "./directory.js";
@@ -332,6 +333,7 @@ export default {
         url.pathname === "/api/rooms/" ||
         url.pathname.startsWith("/api/rooms/") ||
         url.pathname.startsWith("/api/match/") ||
+        url.pathname === "/api/live/handoff" ||
         url.pathname === "/api/admin/chat-kill" ||
         url.pathname === "/api/admin/room-review";
       if (isV060Path) {
@@ -348,6 +350,8 @@ export default {
       if (rad) return rad;
       const pub = await routePublicRoom(request, env, url);
       if (pub) return pub;
+      const live = await routeLiveHandoff(request, env, url);
+      if (live) return live;
     }
     const match = url.pathname.match(/^\/room\/([^/]+)$/);
     if (!match) {

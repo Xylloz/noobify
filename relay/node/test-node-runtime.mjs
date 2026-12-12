@@ -1247,9 +1247,13 @@ await test("matchmaker end-to-end over real HTTP + WS server: two strangers matc
     await waitForMsg(ws1, (m) => m.authed === true);
     await waitForMsg(ws2, (m) => m.authed === true);
 
+    // Free text stays locked until a full song together and both opt in; chips work at once.
     ws1.send(JSON.stringify({ chat: { text: "hey there" } }));
-    const chat = await waitForMsg(ws2, (m) => m.chat?.text);
-    assert.equal(chat.chat.text, "hey there");
+    const locked = await waitForMsg(ws1, (m) => m.error === "chat_locked");
+    assert.equal(locked.error, "chat_locked");
+    ws1.send(JSON.stringify({ chip: { id: "hi" } }));
+    const chip = await waitForMsg(ws2, (m) => m.chip?.id);
+    assert.equal(chip.chip.id, "hi");
 
     ws1.close();
     ws2.close();

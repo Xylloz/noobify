@@ -357,12 +357,15 @@ async function connectWs(env, door, ticket, ip = "198.51.100.2") {
   check(jr.status === 200, `radio join ok (${jr.status})`);
   const jd = await jr.json();
   const s = await connectWs(env, jd.door, jd.ticket, "203.0.113.50");
-  check(s.inst.room.now?.track?.yt_id === "dQw4w9WgXcQ", `radio starts on Track 1 (got ${s.inst.room.now?.track?.yt_id})`);
+  // The day's shuffle decides which of the two plays first; the cycle starts at a song's start.
+  const firstId = s.inst.room.now?.track?.yt_id;
+  check(["dQw4w9WgXcQ", "abcdefghijk"].includes(firstId) && s.inst.room.now?.start === fakeNow, `radio starts a song at the cycle start (got ${firstId})`);
 
-  // Advance past Track 1 (60s) -> track_ended alarm advances to Track 2
+  // Advance past the first song (60s) -> track_ended alarm advances to the other one
   await advanceRoom(jd.door, 61_000, addNow);
-  check(s.inst.room.now?.track?.yt_id === "abcdefghijk", `radio advanced to Track 2 (got ${s.inst.room.now?.track?.yt_id})`);
-  check(s.inst.room.now?.playing === true, "radio still playing after Track 1 ended");
+  const secondId = s.inst.room.now?.track?.yt_id;
+  check(secondId && secondId !== firstId, `radio advanced to the other track (got ${secondId})`);
+  check(s.inst.room.now?.playing === true, "radio still playing after the first song ended");
 }
 
 // =========================================================================

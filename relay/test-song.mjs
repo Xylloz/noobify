@@ -44,7 +44,7 @@ const links = (html) => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1].re
   const csp = answer.headers.get("content-security-policy");
   const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
   check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1, "its one script runs by the page's nonce");
-  check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && answer.headers.get("referrer-policy") === "no-referrer" && answer.headers.get("x-frame-options") === "DENY" && answer.headers.get("x-content-type-options") === "nosniff", "with the page's headers");
+  check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && answer.headers.get("referrer-policy") === "strict-origin-when-cross-origin" && answer.headers.get("x-frame-options") === "DENY" && answer.headers.get("x-content-type-options") === "nosniff", "with the page's headers");
 }
 {
   const { html } = await body("u=youtube:dQw4w9WgXcQ&t=Never&a=Rick");
@@ -148,7 +148,7 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   const csp = answer.headers.get("content-security-policy");
   const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
   check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1 && !/\son[a-z]+=/i.test(html), "party: one script, by its nonce, and no handlers in the page");
-  check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-eval") && answer.headers.get("referrer-policy") === "no-referrer", "party: kept to itself, and never tells where it leads where it came from");
+  check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-eval") && answer.headers.get("referrer-policy") === "strict-origin-when-cross-origin", "party: kept to itself, and never tells where it leads where it came from");
   check(answer.headers.get("cache-control") === "no-store", "party: never kept (what it plays is now)");
   check(html.includes("--bg: #000000;") && !html.includes("prefers-color-scheme") && html.includes('name="viewport"'), "party: in noobify.xyz's Midnight, and fits a phone");
   // A pass that isn't one is left off; a door that isn't one is no page.

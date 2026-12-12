@@ -465,14 +465,19 @@ h1{font:650 21px/1.25 var(--font-display);letter-spacing:-.01em;margin:6px 0 2px
 footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width:440px;padding:6px 12px;border-radius:var(--r-chip);background:color-mix(in srgb,var(--bg) 88%,transparent)}
 @media (max-width:440px){.song{flex-direction:column;align-items:flex-start;gap:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}}`;
 
+// The only pages a relay page may frame: YouTube's official embedded player (driven by
+// postMessage with enablejsapi=1, so no YouTube script runs in the page itself).
+export const EMBED_FRAME_SRC = "https://www.youtube-nocookie.com https://www.youtube.com";
+
 // A page as the browser is given it, `cache` saying how long it may be kept.
 // The page shows pictures from anywhere on https (the song's cover), its own styles and
-// its one script (by its `nonce`), and nothing more: nothing put into it can run, load
-// or send anything, it is never shown inside another page, and where it leads is never
-// told where it came from (its address names the friend's room).
+// its one script (by its `nonce`), and may frame only YouTube's official player: nothing
+// put into it can run, load or send anything else, and it is never shown inside another
+// page. Where it leads is told only this site's origin, never the address (which names
+// the friend's room): the embedded player needs that origin or it refuses to play.
 export function respond(html, nonce, cache, styleHash = null) {
   const styleSrc = styleHash ? `'${styleHash}'` : "'unsafe-inline'";
-  const csp = `default-src 'none'; img-src ${IMG_SRC}; style-src ${styleSrc}; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  const csp = `default-src 'none'; img-src ${IMG_SRC}; style-src ${styleSrc}; script-src 'nonce-${nonce}'; frame-src ${EMBED_FRAME_SRC}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
@@ -480,7 +485,7 @@ export function respond(html, nonce, cache, styleHash = null) {
       "content-security-policy": csp,
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",
-      "referrer-policy": "no-referrer",
+      "referrer-policy": "strict-origin-when-cross-origin",
     },
   });
 }

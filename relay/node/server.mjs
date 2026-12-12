@@ -61,6 +61,7 @@ export function isV060PublicRoute(pathname) {
     pathname === "/api/radio" ||
     pathname === "/api/radio/" ||
     pathname.startsWith("/api/radio/") ||
+    pathname === "/api/live/handoff" ||
     pathname === "/api/admin/chat-kill" ||
     pathname === "/api/admin/room-review"
   );
@@ -430,7 +431,7 @@ export async function createRelayServer(options = {}) {
     let binding = null;
     if (pathname === "/api/rooms" || pathname === "/api/rooms/") binding = "ROOMS_LIST";
     else if (pathname === "/api/rooms/create") binding = "ROOMS_CREATE";
-    else if (pathname.startsWith("/api/rooms/")) binding = "ROOMS_JOIN";
+    else if (pathname.startsWith("/api/rooms/") || pathname === "/api/live/handoff") binding = "ROOMS_JOIN";
     else if (pathname.startsWith("/api/match/")) {
       if (pathname.endsWith("/block")) binding = "MATCH_BLOCK_IP";
       else if (pathname.endsWith("/status") || pathname.endsWith("/leave")) binding = "MATCH_STATUS_IP";

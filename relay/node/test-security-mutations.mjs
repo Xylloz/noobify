@@ -368,8 +368,8 @@ const MUTATIONS = [
     name: "R3-gap3 directStoreMatchReceipts validates activeDoor format before active_rooms insert",
     file: "../src/directory.js",
     suite: "test-speed-paths.mjs",
-    find: "      if (activeDoor && DOOR_ID.test(activeDoor)) {\n        this.sql.exec(\n          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)\n           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,\n          activeDoor,\n          now,\n        );\n      }\n      for (let i = 0; i < items.length; i++) {",
-    replace: "      if (activeDoor) {\n        this.sql.exec(\n          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)\n           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,\n          activeDoor,\n          now,\n        );\n      }\n      for (let i = 0; i < items.length; i++) {",
+    find: "      if (activeDoor && DOOR_ID.test(activeDoor)) {\n        this.sql.exec(\n          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)\n           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,\n          activeDoor,\n          now,\n        );\n      }\n      if (activeDoor && DOOR_ID.test(activeDoor)) {\n        const extra = Array.isArray(pinSaltIds) ? pinSaltIds.slice(0, 8) : [];",
+    replace: "      if (activeDoor) {\n        this.sql.exec(\n          `INSERT INTO active_rooms (door, updated_at) VALUES (?, ?)\n           ON CONFLICT(door) DO UPDATE SET updated_at = excluded.updated_at`,\n          activeDoor,\n          now,\n        );\n      }\n      if (activeDoor && DOOR_ID.test(activeDoor)) {\n        const extra = Array.isArray(pinSaltIds) ? pinSaltIds.slice(0, 8) : [];",
   },
   {
     name: "R3-gap4 directStoreMatchReceipts extends salt idle_at for live receipts",
@@ -410,8 +410,8 @@ const MUTATIONS = [
     name: "R3-gap9 directInitDuetPair validates duet door format (DOOR_ID.test)",
     file: "../src/public_room.js",
     suite: "test-speed-paths.mjs",
-    find: "    if (door && DOOR_ID.test(door)) this.door = door;\n    this.configureTier(\"duet\", 2);\n    this.listed = false;\n    this.created = true;\n    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;\n    const exp = now + TICKET_TTL_MS;\n    const tA = randomToken(32);\n    const tB = randomToken(32);\n    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);\n    const putBatch =",
-    replace: "    if (door) this.door = door;\n    this.configureTier(\"duet\", 2);\n    this.listed = false;\n    this.created = true;\n    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;\n    const exp = now + TICKET_TTL_MS;\n    const tA = randomToken(32);\n    const tB = randomToken(32);\n    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);\n    const putBatch =",
+    find: "    if (door && DOOR_ID.test(door)) this.door = door;\n    this.configureTier(\"duet\", 2);\n    this.listed = false;\n    this.created = true;\n    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;\n    this.lastActiveRefreshAt = now; // the matchmaker put the door on the active list at pairing\n    const exp = now + TICKET_TTL_MS;\n    const tA = randomToken(32);\n    const tB = randomToken(32);\n    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);\n    const memberA = randomToken(12);",
+    replace: "    if (door) this.door = door;\n    this.configureTier(\"duet\", 2);\n    this.listed = false;\n    this.created = true;\n    this.emptyDeadline = now + NEVER_JOINED_TTL_MS;\n    this.lastActiveRefreshAt = now; // the matchmaker put the door on the active list at pairing\n    const exp = now + TICKET_TTL_MS;\n    const tA = randomToken(32);\n    const tB = randomToken(32);\n    const [hA, hB] = await Promise.all([sha256Hex(tA), sha256Hex(tB)]);\n    const memberA = randomToken(12);",
   },
   {
     name: "R3-parse1 maxFrameBytes uses parsePositiveInt (empty/NaN cannot disable 16KB frame cap)",

@@ -198,19 +198,22 @@ async function connectWs(env, door, ticket, ip) {
 // R5-B4: Unused salt erased ~2 min after last receipt expires (not 24h!)
 // =========================================================================
 {
-  const { env, advanceDir } = await makeFullEnv();
+  const { env, advanceDir, advanceRoom } = await makeFullEnv();
   await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
     method: "POST",
     headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.41" },
     body: JSON.stringify({ name: "A" }),
   }), env);
-  await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
+  const bRes = await worker.fetch(new Request("https://relay.example/api/match/chill/enqueue", {
     method: "POST",
     headers: { "content-type": "application/json", ...ORIGIN, "CF-Connecting-IP": "198.51.100.42" },
     body: JSON.stringify({ name: "B" }),
   }), env);
-  // Advance 33 minutes (30m receipt TTL + 2m salt grace + 1m margin): NO block made -> BOTH receipts AND unused salt erased!
-  await advanceDir(33 * 60_000, addNow);
+  const duetDoor = (await bRes.json()).door;
+  // Nobody joins: the duet room closes on its own (its alarm), which also frees its salt pin.
+  for (let i = 0; i < 4; i++) await advanceRoom(duetDoor, 5 * 60_000, addNow);
+  // Past 33 minutes (30m receipt TTL + 2m salt grace + 1m margin): NO block made -> BOTH receipts AND unused salt erased!
+  await advanceDir(13 * 60_000, addNow);
   const dir = env.DIRECTORY._obj();
   dir.ensureSchema();
   const rcCnt = Number(dir.sql.exec("SELECT COUNT(*) AS c FROM match_receipts").toArray()[0].c);

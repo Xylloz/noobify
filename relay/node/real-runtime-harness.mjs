@@ -6,6 +6,7 @@
 // - Real per-DO FIFO ObjectGate (including T1 per-event lock ownership)
 // - Real RelayWebSocket (zero-JSON attachments, 2048-byte cap)
 
+import { canonicalVibe } from "../src/vibes.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -293,6 +294,6 @@ export async function makeFullEnv(overrides = {}) {
     mmShards: rt.namespaces.MATCHMAKER._hosts,
     advanceRoom: (door, ms, setNow) => advanceObject("PUBLIC_ROOMS", door, ms, setNow),
     advanceDir: (ms, setNow) => advanceObject("DIRECTORY", "global", ms, setNow),
-    advanceMm: (vibe, ms, setNow) => advanceObject("MATCHMAKER", `vibe:${vibe}`, ms, setNow),
+    advanceMm: (vibe, ms, setNow) => advanceObject("MATCHMAKER", `vibe:${canonicalVibe(vibe) || vibe}`, ms, setNow),
   };
 }

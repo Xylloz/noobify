@@ -131,7 +131,7 @@ await test("T1", "N=30 simultaneous same-vibe matchmaker enqueues + follow-up co
 
     // B6: also verify ZERO ordering overlap inside ObjectGate when one event issues parallel
     // cross-DO calls (kills the T1 double-release mutation survivor!).
-    const mmHost = srv.runtime.namespaces.MATCHMAKER._getOrCreateHost("vibe:chill");
+    const mmHost = srv.runtime.namespaces.MATCHMAKER._getOrCreateHost("vibe:study");
     let activeHolders = 0;
     let overlapViolations = 0;
     const dirStub = srv.runtime.env.DIRECTORY.get(srv.runtime.env.DIRECTORY.idFromName("global"));
