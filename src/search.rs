@@ -2331,4 +2331,18 @@ pub(crate) mod tests {
         assert_eq!(signed_in("famous", vec![sp("sp-f", "Famous")], famous.clone(), vec![named_artist("deezer:o", "Other"), named_artist("deezer:f", "Famous")]), "artist:Famous");
         assert_eq!(signed_in("famous", vec![sp("sp-f", "Famous")], famous, vec![named_artist("deezer:o", "Other")]), "artist:Famous");
     }
+
+    #[test]
+    fn an_artist_only_an_uploads_service_knows_is_not_weighed_against_a_song() {
+        // A channel called "Paint The Town Red" is not one of the record services'
+        // artists: nothing they answered says how it stands against Doja Cat's song.
+        let channel = Meant { card: Card { id: "https://www.youtube.com/channel/UCpaintthetownred".into(), name: "Paint The Town Red".into(), sub: "YouTube".into(), ..Default::default() }, exact: true, on_record: false };
+        let records = vec![rec("deezer:1", "Doja Cat", "deezer:5578942", "Paint The Town Red")];
+        let deezer = vec![named_artist("deezer:5578942", "Doja Cat")];
+        assert!(!a_song_is_meant("paint the town red", &channel, &records, [&[], &deezer]));
+        // The same name as the catalogue's own artist, second there: it is.
+        let theirs = Meant { card: named_artist("deezer:1326410", "Paint The Town Red"), exact: true, on_record: true };
+        let deezer = vec![named_artist("deezer:5578942", "Doja Cat"), theirs.card.clone()];
+        assert!(a_song_is_meant("paint the town red", &theirs, &records, [&[], &deezer]));
+    }
 }
