@@ -1414,6 +1414,12 @@ fn host() -> cpal::Host {
 fn asked_of_devices<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> std::thread::Result<T> {
     type Ask = Box<dyn FnOnce() + Send>;
     static ASKS: Mutex<Option<std::sync::mpsc::Sender<Ask>>> = Mutex::new(None);
+    thread_local!(static ON_IT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    // Asked on that thread itself (by a question asked there): answered at once, as
+    // waiting for the thread would be waiting for itself, for good.
+    if ON_IT.with(std::cell::Cell::get) {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+    }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let job: Ask = Box::new(move || {
         let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)));
@@ -1423,6 +1429,7 @@ fn asked_of_devices<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static)
         if asks.is_none() {
             let (send, asked) = std::sync::mpsc::channel::<Ask>();
             let kept = std::thread::Builder::new().name(DEVICES_THREAD.into()).spawn(move || {
+                ON_IT.with(|on| on.set(true));
                 for ask in asked {
                     ask();
                 }
@@ -2001,6 +2008,21 @@ mod tests {
         // Its panic is the asker's, and the thread goes on.
         assert!(asked_of_devices(|| -> u32 { panic!("on purpose") }).is_err());
         assert_eq!(asked_of_devices(|| std::thread::current().name().map(str::to_owned)).unwrap().as_deref(), Some(DEVICES_THREAD));
+    }
+
+    /// A question asked on the kept thread itself (from within another) is answered
+    /// there at once, not queued behind the one asking it, which would wait for good.
+    #[test]
+    fn a_question_asked_on_the_kept_thread_is_answered_at_once() {
+        let (said, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = said.send(asked_of_devices(|| asked_of_devices(|| (std::thread::current().name().map(str::to_owned), 7)).ok()));
+        });
+        let got = heard.recv_timeout(Duration::from_secs(10)).expect("the kept thread waited for itself");
+        assert_eq!(got.unwrap(), Some((Some(DEVICES_THREAD.to_owned()), 7)));
+        // Its panic is still the asker's, and the thread goes on.
+        assert!(asked_of_devices(|| asked_of_devices(|| -> u32 { panic!("on purpose") }).is_err()).unwrap());
+        assert_eq!(asked_of_devices(|| 8).unwrap(), 8);
     }
 
     /// Nothing asks cpal's sound system but through `host`, on the kept thread.
