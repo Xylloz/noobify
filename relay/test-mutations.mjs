@@ -199,7 +199,7 @@ const MUTATIONS = [
 
 function runProc(args, timeoutMs = 15_000) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, args, { stdio: "ignore" });
+    const child = spawn(process.execPath, args, { stdio: "ignore", windowsHide: true });
     const timer = setTimeout(() => {
       try { child.kill("SIGKILL"); } catch {}
       resolve(124);

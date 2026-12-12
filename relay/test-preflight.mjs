@@ -29,7 +29,7 @@ const res = checkWranglerToml(rawToml);
 check(res.ok && res.errors.length === 0, "D1: checkWranglerToml accepts provisioned wrangler.toml");
 
 // 3. CLI exits 0 on relay/wrangler.toml.
-const liveOut = execFileSync(process.execPath, [scriptPath], { encoding: "utf8" });
+const liveOut = execFileSync(process.execPath, [scriptPath], { encoding: "utf8", windowsHide: true });
 check(liveOut.includes("PREFLIGHT OK"), "D1: CLI exits 0 on provisioned relay/wrangler.toml");
 
 // 4. checkWranglerToml and CLI refuse an all-zero SYNC placeholder (with CRLF normalized).
@@ -45,7 +45,7 @@ try {
   writeFileSync(brokenPath, brokenToml, "utf8");
   let cliFailed = false;
   try {
-    execFileSync(process.execPath, [scriptPath, brokenPath], { stdio: "pipe" });
+    execFileSync(process.execPath, [scriptPath, brokenPath], { stdio: "pipe", windowsHide: true });
   } catch (err) {
     cliFailed = err.status === 1 && String(err.stderr || "").includes("SYNC");
   }

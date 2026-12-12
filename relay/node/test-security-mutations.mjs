@@ -479,6 +479,7 @@ for (const mut of MUTATIONS) {
     execFileSync(process.execPath, [path.join(tmpNode, mut.suite), ...(mut.args || [])], {
       stdio: "pipe",
       timeout: 30_000,
+      windowsHide: true,
     });
   } catch {
     failedAsExpected = true;

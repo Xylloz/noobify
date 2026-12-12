@@ -39,6 +39,7 @@ for (const file of SUITES) {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 60_000,
+      windowsHide: true,
     });
     const last = out.trim().split("\n").at(-1) || "";
     const m = /(\d+)\s+passed,\s+(\d+)\s+failed/.exec(last);

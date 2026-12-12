@@ -618,7 +618,7 @@ async function runSingleBench({ transport, mix, workers, uwsPath, jsonAttachment
   if (jsonAttachments) srvArgs.push("--json-attachments");
   if (transport === "uws") srvArgs.push("--uws-path", uwsPath);
 
-  const srvProc = spawn("nice", srvArgs, { stdio: ["ignore", "pipe", "pipe"] });
+  const srvProc = spawn("nice", srvArgs, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   let srvStderr = "";
   srvProc.stderr.on("data", (d) => (srvStderr += d.toString()));
 
@@ -671,7 +671,7 @@ async function runSingleBench({ transport, mix, workers, uwsPath, jsonAttachment
         "--radio-seats", String(cfg.radioSeats),
         "--broadcast-rounds", "3",
       ],
-      { stdio: ["ignore", "inherit", "inherit", "ipc"] },
+      { stdio: ["ignore", "inherit", "inherit", "ipc"], windowsHide: true },
     );
     children.push(child);
     connectedPromises.push(

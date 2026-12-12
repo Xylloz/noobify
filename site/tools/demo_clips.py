@@ -56,8 +56,11 @@ DEMOS = {
 }
 
 
+HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
 def run(cmd, **kw):
-    done = subprocess.run(['nice', '-n', '10', *[str(c) for c in cmd]], stdin=subprocess.DEVNULL, capture_output=True, text=True, **kw)
+    done = subprocess.run(['nice', '-n', '10', *[str(c) for c in cmd]], stdin=subprocess.DEVNULL, capture_output=True, text=True, creationflags=HIDDEN, **kw)
     if done.returncode != 0:
         sys.exit(f'{Path(str(cmd[0])).name} failed:\n{done.stderr[-2000:]}')
     return done.stdout

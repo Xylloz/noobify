@@ -494,6 +494,11 @@ export function scanJsSource(filePath, src) {
     const closeParen = findMatchingParen(code, openParen);
     if (closeParen < 0) continue;
 
+    // Ignore class / object literal method declarations like `exec(query, ...bindings) {`.
+    let after = closeParen + 1;
+    while (after < code.length && /\s/.test(code[after])) after++;
+    if (code[after] === "{") continue;
+
     const argsCode = code.slice(openParen + 1, closeParen);
     const argsRaw = src.slice(openParen + 1, closeParen);
     const args = splitTopLevelArgs(argsCode, argsRaw);

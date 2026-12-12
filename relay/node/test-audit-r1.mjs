@@ -185,6 +185,7 @@ await test("T2", "200 rapid TCP ECONNRESET resets mid-WS-upgrade do not crash re
       OWNER_SECRET,
     },
     stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
   });
   let stderr = "";
   child.stderr.on("data", (d) => (stderr += d.toString()));
@@ -405,7 +406,7 @@ await test("T3-crash", "kill -9 after delete followed by restart erases deleted 
       process.stdout.write("READY\\n");
       setInterval(() => {}, 1000);
     });`,
-  ], { stdio: ["ignore", "pipe", "pipe"] });
+  ], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   await new Promise((resolve, reject) => {
     child.stdout.on("data", (d) => { if (d.toString().includes("READY")) resolve(); });
     child.once("exit", (c) => reject(new Error(`child exited early: ${c}`)));

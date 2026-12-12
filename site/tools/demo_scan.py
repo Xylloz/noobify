@@ -22,11 +22,12 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 FPS_NOTE = 'r_frame_rate'
+HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
 def probe(video):
     out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', f'stream={FPS_NOTE}:format=duration', '-of', 'json', str(video)],
-                         capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL).stdout
+                         capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, creationflags=HIDDEN).stdout
     j = json.loads(out)
     n, d = j['streams'][0][FPS_NOTE].split('/')
     return float(n) / float(d), float(j['format']['duration'])
@@ -37,7 +38,7 @@ def read_frames(video, tsv):
     meta = tsv.with_suffix('.meta.txt')
     chain = 'scale=320:-2,signalstats,blurdetect=block_width=32:block_height=32,scdet=threshold=10,metadata=print:file=' + str(meta).replace(':', r'\:')
     subprocess.run(['nice', '-n', '10', 'ffmpeg', '-v', 'error', '-y', '-threads', '4', '-i', str(video), '-an', '-vf', chain, '-f', 'null', '-'],
-                   check=True, stdin=subprocess.DEVNULL)
+                   check=True, stdin=subprocess.DEVNULL, creationflags=HIDDEN)
     frames, cur = [], None
     for line in meta.read_text().splitlines():
         m = re.match(r'frame:\s*\d+\s+pts:\s*\S+\s+pts_time:([\d.]+)', line)
@@ -122,7 +123,7 @@ def sheet(video, picks, path, length):
         for i in range(6):
             at = p['start'] + length * (i + 0.5) / 6
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', f'{at:.3f}', '-i', str(video), '-frames:v', '1', '-vf', f'scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2', str(tmp)],
-                           check=True, stdin=subprocess.DEVNULL)
+                           check=True, stdin=subprocess.DEVNULL, creationflags=HIDDEN)
             with Image.open(tmp) as f:
                 img.paste(f.convert('RGB'), (label + i * tw, row * th))
     tmp.unlink(missing_ok=True)

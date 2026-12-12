@@ -35,11 +35,14 @@ PICTURES = {
 }
 
 
+HIDDEN = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
 def avif(img, path):
     with tempfile.NamedTemporaryFile(suffix='.png') as tmp:
         img.save(tmp.name)
         subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', tmp.name, '-c:v', 'libaom-av1', '-still-picture', '1', '-crf', '30',
-                        '-cpu-used', '4', '-pix_fmt', 'yuv444p', path], check=True, stdin=subprocess.DEVNULL)
+                        '-cpu-used', '4', '-pix_fmt', 'yuv444p', path], check=True, stdin=subprocess.DEVNULL, creationflags=HIDDEN)
 
 
 for name, (file, box, widths) in PICTURES.items():
