@@ -5873,6 +5873,26 @@ impl App {
         for words in youtube::notices() {
             self.say(words.to_owned(), None);
         }
+        // (And of a music video YouTube said is gone for good, while the song that
+        // would show it plays: one fetched ahead for the next song waits for it.)
+        // (Looked at once a second at most, or as the song or the notes change: looking
+        // reads the song's notes from disk. See `video::look_for_notices`.)
+        static LOOKED: std::sync::Mutex<Option<(String, usize, Instant)>> = std::sync::Mutex::new(None);
+        let waiting = video::notices_waiting();
+        if waiting > 0 {
+            let track = self.player.as_ref().and_then(|p| p.state.locked().current().cloned());
+            let uri = track.as_ref().map(|t| t.uri.clone()).unwrap_or_default();
+            let now = Instant::now();
+            let mut looked = LOOKED.lock().unwrap();
+            if video::look_for_notices(looked.as_ref(), &uri, waiting, now) {
+                *looked = Some((uri, waiting, now));
+                drop(looked);
+                let showing = track.as_ref().and_then(|t| video::known_picture(t).map(|p| p.id).or_else(|| t.uri.strip_prefix("youtube:").map(str::to_owned)));
+                for words in video::notices_for(showing.as_deref()) {
+                    self.say(words, None);
+                }
+            }
+        }
         // What the listener's "Try now" found, said once. (Its being back is said above.)
         static CHECKED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
         if let Some(limits::Check::Found(found, at)) = limits::YOUTUBE.check()
@@ -6084,7 +6104,7 @@ impl App {
                 self.video_kind.keep_while_asking(&track.uri, picture);
             } else {
                 self.video_kind.set(&track.uri, Some(picture.clone()));
-                return Some(picture);
+                return Some(picture).filter(|p| !video::gone(&p.id));
             }
         }
         let checks = || youtube::checks_left_for(youtube::Spend::Playing(&track.uri)) > 0;
@@ -6099,7 +6119,9 @@ impl App {
         if let Some(after) = again {
             ctx.request_repaint_after(after);
         }
-        picture
+        // A video YouTube said is gone for this computer isn't shown: the song plays on
+        // as one with no video (see `video::note_gone`).
+        picture.filter(|p| !video::gone(&p.id))
     }
 
     /// Notes that `track` is playing, in the history the Recent tab shows, with the

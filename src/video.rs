@@ -1465,7 +1465,7 @@ pub fn voice(track: &Track) -> Option<(String, u32)> {
     }
     let from = crate::youtube::matched_id(track)?;
     let picture = noted(&std::fs::read_to_string(crate::youtube::video_note(track)?).ok()?, &from)??;
-    plays_own_sound(track, &picture, choice(track)).then(|| (picture.id.clone(), picture.len_ms))
+    (plays_own_sound(track, &picture, choice(track)) && !gone(&picture.id)).then(|| (picture.id.clone(), picture.len_ms))
 }
 
 /// The music video a song shows, from what is on this PC alone: the song's own
@@ -2434,6 +2434,99 @@ impl Fetch {
     }
 }
 
+/// What there is to tell the listener of music videos gone for good (see `note_gone`),
+/// by the video: each said once, while the song that shows it plays (see
+/// `notices_for`), with when it was noted. The last few at most wait, for an hour at
+/// most (see `still_told`): the song may never play.
+static NOTICES: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a note of a music video gone for good waits for its song to play.
+const NOTE_WAITS: Duration = Duration::from_secs(3600);
+
+/// Whether a note made `noted` still waits to be told `now` (see `NOTE_WAITS`).
+fn still_told(noted: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(noted) < NOTE_WAITS
+}
+
+/// Whether to look again which video the song playing (`uri`) would show, for the
+/// notes waiting (`waiting` of them): at once when the song or the notes changed since
+/// the last look (`last`: the song, the notes, when), else once a second at most.
+/// (Looking reads the song's notes from disk.)
+pub fn look_for_notices(last: Option<&(String, usize, Instant)>, uri: &str, waiting: usize, now: Instant) -> bool {
+    last.is_none_or(|(song, notes, at)| song != uri || *notes != waiting || now.saturating_duration_since(*at) >= Duration::from_secs(1))
+}
+
+/// Whether YouTube said the video `id` is gone for this computer (an age check,
+/// private, taken down, blocked here: see `youtube::gone_for_good`), this session.
+/// One answer for its picture and its sound (see `youtube::gone_now`): neither is
+/// shown nor asked for again, and the song plays on as a song with no video does.
+pub fn gone(id: &str) -> bool {
+    crate::youtube::gone_now(id)
+}
+
+/// Notes the video `id` as gone for good (yt-dlp's `error` says why), and what to tell
+/// the listener of it, once.
+fn note_gone(id: &str, error: &str) {
+    crate::youtube::mark_gone(id);
+    crate::trace(&format!("video: {id} is gone for this computer ({error}); the song plays on without it"));
+    tell_gone(id, &crate::youtube::reason(error));
+}
+
+/// The videos told of as gone for good this session (see `tell_gone`).
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tells the listener, once, that the music video `id` is gone for good (`why`, in
+/// words): found so by its picture, or by its own sound the song started with (see
+/// `player`), whichever came first.
+pub(crate) fn tell_gone(id: &str, why: &str) {
+    {
+        let mut told = TOLD.lock().unwrap();
+        if told.iter().any(|t| t == id) {
+            return;
+        }
+        told.push(id.to_owned());
+    }
+    let mut notices = NOTICES.lock().unwrap();
+    notices.push((id.to_owned(), format!("{}. The song plays on without its music video", why.trim_end_matches('.')), Instant::now()));
+    let over = notices.len().saturating_sub(16);
+    notices.drain(..over);
+}
+
+/// How many notes wait to be told (see `notices_for`); one waiting over an hour is
+/// let go of.
+pub fn notices_waiting() -> usize {
+    let mut notices = NOTICES.lock().unwrap();
+    let now = Instant::now();
+    notices.retain(|(_, _, noted)| still_told(*noted, now));
+    notices.len()
+}
+
+/// What there is to tell the listener now, the song playing being the one that would
+/// show the video `showing`: of that video alone. A note of another (the next song's,
+/// fetched ahead) waits until its song plays.
+pub fn notices_for(showing: Option<&str>) -> Vec<String> {
+    let Some(showing) = showing else { return Vec::new() };
+    let mut notices = NOTICES.lock().unwrap();
+    let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *notices).into_iter().partition(|(id, ..)| id == showing);
+    *notices = later;
+    now.into_iter().map(|(_, words, _)| words).collect()
+}
+
+/// yt-dlp's last error in `said` (what it printed to its error output), when it says
+/// the video is gone for good.
+fn gone_error(said: &str) -> Option<&str> {
+    said.lines().rev().find(|l| l.contains("ERROR")).map(str::trim_end).filter(|error| crate::youtube::gone_for_good(error))
+}
+
+/// How much of what yt-dlp says on its error output is kept while a video comes: its
+/// last words, where an error is.
+const ERRORS_KEPT: usize = 16 * 1024;
+
+/// In tests, the command run in place of yt-dlp to fetch a picture, `{out}` standing
+/// for the file it is to write.
+#[cfg(test)]
+static FAKE_FETCH: Mutex<Option<String>> = Mutex::new(None);
+
 /// How long yt-dlp may take to say what it is sending before the video is given up
 /// on: it usually says within two or three seconds, and a slow line takes ten.
 const FIRST_WORD: Duration = Duration::from_secs(45);
@@ -2452,16 +2545,40 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     // In order from the start (yt-dlp fetches it in fast pieces, where reading
     // YouTube's stream directly is held to playing speed and seeks slowly), and left
     // as it comes (no fixing up afterwards, which would rewrite it while it is read).
-    let mut child = crate::youtube::yt_dlp(&pass)
-        .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate", "--fixup", "never"])
+    let mut cmd = crate::youtube::yt_dlp(&pass);
+    cmd.args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate", "--fixup", "never"])
         .args(["-f", &format, "--print", "%(width)s %(height)s %(fps)s", "-o"])
         .arg(&path)
         .arg("--")
-        .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .arg(format!("https://www.youtube.com/watch?v={id}"));
+    // (A test's own yt-dlp, `{out}` the file it writes: see `FAKE_FETCH`.)
+    #[cfg(test)]
+    if let Some(fake) = FAKE_FETCH.lock().unwrap().clone() {
+        cmd = crate::procs::quiet_cmd(&fake.replace("{out}", &path.to_string_lossy()));
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    // What it says of itself is read all along, on a thread of its own, its last
+    // `ERRORS_KEPT` bytes kept: unread, a pipe that fills (warnings, or an ffmpeg it
+    // starts writing its progress there) holds it up for good. Read once nothing came,
+    // to tell a video gone for good.
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let (errors_over, errors_read) = std::sync::mpsc::channel::<()>();
+    if let Some(mut err) = child.stderr.take() {
+        let kept = errors.clone();
+        crate::pool::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = err.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut kept = kept.lock().unwrap();
+                kept.extend_from_slice(&chunk[..n]);
+                let over = kept.len().saturating_sub(ERRORS_KEPT);
+                kept.drain(..over);
+            }
+            let _ = errors_over.send(());
+        });
+    }
     // What yt-dlp sends first is read on a thread of its own: a yt-dlp that never
     // answers (a stalled connection, a question YouTube never replies to) would
     // otherwise hold this here for ever, deaf to the song being left. It is given up
@@ -2494,6 +2611,16 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
         crate::procs::kill(&mut child);
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
+        // Gone for good (an age check, say): noted, so it is neither asked for again
+        // nor shown. (Its last words waited for a moment only: anything it started may
+        // hold the pipe open.)
+        if !s.stop.load(Ordering::Relaxed) {
+            let _ = errors_read.recv_timeout(Duration::from_secs(2));
+            let said = String::from_utf8_lossy(&errors.lock().unwrap()).into_owned();
+            if let Some(error) = gone_error(&said) {
+                note_gone(id, error);
+            }
+        }
         return None;
     }
     let (done, ok, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -2553,7 +2680,8 @@ fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
     // with it: two can be here at once, the one showing and the next song's.)
     static TIDIED: std::sync::Once = std::sync::Once::new();
     TIDIED.call_once(|| drop(std::fs::remove_dir_all(folder())));
-    if crate::youtube::refused() {
+    // (Nor for a video YouTube said is gone for this computer: see `note_gone`.)
+    if crate::youtube::refused() || gone(id) {
         return None;
     }
     std::fs::create_dir_all(folder()).ok()?;
@@ -3195,6 +3323,87 @@ mod tests {
             assert_eq!(pick_among(&found3, "lookagain3audio", &|| false, &mut fetch, &mut fit_none, &mut |_| {}), (None, false));
         }
         assert_eq!(asks, 3 + 1 + 1);
+    }
+
+    /// A music video YouTube says is gone for this computer (an age check, private,
+    /// taken down) while its song plays: said once, quietly, and neither shown nor asked
+    /// for again this session (the page opened it once more a while after, and again
+    /// each time the song came round). The song plays on, the page showing what it
+    /// shows for a song with no video (see `App::has_video`).
+    #[test]
+    fn a_music_video_gone_for_good_is_said_once_and_asked_for_no_more() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let age = "ERROR: [youtube] mvgoneage01: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication.";
+        let warned = "WARNING: [youtube] mvgoneage01: web client https formats require a GVS PO Token which was not provided.";
+        assert_eq!(gone_error(&format!("{warned}\r\n{age}\r\n")), Some(age));
+        for not_now in ["ERROR: [youtube] mvgoneage01: Sign in to confirm you're not a bot", "ERROR: unable to download video data: HTTP Error 429: Too Many Requests", warned, ""] {
+            assert_eq!(gone_error(not_now), None, "{not_now}");
+        }
+        assert!(!gone("mvgoneage01"));
+        note_gone("mvgoneage01", age);
+        note_gone("mvgoneage01", age);
+        assert!(gone("mvgoneage01"));
+        assert_eq!(notices_for(Some("mvgoneage01")), ["YouTube keeps this video behind an age check. The song plays on without its music video"]);
+        assert!(notices_for(Some("mvgoneage01")).is_empty(), "said twice");
+        // One fetched ahead, for the next song: said only once that song plays, the one
+        // that would show it.
+        note_gone("mvgonenext1", "ERROR: [youtube] mvgonenext1: Private video. Sign in if you've been granted access to this video");
+        assert_eq!(notices_waiting(), 1);
+        assert!(notices_for(Some("mvplaying01")).is_empty(), "said of a song not playing");
+        assert!(notices_for(None).is_empty(), "said with nothing playing");
+        assert_eq!(notices_for(Some("mvgonenext1")), ["This video is private. The song plays on without its music video"]);
+        assert_eq!(notices_waiting(), 0);
+        // Opened again: failed at once, nothing asked of YouTube.
+        crate::youtube::ASKED_HERE.with(|here| here.borrow_mut().clear());
+        assert!(work(&Shared::new(0, 360.0), "mvgoneage01", &|| {}).is_none());
+        assert!(crate::youtube::ASKED_HERE.with(|here| here.borrow().is_empty()), "YouTube asked for a video gone for good");
+    }
+
+    /// While a note of a music video gone for good waits for its song, which video the
+    /// song playing would show is looked at once a second at most (it reads the song's
+    /// notes from disk), or at once when the song or the notes waiting change; and a
+    /// note waiting an hour is let go of (its song may never play).
+    #[test]
+    fn a_waiting_note_is_looked_after_at_most_once_a_second_and_kept_an_hour() {
+        let at = Instant::now();
+        let last = ("spotify:track:a".to_owned(), 1, at);
+        assert!(look_for_notices(None, "spotify:track:a", 1, at), "never looked");
+        assert!(!look_for_notices(Some(&last), "spotify:track:a", 1, at));
+        assert!(!look_for_notices(Some(&last), "spotify:track:a", 1, at + Duration::from_millis(999)), "looked twice in a second");
+        assert!(look_for_notices(Some(&last), "spotify:track:a", 1, at + Duration::from_secs(1)));
+        assert!(look_for_notices(Some(&last), "spotify:track:b", 1, at + Duration::from_millis(16)), "another song not looked at");
+        assert!(look_for_notices(Some(&last), "spotify:track:a", 2, at + Duration::from_millis(16)), "a new note not looked at");
+        assert!(still_told(at, at) && still_told(at, at + Duration::from_secs(3599)));
+        assert!(!still_told(at, at + Duration::from_secs(3600)), "kept past an hour");
+    }
+
+    /// A picture whose yt-dlp says a lot on its error output (warnings, an ffmpeg it
+    /// started writing its progress there), before and while it sends: it still comes,
+    /// whole (unread, the full pipe held it up for good). And one whose yt-dlp ends
+    /// saying it is gone for good is noted so, for its picture and its sound alike.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_picture_comes_whole_whatever_its_fetch_says_on_its_error_output() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        std::fs::create_dir_all(folder()).unwrap();
+        let noise = "head -c 220000 /dev/zero | tr '\\0' w >&2";
+        *FAKE_FETCH.lock().unwrap() = Some(format!("{noise}; echo 640 360 30; {noise}; printf 'the whole picture' > '{{out}}'; {noise}; exit 0"));
+        let fetched = fetch(&Shared::new(0, 360.0), "loudfetch01", 360);
+        let begun = Instant::now();
+        while fetched.as_ref().is_some_and(|f| !f.done()) && begun.elapsed() < Duration::from_secs(40) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let picture = fetched.as_ref().map(|f| (f.w, f.h, f.ok(), std::fs::read_to_string(&f.file.0).unwrap_or_default()));
+        // Gone for good: noted (one answer for picture and sound), nothing fetched.
+        *FAKE_FETCH.lock().unwrap() = Some(format!("{noise}; echo \"ERROR: [youtube] fetchgone01: Sign in to confirm your age. This video may be inappropriate for some users.\" >&2; exit 1"));
+        let gone_one = fetch(&Shared::new(0, 360.0), "fetchgone01", 360);
+        *FAKE_FETCH.lock().unwrap() = None;
+        assert_eq!(picture, Some((640.0, 360.0, true, "the whole picture".to_owned())));
+        assert!(gone_one.is_none());
+        assert!(gone("fetchgone01") && crate::youtube::gone_now("fetchgone01"));
+        assert_eq!(notices_for(Some("fetchgone01")), ["YouTube keeps this video behind an age check. The song plays on without its music video"]);
     }
 
     /// yt-dlp's errors that say a video is gone for this computer for good, and those

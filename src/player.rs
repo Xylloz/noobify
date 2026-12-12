@@ -4366,6 +4366,20 @@ impl Engine {
             youtube::Event::Failed(_) if !crate::net::up() && s.advance_past_cut() => {
                 load_current(&self.tx, &self.loads);
             }
+            // The music video's own sound, which YouTube turned out to refuse for good
+            // (see `youtube::gone_now`): the song's own audio in its place, in the same
+            // start, never a song failed while it could still play. (`video::voice`
+            // passes that video by from now on.)
+            youtube::Event::Failed(e) if s.voice.as_ref().is_some_and(|(uri, id, _)| youtube::gone_now(id) && s.current().is_some_and(|t| t.uri == *uri)) => {
+                crate::trace("audio: the music video's own sound is gone for good: the song's own plays");
+                // (Said once, as when its picture finds it gone: see `video::tell_gone`.)
+                if let Some((_, id, _)) = s.voice.take() {
+                    crate::video::tell_gone(&id, &e);
+                }
+                drop(s);
+                self.yt = None;
+                let _ = self.tx.send(Cmd::LoadCurrent(self.loads.load(Ordering::SeqCst)));
+            }
             youtube::Event::Failed(e) => {
                 drop(s);
                 self.song_failed(e);
@@ -6209,6 +6223,36 @@ mod tests {
         // The song playing ends: on to the next.
         engine.youtube_event(8, youtube::Event::Ended);
         assert_eq!(state.locked().index, Some(2));
+    }
+
+    /// A song that starts with its music video's own sound, the video turning out to
+    /// be gone for good (an age check): the song's own audio is started in its place,
+    /// in the same start (the same load, the song not passed over nor failed). Any
+    /// other failure is the song's, as before.
+    #[test]
+    fn a_song_whose_music_videos_sound_is_gone_plays_its_own() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let _in = rt.enter();
+        let (mut engine, _tx, mut lanes, state) = test_engine();
+        let uri = state.locked().current().unwrap().uri.clone();
+        let loads = engine.loads.load(Ordering::SeqCst);
+        crate::youtube::mark_gone("voicegone01");
+        state.locked().voice = Some((uri.clone(), "voicegone01".into(), 200_000));
+        engine.yt = Some((8, youtube::Playback::idle_for_tests()));
+        engine.youtube_event(8, youtube::Event::Failed("YouTube keeps this video behind an age check".into()));
+        let Some(Cmd::LoadCurrent(n)) = sent_to_self(&mut lanes, |c| matches!(c, Cmd::LoadCurrent(_))) else { panic!("the song's own audio wasn't started") };
+        assert_eq!((n, engine.loads.load(Ordering::SeqCst)), (loads, loads), "started as another load");
+        let s = state.locked();
+        assert!(!s.failed && s.error.is_none() && s.voice.is_none() && s.current().is_some_and(|t| t.uri == uri));
+        drop(s);
+        // Said once, kept with its video: its picture won't show.
+        assert_eq!(crate::video::notices_for(Some("voicegone01")), ["YouTube keeps this video behind an age check. The song plays on without its music video"]);
+        // Its video not gone (YouTube slow, say): the song's failure, as before.
+        state.locked().voice = Some((uri, "voicenotgone".into(), 200_000));
+        engine.yt = Some((9, youtube::Playback::idle_for_tests()));
+        engine.listener = true;
+        engine.youtube_event(9, youtube::Event::Failed("YouTube didn't send this song in time".into()));
+        assert!(state.locked().failed);
     }
 
     /// The next song got ready to blend in: said ready by its first sound read, let go

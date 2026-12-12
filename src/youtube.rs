@@ -2892,8 +2892,9 @@ pub(crate) static SENT: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new
 /// well, and is asked with SoundCloud's pass, so what SoundCloud then says (a refusal)
 /// is held against SoundCloud and never against YouTube, and SoundCloud is left alone
 /// while it limits noobify. `sounds`: the SoundCloud uploads asked for this song
-/// already, each asked once.
-fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>, sounds: &mut Vec<String>) -> Result<(Child, crate::limits::Pass, &'static crate::limits::Limiter), NotAsked> {
+/// already, each asked once. `besides`: the fit asked the first time round, not asked
+/// again the second. With the upload asked for, when it is one (not a search).
+fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>, sounds: &mut Vec<String>, besides: Option<&str>) -> Result<(Child, crate::limits::Pass, &'static crate::limits::Limiter, Option<String>), NotAsked> {
     let mut of = service_of(source);
     let mut pass = of.gate().map_err(|no| NotAsked::Why(no.to_string()))?;
     let base = bank().join(key_of(source));
@@ -2906,30 +2907,42 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
         args.extend(["--no-simulate".into(), "--print-to-file".into(), "%(id)s".into(), id_note.to_string_lossy().into_owned()]);
         args
     };
-    let what: Vec<String> = match source {
+    let (what, upload): (Vec<String>, Option<String>) = match source {
         // (An upload the listener has swapped for another of the same song plays that.)
-        Source::Video(_, Some(_)) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
-        Source::Video(id, _) => vec![watch_url(id)],
+        Source::Video(_, Some(_)) | Source::Match(..) if chosen.is_some() => {
+            let id = chosen.unwrap_or_default();
+            (vec![watch_url(&id)], Some(id))
+        }
+        Source::Video(id, _) => (vec![watch_url(id)], Some(id.clone())),
         Source::File(_) => return Err(NotAsked::Why("A local file isn't downloaded".into())),
-        Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
         // The video that fits the song best; if that one would not download, the
-        // second time round takes the next best.
-        Source::Match(query, secs, key, mark) => match ranked(query, *secs, *mark, key, !strict).into_iter().nth(if strict { 0 } else { 1 }) {
-            Some(id) => {
-                // SoundCloud's upload: asked of SoundCloud, through its own gate, once.
-                if is_sound(&id) {
-                    if sounds.contains(&id) {
-                        return Err(NotAsked::Passed);
+        // second time round takes the next best. A fit YouTube said is gone for this
+        // computer (see `gone_for_good`) is passed over for the next, and once there
+        // are fits nothing else is asked: YouTube's top result for the words may be a
+        // cover, a remix or another length, which no fit is.
+        Source::Match(query, secs, key, mark) => {
+            let fits = ranked(query, *secs, *mark, key, !strict);
+            let best = fits.first().cloned();
+            let mut open = fits.into_iter().filter(|id| !gone_now(id));
+            let next = if strict { open.next() } else { open.find(|id| Some(id) != best.as_ref() && Some(id.as_str()) != besides) };
+            match next {
+                Some(id) => {
+                    // SoundCloud's upload: asked of SoundCloud, through its own gate, once.
+                    if is_sound(&id) {
+                        if sounds.contains(&id) {
+                            return Err(NotAsked::Passed);
+                        }
+                        of = &crate::limits::SOUNDCLOUD;
+                        pass = of.gate().map_err(|_| NotAsked::Passed)?;
+                        sounds.push(id.clone());
                     }
-                    of = &crate::limits::SOUNDCLOUD;
-                    pass = of.gate().map_err(|_| NotAsked::Passed)?;
-                    sounds.push(id.clone());
+                    let _ = crate::config::save(&id_note, &id);
+                    (vec![watch_url(&id)], Some(id))
                 }
-                let _ = crate::config::save(&id_note, &id);
-                vec![watch_url(&id)]
+                None if best.is_some() => return Err(NotAsked::Passed),
+                None => (note(vec![format!("ytsearch1:{query}")]), None),
             }
-            None => note(vec![format!("ytsearch1:{query}")]),
-        },
+        }
     };
     // Counted towards YouTube's pace (see `pace`) once it is YouTube that is asked:
     // not SoundCloud's own track, nor its upload fitting or picked for the song, which
@@ -2939,16 +2952,22 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
     }
     #[cfg(test)]
     SENT.lock().unwrap().push((key_of(source), pass.service()));
+    // (A test's own answer for this page: see `FAKE_PAGES`.)
+    #[cfg(test)]
+    if let Some((page, fake)) = FAKE_PAGES.lock().unwrap().iter().find(|(page, _)| what.iter().any(|w| w.contains(page.as_str()))).cloned() {
+        FAKE_ASKED.lock().unwrap().push(page);
+        return crate::procs::quiet_cmd(&fake).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map(|c| (c, pass, of, upload)).map_err(|e| NotAsked::Why(e.to_string()));
+    }
     #[cfg(test)]
     if let Some(fake) = FAKE_DOWNLOAD.lock().unwrap().clone() {
-        return crate::procs::quiet_cmd(&fake).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map(|c| (c, pass, of)).map_err(|e| NotAsked::Why(e.to_string()));
+        return crate::procs::quiet_cmd(&fake).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map(|c| (c, pass, of, upload)).map_err(|e| NotAsked::Why(e.to_string()));
     }
     let mut cmd = yt_dlp(&pass);
     cmd.args(download_args(quick, &what))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map(|c| (c, pass, of))
+        .map(|c| (c, pass, of, upload))
         .map_err(|_| NotAsked::Why(missing()))
 }
 
@@ -2982,6 +3001,9 @@ pub struct Cache {
     /// What came is the closest take SoundCloud had, not the record (see
     /// `standin::sound_stand_ins_now`): played this once, never kept as the song's.
     guess: AtomicBool,
+    /// The uploads asked for this song so far, each by its id: not asked again by
+    /// `stand_in`.
+    asked: Mutex<Vec<String>>,
     /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
     /// try is begun that couldn't end before then, so a song that can't be had says why
     /// rather than being cut off by the player's timeout.
@@ -3447,12 +3469,36 @@ fn refusal_of(error: &str) -> Option<crate::limits::Why> {
 /// Videos YouTube said are gone: taken down, private, or never there.
 static GONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether YouTube said this video is gone for this computer, this session: for its
+/// sound and for its picture alike (see `video::gone`).
+pub(crate) fn gone_now(id: &str) -> bool {
+    GONE.lock().unwrap().iter().any(|g| g == id)
+}
+
+/// Notes that YouTube said the video `id` is gone for this computer (see
+/// `gone_for_good`); whether that is news.
+pub(crate) fn mark_gone(id: &str) -> bool {
+    let mut gone = GONE.lock().unwrap();
+    let news = !gone.iter().any(|g| g == id);
+    if news {
+        gone.push(id.to_owned());
+    }
+    news
+}
+
 /// Whether asking for this video again is no use: YouTube wanted a sign-in for it
 /// lately (the last ten minutes, as `note_refusal` counts them), or said it is gone.
 fn gated(source: &Source) -> bool {
-    let Source::Video(id, _) = source else { return false };
+    // (A song matched by search plays the upload the listener chose, when they did.)
+    if let Source::Match(..) = source {
+        return chosen(&key_of(source)).is_some_and(|id| gone_now(&id));
+    }
+    let Source::Video(id, named) = source else { return false };
     let now = crate::now_secs();
-    GATED.lock().unwrap().iter().any(|(g, at)| g == id && now.saturating_sub(*at) < 600) || GONE.lock().unwrap().contains(id)
+    // (Gone or not is said of the upload asked: the one swapped in, where the listener
+    // swapped it, see `download`.)
+    let asked = named.as_ref().and_then(|_| chosen(&key_of(source))).unwrap_or_else(|| id.clone());
+    GATED.lock().unwrap().iter().any(|(g, at)| g == id && now.saturating_sub(*at) < 600) || gone_now(&asked)
 }
 
 /// Why a song from YouTube is taking long to start, for the player bar to say while
@@ -3504,18 +3550,23 @@ fn held_off(source: &Source) -> bool {
 /// Whether yt-dlp's `error` about a video says it is gone for this computer whenever
 /// asked: private, taken down, blocked in this country, behind an age check (noobify
 /// never signs in) or for the channel's members. Not a refusal of the computer, nor
-/// "unavailable, try again later", which is YouTube being busy.
+/// "unavailable, try again later" or a server's 5xx, which is YouTube being busy, nor
+/// a connection cut. The one word on it: what is gone is never asked again this
+/// session (see `mark_gone`).
 pub(crate) fn gone_for_good(error: &str) -> bool {
     let s = error.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
-    if refusal_of(error).is_some() || offline_error(error) || has(&["try again later", "not a bot", "timed out", "temporarily"]) {
+    if refusal_of(error).is_some() || offline_error(error) {
         return false;
     }
-    has(&["private video", "video unavailable", "has been removed", "removed by the uploader", "terminated", "no longer available", "in your country", "confirm your age", "age-restricted", "inappropriate for some users", "members-only", "join this channel"])
+    if has(&["try again later", "not a bot", "timed out", "temporarily", "service is unavailable", "service unavailable", "internal server error", "bad gateway", "gateway time", "http error 5", "status 5", "error 50"]) {
+        return false;
+    }
+    has(&["private video", "video unavailable", "is unavailable", "has been removed", "removed by the uploader", "account associated with this video has been terminated", "no longer available", "in your country", "confirm your age", "age-restricted", "inappropriate for some users", "members-only", "join this channel"])
 }
 
 /// yt-dlp's error in words for the listener.
-fn reason(said: &str) -> String {
+pub(crate) fn reason(said: &str) -> String {
     let s = said.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
     if offline_error(said) {
@@ -5218,7 +5269,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     // What was tried already: the upload itself, or the two best fits of a song matched
     // by search (a Spotify song's, see `download`). One chosen by hand is the
     // listener's: nothing stands in for it unasked (Wrong version? picks another).
-    let (tried, query, secs, mark): (Vec<String>, &String, u32, Mark) = match source {
+    let (mut tried, query, secs, mark): (Vec<String>, &String, u32, Mark) = match source {
         Source::Video(id, Some((query, secs))) => (vec![id.clone()], query, *secs, Mark::Unknown),
         Source::Match(_, _, key, _) if bank().join(clean(key)).with_extension("pick").exists() => return false,
         Source::Match(query, secs, key, mark) => (if refused() { Vec::new() } else { ranked(query, *secs, *mark, key, true).into_iter().take(2).collect() }, query, *secs, *mark),
@@ -5227,6 +5278,11 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     if job.cancel.load(Ordering::Relaxed) || tried.first().is_some_and(|id| id.starts_with("soundcloud:")) && matches!(source, Source::Video(..)) {
         return false;
     }
+    // Nor anything asked for the song already (an upload swapped in, each fit tried),
+    // nor an upload YouTube said is gone: each is asked once.
+    tried.extend(chosen(&key_of(source)));
+    tried.extend(job.asked.lock().unwrap().iter().cloned());
+    let fresh = |other: &String| !tried.contains(other) && !gone_now(other);
     // Another YouTube upload of the song first, then SoundCloud's when those won't
     // give it either (or YouTube refuses this computer: not even a search is asked of
     // it then). Two of each at most, so a song that is nowhere costs little.
@@ -5240,7 +5296,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     let first: Vec<String> = if limited {
         STAND_IN_FOR.lock().unwrap().iter().find(|(k, _)| *k == key_of(source)).map(|(_, uri)| uri.clone()).into_iter().collect()
     } else {
-        searched(query, secs, mark).into_iter().filter(|other| !tried.contains(other)).take(2).collect()
+        searched(query, secs, mark).into_iter().filter(|other| fresh(other)).take(2).collect()
     };
     let mut asked_sound = false;
     let mut others = first.into_iter();
@@ -5258,7 +5314,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
                     let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
                     (sound_fits(query, artist, title, secs).into_iter().map(|(_, uri)| uri).collect(), 2)
                 };
-                others = sounds.into_iter().filter(|uri| !tried.contains(uri) && !asked.contains(uri)).take(many).collect::<Vec<_>>().into_iter();
+                others = sounds.into_iter().filter(|uri| fresh(uri) && !asked.contains(uri)).take(many).collect::<Vec<_>>().into_iter();
                 continue;
             }
             None => break,
@@ -5600,6 +5656,13 @@ const STALLED: Duration = Duration::from_millis(1500);
 #[cfg(test)]
 pub(crate) static FAKE_DOWNLOAD: Mutex<Option<String>> = Mutex::new(None);
 
+/// In tests, the fake download for each page (any page whose address holds the words
+/// given), ahead of `FAKE_DOWNLOAD`; and each page so asked for, in order.
+#[cfg(test)]
+pub(crate) static FAKE_PAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) static FAKE_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// In tests, the guard's waits (`FIRST_BYTES`, `STALLED`) for the fake download, in
 /// place of the usual: a test that is about the guard not stopping a download gives it
 /// longer than a busy PC can take to start one, so its answer never hangs on how long
@@ -5651,6 +5714,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
     #[cfg(test)]
     ASKED.lock().unwrap().push(key_of(source));
     let mut from = None;
+    // (The fit asked the first time round: see `download`.)
+    let mut first: Option<String> = None;
     for strict in [true, false] {
         if cache.cancel.load(Ordering::Relaxed) {
             return None;
@@ -5673,7 +5738,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
             break;
         }
         let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
-        let (mut child, pass, of) = match download(source, strict, quick, id_note.as_deref(), sounds) {
+        let (mut child, pass, of, asked) = match download(source, strict, quick, id_note.as_deref(), sounds, first.as_deref()) {
             Ok(got) => got,
             // (SoundCloud's upload, not asked again or not asked now: the next best fit.)
             Err(NotAsked::Passed) if strict => continue,
@@ -5695,6 +5760,15 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
         // against it alone.
         let (service, sound) = (of.name, std::ptr::eq(of, &crate::limits::SOUNDCLOUD));
         from = Some(of);
+        if strict {
+            first = asked.clone();
+        }
+        if let Some(upload) = asked.as_ref() {
+            let mut all = cache.asked.lock().unwrap();
+            if !all.contains(upload) {
+                all.push(upload.clone());
+            }
+        }
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
         // (Waited for only a moment once it's done: anything it started may keep the
@@ -5792,9 +5866,15 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                 crate::trace(&format!("audio: {error}"));
                 let _ = crate::config::save(config::dir().join("last-failure.txt"), error);
                 if let (Source::Video(id, _) | Source::Match(id, ..), true) = (source, !sound && error.contains("[youtube]")) {
-                    // (A match's own id is not the video's, but each match is one song.)
-                    if ["is unavailable", "Private video", "has been removed", "no longer available"].iter().any(|w| error.contains(w)) {
-                        GONE.lock().unwrap().push(id.clone());
+                    // Gone for this computer (taken down, private, an age check, blocked here,
+                    // for members): not asked again this session, the next fit or another
+                    // upload in its place (see `download`, `gated`). Only the upload asked
+                    // is: YouTube said nothing of the one a listener swapped it for, nor
+                    // is a match's own id (the words searched) a video's.
+                    if gone_for_good(error) {
+                        if let Some(asked) = asked {
+                            mark_gone(&asked);
+                        }
                     }
                     saw_error(&pass, id, error);
                 } else if matches!(refusal_of(error), Some(crate::limits::Why::TooMany)) {
@@ -7513,7 +7593,7 @@ mod tests {
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo soundcloud's audio".into());
         let cache = job("fit14-2");
         let mut sounds = Vec::new();
-        assert!(matches!(download(&song(2), true, true, Some(&cache.path.with_extension("id")), &mut sounds), Err(NotAsked::Passed)));
+        assert!(matches!(download(&song(2), true, true, Some(&cache.path.with_extension("id")), &mut sounds, None), Err(NotAsked::Passed)));
         assert!(sent(2).is_empty() && sounds.is_empty(), "SoundCloud was asked while it limited noobify");
         assert!(!YOUTUBE.limited());
 
@@ -7560,6 +7640,279 @@ mod tests {
         crate::limits::tests::open(&SOUNDCLOUD);
         for n in 1..=4 {
             let _ = std::fs::remove_file(kept_file(&match_name(&format!("Fit{n} Artist - Fit{n} Song"), 200, Mark::Unknown)));
+        }
+    }
+
+    /// The fits a search keeps for "Gone{n} Artist - Gone{n} Song" (as `searched` keeps
+    /// them: a cover, a remix or another length is never among them, see `fit_of`), and
+    /// the fake download for each page (see `FAKE_PAGES`), YouTube's top result for the
+    /// words, were it asked, being a cover.
+    fn gone_fits(n: u32, ids: &[&str], pages: Vec<(&str, String)>) {
+        drop(kept_anew(&match_name(&format!("Gone{n} Artist - Gone{n} Song"), 200, Mark::Unknown), |_: &Vec<String>| false, || ids.iter().map(|id| id.to_string()).collect()));
+        *FAKE_PAGES.lock().unwrap() = pages.into_iter().map(|(page, fake)| (page.to_owned(), fake)).chain([("ytsearch1:".to_owned(), "echo a cover".to_owned())]).collect();
+    }
+
+    /// A fake download that sends nothing, yt-dlp's `error` its last word.
+    fn gone_says(error: String) -> String {
+        format!("echo \"{error}\" 1>&2 {} exit 1", if cfg!(windows) { "&" } else { ";" })
+    }
+
+    /// yt-dlp's words for `id`, behind an age check.
+    fn gone_age(id: &str) -> String {
+        gone_says(format!("ERROR: [youtube] {id}: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication."))
+    }
+
+    /// How many times this page was asked for.
+    fn gone_asked(page: &str) -> usize {
+        FAKE_ASKED.lock().unwrap().iter().filter(|p| *p == page).count()
+    }
+
+    /// `bring`, in words: "got", or why not.
+    fn gone_brought(source: Source) -> String {
+        match bring(source) {
+            Brought::Got => "got".to_owned(),
+            Brought::Failed(why) => why,
+            Brought::Here => "here".to_owned(),
+            Brought::Waiting => "waiting".to_owned(),
+            Brought::Stopped => "stopped".to_owned(),
+        }
+    }
+
+    /// The song "Gone{n}" as Spotify's is matched by search, and as a YouTube upload
+    /// played by its id (`id`).
+    fn gone_song(n: u32) -> Source {
+        Source::Match(format!("Gone{n} Artist - Gone{n} Song"), 200, format!("sp-gonefit{n}"), Mark::Unknown)
+    }
+    fn gone_upload(n: u32, id: &str) -> Source {
+        Source::Video(id.into(), Some((format!("Gone{n} Artist - Gone{n} Song"), 200)))
+    }
+
+    /// YouTube open, SoundCloud held (no SoundCloud search in a test: only its fits
+    /// named are asked), and the fake downloads given time to start on a busy PC; all
+    /// as it was, and the songs' files gone, after.
+    fn gone_run(songs: &[(u32, Source)], run: impl FnOnce()) {
+        use crate::limits::{SOUNDCLOUD, YOUTUBE};
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&YOUTUBE);
+        crate::limits::tests::hold(&SOUNDCLOUD);
+        let _ = std::fs::create_dir_all(bank());
+        *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(60), Duration::from_secs(60)));
+        FAKE_ASKED.lock().unwrap().clear();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        FAKE_PAGES.lock().unwrap().clear();
+        *GUARD_WAITS.lock().unwrap() = None;
+        crate::limits::tests::open(&SOUNDCLOUD);
+        for (n, song) in songs {
+            unbank(&key_of(song));
+            let _ = std::fs::remove_file(kept_file(&match_name(&format!("Gone{n} Artist - Gone{n} Song"), 200, Mark::Unknown)));
+        }
+        if let Err(failed) = ran {
+            std::panic::resume_unwind(failed);
+        }
+    }
+
+    /// A song whose best fit YouTube says is gone for this computer (an age check,
+    /// private, taken down, members only: see `gone_for_good`) moves on to the next fit
+    /// that passes the match (the official audio, a lyric video, SoundCloud's upload),
+    /// and the gone one is asked no more: not the thorough way, not a third time, not in
+    /// another fit's place (it was asked three times over, each one of YouTube's hour).
+    #[test]
+    fn a_video_gone_for_good_gives_way_to_the_next_fit() {
+        gone_run(&[(1, gone_song(1)), (2, gone_song(2)), (4, gone_song(4))], || {
+            // The best fit is behind an age check: the official audio, next, plays.
+            gone_fits(1, &["gone1agevid", "gone1audio1"], vec![("gone1agevid", gone_age("gone1agevid")), ("gone1audio1", "echo the official audio".into())]);
+            assert_eq!(gone_brought(gone_song(1)), "got");
+            assert_eq!(read("sp-gonefit1", "audio").as_deref(), Some("the official audio"));
+            assert_eq!(read("sp-gonefit1", "id").as_deref(), Some("gone1audio1"));
+            assert_eq!(gone_asked("gone1agevid"), 1);
+
+            // SoundCloud's upload of the record, the next fit, plays.
+            crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+            gone_fits(4, &["gone4agevid", "soundcloud:990004"], vec![("gone4agevid", gone_age("gone4agevid")), ("tracks/990004", "echo soundclouds upload".into())]);
+            assert_eq!(gone_brought(gone_song(4)), "got");
+            assert_eq!(read("sp-gonefit4", "audio").as_deref(), Some("soundclouds upload"));
+            crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
+
+            // The two best fits gone (an age check, private): the lyric video, third,
+            // plays, each gone one asked once.
+            let private = gone_says("ERROR: [youtube] gone2private: Private video. Sign in if you've been granted access to this video".into());
+            gone_fits(2, &["gone2agevid", "gone2private", "gone2lyrics"], vec![("gone2agevid", gone_age("gone2agevid")), ("gone2private", private), ("gone2lyrics", "echo the lyric video".into())]);
+            assert_eq!(gone_brought(gone_song(2)), "got");
+            assert_eq!(read("sp-gonefit2", "audio").as_deref(), Some("the lyric video"));
+            assert_eq!((gone_asked("gone2agevid"), gone_asked("gone2private")), (1, 1), "a video gone for good asked again");
+            assert_eq!(gone_asked("ytsearch1:"), 0);
+        });
+    }
+
+    /// A YouTube upload played by its id, behind an age check: the song's official
+    /// audio stands in, and the upload is asked once (it was three times: the quick
+    /// way, the thorough way and again, before anything stood in).
+    #[test]
+    fn an_upload_gone_for_good_is_asked_once_before_another_stands_in() {
+        let upload = gone_upload(3, "gone3agevid");
+        gone_run(&[(3, upload.clone())], || {
+            gone_fits(3, &["gone3agevid", "gone3audio1"], vec![("gone3agevid", gone_age("gone3agevid")), ("gone3audio1", "echo the official audio".into())]);
+            assert_eq!(gone_brought(upload.clone()), "got");
+            assert_eq!(read(&key_of(&upload), "audio").as_deref(), Some("the official audio"));
+            assert_eq!(gone_asked("gone3agevid"), 1, "a video gone for good asked again");
+        });
+    }
+
+    /// The only fit behind an age check, and the rest of the search a cover, a remix
+    /// and another length: nothing plays, said as what it is. Never YouTube's top
+    /// result for the words in the fit's place.
+    #[test]
+    fn with_no_other_fit_nothing_plays_in_place_of_a_video_gone_for_good() {
+        let upload = gone_upload(6, "gone6agevid");
+        gone_run(&[(5, gone_song(5)), (6, upload.clone())], || {
+            gone_fits(5, &["gone5agevid"], vec![("gone5agevid", gone_age("gone5agevid"))]);
+            let why = gone_brought(gone_song(5));
+            assert!(why.starts_with("YouTube keeps this video behind an age check"), "{why}");
+            assert_eq!(gone_asked("ytsearch1:"), 0, "YouTube's top result was played in the fit's place");
+            assert!(read("sp-gonefit5", "audio").is_none() && read("sp-gonefit5", "ok").is_none());
+            assert_eq!(gone_asked("gone5agevid"), 1);
+            // The same for an upload played by its id: asked once.
+            gone_fits(6, &["gone6agevid"], vec![("gone6agevid", gone_age("gone6agevid"))]);
+            let why = gone_brought(upload.clone());
+            assert!(why.starts_with("YouTube keeps this video behind an age check"), "{why}");
+            assert_eq!(gone_asked("gone6agevid"), 1, "a video gone for good asked again");
+            assert_eq!(gone_asked("ytsearch1:"), 0);
+        });
+    }
+
+    /// An upload the listener swapped for another (Wrong version?), the one swapped in
+    /// gone for good: it alone is marked gone (YouTube said nothing of the one swapped
+    /// out), it is asked once, and another upload of the song stands in, as for an
+    /// upload played by its id (the one swapped out not among them, as before: the
+    /// listener chose against it).
+    #[test]
+    fn a_swapped_in_upload_gone_for_good_alone_is_marked_and_asked_once() {
+        let upload = gone_upload(7, "gone7orig01");
+        gone_run(&[(7, upload.clone())], || {
+            std::fs::write(bank().join(key_of(&upload)).with_extension("pick"), "gone7swap01").unwrap();
+            gone_fits(7, &["gone7orig01", "gone7audio1"], vec![("gone7swap01", gone_age("gone7swap01")), ("gone7orig01", "echo the one swapped out".into()), ("gone7audio1", "echo the official audio".into())]);
+            assert_eq!(gone_brought(upload.clone()), "got");
+            assert_eq!(read(&key_of(&upload), "audio").as_deref(), Some("the official audio"));
+            assert_eq!(gone_asked("gone7swap01"), 1, "the upload swapped in asked again");
+            assert_eq!(gone_asked("gone7orig01"), 0);
+            assert!(gone_now("gone7swap01"), "the upload swapped in not noted gone");
+            assert!(!gone_now("gone7orig01"), "the upload swapped out noted gone, though YouTube said nothing of it");
+        });
+    }
+
+    /// Every page asked for so far.
+    fn gone_requests() -> usize {
+        FAKE_ASKED.lock().unwrap().len()
+    }
+
+    /// An upload swapped in that is gone, and is among the search's fits too: asked
+    /// once, never again by a stand-in (it held only the upload swapped out as tried).
+    #[test]
+    fn a_swapped_in_upload_gone_for_good_is_not_asked_again_as_a_stand_in() {
+        let upload = gone_upload(8, "gone8orig01");
+        gone_run(&[(8, upload.clone())], || {
+            std::fs::write(bank().join(key_of(&upload)).with_extension("pick"), "gone8swap01").unwrap();
+            gone_fits(8, &["gone8swap01", "gone8audio1"], vec![("gone8swap01", gone_age("gone8swap01")), ("gone8audio1", "echo the official audio".into())]);
+            assert_eq!(gone_brought(upload.clone()), "got");
+            assert_eq!(read(&key_of(&upload), "audio").as_deref(), Some("the official audio"));
+            assert_eq!(gone_asked("gone8swap01"), 1, "the upload swapped in asked again as a stand-in");
+            assert_eq!(gone_requests(), 2);
+        });
+    }
+
+    /// A song matched by search all of whose fits are gone (five of them): each asked
+    /// once, five requests in all, and nothing plays (stand-ins took the third and the
+    /// fourth for untried, and asked them again).
+    #[test]
+    fn a_match_whose_fits_are_all_gone_asks_each_once() {
+        gone_run(&[(9, gone_song(9))], || {
+            let fits = ["gone9fit001", "gone9fit002", "gone9fit003", "gone9fit004", "gone9fit005"];
+            gone_fits(9, &fits, fits.iter().map(|id| (*id, gone_age(id))).collect());
+            let why = gone_brought(gone_song(9));
+            assert!(why.starts_with("YouTube keeps this video behind an age check"), "{why}");
+            for id in fits {
+                assert_eq!(gone_asked(id), 1, "{id}");
+            }
+            assert_eq!(gone_requests(), 5);
+        });
+    }
+
+    /// A song matched by search whose fits all fail for the moment (YouTube's 503): as
+    /// on 7ba8d81, its two best fits three ways each (quick, thorough, again), then two
+    /// more fits standing in, two ways each: ten requests at most, none marked gone.
+    #[test]
+    fn a_match_whose_fits_fail_for_the_moment_is_asked_ten_times_at_most() {
+        gone_run(&[(11, gone_song(11))], || {
+            let fits = ["gone11fit01", "gone11fit02", "gone11fit03", "gone11fit04", "gone11fit05"];
+            let busy = |id: &str| gone_says(format!("ERROR: [youtube] {id}: Unable to download API page: HTTP Error 503: Service Unavailable"));
+            gone_fits(11, &fits, fits.iter().map(|id| (*id, busy(id))).collect());
+            assert_ne!(gone_brought(gone_song(11)), "got");
+            assert_eq!([gone_asked(fits[0]), gone_asked(fits[1]), gone_asked(fits[2]), gone_asked(fits[3]), gone_asked(fits[4])], [3, 3, 2, 2, 0]);
+            assert_eq!(gone_requests(), 10);
+            assert!(fits.iter().all(|id| !gone_now(id)), "a fit marked gone for a moment's fault");
+        });
+    }
+
+    /// The upload the listener chose for a song matched by search, gone for good: asked
+    /// once (it was three times: no song matched by search was ever taken as gated), and
+    /// the song says why, nothing standing in for the listener's choice (as before).
+    #[test]
+    fn a_chosen_upload_of_a_match_gone_for_good_is_asked_once() {
+        gone_run(&[(10, gone_song(10))], || {
+            std::fs::write(bank().join(key_of(&gone_song(10))).with_extension("pick"), "gone10pick1").unwrap();
+            gone_fits(10, &["gone10fit01"], vec![("gone10pick1", gone_age("gone10pick1")), ("gone10fit01", "echo not the one chosen".into())]);
+            let why = gone_brought(gone_song(10));
+            assert!(why.starts_with("YouTube keeps this video behind an age check"), "{why}");
+            assert_eq!(gone_asked("gone10pick1"), 1, "the chosen upload asked again");
+            assert_eq!(gone_requests(), 1);
+        });
+    }
+
+    /// A moment's fault never marks an upload gone (it would never be asked again this
+    /// session): only yt-dlp's words that it is, through `gone_for_good` alone.
+    #[test]
+    fn only_words_that_an_upload_is_gone_mark_it_gone() {
+        let busy = [
+            "ERROR: [youtube] tempfault01: This video is unavailable. Please try again later.",
+            "ERROR: [youtube] tempfault02: Unable to download API page: HTTP Error 503: Service is unavailable",
+            "ERROR: [youtube] tempfault03: 503: Service is unavailable",
+            "ERROR: [youtube] tempfault04: Unable to download webpage: connection terminated",
+            "ERROR: [youtube] tempfault05: Unable to download API page: HTTP Error 500: Internal Server Error",
+            "ERROR: [youtube] tempfault06: Video unavailable. This content isn't available, try again later.",
+        ];
+        let gone = [
+            "ERROR: [youtube] realgone001: Video unavailable. This video has been removed by the uploader",
+            "ERROR: [youtube] realgone002: Video unavailable. This video is no longer available because the YouTube account associated with this video has been terminated.",
+            "ERROR: [youtube] realgone003: Private video. Sign in if you've been granted access to this video",
+            "ERROR: [youtube] realgone004: Sign in to confirm your age. This video may be inappropriate for some users.",
+            "ERROR: [youtube] realgone005: The uploader has not made this video available in your country",
+            "ERROR: [youtube] realgone006: Join this channel to get access to members-only content like this video",
+            "ERROR: [youtube] realgone007: This video is unavailable",
+        ];
+        for error in busy {
+            assert!(!gone_for_good(error), "{error}");
+        }
+        for error in gone {
+            assert!(gone_for_good(error), "{error}");
+        }
+        // As fill reads them, by the fake download: marked or not.
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(60), Duration::from_secs(60)));
+        let id_of = |error: &str| error.split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
+        *FAKE_PAGES.lock().unwrap() = busy.iter().chain(&gone).map(|error| (id_of(error), gone_says(error.to_string()))).collect();
+        for error in busy.iter().chain(&gone) {
+            let cache = job(&format!("mark-{}", id_of(error)));
+            fill(&cache, &Source::Video(id_of(error), None), true);
+            let _ = std::fs::remove_file(&cache.path);
+        }
+        FAKE_PAGES.lock().unwrap().clear();
+        *GUARD_WAITS.lock().unwrap() = None;
+        for error in busy {
+            assert!(!gone_now(&id_of(error)), "marked gone: {error}");
+        }
+        for error in gone {
+            assert!(gone_now(&id_of(error)), "not marked gone: {error}");
         }
     }
 
@@ -8462,10 +8815,10 @@ pub(crate) mod gate_tests {
         assert!(sound_search("gate test words", 5).is_empty());
         // The song itself, as a click on it starts it (and the bank fetches it). (Not
         // `ensure` itself, which keeps what comes in the song bank of the profile.)
-        let Err(NotAsked::Why(why)) = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None, &mut Vec::new()) else { panic!("asked while YouTube limited noobify") };
+        let Err(NotAsked::Why(why)) = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None, &mut Vec::new(), None) else { panic!("asked while YouTube limited noobify") };
         assert!(why.contains("YouTube is limiting noobify"), "{why}");
-        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into(), Mark::Unknown), true, true, None, &mut Vec::new()).is_err());
-        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, &mut Vec::new()).is_err());
+        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into(), Mark::Unknown), true, true, None, &mut Vec::new(), None).is_err());
+        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, &mut Vec::new(), None).is_err());
         assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into(), Mark::Unknown)), Brought::Waiting));
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached_before, "something reached YouTube or SoundCloud past the gate");
         assert!(limits::tests::turned("YouTube") > turned_before + 10);
