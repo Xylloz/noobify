@@ -4370,9 +4370,12 @@ impl Engine {
             // (see `youtube::gone_now`): the song's own audio in its place, in the same
             // start, never a song failed while it could still play. (`video::voice`
             // passes that video by from now on.)
-            youtube::Event::Failed(_) if s.voice.as_ref().is_some_and(|(uri, id, _)| youtube::gone_now(id) && s.current().is_some_and(|t| t.uri == *uri)) => {
+            youtube::Event::Failed(e) if s.voice.as_ref().is_some_and(|(uri, id, _)| youtube::gone_now(id) && s.current().is_some_and(|t| t.uri == *uri)) => {
                 crate::trace("audio: the music video's own sound is gone for good: the song's own plays");
-                s.voice = None;
+                // (Said once, as when its picture finds it gone: see `video::tell_gone`.)
+                if let Some((_, id, _)) = s.voice.take() {
+                    crate::video::tell_gone(&id, &e);
+                }
                 drop(s);
                 self.yt = None;
                 let _ = self.tx.send(Cmd::LoadCurrent(self.loads.load(Ordering::SeqCst)));
@@ -6242,6 +6245,8 @@ mod tests {
         let s = state.locked();
         assert!(!s.failed && s.error.is_none() && s.voice.is_none() && s.current().is_some_and(|t| t.uri == uri));
         drop(s);
+        // Said once, kept with its video: its picture won't show.
+        assert_eq!(crate::video::notices_for(Some("voicegone01")), ["YouTube keeps this video behind an age check. The song plays on without its music video"]);
         // Its video not gone (YouTube slow, say): the song's failure, as before.
         state.locked().voice = Some((uri, "voicenotgone".into(), 200_000));
         engine.yt = Some((9, youtube::Playback::idle_for_tests()));

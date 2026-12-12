@@ -2467,12 +2467,27 @@ pub fn gone(id: &str) -> bool {
 /// Notes the video `id` as gone for good (yt-dlp's `error` says why), and what to tell
 /// the listener of it, once.
 fn note_gone(id: &str, error: &str) {
-    if !crate::youtube::mark_gone(id) {
-        return;
-    }
+    crate::youtube::mark_gone(id);
     crate::trace(&format!("video: {id} is gone for this computer ({error}); the song plays on without it"));
+    tell_gone(id, &crate::youtube::reason(error));
+}
+
+/// The videos told of as gone for good this session (see `tell_gone`).
+static TOLD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tells the listener, once, that the music video `id` is gone for good (`why`, in
+/// words): found so by its picture, or by its own sound the song started with (see
+/// `player`), whichever came first.
+pub(crate) fn tell_gone(id: &str, why: &str) {
+    {
+        let mut told = TOLD.lock().unwrap();
+        if told.iter().any(|t| t == id) {
+            return;
+        }
+        told.push(id.to_owned());
+    }
     let mut notices = NOTICES.lock().unwrap();
-    notices.push((id.to_owned(), format!("{}. The song plays on without its music video", crate::youtube::reason(error)), Instant::now()));
+    notices.push((id.to_owned(), format!("{}. The song plays on without its music video", why.trim_end_matches('.')), Instant::now()));
     let over = notices.len().saturating_sub(16);
     notices.drain(..over);
 }
