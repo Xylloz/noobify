@@ -422,10 +422,10 @@ h1{margin:-6px 0 0;font:650 clamp(26px,4vw,38px)/1.12 var(--font-display);letter
 .web-k{flex:none;font:600 11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--catch);border:1px solid currentColor;border-radius:999px;padding:1px 8px}
 .new{display:flex;flex-wrap:wrap;align-items:center;gap:0 8px;margin:auto 0 0;padding-top:14px;border-top:1px solid var(--border);font-size:14px;color:var(--dim)}
 .new a{display:inline-flex;align-items:center;min-height:40px;color:var(--accent-2-ink)}
-@media (max-width:719px){.new{gap:0 16px}.new>span[aria-hidden]{display:none}}
+@media (max-width:767px){.new{gap:0 16px}.new>span[aria-hidden]{display:none}.new a{min-height:44px}}
 .kept{margin:16px auto 0;max-width:46em;text-align:center;color:var(--dim);font-size:13px}
 @media (min-width:760px){.stage{grid-template-columns:minmax(0,5fr) minmax(0,6fr);gap:40px;padding:28px}.stage-side{padding:8px 0 0}}
-@media (max-width:440px){.room{padding-top:20px}.stage{padding:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}.new a{min-height:44px}}`;
+@media (max-width:440px){.room{padding-top:20px}.stage{padding:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}}`;
 
 // The Discord connection's look (discord.js): noobify.xyz's own (Midnight, from
 // brand.js, written into the page so it needs nothing from the site), with the theme's

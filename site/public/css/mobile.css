@@ -181,6 +181,8 @@
   .cmds .copy { min-height: 44px; }
   .check-foot a { min-height: 44px; }
   .p-foot a.link { display: inline-flex; align-items: center; min-height: 44px; }
+  .vs label { min-height: 44px; }
+  .foot-brand .brand { min-height: 44px; }
 
   /* /404: the words, then the foot, with no screen of nothing between. */
   .lost { min-height: 0; }
