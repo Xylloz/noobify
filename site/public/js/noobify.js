@@ -320,11 +320,59 @@
     }
   }
 
+  // ---- Rows that scroll sideways on a phone (/css/mobile.css), for a keyboard. ----------
+  // A row with something in it that holds no stop for Tab (a picture, a tile with no
+  // link, a chip, a command too long for the screen) is a stop itself, its arrow keys
+  // scrolling it: a list or a command keeps what it is, a row of tiles or pictures is a
+  // region named by its heading. Only on a phone, and only while it runs past the screen;
+  // on a wider one nothing here is added, and what was is taken back.
+  function rows() {
+    const ROWS = ".hero .strip, .stack-pics, .cards, .trio, .checks, .swatches, .readout, .cmds code";
+    const STOP = "a[href], button, input, select, textarea, summary";
+    const shown = (e) => (e.checkVisibility ? e.checkVisibility() : e.offsetParent !== null);
+    const reached = (e) => (e.matches(STOP) && shown(e)) || [...e.querySelectorAll(STOP)].some(shown);
+    const all = [...document.querySelectorAll(ROWS)];
+    const heading = (row) => row.closest("article, section")?.querySelector("h3, h2")?.textContent.trim().replace(/\s+/g, " ");
+    function fit() {
+      for (const row of all) {
+        const over = narrow.matches && row.scrollWidth > row.clientWidth + 1;
+        const stuck = over && (row.children.length ? [...row.children].some((c) => !reached(c)) : true);
+        if (stuck && !row.dataset.kb) {
+          const added = ["tabindex"];
+          row.tabIndex = 0;
+          if (row.tagName === "DIV") {
+            row.setAttribute("role", "region");
+            added.push("role");
+          }
+          if (row.tagName !== "CODE" && !row.hasAttribute("aria-label") && heading(row)) {
+            row.setAttribute("aria-label", heading(row));
+            added.push("aria-label");
+          }
+          row.dataset.kb = added.join(" ");
+        } else if (!stuck && row.dataset.kb) {
+          for (const a of row.dataset.kb.split(" ")) row.removeAttribute(a);
+          delete row.dataset.kb;
+        }
+      }
+    }
+    let queued = 0;
+    const soon = () => queued || (queued = requestAnimationFrame(() => ((queued = 0), fit())));
+    narrow.addEventListener("change", soon);
+    addEventListener("resize", soon, { passive: true });
+    if (window.ResizeObserver) {
+      const watch = new ResizeObserver(soon);
+      for (const row of all) watch.observe(row);
+    }
+    addEventListener("load", soon);
+    fit();
+  }
+
   function start() {
     menus();
     bar();
     reveals();
     copies();
+    rows();
     stage();
   }
   if (document.readyState === "loading") addEventListener("DOMContentLoaded", start);
