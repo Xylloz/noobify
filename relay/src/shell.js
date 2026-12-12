@@ -85,6 +85,8 @@ ${THEMES.map((t) => `.dot-${t.id}{--s1:${hex(t.bg)};--s2:${hex(t.accent)};--s3:$
 .foot a:hover{color:var(--text)}
 @media (max-width:719px){.bar-in{padding:2px 0}.nav{order:3;flex-basis:100%;margin:0 0 2px -8px}.dots{margin-left:auto}.bar .btn-sm{display:none}}
 @media (min-width:720px){.btn-sm{min-height:40px}}
+@media (max-width:719px){.nav{order:0;flex-basis:auto;margin:0 -8px 0 auto}.dots{order:3;flex-basis:100%;margin:0 0 2px -14px}.dot{width:44px}}
+@media (max-width:767px){.btn-sm{min-height:44px}}
 @media (prefers-reduced-motion:reduce){.dot::before{transition:none}}`;
 
 // The foot: what noobify is, in one line, and where else to go.

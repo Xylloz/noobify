@@ -223,6 +223,8 @@ main{padding-bottom:56px}
 @media (min-width:720px){.gets{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media (min-width:860px){.timeline .rel{display:grid;grid-template-columns:13rem minmax(0,1fr);column-gap:28px}.timeline .rel>*{grid-column:2}.timeline .rel>.head{grid-column:1;grid-row:1/span 9;align-self:start;flex-direction:column;align-items:flex-start}.timeline .rel>.head time{margin-left:0}.timeline .notes{margin-top:0}}
 @media (max-width:560px){.lead{padding:20px 16px 18px}.rel{padding:16px}time{margin-left:0;flex-basis:100%}.copy{min-height:44px;padding:0 16px}}
+/* A phone: every link and toggle 44 px tall, for a thumb. */
+@media (max-width:767px){.prov>a,.prov .none-sum,.quiet a,.filter a,.more>summary,.sha>summary,.copy{min-height:44px}}
 @media (prefers-reduced-motion:reduce){.more>summary::before,.sha>summary::before{transition:none}}`;
 
 const short = (sum) => `${sum.slice(0, 8)}…${sum.slice(-8)}`;
