@@ -163,15 +163,20 @@ const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"
 // beta to join, no Lock Screen or AirPods controls, no list of formats, no "nothing
 // collected" (see the claims in the pages' commit).
 {
-  const FOREIGN = /yt-dlp|youtube|soundcloud|spotify|download|\bstream(s|ing|ed)?\b|export folder|github\.com\/Xylloz\/noobify/i;
+  const FOREIGN = /yt-dlp|youtube|soundcloud|spotify|apple music|deezer|tidal|bandcamp|amazon music|pandora|qobuz|download|\bstream(s|ing|ed)?\b|export folder|github\.com\/Xylloz\/noobify|href="\/releases/i;
   const UNBACKED = /\bApp Store\b|TestFlight|available now|out now|join the beta|lock ?screen|airpods|\b(mp3|flac|alac|aac|wav|ogg|opus|m4a)\b|no data (is )?collected|collects? no data|no analytics|no tracking/i;
+  // A day, month or year said for the app (the privacy page's "Last updated" line aside).
+  const MONTH = "(january|february|march|april|may|june|july|august|september|october|november|december)";
+  const WHEN = new RegExp(`\\b${MONTH}\\s+\\d|\\b\\d{1,2}(st|nd|rd|th)?\\s+${MONTH}\\b|` + /\b(19|20)\d\d\b|\bQ[1-4]\b|\b(this|next) (spring|summer|autumn|fall|winter|year|month)\b|\bships?\b|\blaunch(es|ing)?\b|coming soon|release date/.source, "i");
   const dir = new URL("site/public/ios/", root);
   const pages = existsSync(dir) ? readdirSync(dir, { recursive: true }).map((f) => `site/public/ios/${String(f).replace(/\\/g, "/")}`).filter((f) => !f.endsWith("/")) : [];
   check(["index.html", "support.html", "privacy.html"].every((f) => pages.includes(`site/public/ios/${f}`)), `the three iPhone pages are there (${pages.length} files under site/public/ios/)`);
   const said = (f) => (/\.(html|txt|xml|css|js|json|svg)$/.test(f) ? read(f) : "");
   const foreign = pages.filter((f) => FOREIGN.test(said(f))).map((f) => `${f}: ${said(f).match(FOREIGN)[0]}`);
-  check(pages.length > 0 && foreign.length === 0, `no page under site/public/ios/ names yt-dlp, YouTube, SoundCloud, Spotify, downloads, streaming, Export folder or the desktop source${foreign.length ? ": " + foreign.join(", ") : ""}`);
+  check(pages.length > 0 && foreign.length === 0, `no page under site/public/ios/ names yt-dlp, a streaming service, downloads, streaming, Export folder, /releases or the desktop source${foreign.length ? ": " + foreign.join(", ") : ""}`);
   const unbacked = pages.filter((f) => UNBACKED.test(said(f))).map((f) => `${f}: ${said(f).match(UNBACKED)[0]}`);
+  const dated = pages.filter((f) => f.endsWith(".html") && WHEN.test(read(f).replace(/<p class="small">Last updated [^<]*<\/p>/, ""))).map((f) => `${f}: ${read(f).replace(/<p class="small">Last updated [^<]*<\/p>/, "").match(WHEN)[0]}`);
+  check(dated.length === 0, `the iPhone pages name no release date or time${dated.length ? ": " + dated.join(", ") : ""}`);
   check(unbacked.length === 0, `the iPhone pages claim no store, beta, Lock Screen or AirPods controls, formats or "nothing collected"${unbacked.length ? ": " + unbacked.join(", ") : ""}`);
   const html = pages.filter((f) => f.endsWith(".html")).map(read);
   check(html.length === 3 && html.every((h) => h.includes('<p class="state state-dev">In development</p>')), "each iPhone page says In development");
@@ -181,6 +186,10 @@ const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"
   const addresses = [...new Set(html.flatMap((h) => [...h.matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}/g)].map((m) => m[0])))];
   check(support.includes(MAIL) && privacyIos.includes(MAIL) && addresses.join() === "support@noobify.xyz", `the help and privacy pages give support@noobify.xyz as a mailto link, and no other address (${addresses.join(", ") || "none"})`);
   check(!html.some((h) => /respon(d|se)|reply within|get back to you|\bhours?\b|business days?/i.test(h)), "nothing is promised about answering");
+  // Syncing starts at Link Phone on the computer (src/sync.rs link(): the key made and the
+  // library sent at once), not when a phone pairs: each page that speaks of it says so.
+  const linkPhone = html.filter((h) => h.includes("Link Phone"));
+  check(linkPhone.length === 3 && linkPhone.every((h) => /[Ss]yncing starts when you click Link Phone in Settings/.test(h) && !/unless you click Link Phone[^.]*pair|then come over|only if you turn it on/.test(h)), "the iPhone pages say syncing starts at Link Phone on the computer, not at pairing");
 }
 
 // ---- Nothing private in what's public. ----------------------------------------------------
@@ -199,7 +208,7 @@ const read = (f) => readFileSync(new URL(f, root), "utf8").replace(/\r\n/g, "\n"
     /[A-Z]:\\Users\\(?!\[user\]|Alice|<)/,
     /\bClaude(?![-A-Za-z])/,
     /ctx_[0-9a-f]{6}|task_[0-9a-f]{6}/,
-    /[A-Za-z0-9._%+-]+@(?!example\.com)(?!noobify\.xyz\b)[A-Za-z0-9.-]+\.[a-z]{2,}|(?<!support)@noobify\.xyz\b/,
+    /[A-Za-z0-9._%+-]+@(?!example\.com)(?!noobify\.xyz\b)[A-Za-z0-9.-]+\.[a-z]{2,}|(?<![A-Za-z0-9._%+-])(?!support@noobify\.xyz\b)[A-Za-z0-9._%+-]+@noobify\.xyz\b/,
     /\b(10|192\.168|172\.(1[6-9]|2\d|3[01]))\.\d+\.\d+(\.\d+)?\b/,
   ];
   const hits = files.flatMap((f) => {
