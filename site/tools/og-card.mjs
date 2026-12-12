@@ -13,6 +13,8 @@
 //          none for no frame: the logo, the name and the line in the middle (the iPhone
 //          pages' card: --frame none --line "For iPhone.|In development." --out site/public/img/v6/og-ios.jpg)
 // --line   the line under the name, "|" between its two lines
+// --check  only make the frame and look for a cut edge: exit 0 if none, 1 if one (no browser,
+//          nothing written; site/test-og-card.mjs runs it on known frames)
 // --at     for a film, the moment in seconds
 // --box    the part of the frame to show, whole: left, top, width and height as fractions
 //          of the frame's; a box wider or taller than 16:10 is laid on black to fill it,
@@ -35,7 +37,6 @@ import { createRequire } from "node:module";
 import { serve } from "./serve.mjs";
 
 const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 const sharp = require(process.env.SHARP || "sharp");
 
 const pub = fileURLToPath(new URL("../public/", import.meta.url));
@@ -97,6 +98,8 @@ async function frame() {
     if (BOX) {
       const [l, t, bw, bh] = [Math.round(BOX[0] * width), Math.round(BOX[1] * height), Math.round(BOX[2] * width), Math.round(BOX[3] * height)];
       const box = { left: l, top: t, width: Math.min(bw, width - l), height: Math.min(bh, height - t) };
+      // (The box as it is, before "contain" lays it on black bars that would hide a cut edge.)
+      await noCut(sharp(await img.clone().extract(box).flatten({ background: "#000000" }).png().toBuffer()));
       part = img.extract(box).resize(FRAME_W * 2, FRAME_H * 2, { fit: "contain", position: "centre", background: { r: 0, g: 0, b: 0, alpha: 1 }, kernel: "lanczos3" });
     } else {
       // A 16:10 crop: as tall as --span asks, or, in a frame narrower than 16:10, as wide as
@@ -109,9 +112,9 @@ async function frame() {
       part = img.extract({ left, top, width: w, height: h }).resize(FRAME_W * 2, FRAME_H * 2, { fit: "cover", kernel: "lanczos3" });
     }
     // What goes into the card, on black (a see-through edge is the card's black), is what is
-    // looked at for anything cut.
+    // looked at for anything cut: for --focus, after "cover" has cropped it.
     const png = await part.flatten({ background: "#000000" }).png().toBuffer();
-    await noCut(sharp(png));
+    if (!BOX) await noCut(sharp(png));
     return png;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -158,6 +161,11 @@ ${NO_FRAME ? "" : '<div class="frame"><img src="/__og/frame.png" alt=""></div>'}
 </div><script src="/js/noobify.js"></script></body></html>`;
 
 const framePng = NO_FRAME ? null : await frame();
+if ("check" in args) {
+  console.log("og-card: nothing cut at the frame's edges");
+  process.exit(0);
+}
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
 const server = await serve(0);
 const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ headless: true });
