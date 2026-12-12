@@ -1892,6 +1892,41 @@ fn mean_sat(sat_sum: f32, area: f32) -> f32 {
 /// Makes `palette` current and restyles egui's widgets to match.
 /// The theme as chosen, before any fade or drift is mixed in.
 static BASE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
+/// Whether motion is reduced (Reduce motion in Settings; until that is set, Windows'
+/// own "Animation effects"): no fades, slides or eased scrolling anywhere.
+static STILL: AtomicBool = AtomicBool::new(false);
+
+/// Whether motion is reduced now.
+pub fn still() -> bool {
+    STILL.load(Ordering::Relaxed)
+}
+
+/// Reduces motion or lets it be, and draws egui's own widgets so (see `style`).
+pub fn set_still(ctx: &egui::Context, on: bool) {
+    STILL.store(on, Ordering::Relaxed);
+    style(ctx, pal());
+    ctx.request_repaint();
+}
+
+/// How long a fade or slide of `secs` takes: none with motion reduced.
+pub fn secs(secs: f32) -> f32 {
+    if still() { 0.0 } else { secs }
+}
+
+/// Whether the system asks for no animations: Windows' "Animation effects"
+/// (Accessibility, Visual effects). Elsewhere it is not known, and is no.
+pub fn system_still() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+        ok != 0 && on == 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// A change of theme in progress: the colours it started from, and when.
 static FADE: std::sync::Mutex<Option<(Palette, std::time::Instant)>> = std::sync::Mutex::new(None);
 /// Switches to `palette`, fading from the colours on screen now.
@@ -1913,7 +1948,7 @@ pub fn tick(ctx: &egui::Context) {
     let mut fade = FADE.locked();
     let Some((from, began)) = *fade else { return };
     let base = *BASE.read().unwrap();
-    let k = began.elapsed().as_secs_f32() / FADE_SECS;
+    let k = if still() { 1.0 } else { began.elapsed().as_secs_f32() / FADE_SECS };
     let p = if k >= 1.0 {
         *fade = None;
         glass::show(base.base.a() < 255);
@@ -1947,6 +1982,16 @@ pub(crate) fn style(ctx: &egui::Context, palette: Palette) {
         // Lists sit on see-through tiles over a picture, so there is no single colour
         // for their ends to fade into; a fade would show as a band.
         s.spacing.scroll.fade.strength = 0.0;
+        // A list's bar shows faintly at rest, so a list that goes on can be told from
+        // one that doesn't (none showed until pointed at); pointed at, it widens to be
+        // grabbed, and its handle is never too short to grab.
+        s.spacing.scroll.dormant_handle_opacity = 0.35;
+        s.spacing.scroll.floating_width = 3.0;
+        s.spacing.scroll.handle_min_length = 24.0;
+        // Motion reduced: egui's own fades and eased scrolling too.
+        let still = still();
+        s.animation_time = if still { 0.0 } else { 0.2 };
+        s.scroll_animation = if still { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
     });
 }
 

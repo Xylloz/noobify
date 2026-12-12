@@ -39,6 +39,10 @@ pub enum Act {
     Theme,
     PageBack,
     PageForward,
+    ScrollDown,
+    ScrollUp,
+    ScrollTop,
+    ScrollEnd,
     Shortcuts,
     Bigger,
     Smaller,
@@ -114,7 +118,7 @@ macro_rules! alt {
 }
 
 /// Every shortcut, in the order the sheet lists them.
-pub const ALL: [Shortcut; 27] = [
+pub const ALL: [Shortcut; 31] = [
     s(Act::PlayPause, Key::Space, Held::Nothing, "Space", "Play or pause", PLAYBACK, false),
     s(Act::Next, Key::ArrowRight, Held::Ctrl, ctrl!("→"), "Next song (or chapter)", PLAYBACK, false),
     s(Act::Prev, Key::ArrowLeft, Held::Ctrl, ctrl!("←"), "Previous song (or chapter)", PLAYBACK, false),
@@ -134,6 +138,11 @@ pub const ALL: [Shortcut; 27] = [
     s(Act::Queue, Key::Q, Held::Nothing, "Q", "Show or hide the queue", GOING, false),
     s(Act::PageBack, Key::ArrowLeft, Held::Alt, alt!("←"), "Back (or the mouse's back button)", GOING, false),
     s(Act::PageForward, Key::ArrowRight, Held::Alt, alt!("→"), "Forward", GOING, false),
+    // The page's own list, as in a browser (see `views::PageScroll::lead`).
+    s(Act::ScrollDown, Key::PageDown, Held::Nothing, "PgDn", "Down the page a screen", GOING, false),
+    s(Act::ScrollUp, Key::PageUp, Held::Nothing, "PgUp", "Up the page a screen", GOING, false),
+    s(Act::ScrollTop, Key::Home, Held::Nothing, "Home", "To the top of the page", GOING, false),
+    s(Act::ScrollEnd, Key::End, Held::Nothing, "End", "To the end of the page", GOING, false),
     s(Act::Settings, Key::Comma, Held::Ctrl, ctrl!(","), "Settings", GOING, true),
     s(Act::Theme, Key::T, Held::Ctrl, ctrl!("T"), "Next theme", GOING, false),
     s(Act::Shortcuts, Key::Slash, Held::Ctrl, ctrl!("/"), "These shortcuts", GOING, true),

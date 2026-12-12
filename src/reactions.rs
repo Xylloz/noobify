@@ -445,20 +445,6 @@ fn seed() -> f32 {
     (x >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Whether Windows is set to show no animations (Settings, Accessibility, Visual
-/// effects): reactions then pop up where they are, briefly, rather than float.
-fn still() -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
-        let mut on: i32 = 1;
-        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
-        ok != 0 && on == 0
-    }
-    #[cfg(not(windows))]
-    false
-}
-
 /// The pictures, with smaller copies of each for the GPU to draw from (mipmaps): drawn
 /// at less than half their 72 pixels, they would otherwise come out jagged.
 fn pictures(ctx: &egui::Context) -> &'static [egui::TextureHandle] {
@@ -556,7 +542,8 @@ pub fn paint(ctx: &egui::Context, page: Rect) {
         sky.flights.clear();
         return;
     }
-    let still = still();
+    // (Motion reduced, they pop up where they are, briefly, rather than float.)
+    let still = crate::theme::still();
     let life = if still { 0.9 } else { 2.6 };
     for (from, kind) in new {
         sky.add(from, kind, now, seed());
@@ -661,7 +648,7 @@ fn pick(ui: &mut egui::Ui, kind: usize) {
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(KINDS[kind].1);
     let ctx = ui.ctx().clone();
-    let lit = ctx.animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.1);
+    let lit = ctx.animate_bool_with_time(resp.id.with("lit"), resp.hovered(), crate::theme::secs(0.1));
     let down = resp.is_pointer_button_down_on();
     // (When it was pressed, and when it last sent, while it is held.)
     let held = resp.id.with("held");

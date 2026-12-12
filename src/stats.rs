@@ -3038,11 +3038,13 @@ impl App {
         };
 
         // `--stats-at 600` in the demo starts the page scrolled down, for looking at it.
-        let mut area = egui::ScrollArea::vertical().id_salt(("stats", self.visit)).auto_shrink([false, false]);
+        let mut area = self.page_scroll.area(egui::ScrollArea::vertical().id_salt(("stats", self.visit)).auto_shrink([false, false]), self.visit);
         if let Some(at) = crate::args::all().skip_while(|a| a != "--stats-at").nth(1).and_then(|n| n.parse().ok()).filter(|_| self.demo && ui.input(|i| i.time) < 3.0) {
             area = area.vertical_scroll_offset(at);
         }
-        area.show(ui, |ui| {
+        let lead = self.page_scroll.lead(ui.ctx());
+        let shown = area.show(ui, |ui| {
+            lead.apply(ui);
             let width = 980f32.min(ui.available_width() - 24.0);
             let side = ((ui.available_width() - width) / 2.0).max(0.0);
             ui.horizontal(|ui| {
@@ -3056,6 +3058,7 @@ impl App {
 
         // What was picked from a row's heart, ⋯ or menu.
         let (picked, go) = (rows.picked, rows.go);
+        self.page_scroll.shown(ui, self.visit, &shown);
         if let Some(picked) = picked {
             self.carry_out(&ui.ctx().clone(), picked);
         }

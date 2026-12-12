@@ -264,6 +264,199 @@ fn test_point(raw: &mut egui::RawInput) {
     }
 }
 
+/// Wheel scrolling that covers ground (see `raw_input_hook`): the wheel's events in
+/// `events`, at `now` (seconds), with how fast it was spinning (`spin`: when it last
+/// turned, and its speed). A notch of a mouse wheel (a whole line) moves a little
+/// further than stock, and notches in quick succession build up speed (up to four
+/// times), so a long list can be crossed in a couple of flicks; egui then eases each
+/// step in. What moves less than a notch at a time (a precision touchpad, as fractions
+/// of a line on Windows or as points elsewhere, or a wheel that turns freely) is taken
+/// as it comes, one for one: counted as a wheel spun fast it went four times as far,
+/// and the list ran away from the fingers. With motion `reduced`, a notch lands at once
+/// (as steps egui takes without easing).
+pub(crate) fn wheel_feel(events: &mut Vec<egui::Event>, spin: &mut Option<(f64, f32)>, now: f64, reduced: bool) {
+    let mut out = Vec::with_capacity(events.len());
+    for event in events.drain(..) {
+        let egui::Event::MouseWheel { unit, delta, modifiers, phase, source } = event else {
+            out.push(event);
+            continue;
+        };
+        if modifiers.ctrl || modifiers.command {
+            out.push(event); // zooming, not scrolling
+            continue;
+        }
+        let notch = unit == egui::MouseWheelUnit::Line && delta.abs().max_elem() >= 0.99;
+        let gain = if notch {
+            let speed = match *spin {
+                // Notches in quick succession add momentum; a pause lets it go.
+                Some((last, speed)) if now - last < 0.110 => (speed + 0.3).min(3.0),
+                Some((last, speed)) if now - last < 0.220 => speed * 0.5,
+                _ => 0.0,
+            };
+            *spin = Some((now, speed));
+            1.3 + speed
+        } else {
+            1.0
+        };
+        if !reduced {
+            out.push(egui::Event::MouseWheel { unit, delta: delta * gain, modifiers, phase, source });
+            continue;
+        }
+        // egui eases in any step of 8 points or more: as steps under that, it takes
+        // them all in the frame they come.
+        let points = match unit {
+            egui::MouseWheelUnit::Point => delta,
+            egui::MouseWheelUnit::Line => delta * NOTCH,
+            egui::MouseWheelUnit::Page => delta * 600.0,
+        } * gain;
+        let steps = (points.length() / 7.5).ceil().max(1.0);
+        for _ in 0..steps as usize {
+            out.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: points / steps, modifiers, phase, source });
+        }
+    }
+    *events = out;
+}
+
+/// How far a line of the wheel goes, in points (egui's own: `InputOptions::line_scroll_speed`).
+const NOTCH: f32 = 40.0;
+
+/// How far down the page on screen is scrolled (the page's own list, Settings' or
+/// the Stats page's), kept for Back and Forward to return to (see `App::go_back`);
+/// and its keys (see `lead`).
+pub(crate) struct PageScroll {
+    /// The visit it was last drawn in, and how far down it was.
+    seen: (u64, f32),
+    /// Where its list showed last (on screen), and where all of what it lists lay.
+    view: Rect,
+    content: Rect,
+    /// A page gone back or forward to: its visit, how far down it was left, and since
+    /// when it is drawn (its first frame). Held there while it fills in as it loads,
+    /// until it is that far down, the listener scrolls or clicks, or 5 s have gone by.
+    back_to: Option<(u64, f32, Option<f64>)>,
+}
+
+impl Default for PageScroll {
+    fn default() -> Self {
+        PageScroll { seen: (0, 0.0), view: Rect::NOTHING, content: Rect::NOTHING, back_to: None }
+    }
+}
+
+/// A list inside a page that scrolls (skips let go of, what was taken back, a
+/// report's details, downloads that failed): it takes the wheel only for a turn of it
+/// begun over it. One begun over the page goes on scrolling the page as the list
+/// passes under the pointer (the page stopped for a second while the list ran to its
+/// end); one begun over the list goes on to the page at the list's end, as egui has it.
+pub(crate) fn inner_list<R>(ui: &mut Ui, area: egui::ScrollArea, add: impl FnOnce(&mut Ui) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let key = ui.scope_id().with("inner list");
+    let (now, wheel, at) = ui.input(|i| (i.time, i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })), i.pointer.hover_pos()));
+    let (mut took, mut last, rect) = ui.data(|d| d.get_temp::<(bool, f64, Rect)>(key)).unwrap_or((false, f64::NEG_INFINITY, Rect::NOTHING));
+    if wheel {
+        // (egui's own end of a turn: no wheel for 150 ms.)
+        if now - last > 0.15 {
+            took = at.is_some_and(|p| rect.contains(p));
+        }
+        last = now;
+    }
+    let shown = area.scroll_source(egui::scroll_area::ScrollSource { mouse_wheel: took, ..egui::scroll_area::ScrollSource::ALL }).show(ui, add);
+    ui.data_mut(|d| d.insert_temp(key, (took, last, shown.inner_rect)));
+    shown
+}
+
+/// What the page's own list does this frame before it is drawn (see `PageScroll::lead`):
+/// how far it moves, and what it brings into view.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Lead {
+    by: Option<f32>,
+    to: Option<Rect>,
+}
+
+impl Lead {
+    /// Called first thing in the list's own `Ui`.
+    pub(crate) fn apply(self, ui: &mut Ui) {
+        if let Some(by) = self.by {
+            ui.scroll_with_delta(vec2(0.0, by));
+        }
+        if let Some(rect) = self.to {
+            ui.scroll_to_rect(rect, None);
+        }
+    }
+}
+
+impl PageScroll {
+    /// The page's `area`, as it is to be shown in visit `visit`: where it was left,
+    /// gone back or forward to.
+    pub(crate) fn area(&self, area: egui::ScrollArea, visit: u64) -> egui::ScrollArea {
+        match self.back_to {
+            // (No further than the list reached the frame before: an offset past its end
+            // is taken as pulled past it, and springs back.)
+            Some((v, down, _)) if v == visit => {
+                let reach = if self.seen.0 == visit { (self.content.height() - self.view.height()).max(0.0) } else { 0.0 };
+                area.vertical_scroll_offset(down.min(reach))
+            }
+            _ => area,
+        }
+    }
+
+    /// What the page's area showed in visit `visit`.
+    pub(crate) fn shown<R>(&mut self, ui: &Ui, visit: u64, shown: &egui::scroll_area::ScrollAreaOutput<R>) {
+        let down = shown.state.clamped_offset().y;
+        self.seen = (visit, down);
+        self.view = shown.inner_rect;
+        self.content = Rect::from_min_size(shown.inner_rect.min - shown.state.clamped_offset(), shown.content_size);
+        let Some((v, want, since)) = self.back_to else { return };
+        let (now, moved) = ui.input(|i| (i.time, i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) || i.pointer.any_pressed()));
+        let since = since.unwrap_or(now);
+        // (Held until it is shown that far down: it is asked for no further than the list
+        // reached the frame before, so the frame it first fits in, it is not there yet.)
+        self.back_to = (v == visit && down + 0.5 < want && !moved && now - since < 5.0).then_some((v, want, Some(since)));
+    }
+
+    /// How far down the page of visit `visit` was when it was left.
+    pub(crate) fn left(&self, visit: u64) -> f32 {
+        match self.back_to {
+            Some((v, down, _)) if v == visit => down,
+            _ if self.seen.0 == visit => self.seen.1,
+            _ => 0.0,
+        }
+    }
+
+    /// A page Back or Forward went to, opened as visit `visit`: it was left `down` far
+    /// down, and is shown so again (as it loads in).
+    pub(crate) fn back_to(&mut self, visit: u64, down: f32) {
+        self.back_to = (down > 0.5).then_some((visit, down, None));
+    }
+
+    /// The page's own keys (see `keys::Act::ScrollDown`): PgDn and PgUp a screen less a
+    /// little, Home and End to its top and its end, never while something is typed in or
+    /// a window is open over the page (`keys::pressed`); and the control the keys have
+    /// just gone to (Tab), brought into view if it is on the page but out of sight.
+    pub(crate) fn lead(&self, ctx: &egui::Context) -> Lead {
+        let page = (self.view.height() * 0.9).max(40.0);
+        let by = keys::pressed(ctx).into_iter().find_map(|act| match act {
+            Hot::ScrollDown => Some(-page),
+            Hot::ScrollUp => Some(page),
+            Hot::ScrollTop => Some(self.content.height().max(page)),
+            Hot::ScrollEnd => Some(-self.content.height().max(page)),
+            _ => None,
+        });
+        // (Which control had the keys last frame, to tell when they move.)
+        let key = egui::Id::unique("page lead: the keys were on");
+        let on = ctx.memory(|m| m.focused());
+        let was = ctx.data_mut(|d| {
+            let was = d.get_temp::<Option<egui::Id>>(key).flatten();
+            d.insert_temp(key, on);
+            was
+        });
+        let to = on
+            .filter(|id| was != Some(*id))
+            .and_then(|id| ctx.read_response(id))
+            .map(|r| r.rect)
+            .filter(|r| self.content.intersects(*r) && !self.view.contains_rect(*r))
+            .map(|r| r.expand(12.0));
+        Lead { by, to }
+    }
+}
+
 /// Where the player bar's song title was last drawn, for `--point bar-title`.
 static BAR_TITLE: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new(None);
 
@@ -288,23 +481,10 @@ impl eframe::App for App {
             crate::discord::touched();
         }
         crate::record::keys(raw);
-        static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
-        let mut spin = SPIN.lock().unwrap();
-        for event in &mut raw.events {
-            let egui::Event::MouseWheel { delta, modifiers, .. } = event else { continue };
-            if modifiers.ctrl || modifiers.command {
-                continue; // zooming, not scrolling
-            }
-            let now = std::time::Instant::now();
-            let speed = match *spin {
-                // Notches in quick succession add momentum; a pause lets it go.
-                Some((last, speed)) if now.duration_since(last).as_millis() < 110 => (speed + 0.3).min(3.0),
-                Some((last, speed)) if now.duration_since(last).as_millis() < 220 => speed * 0.5,
-                _ => 0.0,
-            };
-            *spin = Some((now, speed));
-            *delta *= 1.3 + speed;
-        }
+        static SPIN: std::sync::Mutex<Option<(f64, f32)>> = std::sync::Mutex::new(None);
+        static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+        wheel_feel(&mut raw.events, &mut SPIN.lock().unwrap(), now, theme::still());
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -634,7 +814,7 @@ fn tile(active: bool) -> Frame {
 /// On the tile's own layer, after what's in it: a layer of its own sat level with
 /// popup windows (the shortcuts, "Wrong song?") and drew across them.
 fn lit_edge(ui: &Ui, name: &str, rect: Rect, active: bool) {
-    let lit = ui.ctx().animate_bool_with_time(egui::Id::unique(("lit-edge", name)), active, 0.25);
+    let lit = ui.ctx().animate_bool_with_time(egui::Id::unique(("lit-edge", name)), active, theme::secs(0.25));
     if lit > 0.0 {
         let p = pal();
         let painter = ui.ctx().layer_painter(ui.layer_id());
@@ -1116,7 +1296,7 @@ impl App {
             }
             let lately = ui.ctx().data(|d| d.get_temp::<f64>(moved)).is_some_and(|at| video_hud_shows(time - at));
             // The controls fade in and out rather than blink.
-            let hud = ui.ctx().animate_bool_with_time(moved.with("fade"), lately, 0.25);
+            let hud = ui.ctx().animate_bool_with_time(moved.with("fade"), lately, theme::secs(0.25));
             if lately {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
             }
@@ -1309,7 +1489,7 @@ impl App {
             // (What the tour lights for the library while it is put away.)
             crate::tour::mark(ui, "library-button", at);
             paint_ctl(ui, at, &hit, "", 16.0, p.dim);
-            let lit = ui.ctx().animate_bool_with_time(hit.id.with("lit"), hit.hovered(), 0.12);
+            let lit = ui.ctx().animate_bool_with_time(hit.id.with("lit"), hit.hovered(), theme::secs(0.12));
             icon_at(ui, at.center(), icons().library, 16.0 * (1.0 - 0.1 * pressed(ui, &hit)), if away { p.dim.lerp_to_gamma(p.text, lit) } else { p.text });
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), if away { "Show your library" } else { "Hide your library" }).clicked() {
                 if away {
@@ -1615,17 +1795,26 @@ impl App {
             if rail {
                 return;
             }
-            egui::ScrollArea::horizontal().id_salt("library-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+            // (The wheel turned up and down moves them sideways: it did nothing there.)
+            ui.style_mut().always_scroll_the_only_direction = true;
+            let strip = egui::ScrollArea::horizontal().id_salt("library-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let counts = [None, Some(self.playlists.len() + self.sc_cards.len() + 1), Some(self.albums.len()), Some(crate::kinship::rows(&self.artists).len())];
             for ((kind, label), n) in [(None, "All"), (Some(Kind::Playlist), "Playlists"), (Some(Kind::Album), "Albums"), (Some(Kind::Artist), "Artists")].into_iter().zip(counts) {
                 let on = self.lib_filter == kind;
-                let text = RichText::new(label).size(12.5).monospace().color(if on { p.accent } else { p.dim });
-                let tab = ui.add(Label::new(text).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Its words drawn once, in the colour of its state (pointed at, they were
+                // drawn again over themselves).
+                let words = ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.5), Color32::PLACEHOLDER);
+                let (rect, tab) = ui.allocate_exact_size(words.size(), Sense::click());
+                let tab = tab.on_hover_cursor(egui::CursorIcon::PointingHand);
+                tab.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, label));
+                let ink = if on { p.accent } else if tab.hovered() || tab.has_focus() { p.text } else { p.dim };
+                ui.painter().galley(rect.min, words, ink);
                 if on {
                     ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
-                } else if tab.hovered() {
-                    ui.painter().text(tab.rect.left_top(), Align2::LEFT_TOP, label, FontId::monospace(12.5), p.text);
+                }
+                if tab.has_focus() {
+                    ring_for_keys(ui, rect.expand2(vec2(4.0, 2.0)), 4.0, false);
                 }
                 let tab = match n {
                     Some(n) => tab.on_hover_text(tab_count(n, label)),
@@ -1636,6 +1825,15 @@ impl App {
                 }
             }
             });
+            // Where some are out of sight, a chevron at that end says so.
+            let (at, most) = (strip.state.clamped_offset().x, (strip.content_size.x - strip.inner_rect.width()).max(0.0));
+            for (shows, x, glyph) in [(at > 0.5, strip.inner_rect.left() + 5.0, "\u{f104}"), (at < most - 0.5, strip.inner_rect.right() - 5.0, "\u{f105}")] {
+                if shows {
+                    let spot = Rect::from_center_size(pos2(x, strip.inner_rect.center().y), vec2(12.0, strip.inner_rect.height()));
+                    ui.painter().rect_filled(spot, 3.0, p.bg.gamma_multiply(0.85));
+                    icon_at(ui, spot.center(), glyph, 11.0, p.dim);
+                }
+            }
         });
         ui.add_space(if rail { 0.0 } else { 8.0 });
         let mut open = None;
@@ -2013,8 +2211,10 @@ impl App {
         // `--scroll end` (kept to as the page grows).
         static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         let down = *SCROLL.get_or_init(|| crate::args::all().skip_while(|a| a != "--scroll").nth(1).and_then(|n| if n == "end" { Some(f32::INFINITY) } else { n.parse().ok() }));
-        let area = egui::ScrollArea::vertical().id_salt(("page", self.visit)).auto_shrink([false, false]);
-        down.filter(|y| y.is_finite()).map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
+        let area = self.page_scroll.area(egui::ScrollArea::vertical().id_salt(("page", self.visit)).auto_shrink([false, false]), self.visit);
+        let lead = self.page_scroll.lead(&ctx);
+        let page_area = down.filter(|y| y.is_finite()).map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
+            lead.apply(ui);
             // (Inside the header's row a layout has no right edge of its own.)
             let page_right = ui.max_rect().right();
             // A channel's banner across the top, as on its own page there: a strip
@@ -3173,6 +3373,7 @@ impl App {
                 ui.scroll_to_cursor(Some(Align::BOTTOM));
             }
         });
+        self.page_scroll.shown(ui, self.visit, &page_area);
 
         if let Some(nav) = warm {
             self.hover_card(&ctx, nav);
@@ -5124,7 +5325,7 @@ impl App {
                     ui.add_space(6.0);
                     // Exactly what goes with the message, every character of it.
                     egui::Frame::new().fill(p.base).stroke(Stroke::new(1.0, p.border)).corner_radius(8.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt("feedback-details").max_height(140.0).show(ui, |ui| {
+                        inner_list(ui, egui::ScrollArea::vertical().id_salt("feedback-details").max_height(140.0), |ui| {
                             let mut shown = d.diagnostics.as_str();
                             ui.add(egui::TextEdit::multiline(&mut shown).font(egui::FontId::monospace(11.5)).text_color(p.dim).desired_width(f32::INFINITY).frame(egui::Frame::NONE).margin(egui::Margin::ZERO));
                         });
@@ -6043,7 +6244,7 @@ impl App {
     /// button again closes it; while open it counts as over the app (see
     /// `overlay_is_open`), so Escape closes it and nothing more.
     fn queue_drawer_ui(&mut self, ctx: &egui::Context, band: Rect, open: bool) {
-        let shown = ctx.animate_bool_with_time(egui::Id::unique("queue-drawer-ease"), open, 0.18);
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("queue-drawer-ease"), open, theme::secs(0.18));
         if shown <= 0.0 {
             return;
         }
@@ -7909,7 +8110,7 @@ fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -
     let p = pal();
     let behind = ui.painter().add(egui::Shape::Noop);
     let resp = ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false));
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
     let down = pressed(ui, &resp);
     let room = resp.rect.expand2(vec2(4.0, 2.0));
     if lit > 0.0 || down > 0.0 {
@@ -9129,7 +9330,7 @@ fn wide_viz_lit(shown: f32, forward: f32, theater: f32) -> f32 {
 /// How far the visualiser across the app has come in onto Now Playing (see
 /// `App::viz_forward`), with Now Playing open (`now_playing`) or not.
 fn wide_viz_forward(ctx: &egui::Context, now_playing: bool) -> f32 {
-    ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app-forward"), now_playing, WIDE_EASE)
+    ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app-forward"), now_playing, theme::secs(WIDE_EASE))
 }
 
 /// One frame of the visualiser across the app's easings, `forward` of the way to Now
@@ -9137,8 +9338,8 @@ fn wide_viz_forward(ctx: &egui::Context, now_playing: bool) -> f32 {
 /// Theater's backdrop (`theater` there). Theater's backdrop eases only on Now Playing,
 /// as Video and Theater are switched or the song pauses there (see `theater_ease`).
 fn wide_viz_eases(ctx: &egui::Context, on: bool, theater: bool, forward: f32) -> (f32, f32) {
-    let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, WIDE_EASE);
-    let theater = ctx.animate_bool_with_time(egui::Id::unique("viz-theater-backdrop"), theater, theater_ease(forward));
+    let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, theme::secs(WIDE_EASE));
+    let theater = ctx.animate_bool_with_time(egui::Id::unique("viz-theater-backdrop"), theater, theme::secs(theater_ease(forward)));
     (shown, theater)
 }
 
@@ -12101,7 +12302,7 @@ fn popup_open_for(resp: &egui::Response) -> bool {
 /// a step further pressed, ringed with the keys on it.
 fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, color: Color32) {
     let p = pal();
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus() || popup_open_for(resp), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus() || popup_open_for(resp), theme::secs(0.12));
     let down = pressed(ui, resp);
     if lit > 0.0 || down > 0.0 {
         let fill = p.hover.lerp_to_gamma(Color32::from_rgb(p.text.r(), p.text.g(), p.text.b()), 0.08 * down);
@@ -13031,7 +13232,7 @@ fn outline_pill(ui: &mut Ui, icon: &str, words: &str, color: Color32, hint: &str
     let line = ui.painter().layout_no_wrap(format!("{icon}  {words}"), font, color);
     let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + 24.0, 28.0), Sense::click());
     let rect = snap(ui, rect);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
     let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, color.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
     let at = rect.center() - line.size() / 2.0;
@@ -13079,7 +13280,7 @@ fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: Option<cra
     let ring = 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + ring + 30.0, 28.0), Sense::click());
     let rect = snap(ui, rect);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
     let ink = standing.map_or(p.dim, standing_ink);
     let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, ink.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
@@ -13152,7 +13353,7 @@ fn list_box(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     let p = pal();
     Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(width - 24.0);
-        egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+        inner_list(ui, egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]), |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             add(ui);
         });
@@ -13377,7 +13578,7 @@ fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32
     let icon_only = words.chars().count() == 1;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(pill_width(ui, words), 28.0), sense);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), enabled && (resp.hovered() || resp.has_focus()), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), enabled && (resp.hovered() || resp.has_focus()), theme::secs(0.12));
     let down = if enabled { pressed(ui, &resp) } else { 0.0 };
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
     // Lit pointed at: a step off its words (never toward them: Light's was 4.11:1);
@@ -13414,7 +13615,7 @@ fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32
 /// How far in a control is pressed, from 0 to 1, eased both ways so a click reads
 /// as a press and release rather than a flicker.
 fn pressed(ui: &Ui, resp: &egui::Response) -> f32 {
-    ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08)
+    ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), theme::secs(0.08))
 }
 
 /// What a line of the party view's menu does.
@@ -13483,7 +13684,7 @@ fn party_foot_ui(ui: &mut Ui, item: &PartyItem) -> bool {
     ui.painter().hline(foot.x_range(), foot.top() + 8.5, Stroke::new(1.0, p.border));
     let button = Rect::from_min_max(pos2(foot.left(), foot.bottom() - 30.0), foot.max);
     let resp = ui.interact(button, ui.scope_id().with("party-foot"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || resp.has_focus(), theme::secs(0.12));
     let (fill, ink, icon_ink) = if item.does == PartyDoes::End {
         let danger = theme::danger();
         (danger.gamma_multiply(0.08 + 0.1 * lit), danger, danger)
@@ -13605,7 +13806,7 @@ fn react_button(ui: &mut Ui) -> egui::Response {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
     let down = pressed(ui, &resp);
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
     let (fill, edge, ink) = if open { (p.accent, p.accent, p.on_accent()) } else { (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text) };
@@ -13870,7 +14071,7 @@ enum PlayGlyph {
 fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
     let p = pal();
     let down = pressed(ui, resp);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), theme::secs(0.12));
     let rect = snap(ui, rect).shrink(1.5 * down);
     let fill = p.accent.lerp_to_gamma(Color32::WHITE, 0.14 * lit * (1.0 - down)).gamma_multiply(1.0 - 0.18 * down);
     ui.painter().rect_filled(rect, 7.0, fill);
@@ -13882,7 +14083,7 @@ fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
         return egui::Spinner::new().color(p.on_accent()).paint_at(ui, Rect::from_center_size(c, vec2(s * 2.6, s * 2.6)));
     }
     // Play and pause turn into each other: one shrinks and fades as the other grows in.
-    let t = ui.ctx().animate_bool_with_time(resp.id.with("glyph"), glyph == PlayGlyph::Pause, 0.14);
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("glyph"), glyph == PlayGlyph::Pause, theme::secs(0.14));
     if t < 1.0 {
         // Shifted right so the triangle's visual weight is centred.
         let k = s * (1.0 - 0.35 * t);
@@ -14473,7 +14674,7 @@ fn round_more(ui: &mut Ui, id: &str, hint: &str) -> egui::Response {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     let rect = snap(ui, rect);
     let open = popup_open_for(&resp);
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, theme::secs(0.12));
     ui.painter().circle(rect.center(), rect.width() / 2.0 - 1.0, p.hover.gamma_multiply(lit), Stroke::new(1.0, p.border.lerp_to_gamma(p.text, 0.25 * lit)));
     icon_at(ui, rect.center(), crate::songs::MORE, 14.0, p.dim.lerp_to_gamma(p.text, lit));
     hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint)
@@ -14914,7 +15115,7 @@ fn seam_pill(ui: &mut Ui, strip: Rect, mix: &MixRows, row: usize, to: &Track, fr
     let size = vec2(galley.size().x + 14.0, (strip.height() - 6.0).clamp(12.0, 18.0));
     let pill = snap(ui, Rect::from_min_size(pos2(strip.left(), strip.center().y - size.y / 2.0), size));
     let resp = ui.interact(pill, ui.scope_id().with(("seam", row)), Sense::click());
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, theme::secs(0.12));
     let (fill, edge_ink) = if edge.is_some() || trying {
         (p.accent.gamma_multiply(0.12 + 0.14 * lit), p.accent.gamma_multiply(0.35 + 0.3 * lit))
     } else {
@@ -16205,8 +16406,8 @@ mod wide_viz_runs {
     // de5efce's: Theater's backdrop eased whatever else moved; the strip only with
     // the visualiser across the app; Now Playing's own strip faded against it.
     fn eases_then(ctx: &egui::Context, on: bool, theater: bool, _forward: f32) -> (f32, f32) {
-        let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, WIDE_EASE);
-        (shown, ctx.animate_bool_with_time(egui::Id::unique("viz-theater-backdrop"), theater, WIDE_EASE))
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, theme::secs(WIDE_EASE));
+        (shown, ctx.animate_bool_with_time(egui::Id::unique("viz-theater-backdrop"), theater, theme::secs(WIDE_EASE)))
     }
     fn strip_then(wide: bool, at: Option<Rect>, was: Option<Rect>, np_theater: bool, theater: f32, _live: bool) -> Option<Rect> {
         at.or(was.filter(|_| np_theater || theater > 0.0)).filter(|_| wide)
@@ -17879,6 +18080,166 @@ mod playlist_header_tests {
         // What plays, keeps or shares the songs is there only with some.
         for needs_songs in ["if has_songs && self.page.playlist_id.is_none() {", "if has_songs && play_button(ui, \"Play\")", "if has_songs && icon_button(ui, icons().shuffle", "if has_songs && !search_all && self.download_button(ui)", "mix_now.as_ref().filter(|_| has_songs)", "if has_songs && !self.loading && shares_as_list("] {
             assert!(code.contains(needs_songs), "{needs_songs}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    /// A list 5000 tall in a window 600 tall, pointed at: one frame a sixtieth of a
+    /// second after the last, with what the wheel did since (each event as it came, at
+    /// its own time, through `wheel_feel` as the app's input passes through it). How far
+    /// down it is, and how soon egui asked to be drawn again.
+    struct Wheel {
+        ctx: egui::Context,
+        time: f64,
+        spin: Option<(f64, f32)>,
+    }
+
+    impl Wheel {
+        fn new() -> Self {
+            let mut w = Wheel { ctx: egui::Context::default(), time: 1.0, spin: None };
+            w.frame(vec![(0.0, egui::Event::PointerMoved(pos2(400.0, 300.0)))], false);
+            w.frame(vec![], false);
+            w
+        }
+
+        fn frame(&mut self, events: Vec<(f64, egui::Event)>, reduced: bool) -> (f32, Duration) {
+            let mut all = Vec::new();
+            for (at, event) in events {
+                let mut one = vec![event];
+                wheel_feel(&mut one, &mut self.spin, self.time + at, reduced);
+                all.extend(one);
+            }
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.time), predicted_dt: 1.0 / 60.0, events: all, ..Default::default() };
+            let mut down = 0.0;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let shown = egui::ScrollArea::vertical().id_salt("wheel test").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.allocate_space(vec2(ui.available_width(), 5000.0));
+                });
+                down = shown.state.clamped_offset().y;
+            });
+            out.textures_delta.clear();
+            (down, out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay))
+        }
+    }
+
+    fn wheel(unit: egui::MouseWheelUnit, dy: f32) -> egui::Event {
+        egui::Event::MouseWheel { unit, delta: vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Default::default() }
+    }
+
+    /// One notch of a mouse wheel eases the list 52 points down (a notch's 40, a little
+    /// further as noobify has it) and is done: no frame asked for once it is there,
+    /// however long the window is left. Fingers on a precision touchpad are taken as
+    /// they come, one for one: 50 moves of 4 points at 120 a second went 3.98 times as
+    /// far (each counted as a wheel spun fast, up to 4.3 times), so the list ran away
+    /// from them. And with motion reduced, a notch lands at once.
+    #[test]
+    fn a_wheel_notch_settles_without_stray_repaints() {
+        let mut w = Wheel::new();
+        let (mut was, mut settled) = (0.0f32, None);
+        let mut downs = Vec::new();
+        for n in 0..80 {
+            let events = if n == 0 { vec![(0.0, wheel(egui::MouseWheelUnit::Line, -1.0))] } else { vec![] };
+            let (down, again) = w.frame(events, false);
+            assert!(down >= was - 0.001, "frame {n}: went back up, {was} -> {down}");
+            was = down;
+            downs.push(down);
+            if again == Duration::MAX && settled.is_none() {
+                settled = Some(n);
+            }
+            if let Some(at) = settled {
+                assert_eq!(again, Duration::MAX, "frame {n}: asked to be drawn again {again:?} after settling at frame {at}");
+            }
+        }
+        let settled = settled.expect("never settled");
+        assert!(settled <= 20, "settled only at frame {settled}");
+        assert!((was - 40.0 * 1.3).abs() <= 0.5, "a notch went {was}");
+
+        // A precision touchpad: 50 moves of 4 points at 120 a second.
+        let mut w = Wheel::new();
+        let mut down = 0.0;
+        for frame in 0..25 {
+            let events = (0..2).map(|k| (k as f64 / 120.0, wheel(egui::MouseWheelUnit::Point, -4.0))).collect();
+            down = w.frame(events, false).0;
+            let _ = frame;
+        }
+        for _ in 0..30 {
+            down = w.frame(vec![], false).0;
+        }
+        assert!((down - 200.0).abs() <= 1.0, "200 points of touchpad went {down} ({:.2} times)", down / 200.0);
+        // The same as fractions of a notch (as Windows reports a precision touchpad):
+        // one for one too.
+        let mut w = Wheel::new();
+        for _ in 0..25 {
+            let events = (0..2).map(|k| (k as f64 / 120.0, wheel(egui::MouseWheelUnit::Line, -0.1))).collect();
+            down = w.frame(events, false).0;
+        }
+        for _ in 0..30 {
+            down = w.frame(vec![], false).0;
+        }
+        assert!((down - 200.0).abs() <= 1.0, "5 notches in tenths went {down} ({:.2} times)", down / 200.0);
+
+        // Motion reduced: the notch is there in the frame it came in.
+        let mut w = Wheel::new();
+        let (first, _) = w.frame(vec![(0.0, wheel(egui::MouseWheelUnit::Line, -1.0))], true);
+        let mut last = first;
+        for _ in 0..30 {
+            last = w.frame(vec![], true).0;
+        }
+        assert!(first > 0.0 && (last - first).abs() <= 0.01, "with motion reduced a notch went {first}, then on to {last}");
+    }
+
+    /// PgDn, PgUp, Home and End move the page (a screen less a little, or all the way),
+    /// and a text box with the focus keeps them: there they are the box's own.
+    #[test]
+    fn page_keys_move_the_page_but_not_from_a_text_box() {
+        let ctx = egui::Context::default();
+        let mut page = PageScroll::default();
+        let mut words = String::from("typed");
+        let mut time = 1.0;
+        let mut frame = |key: Option<Key>, focus_box: bool, page: &mut PageScroll| -> f32 {
+            time += 0.05;
+            let events = key.map_or_else(Vec::new, |key| vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), events, ..Default::default() };
+            let mut down = 0.0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let lead = page.lead(ui.ctx());
+                let shown = page.area(egui::ScrollArea::vertical().id_salt("page keys test").auto_shrink([false, false]), 0).show(ui, |ui| {
+                    lead.apply(ui);
+                    let field = ui.text_edit_singleline(&mut words);
+                    if focus_box {
+                        field.request_focus();
+                    } else {
+                        field.surrender_focus();
+                    }
+                    ui.allocate_space(vec2(ui.available_width(), 5000.0));
+                });
+                page.shown(ui, 0, &shown);
+                down = shown.state.clamped_offset().y;
+            });
+            out.textures_delta.clear();
+            down
+        };
+        let settle = |frame: &mut dyn FnMut(Option<Key>, bool, &mut PageScroll) -> f32, focus: bool, page: &mut PageScroll| (0..30).fold(0.0, |_, _| frame(None, focus, page));
+        let top = settle(&mut frame, false, &mut page);
+        assert_eq!(top, 0.0);
+        frame(Some(Key::PageDown), false, &mut page);
+        let one = settle(&mut frame, false, &mut page);
+        assert!((one - 600.0 * 0.9).abs() <= 2.0, "PgDn went {one}");
+        frame(Some(Key::End), false, &mut page);
+        let end = settle(&mut frame, false, &mut page);
+        assert!(end >= 5000.0 - 600.0 - 1.0, "End went to {end}");
+        frame(Some(Key::Home), false, &mut page);
+        assert_eq!(settle(&mut frame, false, &mut page), 0.0, "Home");
+        // A text box has the keys: they stay its own.
+        settle(&mut frame, true, &mut page);
+        for key in [Key::PageDown, Key::End] {
+            frame(Some(key), true, &mut page);
+            assert_eq!(settle(&mut frame, true, &mut page), 0.0, "{key:?} moved the page from a text box");
         }
     }
 }

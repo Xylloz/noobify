@@ -363,7 +363,7 @@ pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), on, ""));
-    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, theme::secs(0.12));
     let (hover, down) = (resp.hovered(), resp.is_pointer_button_down_on());
     let (off, lit) = (theme::control_look(false, hover, down), theme::control_look(true, hover, down));
     // Off, its edge stands 3:1 off what it lies on, as a chip's does.
@@ -412,8 +412,8 @@ pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize
     let hovered = resp.hover_pos().and_then(|at| cells.iter().position(|c| c.contains(at)));
     if let Some(lit) = cells.get(now) {
         // (Slid from where it was, measured from the track, so scrolling never moves it.)
-        let left = ui.ctx().animate_value_with_time(resp.id.with("left"), lit.left() - track.left(), 0.12);
-        let right = ui.ctx().animate_value_with_time(resp.id.with("right"), lit.right() - track.left(), 0.12);
+        let left = ui.ctx().animate_value_with_time(resp.id.with("left"), lit.left() - track.left(), theme::secs(0.12));
+        let right = ui.ctx().animate_value_with_time(resp.id.with("right"), lit.right() - track.left(), theme::secs(0.12));
         let shown = egui::Rect::from_x_y_ranges(track.left() + left..=track.left() + right, lit.y_range());
         painter.rect_filled(shown, shown.height() / 2.0, p.accent);
     }
@@ -439,7 +439,7 @@ fn fold(ui: &mut Ui, name: &str, holds: &str, open: bool) -> bool {
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.hover.gamma_multiply(0.5));
     }
-    let turn = ui.ctx().animate_bool_with_time(resp.id, open, 0.12) * std::f32::consts::FRAC_PI_2;
+    let turn = ui.ctx().animate_bool_with_time(resp.id, open, theme::secs(0.12)) * std::f32::consts::FRAC_PI_2;
     let mid = pos2(rect.left() + 14.0, rect.center().y);
     let (sin, cos) = turn.sin_cos();
     let points = [(-3.0f32, -5.0f32), (4.0, 0.0), (-3.0, 5.0)].map(|(x, y)| pos2(mid.x + x * cos - y * sin, mid.y + x * sin + y * cos)).to_vec();
@@ -672,6 +672,19 @@ fn font_names(windows: bool) -> [&'static str; 4] {
     [if windows { "Segoe UI" } else { "System" }, "JetBrains", "Cascadia", "Bahnschrift"]
 }
 
+/// Reduce motion: no fades, slides or eased scrolling. As the system has it (Windows'
+/// "Animation effects") until it is set here.
+fn motion_row(ui: &mut Ui) {
+    let e = entry(Row::Motion);
+    let still = theme::still();
+    let mut flip = false;
+    row(ui, e.title, e.about, |ui| flip = switch(ui, still));
+    if flip {
+        theme::set_still(ui.ctx(), !still);
+        config::update(|c| c.reduce_motion = Some(!still));
+    }
+}
+
 /// A smaller heading inside a chapter, over a card: a group of rows that belong together.
 fn sub(ui: &mut Ui, title: &str) {
     ui.add_space(8.0);
@@ -721,10 +734,11 @@ fn columns(rest: egui::Rect, rail_w: f32) -> Columns {
 
 /// The page under its name, from `y` down `rest`, scrolling in `area`: what `add`
 /// draws in its column (given where the page starts).
-fn page_scroll<R>(ui: &mut Ui, rest: egui::Rect, at: &Columns, y: f32, area: egui::ScrollArea, add: impl FnOnce(&mut Ui, f32) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+fn page_scroll<R>(ui: &mut Ui, rest: egui::Rect, at: &Columns, y: f32, area: egui::ScrollArea, lead: crate::views::Lead, add: impl FnOnce(&mut Ui, f32) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
     let body = egui::Rect::from_min_max(pos2(at.left + at.rail, y), rest.max);
     let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings page").max_rect(body));
     area.show(&mut page, |ui| {
+        lead.apply(ui);
         let top = ui.cursor().top();
         ui.vertical(|ui| {
             ui.set_width(at.column);
@@ -822,6 +836,7 @@ pub(crate) enum Row {
     VizBar,
     VizColors,
     LowPower,
+    Motion,
     Folders,
     Import,
     Hidden,
@@ -881,7 +896,7 @@ const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static 
 
 /// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
 /// they show; the British spellings are among the hidden words, so both are found.
-static ROWS: [Entry; 57] = [
+static ROWS: [Entry; 58] = [
     e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
     e(Row::Crossfade, Tab::Playback, "Crossfade", "Blends each song into the next, Repeat One too. Albums in order stay gapless.", "crossfade cross fade blend transition overlap repeat mix smooth"),
     e(Row::CrossfadeStyle, Tab::Playback, "Crossfade style", "How songs blend under Crossfade. A playlist with Mix on keeps its own.", "crossfade cross fade transition mode mix dj style blend bass swap overlap rise auto automix auto mix beat bpm tempo"),
@@ -904,6 +919,7 @@ static ROWS: [Entry; 57] = [
     e(Row::VizBar, Tab::Appearance, "Player bar visualizer", "The spectrum behind the player bar.", "visualiser wave bars"),
     e(Row::VizColors, Tab::Appearance, "Visualizer colors", "Each song's own colors, one set you pick, or the theme's.", "visualiser colours vibe palette"),
     e(Row::LowPower, Tab::Appearance, "Low-power mode", "Turns off videos and visualizers, and rests while you're elsewhere.", "performance battery ram memory cpu lightest slow older pc"),
+    e(Row::Motion, Tab::Appearance, "Reduce motion", "No fades, slides or eased scrolling.", "animation animations motion reduced accessibility smooth scrolling fade slide still vestibular"),
     e(Row::Folders, Tab::Library, "Local music folders", "Each folder becomes a playlist and stays in step. Drop folders on the window too.", "files mp3 flac directory pc disk drive add"),
     e(Row::Import, Tab::Library, "Import", "Apple Music (Library.xml / privacy ZIP), CSV, M3U or Spotify ZIP. Or drop it anywhere.", "export itunes m3u8 json playlists listening history data takeout drag"),
     e(Row::Hidden, Tab::Library, "Hidden playlists", "Hidden here only; nothing changes on Spotify.", "hide unhide show again"),
@@ -1781,12 +1797,16 @@ impl App {
         }
 
         // Every chapter on one page that scrolls; what a search finds scrolls on its own.
-        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit, filter.searching)).auto_shrink([false, false]);
+        let mut area = self.page_scroll.area(egui::ScrollArea::vertical().id_salt(("settings", self.visit, filter.searching)).auto_shrink([false, false]), self.visit);
         // `--settings 400` shows the page scrolled that far down, for looking at it.
         if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);
         }
-        let shown = page_scroll(ui, rest, &across, y, area, |ui, top| self.settings_body(ui, &ctx, &cfg, filter, top));
+        let lead = self.page_scroll.lead(&ctx);
+        let shown = page_scroll(ui, rest, &across, y, area, lead, |ui, top| self.settings_body(ui, &ctx, &cfg, filter, top));
+        if !filter.searching {
+            self.page_scroll.shown(ui, self.visit, &shown);
+        }
         // The rail lights the chapter being read, or the one jumped to while the page
         // goes there.
         if !filter.searching {
@@ -2028,7 +2048,7 @@ impl App {
                 let mut forgive_one: Option<(crate::taste::CooledKind, String)> = None;
                 let mut forgive_all = false;
                 egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("skips_cooled").max_height(200.0).show(ui, |ui| {
+                    crate::views::inner_list(ui, egui::ScrollArea::vertical().id_salt("skips_cooled").max_height(200.0), |ui| {
                         for item in &cooled {
                             ui.horizontal(|ui| {
                                 ui.vertical(|ui| {
@@ -2068,8 +2088,15 @@ impl App {
             sub(ui, "Visualizers");
             card(ui, |ui| self.visualizer_rows(ui, cfg, f));
         }
-        if f.shows(Row::LowPower) {
-            card(ui, |ui| self.low_power_row(ui));
+        if f.any(&[Row::LowPower, Row::Motion]) {
+            card(ui, |ui| {
+                if f.shows(Row::LowPower) {
+                    self.low_power_row(ui);
+                }
+                if f.shows(Row::Motion) {
+                    motion_row(ui);
+                }
+            });
         }
     }
 
@@ -3523,7 +3550,7 @@ fn taken_back(ui: &mut Ui, id: &str, items: &[(String, String)], word: &str) -> 
     let p = theme::pal();
     let mut back = None;
     egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-        egui::ScrollArea::vertical().id_salt(id).max_height(200.0).show(ui, |ui| {
+        crate::views::inner_list(ui, egui::ScrollArea::vertical().id_salt(id).max_height(200.0), |ui| {
             for (key, name) in items {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name.chars().take(60).collect::<String>()).size(12.5).color(p.text));
@@ -4416,7 +4443,7 @@ mod tests {
         let (mut code, mut toast) = (String::new(), None);
         let across = columns(rest, rail_wide(ui));
         let area = egui::ScrollArea::vertical().id_salt("look test").auto_shrink([false, false]);
-        page_scroll(ui, rest, &across, rest.top() + 56.0, area, |ui, _| {
+        page_scroll(ui, rest, &across, rest.top() + 56.0, area, Default::default(), |ui, _| {
             drawn = card(ui, |ui| {
                 inside = ui.max_rect().x_range();
                 theme_row(ui, entry(Row::Theme).about, now);
