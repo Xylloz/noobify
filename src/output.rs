@@ -1350,7 +1350,7 @@ fn device_name(d: &cpal::Device) -> Option<String> {
 /// The names of the PC's sound output devices, each once, in Windows' order. None
 /// (an empty list), never a panic, where they can't be listed.
 pub fn output_devices() -> Vec<String> {
-    let listed = std::panic::catch_unwind(|| cpal::default_host().output_devices().map(|all| all.filter_map(|d| device_name(&d)).collect::<Vec<_>>()).unwrap_or_default());
+    let listed = asked_of_devices(|| host().output_devices().map(|all| all.filter_map(|d| device_name(&d)).collect::<Vec<_>>()).unwrap_or_default());
     let mut names = listed.unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
     names.retain(|n| !n.trim().is_empty() && seen.insert(n.clone()));
@@ -1370,19 +1370,73 @@ fn pick_device<'a>(chosen: &str, listed: impl IntoIterator<Item = (&'a str, usiz
 /// The device to play through now: the one picked, while it's plugged in, else the
 /// one Windows plays through.
 fn output_device() -> Option<cpal::Device> {
-    let host = cpal::default_host();
     let chosen = chosen_device();
-    if !chosen.is_empty() {
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let all: Vec<cpal::Device> = host.output_devices().map(|d| d.collect()).unwrap_or_default();
-            let names: Vec<Option<String>> = all.iter().map(device_name).collect();
-            pick_device(&chosen, names.iter().enumerate().filter_map(|(i, n)| n.as_deref().map(|n| (n, i)))).and_then(|i| all.into_iter().nth(i))
-        }));
-        if let Ok(Some(device)) = found {
-            return Some(device);
+    asked_of_devices(move || {
+        let host = host();
+        if !chosen.is_empty() {
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let all: Vec<cpal::Device> = host.output_devices().map(|d| d.collect()).unwrap_or_default();
+                let names: Vec<Option<String>> = all.iter().map(device_name).collect();
+                pick_device(&chosen, names.iter().enumerate().filter_map(|(i, n)| n.as_deref().map(|n| (n, i)))).and_then(|i| all.into_iter().nth(i))
+            }));
+            if let Ok(Some(device)) = found {
+                return Some(device);
+            }
         }
+        host.default_output_device()
+    })
+    .ok()
+    .flatten()
+}
+
+/// The system's own default output device, never the one picked.
+fn system_default_device() -> Option<cpal::Device> {
+    asked_of_devices(|| host().default_output_device()).ok().flatten()
+}
+
+/// The name of the thread every question for the system's sound devices is asked on.
+const DEVICES_THREAD: &str = "sound-devices";
+
+/// cpal's sound system, asked only on the thread kept for it (`asked_of_devices`).
+fn host() -> cpal::Host {
+    #[cfg(test)]
+    tests::HOST_ASKED_ON.locked().push(std::thread::current().name().map(str::to_owned));
+    cpal::default_host()
+}
+
+/// `ask` (which devices there are, which is the default), asked on one thread kept for
+/// the whole run, whoever asks; its panic is the asker's. Windows: cpal makes the
+/// object it asks Windows through once, for good, in the COM of whichever thread asks
+/// first, and closes each thread's COM as the thread ends. Made on a thread that comes
+/// and goes (a stream's, a test's), it can outlive every COM in the process, and the
+/// next question then calls into code Windows may have unloaded. This thread's COM is
+/// never closed.
+fn asked_of_devices<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> std::thread::Result<T> {
+    type Ask = Box<dyn FnOnce() + Send>;
+    static ASKS: Mutex<Option<std::sync::mpsc::Sender<Ask>>> = Mutex::new(None);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let job: Ask = Box::new(move || {
+        let _ = tx.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask)));
+    });
+    let sent = {
+        let mut asks = ASKS.locked();
+        if asks.is_none() {
+            let (send, asked) = std::sync::mpsc::channel::<Ask>();
+            let kept = std::thread::Builder::new().name(DEVICES_THREAD.into()).spawn(move || {
+                for ask in asked {
+                    ask();
+                }
+            });
+            if kept.is_ok() {
+                *asks = Some(send);
+            }
+        }
+        asks.as_ref().is_some_and(|asks| asks.send(job).is_ok())
+    };
+    if !sent {
+        return Err(Box::new("the sound devices could not be asked"));
     }
-    host.default_output_device()
+    rx.recv().unwrap_or_else(|_| Err(Box::new("the sound devices could not be asked")))
 }
 
 /// Opens with `open` on the device to play through (`output_device`); the one picked
@@ -1394,7 +1448,7 @@ fn open_on<T>(open: impl Fn(cpal::Device) -> Result<T, String>) -> Result<T, Str
         Err(e) if !chosen_device().is_empty() => {
             crate::trace(&format!("the sound device picked couldn't be opened ({e}): Windows' default instead"));
             choose_device("");
-            open(cpal::default_host().default_output_device().ok_or("No audio output device")?)
+            open(system_default_device().ok_or("No audio output device")?)
         }
         done => done,
     }
@@ -1410,7 +1464,7 @@ fn default_speakers() -> Option<Speakers> {
     #[cfg(not(windows))]
     return {
         let picked = chosen_device();
-        let default = if picked.is_empty() { cpal::default_host().default_output_device().as_ref().and_then(device_name) } else { None };
+        let default = if picked.is_empty() { asked_of_devices(|| host().default_output_device().as_ref().and_then(device_name)).ok().flatten() } else { None };
         Some(Speakers::Asked(Asked { picked, default }))
     };
 }
@@ -1922,6 +1976,42 @@ fn show(from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The thread each question for cpal's sound system was asked on, by name.
+    pub(super) static HOST_ASKED_ON: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+
+    /// The sound devices are asked about on the one thread kept for it, never on the
+    /// thread that wants to know, which may end at once (a test's, a stream's): asked
+    /// from threads that come and go, each after the last has ended, as tests ask.
+    #[test]
+    fn the_sound_devices_are_asked_on_one_kept_thread() {
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let _ = output_devices();
+                let _ = output_device();
+                let _ = system_default_device();
+                let _ = default_speakers();
+            })
+            .join()
+            .unwrap();
+        }
+        let asked = HOST_ASKED_ON.locked().clone();
+        assert!(asked.len() >= 3 * 3, "{asked:?}");
+        assert!(asked.iter().all(|on| on.as_deref() == Some(DEVICES_THREAD)), "{asked:?}");
+        // Its panic is the asker's, and the thread goes on.
+        assert!(asked_of_devices(|| -> u32 { panic!("on purpose") }).is_err());
+        assert_eq!(asked_of_devices(|| std::thread::current().name().map(str::to_owned)).unwrap().as_deref(), Some(DEVICES_THREAD));
+    }
+
+    /// Nothing asks cpal's sound system but through `host`, on the kept thread.
+    #[test]
+    fn cpal_is_asked_through_host_alone() {
+        let source = include_str!("output.rs").replace("\r\n", "\n");
+        let asked = ["cpal::", "default_host()"].concat();
+        assert_eq!(source.matches(asked.as_str()).count(), 1, "cpal's host is asked for outside `host`");
+        let host = source.split("fn host() -> cpal::Host {").nth(1).and_then(|rest| rest.split("\n}\n").next()).unwrap();
+        assert!(host.contains(asked.as_str()));
+    }
 
     /// The device picked is played through only while it's there: none picked, or one
     /// unplugged (or renamed), is Windows' default, whatever is listed, never a panic.
