@@ -2612,6 +2612,9 @@ pub enum Event {
     Paused(u32),
     Ended,
     Failed(String),
+    /// Whose doing the failure about to be said (`Failed`) was, for the player to go
+    /// on by (see `resilience`): said just before it, by a song being played only.
+    Fault(crate::resilience::Failure),
     /// What came of the song before this PC went offline has played; the rest waits
     /// for the internet. The music moves on (no song's failure, nor its end).
     Cut,
@@ -2932,6 +2935,9 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
                         if sounds.contains(&id) {
                             return Err(NotAsked::Passed);
                         }
+                        if crate::resilience::down(crate::resilience::Provider::SoundCloud) {
+                            return Err(NotAsked::Passed);
+                        }
                         of = &crate::limits::SOUNDCLOUD;
                         pass = of.gate().map_err(|_| NotAsked::Passed)?;
                         sounds.push(id.clone());
@@ -3004,6 +3010,10 @@ pub struct Cache {
     /// The uploads asked for this song so far, each by its id: not asked again by
     /// `stand_in`.
     asked: Mutex<Vec<String>>,
+    /// Whose doing it was that nothing came, as `why` says it in words (see
+    /// `resilience::Failure`): judged where what the service said is read (`fill_by`),
+    /// once, and of the song's own upload before any standing in for it.
+    fault: Mutex<Option<crate::resilience::Failure>>,
     /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
     /// try is begun that couldn't end before then, so a song that can't be had says why
     /// rather than being cut off by the player's timeout.
@@ -3034,6 +3044,47 @@ fn service_of(source: &Source) -> &'static crate::limits::Limiter {
         Source::Video(_, Some(_)) | Source::Match(..) if chosen(&key_of(source)).is_some_and(|id| is_sound(&id)) => &crate::limits::SOUNDCLOUD,
         _ => &crate::limits::YOUTUBE,
     }
+}
+
+/// The service as the breakers know it (see `resilience`).
+fn provider(of: &'static crate::limits::Limiter) -> crate::resilience::Provider {
+    if std::ptr::eq(of, &crate::limits::SOUNDCLOUD) { crate::resilience::Provider::SoundCloud } else { crate::resilience::Provider::YouTube }
+}
+
+/// The service a song's audio would be asked of; none for a file of this PC's.
+pub(crate) fn provider_of(source: &Source) -> Option<crate::resilience::Provider> {
+    (!matches!(source, Source::File(_))).then(|| provider(service_of(source)))
+}
+
+/// The service the song `source` would be asked of now: none for a file of this PC's
+/// or a song whose audio (its own, or a stand-in's) is here already.
+pub(crate) fn asked_of(source: &Source) -> Option<crate::resilience::Provider> {
+    provider_of(source).filter(|_| !here_now(&key_of(source)))
+}
+
+/// Whose doing a failure was, from what yt-dlp said (`error`) when asked of
+/// SoundCloud (`sound`) or YouTube. The one judge of it: gone is `gone_for_good` (for
+/// SoundCloud's, `sound_locked`), a limit is `refusal_of`, offline is what `net` says
+/// now (never guessed from the words alone: a service that can't be reached while
+/// this PC is online is the service's), and the rest is the service's for now.
+pub(crate) fn fault_of(error: &str, sound: bool) -> crate::resilience::Fault {
+    use crate::resilience::Fault;
+    if !crate::net::up() {
+        Fault::Offline
+    } else if refusal_of(error).is_some() {
+        Fault::Refused
+    } else if offline_error(error) {
+        Fault::Passing
+    } else if if sound { sound_locked(error) } else { gone_for_good(error) } {
+        Fault::Gone
+    } else {
+        Fault::Passing
+    }
+}
+
+/// Notes whose doing it was that nothing came for `cache`, unless said already.
+fn note_fault(cache: &Cache, of: &'static crate::limits::Limiter, fault: crate::resilience::Fault) {
+    cache.fault.lock().unwrap().get_or_insert(crate::resilience::Failure::of(provider(of), fault));
 }
 
 /// yt-dlp, to ask YouTube or SoundCloud (whichever `pass` is for) one thing. The only
@@ -5011,7 +5062,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     // anywhere else instead) until it is back, and the player says so.
     // (Nor while it is being moved: the bank switches under it.)
     if let Some(why) = crate::bank_place::paused_why() {
-        return Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });
+        return Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), fault: Mutex::new(Some(crate::resilience::Failure::OWN)), ..Default::default() });
     }
     let _ = std::fs::create_dir_all(bank());
     let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });
@@ -5028,18 +5079,25 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         // The quick way first, then the thorough one for the few videos that need it.
         // (Nothing is asked of YouTube while it refuses this computer, not even for the
         // listener's own song: straight to another upload, from SoundCloud.)
-        if empty() && !held_off(&source) && time_for_a_try(&job) {
+        // (Nor, for the bank alone, of a service that isn't answering: see `resilience`.
+        // The song being played was let through by the player, or is its trial.)
+        let unanswering = !job.playing.load(Ordering::Relaxed) && provider_of(&source).is_some_and(crate::resilience::down);
+        if unanswering {
+            *job.why.lock().unwrap() = crate::resilience::held_words(provider(service));
+            note_fault(&job, service, crate::resilience::Fault::Held);
+        }
+        if empty() && !unanswering && !held_off(&source) && time_for_a_try(&job) {
             fill_by(&job, &source, true, &mut sounds);
         }
         // (SoundCloud's has one way only: the thorough way is YouTube's JavaScript step,
         // so asking again was the same request twice more, over a minute's wait in all.
         // The same goes for SoundCloud's upload fitting a matched song: `sounds`.)
         let one_way = std::ptr::eq(service, &crate::limits::SOUNDCLOUD);
-        if empty() && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
+        if empty() && !unanswering && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
             fill_by(&job, &source, false, &mut sounds);
         }
-        if empty() && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
+        if empty() && !unanswering && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             // YouTube now and then refuses a download outright; another go usually works.
             // (Straight away for the song being played: it is waited for.)
             if !job.playing.load(Ordering::Relaxed) {
@@ -5057,7 +5115,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         // While refused the stand-in is SoundCloud's, kept only until YouTube answers
         // (decided now: the refusal may well have lapsed by the time it's here).
         let for_now = refused();
-        let stood_in = empty() && stand_in(&job, &source);
+        let stood_in = empty() && !unanswering && stand_in(&job, &source);
         if stood_in && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
             temps(|t| t.insert(key.clone(), false));
@@ -5070,6 +5128,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         // with no song's name to look for elsewhere): said as what it is.
         if empty() && held_off(&source) && job.why.lock().unwrap().is_empty() {
             *job.why.lock().unwrap() = if one_way { crate::limits::words(service.name, service.minutes()) } else { limited_words() };
+            note_fault(&job, service, crate::resilience::Fault::Refused);
         }
         // SoundCloud's own track that sent nothing, and said nothing of why.
         if empty() && one_way && job.why.lock().unwrap().is_empty() {
@@ -5323,6 +5382,10 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
         if job.cancel.load(Ordering::Relaxed) {
             return false;
         }
+        // (Nothing is asked of a service whose breaker is open, to stand in either.)
+        if provider_of(&Source::Video(other.clone(), None)).is_some_and(crate::resilience::down) {
+            continue;
+        }
         crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}{}", tried.first().map_or("YouTube", String::as_str), if guess { " (the closest take SoundCloud has)" } else { "" }));
         let other_source = Source::Video(other.clone(), None);
         fill(job, &other_source, true);
@@ -5376,7 +5439,7 @@ fn wanted_song(source: &Source, query: &str, secs: u32) -> Track {
 /// for the window to say once.
 static NOTICES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-fn notice(words: &'static str) {
+pub(crate) fn notice(words: &'static str) {
     let mut all = NOTICES.lock().unwrap();
     if !all.contains(&words) {
         all.push(words);
@@ -5860,9 +5923,11 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
         let said = said.and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok()).unwrap_or_default();
         if cut.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) == 0 && cache.why.lock().unwrap().is_empty() {
             *cache.why.lock().unwrap() = format!("{service} didn't send this song in time");
+            note_fault(cache, of, if cache.offline.load(Ordering::Relaxed) { crate::resilience::Fault::Offline } else { crate::resilience::Fault::Passing });
         }
         if cache.bytes.load(Ordering::Relaxed) == 0 {
             if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
+                note_fault(cache, of, fault_of(error, sound));
                 crate::trace(&format!("audio: {error}"));
                 let _ = crate::config::save(config::dir().join("last-failure.txt"), error);
                 if let (Source::Video(id, _) | Source::Match(id, ..), true) = (source, !sound && error.contains("[youtube]")) {
@@ -5891,7 +5956,9 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                     cache.offline.store(true, Ordering::Relaxed);
                     crate::net::failed(service, crate::net::Failure::Unreachable);
                 }
-                *cache.why.lock().unwrap() = reason_for(error, sound);
+                // (Said offline only when `net` says so: a service that can't be reached
+                // from a PC that is online is the service not answering.)
+                *cache.why.lock().unwrap() = if offline_error(error) && crate::net::up() { format!("{service} couldn't be reached") } else { reason_for(error, sound) };
             }
             if held_off(source) {
                 break;
@@ -6388,6 +6455,7 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
             crate::e2e::fetching(path, &shared.stop);
         }
         let key = key_of(&source);
+        let provider = provider_of(&source);
         // (Not while it plays already, as the song blending into itself on Repeat one
         // does: the copy waits for the next start, rather than this for it.)
         if reuse.is_none() && !streaming(&key) {
@@ -6405,12 +6473,43 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
             if !shared.stop.load(Ordering::Relaxed) {
+                on(Event::Fault(failure_of(&cache, provider)));
                 on(Event::Failed(e));
             }
         }
         let_go(cache);
     });
     Playback(ctl)
+}
+
+/// Whose doing it was that the song waiting on `cache` (its service: `provider`)
+/// couldn't be played: as noted when nothing came; else, with nothing here, the
+/// service's (it sent nothing and said nothing) or, while it limits noobify, its hold;
+/// with audio here that wouldn't play, this PC's.
+fn failure_of(cache: &Cache, provider: Option<crate::resilience::Provider>) -> crate::resilience::Failure {
+    use crate::resilience::{Failure, Fault};
+    if cache.offline.load(Ordering::Relaxed) || !crate::net::up() {
+        return Failure { provider, fault: Fault::Offline };
+    }
+    if cache.bytes.load(Ordering::Relaxed) > 0 {
+        return Failure::OWN;
+    }
+    if let Some(noted) = *cache.fault.lock().unwrap() {
+        return noted;
+    }
+    match provider {
+        Some(p) if limiter(p).limited() => Failure::of(p, Fault::Refused),
+        Some(p) => Failure::of(p, Fault::Passing),
+        None => Failure::OWN,
+    }
+}
+
+/// The service's own gate (see `limits`).
+pub(crate) fn limiter(provider: crate::resilience::Provider) -> &'static crate::limits::Limiter {
+    match provider {
+        crate::resilience::Provider::YouTube => &crate::limits::YOUTUBE,
+        crate::resilience::Provider::SoundCloud => &crate::limits::SOUNDCLOUD,
+    }
 }
 
 /// The speakers' rate a staged sound is got ready at (see `play_staged`), at `rate`

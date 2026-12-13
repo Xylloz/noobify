@@ -59,6 +59,7 @@ mod standin;
 mod jump;
 mod home;
 mod library;
+mod resilience;
 mod resolve;
 mod importers;
 mod local;
