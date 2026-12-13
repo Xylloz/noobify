@@ -8130,13 +8130,13 @@ mod tests {
     #[test]
     fn a_slow_trial_keeps_its_token_until_the_whole_song_is_here() {
         let (mut rig, _keep, _files, id) = trial_out("b1slows", 2, &youtube::slowly(&["echo the first of it", "wait 1", "echo more of it", "wait 1", "echo more of it", "wait 1", "echo the last of it"]));
-        // (Each second here is forty on the breakers' clock: two minutes in all.)
-        for _ in 0..3 {
-            if rig.engine.ahead_trial.is_some() {
-                rig.take_up_for(1100);
-                crate::resilience::testing::pass(40_000);
-            }
+        // (Each second here is fifty on the breakers' clock: well over the ninety a
+        // trial may be out with nothing said, while the song is still coming.)
+        for _ in 0..2 {
+            rig.take_up_for(1100);
+            crate::resilience::testing::pass(50_000);
         }
+        assert!(rig.engine.ahead_trial.is_some(), "the song came too soon for this to show anything");
         rig.take_up(&|rig| rig.engine.ahead_trial.is_none());
         assert!(rig.engine.ahead_trial.is_none(), "the trial never ended");
         assert!(!crate::resilience::down(Provider::YouTube), "the whole song came, and the breaker stayed open");
