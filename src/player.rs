@@ -6983,6 +6983,7 @@ mod tests {
         /// What the player sent itself is taken up through `Engine::command` (but a
         /// song's start, which is said back: a test starts it as it likes), until
         /// `until` or five seconds have gone.
+        #[cfg_attr(windows, allow(dead_code))] // (its tests need a shell)
         fn take_up(&mut self, until: &dyn Fn(&Rig) -> bool) -> bool {
             let begun = Instant::now();
             let mut load = false;
