@@ -2269,6 +2269,19 @@ impl PlayerHandle {
         }
     }
 
+    /// The song that couldn't be played, tried again as the listener asks (the
+    /// player bar's Retry): as a press of Play on it is.
+    pub fn retry(&self) {
+        if crate::along::ask(crate::along::Ask::Toggle) {
+            return;
+        }
+        let s = self.state.locked();
+        if s.index.is_some() && s.failed {
+            drop(s);
+            self.load_chosen();
+        }
+    }
+
     /// Puts `with` in the place of song `uri` wherever it is in the queue (another
     /// version of it, chosen in "Choose a version"), starting it if that song was the
     /// one playing. False when the song was nowhere in the queue.

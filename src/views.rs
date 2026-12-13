@@ -6478,10 +6478,14 @@ impl App {
         // player's state is locked: see `along::share_playing`.)
         let party = crate::along::capability();
         let guest = !party.can(crate::along::Action::Repeat);
-        let (cur, playing, loading, pos, (shuffle, smart), repeat, error, slow, length) = {
+        let (cur, playing, loading, pos, (shuffle, smart), repeat, error, slow, length, (failed, can_retry)) = {
             let s = player.state.locked();
-            (s.current().cloned(), s.playing, s.loading, s.position_ms(), (s.shuffle(), s.smart()), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms())
+            (s.current().cloned(), s.playing, s.loading, s.position_ms(), (s.shuffle(), s.smart()), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms(), (s.failed, s.can_retry()))
         };
+        // A song that couldn't be played has Retry and Skip beside why (see
+        // `failed_actions`); listening along, the party's song is not theirs to move.
+        let acts = (failed && error.is_some() && crate::along::following().is_none()).then_some(can_retry);
+        let mut act = FailedAct::default();
         if playing {
             // Animate smoothly while the window can be seen; tick once a second otherwise.
             let lively = crate::lively(&ctx, self.calm);
@@ -6673,7 +6677,7 @@ impl App {
                         let by = ui.scope(|ui| {
                             // The artist keeps at least half the line when there is an album too.
                             // (An error leaves room for its "Report" after it.)
-                            let room = if album.is_some() { whole * 0.55 } else if error.is_some() { (whole - 52.0).max(40.0) } else { whole };
+                            let room = if album.is_some() { whole * 0.55 } else if error.is_some() { (whole - 52.0 - acts.map_or(0.0, failed_actions_w)).max(40.0) } else { whole };
                             ui.set_max_width(room);
                             // Several artists, each with a page: each name is its own link.
                             if error.is_none() && slow.is_none() && each_linked(&t.credits) {
@@ -6691,6 +6695,10 @@ impl App {
                             open = Some(artist_nav(t));
                         }
                         if let Some(e) = &error {
+                            if let Some(can_retry) = acts {
+                                ui.add_space(6.0);
+                                act = failed_actions(ui, can_retry);
+                            }
                             ui.add_space(8.0);
                             if report_link(ui) {
                                 report = Some(e.clone());
@@ -7023,6 +7031,11 @@ impl App {
         }
         if let Some(error) = report {
             self.open_feedback(Some(&error));
+        }
+        if act.retry {
+            player.retry();
+        } else if act.skip {
+            player.next();
         }
     }
 
@@ -13688,6 +13701,78 @@ fn channel_unlisted(ui: &mut Ui, e: &str, at: &str) -> bool {
         }
     }
     again
+}
+
+/// What was pressed beside a song that couldn't be played (see `failed_actions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FailedAct {
+    retry: bool,
+    skip: bool,
+}
+
+/// How wide `failed_actions` is, with Retry (`can_retry`) or without.
+fn failed_actions_w(can_retry: bool) -> f32 {
+    if can_retry { 96.0 } else { 46.0 }
+}
+
+/// Retry and Skip beside why the song now couldn't be played: small buttons, each
+/// reached with Tab and pressed with Enter or Space as any button is. Retry goes once
+/// the song has failed a second time and the queue is moving on (`can_retry`: see
+/// `player::State::can_retry`); Skip stays.
+fn failed_actions(ui: &mut Ui, can_retry: bool) -> FailedAct {
+    let small = |ui: &mut Ui, words: &str, hint: &str| {
+        let button = egui::Button::new(RichText::new(words).size(11.5)).corner_radius(9.0).min_size(vec2(0.0, 18.0));
+        ui.add(button).on_hover_text(hint).clicked()
+    };
+    let mut act = FailedAct::default();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().button_padding = vec2(7.0, 1.0);
+        if can_retry {
+            act.retry = small(ui, "Retry", "Try this song again");
+        }
+        act.skip = small(ui, "Skip", "Go on to the next song");
+    });
+    act
+}
+
+/// Retry and Skip beside a failed song: both there the first time, Skip alone once
+/// Retry is retired; each within the room kept for them, at the bar's narrowest too;
+/// and each pressed from the keyboard.
+#[test]
+fn a_failed_song_has_retry_and_skip_and_then_skip_alone() {
+    let run = |can_retry: bool, events: Vec<egui::Event>, ctx: &egui::Context| {
+        let (mut act, mut used) = (FailedAct::default(), Rect::NOTHING);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 60.0))), events, ..Default::default() }, |ui| {
+            ui.horizontal(|ui| {
+                let before = ui.cursor().min;
+                act = failed_actions(ui, can_retry);
+                used = Rect::from_min_max(before, pos2(ui.min_rect().right(), before.y + 20.0));
+            });
+        });
+        out.textures_delta.clear();
+        (act, used, out.platform_output)
+    };
+    for can_retry in [true, false] {
+        let ctx = egui::Context::default();
+        let (act, used, _) = run(can_retry, Vec::new(), &ctx);
+        assert_eq!(act, FailedAct::default());
+        assert!(used.width() <= failed_actions_w(can_retry), "{} wide, {} kept (retry {can_retry})", used.width(), failed_actions_w(can_retry));
+        // From the keyboard: Tab to the first, Enter presses it.
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        run(can_retry, vec![key(egui::Key::Tab)], &ctx);
+        run(can_retry, Vec::new(), &ctx);
+        let (act, ..) = run(can_retry, vec![key(egui::Key::Enter)], &ctx);
+        assert_eq!(act, FailedAct { retry: can_retry, skip: !can_retry }, "retry {can_retry}");
+    }
+    // The second, with Retry there: Tab twice.
+    let ctx = egui::Context::default();
+    let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+    run(true, vec![key(egui::Key::Tab)], &ctx);
+    run(true, vec![key(egui::Key::Tab)], &ctx);
+    run(true, Vec::new(), &ctx);
+    let (act, ..) = run(true, vec![key(egui::Key::Enter)], &ctx);
+    assert_eq!(act, FailedAct { retry: false, skip: true });
 }
 
 /// A quiet "Report" beside an error: true when clicked (the feedback form opens on it).
