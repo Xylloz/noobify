@@ -6,6 +6,20 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.6.0-beta.2
+
+Continuous 24/7 playback resilience with per-service breakers and local fallback, sharper YouTube and SoundCloud error handling, a background Audio popover fix for Windows, and detailed video diagnostics.
+
+### Improved
+- **Continuous Playback Resilience**: YouTube and SoundCloud now track health independently, broken tracks are quarantined for the session, and if both services go down the player seamlessly continues with your local and banked songs while probing recovery in the background.
+- **Retry & Skip Controls**: Manually started songs that fail show the real reason alongside Retry and Skip, and automatically move on after a repeat failure instead of stalling playback.
+- **Video & Download Diagnostics**: Music video failures now report which stage stopped them and write full error details to the log.
+
+### Fixed
+- **YouTube Error Messages & Failover**: Age-gated, private, removed, geo-blocked, and members-only YouTube uploads no longer tell you to sign in to YouTube from the account menu, and automatically fall through to playable uploads cleanly.
+- **SoundCloud Stream Recovery**: SoundCloud tracks that hit a missing initial fragment automatically retry once with a fresh stream playlist.
+- **Windows Audio Device Stability**: Sound device queries now stay on one persistent thread and populate the Audio popover in the background, fixing intermittent Windows test and device-query crashes.
+
 ## 0.6.0-beta.1
 
 Shareable Stats Cards and Party Recaps, Taste Match with Blend Queue in parties, end-to-end encrypted Phone Sync, keyboard & focus polish across all 11 themes, and sharper Search and Artist rankings.
