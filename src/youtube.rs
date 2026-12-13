@@ -3014,6 +3014,9 @@ pub struct Cache {
     /// `resilience::Failure`): judged where what the service said is read (`fill_by`),
     /// once, and of the song's own upload before any standing in for it.
     fault: Mutex<Option<crate::resilience::Failure>>,
+    /// The pieces of SoundCloud's audio wouldn't come and none of it did (see
+    /// `pieces_failed`): `fill_by` asks once more, with a fresh playlist.
+    again: AtomicBool,
     /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
     /// try is begun that couldn't end before then, so a song that can't be had says why
     /// rather than being cut off by the player's timeout.
@@ -3080,6 +3083,101 @@ pub(crate) fn fault_of(error: &str, sound: bool) -> crate::resilience::Fault {
     } else {
         Fault::Passing
     }
+}
+
+/// How many of yt-dlp's error lines are kept of one download, the last ones, and how
+/// much of each: the last alone often says only that it gave up ("fragment 1 not
+/// found"), and the one before holds why (the status the service answered with).
+const ERROR_LINES: usize = 8;
+const ERROR_LINE: usize = 300;
+
+/// yt-dlp's error lines in what it said, the last `ERROR_LINES`, in order.
+fn error_lines(said: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = said.lines().rev().filter(|l| l.contains("ERROR")).take(ERROR_LINES).map(str::trim).collect();
+    lines.reverse();
+    lines
+}
+
+/// Whether yt-dlp gave up because a piece of the audio wouldn't come (SoundCloud's
+/// comes in pieces, the first of them asked right after the playlist): its last line
+/// says so, never why.
+fn pieces_failed(lines: &[&str]) -> bool {
+    lines.last().is_some_and(|last| {
+        let s = last.to_lowercase();
+        s.contains("fragment") && (s.contains("not found") || s.contains("unable to continue"))
+    })
+}
+
+/// The limit a service said in any of the `lines`: "Too Many Requests" on a piece is
+/// said the line before yt-dlp gives up, not in its last.
+fn refused_in(lines: &[&str]) -> Option<crate::limits::Why> {
+    lines.iter().rev().find_map(|l| refusal_of(l))
+}
+
+/// Whose doing a download's failure was, from all of yt-dlp's error `lines` (see
+/// `fault_of`), and the line that says it. A limit said anywhere in them is the
+/// service's limit. Pieces that wouldn't come for any other reason (403, 404) are the
+/// service's for now, never the track gone for good on that word alone: a track whose
+/// pieces never come is kept out by failing again while SoundCloud plays others (see
+/// `resilience`).
+fn judged<'a>(lines: &[&'a str], sound: bool) -> Option<(crate::resilience::Fault, &'a str)> {
+    use crate::resilience::Fault;
+    let last = *lines.last()?;
+    if !crate::net::up() {
+        return Some((Fault::Offline, last));
+    }
+    if let Some(line) = lines.iter().rev().find(|l| refusal_of(l).is_some()).filter(|_| sound || refusal_of(last).is_some()) {
+        return Some((Fault::Refused, line));
+    }
+    if sound && pieces_failed(lines) {
+        return Some((Fault::Passing, last));
+    }
+    Some((fault_of(last, sound), last))
+}
+
+/// yt-dlp's words as they are kept on this PC (the trace, `last-failure.txt`): no
+/// address beyond its site (a signed address is a key to the audio), nothing of where
+/// this PC keeps things, and no longer than `ERROR_LINE` a line.
+fn plain(error: &str) -> String {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 3);
+    let words: Vec<String> = error
+        .split_whitespace()
+        .map(|word| {
+            let at = word.find("https://").or_else(|| word.find("http://"));
+            let word = match at {
+                Some(at) => {
+                    let site_from = at + word[at..].find("//").map_or(0, |i| i + 2);
+                    let site_to = word[site_from..].find(['/', '?', '#']).map_or(word.len(), |i| site_from + i);
+                    format!("{}{}", &word[..site_to], if site_to < word.len() { "/\u{2026}" } else { "" })
+                }
+                None => word.to_owned(),
+            };
+            match &home {
+                Some(home) if word.contains(home.as_str()) => word.replace(home.as_str(), "~"),
+                _ => word,
+            }
+        })
+        .collect();
+    let mut line = words.join(" ");
+    if line.len() > ERROR_LINE {
+        let cut = (0..=ERROR_LINE).rev().find(|i| line.is_char_boundary(*i)).unwrap_or(0);
+        line.truncate(cut);
+        line.push('\u{2026}');
+    }
+    line
+}
+
+/// What's said of a SoundCloud track whose pieces wouldn't come.
+const SOUND_PIECES_FAILED: &str = "SoundCloud wouldn't send this track's audio just now";
+
+/// How long before a SoundCloud download whose pieces wouldn't come is asked once
+/// more, with a fresh playlist: a moment, a little longer or shorter each time.
+fn again_pause() -> Duration {
+    if cfg!(test) {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    Duration::from_millis(600 + u64::from(nanos % 800))
 }
 
 /// Notes whose doing it was that nothing came for `cache`, unless said already.
@@ -5779,7 +5877,9 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
     let mut from = None;
     // (The fit asked the first time round: see `download`.)
     let mut first: Option<String> = None;
-    for strict in [true, false] {
+    // (Each go once; a SoundCloud go whose pieces wouldn't come, once more: `again`.)
+    let (mut goes, mut again, mut asked_again) = ([true, false].into_iter(), None, false);
+    while let Some(strict) = again.take().or_else(|| goes.next()) {
         if cache.cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -5925,11 +6025,19 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
             *cache.why.lock().unwrap() = format!("{service} didn't send this song in time");
             note_fault(cache, of, if cache.offline.load(Ordering::Relaxed) { crate::resilience::Fault::Offline } else { crate::resilience::Fault::Passing });
         }
+        let asked_upload = asked.clone();
         if cache.bytes.load(Ordering::Relaxed) == 0 {
-            if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
-                note_fault(cache, of, fault_of(error, sound));
-                crate::trace(&format!("audio: {error}"));
-                let _ = crate::config::save(config::dir().join("last-failure.txt"), error);
+            // Every error line it said, not its last alone: the last often says only
+            // that it gave up, and the one before why.
+            let lines = error_lines(&said);
+            if let Some((fault, telling)) = judged(&lines, sound) {
+                let error = *lines.last().unwrap_or(&telling);
+                note_fault(cache, of, fault);
+                // One line of it kept on this PC: the service, what was asked of it, and
+                // what it said (see `plain`).
+                let kept = format!("{service} {}: {}", asked_upload.as_deref().unwrap_or("a search"), lines.iter().map(|l| plain(l)).collect::<Vec<_>>().join(" | "));
+                crate::trace(&format!("audio: {kept}"));
+                let _ = crate::config::save(config::dir().join("last-failure.txt"), &kept);
                 if let (Source::Video(id, _) | Source::Match(id, ..), true) = (source, !sound && error.contains("[youtube]")) {
                     // Gone for this computer (taken down, private, an age check, blocked here,
                     // for members): not asked again this session, the next fit or another
@@ -5942,8 +6050,9 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                         }
                     }
                     saw_error(&pass, id, error);
-                } else if matches!(refusal_of(error), Some(crate::limits::Why::TooMany)) {
-                    // (SoundCloud's, by its own pass: its gate closes, never YouTube's.)
+                } else if matches!(if sound { refused_in(&lines) } else { refusal_of(error) }, Some(crate::limits::Why::TooMany)) {
+                    // (SoundCloud's, by its own pass: its gate closes, never YouTube's.
+                    // Said of one of its pieces too: see `refused_in`.)
                     pass.refused(None);
                 }
                 // A SoundCloud track that turned out to be locked is not put forward again.
@@ -5958,7 +6067,28 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                 }
                 // (Said offline only when `net` says so: a service that can't be reached
                 // from a PC that is online is the service not answering.)
-                *cache.why.lock().unwrap() = if offline_error(error) && crate::net::up() { format!("{service} couldn't be reached") } else { reason_for(error, sound) };
+                *cache.why.lock().unwrap() = if offline_error(error) && crate::net::up() {
+                    format!("{service} couldn't be reached")
+                } else if fault == crate::resilience::Fault::Passing && sound && pieces_failed(&lines) {
+                    SOUND_PIECES_FAILED.into()
+                } else {
+                    reason_for(telling, sound)
+                };
+                // Its pieces wouldn't come, and none of it did: asked once more after a
+                // moment, the playlist fetched afresh (its addresses are signed, and
+                // go stale). Never after a limit, which asking again only keeps going;
+                // and one failure to the breakers however it ends (see `note_fault`).
+                cache.again.store(fault == crate::resilience::Fault::Passing && sound && pieces_failed(&lines), Ordering::Relaxed);
+            }
+            if cache.again.swap(false, Ordering::Relaxed) && !asked_again && !cache.cancel.load(Ordering::Relaxed) && !held_off(source) && time_for_a_try(cache) {
+                asked_again = true;
+                crate::trace("audio: SoundCloud's pieces wouldn't come; asked once more with a fresh playlist");
+                if let Some(upload) = asked_upload.as_ref() {
+                    sounds.retain(|s| s != upload);
+                }
+                std::thread::sleep(again_pause());
+                again = Some(strict);
+                continue;
             }
             if held_off(source) {
                 break;
@@ -7390,6 +7520,86 @@ mod tests {
         assert!(track("ALLOW", &serde_json::json!([]), None).preview, "no stream at all");
         assert!(track("ALLOW", &whole, Some(230_000)).preview, "longer than what is sent");
         assert!(!track("ALLOW", &whole, Some(202_000)).preview);
+    }
+
+    /// SoundCloud's audio comes in pieces, and yt-dlp's last word of a piece that
+    /// wouldn't come is the same whatever SoundCloud answered: "fragment 1 not found".
+    /// The line before says which: "Too Many Requests" is SoundCloud's limit (its gate's
+    /// to hold), read as an ordinary failure while only the last line was read; 403 and
+    /// 404 are SoundCloud's for now, not the track gone for good.
+    #[test]
+    fn a_piece_that_wont_come_is_judged_by_the_status_before_it() {
+        use crate::resilience::Fault;
+        let said = |status: &str| format!("WARNING: something else\nERROR: [download] Got error: HTTP Error {status}. Giving up after 3 retries\nERROR: fragment 1 not found, unable to continue\n");
+        let too_many = said("429: Too Many Requests");
+        let lines = error_lines(&too_many);
+        assert_eq!(lines.len(), 2);
+        // What was read before: the last line alone, which names no limit.
+        assert_eq!(refusal_of(lines[1]), None);
+        assert_eq!(refused_in(&lines), Some(crate::limits::Why::TooMany));
+        let (fault, telling) = judged(&lines, true).unwrap();
+        assert_eq!(fault, Fault::Refused);
+        assert!(telling.contains("429"));
+        assert!(reason_for(telling, true).contains("SoundCloud"), "{}", reason_for(telling, true));
+        for status in ["403: Forbidden", "404: Not Found"] {
+            let text = said(status);
+            let lines = error_lines(&text);
+            assert!(pieces_failed(&lines));
+            assert_eq!(judged(&lines, true).map(|(fault, _)| fault), Some(Fault::Passing), "{status}");
+        }
+        // A track that is itself gone is still the track's.
+        assert_eq!(judged(&["ERROR: [soundcloud] 1: Unable to download JSON metadata: HTTP Error 404: Not Found"], true).map(|(f, _)| f), Some(Fault::Gone));
+        assert_eq!(judged(&["ERROR: [youtube] abc: Private video. Sign in if you've been granted access to this video"], false).map(|(f, _)| f), Some(Fault::Gone));
+        assert_eq!(judged(&["ERROR: [youtube] abc: Video unavailable. Try again later"], false).map(|(f, _)| f), Some(Fault::Passing));
+        assert_eq!(judged(&[], true), None);
+        // No more than the last few lines are kept.
+        let many: String = (0..40).map(|i| format!("ERROR: line {i}\n")).collect();
+        let kept = error_lines(&many);
+        assert_eq!((kept.len(), kept[0], kept[ERROR_LINES - 1]), (ERROR_LINES, "ERROR: line 32", "ERROR: line 39"));
+    }
+
+    /// What is kept on this PC of yt-dlp's words: no signed address, nothing of where
+    /// this PC keeps things, and no line without end.
+    #[test]
+    fn what_is_kept_of_an_error_has_no_signed_address_and_no_place_on_this_pc() {
+        let kept = plain("ERROR: unable to download https://cf-hls-media.sndcdn.com/media/0/31762/abc.128.mp3?Policy=eyJTdGF0&Signature=Zm9v&Key-Pair-Id=APKA (HTTP Error 403: Forbidden)");
+        assert_eq!(kept, "ERROR: unable to download https://cf-hls-media.sndcdn.com/\u{2026} (HTTP Error 403: Forbidden)");
+        assert_eq!(plain("ERROR: see https://soundcloud.com"), "ERROR: see https://soundcloud.com");
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 3) {
+            let kept = plain(&format!("ERROR: unable to open {home}/bank/a.audio"));
+            assert!(!kept.contains(&home) && kept.contains("~/bank/a.audio"), "{kept}");
+        }
+        let long = plain(&"ERROR: \u{e9}".repeat(400));
+        assert!(long.chars().count() <= ERROR_LINE + 1 && long.ends_with('\u{2026}'));
+    }
+
+    /// A SoundCloud download whose pieces wouldn't come is asked once more, with a
+    /// fresh playlist, and no more than once; after "Too Many Requests" not at all.
+    #[test]
+    fn a_soundcloud_download_whose_pieces_wont_come_is_asked_once_more() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(30), Duration::from_secs(30)));
+        let then = if cfg!(windows) { "&" } else { ";" };
+        let quote = if cfg!(windows) { "" } else { "'" };
+        let fails = |status: &str| format!("echo {quote}ERROR: [download] Got error: HTTP Error {status}. Giving up after 3 retries{quote} 1>&2 {then} echo {quote}ERROR: fragment 1 not found, unable to continue{quote} 1>&2 {then} exit 1");
+        let asked = |page: &str| FAKE_ASKED.lock().unwrap().iter().filter(|p| p.as_str() == page).count();
+        FAKE_PAGES.lock().unwrap().push(("tracks/990101".into(), fails("403: Forbidden")));
+        FAKE_PAGES.lock().unwrap().push(("tracks/990102".into(), fails("429: Too Many Requests")));
+        let cache = job("sc-pieces-403");
+        assert!(fill_by(&cache, &Source::Video("soundcloud:990101".into(), None), true, &mut Vec::new()).is_none());
+        assert_eq!(asked("tracks/990101"), 2, "once, and once more");
+        assert_eq!(*cache.why.lock().unwrap(), SOUND_PIECES_FAILED);
+        assert_eq!(*cache.fault.lock().unwrap(), Some(crate::resilience::Failure::of(crate::resilience::Provider::SoundCloud, crate::resilience::Fault::Passing)), "one failure, the service's");
+        assert!(!crate::limits::SOUNDCLOUD.limited());
+        let cache = job("sc-pieces-429");
+        assert!(fill_by(&cache, &Source::Video("soundcloud:990102".into(), None), true, &mut Vec::new()).is_none());
+        assert_eq!(asked("tracks/990102"), 1, "asked again after a limit");
+        assert!(crate::limits::SOUNDCLOUD.limited(), "a limit said of a piece didn't close SoundCloud's gate");
+        assert_eq!(cache.fault.lock().unwrap().map(|f| f.fault), Some(crate::resilience::Fault::Refused));
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        *GUARD_WAITS.lock().unwrap() = None;
+        FAKE_PAGES.lock().unwrap().retain(|(page, _)| !page.starts_with("tracks/99010"));
     }
 
     /// A download as `fill` is given it, into a file of its own.
