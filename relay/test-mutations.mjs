@@ -326,6 +326,16 @@ function runProc(args, timeoutMs = 15_000) {
   });
 }
 
+// The tests under node/ start the real server, which needs the one package of
+// node/package.json (ws). Where it is not installed their mutations cannot be proved:
+// they are left out, said here and in the last line, and nothing else is.
+const needsWs = (m) => m.test.startsWith("node/");
+const skipped = existsSync(join(RELAY_DIR, "node", "node_modules", "ws", "package.json")) ? [] : MUTATIONS.filter((m) => needsWs(m) && m.id.startsWith(process.env.MUT_ONLY || ""));
+if (skipped.length > 0) {
+  MUTATIONS.splice(0, MUTATIONS.length, ...MUTATIONS.filter((m) => !needsWs(m)));
+  console.log(`SKIPPED ${skipped.length} mutations, ws is not installed in node/ (npm ci there runs them): ${skipped.map((m) => m.id).join(", ")}`);
+}
+
 // Step 1: Clean baseline of every referenced test file before any mutation.
 // MUT_ONLY=W runs only the mutations whose id starts with that prefix.
 if (process.env.MUT_ONLY) MUTATIONS.splice(0, MUTATIONS.length, ...MUTATIONS.filter((m) => m.id.startsWith(process.env.MUT_ONLY)));
@@ -407,5 +417,5 @@ for (const r of results) {
   }
 }
 
-console.log(`\nMutations: ${killed}/${MUTATIONS.length} killed, ${survived} survived, ${errors} errors`);
+console.log(`\nMutations: ${killed}/${MUTATIONS.length} killed, ${survived} survived, ${errors} errors${skipped.length > 0 ? `, ${skipped.length} skipped (ws not installed)` : ""}`);
 process.exit(survived === 0 && errors === 0 ? 0 : 1);
