@@ -3150,8 +3150,19 @@ fn judged<'a>(lines: &[&'a str], sound: bool) -> Option<(crate::resilience::Faul
 /// address beyond its site (a signed address is a key to the audio), nothing of where
 /// this PC keeps things, and no longer than `ERROR_LINE` a line.
 pub(crate) fn plain(error: &str) -> String {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned());
-    plain_with(error, home.as_deref(), cfg!(windows))
+    // The home folder as this system names it (`config::home_dir`), and `HOME` as well
+    // where that says another: a shell on Windows sets both, and either may be written.
+    let homes: Vec<String> = [crate::config::home_dir().map(std::path::PathBuf::into_os_string), std::env::var_os("HOME")].into_iter().flatten().map(|h| h.to_string_lossy().into_owned()).collect();
+    plain_of(error, &homes, cfg!(windows))
+}
+
+/// `plain_with`, each of the folders in `homes` taken out, the longest first (one may
+/// be inside another).
+fn plain_of(error: &str, homes: &[String], any_case: bool) -> String {
+    let mut homes: Vec<&str> = homes.iter().map(String::as_str).collect();
+    homes.sort_by_key(|home| std::cmp::Reverse(home.len()));
+    let text = homes.iter().fold(error.to_owned(), |text, home| without_home(&text, home, any_case));
+    plain_with(&text, None, any_case)
 }
 
 /// `plain`, the home folder (`home`) and whether its letters' case counts for nothing
@@ -8061,6 +8072,11 @@ mod tests {
         assert_eq!(plain_with("ERROR: /users/grace hopper/a.audio", Some("/Users/Grace Hopper"), false), "ERROR: /users/grace hopper/a.audio");
         assert_eq!(plain_with("ERROR: / is full", Some("/"), false), "ERROR: / is full");
         assert_eq!(plain_with("ERROR: caf\u{e9} /home/zo\u{eb} b/x", Some("/home/zo\u{eb} b"), false), "ERROR: caf\u{e9} ~/x");
+        // Two folders called home (a shell on Windows sets both) are both taken out,
+        // the one inside the other whole.
+        let homes = ["C:\\Users\\Ada Lovelace".to_owned(), "D:\\Home\\Ada".to_owned(), "C:\\Users\\Ada Lovelace\\msys home".to_owned()];
+        assert_eq!(plain_of("ERROR: C:/Users/Ada Lovelace/msys home/a.audio, d:/home/ADA/b.audio, C:\\Users\\Ada Lovelace\\c.audio", &homes, true), "ERROR: ~/a.audio, ~/b.audio, ~\\c.audio");
+        assert_eq!(plain_of("ERROR: /home/ada/a.audio", &[], false), "ERROR: /home/ada/a.audio");
         // And what the video side keeps goes through the same.
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.trim_end_matches(['/', '\\']).chars().count() > 3) {
             let other = if home.contains('\\') { home.replace('\\', "/") } else { home.replace('/', "\\") };
