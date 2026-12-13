@@ -2476,7 +2476,7 @@ pub fn gone(id: &str) -> bool {
 /// the listener of it, once.
 fn note_gone(id: &str, error: &str) {
     crate::youtube::mark_gone(id);
-    crate::trace(&format!("video: {id} is gone for this computer ({error}); the song plays on without it"));
+    crate::trace(&gone_line(id, error));
     tell_gone(id, &crate::youtube::reason(error));
 }
 
@@ -2606,6 +2606,12 @@ fn stopped_at(s: &Shared, id: &str, stage: Stage, said: &str) {
     if !matches!(stage, Stage::Offline | Stage::Held | Stage::Gone) {
         let _ = crate::config::save(crate::config::dir().join("last-video-failure.txt"), &line);
     }
+}
+
+/// The trace's line of a video noted as gone (see `note_gone`): yt-dlp's words as
+/// `youtube::plain` keeps them, so no address's signature and no home folder is in it.
+fn gone_line(id: &str, error: &str) -> String {
+    format!("video: {id} is gone for this computer ({}); the song plays on without it", crate::youtube::plain(error.trim()))
 }
 
 /// The trace's line of a video that stopped at `stage` (see `stopped_at`).
@@ -3254,6 +3260,16 @@ mod tests {
         let line = stage_line("abc", Stage::Asking, "noise\n\nERROR: unable to download https://rr1.googlevideo.com/videoplayback?expire=1&sig=SECRET (HTTP Error 403: Forbidden)\n");
         assert_eq!(line, "video: abc not shown: yt-dlp ended with an error: noise | ERROR: unable to download https://rr1.googlevideo.com/\u{2026} (HTTP Error 403: Forbidden)");
         assert_eq!(stage_line("abc", Stage::Held, ""), "video: abc not shown: held by our own limiter");
+        // Neither line keeps the home folder, with a space in its name or the other
+        // slash: what yt-dlp said goes through `youtube::plain` whole.
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.trim_end_matches(['/', '\\']).chars().count() > 3) {
+            let other = if home.contains('\\') { home.replace('\\', "/") } else { home.replace('/', "\\") };
+            for said in [format!("ERROR: unable to open {home}/video/a b.video"), format!("ERROR: unable to open {other}/video/a b.video")] {
+                for line in [stage_line("abc", Stage::Download, &said), gone_line("abc", &said)] {
+                    assert!(!line.contains(&home) && !line.contains(&other), "{line}");
+                }
+            }
+        }
         // Every stage has a name of its own, and words for the listener but for the two
         // told of elsewhere.
         let all = [Stage::Offline, Stage::Held, Stage::Refused, Stage::Gone, Stage::NoFormats, Stage::Asking, Stage::NoFirstBytes, Stage::Stalled, Stage::Download, Stage::Decoder];

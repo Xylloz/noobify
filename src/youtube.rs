@@ -3139,22 +3139,30 @@ fn judged<'a>(lines: &[&'a str], sound: bool) -> Option<(crate::resilience::Faul
 /// address beyond its site (a signed address is a key to the audio), nothing of where
 /// this PC keeps things, and no longer than `ERROR_LINE` a line.
 pub(crate) fn plain(error: &str) -> String {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 3);
-    let words: Vec<String> = error
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned());
+    plain_with(error, home.as_deref(), cfg!(windows))
+}
+
+/// `plain`, the home folder (`home`) and whether its letters' case counts for nothing
+/// (`any_case`: Windows) given.
+fn plain_with(error: &str, home: Option<&str>, any_case: bool) -> String {
+    // The home folder goes first, from the whole text: its name may have spaces in
+    // it, and what names it may write it with either slash (see `without_home`).
+    let text = match home {
+        Some(home) => without_home(error, home, any_case),
+        None => error.to_owned(),
+    };
+    let words: Vec<String> = text
         .split_whitespace()
         .map(|word| {
             let at = word.find("https://").or_else(|| word.find("http://"));
-            let word = match at {
+            match at {
                 Some(at) => {
                     let site_from = at + word[at..].find("//").map_or(0, |i| i + 2);
                     let site_to = word[site_from..].find(['/', '?', '#']).map_or(word.len(), |i| site_from + i);
                     format!("{}{}", &word[..site_to], if site_to < word.len() { "/\u{2026}" } else { "" })
                 }
                 None => word.to_owned(),
-            };
-            match &home {
-                Some(home) if word.contains(home.as_str()) => word.replace(home.as_str(), "~"),
-                _ => word,
             }
         })
         .collect();
@@ -3165,6 +3173,38 @@ pub(crate) fn plain(error: &str) -> String {
         line.push('\u{2026}');
     }
     line
+}
+
+/// `text` with the home folder `home` written as `~` wherever it is named: with the
+/// slashes it has, with the other kind, and with each backslash doubled (as a path is
+/// written inside quotes); whatever the case of its letters when `any_case`. One too
+/// short to be a folder of someone's (`/`, `C:\`) is left: it names nobody.
+fn without_home(text: &str, home: &str, any_case: bool) -> String {
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.chars().count() <= 3 {
+        return text.to_owned();
+    }
+    let mut forms = vec![home.replace('/', "\\").replace('\\', "\\\\"), home.to_owned(), home.replace('\\', "/"), home.replace('/', "\\")];
+    forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+    forms.dedup();
+    let same = |a: char, b: char| a == b || (any_case && a.to_lowercase().eq(b.to_lowercase()));
+    let mut out = text.to_owned();
+    for form in forms {
+        let form: Vec<char> = form.chars().collect();
+        let chars: Vec<char> = out.chars().collect();
+        let (mut kept, mut i) = (String::with_capacity(out.len()), 0);
+        while i < chars.len() {
+            if i + form.len() <= chars.len() && form.iter().zip(&chars[i..]).all(|(f, c)| same(*f, *c)) {
+                kept.push('~');
+                i += form.len();
+            } else {
+                kept.push(chars[i]);
+                i += 1;
+            }
+        }
+        out = kept;
+    }
+    out
 }
 
 /// What's said of a SoundCloud track whose pieces wouldn't come.
@@ -7571,6 +7611,33 @@ mod tests {
         }
         let long = plain(&"ERROR: \u{e9}".repeat(400));
         assert!(long.chars().count() <= ERROR_LINE + 1 && long.ends_with('\u{2026}'));
+    }
+
+    /// The home folder is taken out of the whole text before anything else: a name
+    /// with a space in it was split into words first and got through, and so did one
+    /// written with the other slash, or (on Windows) in another case.
+    #[test]
+    fn a_home_with_a_space_or_the_other_slash_is_not_kept() {
+        let said = "ERROR: unable to open for writing: [Errno 13] 'C:\\Users\\Ada Lovelace\\AppData\\bank\\a.audio'";
+        let kept = plain_with(said, Some("C:\\Users\\Ada Lovelace"), true);
+        assert_eq!(kept, "ERROR: unable to open for writing: [Errno 13] '~\\AppData\\bank\\a.audio'");
+        // The other slash, another case, and backslashes doubled inside quotes.
+        for said in ["ERROR: C:/Users/Ada Lovelace/bank/a.audio is gone", "ERROR: c:\\users\\ADA LOVELACE\\bank\\a.audio is gone", "ERROR: 'C:\\\\Users\\\\Ada Lovelace\\\\bank\\\\a.audio' is gone"] {
+            let kept = plain_with(said, Some("C:\\Users\\Ada Lovelace"), true);
+            assert!(!kept.to_lowercase().contains("lovelace") && !kept.to_lowercase().contains("ada") && kept.contains('~'), "{kept}");
+        }
+        // Elsewhere case counts: another folder is another folder. A trailing slash on
+        // the home is nothing; a home that names nobody is left alone.
+        assert_eq!(plain_with("ERROR: /Users/Grace Hopper/Library/a.audio", Some("/Users/Grace Hopper/"), false), "ERROR: ~/Library/a.audio");
+        assert_eq!(plain_with("ERROR: /users/grace hopper/a.audio", Some("/Users/Grace Hopper"), false), "ERROR: /users/grace hopper/a.audio");
+        assert_eq!(plain_with("ERROR: / is full", Some("/"), false), "ERROR: / is full");
+        assert_eq!(plain_with("ERROR: caf\u{e9} /home/zo\u{eb} b/x", Some("/home/zo\u{eb} b"), false), "ERROR: caf\u{e9} ~/x");
+        // And what the video side keeps goes through the same.
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.trim_end_matches(['/', '\\']).chars().count() > 3) {
+            let other = if home.contains('\\') { home.replace('\\', "/") } else { home.replace('/', "\\") };
+            let kept = plain(&format!("ERROR: {home}/video/a b.video and {other}/video/c.video"));
+            assert!(!kept.contains(&home) && !kept.contains(&other), "{kept}");
+        }
     }
 
     /// A SoundCloud download whose pieces wouldn't come is asked once more, with a
