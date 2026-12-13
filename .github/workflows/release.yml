@@ -85,9 +85,9 @@ jobs:
           cd dist/ci
           curl -fsSL -o tools/yt-dlp.exe https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
           curl -fsSL -o fetch/deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
-          unzip -q -o fetch/deno.zip -d tools
+          powershell.exe -NoProfile -Command "Expand-Archive -Force -Path fetch/deno.zip -DestinationPath tools"
           curl -fsSL -o fetch/ffmpeg.zip https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
-          unzip -q -o fetch/ffmpeg.zip -d fetch/ffmpeg
+          powershell.exe -NoProfile -Command "Expand-Archive -Force -Path fetch/ffmpeg.zip -DestinationPath fetch/ffmpeg"
           cp "$(find fetch/ffmpeg -name ffmpeg.exe | head -1)" tools/
           cp "$(find fetch/ffmpeg -maxdepth 2 -name LICENSE | head -1)" tools/ffmpeg-LICENSE.txt
           ls -l tools
