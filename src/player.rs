@@ -6627,7 +6627,7 @@ mod tests {
         {
             let s = rig.state.locked();
             assert!(!s.failed && s.bridging());
-            assert!(s.queue.len() == 8 && !s.queue.iter().any(|t| files.iter().any(|f| f.uri == t.uri)), "a song of this PC's got into the queue");
+            assert!(s.queue.len() == 8 && !s.queue.iter().any(|t| files.iter().any(|f| f.uri == t.uri)), "a song played while waiting got into the queue");
         }
         // With nothing left of the hour's allowance past the twenty kept back, YouTube
         // isn't asked at all; the songs here play on.
