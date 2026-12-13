@@ -552,6 +552,11 @@ pub(crate) fn share_from(state: &Mutex<crate::player::State>, party: bool, disco
     let s = state.locked();
     if s.bridging() {
         drop(s);
+        // (Discord's status alone: it shows no song for as long as this lasts, not the
+        // one before, still, and never the song of this PC's.)
+        if discord && !party && hosting {
+            hand(None, &[], None);
+        }
         if on && hosting && holds_room() {
             keep_hosting();
         }
@@ -2024,7 +2029,7 @@ pub fn rejoin_read() {
 /// knock. A party gone meanwhile (or that won't have this noobify) is let be, unsaid.
 fn rejoin_go() {
     if let Some(room) = REJOIN.lock().unwrap().take() {
-        follow_as(room, true);
+        follow_as(room, true, crate::remote::player());
     }
 }
 
@@ -4091,11 +4096,17 @@ pub fn leave() {
 /// Starts listening along in `room` (a friend's Join or invite on Discord, or a knock
 /// let in), leaving any other.
 pub fn follow(room: Room) {
-    follow_as(room, false);
+    follow_as(room, false, crate::remote::player());
 }
 
-/// `follow`; `rejoin`: back in a party after an update (see `rejoin_read`).
-fn follow_as(room: Room, rejoin: bool) {
+/// `follow`; `rejoin`: back in a party after an update (see `rejoin_read`). `player`:
+/// this noobify's (`remote::player`, or a test's own).
+///
+/// A song of this PC's playing while the queue waited for its services ends here, and
+/// a trial out behind it is given back (`PlayerHandle::end_bridge_as_guest`): a guest
+/// hears the room, or nothing while the room is paused or empty, and never moves by
+/// itself.
+pub(crate) fn follow_as(room: Room, rejoin: bool, player: Option<crate::player::PlayerHandle>) {
     // (A room with no token, the oldest noobifys', which let in anyone who knew of it,
     // isn't followed: the relay no longer opens one.)
     if room.door == own_room().0.door || !fits_relay(&room.door) || !fits_relay(&room.token) {
@@ -4104,6 +4115,15 @@ fn follow_as(room: Room, rejoin: bool) {
     }
     stop_knocking();
     leave();
+    if let Some(player) = player.as_ref() {
+        player.end_bridge_as_guest();
+    }
+    // (A test with a player of its own goes no further: the room is the relay's, and
+    // no test speaks to it.)
+    #[cfg(test)]
+    if player.is_some() {
+        return;
+    }
     let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
     let f = Follow { listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: my_by(&room), room, asks, rejoin };
     *FOLLOWING.lock().unwrap() = Some(f.clone());

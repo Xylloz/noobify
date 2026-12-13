@@ -306,6 +306,20 @@ impl Breaker {
         }
     }
 
+    /// The trial `token` is still under way, says its holder: counted as out from
+    /// `now` (see `TRIAL_MOST_MS`). Any other token's: nothing, so a trial that expired
+    /// is not brought back by a late word, nor the live one kept by anyone else.
+    fn keep(&mut self, token: u64, now: u64) -> bool {
+        self.settle(now);
+        match &mut self.gate {
+            Gate::Trial { since, token: out } if *out == token => {
+                *since = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The service answered (the trial `trial`'s song came, or it said plainly that the
     /// song is gone): closed, the waits from the shortest again. While another trial
     /// is out, only its own token closes it.
@@ -378,6 +392,13 @@ impl Board {
     /// anything: it counts neither way, and the trial is due again after the floor.
     pub fn release(&mut self, provider: Provider, token: u64, now: u64) {
         self.breakers[provider.slot()].release(token, now);
+    }
+
+    /// The trial `token` of `provider` is still under way (see `Breaker::keep`): a
+    /// song coming slowly into the bank, nothing silent meanwhile. Whether it is the
+    /// trial out.
+    pub fn keep(&mut self, provider: Provider, token: u64, now: u64) -> bool {
+        self.breakers[provider.slot()].keep(token, now)
     }
 
     /// The trial `token` of `provider` brought its song in whole, not played yet (see
@@ -618,6 +639,11 @@ pub fn release(provider: Provider, token: u64) {
     with(|b| b.release(provider, token, now_ms()));
 }
 
+/// The trial `token` of `provider` is still under way (see `Board::keep`).
+pub fn keep(provider: Provider, token: u64) -> bool {
+    with(|b| b.keep(provider, token, now_ms()))
+}
+
 /// The trial `token` of `provider` brought its song in whole (see `Board::answered`).
 pub fn answered(provider: Provider, token: u64) -> bool {
     let closed = with(|b| b.answered(provider, token, now_ms()));
@@ -810,6 +836,38 @@ mod tests {
         b.failed("y", passing(SC), true, Some(4), t, 0.5);
         assert_eq!(b.admit(SC, t + BACKOFF_MS[1] - 1, 0.5, &mut free()), Admit::No);
         assert_eq!(b.admit(SC, t + BACKOFF_MS[1], 0.5, &mut free()), Admit::Trial(5));
+    }
+
+    /// A trial that takes long (a song coming slowly into the bank) keeps its token
+    /// for as long as its holder says so, and no one else can: any other token keeps
+    /// nothing. A holder gone quiet loses it after `TRIAL_MOST_MS`, and its late word
+    /// brings nothing back.
+    #[test]
+    fn a_trial_is_kept_alive_by_its_holder_alone() {
+        let mut b = Board::default();
+        for i in 0..TRIP {
+            b.failed(&format!("yt:{i}"), Failure::of(YT, Fault::Passing), true, None, 0, 0.5);
+        }
+        let t = BACKOFF_MS[0];
+        let Admit::Trial(token) = b.admit(YT, t, 0.5, &mut free()) else { panic!("no trial") };
+        // Four minutes, told every minute: still its trial, and no second one.
+        for minute in 1..=4 {
+            assert!(!b.keep(YT, token + 1, t + minute * 60_000 - 1), "another token kept it");
+            assert!(b.keep(YT, token, t + minute * 60_000), "lost at minute {minute}");
+            assert_eq!(b.admit(YT, t + minute * 60_000, 0.5, &mut free()), Admit::No);
+        }
+        let last = t + 4 * 60_000;
+        assert!(b.answered(YT, token, last + 1_000));
+        assert!(!b.down(YT, last + 1_000));
+        // The holder gone quiet: taken back after `TRIAL_MOST_MS`, for good.
+        for i in 0..TRIP {
+            b.failed(&format!("yt:again{i}"), Failure::of(YT, Fault::Passing), true, None, last + 2_000, 0.5);
+        }
+        let t = last + 2_000 + BACKOFF_MS[0];
+        let Admit::Trial(token) = b.admit(YT, t, 0.5, &mut free()) else { panic!("no trial") };
+        assert!(b.keep(YT, token, t + 60_000));
+        assert!(!b.keep(YT, token, t + 60_000 + TRIAL_MOST_MS), "kept though its holder said nothing for that long");
+        assert!(!b.answered(YT, token, t + 60_000 + TRIAL_MOST_MS + 1) && b.down(YT, t + 60_000 + TRIAL_MOST_MS + 1));
     }
 
     /// A trial has one holder. One taken back for saying nothing (its window asleep,

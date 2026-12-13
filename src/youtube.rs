@@ -3018,8 +3018,16 @@ pub struct Cache {
     /// `pieces_failed`): `fill_by` asks once more, with a fresh playlist.
     again: AtomicBool,
     /// Fetched as a breaker's trial (see `bank_as_trial`): asked for though its
-    /// service's breaker is open.
+    /// service's breaker is open, and asked once: one yt-dlp, no other way tried, no
+    /// second go, nothing standing in. No longer once a song being played waits for it
+    /// (`promote`): it is that song's download from then on.
     trial: AtomicBool,
+    /// The service that sent what came (see `fill_by`): a trial is answered only by
+    /// the service it tries.
+    sent: Mutex<Option<&'static crate::limits::Limiter>>,
+    /// What came couldn't be written into the bank (its drive full, or gone): this
+    /// PC's doing, never the service's.
+    disk: AtomicBool,
     /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
     /// try is begun that couldn't end before then, so a song that can't be had says why
     /// rather than being cut off by the player's timeout.
@@ -5116,6 +5124,9 @@ fn promote(cache: &Cache, listener: bool) {
     if listener {
         cache.listener.store(true, Ordering::Relaxed);
     }
+    // (A trial's download that a song being played now waits for is that song's: its
+    // other ways are tried as any song's are. See `bank_as_trial`.)
+    cache.trial.store(false, Ordering::Relaxed);
     if !cache.playing.swap(true, Ordering::Relaxed) {
         cache.deadline.lock().unwrap().get_or_insert_with(|| std::time::Instant::now() + PLAYING_BUDGET);
     }
@@ -5164,37 +5175,106 @@ fn kept_out(key: &str) -> bool {
     KEPT_OUT.lock().unwrap().iter().any(|k| k == key)
 }
 
-/// Fetches `source` into the bank as a breaker's trial (see
-/// `player::Engine::trial_ahead`), waiting for it for `most` at most, or until `stop`.
-/// Arrived (all of it, or still arriving when the time is up: its service answers):
-/// `Ok`. Else whose doing it was, and why. One ask of the service, as `ensure` makes
-/// it for any song; the audio stays in the bank, so playing it asks nothing more.
-pub(crate) fn bank_as_trial(source: &Source, most: Duration, stop: &AtomicBool) -> Result<(), (crate::resilience::Failure, String)> {
+/// What became of a breaker's trial fetched into the bank (see `bank_as_trial`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Tried {
+    /// The whole song is in the bank, sent by the service tried: it answers.
+    Came,
+    /// The service tried didn't send it: whose doing, and why in words.
+    Failed(crate::resilience::Failure, String),
+    /// Nothing is said of the service tried (why, in words): let go of, this PC's own
+    /// doing (its drive), another service's answer, or a song being played took the
+    /// download over. The trial is given back, counting neither way.
+    Unsaid(String),
+}
+
+/// How long a trial fetched into the bank may take in all (`bank_as_trial`'s `most`,
+/// from the player): a slow line passes, as nothing is silent meanwhile.
+pub(crate) const TRIAL_MOST: Duration = Duration::from_secs(300);
+/// How long it may send nothing (at first, or partway) before it is given up on. The
+/// download's own guard is shorter (`FIRST_BYTES`, `STALLED`); this holds where that
+/// one isn't standing yet.
+#[cfg(not(test))]
+pub(crate) const TRIAL_STALL: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(crate) const TRIAL_STALL: Duration = Duration::from_secs(4);
+/// How often its holder is told it is still coming (`beat`), to keep its token.
+pub(crate) const TRIAL_BEAT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// Fetches `source` into the bank as the trial of its service's breaker (see
+/// `player::Engine::trial_ahead`): one try of that service, and only its own whole
+/// file, in the bank, says it answers.
+///
+/// One yt-dlp is started: no other way, no second go, no fresh playlist, nothing
+/// standing in (`Cache::trial`). It goes on for as long as it keeps coming, `most` at
+/// most, `beat` called now and then meanwhile (its holder keeps the token alive by it,
+/// and no one else: see `resilience::keep`). Nothing for `TRIAL_STALL`, `most` gone by,
+/// or `stop` set: it is ended, its yt-dlp with it, and let go of, unless a song being
+/// played waits for the same download by then (picked by hand: it is that song's).
+pub(crate) fn bank_as_trial(source: &Source, most: Duration, stop: &AtomicBool, beat: &dyn Fn()) -> Tried {
     use crate::resilience::{Failure, Fault};
-    let provider = provider_of(source);
+    let Some(tried) = provider_of(source) else { return Tried::Unsaid("a file here".into()) };
     if is_here(source) {
-        return Ok(());
+        // (Nothing was asked: nothing is known of the service.)
+        return Tried::Unsaid("it is in the bank already".into());
     }
     let cache = ensure_as(source.clone(), false, false, true);
     let begun = std::time::Instant::now();
+    let (mut seen, mut since, mut told) = (0, begun, begun);
+    let ended = |cache: Arc<Cache>, said: Tried| {
+        let_go(cache);
+        said
+    };
     while !cache.done.load(Ordering::Relaxed) {
-        if stop.load(Ordering::Relaxed) {
-            return Err((Failure { provider, fault: Fault::Held }, "let go of".into()));
+        // (A download begun for the bank before, or one a song being played took over:
+        // not this trial's one try.)
+        if !cache.trial.load(Ordering::Relaxed) {
+            return Tried::Unsaid("a song being played waits for it".into());
         }
-        if begun.elapsed() >= most {
-            // (Still arriving: the service answers, and the rest comes as it plays.)
-            if cache.bytes.load(Ordering::Relaxed) > 0 {
-                return Ok(());
-            }
-            return Err((Failure { provider, fault: if crate::net::up() { Fault::Passing } else { Fault::Offline } }, "it didn't come in time".into()));
+        if stop.load(Ordering::Relaxed) {
+            return ended(cache, Tried::Unsaid("let go of".into()));
+        }
+        let now = cache.bytes.load(Ordering::Relaxed);
+        if now != seen {
+            (seen, since) = (now, std::time::Instant::now());
+        }
+        if since.elapsed() >= TRIAL_STALL || begun.elapsed() >= most {
+            let why = if begun.elapsed() >= most { "it took too long to come" } else { "nothing came of it for too long" };
+            return ended(cache, Tried::Failed(Failure { provider: Some(tried), fault: if crate::net::up() { Fault::Passing } else { Fault::Offline } }, why.into()));
+        }
+        if told.elapsed() >= TRIAL_BEAT {
+            told = std::time::Instant::now();
+            beat();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if cache.whole.load(Ordering::Relaxed) || is_here(source) {
-        return Ok(());
-    }
     let why = cache.why.lock().unwrap().clone();
-    Err((failure_of(&cache, provider), why))
+    if !cache.trial.load(Ordering::Relaxed) {
+        return Tried::Unsaid("a song being played waited for it".into());
+    }
+    if cache.cancel.load(Ordering::Relaxed) {
+        return Tried::Unsaid("let go of".into());
+    }
+    // (The bank's drive wouldn't take it: this PC's doing, whatever came.)
+    if cache.disk.load(Ordering::Relaxed) {
+        return Tried::Unsaid(why);
+    }
+    let sent = cache.sent.lock().unwrap().map(provider);
+    if cache.whole.load(Ordering::Relaxed) {
+        // (Its own whole file, from the service tried. One sent by another, the upload
+        // of SoundCloud's that fits a matched song best, says nothing of this one.)
+        return if sent == Some(tried) && is_here(source) { Tried::Came } else { Tried::Unsaid("another service sent it".into()) };
+    }
+    if cache.offline.load(Ordering::Relaxed) || !crate::net::up() {
+        return Tried::Failed(Failure { provider: Some(tried), fault: Fault::Offline }, why);
+    }
+    match *cache.fault.lock().unwrap() {
+        // (What another service said, or this PC's own doing: nothing of the one tried.)
+        Some(noted) if noted.provider != Some(tried) => Tried::Unsaid(why),
+        Some(noted) => Tried::Failed(noted, why),
+        // (Broke off partway, or sent nothing and said nothing: the service's.)
+        None => Tried::Failed(Failure::of(tried, Fault::Passing), if why.is_empty() { "it broke off partway".into() } else { why }),
+    }
 }
 
 /// `ensure_for`; `trial`: as a breaker's trial (`bank_as_trial`), asked for though its
@@ -5288,7 +5368,10 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
     crate::pool::spawn(move || {
-        let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
+        let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !job.disk.load(Ordering::Relaxed);
+        // (A breaker's trial is one try of its service: no other way, no other go, and
+        // nothing standing in for it. See `bank_as_trial`.)
+        let once = || job.trial.load(Ordering::Relaxed);
         let service = service_of(&source);
         // (The SoundCloud uploads asked for this song, each once: see `download`.)
         let mut sounds = Vec::new();
@@ -5303,24 +5386,27 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
             note_fault(&job, service, crate::resilience::Fault::Held);
         }
         if empty() && !unanswering && !held_off(&source) && time_for_a_try(&job) {
-            fill_by(&job, &source, true, &mut sounds);
+            let sent = fill_by(&job, &source, true, &mut sounds);
+            *job.sent.lock().unwrap() = sent;
         }
         // (SoundCloud's has one way only: the thorough way is YouTube's JavaScript step,
         // so asking again was the same request twice more, over a minute's wait in all.
         // The same goes for SoundCloud's upload fitting a matched song: `sounds`.)
         let one_way = std::ptr::eq(service, &crate::limits::SOUNDCLOUD);
-        if empty() && !unanswering && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
+        if empty() && !once() && !unanswering && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
-            fill_by(&job, &source, false, &mut sounds);
+            let sent = fill_by(&job, &source, false, &mut sounds);
+            *job.sent.lock().unwrap() = sent;
         }
-        if empty() && !unanswering && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
+        if empty() && !once() && !unanswering && !one_way && !held_off(&source) && !gated(&source) && time_for_a_try(&job) {
             // YouTube now and then refuses a download outright; another go usually works.
             // (Straight away for the song being played: it is waited for.)
             if !job.playing.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(1500));
             }
             if time_for_a_try(&job) {
-                fill_by(&job, &source, false, &mut sounds);
+                let sent = fill_by(&job, &source, false, &mut sounds);
+                *job.sent.lock().unwrap() = sent;
             }
         }
         // Out of time for the song being played, with nothing come and nothing said:
@@ -5331,7 +5417,11 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
         // While refused the stand-in is SoundCloud's, kept only until YouTube answers
         // (decided now: the refusal may well have lapsed by the time it's here).
         let for_now = refused();
-        let stood_in = empty() && !unanswering && stand_in(&job, &source);
+        let stood_in = empty() && !once() && !unanswering && stand_in(&job, &source);
+        if stood_in {
+            // (Whatever sent it, it is not the song's own upload: no trial's answer.)
+            *job.sent.lock().unwrap() = None;
+        }
         if stood_in && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
             temps(|t| t.insert(key.clone(), false));
@@ -5832,7 +5922,7 @@ pub fn bring_cancellable(source: Source, cancel: &AtomicBool) -> Brought {
         return Brought::Waiting;
     }
     // Never fills the drive: a download stops at what's left for everything else.
-    if crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000) {
+    if crate::bank_place::paused_why().is_none() && !bank_has_room() {
         crate::bank::STOPPED.store(true, Ordering::Relaxed);
         return Brought::Waiting;
     }
@@ -5948,12 +6038,24 @@ pub(crate) static FAKE_PAGES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new
 #[cfg(test)]
 pub(crate) static FAKE_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// A fake download for a trial's tests, the same line for `sh` and `cmd`: its steps
+/// ("wait 2": two seconds) joined so each waits for the one before.
+#[cfg(test)]
+pub(crate) fn slowly(steps: &[&str]) -> String {
+    let step = |step: &&str| match step.strip_prefix("wait ") {
+        Some(secs) if cfg!(windows) => format!("ping -n {} 127.0.0.1 >nul", secs.parse::<u32>().unwrap() + 1),
+        Some(secs) => format!("sleep {secs}"),
+        None => (*step).to_owned(),
+    };
+    steps.iter().map(step).collect::<Vec<_>>().join(" && ")
+}
+
 /// In tests, the guard's waits (`FIRST_BYTES`, `STALLED`) for the fake download, in
 /// place of the usual: a test that is about the guard not stopping a download gives it
 /// longer than a busy PC can take to start one, so its answer never hangs on how long
 /// that took (see `fill`'s tests).
 #[cfg(test)]
-static GUARD_WAITS: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
+pub(crate) static GUARD_WAITS: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
 
 /// How long the guard waits for the first bytes, and for more once some came.
 fn guard_waits(quick: bool) -> (Duration, Duration) {
@@ -5981,6 +6083,49 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
     fill_by(cache, source, quick, &mut Vec::new());
 }
 
+/// Said of a song that came but couldn't be written into the bank.
+pub const WONT_WRITE: &str = "This song couldn't be saved to the song bank: its drive is full or can't be written to";
+
+/// What came for `cache` couldn't be written into the bank: said so, as this PC's
+/// doing (see `Cache::disk`), whatever is said of the service after.
+fn wont_write(cache: &Cache) {
+    cache.disk.store(true, Ordering::Relaxed);
+    *cache.why.lock().unwrap() = WONT_WRITE.into();
+    *cache.fault.lock().unwrap() = Some(crate::resilience::Failure::OWN);
+}
+
+/// In tests, the bank's drive taking nothing more for the song whose file's name
+/// holds these words (see `fill_by`).
+#[cfg(test)]
+pub(crate) static FAKE_DISK_FULL: Mutex<Option<String>> = Mutex::new(None);
+
+fn disk_refuses(_path: &std::path::Path) -> bool {
+    #[cfg(test)]
+    return FAKE_DISK_FULL.lock().unwrap().as_ref().is_some_and(|words| _path.to_string_lossy().contains(words.as_str()));
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// In tests, the bank having no room for another song, for the test's own thread
+    /// (see `bank_has_room`).
+    pub(crate) static FAKE_NO_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a song can be fetched into the bank now: its drive is there, it isn't
+/// being moved, and what is left on it is more than is kept for everything else.
+/// Asked before anything is asked of a service for the bank (`bring_cancellable`,
+/// `player::Engine::trial_ahead`): a download that can't be kept costs a request, and
+/// a trial one of the hour's checks, for nothing.
+pub(crate) fn bank_has_room() -> bool {
+    #[cfg(test)]
+    if FAKE_NO_ROOM.with(|no| no.get()) {
+        return false;
+    }
+    crate::bank_place::paused_why().is_none() && !crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000)
+}
+
 /// `fill`. `sounds`: the SoundCloud uploads asked for this song already (see
 /// `download`). The service that sent the song, if it came.
 fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>) -> Option<&'static crate::limits::Limiter> {
@@ -5988,7 +6133,10 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
     if cache.cancel.load(Ordering::Relaxed) {
         return None;
     }
-    let Ok(mut file) = std::fs::File::create(&cache.path) else { return None };
+    let Ok(mut file) = std::fs::File::create(&cache.path) else {
+        wont_write(cache);
+        return None;
+    };
     crate::trace(&format!("audio: asking {}", service_of(source).name));
     // (The e2e rate-limit stress test's own songs, as its services would send them.)
     #[cfg(feature = "e2e")]
@@ -6010,7 +6158,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
         // A download only the bank wants starts no yt-dlp while a song is getting ready
         // to be heard, and only a few run at once (see `jobs::background_slot`). The
         // song being played never waits here, nor one it joined meanwhile.
-        let _slot = match background_gated() && !cache.playing.load(Ordering::Relaxed) {
+        // (Nor a breaker's trial: it is the song heard next, and its token is held.)
+        let _slot = match background_gated() && !cache.playing.load(Ordering::Relaxed) && !cache.trial.load(Ordering::Relaxed) {
             true => {
                 let slot = crate::jobs::background_slot(&|| cache.cancel.load(Ordering::Relaxed) || cache.playing.load(Ordering::Relaxed), BACKGROUND_PATIENCE);
                 if cache.cancel.load(Ordering::Relaxed) {
@@ -6112,7 +6261,13 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
             let mut chunk = [0u8; 32 * 1024];
             loop {
                 match out.read(&mut chunk) {
-                    Ok(n) if n > 0 && !cache.cancel.load(Ordering::Relaxed) && file.write_all(&chunk[..n]).is_ok() => {
+                    Ok(n) if n > 0 && !cache.cancel.load(Ordering::Relaxed) => {
+                        // (The bank's drive full or gone: stopped, and said as this
+                        // PC's doing. The service sent what it was asked for.)
+                        if disk_refuses(&cache.path) || file.write_all(&chunk[..n]).is_err() {
+                            wont_write(cache);
+                            break;
+                        }
                         let _ = file.flush();
                         if cache.bytes.fetch_add(n as u64, Ordering::Relaxed) == 0 {
                             crate::trace("audio: first bytes arrived");
@@ -6121,7 +6276,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                     _ => break,
                 }
             }
-            if cache.cancel.load(Ordering::Relaxed) {
+            if cache.cancel.load(Ordering::Relaxed) || cache.disk.load(Ordering::Relaxed) {
                 stop();
             }
             // Its end: whether it finished its work (the song came whole) or stopped
@@ -6141,11 +6296,14 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
             crate::procs::kill(&mut child);
             let _ = child.wait();
         }
-        if ended && !cut.load(Ordering::Relaxed) && !cache.cancel.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) > 0 {
+        if ended && !cut.load(Ordering::Relaxed) && !cache.cancel.load(Ordering::Relaxed) && !cache.disk.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) > 0 {
             cache.whole.store(true, Ordering::Relaxed);
         }
+        if cache.disk.load(Ordering::Relaxed) {
+            break;
+        }
         let said = said.and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok()).unwrap_or_default();
-        if cut.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) == 0 && cache.why.lock().unwrap().is_empty() {
+        if cut.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) == 0 && cache.why.lock().unwrap().is_empty() && !cache.disk.load(Ordering::Relaxed) {
             *cache.why.lock().unwrap() = format!("{service} didn't send this song in time");
             note_fault(cache, of, if cache.offline.load(Ordering::Relaxed) { crate::resilience::Fault::Offline } else { crate::resilience::Fault::Passing });
         }
@@ -6204,7 +6362,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
                 // and one failure to the breakers however it ends (see `note_fault`).
                 cache.again.store(fault == crate::resilience::Fault::Passing && sound && pieces_failed(&lines), Ordering::Relaxed);
             }
-            if cache.again.swap(false, Ordering::Relaxed) && !asked_again && !cache.cancel.load(Ordering::Relaxed) && !held_off(source) && time_for_a_try(cache) {
+            // (A breaker's trial is asked once: see `Cache::trial`.)
+            if cache.again.swap(false, Ordering::Relaxed) && !asked_again && !cache.trial.load(Ordering::Relaxed) && !cache.cancel.load(Ordering::Relaxed) && !held_off(source) && time_for_a_try(cache) {
                 asked_again = true;
                 crate::trace("audio: SoundCloud's pieces wouldn't come; asked once more with a fresh playlist");
                 if let Some(upload) = asked_upload.as_ref() {
@@ -6220,7 +6379,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
         }
         // Nothing of the right length was found: take the top result instead.
         let retry = second_go(strict, matches!(source, Source::Match(..)), cache.bytes.load(Ordering::Relaxed) > 0, chosen(&key_of(source)).is_some());
-        if !retry {
+        if !retry || cache.trial.load(Ordering::Relaxed) {
             break;
         }
     }
@@ -7738,10 +7897,10 @@ mod tests {
         assert_eq!(*cache.fault.lock().unwrap(), Some(Failure::of(Provider::SoundCloud, Fault::Held)));
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(asked("tracks/9930001"), 0);
-        assert_eq!(bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false)), Ok(()));
+        assert_eq!(bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false), &|| {}), Tried::Came);
         assert_eq!(asked("tracks/9930001"), 1, "a trial asks once");
-        // (Here now: asked for again, nothing more goes out.)
-        assert_eq!(bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false)), Ok(()));
+        // (Here now: nothing more goes out, and nothing new is known of the service.)
+        assert!(matches!(bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false), &|| {}), Tried::Unsaid(_)));
         assert_eq!(asked("tracks/9930001"), 1);
         FAKE_PAGES.lock().unwrap().retain(|(page, _)| page != "keptout0001" && page != "tracks/9930001");
         for key in ["keptout0001", "soundcloud:9930001"] {
@@ -7750,6 +7909,137 @@ mod tests {
             let _ = std::fs::remove_file(bank().join(format!("{}.audio", key_of(&source))));
             let _ = std::fs::remove_file(bank().join(format!("{}.ok", key_of(&source))));
         }
+    }
+
+    fn trial_setup() -> std::sync::MutexGuard<'static, ()> {
+        let lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        crate::resilience::testing::fresh();
+        lock
+    }
+
+    fn trial_cleanup(ids: &[&str]) {
+        FAKE_PAGES.lock().unwrap().retain(|(page, _)| !ids.contains(&page.as_str()));
+        for id in ids {
+            let key = key_of(&Source::Video((*id).into(), None));
+            banked(|set| set.remove(&key));
+            for ext in ["audio", "ok", "id"] {
+                let _ = std::fs::remove_file(bank().join(format!("{key}.{ext}")));
+            }
+        }
+    }
+
+    /// A trial is one try of the service it tries: one yt-dlp started, no other way, no
+    /// second go, and nothing standing in. (It was the quick way, the thorough way and
+    /// again, then another upload or SoundCloud's in its place: a whole file from
+    /// those, and YouTube's breaker closed though YouTube never sent a thing.)
+    #[test]
+    fn a_trial_is_one_try_and_nothing_stands_in_for_it() {
+        let _lock = trial_setup();
+        let id = "trialonce01";
+        FAKE_PAGES.lock().unwrap().push((id.into(), "echo ERROR: nothing came 1>&2 && exit 1".into()));
+        // (What would stand in for it, were anything asked: another upload, found by
+        // the song's name, that sends at once.)
+        FAKE_PAGES.lock().unwrap().push(("ytsearch1:Trial Once Artist".into(), "echo a stand-in".into()));
+        let starts = || FAKE_ASKED.lock().unwrap().iter().filter(|p| p.as_str() == id).count();
+        let others = || FAKE_ASKED.lock().unwrap().iter().filter(|p| p.contains("Trial Once Artist")).count();
+        let source = Source::Video(id.into(), Some(("Trial Once Artist - Trial Once Song".into(), 200)));
+        let tried = bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false), &|| {});
+        assert!(matches!(&tried, Tried::Failed(f, _) if f.provider == Some(crate::resilience::Provider::YouTube)), "{tried:?}");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((starts(), others()), (1, 0), "asked more than once, or of another upload");
+        assert!(!is_here(&source) && !ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key_of(&source)));
+        FAKE_PAGES.lock().unwrap().retain(|(page, _)| !page.starts_with("ytsearch1:Trial Once Artist"));
+        trial_cleanup(&[id]);
+    }
+
+    /// A trial let go of (cancelled, or out of time) ends: its yt-dlp is stopped, and
+    /// the song is no longer listed as coming. (It ran on, its key kept.)
+    #[test]
+    fn a_trial_let_go_of_stops_its_download() {
+        let _lock = trial_setup();
+        let id = "trialstop01";
+        let late = std::env::temp_dir().join(format!("nb-trial-late-{}", std::process::id()));
+        let _ = std::fs::remove_file(&late);
+        *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(30), Duration::from_secs(30)));
+        FAKE_PAGES.lock().unwrap().push((id.into(), slowly(&["wait 3", &format!("echo late > \"{}\"", late.display())])));
+        let source = Source::Video(id.into(), None);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (theirs, stops) = (source.clone(), stop.clone());
+        let fetching = std::thread::spawn(move || bank_as_trial(&theirs, Duration::from_secs(20), &stops, &|| {}));
+        let begun = std::time::Instant::now();
+        while !FAKE_ASKED.lock().unwrap().iter().any(|p| p == id) && begun.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(fetching.join().unwrap(), Tried::Unsaid(_)));
+        let begun = std::time::Instant::now();
+        while ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key_of(&source)) && begun.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key_of(&source)), "still listed as coming");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!late.exists(), "its download ran on after it was let go of");
+        let asked = FAKE_ASKED.lock().unwrap().iter().filter(|p| p.as_str() == id).count();
+        *GUARD_WAITS.lock().unwrap() = None;
+        assert_eq!(asked, 1);
+        trial_cleanup(&[id]);
+    }
+
+    /// A slow file passes: the trial goes on for as long as it keeps coming, its holder
+    /// told now and then, and is answered once the whole file is in the bank. One that
+    /// breaks off partway is the service's failure, never an answer (some of it here
+    /// when the time was up counted as one), and never this PC's doing.
+    #[test]
+    fn a_slow_trial_passes_whole_and_one_that_breaks_off_does_not() {
+        use crate::resilience::{Failure, Fault, Provider};
+        let _lock = trial_setup();
+        let (slow, breaks) = ("trialslow01", "trialbrok01");
+        FAKE_PAGES.lock().unwrap().push((slow.into(), slowly(&["echo the first of it", "wait 1", "echo more of it", "wait 1", "echo the last of it"])));
+        FAKE_PAGES.lock().unwrap().push((breaks.into(), slowly(&["echo the first of it", "wait 1", "exit 1"])));
+        // (The download's own guard is not what this is about: see `GUARD_WAITS`.)
+        *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(30), Duration::from_secs(30)));
+        let beats = std::sync::atomic::AtomicUsize::new(0);
+        let source = Source::Video(slow.into(), None);
+        assert_eq!(bank_as_trial(&source, Duration::from_secs(30), &AtomicBool::new(false), &|| {
+            beats.fetch_add(1, Ordering::Relaxed);
+        }), Tried::Came);
+        assert!(is_here(&source) && beats.load(Ordering::Relaxed) >= 1, "its holder was never told it was still coming");
+        let source = Source::Video(breaks.into(), None);
+        let tried = bank_as_trial(&source, Duration::from_secs(30), &AtomicBool::new(false), &|| {});
+        assert!(matches!(&tried, Tried::Failed(f, _) if *f == Failure::of(Provider::YouTube, Fault::Passing)), "{tried:?}");
+        assert!(!is_here(&source));
+        *GUARD_WAITS.lock().unwrap() = None;
+        trial_cleanup(&[slow, breaks]);
+    }
+
+    /// What the bank's own drive wouldn't take is this PC's doing: said so, the
+    /// download stopped, and nothing held against the service.
+    #[test]
+    fn a_song_the_drive_wont_take_is_not_the_services_failure() {
+        let _lock = trial_setup();
+        let id = "trialdisk01";
+        FAKE_PAGES.lock().unwrap().push((id.into(), "echo some audio".into()));
+        let source = Source::Video(id.into(), None);
+        *FAKE_DISK_FULL.lock().unwrap() = Some(key_of(&source));
+        let tried = bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false), &|| {});
+        *FAKE_DISK_FULL.lock().unwrap() = None;
+        assert_eq!(tried, Tried::Unsaid(WONT_WRITE.into()));
+        assert!(!is_here(&source));
+        // (And for a song fetched as any other: its fault is this PC's.)
+        *FAKE_DISK_FULL.lock().unwrap() = Some(key_of(&source));
+        let cache = ensure(source.clone());
+        let begun = std::time::Instant::now();
+        while !cache.done.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        *FAKE_DISK_FULL.lock().unwrap() = None;
+        assert_eq!(*cache.fault.lock().unwrap(), Some(crate::resilience::Failure::OWN));
+        let asked = FAKE_ASKED.lock().unwrap().iter().filter(|p| p.as_str() == id).count();
+        assert_eq!(asked, 2, "asked again, another way, of a drive that is full");
+        trial_cleanup(&[id]);
     }
 
     /// The home folder is taken out of the whole text before anything else: a name
