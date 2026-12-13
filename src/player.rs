@@ -98,14 +98,28 @@ struct Going {
     bridge: Option<Track>,
     /// The last few played so, by uri: not picked again straight away.
     bridged: Vec<String>,
-    /// Songs passed over because their service wasn't answering, by uri, in the order
-    /// they would have played: each plays once when it answers again, and then the
-    /// queue goes on from where it was. At most `resilience::OWED_MOST`.
-    owed: std::collections::VecDeque<String>,
-    /// One of those is playing: the song (by uri) the queue goes on from after it.
-    detour: Option<String>,
-    /// The song that failed may be tried again by hand (see `State::can_retry`).
-    retry: bool,
+    /// Songs passed over because their service wasn't answering, in the order they
+    /// would have played: each plays once when it answers again, and then the queue
+    /// goes on from where it was. At most `resilience::OWED_MOST`. Each is one entry
+    /// of the queue (its tag, see `tags`, and its uri): the same song queued twice is
+    /// two entries, and only the one passed over is owed.
+    owed: std::collections::VecDeque<(u64, String)>,
+    /// One of those is playing: the entry the queue goes on from after it.
+    detour: Option<(u64, String)>,
+    /// The song that failed is not tried again by hand: it failed a second time, and
+    /// the queue is moving on from it (see `State::can_retry`).
+    retired: bool,
+    /// One tag for each entry of the queue, in the queue's order: who an entry is,
+    /// whatever is put in or taken out around it and however the queue is shuffled
+    /// (shuffle deals an order, never moves entries). Kept by every change of the
+    /// queue (see `State::tag_in`, `tag_out`); one that didn't keep them leaves them a
+    /// different length, and they are dealt afresh, nothing owed (see `tags_kept`).
+    tags: Vec<u64>,
+    /// The last tag dealt.
+    tagged: u64,
+    /// The queue's own move now on passes over what is only held back too (see
+    /// `State::advance_held`), not trying it "all the same".
+    strict: bool,
 }
 
 /// How many songs played while the queue waited are not picked again straight away.
@@ -140,6 +154,7 @@ fn turn_of(t: &Track) -> Turn {
     if crate::resilience::quarantined(&t.uri) {
         return Turn::Never;
     }
+    // (As `Engine::listening_along` and `hosting` are a test's own: see `along`.)
     if playable_now(t) {
         return Turn::Now;
     }
@@ -206,40 +221,90 @@ impl State {
     /// Whether the song that failed may be tried again by hand: not once it has failed
     /// a second time and the queue is moving on (see `Engine::song_failed`).
     pub fn can_retry(&self) -> bool {
-        self.failed && self.going.retry
+        self.failed && !self.going.retired
     }
 
-    /// The song `uri` waits for its service to answer again (see `Going::owed`), after
-    /// those waiting already. Past `resilience::OWED_MOST`, the newest is not kept:
-    /// those waiting longest play first.
-    fn owe(&mut self, uri: String) {
-        if !self.going.owed.contains(&uri) && self.going.owed.len() < crate::resilience::OWED_MOST {
-            self.going.owed.push_back(uri);
+    /// Whether every entry of the queue has its tag (see `Going::tags`); if not (the
+    /// queue was changed by something that keeps none), they are dealt afresh, and
+    /// nothing is owed or gone back to: what the old ones named is no longer known.
+    fn tags_kept(&mut self) {
+        if self.going.tags.len() != self.queue.len() {
+            let from = self.going.tagged;
+            self.going.tags = (1..=self.queue.len() as u64).map(|i| from + i).collect();
+            self.going.tagged = from + self.queue.len() as u64;
+            (self.going.owed, self.going.detour) = (Default::default(), None);
         }
     }
 
-    /// The song `uri` played: owed no longer.
-    fn paid(&mut self, uri: &str) {
-        self.going.owed.retain(|owed| owed != uri);
+    /// An entry was put into the queue at `pos` (the queue has it already).
+    fn tag_in(&mut self, pos: usize) {
+        if self.going.tags.len() + 1 == self.queue.len() && pos <= self.going.tags.len() {
+            self.going.tagged += 1;
+            self.going.tags.insert(pos, self.going.tagged);
+        }
     }
 
-    /// The first song owed whose service answers again. It stays owed until it plays
+    /// The entry at `pos` was taken out of the queue (the queue is without it already).
+    fn tag_out(&mut self, pos: usize) -> Option<u64> {
+        (self.going.tags.len() == self.queue.len() + 1 && pos < self.going.tags.len()).then(|| self.going.tags.remove(pos))
+    }
+
+    /// Where the entry tagged `tag` is in the queue now, if it is still there and still
+    /// the song `uri`.
+    fn entry(&self, tag: u64, uri: &str) -> Option<usize> {
+        if self.going.tags.len() != self.queue.len() {
+            return None;
+        }
+        self.going.tags.iter().position(|t| *t == tag).filter(|&i| self.queue[i].uri == uri)
+    }
+
+    /// The queue's entry `i` waits for its service to answer again (see `Going::owed`),
+    /// after those waiting already. Past `resilience::OWED_MOST`, the newest is not
+    /// kept: those waiting longest play first.
+    fn owe(&mut self, i: usize) {
+        self.tags_kept();
+        let (Some(&tag), Some(t)) = (self.going.tags.get(i), self.queue.get(i)) else { return };
+        if !self.going.owed.iter().any(|(owed, _)| *owed == tag) && self.going.owed.len() < crate::resilience::OWED_MOST {
+            self.going.owed.push_back((tag, t.uri.clone()));
+        }
+    }
+
+    /// The queue's entry `i` played: owed no longer.
+    fn paid(&mut self, i: usize) {
+        if let Some(&tag) = self.going.tags.get(i).filter(|_| self.going.tags.len() == self.queue.len()) {
+            self.going.owed.retain(|(owed, _)| *owed != tag);
+        }
+    }
+
+    /// The first entry owed whose service answers again. It stays owed until it plays
     /// (see `paid`): tried and failing again, it keeps its place among them. Those no
     /// longer in the queue, or failed for good since, are owed no more.
     fn owed_due(&mut self) -> Option<usize> {
-        let turns: Vec<Option<(usize, Turn)>> = self.going.owed.iter().map(|uri| self.queue.iter().position(|t| t.uri == *uri).map(|i| (i, turn_of(&self.queue[i])))).collect();
-        let mut turns = turns.iter();
-        self.going.owed.retain(|_| !matches!(turns.next(), Some(None | Some((_, Turn::Never)))));
-        self.going.owed.iter().filter_map(|uri| self.queue.iter().position(|t| t.uri == *uri)).find(|&i| turn_of(&self.queue[i]) == Turn::Now)
+        self.tags_kept();
+        let owed = std::mem::take(&mut self.going.owed);
+        let places: Vec<((u64, String), usize, Turn)> = owed.into_iter().filter_map(|(tag, uri)| self.entry(tag, &uri).map(|i| ((tag, uri), i, turn_of(&self.queue[i])))).filter(|(_, _, turn)| *turn != Turn::Never).collect();
+        let due = places.iter().find(|(_, _, turn)| *turn == Turn::Now).map(|(_, i, _)| *i);
+        self.going.owed = places.into_iter().map(|(owed, ..)| owed).collect();
+        due
     }
 
     /// Whether the queue waits on a service that isn't answering: a song owed, the
     /// queue's own song now, or one to come.
     fn stalled(&self) -> bool {
         let waits = |t: &Track| turn_of(t) == Turn::Unanswering;
-        self.going.owed.iter().any(|uri| self.queue.iter().any(|t| t.uri == *uri && turn_of(t) != Turn::Never))
+        self.going.owed.iter().any(|(tag, uri)| self.entry(*tag, uri).is_some_and(|i| turn_of(&self.queue[i]) != Turn::Never))
             || self.index.and_then(|i| self.queue.get(i)).is_some_and(waits)
             || self.coming(self.queue.len()).iter().any(waits)
+    }
+
+    /// The first song the queue waits on whose service is due its trial (its breaker
+    /// open, the wait over): one owed, else the queue's own song now. See
+    /// `Engine::trial_ahead`.
+    fn waiting_due(&mut self) -> Option<Track> {
+        self.tags_kept();
+        let due = |t: &Track| !crate::resilience::quarantined(&t.uri) && !youtube::is_banked(t) && needs(t).is_some_and(|p| crate::resilience::due(p));
+        let owed: Vec<usize> = self.going.owed.iter().filter_map(|(tag, uri)| self.entry(*tag, uri)).collect();
+        owed.into_iter().chain(self.index).filter_map(|i| self.queue.get(i)).find(|t| due(t)).cloned()
     }
 
     /// A song of this PC's is the song now, to be started, the queue staying where it
@@ -368,7 +433,7 @@ impl State {
             self.mine.remove(&t.uri);
         }
         self.going.bridge = None;
-        self.going.retry = false;
+        self.going.retired = false;
         self.index = Some(i);
         // (The length read was the last song's.)
         self.audio_len = None;
@@ -640,6 +705,7 @@ impl State {
         self.smart.songs.insert(t.uri.clone());
         self.once.insert(t.uri.clone());
         self.queue.insert(pos, t);
+        self.tag_in(pos);
         for h in self.order.iter_mut().filter(|h| **h >= pos) {
             *h += 1;
         }
@@ -823,6 +889,9 @@ impl State {
     /// Back one song: the one heard before this, in the order they played.
     fn back(&mut self) {
         let Some(cur) = self.index else { return };
+        // (The listener's own move: the queue is where they put it, and is not taken
+        // back later to where it was before a song passed over played.)
+        self.going.detour = None;
         // On the first song under Repeat: all, back round to the list's last (shuffled,
         // the last of this round's order).
         let round = self.repeat == Repeat::All;
@@ -847,6 +916,7 @@ impl State {
         for t in tracks {
             self.queue.push(t);
             let new = self.queue.len() - 1;
+            self.tag_in(new);
             if self.index.is_none() {
                 self.select(new);
                 if self.shuffle {
@@ -898,6 +968,8 @@ impl State {
     /// with shuffle on too (it is the party's, already).
     fn carry_on(&mut self, cur: Track, tracks: Vec<Track>) {
         self.queue = std::iter::once(cur).chain(tracks).collect();
+        self.going.tags.clear();
+        self.tags_kept();
         self.index = Some(0);
         self.order = (0..self.queue.len()).collect();
         self.at = 0;
@@ -919,7 +991,13 @@ impl State {
             self.order.insert(base + to, i);
         } else {
             let t = self.queue.remove(cur + 1 + from);
+            let tag = self.tag_out(cur + 1 + from);
             self.queue.insert(cur + 1 + to, t);
+            // (The same entry, elsewhere: it keeps its tag.)
+            match tag {
+                Some(tag) => self.going.tags.insert(cur + 1 + to, tag),
+                None => self.going.tags.clear(),
+            }
         }
     }
 
@@ -1000,8 +1078,13 @@ impl State {
         // Cleared stays cleared: autoplay's songs waiting unseen go too, and a batch on
         // its way is let go; more are picked only once another song starts.
         self.picks.new_run();
+        // (Nor is anything cleared owed, or gone back to: a song passed over while its
+        // service wasn't answering is one of those to come, and cleared with them.)
+        self.tags_kept();
+        (self.going.owed, self.going.detour) = (Default::default(), None);
         if !self.shuffle {
             self.queue.truncate(cur + 1);
+            self.going.tags.truncate(cur + 1);
         } else {
             // What has played stays, in the order it played (Back still walks it).
             let heard: Vec<usize> = self.order.iter().take(self.at + 1).copied().collect();
@@ -1009,6 +1092,8 @@ impl State {
             kept.sort_unstable();
             let queue = std::mem::take(&mut self.queue);
             self.queue = kept.iter().map(|&i| queue[i].clone()).collect();
+            let tags = std::mem::take(&mut self.going.tags);
+            self.going.tags = kept.iter().filter_map(|&i| tags.get(i).copied()).collect();
             let new = |i: usize| kept.binary_search(&i).unwrap_or(0);
             self.order = heard.iter().map(|&i| new(i)).collect();
             self.at = self.order.len().saturating_sub(1);
@@ -1180,6 +1265,9 @@ impl State {
     /// Takes a song that isn't playing out of the queue; the rest keep their order.
     fn take_out(&mut self, index: usize) {
         let t = self.queue.remove(index);
+        if self.tag_out(index).is_none() {
+            self.going.tags.clear();
+        }
         self.mine.remove(&t.uri);
         if let Some(cur) = self.index.filter(|cur| *cur > index) {
             self.index = Some(cur - 1);
@@ -1227,6 +1315,7 @@ impl State {
         let pos = if self.shuffle { i + 1 } else { (i + 1 + ahead).min(self.queue.len()) };
         self.mine.insert(track.uri.clone());
         self.queue.insert(pos, track);
+        self.tag_in(pos);
         for h in self.order.iter_mut().filter(|h| **h >= pos) {
             *h += 1;
         }
@@ -1253,6 +1342,7 @@ impl State {
         self.unsuggest(&track.uri);
         let Some(i) = self.index else { return self.append(vec![track]) };
         self.queue.insert(i + 1, track);
+        self.tag_in(i + 1);
         for h in self.order.iter_mut().filter(|h| **h > i) {
             *h += 1;
         }
@@ -1362,6 +1452,17 @@ impl State {
         self.advance_from(false, false, true)
     }
 
+    /// `advance_past_cut`, past a song that was never asked for or was turned away at
+    /// once (its service limits noobify or isn't answering, or this PC is offline): on
+    /// to the next that plays now, never to another held back the same, which would
+    /// be turned away in turn, and the one after it, round and round under Repeat.
+    fn advance_held(&mut self) -> bool {
+        self.going.strict = true;
+        let moved = self.advance_past_cut();
+        self.going.strict = false;
+        moved
+    }
+
     /// `advance` as the listener's own Next, past a song they just turned down: not
     /// taken as a skip of it (see `PlayerHandle::pass_over`).
     fn advance_past_turned_down(&mut self) -> bool {
@@ -1465,15 +1566,15 @@ impl State {
             return true;
         }
         // Back from a song that was owed: the queue goes on from where it was.
-        if let Some(uri) = self.going.detour.take() {
-            if let Some(i) = self.queue.iter().position(|t| t.uri == uri) {
+        if let Some((tag, uri)) = self.going.detour.take() {
+            if let Some(i) = self.entry(tag, &uri) {
                 (self.index, cur) = (Some(i), i);
             }
         }
         // A song passed over while its service wasn't answering plays now that it
         // does, once, before the queue goes on (see `Going::owed`).
         if let Some(i) = self.owed_due() {
-            self.going.detour = self.queue.get(cur).map(|t| t.uri.clone());
+            self.going.detour = self.going.tags.get(cur).copied().zip(self.queue.get(cur).map(|t| t.uri.clone()));
             self.select(i);
             return true;
         }
@@ -1497,7 +1598,7 @@ impl State {
                     }
                     turn => {
                         if turn == Turn::Unanswering {
-                            passed.push(self.queue[i].uri.clone());
+                            passed.push(i);
                         }
                         self.index = Some(i);
                         walked = self.step();
@@ -1515,6 +1616,11 @@ impl State {
             if cut && !crate::net::up() {
                 return false;
             }
+            // (Nor, past a song that was only held back (its service limiting noobify,
+            // or not answering), another that is held back the same: see `advance_held`.)
+            if self.going.strict {
+                return false;
+            }
             // None plays now. Where that is only a limit or being offline, the next is
             // tried anyway (another copy of it may be found); one failed for good, or
             // whose service isn't answering, is not: the queue stays where it is.
@@ -1528,8 +1634,8 @@ impl State {
                 None => {}
             }
         } else {
-            for uri in passed {
-                self.owe(uri);
+            for i in passed {
+                self.owe(i);
             }
         }
         match next {
@@ -1579,11 +1685,15 @@ impl State {
 /// may try it again by hand (see `State::can_retry`).
 fn stopped(s: &mut State, why: String, retry: bool) {
     (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(why), true, None);
-    s.going.retry = retry;
+    s.going.retired = !retry;
 }
 
 #[cfg(test)]
 thread_local! {
+    /// Whether this test's player makes a breaker's trial behind a song of this PC's
+    /// (see `Engine::trial_ahead`): it fetches the song for real, so only a test that
+    /// gives the download its own answer says so.
+    pub(crate) static TRIAL_AHEAD_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's own songs of this PC's to play while the queue waits (see `bridge_songs`).
     pub(crate) static BRIDGE_SONGS: std::cell::RefCell<Vec<Track>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1614,10 +1724,18 @@ impl Drop for Engine {
         self.crossfade_cancel();
         self.yt = None;
         // (Its trial, never told of, is another player's to take.)
-        if let Some((provider, _)) = self.trial.take() {
-            crate::resilience::release(provider);
-        }
+        self.give_back();
+        self.ahead_cancel();
     }
+}
+
+/// A breaker's trial out behind a song of this PC's (see `Engine::trial_ahead`): the
+/// service, the trial's token, the song fetched, and what stops waiting for it.
+struct TrialAhead {
+    provider: crate::resilience::Provider,
+    token: u64,
+    uri: String,
+    stop: Arc<AtomicBool>,
 }
 
 /// Whether a song plays without asking YouTube (see `turn_of`): from this PC, the
@@ -1631,7 +1749,10 @@ pub fn playable_now(t: &Track) -> bool {
         return youtube::is_banked(t) || matches!(crate::standin::ready(t), Some(crate::standin::StandIn::Local(_)));
     }
     let sound = || !crate::limits::SOUNDCLOUD.limited() && !crate::resilience::down(crate::resilience::Provider::SoundCloud);
-    (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || youtube::is_banked(t) || ((t.uri.starts_with("soundcloud:") || youtube::chose_sound(t)) && sound()) || crate::standin::ready(t).is_some()
+    // (A file found missing when its turn came is kept out for the session, see
+    // `Engine::song_failed`: not offered again a few seconds later, when the look at
+    // the disk that `local::missing` keeps has been let go of.)
+    (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri) && !crate::resilience::quarantined(&t.uri)) || youtube::is_banked(t) || ((t.uri.starts_with("soundcloud:") || youtube::chose_sound(t)) && sound()) || crate::standin::ready(t).is_some()
 }
 
 enum Cmd {
@@ -1712,6 +1833,14 @@ enum Cmd {
     /// and wins), or once a service that wasn't answering is due its trial (see
     /// `Engine::park`).
     MoveOn(u64),
+    /// While a song of this PC's plays in place of the queue's (load given), a
+    /// breaker's trial may be due: see `Engine::trial_ahead`.
+    TrialAhead(u64),
+    /// What became of the trial with this token, fetched behind a song of this PC's.
+    TrialDone(u64, Result<(), (crate::resilience::Failure, String)>),
+    /// A party began here while a song of this PC's played in place of the queue's:
+    /// see `Engine::end_bridge`.
+    EndBridge,
 }
 
 impl Cmd {
@@ -1720,7 +1849,7 @@ impl Cmd {
     /// Spotify connected (which songs wait on). The rest are reads through the session.
     fn foreground(&self) -> bool {
         match self {
-            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::MoveOn(_) | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::PartyMix(_) | Cmd::PartyMixStep(_) | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewReady(..) | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) => true,
+            Cmd::LoadCurrent(_) | Cmd::Play | Cmd::Pause | Cmd::Seek(..) | Cmd::Yt(..) | Cmd::Overdue(..) | Cmd::MoveOn(_) | Cmd::TrialAhead(_) | Cmd::TrialDone(..) | Cmd::EndBridge | Cmd::Rematch(..) | Cmd::Revoice(..) | Cmd::RevoiceGo(_) | Cmd::RevoiceCancel(_) | Cmd::Crossfade(_) | Cmd::CrossfadeChanged | Cmd::MixChanged | Cmd::PartyMix(_) | Cmd::PartyMixStep(_) | Cmd::Preview(_) | Cmd::PreviewStop | Cmd::PreviewReady(..) | Cmd::PreviewYt(..) | Cmd::PreviewStep(..) | Cmd::Connected(..) => true,
             Cmd::Connect | Cmd::Session(..) | Cmd::Radio(..) | Cmd::Artist(..) | Cmd::Similar(..) | Cmd::Albums(..) | Cmd::Releases(..) | Cmd::Album(..) | Cmd::Ahead | Cmd::Picks(_) => false,
         }
     }
@@ -2101,6 +2230,7 @@ impl PlayerHandle {
             listener: false,
             struck: None,
             trial: None,
+            ahead_trial: None,
             asking: None,
             fault: None,
             counted: None,
@@ -2276,9 +2406,18 @@ impl PlayerHandle {
             return;
         }
         let s = self.state.locked();
-        if s.index.is_some() && s.failed {
+        // (Not one that failed a second time and is being moved on from.)
+        if s.index.is_some() && s.can_retry() {
             drop(s);
             self.load_chosen();
+        }
+    }
+
+    /// A party began here while a song of this PC's played in place of the queue's
+    /// (see `along::share_from`): it ends, and the queue's own song is the song again.
+    pub fn end_bridge(&self) {
+        if self.state.locked().bridging() {
+            let _ = self.tx.send(Cmd::EndBridge);
         }
     }
 
@@ -2576,8 +2715,11 @@ impl PlayerHandle {
         }
         // Played to its end, or couldn't be played (nothing is loaded then to play on
         // from): started again, as a play of it would.
-        if s.ended || s.failed {
+        // (Not one that failed a second time: the queue is moving on from it after a
+        // beat, and a press of Play or Space in that beat doesn't bring it back.)
+        if s.ended || s.can_retry() {
             self.load_chosen();
+        } else if s.failed {
         } else {
             let _ = self.tx.send(if s.playing { Cmd::Pause } else { Cmd::Play });
         }
@@ -2880,12 +3022,15 @@ struct Engine {
     /// The song (by uri) the listener started that failed once, with no song played
     /// since: failing again, it is moved on from (see `song_failed`). Written there, and
     /// cleared by a song playing.
-    struck: Option<String>,
-    /// The breaker's one trial this player's song is (see `resilience`), and the load
-    /// it is: told of as the song plays or fails, given back when another load takes
-    /// its place or the player goes. Written by `load_at`, `playing_event`,
-    /// `song_failed` and `drop`.
-    trial: Option<(crate::resilience::Provider, u64)>,
+    struck: Option<(String, u64)>,
+    /// The breaker's one trial this player's song is (see `resilience`), the load it
+    /// is, and the trial's token: told of as the song plays or fails, given back when
+    /// another load takes its place or the player goes, always with that token.
+    /// Written by `load_at`, `playing_event`, `song_failed` and `drop`.
+    trial: Option<(crate::resilience::Provider, u64, u64)>,
+    /// A breaker's trial out behind a song of this PC's (see `trial_ahead`). Written
+    /// there, by `trial_done`, `begin` (a song picked by hand) and `drop`.
+    ahead_trial: Option<TrialAhead>,
     /// The service the song of this load is asked of, when it is not here already.
     asking: Option<crate::resilience::Provider>,
     /// Whose doing the failure about to be said was (see `youtube::Event::Fault`).
@@ -3378,6 +3523,13 @@ impl Engine {
                 (self.notify)();
             }
             Cmd::MoveOn(n) => self.move_on(n),
+            Cmd::TrialAhead(n) => {
+                if n == self.loads.load(Ordering::SeqCst) {
+                    self.trial_ahead();
+                }
+            }
+            Cmd::TrialDone(token, came) => self.trial_done(token, came),
+            Cmd::EndBridge => self.end_bridge(),
             // Meant for a song since replaced (or started over).
             Cmd::Seek(n, _) if n != self.loads.load(Ordering::SeqCst) => {}
             Cmd::Play | Cmd::Pause | Cmd::Seek(..) => {
@@ -3749,10 +3901,30 @@ impl Engine {
     /// anything, is given back, counting neither way.
     fn begin(&mut self, n: u64) {
         self.listener = self.chosen.load(Ordering::SeqCst) == n;
-        if let Some((provider, _)) = self.trial.take_if(|(_, of)| *of != n) {
-            crate::resilience::release(provider);
+        if let Some((provider, _, token)) = self.trial.take_if(|(_, of, _)| *of != n) {
+            crate::resilience::release(provider, token);
+        }
+        // (A song picked by hand cancels the trial out behind a song of this PC's, and
+        // wins: what it brings later changes nothing.)
+        if self.listener {
+            self.ahead_cancel();
         }
         (self.asking, self.fault) = (None, None);
+    }
+
+    /// The trial this player's song is, given back: it counts neither way.
+    fn give_back(&mut self) {
+        if let Some((provider, _, token)) = self.trial.take() {
+            crate::resilience::release(provider, token);
+        }
+    }
+
+    /// The trial out behind a song of this PC's, given back and no longer waited for.
+    fn ahead_cancel(&mut self) {
+        if let Some(ahead) = self.ahead_trial.take() {
+            ahead.stop.store(true, Ordering::Relaxed);
+            crate::resilience::release(ahead.provider, ahead.token);
+        }
     }
 
     /// Whether the song of load `n`, to be asked of `asked` (none: it is here), is
@@ -3765,8 +3937,8 @@ impl Engine {
         let Some(provider) = asked.filter(|_| !self.listener && self.trial.is_none()) else { return true };
         match crate::resilience::admit(provider) {
             crate::resilience::Admit::Yes => true,
-            crate::resilience::Admit::Trial => {
-                self.trial = Some((provider, n));
+            crate::resilience::Admit::Trial(token) => {
+                self.trial = Some((provider, n, token));
                 true
             }
             crate::resilience::Admit::No => {
@@ -4465,8 +4637,15 @@ impl Engine {
     /// Fetches the next few songs into the bank as `track` plays, so they start without
     /// a wait. Two: enough to start each next song at once, without asking YouTube for
     /// songs that may well be skipped.
+    ///
+    /// Only songs whose turn would be taken now: not one kept out for the session (it
+    /// was asked for again every lap), nor one whose service isn't answering or holds
+    /// noobify back. And none while a song of this PC's plays in place of the queue's:
+    /// what the queue waits for is asked only as a breaker's trial (`trial_ahead`).
+    /// (Listening along, the songs to come are the room's, and its host's to judge.)
     fn ahead(&self, track: &Track) {
-        let next = self.coming(2);
+        let guest = crate::along::listening_along();
+        let next: Vec<Track> = if self.state.locked().bridging() { Vec::new() } else { self.coming(2).into_iter().filter(|t| guest || turn_of(t) == Turn::Now).collect() };
         youtube::ahead(self.source_now(track).as_ref(), next.iter().filter_map(|t| self.source_now(t)).collect());
         // (While YouTube refuses this computer, stand-ins for the songs to come are
         // looked for: see `State::wanted_stand_ins`.)
@@ -4548,10 +4727,22 @@ impl Engine {
                 let n = self.loads.load(Ordering::SeqCst);
                 if self.counted != Some(n) {
                     self.counted = Some(n);
-                    (self.struck, self.trial, self.fault) = (None, None, None);
+                    let trial = self.trial.take().map(|(_, _, token)| token);
+                    (self.struck, self.fault) = (None, None);
                     if let Some(uri) = s.current().map(|t| t.uri.clone()) {
-                        crate::resilience::played(&uri, self.asking);
-                        s.paid(&uri);
+                        crate::resilience::played(&uri, self.asking, trial);
+                        if let Some(i) = s.index.filter(|_| !s.bridging()) {
+                            s.paid(i);
+                        }
+                    }
+                    // (No longer kept out of what is fetched ahead: see `song_failed`.)
+                    if let Some((_, Some(source))) = self.waited_on.as_ref().filter(|(of, _)| *of == n) {
+                        youtube::let_in(&youtube::key_of(source));
+                    }
+                    // A song of this PC's playing in place of the queue's: a breaker's
+                    // trial is taken behind it, as soon as one is due (`trial_ahead`).
+                    if s.bridging() {
+                        let _ = self.tx.send(Cmd::TrialAhead(n));
                     }
                 }
                 // A song started from a cover comes without its length: the audio
@@ -4620,6 +4811,14 @@ impl Engine {
                 if moved_on(self.started.as_ref(), self.loads.load(Ordering::SeqCst), s.current()) {
                     return;
                 }
+                // A song of this PC's that played in place of the queue's: a trial due
+                // by now is taken behind the next one, never as the song after it
+                // started in silence (see `trial_ahead`).
+                if s.bridging() {
+                    drop(s);
+                    self.trial_ahead();
+                    s = state.locked();
+                }
                 if s.advance(true) {
                     load_current(&self.tx, &self.loads);
                 } else if !self.wait_out(s, None) {
@@ -4631,9 +4830,7 @@ impl Engine {
             youtube::Event::Fault(failure) => self.fault = Some(failure),
             youtube::Event::Cut => {
                 // (Offline says nothing of the service: a trial is given back.)
-                if let Some((provider, _)) = self.trial.take() {
-                    crate::resilience::release(provider);
-                }
+                self.give_back();
                 if s.advance_past_cut() {
                     load_current(&self.tx, &self.loads);
                 } else {
@@ -4645,9 +4842,7 @@ impl Engine {
             }
             youtube::Event::Failed(_) if !crate::net::up() && s.advance_past_cut() => {
                 self.fault = None;
-                if let Some((provider, _)) = self.trial.take() {
-                    crate::resilience::release(provider);
-                }
+                self.give_back();
                 load_current(&self.tx, &self.loads);
             }
             // The music video's own sound, which YouTube turned out to refuse for good
@@ -4687,7 +4882,7 @@ impl Engine {
         self.waiting = None;
         self.yt = None;
         let failure = self.fault.take().unwrap_or(crate::resilience::Failure::OWN);
-        let trial = self.trial.take().is_some();
+        let trial = self.trial.take().map(|(_, _, token)| token);
         let n = self.loads.load(Ordering::SeqCst);
         let state = self.state.clone();
         let mut s = state.locked();
@@ -4695,16 +4890,34 @@ impl Engine {
             (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(why), true, None);
             return;
         };
-        let following = crate::along::following().is_some();
+        let following = crate::along::listening_along();
         let outcome = crate::resilience::failed(&track.uri, failure, !self.listener, trial);
+        // A file of this PC's that isn't there, come up by itself: kept out for the
+        // session (one in a list under Repeat failed again every lap). Pressed, it is
+        // the listener's to try: found again, it plays and is let back in.
+        if !self.listener && failure.provider.is_none() && crate::local::is_local(&track.uri) && crate::local::quick(&track.uri).is_none() {
+            crate::resilience::quarantine(&track.uri);
+        }
+        // (One kept out is not fetched ahead either: see `youtube::keep_out`.)
+        if crate::resilience::quarantined(&track.uri)
+            && let Some((_, Some(source))) = self.waited_on.as_ref().filter(|(of, _)| *of == n)
+        {
+            youtube::keep_out(&youtube::key_of(source));
+        }
         // (Its service not answering, it waits its turn: played once it answers again.)
         let unanswered = matches!(failure.fault, Fault::Passing | Fault::Held) && failure.provider.is_some_and(crate::resilience::down);
         if unanswered && !s.bridging() && !following {
-            s.owe(track.uri.clone());
+            if let Some(i) = s.index {
+                s.owe(i);
+            }
         }
         if self.listener {
-            if self.struck.as_deref() != Some(track.uri.as_str()) {
-                self.struck = Some(track.uri);
+            // "A second time": the same song, no song played between, and within
+            // `resilience::SECOND_FAILURE_WITHIN_MS` of the first.
+            let now = crate::resilience::now_ms();
+            let second = self.struck.as_ref().is_some_and(|(uri, at)| *uri == track.uri && now.saturating_sub(*at) < crate::resilience::SECOND_FAILURE_WITHIN_MS);
+            if !second {
+                self.struck = Some((track.uri, now));
                 stopped(&mut s, why, true);
                 return;
             }
@@ -4739,15 +4952,22 @@ impl Engine {
             stopped(&mut s, why, true);
             return;
         }
-        self.go_on(s, Some((track.name, why)));
+        // (Never asked for, or turned away at once: not on to another held the same.)
+        let held = matches!(failure.fault, Fault::Refused | Fault::Held | Fault::Offline);
+        self.go_on(s, Some((track.name, why)), held);
     }
 
     /// The queue goes on by itself from the song now on, which couldn't be played
     /// (`passed`: its name and why, said for a moment over the next): to the next that
     /// plays; with none, the queue waiting on a service that isn't answering, to a
     /// song of this PC's meanwhile (`wait_out`); else it stays, saying why.
-    fn go_on(&mut self, mut s: std::sync::MutexGuard<'_, State>, passed: Option<(String, String)>) {
-        if s.advance_past_cut() {
+    ///
+    /// `held`: the song was never asked for, or was turned away at once (its service
+    /// limits noobify or isn't answering, this PC is offline). The next is then only
+    /// one that plays now (`State::advance_held`): a queue of songs all held the same
+    /// was gone round and round, each turned away in turn, without end under Repeat.
+    fn go_on(&mut self, mut s: std::sync::MutexGuard<'_, State>, passed: Option<(String, String)>, held: bool) {
+        if if held { s.advance_held() } else { s.advance_past_cut() } {
             drop(s);
             let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some((name, why)) = passed {
@@ -4760,8 +4980,10 @@ impl Engine {
         let why = passed.map(|(_, why)| why);
         if !self.wait_out(s, why.clone()) {
             let mut s = self.state.locked();
-            if let Some(why) = why {
-                stopped(&mut s, why, true);
+            match why {
+                Some(why) => stopped(&mut s, why, true),
+                // (Nowhere to move on to after the beat: it stays, theirs to try again.)
+                None => s.going.retired = false,
             }
         }
     }
@@ -4791,13 +5013,18 @@ impl Engine {
     /// Not in a listening party or a room, either side: everyone there hears the
     /// host's queue. Whether it took over (else the caller ends or stops as before).
     fn wait_out(&mut self, s: std::sync::MutexGuard<'_, State>, why: Option<String>) -> bool {
-        if !crate::net::up() || !s.stalled() || crate::along::following().is_some() || crate::along::started() {
+        if !crate::net::up() || !s.stalled() || crate::along::listening_along() {
             return false;
         }
+        // In a party started here, or with anyone listening along, no song of this
+        // PC's plays in the queue's place: everyone there hears the host's queue. The
+        // queue's song waits, saying so plainly, and is tried again by itself as its
+        // breaker's trial comes due (`park`), starting again once one works.
+        let hosting = crate::along::party_on();
         let (recent, n) = (s.going.bridged.clone(), self.loads.load(Ordering::SeqCst));
         // (Looked for with the state let go: the files here may be many.)
         drop(s);
-        let songs = bridge_songs();
+        let songs = if hosting { Vec::new() } else { bridge_songs() };
         let mut s = self.state.locked();
         if self.loads.load(Ordering::SeqCst) != n {
             return true; // the listener asked for something else meanwhile
@@ -4812,7 +5039,7 @@ impl Engine {
                 load_current(&self.tx, &self.loads);
             }
             None => {
-                let words = why.unwrap_or_else(|| crate::resilience::parked_words().to_owned());
+                let words = why.filter(|_| !hosting).unwrap_or_else(|| crate::resilience::parked_words().to_owned());
                 stopped(&mut s, words, true);
                 drop(s);
                 self.park(n);
@@ -4835,7 +5062,7 @@ impl Engine {
     /// `Cmd::MoveOn`: the song of load `n` failed and still is the song (no press since,
     /// which would be another load): the queue goes on from it by itself.
     fn move_on(&mut self, n: u64) {
-        if n != self.loads.load(Ordering::SeqCst) || crate::along::following().is_some() {
+        if n != self.loads.load(Ordering::SeqCst) || crate::along::listening_along() {
             return;
         }
         let state = self.state.clone();
@@ -4844,7 +5071,121 @@ impl Engine {
             return;
         }
         (self.listener, self.struck) = (false, None);
-        self.go_on(s, None);
+        self.go_on(s, None, false);
+        (self.notify)();
+    }
+
+    /// While a song of this PC's plays in place of the queue's, the trial of a service
+    /// that wasn't answering is made behind it, never as a song started in silence:
+    /// the first song the queue waits on whose breaker is due is fetched into the bank
+    /// as that trial (one token, one unit of YouTube's hour where it is YouTube's, as
+    /// a song started as the trial takes), within the time a song may take to start.
+    ///
+    /// Arrived, the breaker closes and the song plays, from the bank and with nothing
+    /// more asked, when the song of this PC's ends (`trial_done`). Failed, the next wait
+    /// is set and the songs of this PC's play on. A song picked by hand meanwhile
+    /// cancels it and wins (`begin`).
+    ///
+    /// Not listening along, nor with a party on (no song of this PC's plays there).
+    /// Nor when nothing can be fetched into the bank now (its drive is away, or it is
+    /// being moved): the trial is then the song's own start, as it is with no song of
+    /// this PC's to play, and may be heard as a wait while it is tried.
+    fn trial_ahead(&mut self) {
+        if self.ahead_trial.is_some() || crate::along::listening_along() || crate::along::party_on() || crate::bank_place::paused_why().is_some() {
+            return;
+        }
+        // (In tests, only where one says so, with its own answer for the download.)
+        #[cfg(test)]
+        if !TRIAL_AHEAD_HERE.with(|here| here.get()) {
+            return;
+        }
+        let n = self.loads.load(Ordering::SeqCst);
+        let state = self.state.clone();
+        let mut s = state.locked();
+        if !s.bridging() {
+            return;
+        }
+        let due = s.waiting_due();
+        drop(s);
+        let taken = due.and_then(|track| {
+            let source = self.source_now(&track)?;
+            let provider = youtube::asked_of(&source)?;
+            match crate::resilience::admit(provider) {
+                crate::resilience::Admit::Trial(token) => Some((track, source, provider, token)),
+                _ => None,
+            }
+        });
+        let Some((track, source, provider, token)) = taken else {
+            // None due (or nothing left to spend on one): looked at again when one is.
+            self.trial_ahead_later(n);
+            return;
+        };
+        crate::trace(&format!("player: {} is tried behind the song playing, as {}'s trial", track.uri, provider.name()));
+        let stop = Arc::new(AtomicBool::new(false));
+        self.ahead_trial = Some(TrialAhead { provider, token, uri: track.uri, stop: stop.clone() });
+        let tx = self.tx.clone();
+        crate::pool::spawn(move || {
+            let came = youtube::bank_as_trial(&source, LIMIT, &stop);
+            let _ = tx.send(Cmd::TrialDone(token, came));
+        });
+    }
+
+    /// `trial_ahead` again for the load `n` once the first open breaker's trial is due,
+    /// if that is still to come: once a call, and only for a wait that is one.
+    fn trial_ahead_later(&mut self, n: u64) {
+        let Some(wait) = crate::resilience::due_in().filter(|wait| !wait.is_zero()) else { return };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait + std::time::Duration::from_millis(250)).await;
+            let _ = tx.send(Cmd::TrialAhead(n));
+        });
+    }
+
+    /// `Cmd::TrialDone`: what became of the trial with `token`, made behind a song of
+    /// this PC's (`trial_ahead`). One cancelled since (a song picked by hand, the
+    /// player gone) says nothing any more.
+    fn trial_done(&mut self, token: u64, came: Result<(), (crate::resilience::Failure, String)>) {
+        let Some(ahead) = self.ahead_trial.take_if(|ahead| ahead.token == token) else { return };
+        let n = self.loads.load(Ordering::SeqCst);
+        match came {
+            Ok(()) => {
+                crate::resilience::answered(ahead.provider, ahead.token);
+                crate::trace(&format!("player: {} came; it plays when the song playing ends", ahead.uri));
+                // (Nothing playing any more, the queue's song waiting: on to it now.)
+                if self.state.locked().failed {
+                    self.move_on(n);
+                }
+            }
+            Err((failure, why)) => {
+                crate::trace(&format!("player: {} didn't come as {}'s trial ({why}); the songs here play on", ahead.uri, ahead.provider.name()));
+                crate::resilience::failed(&ahead.uri, failure, true, Some(ahead.token));
+                self.trial_ahead_later(n);
+            }
+        }
+        (self.notify)();
+    }
+
+    /// `Cmd::EndBridge`: a party began here while a song of this PC's played in place
+    /// of the queue's. It stops, and the queue's own song is the song again: the next
+    /// that plays now is started, or the queue waits as a host's does (`wait_out`).
+    fn end_bridge(&mut self) {
+        let state = self.state.clone();
+        let mut s = state.locked();
+        if s.going.bridge.take().is_none() {
+            return;
+        }
+        crate::trace("player: a party began; the song played while the queue waited ends");
+        self.crossfade_cancel();
+        self.yt = None;
+        self.waiting = None;
+        (s.playing, s.loading) = (false, false);
+        self.go_on(s, None, true);
+        let mut s = state.locked();
+        if !s.loading && !s.failed {
+            let words = crate::resilience::parked_words().to_owned();
+            stopped(&mut s, words, true);
+        }
+        drop(s);
         (self.notify)();
     }
 
@@ -6449,6 +6790,41 @@ mod tests {
         /// Every song that played, in order.
         played: Vec<String>,
         _rt: tokio::runtime::Runtime,
+        _gates: Gates,
+    }
+
+    thread_local! {
+        static GATES_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The services' shared gates (see `limits::tests::lock`), this test's while it
+    /// has a `Rig`: what a song's turn is reads them, and another test closing one
+    /// meanwhile would change it. (A test with two rigs holds them once.)
+    struct Gates(Option<std::sync::MutexGuard<'static, ()>>);
+
+    impl Gates {
+        fn take() -> Gates {
+            let first = GATES_HELD.with(|held| {
+                held.set(held.get() + 1);
+                held.get() == 1
+            });
+            let guard = first.then(crate::limits::tests::lock);
+            if first {
+                crate::limits::tests::open(&crate::limits::YOUTUBE);
+                crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+            }
+            Gates(guard)
+        }
+    }
+
+    impl Drop for Gates {
+        fn drop(&mut self) {
+            GATES_HELD.with(|held| held.set(held.get() - 1));
+            if self.0.is_some() {
+                crate::limits::tests::open(&crate::limits::YOUTUBE);
+                crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+            }
+        }
     }
 
     fn tune(uri: &str) -> Track {
@@ -6457,14 +6833,19 @@ mod tests {
 
     impl Rig {
         fn new(queue: Vec<Track>) -> Rig {
+            let gates = Gates::take();
             crate::resilience::testing::fresh();
             BRIDGE_SONGS.with(|b| b.borrow_mut().clear());
+            // (Neither in a party nor listening along, whatever the tests beside it do.)
+            crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(false)));
+            crate::along::HOSTING_HERE.with(|h| h.set(Some(false)));
+            TRIAL_AHEAD_HERE.with(|here| here.set(false));
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             let (engine, _tx, lanes, state) = test_engine();
             *state.locked() = State { index: Some(0), ..with_queue(queue) };
             // (No load is the listener's until they press: see `press`.)
             engine.chosen.store(u64::MAX, Ordering::SeqCst);
-            Rig { engine, lanes, state, number: 0, asked: Vec::new(), played: Vec::new(), _rt: rt }
+            Rig { engine, lanes, state, number: 0, asked: Vec::new(), played: Vec::new(), _rt: rt, _gates: gates }
         }
 
         fn now(&self) -> String {
@@ -6566,6 +6947,64 @@ mod tests {
         fn asks_of(&self, provider: Provider) -> usize {
             self.asked.iter().filter(|(_, p)| *p == provider).count()
         }
+
+        /// The player's own loop, for real: the song now is started through
+        /// `Engine::load_at`, and everything the player and the song's download send is
+        /// taken up through `Engine::command`, until nothing more comes and no song is
+        /// on its way, or `most` songs have been started. How many were. (Nothing is
+        /// asked of any service: a test closes its gate, or gives it a fake answer.)
+        fn real(&mut self, most: usize) -> usize {
+            let mut starts = 0;
+            let mut next = Some(Cmd::LoadCurrent(self.engine.loads.load(Ordering::SeqCst)));
+            let (begun, mut quiet) = (Instant::now(), Instant::now());
+            while begun.elapsed() < std::time::Duration::from_secs(20) {
+                let cmd = match next.take().or_else(|| self.lanes.try_recv().ok()) {
+                    Some(cmd) => cmd,
+                    None => {
+                        if !self.state.locked().loading && quiet.elapsed() > std::time::Duration::from_millis(400) {
+                            break;
+                        }
+                        self._rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(10)).await });
+                        continue;
+                    }
+                };
+                quiet = Instant::now();
+                if matches!(cmd, Cmd::LoadCurrent(n) if n == self.engine.loads.load(Ordering::SeqCst)) {
+                    starts += 1;
+                    if starts > most {
+                        break;
+                    }
+                }
+                self._rt.block_on(self.engine.command(cmd));
+            }
+            starts
+        }
+
+        /// What the player sent itself is taken up through `Engine::command` (but a
+        /// song's start, which is said back: a test starts it as it likes), until
+        /// `until` or five seconds have gone.
+        fn take_up(&mut self, until: &dyn Fn(&Rig) -> bool) -> bool {
+            let begun = Instant::now();
+            let mut load = false;
+            while begun.elapsed() < std::time::Duration::from_secs(5) {
+                match self.lanes.try_recv() {
+                    Ok(Cmd::LoadCurrent(n)) => load |= n == self.engine.loads.load(Ordering::SeqCst),
+                    Ok(cmd) => self._rt.block_on(self.engine.command(cmd)),
+                    Err(_) if until(self) => break,
+                    Err(_) => self._rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(10)).await }),
+                }
+            }
+            load
+        }
+
+        /// SoundCloud's breaker open (three of its songs failed), `after` on.
+        fn open_breaker(&self, provider: Provider, after: u64) {
+            for i in 0..crate::resilience::TRIP {
+                crate::resilience::failed(&format!("{}:opens{i}", provider.name()), Failure::of(provider, Fault::Passing), true, None);
+            }
+            assert!(crate::resilience::down(provider));
+            crate::resilience::testing::pass(after);
+        }
     }
 
     fn always_down(_: &str, _: Provider, _: u64) -> Result<(), Fault> {
@@ -6592,7 +7031,7 @@ mod tests {
         // None of the ten is lost: the one that opened the breaker and those passed
         // over wait, in order, for SoundCloud to answer (the first two failed before
         // anything was known of it, as any song fails).
-        let owed: Vec<String> = rig.state.locked().going.owed.iter().cloned().collect();
+        let owed: Vec<String> = rig.state.locked().going.owed.iter().map(|(_, uri)| uri.clone()).collect();
         assert_eq!(owed, (2..10).map(|i| format!("soundcloud:{i}")).collect::<Vec<_>>());
         assert!(!rig.state.locked().queue.iter().any(|t| crate::resilience::quarantined(&t.uri)));
     }
@@ -6874,8 +7313,12 @@ mod tests {
         let before = one.asked.len();
         one.move_on();
         assert!(!one.pump() && one.asked.len() == before, "a second trial beside the first");
-        // The window closes with its trial out: given back, the first's to take.
+        // The window closes with its trial out: given back, the first's to take, once
+        // the least between two trials has gone by (not at once: each takes a check).
         drop(other);
+        one.move_on();
+        assert!(!one.pump() && one.asked.len() == before, "a trial given back was due again at once");
+        crate::resilience::testing::pass(crate::resilience::TRIAL_FLOOR_MS);
         one.move_on();
         assert!(one.pump());
         assert!(one.start().is_some() && one.engine.trial.is_some());
@@ -6883,8 +7326,479 @@ mod tests {
         one.press();
         one.engine.begin(one.engine.loads.load(Ordering::SeqCst));
         assert!(one.engine.trial.is_none());
-        assert_eq!(crate::resilience::admit(Provider::YouTube), crate::resilience::Admit::Trial);
+        assert_eq!(crate::resilience::admit(Provider::YouTube), crate::resilience::Admit::No);
+        crate::resilience::testing::pass(crate::resilience::TRIAL_FLOOR_MS);
+        assert!(matches!(crate::resilience::admit(Provider::YouTube), crate::resilience::Admit::Trial(_)));
         assert_eq!(crate::resilience::testing::taken(), 3);
+    }
+
+
+    // ---- Waits, trials and songs kept out, through the player's real paths.
+
+    /// A queue of one service's songs, that service holding noobify back (its own
+    /// limit), under Repeat: all. Each song was turned away at once and the next of
+    /// the same service started, round and round without end; with its breaker open
+    /// and due, each was even let through as a trial first. Now nothing is let
+    /// through as a trial while the service limits noobify, and a song turned away
+    /// leads only to one that plays now: with none, the queue stops, saying why.
+    /// Through `load_at`, the download's own refusal and `song_failed`.
+    #[test]
+    fn a_queue_of_a_held_services_songs_is_not_gone_round_and_round() {
+        for breaker_due in [true, false] {
+            let mut rig = Rig::new((0..4).map(|i| tune(&format!("soundcloud:99170{i}"))).collect());
+            rig.state.locked().repeat = Repeat::All;
+            if breaker_due {
+                rig.open_breaker(Provider::SoundCloud, crate::resilience::BACKOFF_MS[0]);
+            }
+            crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
+            *youtube::FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
+            let starts = rig.real(40);
+            *youtube::FAKE_DOWNLOAD.lock().unwrap() = None;
+            assert!(starts <= 2, "breaker due {breaker_due}: {starts} songs started, one after another, of a service holding noobify back");
+            let s = rig.state.locked();
+            assert!(s.failed && !s.loading && s.error.is_some(), "it stops, saying why");
+            assert_eq!(crate::resilience::testing::taken_of(Provider::SoundCloud), 0, "a trial let through while SoundCloud limits noobify");
+        }
+    }
+
+    /// The breaker's side of the same: its trial is never let through while the service limits
+    /// noobify; the wait is set again instead, and what is spent is nothing.
+    #[test]
+    fn no_trial_is_let_through_while_its_service_limits_noobify() {
+        let rig = Rig::new(vec![tune("soundcloud:1")]);
+        for (provider, gate) in [(Provider::SoundCloud, &crate::limits::SOUNDCLOUD), (Provider::YouTube, &crate::limits::YOUTUBE)] {
+            rig.open_breaker(provider, crate::resilience::BACKOFF_MS[0]);
+            crate::limits::tests::hold(gate);
+            assert_eq!(crate::resilience::admit(provider), crate::resilience::Admit::No);
+            assert!(crate::resilience::down(provider), "due again at once");
+            crate::limits::tests::open(gate);
+            crate::resilience::testing::pass(crate::resilience::BACKOFF_MS[0] * 2);
+            assert!(matches!(crate::resilience::admit(provider), crate::resilience::Admit::Trial(_)));
+        }
+        assert_eq!((crate::resilience::testing::taken(), crate::resilience::testing::taken_of(Provider::SoundCloud)), (1, 1));
+    }
+
+    /// A song of this PC's playing while the queue waits is never handed to a room:
+    /// not with Discord's status alone (no party started), where it was. And a party
+    /// that begins while one plays asks the player to end it. Through `share_from`,
+    /// which is `share_playing` but for where the player and the settings come from.
+    #[test]
+    fn a_song_played_while_the_queue_waits_is_never_handed_to_a_room() {
+        let (_keep, files) = Locals::new("res-share", 1);
+        let state = Mutex::new(State { index: Some(0), ..with_queue(vec![tune("yt:a"), tune("yt:b")]) });
+        (state.locked().loading, state.locked().playing) = (false, true);
+        let handed = std::cell::RefCell::new(Vec::new());
+        let hand = |now: Option<(&Track, u32, bool)>, _: &[Track], _: Option<Option<i64>>| handed.borrow_mut().push(now.map(|(t, ..)| t.uri.clone()));
+        assert!(!crate::along::share_from(&state, false, true, true, &hand));
+        assert_eq!(*handed.borrow(), [Some("yt:a".to_owned())]);
+        state.locked().bridge(files[0].clone());
+        (state.locked().loading, state.locked().playing) = (false, true);
+        // Discord's status on, no party: nothing goes to the room.
+        assert!(!crate::along::share_from(&state, false, true, true, &hand));
+        // A party on (it began meanwhile): nothing either, and the player is to end it.
+        assert!(crate::along::share_from(&state, true, false, true, &hand));
+        assert!(crate::along::share_from(&state, true, true, true, &hand));
+        assert_eq!(handed.borrow().len(), 1, "handed to the room: {:?}", handed.borrow());
+        // Back on the queue's own song, it is shared as ever.
+        state.locked().select(1);
+        (state.locked().loading, state.locked().playing) = (false, true);
+        assert!(!crate::along::share_from(&state, true, false, true, &hand));
+        assert_eq!(handed.borrow().last(), Some(&Some("yt:b".to_owned())));
+    }
+
+    /// A host whose services are all down: no song of this PC's plays in the
+    /// queue's place (everyone hears the host's queue). The queue's song waits, saying
+    /// so plainly, is tried again as the breaker's trial comes due, and the music
+    /// starts again by itself once one works. And a party begun while a song of this
+    /// PC's plays ends it.
+    #[test]
+    fn a_host_waits_saying_so_and_starts_again_by_itself() {
+        let (_keep, files) = Locals::new("res-host", 2);
+        let mut rig = Rig::new((0..5).map(|i| tune(&format!("yt:{i}"))).collect());
+        BRIDGE_SONGS.with(|b| *b.borrow_mut() = files.clone());
+        crate::along::HOSTING_HERE.with(|h| h.set(Some(true)));
+        rig.run(10, &always_down);
+        {
+            let s = rig.state.locked();
+            assert!(!s.bridging(), "a song from a file here played in a party");
+            assert!(s.failed && s.error.as_deref() == Some(crate::resilience::parked_words()), "{:?}", s.error);
+        }
+        assert_eq!(rig.asks_of(Provider::YouTube), crate::resilience::TRIP);
+        // The trial comes due: tried again by itself, and it plays.
+        crate::resilience::testing::pass(crate::resilience::BACKOFF_MS[0] + 6_000);
+        rig.move_on();
+        assert!(rig.pump());
+        assert_eq!(rig.start(), Some(Some(Provider::YouTube)));
+        rig.plays();
+        assert!(!rig.state.locked().failed && rig.state.locked().playing && !crate::resilience::down(Provider::YouTube));
+        // Not hosting, a song of this PC's plays meanwhile; a party beginning ends it.
+        let mut rig = Rig::new((0..5).map(|i| tune(&format!("yt:{i}"))).collect());
+        BRIDGE_SONGS.with(|b| *b.borrow_mut() = files.clone());
+        rig.run(10, &always_down);
+        assert!(rig.state.locked().bridging());
+        crate::along::HOSTING_HERE.with(|h| h.set(Some(true)));
+        {
+            let _in = rig._rt.enter();
+            rig.engine.end_bridge();
+        }
+        let s = rig.state.locked();
+        assert!(!s.bridging() && s.failed && !s.playing && s.error.as_deref() == Some(crate::resilience::parked_words()));
+        assert!(s.current().is_some_and(|t| t.uri.starts_with("yt:")));
+    }
+
+    /// A guest never moves by itself: a song that can't be played stays, with why, and
+    /// no trial is made behind anything. Its second failure by hand stays too.
+    #[test]
+    fn a_guest_never_moves_by_itself() {
+        let (_keep, files) = Locals::new("res-guest", 1);
+        let mut rig = Rig::new(vec![tune("yt:0"), tune("yt:1"), tune("yt:2")]);
+        BRIDGE_SONGS.with(|b| *b.borrow_mut() = files.clone());
+        crate::along::LISTENING_ALONG_HERE.with(|l| l.set(Some(true)));
+        for _ in 0..4 {
+            assert!(rig.start().is_some());
+            rig.fails(Failure::of(Provider::YouTube, Fault::Passing));
+            assert!(!rig.pump() && !rig.beat(), "a guest's player moved on by itself");
+            let s = rig.state.locked();
+            assert!(s.failed && s.index == Some(0) && !s.bridging());
+        }
+        rig.press();
+        rig.start();
+        rig.fails(Failure::of(Provider::YouTube, Fault::Passing));
+        rig.press();
+        rig.start();
+        rig.fails(Failure::of(Provider::YouTube, Fault::Passing));
+        assert!(!rig.beat() && rig.state.locked().index == Some(0));
+        let _in = rig._rt.enter();
+        TRIAL_AHEAD_HERE.with(|here| here.set(true));
+        rig.open_breaker(Provider::SoundCloud, crate::resilience::BACKOFF_MS[0]);
+        rig.state.locked().bridge(files[0].clone());
+        rig.engine.trial_ahead();
+        assert!(rig.engine.ahead_trial.is_none());
+    }
+
+    /// One file missing from a list of this PC's under Repeat: all. It failed once
+    /// a lap, no song of this PC's playing ever ended the run of failures, and after
+    /// eight laps the music stopped. Now any song that plays ends the run, and the
+    /// missing file is kept out for the session: asked for once, and not offered again.
+    /// A list of nothing but missing files still stops, saying why.
+    #[test]
+    fn a_missing_file_is_kept_out_and_the_music_goes_on() {
+        let (_keep, files) = Locals::new("res-missing", 3);
+        let gone = files[1].uri.clone();
+        std::fs::remove_file(crate::local::entry(&gone).unwrap().path).unwrap();
+        let mut rig = Rig::new(files.clone());
+        rig.state.locked().repeat = Repeat::All;
+        let mut tried = 0;
+        for lap in 0..40 {
+            let uri = rig.now();
+            assert!(rig.start().is_some());
+            if uri == gone {
+                tried += 1;
+                rig.fails(Failure::OWN);
+            } else {
+                rig.plays();
+                rig.ends();
+            }
+            assert!(rig.pump(), "the music stopped at song {lap}: {:?}", rig.state.locked().error);
+        }
+        assert_eq!(tried, 1, "a file that isn't there was tried again every lap");
+        assert!(crate::resilience::quarantined(&gone) && !playable_now(&files[1]) && turn_of(&files[1]) == Turn::Never);
+        // Pressed, it is the listener's to try, and found again it is let back in.
+        // Nothing but missing files: each is tried once, and it stops, saying why.
+        let (_keep, files) = Locals::new("res-allmissing", 3);
+        for t in &files {
+            std::fs::remove_file(crate::local::entry(&t.uri).unwrap().path).unwrap();
+        }
+        let mut rig = Rig::new(files.clone());
+        rig.state.locked().repeat = Repeat::All;
+        let mut tried = 0;
+        loop {
+            assert!(rig.start().is_some() && tried < 10);
+            tried += 1;
+            rig.fails(Failure::OWN);
+            rig.engine.youtube_event(rig.number, youtube::Event::Failed("This file isn't where it was".into()));
+            if !rig.pump() {
+                break;
+            }
+        }
+        assert_eq!(tried, 3);
+        let s = rig.state.locked();
+        assert!(s.failed && !s.playing && s.error.as_deref().is_some_and(|e| !e.is_empty()));
+    }
+
+    /// With the hour's real checks (`youtube::player_check`, twenty kept back for
+    /// the songs played): a trial of YouTube takes exactly one, a trial given back is
+    /// not due again at once (so takes no second), and with twenty left none is taken
+    /// and no trial is let through.
+    #[test]
+    fn a_trial_takes_one_of_the_hours_checks_and_none_of_the_last_twenty() {
+        let mut rig = Rig::new((0..6).map(|i| tune(&format!("yt:{i}"))).collect());
+        youtube::with_fresh_checks(|| {
+            crate::resilience::testing::real_budget();
+            rig.open_breaker(Provider::YouTube, crate::resilience::BACKOFF_MS[0]);
+            let used = youtube::checks_used();
+            assert_eq!(rig.start(), Some(Some(Provider::YouTube)));
+            assert!(rig.engine.trial.is_some());
+            assert_eq!(youtube::checks_used(), used + 1, "one check for the trial");
+            // Skipped past: given back, and not due again at once.
+            rig.press();
+            rig.engine.begin(rig.engine.loads.load(Ordering::SeqCst));
+            rig.engine.chosen.store(u64::MAX, Ordering::SeqCst);
+            rig.engine.begin(rig.engine.loads.load(Ordering::SeqCst));
+            assert!(rig.start().is_none(), "a trial given back was let through again at once");
+            assert_eq!(youtube::checks_used(), used + 1);
+            // Only the last twenty left: nothing is taken, and no trial is let through.
+            while youtube::player_check(youtube::CHECKS_KEPT_FOR_SONGS).is_some() {}
+            let used = youtube::checks_used();
+            assert_eq!(youtube::checks_left_for(youtube::Spend::Playing("yt:9")).min(youtube::CHECKS_KEPT_FOR_SONGS), youtube::CHECKS_A_SONG.min(youtube::CHECKS_KEPT_FOR_SONGS), "the last twenty are there for the songs played");
+            crate::resilience::testing::pass(crate::resilience::BACKOFF_MS[5] * 2);
+            assert!(crate::resilience::due(Provider::YouTube));
+            rig.pump();
+            assert!(rig.start().is_none(), "a trial was let through on one of the last twenty");
+            assert_eq!(youtube::checks_used(), used);
+            assert!(crate::resilience::down(Provider::YouTube));
+        });
+    }
+
+    /// What is fetched ahead: only songs whose turn would be taken now. One kept
+    /// out for the session was asked for again every lap; one whose service isn't
+    /// answering too. And nothing at all while a song of this PC's plays in place of
+    /// the queue's. Through `Engine::ahead` and `youtube::ahead`.
+    #[test]
+    fn a_song_kept_out_or_waiting_is_not_fetched_ahead() {
+        let (_keep, files) = Locals::new("res-ahead", 4);
+        let rig = Rig::new(files.clone());
+        let key = |t: &Track| youtube::key_of(&youtube::source_for(t, true).unwrap());
+        rig.engine.ahead(&files[0]);
+        assert!(youtube::fetched_ahead(&key(&files[1])) && youtube::fetched_ahead(&key(&files[2])));
+        crate::resilience::quarantine(&files[1].uri);
+        rig.engine.ahead(&files[0]);
+        assert!(!youtube::fetched_ahead(&key(&files[1])), "a song kept out was fetched ahead");
+        assert!(youtube::fetched_ahead(&key(&files[2])));
+        // A song of this PC's playing in place of the queue's: nothing of the queue's.
+        rig.state.locked().bridge(files[3].clone());
+        rig.engine.ahead(&files[3]);
+        assert!(!youtube::fetched_ahead(&key(&files[2])) && !youtube::fetched_ahead(&key(&files[1])));
+        youtube::ahead(None, Vec::new());
+    }
+
+    /// A song owed is one entry of the queue, and where the queue goes on from
+    /// after it is another: neither is "the first song of that name". With a song in
+    /// the queue twice, the queue went back to the first of the two and played on
+    /// from there again.
+    #[test]
+    fn a_song_owed_and_where_the_queue_goes_on_are_entries_not_names() {
+        let mut rig = Rig::new(vec![tune("yt:a"), tune("soundcloud:x"), tune("yt:a"), tune("yt:b")]);
+        rig.open_breaker(Provider::SoundCloud, 0);
+        let mut went = Vec::new();
+        for step in 0..4 {
+            assert!(rig.start().is_some(), "{step}");
+            rig.plays();
+            went.push(rig.state.locked().index.unwrap());
+            if step == 1 {
+                // SoundCloud answers again while the second "yt:a" plays.
+                crate::resilience::played("soundcloud:other", Some(Provider::SoundCloud), None);
+            }
+            rig.ends();
+            if !rig.pump() {
+                break;
+            }
+        }
+        assert_eq!(went, [0, 2, 1, 3], "the queue went back");
+        assert!(rig.state.locked().ended);
+    }
+
+    /// An entry keeps who it is through what is put in and taken out around it,
+    /// and through shuffle; Clear lets go of what was owed and of where the queue was
+    /// to go back to; and the listener going Back lets go of that too.
+    #[test]
+    fn an_entry_owed_survives_edits_and_is_let_go_of_by_clear_and_back() {
+        let rig = Rig::new(vec![tune("yt:a"), tune("soundcloud:x"), tune("yt:b"), tune("soundcloud:x"), tune("yt:c")]);
+        rig.open_breaker(Provider::SoundCloud, 0);
+        let mut s = rig.state.locked();
+        // Passed over: the second "soundcloud:x", at 3.
+        s.index = Some(2);
+        s.owe(3);
+        s.insert_next(tune("yt:new"));
+        s.take_out(0);
+        s.set_shuffle(true);
+        s.set_shuffle(false);
+        crate::resilience::played("soundcloud:other", Some(Provider::SoundCloud), None);
+        assert_eq!(s.queue.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["soundcloud:x", "yt:b", "yt:new", "soundcloud:x", "yt:c"]);
+        assert_eq!(s.owed_due(), Some(3), "the entry owed was taken for the other of its name");
+        // It plays, the queue to go back to where it was; Back is the listener's own move.
+        let cur = s.index;
+        assert!(s.advance(true) && s.index == Some(3) && s.going.detour.is_some());
+        s.back();
+        assert!(s.going.detour.is_none(), "Back left where the queue was to go back to");
+        // Clear: nothing cleared is owed, or gone back to.
+        s.index = cur;
+        s.owe(3);
+        s.going.detour = s.going.tags.first().copied().zip(Some("soundcloud:x".to_owned()));
+        s.clear_upcoming();
+        assert!(s.going.owed.is_empty() && s.going.detour.is_none(), "Clear left a song owed");
+        assert_eq!(s.going.tags.len(), s.queue.len());
+        // (A queue changed by what keeps no tags owes nothing, and goes nowhere back.)
+        s.owe(0);
+        s.queue.push(tune("yt:late"));
+        assert_eq!(s.owed_due(), None);
+        assert!(s.going.owed.is_empty() && s.going.tags.len() == s.queue.len());
+    }
+
+    /// The small ones. Space or Play in the beat after a second failure doesn't bring
+    /// the song back: it is being moved on from. And a song that failed long ago is not
+    /// failing "a second time": it stays, theirs to try again.
+    #[test]
+    fn a_retired_song_is_not_brought_back_and_an_old_failure_is_not_the_first_of_two() {
+        let mut rig = Rig::new(vec![tune("yt:0"), tune("yt:1")]);
+        let handle = PlayerHandle { state: rig.state.clone(), tx: rig.engine.tx.clone(), loads: rig.engine.loads.clone(), chosen: rig.engine.chosen.clone(), volume: Default::default() };
+        let fail = |rig: &mut Rig| {
+            rig.press();
+            assert!(rig.start().is_some());
+            rig.fails(Failure::of(Provider::YouTube, Fault::Passing));
+        };
+        fail(&mut rig);
+        assert!(rig.state.locked().can_retry());
+        // Hours on, the same song fails again: a first failure again.
+        crate::resilience::testing::pass(crate::resilience::SECOND_FAILURE_WITHIN_MS);
+        fail(&mut rig);
+        assert!(rig.state.locked().can_retry(), "two failures hours apart were taken as the second");
+        assert_ne!(rig.state.locked().error.as_deref(), Some(crate::resilience::MOVING_ON));
+        // Soon after: the second, said so, and moving on after the beat.
+        crate::resilience::testing::pass(crate::resilience::SECOND_FAILURE_WITHIN_MS - 1);
+        fail(&mut rig);
+        assert!(!rig.state.locked().can_retry() && rig.state.locked().error.as_deref() == Some(crate::resilience::MOVING_ON));
+        let loads = rig.engine.loads.load(Ordering::SeqCst);
+        handle.toggle();
+        handle.retry();
+        assert_eq!(rig.engine.loads.load(Ordering::SeqCst), loads, "Play in the beat brought a retired song back");
+        assert!(rig.beat() && rig.now() == "yt:1");
+        // With nowhere to move on to, it stays, and may be tried again.
+        let mut rig = Rig::new(vec![tune("yt:only")]);
+        fail(&mut rig);
+        fail(&mut rig);
+        assert!(!rig.state.locked().can_retry());
+        assert!(!rig.beat());
+        assert!(rig.state.locked().can_retry());
+    }
+
+    /// Autoplay and a radio never bring a kept-out song back: put into the queue again
+    /// (as autoplay's pick, or in a radio's list), it is passed over when its turn
+    /// comes by itself, in order and shuffled, and is not fetched ahead.
+    #[test]
+    fn autoplay_and_radio_never_bring_back_a_song_kept_out() {
+        let (_keep, files) = Locals::new("res-auto", 3);
+        for shuffle in [false, true] {
+            let mut rig = Rig::new(vec![files[0].clone()]);
+            crate::resilience::quarantine("yt:dead");
+            {
+                let mut s = rig.state.locked();
+                s.repeat = Repeat::All;
+                // Autoplay picks it again, and a radio's songs come with it among them.
+                s.append(vec![tune("yt:dead")]);
+                s.auto.insert("yt:dead".into());
+                s.append(vec![files[1].clone(), tune("yt:dead"), files[2].clone()]);
+                if shuffle {
+                    s.set_shuffle(true);
+                }
+            }
+            rig.run(30, &|_, _, _| Ok(()));
+            assert!(rig.played.len() >= 25 && !rig.played.iter().any(|u| u == "yt:dead"), "shuffle {shuffle}");
+            assert!(rig.asked.is_empty());
+            assert!(!rig.engine.coming(8).is_empty());
+            rig.engine.ahead(&files[0]);
+            assert!(!youtube::fetched_ahead("yt:dead") && !youtube::fetched_ahead("dead"));
+            youtube::ahead(None, Vec::new());
+        }
+    }
+
+    /// No silence during a trial. While a song of this PC's plays in place of the
+    /// queue's, the trial's song is fetched into the bank behind it: one trial, one
+    /// unit of the allowance. Arrived, the breaker closes and the song plays when the
+    /// song of this PC's ends, from the bank, with nothing more asked. Through
+    /// `trial_ahead`, the real download (a fake yt-dlp) and `trial_done`.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_trial_is_made_behind_a_song_of_this_pcs_never_as_silence() {
+        let (_keep, files) = Locals::new("res-b8", 2);
+        let mut rig = Rig::new(vec![tune("youtube:b8trialAAA1"), tune("youtube:b8trialBBB1"), tune("youtube:b8trialCCC1"), tune("youtube:b8trialDDD1")]);
+        BRIDGE_SONGS.with(|b| *b.borrow_mut() = files.clone());
+        let asked = |page: &str| youtube::FAKE_ASKED.lock().unwrap().iter().filter(|p| p.as_str() == page).count();
+        youtube::FAKE_PAGES.lock().unwrap().push(("b8trialCCC1".into(), "echo some audio of the song".into()));
+        // (Anything else asked for is answered here too, with nothing: never for real.)
+        *youtube::FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
+        TRIAL_AHEAD_HERE.with(|here| here.set(true));
+        rig.run(crate::resilience::TRIP, &always_down);
+        // (The song the queue waits on: the third, at which YouTube's breaker opened.)
+        assert!(rig.state.locked().bridging() && rig.asks_of(Provider::YouTube) == crate::resilience::TRIP);
+        // The song of this PC's plays; the trial comes due behind it.
+        assert_eq!(rig.start(), Some(None));
+        rig.plays();
+        crate::resilience::testing::pass(crate::resilience::BACKOFF_MS[0] + 6_000);
+        let bridge = rig.now();
+        rig.take_up(&|rig| rig.engine.ahead_trial.is_some() || asked("b8trialCCC1") > 0);
+        rig.take_up(&|rig| rig.engine.ahead_trial.is_none());
+        assert!(rig.engine.ahead_trial.is_none(), "the trial never ended");
+        assert!(!crate::resilience::down(Provider::YouTube), "it came, and the breaker stayed open");
+        assert_eq!((asked("b8trialCCC1"), crate::resilience::testing::taken()), (1, 1));
+        // The song of this PC's plays on to its end: no cut, no silence.
+        assert!(rig.now() == bridge && rig.state.locked().playing && rig.state.locked().bridging());
+        rig.ends();
+        assert!(rig.pump());
+        assert_eq!(rig.now(), "youtube:b8trialCCC1");
+        // From the bank: nothing asked of YouTube, no second trial, no second request.
+        assert_eq!(rig.start(), Some(None), "asked for again");
+        rig.plays();
+        assert_eq!((asked("b8trialCCC1"), crate::resilience::testing::taken()), (1, 1));
+        youtube::FAKE_PAGES.lock().unwrap().retain(|(page, _)| page != "b8trialCCC1");
+        *youtube::FAKE_DOWNLOAD.lock().unwrap() = None;
+    }
+
+    /// The trial behind a song of this PC's fails: the next, longer wait is set and
+    /// the songs of this PC's play on. A song picked by hand cancels one that is out,
+    /// and what it brings later changes nothing.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_trial_behind_a_song_that_fails_or_is_cancelled_leaves_the_music_playing() {
+        let (_keep, files) = Locals::new("res-b8f", 2);
+        let mut rig = Rig::new(vec![tune("youtube:b8failAAAA1"), tune("youtube:b8failBBBB1"), tune("youtube:b8failCCCC1"), tune("youtube:b8failDDDD1")]);
+        BRIDGE_SONGS.with(|b| *b.borrow_mut() = files.clone());
+        youtube::FAKE_PAGES.lock().unwrap().push(("b8failCCCC1".into(), "exit 1".into()));
+        *youtube::FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
+        TRIAL_AHEAD_HERE.with(|here| here.set(true));
+        rig.run(crate::resilience::TRIP, &always_down);
+        assert!(rig.state.locked().bridging());
+        assert_eq!(rig.start(), Some(None));
+        rig.plays();
+        crate::resilience::testing::pass(crate::resilience::BACKOFF_MS[0] + 6_000);
+        let bridge = rig.now();
+        rig.take_up(&|rig| rig.engine.ahead_trial.is_some());
+        assert!(rig.engine.ahead_trial.is_some() && crate::resilience::testing::taken() == 1);
+        rig.take_up(&|rig| rig.engine.ahead_trial.is_none());
+        assert!(rig.engine.ahead_trial.is_none(), "the trial never ended");
+        assert!(crate::resilience::down(Provider::YouTube));
+        let wait = crate::resilience::due_in().unwrap();
+        assert!(wait > std::time::Duration::from_millis(crate::resilience::BACKOFF_MS[0] + 6_000), "the next wait is no longer: {wait:?}");
+        assert!(rig.now() == bridge && rig.state.locked().playing, "the song from a file here stopped");
+        assert_eq!(crate::resilience::testing::taken(), 1);
+        // The next trial, out for a while; the listener picks a song meanwhile.
+        youtube::FAKE_PAGES.lock().unwrap().retain(|(page, _)| page != "b8failCCCC1");
+        youtube::FAKE_PAGES.lock().unwrap().push(("b8failCCCC1".into(), "sleep 3; exit 1".into()));
+        crate::resilience::testing::pass(wait.as_millis() as u64 + 1);
+        {
+            let _in = rig._rt.enter();
+            rig.engine.trial_ahead();
+        }
+        assert!(rig.engine.ahead_trial.is_some() && crate::resilience::testing::taken() == 2);
+        rig.state.locked().go_to(0);
+        rig.press();
+        rig.engine.begin(rig.engine.loads.load(Ordering::SeqCst));
+        assert!(rig.engine.ahead_trial.is_none() && rig.now() == "youtube:b8failAAAA1" && rig.engine.listener);
+        let due = crate::resilience::due_in();
+        rig.take_up(&|_| false);
+        assert_eq!(crate::resilience::due_in(), due, "a cancelled trial's late word changed the breaker");
+        youtube::FAKE_PAGES.lock().unwrap().retain(|(page, _)| page != "b8failCCCC1");
+        *youtube::FAKE_DOWNLOAD.lock().unwrap() = None;
     }
 
     /// A song of this PC's playing while the queue waits is the song now, never one of
@@ -7511,6 +8425,7 @@ mod tests {
             listener: false,
             struck: None,
             trial: None,
+            ahead_trial: None,
             asking: None,
             fault: None,
             counted: None,

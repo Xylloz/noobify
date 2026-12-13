@@ -3017,6 +3017,9 @@ pub struct Cache {
     /// The pieces of SoundCloud's audio wouldn't come and none of it did (see
     /// `pieces_failed`): `fill_by` asks once more, with a fresh playlist.
     again: AtomicBool,
+    /// Fetched as a breaker's trial (see `bank_as_trial`): asked for though its
+    /// service's breaker is open.
+    trial: AtomicBool,
     /// When the player gives up on the song waiting for it (see `player::LIMIT`): no
     /// try is begun that couldn't end before then, so a song that can't be had says why
     /// rather than being cut off by the player's timeout.
@@ -5134,6 +5137,69 @@ fn time_for_a_try(cache: &Cache) -> bool {
 /// one not here yet comes from SoundCloud at once (see `stand_in`).
 /// `playing`: for the song being played (see `promote`).
 fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
+    ensure_as(source, listener, playing, false)
+}
+
+/// The songs kept out of what plays by itself this session (see `resilience`), by the
+/// key of what they were asked as: not fetched ahead either (see `ensure_as`). The
+/// player notes them as a song fails for good (`keep_out`), and lets one in again as
+/// it plays (`let_in`).
+static KEPT_OUT: Mutex<std::collections::VecDeque<String>> = Mutex::new(std::collections::VecDeque::new());
+
+pub(crate) fn keep_out(key: &str) {
+    let mut kept = KEPT_OUT.lock().unwrap();
+    if !kept.iter().any(|k| k == key) {
+        if kept.len() >= crate::resilience::QUARANTINE_MOST {
+            kept.pop_front();
+        }
+        kept.push_back(key.to_owned());
+    }
+}
+
+pub(crate) fn let_in(key: &str) {
+    KEPT_OUT.lock().unwrap().retain(|k| k != key);
+}
+
+fn kept_out(key: &str) -> bool {
+    KEPT_OUT.lock().unwrap().iter().any(|k| k == key)
+}
+
+/// Fetches `source` into the bank as a breaker's trial (see
+/// `player::Engine::trial_ahead`), waiting for it for `most` at most, or until `stop`.
+/// Arrived (all of it, or still arriving when the time is up: its service answers):
+/// `Ok`. Else whose doing it was, and why. One ask of the service, as `ensure` makes
+/// it for any song; the audio stays in the bank, so playing it asks nothing more.
+pub(crate) fn bank_as_trial(source: &Source, most: Duration, stop: &AtomicBool) -> Result<(), (crate::resilience::Failure, String)> {
+    use crate::resilience::{Failure, Fault};
+    let provider = provider_of(source);
+    if is_here(source) {
+        return Ok(());
+    }
+    let cache = ensure_as(source.clone(), false, false, true);
+    let begun = std::time::Instant::now();
+    while !cache.done.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) {
+            return Err((Failure { provider, fault: Fault::Held }, "let go of".into()));
+        }
+        if begun.elapsed() >= most {
+            // (Still arriving: the service answers, and the rest comes as it plays.)
+            if cache.bytes.load(Ordering::Relaxed) > 0 {
+                return Ok(());
+            }
+            return Err((Failure { provider, fault: if crate::net::up() { Fault::Passing } else { Fault::Offline } }, "it didn't come in time".into()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if cache.whole.load(Ordering::Relaxed) || is_here(source) {
+        return Ok(());
+    }
+    let why = cache.why.lock().unwrap().clone();
+    Err((failure_of(&cache, provider), why))
+}
+
+/// `ensure_for`; `trial`: as a breaker's trial (`bank_as_trial`), asked for though its
+/// service's breaker is open.
+fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<Cache> {
     // A local file plays where it is: never downloaded, never thrown away after.
     if let Source::File(path) = source {
         let size = std::fs::metadata(&path).map(|m| m.len()).ok();
@@ -5183,7 +5249,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         if cache.cancel.load(Ordering::Relaxed) {
             // Let go of just now: once it has cleared out, this starts afresh.
             drop(active);
-            return ensure_for(source, listener, playing);
+            return ensure_as(source, listener, playing, trial);
         }
         if playing {
             promote(cache, listener);
@@ -5202,8 +5268,20 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
     if let Some(why) = crate::bank_place::paused_why() {
         return Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), fault: Mutex::new(Some(crate::resilience::Failure::OWN)), ..Default::default() });
     }
+    // For the bank alone (fetched ahead, not the song being played): nothing is asked
+    // for a song kept out of what plays by itself this session, nor of a service that
+    // isn't answering, but as its breaker's trial. Judged here, by whoever asks, before
+    // any job is made for it.
+    if !playing && !trial {
+        let kept = kept_out(&key);
+        if kept || provider_of(&source).is_some_and(crate::resilience::down) {
+            let provider = provider(service_of(&source));
+            let (why, fault) = if kept { ("This song couldn't be played before, so it isn't fetched ahead".to_owned(), crate::resilience::Fault::Gone) } else { (crate::resilience::held_words(provider), crate::resilience::Fault::Held) };
+            return Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), fault: Mutex::new(Some(crate::resilience::Failure::of(provider, fault))), ..Default::default() });
+        }
+    }
     let _ = std::fs::create_dir_all(bank());
-    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), ..Default::default() });
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default(), trial: AtomicBool::new(trial), ..Default::default() });
     if playing {
         promote(&cache, listener);
     }
@@ -5219,7 +5297,7 @@ fn ensure_for(source: Source, listener: bool, playing: bool) -> Arc<Cache> {
         // listener's own song: straight to another upload, from SoundCloud.)
         // (Nor, for the bank alone, of a service that isn't answering: see `resilience`.
         // The song being played was let through by the player, or is its trial.)
-        let unanswering = !job.playing.load(Ordering::Relaxed) && provider_of(&source).is_some_and(crate::resilience::down);
+        let unanswering = !job.playing.load(Ordering::Relaxed) && !job.trial.load(Ordering::Relaxed) && provider_of(&source).is_some_and(crate::resilience::down);
         if unanswering {
             *job.why.lock().unwrap() = crate::resilience::held_words(provider(service));
             note_fault(&job, service, crate::resilience::Fault::Held);
@@ -5622,6 +5700,12 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
     for source in sources {
         bank_ahead(source);
     }
+}
+
+/// Whether the song with this key is among those wanted ahead now (see `ahead`).
+#[cfg(test)]
+pub(crate) fn fetched_ahead(key: &str) -> bool {
+    AHEAD.lock().unwrap().iter().any(|k| k == key)
 }
 
 /// Fetches the next song into the bank for Auto (DJ)'s seam into it (see
@@ -7611,6 +7695,61 @@ mod tests {
         }
         let long = plain(&"ERROR: \u{e9}".repeat(400));
         assert!(long.chars().count() <= ERROR_LINE + 1 && long.ends_with('\u{2026}'));
+    }
+
+    /// Fetched for the bank alone (ahead of its turn), a song kept
+    /// out of what plays by itself this session isn't asked for, nor one whose service
+    /// isn't answering, but as that service's trial. Judged by whoever asks, before any
+    /// download is begun: nothing is asked at all.
+    #[test]
+    fn a_song_kept_out_or_of_a_service_not_answering_is_not_fetched_for_the_bank() {
+        use crate::resilience::{Failure, Fault, Provider};
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        crate::resilience::testing::fresh();
+        FAKE_PAGES.lock().unwrap().push(("keptout0001".into(), "echo some audio".into()));
+        FAKE_PAGES.lock().unwrap().push(("tracks/9930001".into(), "echo some audio".into()));
+        let asked = |page: &str| FAKE_ASKED.lock().unwrap().iter().filter(|p| p.as_str() == page).count();
+        let wait = |cache: &Cache| {
+            let begun = std::time::Instant::now();
+            while !cache.done.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        keep_out("keptout0001");
+        let cache = ensure(Source::Video("keptout0001".into(), None));
+        assert!(cache.done.load(Ordering::Relaxed), "a download was begun for a song kept out");
+        assert_eq!(*cache.fault.lock().unwrap(), Some(Failure::of(Provider::YouTube, Fault::Gone)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(asked("keptout0001"), 0);
+        // Let in again (it played, pressed by the listener): fetched as any song.
+        let_in("keptout0001");
+        let cache = ensure(Source::Video("keptout0001".into(), None));
+        wait(&cache);
+        assert!(asked("keptout0001") == 1 && cache.bytes.load(Ordering::Relaxed) > 0);
+        // SoundCloud's breaker open: not asked for the bank, but as its trial.
+        for i in 0..crate::resilience::TRIP {
+            crate::resilience::failed(&format!("soundcloud:opens{i}"), Failure::of(Provider::SoundCloud, Fault::Passing), true, None);
+        }
+        let source = Source::Video("soundcloud:9930001".into(), None);
+        let cache = ensure(source.clone());
+        assert!(cache.done.load(Ordering::Relaxed));
+        assert_eq!(*cache.fault.lock().unwrap(), Some(Failure::of(Provider::SoundCloud, Fault::Held)));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(asked("tracks/9930001"), 0);
+        assert_eq!(bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false)), Ok(()));
+        assert_eq!(asked("tracks/9930001"), 1, "a trial asks once");
+        // (Here now: asked for again, nothing more goes out.)
+        assert_eq!(bank_as_trial(&source, Duration::from_secs(20), &AtomicBool::new(false)), Ok(()));
+        assert_eq!(asked("tracks/9930001"), 1);
+        FAKE_PAGES.lock().unwrap().retain(|(page, _)| page != "keptout0001" && page != "tracks/9930001");
+        for key in ["keptout0001", "soundcloud:9930001"] {
+            let source = Source::Video(key.into(), None);
+            banked(|set| set.remove(&key_of(&source)));
+            let _ = std::fs::remove_file(bank().join(format!("{}.audio", key_of(&source))));
+            let _ = std::fs::remove_file(bank().join(format!("{}.ok", key_of(&source))));
+        }
     }
 
     /// The home folder is taken out of the whole text before anything else: a name

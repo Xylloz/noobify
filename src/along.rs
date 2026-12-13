@@ -527,10 +527,36 @@ pub fn share_playing() {
     // Discord's status only while Discord is there to show it: with it closed, nothing
     // goes to the room unless a party is on.
     let discord = discord_shows(crate::config::load().discord, crate::discord::LINKED.load(Ordering::Relaxed));
-    let on = started() || discord;
     // (Asked before the player's state is locked, which is never locked around it.)
-    let hosting = following().is_none();
-    let s = player.state.locked();
+    let (party, hosting) = (started(), following().is_none());
+    if share_from(&player.state, party, discord, hosting, &share) {
+        player.end_bridge();
+    }
+}
+
+/// What `share_from` hands the room: the song, where it is and whether it plays; the
+/// songs to come; and the start it is held for (see `share`).
+type Hand<'a> = &'a dyn Fn(Option<(&Track, u32, bool)>, &[Track], Option<Option<i64>>);
+
+/// `share_playing`, of the player whose state is `state`: `party`, one was started
+/// here; `discord`, Discord shows the song; `hosting`, this noobify follows no one.
+///
+/// A song of this PC's playing while the queue waits for its services (see
+/// `player::State::bridging`) is never the queue's, and is never handed to the room:
+/// nothing is shared while it plays, the room keeping what it had, with a party on or
+/// with Discord's status alone. Whether a party is on while one plays (it began
+/// meanwhile): true, and the player is to end it (`PlayerHandle::end_bridge`), as
+/// everyone in a party hears the host's queue. (`hand`: `share`, or a test's own.)
+pub(crate) fn share_from(state: &Mutex<crate::player::State>, party: bool, discord: bool, hosting: bool, hand: Hand) -> bool {
+    let on = party || discord;
+    let s = state.locked();
+    if s.bridging() {
+        drop(s);
+        if on && hosting && holds_room() {
+            keep_hosting();
+        }
+        return party && hosting;
+    }
     // The song held for the party to start together, while it is (see `Cue`).
     let cue = {
         let mut cue = CUE.lock().unwrap();
@@ -549,13 +575,14 @@ pub fn share_playing() {
         if hosting && holds_room() {
             keep_hosting();
         }
-        return;
+        return false;
     }
     let track = s.current().filter(|_| on).cloned();
     let (pos, playing) = (s.position_ms(), s.playing);
     let next = if on { s.coming(15) } else { Vec::new() };
     drop(s);
-    share(track.as_ref().map(|t| (t, pos, playing)), &next, cue);
+    hand(track.as_ref().map(|t| (t, pos, playing)), &next, cue);
+    false
 }
 
 /// Whether the song here goes to the room for Discord's status: the status is on in
@@ -4025,6 +4052,17 @@ pub fn listening_along() -> bool {
 #[cfg(test)]
 thread_local! {
     pub(crate) static LISTENING_ALONG_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static HOSTING_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a party was started here, or anyone listens along with this noobify (see
+/// `started`). (A test of the player's says so for its own thread alone.)
+pub fn party_on() -> bool {
+    #[cfg(test)]
+    if let Some(hosting) = HOSTING_HERE.with(|h| h.get()) {
+        return hosting;
+    }
+    started()
 }
 
 /// Stops listening along (the song playing carries on, as the listener's own).
