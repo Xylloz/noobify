@@ -5875,8 +5875,18 @@ impl App {
             // A video that failed is opened once more for the song, a while after, never
             // while YouTube refuses this computer (see `video::reopen`); before, it was
             // not opened again until the song was played again.
-            let failed = self.video.as_ref().is_some_and(|(of, video, _)| *of == id && video.failed());
+            // (Nor one whose failing says another try would only ask for the same again:
+            // see `video::Stage::again`.)
+            let stopped = self.video.as_ref().filter(|(of, video, _)| *of == id && video.failed()).map(|(_, video, _)| video.stage());
+            let failed = stopped.is_some_and(|stage| stage.is_none_or(|stage| stage.again()));
             let (again, wait) = self.video_reopen.due(&format!("{} {id}", t.uri), failed, std::time::Instant::now(), crate::youtube::refused());
+            // Why it isn't shown is said, in words, once it won't come by itself (or at
+            // once when it is only held back): before, the still stayed with nothing said.
+            if let Some(Some(stage)) = stopped.filter(|_| !again)
+                && self.video_reopen.tells(stage)
+            {
+                crate::video::tell_stage(&id, stage);
+            }
             if let Some(wait) = wait {
                 // (Drawn again then: nothing else may move on the page meanwhile.)
                 ctx.request_repaint_after(wait.max(Duration::from_millis(500)));

@@ -2198,6 +2198,8 @@ struct Shared {
     ceiling: AtomicU32,
     stop: AtomicBool,
     failed: AtomicBool,
+    /// Where it stopped, once it has `failed` (see `Stage`): the first reason.
+    why: Mutex<Option<Stage>>,
 }
 
 impl Shared {
@@ -2225,6 +2227,7 @@ impl Shared {
             ceiling: AtomicU32::new(u32::MAX),
             stop: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            why: Mutex::new(None),
         })
     }
 }
@@ -2308,6 +2311,11 @@ impl Video {
 
     pub fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Relaxed)
+    }
+
+    /// Where a video that `failed` stopped, when that is known.
+    pub fn stage(&self) -> Option<Stage> {
+        (*self.shared.why.lock().unwrap()).filter(|_| self.failed())
     }
 
     /// How far the picture has faded in over the still (0 to 1): a quarter of a second
@@ -2512,6 +2520,177 @@ pub fn notices_for(showing: Option<&str>) -> Vec<String> {
     now.into_iter().map(|(_, words, _)| words).collect()
 }
 
+/// Where a music video that isn't shown stopped: asked of YouTube (`fetch`), arriving,
+/// or decoded (`play`). Each is one line in the trace, and what the listener is told
+/// once the video won't come by itself (see `Reopen::tells`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    /// This computer isn't online (see `net`).
+    Offline,
+    /// Not asked for: noobify holds back what it asks of YouTube (YouTube limits it,
+    /// or it is near its own limit).
+    Held,
+    /// YouTube refused it for now ("Too Many Requests", a bot check).
+    Refused,
+    /// Gone for this computer for good (see `note_gone`, which tells of it).
+    Gone,
+    /// YouTube has it in no form noobify shows.
+    NoFormats,
+    /// yt-dlp ended with something else to say.
+    Asking,
+    /// Nothing of it came within `FIRST_WORD`.
+    NoFirstBytes,
+    /// It was arriving, and no more came for `FIRST_WORD`.
+    Stalled,
+    /// Its download ended badly, and what came gave no picture.
+    Download,
+    /// All of it is here, and the decoder made no picture of it.
+    Decoder,
+}
+
+impl Stage {
+    /// As the trace names it.
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Offline => "not online",
+            Stage::Held => "held by our own limiter",
+            Stage::Refused => "refused",
+            Stage::Gone => "gone for this computer",
+            Stage::NoFormats => "no formats",
+            Stage::Asking => "yt-dlp ended with an error",
+            Stage::NoFirstBytes => "no first bytes in 45 s",
+            Stage::Stalled => "stalled",
+            Stage::Download => "download ended badly",
+            Stage::Decoder => "decoder broke",
+        }
+    }
+
+    /// Whether opening it once more may show it (see `reopen`): not what would only
+    /// ask YouTube for the same again.
+    pub fn again(self) -> bool {
+        !matches!(self, Stage::Gone | Stage::NoFormats | Stage::Decoder)
+    }
+
+    /// What the listener is told of it; nothing of one gone for good (told of already,
+    /// with why) or of a computer not online (said elsewhere).
+    pub fn words(self) -> Option<&'static str> {
+        Some(match self {
+            Stage::Offline | Stage::Gone => return None,
+            Stage::Held => "noobify is holding back what it asks of YouTube for now, so music videos wait. The song plays on, and its video shows once that is over.",
+            Stage::Refused => "YouTube wouldn't send this song's music video just now. The song plays on without it.",
+            Stage::NoFormats => "YouTube has no picture of this song's music video that noobify can show. The song plays on without it.",
+            Stage::Asking => "This song's music video couldn't be fetched just now. The song plays on without it.",
+            Stage::NoFirstBytes => "This song's music video took too long to start arriving. The song plays on without it.",
+            Stage::Stalled => "This song's music video stopped arriving. The song plays on without it.",
+            Stage::Download => "This song's music video didn't arrive whole. The song plays on without it.",
+            Stage::Decoder => "This song's music video arrived, but couldn't be shown on this computer. The song plays on without it.",
+        })
+    }
+}
+
+/// Notes where the video `id` stopped (the first reason stays), in one line of the
+/// trace: the stage, and the last of what yt-dlp or the decoder `said`, with no address
+/// beyond its site and nothing of where this PC keeps things (see `youtube::plain`).
+/// The last one that isn't noobify's own holding back is kept on this PC too, beside
+/// the last song's (`last-video-failure.txt`).
+fn stopped_at(s: &Shared, id: &str, stage: Stage, said: &str) {
+    {
+        let mut why = s.why.lock().unwrap();
+        if why.is_some() {
+            return;
+        }
+        *why = Some(stage);
+    }
+    let line = stage_line(id, stage, said);
+    crate::trace(&line);
+    if !matches!(stage, Stage::Offline | Stage::Held | Stage::Gone) {
+        let _ = crate::config::save(crate::config::dir().join("last-video-failure.txt"), &line);
+    }
+}
+
+/// The trace's line of a video that stopped at `stage` (see `stopped_at`).
+fn stage_line(id: &str, stage: Stage, said: &str) -> String {
+    let mut last: Vec<String> = said.lines().rev().map(str::trim).filter(|l| !l.is_empty()).take(2).map(crate::youtube::plain).collect();
+    last.reverse();
+    format!("video: {id} not shown: {}{}{}", stage.name(), if last.is_empty() { "" } else { ": " }, last.join(" | "))
+}
+
+/// What the listener is told when a song's music video isn't looked for because no
+/// check is left for it (see `Found::Checks`): noobify's own limit, which stays.
+pub const CHECKS_WORDS: &str = "noobify has asked YouTube about as many videos as it lets itself for now, so this song's music video waits. The song plays on, and its video is looked for once it may.";
+
+/// Whether the listener is told now (see `CHECKS_WORDS`) that a music video waits for
+/// a check: now and then at most (see `STAGE_SAID_EVERY`).
+pub fn checks_said_now() -> bool {
+    static SAID: Mutex<Vec<(Stage, Instant)>> = Mutex::new(Vec::new());
+    stage_said(&mut SAID.lock().unwrap(), Stage::Held, Instant::now())
+}
+
+/// How often the listener is told of music videos that stopped at one stage: a reason
+/// that holds for every video (a hold, a line too slow) is said now and then, not at
+/// every song.
+const STAGE_SAID_EVERY: Duration = Duration::from_secs(1800);
+
+/// Whether a video stopped at `stage` is told of at `now`, given when each was last
+/// told (`said`, which is brought up to date): see `STAGE_SAID_EVERY`.
+fn stage_said(said: &mut Vec<(Stage, Instant)>, stage: Stage, now: Instant) -> bool {
+    match said.iter_mut().find(|(of, _)| *of == stage) {
+        Some((_, at)) if now.saturating_duration_since(*at) < STAGE_SAID_EVERY => false,
+        Some((_, at)) => {
+            *at = now;
+            true
+        }
+        None => {
+            said.push((stage, now));
+            true
+        }
+    }
+}
+
+/// Tells the listener, while its song plays (see `notices_for`), that the music video
+/// `id` stopped at `stage`: once a video and stage, and each stage now and then at most
+/// (see `stage_said`). Asked every time the page is drawn.
+pub fn tell_stage(id: &str, stage: Stage) {
+    static TOLD_OF: Mutex<Vec<(String, Stage)>> = Mutex::new(Vec::new());
+    static SAID: Mutex<Vec<(Stage, Instant)>> = Mutex::new(Vec::new());
+    let Some(words) = stage.words() else { return };
+    {
+        let mut told = TOLD_OF.lock().unwrap();
+        if told.iter().any(|(of, at)| of == id && *at == stage) {
+            return;
+        }
+        told.push((id.to_owned(), stage));
+        let over = told.len().saturating_sub(64);
+        told.drain(..over);
+    }
+    if !stage_said(&mut SAID.lock().unwrap(), stage, Instant::now()) {
+        return;
+    }
+    let mut notices = NOTICES.lock().unwrap();
+    notices.push((id.to_owned(), words.to_owned(), Instant::now()));
+    let over = notices.len().saturating_sub(16);
+    notices.drain(..over);
+}
+
+/// Where a fetch that gave nothing stopped, from what yt-dlp `said` on its error output
+/// and whether it was given up on for saying nothing in time (`silent`). (One gone for
+/// good is told from the rest before: see `gone_error`.)
+fn fetch_stage(said: &str, silent: bool) -> Stage {
+    let lines: Vec<&str> = said.lines().filter(|l| l.contains("ERROR")).collect();
+    let low = said.to_lowercase();
+    if lines.iter().any(|l| crate::youtube::refusal_of(l).is_some()) {
+        Stage::Refused
+    } else if low.contains("requested format is not available") || low.contains("no video formats found") {
+        Stage::NoFormats
+    } else if !crate::net::up() {
+        Stage::Offline
+    } else if silent {
+        Stage::NoFirstBytes
+    } else {
+        Stage::Asking
+    }
+}
+
 /// yt-dlp's last error in `said` (what it printed to its error output), when it says
 /// the video is gone for good.
 fn gone_error(said: &str) -> Option<&str> {
@@ -2531,11 +2710,35 @@ static FAKE_FETCH: Mutex<Option<String>> = Mutex::new(None);
 /// on: it usually says within two or three seconds, and a slow line takes ten.
 const FIRST_WORD: Duration = Duration::from_secs(45);
 
+/// In tests, how long stands in for `FIRST_WORD`.
+#[cfg(test)]
+static FIRST_WORD_HERE: Mutex<Option<Duration>> = Mutex::new(None);
+
+/// `FIRST_WORD` (a test's own: see `FIRST_WORD_HERE`).
+fn first_word() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = *FIRST_WORD_HERE.lock().unwrap() {
+        return short;
+    }
+    FIRST_WORD
+}
+
+/// In tests, the command run in place of ffmpeg to decode a picture (see `play`).
+#[cfg(test)]
+static FAKE_DECODER: Mutex<Option<String>> = Mutex::new(None);
+
+/// How much of what the decoder says on its error output is kept: its last words.
+const DECODER_SAID_KEPT: usize = 4 * 1024;
+
 /// Starts fetching the picture of `id` at up to `tier` lines, H.264 when there is one
 /// (every PC decodes it cheaply; above 1080 lines YouTube has VP9). Back once YouTube
-/// has said what it is sending, while it arrives.
-fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+/// has said what it is sending, while it arrives. Else where it stopped and what
+/// yt-dlp said (see `Stage`); neither for one the listener left meanwhile.
+fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Result<Fetch, Option<(Stage, String)>> {
+    let pass = match crate::limits::YOUTUBE.gate() {
+        Ok(pass) => pass,
+        Err(held) => return Err(Some((if held.offline { Stage::Offline } else { Stage::Held }, String::new()))),
+    };
     crate::youtube::asked("video");
     use std::io::BufRead;
     static FETCHES: AtomicU32 = AtomicU32::new(0);
@@ -2556,7 +2759,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     if let Some(fake) = FAKE_FETCH.lock().unwrap().clone() {
         cmd = crate::procs::quiet_cmd(&fake.replace("{out}", &path.to_string_lossy()));
     }
-    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| Some((Stage::Asking, format!("yt-dlp couldn't be started: {e}"))))?;
     // What it says of itself is read all along, on a thread of its own, its last
     // `ERRORS_KEPT` bytes kept: unread, a pipe that fills (warnings, or an ffmpeg it
     // starts writing its progress there) holds it up for good. Read once nothing came,
@@ -2592,8 +2795,13 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
         });
     }
     let begun = Instant::now();
+    let mut silent = false;
     let first = loop {
-        if s.stop.load(Ordering::Relaxed) || begun.elapsed() > FIRST_WORD {
+        if s.stop.load(Ordering::Relaxed) {
+            break None;
+        }
+        if begun.elapsed() > first_word() {
+            silent = true;
             break None;
         }
         match heard.recv_timeout(Duration::from_millis(50)) {
@@ -2614,14 +2822,16 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
         // Gone for good (an age check, say): noted, so it is neither asked for again
         // nor shown. (Its last words waited for a moment only: anything it started may
         // hold the pipe open.)
-        if !s.stop.load(Ordering::Relaxed) {
-            let _ = errors_read.recv_timeout(Duration::from_secs(2));
-            let said = String::from_utf8_lossy(&errors.lock().unwrap()).into_owned();
-            if let Some(error) = gone_error(&said) {
-                note_gone(id, error);
-            }
+        if s.stop.load(Ordering::Relaxed) {
+            return Err(None);
         }
-        return None;
+        let _ = errors_read.recv_timeout(Duration::from_secs(2));
+        let said = String::from_utf8_lossy(&errors.lock().unwrap()).into_owned();
+        if let Some(error) = gone_error(&said) {
+            note_gone(id, error);
+            return Err(Some((Stage::Gone, said)));
+        }
+        return Err(Some((fetch_stage(&said, silent), said)));
     }
     let (done, ok, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (d, o, c, job, file) = (done.clone(), ok.clone(), cancel.clone(), s.clone(), path.clone());
@@ -2645,7 +2855,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
         d.store(true, Ordering::Relaxed);
     });
     crate::trace(&format!("video: fetching {w}x{h} ({tier} asked)"));
-    Some(Fetch { file: Temp(path), tier, w, h, fps, done, ok, cancel })
+    Ok(Fetch { file: Temp(path), tier, w, h, fps, done, ok, cancel })
 }
 
 /// Fetches a sharper copy in the background when the picture is drawn larger than the
@@ -2663,10 +2873,11 @@ fn maybe_upgrade(s: &Arc<Shared>, id: &str, now: &Fetch) {
     let (job, id, (cur_tier, cur_h)) = (s.clone(), id.to_owned(), (now.tier, now.h));
     crate::pool::spawn(move || {
         match fetch(&job, &id, tier) {
-            Some(f) if f.h > cur_h => *job.better.lock().unwrap() = Some(f),
-            // The video comes no sharper: not asked again.
-            Some(f) => job.ceiling.store(f.h as u32, Ordering::Relaxed),
-            None => job.ceiling.store(cur_tier, Ordering::Relaxed),
+            Ok(f) if f.h > cur_h => *job.better.lock().unwrap() = Some(f),
+            // The video comes no sharper: not asked again. (Nor is a sharper copy
+            // that didn't come why the video isn't shown: the one playing is.)
+            Ok(f) => job.ceiling.store(f.h as u32, Ordering::Relaxed),
+            Err(_) => job.ceiling.store(cur_tier, Ordering::Relaxed),
         }
         job.upgrading.store(false, Ordering::Relaxed);
     });
@@ -2681,13 +2892,26 @@ fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
     static TIDIED: std::sync::Once = std::sync::Once::new();
     TIDIED.call_once(|| drop(std::fs::remove_dir_all(folder())));
     // (Nor for a video YouTube said is gone for this computer: see `note_gone`.)
-    if crate::youtube::refused() || gone(id) {
+    if gone(id) {
+        stopped_at(s, id, Stage::Gone, "");
+        return None;
+    }
+    if crate::youtube::refused() {
+        stopped_at(s, id, Stage::Held, "");
         return None;
     }
     std::fs::create_dir_all(folder()).ok()?;
     // As sharp as it's drawn, or as the last one was drawn when that's sharper (the
     // first frames here are drawn before the page has settled on a size).
-    let now = fetch(s, id, tier_for(s.want_px.load(Ordering::Relaxed).max(watched())))?;
+    let now = match fetch(s, id, tier_for(s.want_px.load(Ordering::Relaxed).max(watched()))) {
+        Ok(now) => now,
+        Err(stopped) => {
+            if let Some((stage, said)) = stopped {
+                stopped_at(s, id, stage, &said);
+            }
+            return None;
+        }
+    };
     if now.h < now.tier as f32 * 0.9 {
         s.ceiling.store(now.h as u32, Ordering::Relaxed);
     }
@@ -2727,6 +2951,13 @@ fn after_read(frames: u32, done: bool, ok: bool, failures: u32) -> Option<u32> {
         return Some(failures);
     }
     (failures < 2).then_some(failures + 1)
+}
+
+/// Whether a decoder that ended by itself (not cut here) broke on the video: all of it
+/// here and whole (`done`, `ok`), no picture read (`frames`), and it ended saying it
+/// failed. One that ended well with nothing was asked for past the video's end.
+fn decoder_broke(frames: u32, done: bool, ok: bool, ended_well: bool) -> bool {
+    frames == 0 && done && ok && !ended_well
 }
 
 /// How long after a music video fails it is opened once more (see `reopen`).
@@ -2773,6 +3004,14 @@ impl Reopen {
         // be drawn for it any sooner.)
         (false, Some(if refused { REFUSED_LOOK } else { REOPEN_AFTER.saturating_sub(failed_for) }))
     }
+
+    /// Whether the listener is told now of the video on screen having failed at
+    /// `stage` (see `tell_stage`): at once of one held back or not worth opening again;
+    /// of the rest once it was opened once more and failed again, not while that one
+    /// more try is still to come.
+    pub fn tells(&self, stage: Stage) -> bool {
+        stage == Stage::Held || !stage.again() || self.done
+    }
 }
 
 /// How often a video waiting to be opened once more is looked at while YouTube
@@ -2783,21 +3022,25 @@ const REFUSED_LOOK: Duration = Duration::from_secs(30);
 /// (swapped for a sharper copy when one comes).
 fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()> {
     let stopped = || s.stop.load(Ordering::Relaxed);
-    let (mut failures, mut shown_any) = (0, false);
+    let (mut failures, mut shown_any, mut broken) = (0, false, 0);
+    // A download that ended badly: stopped by noobify itself when YouTube began
+    // limiting it (see `fetch`), or by something else.
+    let ended_badly = || if crate::youtube::refused() { Stage::Held } else { Stage::Download };
     // How much of the file is read for: its first part, then more after a read that
     // found nothing in what had come.
     let mut need = FILE_PART;
     while !stopped() {
         // A first part to read: the start of the file says what is in it. (Nothing
         // more coming for as long as yt-dlp may take to answer at all: given up on.)
-        if !part_here(&stopped, &|| now.done(), &|| now.bytes(), need, FIRST_WORD) {
-            crate::trace("video: nothing more came of it");
+        if !part_here(&stopped, &|| now.done(), &|| now.bytes(), need, first_word()) {
+            stopped_at(s, id, if now.bytes() == 0 { Stage::NoFirstBytes } else { Stage::Stalled }, "");
             return None;
         }
         if stopped() {
             break;
         }
         if now.done() && !now.ok() && !shown_any {
+            stopped_at(s, id, ended_badly(), "");
             return None;
         }
         // Shown at the size it is drawn (fetched for that), and at full speed up to
@@ -2826,22 +3069,29 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
         if growing {
             ffmpeg.args(["-fflags", "+ignidx", "-follow", "1", "-rw_timeout", "3000000"]);
         }
-        let Ok(mut child) = ffmpeg
-            .args(["-ss", &format!("{:.3}", from as f64 / 1000.0), "-i"])
-            .arg(&now.file.0)
-            .args(["-an", "-vf", &format!("fps={fps},scale={out_w}:{out_h}"), "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return None;
+        ffmpeg.args(["-ss", &format!("{:.3}", from as f64 / 1000.0), "-i"]).arg(&now.file.0).args(["-an", "-vf", &format!("fps={fps},scale={out_w}:{out_h}"), "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+        // (A test's own decoder: see `FAKE_DECODER`.)
+        #[cfg(test)]
+        if let Some(fake) = FAKE_DECODER.lock().unwrap().clone() {
+            ffmpeg = crate::procs::quiet_cmd(&fake);
+        }
+        let mut child = match ffmpeg.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                stopped_at(s, id, Stage::Decoder, &format!("ffmpeg couldn't be started: {e}"));
+                return None;
+            }
         };
         let Some(mut pipe) = child.stdout.take() else { return None };
+        // What it says of itself is read all along, its last words kept (unread, a
+        // pipe that fills would hold it up): looked at only when it made no picture
+        // of a video all here (see `broke` below).
+        let (mut said_pipe, said) = (child.stderr.take(), Mutex::new(Vec::<u8>::new()));
         // What ends this decoder early: the song ending, a jump, a sharper copy here,
         // or the picture drawn larger than it decodes at.
         let swap = || s.better.lock().unwrap().as_ref().is_some_and(|b| b.ok());
         let grow = || s.want_px.load(Ordering::Relaxed) as f32 > out_h as f32 * 1.15 && (out_h as f32) < now.h - 1.0;
-        let (child, over, cut) = (Mutex::new(child), AtomicBool::new(false), AtomicBool::new(false));
+        let (child, over, cut, itself) = (Mutex::new(child), AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
         let mut count = 0u32;
         crate::pool::scope(|scope| {
             scope.spawn(|| {
@@ -2853,6 +3103,19 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
                     }
                     maybe_upgrade(s, id, &now);
                     std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            scope.spawn(|| {
+                let Some(err) = said_pipe.as_mut() else { return };
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = err.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut said = said.lock().unwrap();
+                    said.extend_from_slice(&chunk[..n]);
+                    let over = said.len().saturating_sub(DECODER_SAID_KEPT);
+                    said.drain(..over);
                 }
             });
             loop {
@@ -2892,11 +3155,20 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
                     break;
                 }
             }
+            // One that ended by itself is given a moment to say how (its pipe closes
+            // just before it does); one cut here is stopped, and so are the readers.
+            let begun = Instant::now();
+            while !cut.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_millis(500) && matches!(child.lock().unwrap().try_wait(), Ok(None)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // (One still running after that was stopped here: how it ends says nothing.)
+            itself.store(!cut.load(Ordering::Relaxed) && matches!(child.lock().unwrap().try_wait(), Ok(Some(_))), Ordering::Relaxed);
             over.store(true, Ordering::Relaxed);
+            let _ = child.lock().unwrap().kill();
         });
         let mut child = child.into_inner().unwrap();
         let _ = child.kill();
-        let _ = child.wait();
+        let ended_well = child.wait().is_ok_and(|status| status.success()) || !itself.load(Ordering::Relaxed);
         // A sharper copy has arrived whole: on from where the sound is, the pictures
         // still to show staying until the new ones come (no gap, no jump).
         let better = s.better.lock().unwrap().take_if(|b| b.done());
@@ -2924,7 +3196,25 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
         // (Nothing from a file all here and whole: from past its end, the song opened or
         // jumped beyond a shorter video. It waits for a jump back, not marked failed.)
         let (done, ok) = (now.done(), now.ok());
-        failures = after_read(count, done, ok, failures)?;
+        // All of it here and whole, no picture from it, and the decoder ended saying
+        // it failed: the decoder broke on it (from past the video's end it ends well).
+        // Once may be a hiccup; twice in a row and it is said, not waited on all song
+        // with nothing shown. (A file still arriving is read again as more comes, and
+        // a followed file's own end is no failure: neither is looked at here.)
+        if decoder_broke(count, done, ok, ended_well) {
+            broken += 1;
+            if broken >= 2 {
+                stopped_at(s, id, Stage::Decoder, &String::from_utf8_lossy(&said.lock().unwrap()));
+                return None;
+            }
+            continue;
+        }
+        broken = 0;
+        let Some(left) = after_read(count, done, ok, failures) else {
+            stopped_at(s, id, ended_badly(), "");
+            return None;
+        };
+        failures = left;
         if count == 0 && done && !ok {
             // Its download ended badly. Once may be a hiccup: read again.
             continue;
@@ -2951,6 +3241,152 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where a fetch that gave nothing stopped, from yt-dlp's own words; and the one
+    /// line the trace keeps of it, with no signed address.
+    #[test]
+    fn a_fetch_that_gave_nothing_says_where_it_stopped() {
+        assert_eq!(fetch_stage("WARNING: x\nERROR: [youtube] abc: Requested format is not available. Use --list-formats for a list of available formats\n", false), Stage::NoFormats);
+        assert_eq!(fetch_stage("ERROR: [youtube] abc: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser\n", false), Stage::Refused);
+        assert_eq!(fetch_stage("ERROR: unable to download video data: HTTP Error 429: Too Many Requests\n", true), Stage::Refused);
+        assert_eq!(fetch_stage("", true), Stage::NoFirstBytes);
+        assert_eq!(fetch_stage("ERROR: something else\n", false), Stage::Asking);
+        let line = stage_line("abc", Stage::Asking, "noise\n\nERROR: unable to download https://rr1.googlevideo.com/videoplayback?expire=1&sig=SECRET (HTTP Error 403: Forbidden)\n");
+        assert_eq!(line, "video: abc not shown: yt-dlp ended with an error: noise | ERROR: unable to download https://rr1.googlevideo.com/\u{2026} (HTTP Error 403: Forbidden)");
+        assert_eq!(stage_line("abc", Stage::Held, ""), "video: abc not shown: held by our own limiter");
+        // Every stage has a name of its own, and words for the listener but for the two
+        // told of elsewhere.
+        let all = [Stage::Offline, Stage::Held, Stage::Refused, Stage::Gone, Stage::NoFormats, Stage::Asking, Stage::NoFirstBytes, Stage::Stalled, Stage::Download, Stage::Decoder];
+        for (i, stage) in all.iter().enumerate() {
+            assert!(all[..i].iter().all(|other| other.name() != stage.name()));
+            assert_eq!(stage.words().is_none(), matches!(stage, Stage::Offline | Stage::Gone), "{stage:?}");
+        }
+        assert!(Stage::Held.words().unwrap().contains("holding back") && Stage::Held.again());
+        assert!(!Stage::Decoder.again() && !Stage::NoFormats.again() && !Stage::Gone.again() && Stage::Stalled.again());
+    }
+
+    /// A reason that holds for every video is said now and then, not at every song;
+    /// and of a video the page will open once more, only once that failed too.
+    #[test]
+    fn why_a_video_isnt_shown_is_said_once_it_wont_come_and_not_at_every_song() {
+        let t0 = Instant::now();
+        let mut said = Vec::new();
+        assert!(stage_said(&mut said, Stage::Stalled, t0));
+        assert!(!stage_said(&mut said, Stage::Stalled, t0 + Duration::from_secs(60)), "said at the next song too");
+        assert!(stage_said(&mut said, Stage::Held, t0 + Duration::from_secs(60)), "another reason");
+        assert!(!stage_said(&mut said, Stage::Stalled, t0 + STAGE_SAID_EVERY - Duration::from_secs(1)));
+        assert!(stage_said(&mut said, Stage::Stalled, t0 + STAGE_SAID_EVERY));
+        let mut r = Reopen::default();
+        assert!(r.tells(Stage::Held) && r.tells(Stage::Decoder) && r.tells(Stage::NoFormats));
+        assert!(!r.tells(Stage::Stalled) && !r.tells(Stage::NoFirstBytes), "said before its one more try");
+        r.due("song vid", true, t0, false);
+        assert!(r.due("song vid", true, t0 + REOPEN_AFTER, false).0);
+        assert!(r.tells(Stage::Stalled) && r.tells(Stage::NoFirstBytes));
+        // Told through the song's own notes, once a video and stage.
+        tell_stage("stagetold01", Stage::Decoder);
+        tell_stage("stagetold01", Stage::Decoder);
+        assert_eq!(notices_for(Some("stagetold01")), [Stage::Decoder.words().unwrap()]);
+        tell_stage("stagetold01", Stage::Gone);
+        assert!(notices_for(Some("stagetold01")).is_empty());
+    }
+
+    /// Whether a decoder broke on a video: only one that ended badly, with no picture,
+    /// on a file all here and whole.
+    #[test]
+    fn a_decoder_broke_only_on_a_whole_video_it_made_nothing_of() {
+        assert!(decoder_broke(0, true, true, false));
+        assert!(!decoder_broke(0, true, true, true), "asked for past the video's end");
+        assert!(!decoder_broke(12, true, true, false), "pictures came");
+        assert!(!decoder_broke(0, false, false, false), "still arriving: read again as more comes");
+        assert!(!decoder_broke(0, true, false, false), "its download ended badly: `after_read`'s");
+    }
+
+    /// A whole video in a file of its own, as `play` is given it.
+    #[cfg(not(windows))]
+    fn whole(name: &str, bytes: usize) -> Fetch {
+        std::fs::create_dir_all(folder()).unwrap();
+        let path = folder().join(format!("{name}.video"));
+        std::fs::write(&path, vec![7u8; bytes]).unwrap();
+        Fetch { file: Temp(path), tier: 360, w: 640.0, h: 360.0, fps: 25.0, done: Arc::new(AtomicBool::new(true)), ok: Arc::new(AtomicBool::new(true)), cancel: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// A decoder that ends at once, failing, on a video all here: tried once more,
+    /// then the video is failed at "decoder broke" with its last words (before, it
+    /// waited all song for a jump, the still showing and nothing said). One that
+    /// ends well with nothing (the song is past the video's end) still waits; and a
+    /// decoder cut here is no failure.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_decoder_that_ends_at_once_fails_the_video_and_says_so() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let runs = folder().join("decoder-runs.txt");
+        std::fs::create_dir_all(folder()).unwrap();
+        let _ = std::fs::remove_file(&runs);
+        *FAKE_DECODER.lock().unwrap() = Some(format!("echo run >> '{}'; echo 'Error opening input: Invalid data found when processing input' >&2; exit 183", runs.display()));
+        let s = Shared::new(0, 360.0);
+        s.ceiling.store(0, Ordering::Relaxed);
+        let begun = Instant::now();
+        let played = play(&s, "decbroke001", whole("decbroke001", 4096), &|| {});
+        assert!(played.is_none() && begun.elapsed() < Duration::from_secs(20));
+        assert_eq!(*s.why.lock().unwrap(), Some(Stage::Decoder));
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2, "once, and once more");
+        let kept = std::fs::read_to_string(crate::config::dir().join("last-video-failure.txt")).unwrap();
+        assert_eq!(kept, "video: decbroke001 not shown: decoder broke: Error opening input: Invalid data found when processing input");
+        // Ends well, nothing read: past the video's end. It waits (here, until stopped).
+        *FAKE_DECODER.lock().unwrap() = Some("exit 0".into());
+        let s = Shared::new(0, 360.0);
+        s.ceiling.store(0, Ordering::Relaxed);
+        let stop = s.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            stop.stop.store(true, Ordering::Relaxed);
+        });
+        let played = play(&s, "decpastend1", whole("decpastend1", 4096), &|| {});
+        stopper.join().unwrap();
+        *FAKE_DECODER.lock().unwrap() = None;
+        assert!(played.is_some(), "a video asked for past its end was failed");
+        assert_eq!(*s.why.lock().unwrap(), None);
+    }
+
+    /// A fetch held by noobify's own limiter, one YouTube refuses, one with no form to
+    /// show and one that says nothing in time each say which it was; and a download
+    /// that stops arriving is "stalled", not waited on without end.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_video_not_fetched_says_which_stage_stopped_it() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        std::fs::create_dir_all(folder()).unwrap();
+        let stage = |fake: &str, id: &str| {
+            *FAKE_FETCH.lock().unwrap() = Some(fake.to_owned());
+            fetch(&Shared::new(0, 360.0), id, 360).err().flatten().map(|(stage, _)| stage)
+        };
+        assert_eq!(stage("echo 'ERROR: [youtube] stagefmt001: Requested format is not available. Use --list-formats' >&2; exit 1", "stagefmt001"), Some(Stage::NoFormats));
+        assert_eq!(stage("echo 'ERROR: unable to download video data: HTTP Error 429: Too Many Requests' >&2; exit 1", "stageref001"), Some(Stage::Refused));
+        *FIRST_WORD_HERE.lock().unwrap() = Some(Duration::from_millis(300));
+        assert_eq!(stage("sleep 5", "stagemute01"), Some(Stage::NoFirstBytes));
+        // Says what it sends, sends a little, and no more: stalled.
+        *FAKE_FETCH.lock().unwrap() = Some("echo 640 360 30; printf 'a little' > '{out}'; sleep 5".into());
+        let s = Shared::new(0, 360.0);
+        let fetched = fetch(&s, "stagestall1", 360).ok().expect("it said what it sends");
+        let played = play(&s, "stagestall1", fetched, &|| {});
+        assert!(played.is_none());
+        assert_eq!(*s.why.lock().unwrap(), Some(Stage::Stalled));
+        *FIRST_WORD_HERE.lock().unwrap() = None;
+        *FAKE_FETCH.lock().unwrap() = None;
+        // Held by noobify's own limiter: nothing run at all, and said so.
+        *FAKE_FETCH.lock().unwrap() = Some("echo run > /dev/null; echo 640 360 30".into());
+        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        let held = fetch(&Shared::new(0, 360.0), "stageheld01", 360).err().flatten().map(|(stage, _)| stage);
+        let s = Shared::new(0, 360.0);
+        let worked = work(&s, "stageheld01", &|| {});
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        *FAKE_FETCH.lock().unwrap() = None;
+        assert_eq!(held, Some(Stage::Held));
+        assert!(worked.is_none());
+        assert_eq!(*s.why.lock().unwrap(), Some(Stage::Held));
+    }
 
     /// A video still arriving that gave no picture yet (a slow line) is never counted
     /// as failed, however often; one whose download ended badly is, and the third time
@@ -3390,7 +3826,7 @@ mod tests {
         std::fs::create_dir_all(folder()).unwrap();
         let noise = "head -c 220000 /dev/zero | tr '\\0' w >&2";
         *FAKE_FETCH.lock().unwrap() = Some(format!("{noise}; echo 640 360 30; {noise}; printf 'the whole picture' > '{{out}}'; {noise}; exit 0"));
-        let fetched = fetch(&Shared::new(0, 360.0), "loudfetch01", 360);
+        let fetched = fetch(&Shared::new(0, 360.0), "loudfetch01", 360).ok();
         let begun = Instant::now();
         while fetched.as_ref().is_some_and(|f| !f.done()) && begun.elapsed() < Duration::from_secs(40) {
             std::thread::sleep(Duration::from_millis(20));
@@ -3398,10 +3834,10 @@ mod tests {
         let picture = fetched.as_ref().map(|f| (f.w, f.h, f.ok(), std::fs::read_to_string(&f.file.0).unwrap_or_default()));
         // Gone for good: noted (one answer for picture and sound), nothing fetched.
         *FAKE_FETCH.lock().unwrap() = Some(format!("{noise}; echo \"ERROR: [youtube] fetchgone01: Sign in to confirm your age. This video may be inappropriate for some users.\" >&2; exit 1"));
-        let gone_one = fetch(&Shared::new(0, 360.0), "fetchgone01", 360);
+        let gone_one = fetch(&Shared::new(0, 360.0), "fetchgone01", 360).err().flatten().map(|(stage, _)| stage);
         *FAKE_FETCH.lock().unwrap() = None;
         assert_eq!(picture, Some((640.0, 360.0, true, "the whole picture".to_owned())));
-        assert!(gone_one.is_none());
+        assert_eq!(gone_one, Some(Stage::Gone));
         assert!(gone("fetchgone01") && crate::youtube::gone_now("fetchgone01"));
         assert_eq!(notices_for(Some("fetchgone01")), ["YouTube keeps this video behind an age check. The song plays on without its music video"]);
     }

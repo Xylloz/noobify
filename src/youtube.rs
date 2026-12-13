@@ -3138,7 +3138,7 @@ fn judged<'a>(lines: &[&'a str], sound: bool) -> Option<(crate::resilience::Faul
 /// yt-dlp's words as they are kept on this PC (the trace, `last-failure.txt`): no
 /// address beyond its site (a signed address is a key to the audio), nothing of where
 /// this PC keeps things, and no longer than `ERROR_LINE` a line.
-fn plain(error: &str) -> String {
+pub(crate) fn plain(error: &str) -> String {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 3);
     let words: Vec<String> = error
         .split_whitespace()
@@ -3604,7 +3604,7 @@ fn note_refusal(gated: &mut Vec<(String, u64)>, id: &str, error: &str, now: u64)
 
 /// What in yt-dlp's error could be a refusal of this computer: "Too Many Requests", or
 /// the bot check. (Whether a bot check is the computer's is for `note_refusal`.)
-fn refusal_of(error: &str) -> Option<crate::limits::Why> {
+pub(crate) fn refusal_of(error: &str) -> Option<crate::limits::Why> {
     use crate::limits::Why;
     if error.contains("Too Many Requests") || error.contains("HTTP Error 429") {
         Some(Why::TooMany)

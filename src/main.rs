@@ -7193,7 +7193,15 @@ impl App {
                     // asked again later.)
                     match &found {
                         video::Found::Unsure => trace(&format!("video: not known yet for {uri}, asked again later")),
-                        video::Found::Checks => trace(&format!("video: no check left for {uri} now, asked once there is")),
+                        video::Found::Checks => {
+                            trace(&format!("video: no check left for {uri} now, asked once there is"));
+                            // Said in words, now and then, while the song it is of plays:
+                            // before, the song's video just never came, with nothing said.
+                            let playing = self.player.as_ref().is_some_and(|p| p.state.locked().current().is_some_and(|t| t.uri == uri));
+                            if playing && self.video_on && video::checks_said_now() {
+                                self.say(video::CHECKS_WORDS.to_owned(), None);
+                            }
+                        }
                         video::Found::Video(pic) => {
                             // Clear any negative video-caption entries for other video IDs of this song.
                             let prefix = format!("{uri}{LYRICS_ON_VIDEO}");
