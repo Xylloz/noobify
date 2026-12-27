@@ -1,0 +1,128 @@
+/* The rooms lobby: a top bar, then cards with a tinted cover banner and a status rail. Colours come from the theme. */
+.lobby-wrap { max-width: none; margin: 0 auto; }
+.lobby-bar { display: grid; gap: 14px; margin: 0 0 14px; }
+.lobby-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.lobby-head h1 { margin: 0; font: 650 clamp(1.65rem, 2.8vw, 2.25rem)/1.1 var(--font-display, var(--font)); }
+.lobby-head .lobby-host { margin-left: auto; min-height: 44px; height: 44px; padding: 0 18px; font-size: 15px; flex: none; }
+.lobby-pulse { margin: 0; color: var(--dim); font-size: 15px; }
+.lobby-pulse::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--yes); vertical-align: 0; }
+.lobby-pulse.is-empty::before { background: var(--dim); }
+.lobby-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.lobby-search { flex: 1 1 220px; min-width: 0; height: 44px; padding: 0 16px; border-radius: var(--r-pill, 19px); border: 1px solid var(--ctl-edge); background: var(--hover); color: var(--text); font: 400 15px/1 var(--font); }
+.lobby-search::placeholder { color: var(--dim); opacity: 1; }
+.lobby-kinds { display: inline-flex; gap: 6px; flex: none; }
+.lobby-kinds .chip-btn, .chip-scroll .chip-btn { min-height: 44px; height: 44px; padding: 0 14px; font-size: 14px; }
+.lobby-sort-wrap { position: relative; display: inline-flex; align-items: center; flex: none; }
+.lobby-sort-wrap .i { position: absolute; right: 12px; width: 14px; height: 14px; color: var(--dim); pointer-events: none; }
+.lobby-sort { height: 44px; font-size: 15px; }
+.lobby-tools .btn, .lobby-tools .qbtn { min-height: 44px; height: 44px; font-size: 15px; font-kerning: normal; letter-spacing: 0; }
+.chip-bar { position: sticky; top: -24px; z-index: 4; margin: 0 -24px 14px; padding: 8px 24px; background: var(--surface-solid); border-bottom: 1px solid var(--border); }
+.chip-bar::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; width: 40px; pointer-events: none; background: linear-gradient(to right, transparent 0%, var(--surface-solid) 78%); }
+.chip-scroll { margin: 0; padding: 0 28px 0 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.chip-scroll::-webkit-scrollbar { display: none; }
+.chip-scroll .chip-btn { flex: none; white-space: nowrap; }
+.lobby-cards { grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr)); gap: 16px; }
+.lobby-card { position: relative; display: grid; min-height: 176px; overflow: hidden; border-radius: var(--r-tile); border: 1px solid var(--border); background: var(--surface-glass); isolation: isolate; }
+.lobby-card:hover { border-color: var(--border-strong); }
+.lobby-card.is-full { border-style: dashed; }
+.lc-rail { position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--accent); z-index: 3; }
+.rail-aux .lc-rail { background: var(--catch); }
+.rail-radio .lc-rail { background: var(--accent-2); }
+.rail-live .lc-rail { background: var(--yes); }
+.lc-banner { position: absolute; inset: 0; z-index: 0; overflow: hidden; }
+.lc-banner img { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: cover; transform: scale(1.3); filter: blur(22px) saturate(1.1); opacity: 0.55; }
+.lc-banner::after { content: ""; position: absolute; inset: 0; z-index: 2; background: linear-gradient(94deg, var(--scrim-strong) 0%, color-mix(in srgb, var(--scrim) 84%, transparent) 52%, color-mix(in srgb, var(--scrim) 52%, transparent) 100%); }
+/* Themed visualizer-still artwork shown whenever a room or station has no cover image */
+.lc-art {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 5px;
+  padding: 18px 20px 0 42%;
+  opacity: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(76% 96% at 86% 24%, color-mix(in srgb, var(--ring, var(--viz-1)) 36%, transparent), transparent 72%),
+    radial-gradient(64% 84% at 62% 94%, color-mix(in srgb, var(--viz-2) 26%, transparent), transparent 74%),
+    linear-gradient(125deg, transparent 22%, color-mix(in srgb, var(--viz-1) 14%, transparent) 100%);
+}
+.lc-banner.is-themed .lc-art { opacity: 1; }
+.lc-art i {
+  display: block;
+  flex: 1 1 0;
+  max-width: 12px;
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(to top, color-mix(in srgb, var(--ring, var(--viz-1)) 42%, transparent), color-mix(in srgb, var(--viz-2) 72%, var(--ring, var(--viz-1))));
+  opacity: 0.55;
+}
+:root[data-theme="light"] .lc-art i { opacity: 0.34; }
+.lc-art i:nth-child(1) { height: 28%; }
+.lc-art i:nth-child(2) { height: 48%; }
+.lc-art i:nth-child(3) { height: 72%; }
+.lc-art i:nth-child(4) { height: 54%; }
+.lc-art i:nth-child(5) { height: 86%; }
+.lc-art i:nth-child(6) { height: 64%; }
+.lc-art i:nth-child(7) { height: 44%; }
+.lc-art i:nth-child(8) { height: 78%; }
+.lc-art i:nth-child(9) { height: 92%; }
+.lc-art i:nth-child(10) { height: 58%; }
+.lc-art i:nth-child(11) { height: 40%; }
+.lc-art i:nth-child(12) { height: 24%; }
+.ring-afterhours .lc-art i:nth-child(3), .ring-afterhours .lc-art i:nth-child(8) { height: 88%; }
+.ring-hiphop .lc-art i:nth-child(2), .ring-hiphop .lc-art i:nth-child(6) { height: 90%; }
+.ring-club .lc-art i:nth-child(4), .ring-club .lc-art i:nth-child(10) { height: 92%; }
+.ring-indie .lc-art i:nth-child(5), .ring-indie .lc-art i:nth-child(11) { height: 82%; }
+.ring-hype .lc-art i:nth-child(1), .ring-hype .lc-art i:nth-child(7) { height: 94%; }
+/* Stack lines cleanly from the top so neighbouring cards align; pin only the footer to the bottom. */
+.lc-body { position: relative; z-index: 2; display: flex; flex-direction: column; gap: 8px; padding: 16px 18px 16px 22px; min-width: 0; }
+.lc-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.lc-name { margin: 0; color: var(--text); font: 600 18px/1.25 var(--font); }
+.lc-song { margin: 0; color: var(--text); font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lc-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: var(--dim); }
+.lc-chip, .lc-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text); font-size: 14px; line-height: 1.3; white-space: nowrap; }
+.lc-badge.is-radio { border-color: var(--accent-2); color: var(--accent-2-ink); }
+.lc-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: auto; padding-top: 6px; }
+.lc-foot .rc-count { color: var(--text); font-size: 14px; font-weight: 600; }
+.lc-foot .rc-count.is-full { color: var(--no); }
+.lc-meter { display: inline-block; width: 64px; height: 4px; margin-left: 6px; border-radius: 2px; background: var(--ctl-edge); overflow: hidden; vertical-align: middle; }
+.lc-meter i { display: block; height: 100%; background: var(--accent); }
+.lc-eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; flex: none; }
+.lc-eq i { width: 3px; background: var(--yes); border-radius: 1px; animation: lc-eq 0.9s ease-in-out infinite; }
+.lc-eq i:nth-child(1) { height: 40%; }
+.lc-eq i:nth-child(2) { height: 100%; animation-delay: 0.15s; }
+.lc-eq i:nth-child(3) { height: 65%; animation-delay: 0.3s; }
+@keyframes lc-eq { 0%, 100% { transform: scaleY(0.45); } 50% { transform: scaleY(1); } }
+@media (prefers-reduced-motion: reduce) { .lc-eq i { animation: none; } }
+.lc-avatars { display: inline-flex; align-items: center; }
+.lc-avatars i { display: inline-grid; place-items: center; width: 24px; height: 24px; margin-left: -6px; border-radius: 50%; border: 2px solid var(--surface-solid); background: var(--accent); color: var(--on-accent); font: 600 11px/1 var(--font); font-style: normal; }
+.lc-avatars i:first-child { margin-left: 0; }
+.lc-avatars .lc-more { width: auto; min-width: 24px; padding: 0 6px; margin-left: 6px; border-radius: 999px; border: 1px solid var(--ctl-edge); background: var(--hover); color: var(--text); font-size: 11px; }
+/* one row at 768px and up: search, kind switch, sort, Quick Join (Host a Party sits on the heading row) */
+.lobby-tools .lobby-sort { width: auto; min-width: 0; flex: none; padding: 0 32px 0 12px; }
+@media (min-width: 768px) {
+  .lobby-tools { flex-wrap: nowrap; }
+  .lobby-search { flex: 1 1 180px; }
+  .lobby-kinds, .lobby-tools .btn, .lobby-tools .qbtn { flex: none; white-space: nowrap; }
+}
+@media (max-width: 767px) {
+  .lobby-bar { gap: 6px; margin-bottom: 6px; }
+  .lobby-head { gap: 6px 10px; }
+  .lobby-head .lobby-host { min-height: 44px; height: 44px; padding: 0 12px; font-size: 13px; }
+  .lobby-pulse { font-size: 12px; order: 3; flex: 1 0 100%; }
+  .lobby-tools { gap: 6px; }
+  .lobby-search { flex: 1 0 100%; height: 44px; padding: 0 12px; font-size: 14px; }
+  .chip-bar { top: -12px; margin: 0 -12px 8px; padding: 6px 12px; }
+  .chip-scroll { padding: 0 28px 0 0; }
+  .lobby-sort { height: 44px; font-size: 13px; }
+  .lobby-tools .qbtn { min-height: 44px; height: 44px; padding: 0 12px; font-size: 13px; }
+  .lobby-kinds { overflow-x: auto; scrollbar-width: none; flex: 1 1 auto; }
+  .lobby-kinds .chip-btn, .chip-scroll .chip-btn { min-width: 44px; min-height: 44px; height: 44px; justify-content: center; padding: 0 12px; font-size: 12px; }
+  .lobby-cards { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .lobby-card { min-height: 132px; }
+}
+/* Host a Party: the create form in a dialog */
+.create-dialog { width: min(560px, calc(100vw - 16px)); }
+.create-dialog .form-panel { border: 0; padding: 0; background: transparent; }

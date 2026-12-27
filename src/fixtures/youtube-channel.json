@@ -1,0 +1,217 @@
+{
+ "id": "UCq4EQ23BlIg0vRf4hG9YqZw",
+ "channel": "zerofourtwozero",
+ "channel_id": "UCq4EQ23BlIg0vRf4hG9YqZw",
+ "title": "zerofourtwozero - Videos",
+ "availability": "public",
+ "channel_follower_count": 40000,
+ "thumbnails": [
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=w1060-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj",
+   "height": 175,
+   "width": 1060,
+   "preference": -10,
+   "id": "0",
+   "resolution": "1060x175"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=w1138-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj",
+   "height": 188,
+   "width": 1138,
+   "preference": -10,
+   "id": "1",
+   "resolution": "1138x188"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=w1707-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj",
+   "height": 283,
+   "width": 1707,
+   "preference": -10,
+   "id": "2",
+   "resolution": "1707x283"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=w2120-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj",
+   "height": 351,
+   "width": 2120,
+   "preference": -10,
+   "id": "3",
+   "resolution": "2120x351"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=w2276-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj",
+   "height": 377,
+   "width": 2276,
+   "preference": -10,
+   "id": "4",
+   "resolution": "2276x377"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=w2560-fcrop64=1,00005a57ffffa5a8-k-c0xffffffff-no-nd-rj",
+   "height": 424,
+   "width": 2560,
+   "preference": -10,
+   "id": "5",
+   "resolution": "2560x424"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/j8ps9Hwl_hEQlRhxsYExC-4esi-aY42pi8q_HEGfzEIcacbaLKHUidzNsMW_TIdbAVr6r4kZua8=s0",
+   "id": "banner_uncropped",
+   "preference": -5
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/HQO_0MSBnY4R2nnFfHo1ctpwWDKCp-aB5acU-LPddwIDfdgJOy9WwP_8Y95EWwEG7t8fCkLjlw=s900-c-k-c0x00ffffff-no-rj",
+   "height": 900,
+   "width": 900,
+   "id": "7",
+   "resolution": "900x900"
+  },
+  {
+   "url": "https://yt3.googleusercontent.com/HQO_0MSBnY4R2nnFfHo1ctpwWDKCp-aB5acU-LPddwIDfdgJOy9WwP_8Y95EWwEG7t8fCkLjlw=s0",
+   "id": "avatar_uncropped",
+   "preference": 1
+  }
+ ],
+ "uploader_id": "@ftz0420",
+ "uploader_url": "https://www.youtube.com/@ftz0420",
+ "modified_date": null,
+ "view_count": null,
+ "playlist_count": 19,
+ "uploader": "zerofourtwozero",
+ "channel_url": "https://www.youtube.com/channel/UCq4EQ23BlIg0vRf4hG9YqZw",
+ "_type": "playlist",
+ "entries": [
+  {
+   "title": "music saves us",
+   "thumbnails": [
+    {
+     "url": "https://i.ytimg.com/vi/uHF5iVDiCNk/hqdefault.jpg?sqp=-oaymwEgCOADEI4CSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLBsVlYxxmlWd1mvw54-0IAFsNslAw",
+     "height": 270,
+     "width": 480
+    }
+   ],
+   "duration": 1032,
+   "view_count": 1000,
+   "timestamp": null,
+   "live_status": null,
+   "availability": null,
+   "channel_url": null,
+   "uploader_url": null,
+   "creators": null,
+   "ie_key": "Youtube",
+   "id": "uHF5iVDiCNk",
+   "_type": "url",
+   "url": "https://www.youtube.com/watch?v=uHF5iVDiCNk",
+   "__x_forwarded_for_ip": null
+  },
+  {
+   "title": "jazzhouse",
+   "thumbnails": [
+    {
+     "url": "https://i.ytimg.com/vi/nTjcMcKurNE/hq720.jpg?sqp=-oaymwEgCOgCEMoBSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLDDI86plJlDZX-wwq7PCKCIhp0fAg",
+     "height": 202,
+     "width": 360
+    },
+    {
+     "url": "https://i.ytimg.com/vi/nTjcMcKurNE/hq720.jpg?sqp=-oaymwEgCNAFEJQDSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLAYhtCvLteWcXF4C_btm4DrM5OK2w",
+     "height": 404,
+     "width": 720
+    }
+   ],
+   "duration": 1955,
+   "view_count": 12000,
+   "timestamp": null,
+   "live_status": null,
+   "availability": null,
+   "channel_url": null,
+   "uploader_url": null,
+   "creators": null,
+   "ie_key": "Youtube",
+   "id": "nTjcMcKurNE",
+   "_type": "url",
+   "url": "https://www.youtube.com/watch?v=nTjcMcKurNE",
+   "__x_forwarded_for_ip": null
+  },
+  {
+   "title": "jungle",
+   "thumbnails": [
+    {
+     "url": "https://i.ytimg.com/vi/73JgMomJ1Ps/hq720.jpg?sqp=-oaymwEgCOgCEMoBSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLC-k5fIgKpzZYcZ5mrwrfCA8gbQ7Q",
+     "height": 202,
+     "width": 360
+    },
+    {
+     "url": "https://i.ytimg.com/vi/73JgMomJ1Ps/hq720.jpg?sqp=-oaymwEgCNAFEJQDSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLBcuGhfdcjDGyfqOfjNRlagATeauw",
+     "height": 404,
+     "width": 720
+    }
+   ],
+   "duration": 1603,
+   "view_count": 8900,
+   "timestamp": null,
+   "live_status": null,
+   "availability": null,
+   "channel_url": null,
+   "uploader_url": null,
+   "creators": null,
+   "ie_key": "Youtube",
+   "id": "73JgMomJ1Ps",
+   "_type": "url",
+   "url": "https://www.youtube.com/watch?v=73JgMomJ1Ps",
+   "__x_forwarded_for_ip": null
+  },
+  {
+   "title": "Ohau to Kauai ✈️ | Hawaii vlog 🌺",
+   "thumbnails": [
+    {
+     "url": "https://i.ytimg.com/vi/Gp9s45GgIB0/hqdefault.jpg?sqp=-oaymwEgCOADEI4CSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLDLIlPOHiTQmxoI_Q7XlQwngk4Deg",
+     "height": 270,
+     "width": 480
+    }
+   ],
+   "duration": 238,
+   "view_count": 855,
+   "timestamp": null,
+   "live_status": null,
+   "availability": null,
+   "channel_url": null,
+   "uploader_url": null,
+   "creators": null,
+   "ie_key": "Youtube",
+   "id": "Gp9s45GgIB0",
+   "_type": "url",
+   "url": "https://www.youtube.com/watch?v=Gp9s45GgIB0",
+   "__x_forwarded_for_ip": null
+  },
+  {
+   "title": "next set (premiere)",
+   "thumbnails": [
+    {
+     "url": "https://i.ytimg.com/vi/uHF5iVDiCNk/hqdefault.jpg?sqp=-oaymwEgCOADEI4CSFXyq4qpAxIIARUAAIhCGAFwAcABBrgC8xg=&rs=AOn4CLBsVlYxxmlWd1mvw54-0IAFsNslAw",
+     "height": 270,
+     "width": 480
+    }
+   ],
+   "duration": null,
+   "view_count": 1000,
+   "timestamp": null,
+   "live_status": "is_upcoming",
+   "availability": null,
+   "channel_url": null,
+   "uploader_url": null,
+   "creators": null,
+   "ie_key": "Youtube",
+   "id": "aaaaaaaaaaa",
+   "_type": "url",
+   "url": "https://www.youtube.com/watch?v=aaaaaaaaaaa",
+   "__x_forwarded_for_ip": null
+  }
+ ],
+ "extractor_key": "YoutubeTab",
+ "extractor": "youtube:tab",
+ "webpage_url": "https://www.youtube.com/channel/UCq4EQ23BlIg0vRf4hG9YqZw/videos",
+ "original_url": "https://www.youtube.com/channel/UCq4EQ23BlIg0vRf4hG9YqZw/videos",
+ "webpage_url_basename": "videos",
+ "webpage_url_domain": "youtube.com",
+ "release_year": null
+}

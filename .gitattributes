@@ -1,0 +1,3 @@
+# Every text file is LF on every system: bash stops at the first CRLF line, and what is read
+# with include_str! or by a script reads the same everywhere.
+* text=auto eol=lf

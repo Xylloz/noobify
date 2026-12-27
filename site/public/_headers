@@ -1,0 +1,47 @@
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self' https://live.noobify.xyz wss://live.noobify.xyz; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: interest-cohort=(), camera=(), microphone=(), geolocation=()
+  Cross-Origin-Opener-Policy: same-origin
+  Strict-Transport-Security: max-age=31536000; includeSubDomains
+
+# The live pages (ready for the day they launch; see LIVE_LAUNCHED in /js/live/config.js): the same lock as above, plus
+# the live service (https and wss), the YouTube player (the nocookie embed) and the album covers' hosts. "!" takes
+# the site-wide policy off first, or both would apply and the stricter one would win.
+/live
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self' https://www.youtube.com https://s.ytimg.com; style-src 'self'; img-src 'self' https://i.ytimg.com https://img.youtube.com https://i.scdn.co https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com https://i4.sndcdn.com https://is1-ssl.mzstatic.com https://is2-ssl.mzstatic.com https://is3-ssl.mzstatic.com https://is4-ssl.mzstatic.com https://is5-ssl.mzstatic.com https://e-cdns-images.dzcdn.net https://e-cdn-images.dzcdn.net https://cdn-images.dzcdn.net; media-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self' https://live.noobify.xyz wss://live.noobify.xyz; frame-src https://www.youtube-nocookie.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests
+
+/live/*
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self' https://www.youtube.com https://s.ytimg.com; style-src 'self'; img-src 'self' https://i.ytimg.com https://img.youtube.com https://i.scdn.co https://i1.sndcdn.com https://i2.sndcdn.com https://i3.sndcdn.com https://i4.sndcdn.com https://is1-ssl.mzstatic.com https://is2-ssl.mzstatic.com https://is3-ssl.mzstatic.com https://is4-ssl.mzstatic.com https://is5-ssl.mzstatic.com https://e-cdns-images.dzcdn.net https://e-cdn-images.dzcdn.net https://cdn-images.dzcdn.net; media-src 'self'; font-src 'self'; manifest-src 'self'; connect-src 'self' https://live.noobify.xyz wss://live.noobify.xyz; frame-src https://www.youtube-nocookie.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests
+
+/img/*
+  Cache-Control: public, max-age=2592000
+
+# The clips are refilmed under the same names: kept, but asked after each time (an
+# unchanged one comes back as a 304, nothing sent), so a new take is seen at once and
+# never an old film in a new page's box.
+/img/clips/*
+  ! Cache-Control
+  Cache-Control: public, no-cache
+
+/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/css/*
+  Cache-Control: public, max-age=3600
+
+/js/*
+  Cache-Control: public, max-age=3600
+
+# What crawlers and AI search read: said plainly, in UTF-8.
+/robots.txt
+  Content-Type: text/plain; charset=utf-8
+
+/sitemap.xml
+  Content-Type: application/xml; charset=utf-8
+
+/llms.txt
+  Content-Type: text/plain; charset=utf-8

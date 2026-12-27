@@ -1,0 +1,42 @@
+{
+  "lists": [
+    [
+      "noobify-list-1",
+      "Road trip"
+    ],
+    [
+      "noobify-list-2",
+      "Local files"
+    ]
+  ],
+  "names": {
+    "37i9dQZF1DXcBWIGoYBM5M": "Hits, renamed"
+  },
+  "dropped": {
+    "37i9dQZF1DXcBWIGoYBM5M": [
+      "spotify:track:4uLU6hMCjMI75M1A2tKUQC"
+    ]
+  },
+  "unliked": [
+    "spotify:track:7GhIk7Il098yCjg4BQjzvb"
+  ],
+  "artists": [
+    {
+      "id": "3TVXtAsR1Inumwj472S9r4",
+      "name": "Drake",
+      "sub": "Artist",
+      "art": "https://i.scdn.co/image/ab67616100005174",
+      "date": "",
+      "by": [],
+      "added": 1764700000,
+      "explicit": false
+    }
+  ],
+  "covers": {
+    "noobify-list-1": "noobify-list-1.jpg"
+  },
+  "catch_all": "noobify-list-2",
+  "imported": [
+    "noobify-list-3"
+  ]
+}

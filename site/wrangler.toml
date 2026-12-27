@@ -1,0 +1,29 @@
+# noobify.xyz: the landing site's files (public/, with public/_headers for its security
+# and caching headers), and the relay's pages and rooms under the same name: src/index.js
+# hands those paths to the relay worker (../relay) through the RELAY service binding.
+#
+# Not deployed by anything automatic. To publish, from site/ (the relay deployed first):
+#   npx wrangler deploy
+# To look at it locally with the relay beside it, from the repo's root:
+#   npx wrangler dev -c site/wrangler.toml -c relay/wrangler.toml
+name = "noobify-site"
+compatibility_date = "2026-10-01"
+
+main = "src/index.js"
+routes = [
+  { pattern = "noobify.xyz", custom_domain = true },
+  { pattern = "www.noobify.xyz", custom_domain = true },
+]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "404-page"
+# The relay's paths (RELAY_PATHS in src/index.js) reach the script; every other request
+# is a file, or the 404 page, without it.
+run_worker_first = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/api/sync/*", "/api/feedback", "/l/*", "/api/cards", "/api/cards/*", "/c/*", "/r/*"]
+
+[[services]]
+binding = "RELAY"
+service = "noobify-relay"
+

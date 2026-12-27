@@ -1,0 +1,290 @@
+# Builds and publishes a release when a version tag is pushed:
+#   git tag v0.3.3 && git push origin v0.3.3
+# The same scripts as a release made by hand (package.sh, release.sh), in steps.
+#
+# Set up once, in the repository's Settings:
+#   environment  release           with tags v* alone let into it, and someone to approve
+#                                  each run; these are its secrets, never the repository's:
+#   secret   RELEASES_TOKEN        a token that may create releases in RELEASE_REPO
+#                                  (fine-grained: Contents read and write, that repo only)
+#   secret   NOOBIFY_SIGNING_KEY   the private key update manifests are signed with (made
+#                                  offline: scripts/sign-manifest.mjs says how)
+#
+# The jobs that build and test run others' code (every crate's build script, the tools)
+# and are given no secret at all. Those that publish build nothing: they take the files
+# the others made. Every action is named by its commit, as a tag can be moved to another
+# one: to move to a newer version, change the commit and the version beside it together.
+#
+# Pushes are checked on the developer's machine first (check.sh, through
+# .githooks/pre-push), in a minute instead of twenty; only its quick gates and the
+# tests run again here, so a tag can't skip them.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # The GitHub mirror, where copies up to 0.5.0-beta.15 look for updates (the Publish
+  # step below keeps it up, --github-only).
+  RELEASE_REPO: Xylloz/noobify-releases
+  NOOBIFY_RELEASE_REPO: Xylloz/noobify-releases
+  # Where the copies built here look for updates: noobify's own downloads, as for a
+  # release built by hand (release.sh). Built into noobify.exe by the cargo step, so
+  # set here, not left to release.sh.
+  NOOBIFY_UPDATE_URL: https://downloads.noobify.xyz/latest.json
+  CARGO_TERM_COLOR: never
+
+jobs:
+  build:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      # (Before twenty minutes of building: a copy with no key in it could never be
+      # updated again.)
+      - name: The key updates are signed with is built in
+        if: github.ref_type == 'tag'
+        run: node scripts/sign-manifest.mjs ready
+
+      # The same gates as check.sh, so a release is never built from code that slipped
+      # past them: layers 1-3 (check-invariants, check-no-popup, each with its --prove
+      # mutation self-test), every relay test, the site's routes and the update manifests.
+      - name: Gates
+        run: |
+          node scripts/check-invariants.mjs
+          node scripts/check-invariants.mjs --prove
+          node scripts/check-no-popup.mjs
+          node scripts/check-no-popup.mjs --prove
+          # (The relay is a repository of its own: where it is checked out at relay/, its
+          # tests and the site's against it run too. Not the ones driven against a
+          # running relay, given its address: run by hand.)
+          if [ -d relay ]; then
+          for t in relay/test-*.mjs; do grep -q process.argv "$t" && continue; echo "== $t"; node "$t"; done
+          node site/test-routes.mjs
+          fi
+          node scripts/test-sign-manifest.mjs
+          python scripts/test-release-manifests.py
+          bash scripts/test-package-tools.sh
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test
+        run: cargo.exe test --release -q
+
+      - name: Build noobify.exe
+        run: cargo.exe build --profile dist
+
+      # The one named in tools.lock.json, whatever the runner has.
+      - name: Inno Setup
+        run: |
+          mkdir -p dist/ci
+          bash scripts/tools-lock.sh build/innosetup.exe dist/ci/innosetup.exe
+          MSYS2_ARG_CONV_EXCL='*' dist/ci/innosetup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /ALLUSERS '/DIR=C:\InnoSetup'
+          [ -f /c/InnoSetup/ISCC.exe ]
+
+      # (The tools it comes with are those tools.lock.json names, fetched and checked
+      # by package.sh itself.)
+      - name: Package
+        env:
+          NOOBIFY_SKIP_BUILD: "1"
+          ISCC: /c/InnoSetup/ISCC.exe
+        run: ./package.sh
+
+      # A run started by hand builds and keeps the files without publishing.
+      - name: Keep the files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: |
+            dist/Noobify-*.zip
+            dist/Noobify-*-setup.exe
+          if-no-files-found: error
+
+  # The Windows files, put out. The only job that has the signing key, for one step.
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          NOOBIFY_SIGNING_KEY: ${{ secrets.NOOBIFY_SIGNING_KEY }}
+        # (To GitHub's releases alone: the bucket at downloads.noobify.xyz is published
+        # to from the developer's machine, see release.sh.)
+        run: ./release.sh --packaged --publish --github-only
+
+      # VirusTotal's scan of the files, added to the release's notes and the download
+      # page. Skipped without the VT_API_KEY secret; never fails a release.
+      - name: VirusTotal
+        continue-on-error: true
+        env:
+          VT_API_KEY: ${{ secrets.VT_API_KEY }}
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: ./virustotal.sh
+
+  # noobify for macOS on Apple Silicon (scripts/package-macos.sh), beside Windows'.
+  # Signed ad hoc alone, as that script does with `codesign --sign -`: there is no
+  # Apple Developer identity, no certificate and no signing secret here, and nothing
+  # is notarised. The app runs on another Mac once the person opening it allows it.
+  macos:
+    runs-on: macos-15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+
+      - name: An Apple Silicon runner
+        run: '[ "$(uname -m)" = arm64 ] || { echo "this runner is $(uname -m), and the app is built for arm64" >&2; exit 1; }'
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      # (The packaging's own tests: the tools it fetches and what it zips.)
+      - name: Test
+        run: |
+          bash scripts/test-unix-tools.sh
+          cargo test --release -q
+
+      - name: Package
+        run: bash scripts/package-macos.sh
+
+      - name: Keep the file
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-macos
+          path: dist/Noobify-*-macos-arm64.zip
+          if-no-files-found: error
+
+  # noobify for Linux on x86_64 (scripts/package-linux.sh). Built on Ubuntu 24.04, so
+  # it needs glibc 2.39 or later, as its README.txt says.
+  linux:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version" >&2; exit 1; }
+
+      # What it is built against: ALSA for sound, OpenSSL for TLS.
+      - name: Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test
+        run: |
+          bash scripts/test-unix-tools.sh
+          cargo test --release -q
+
+      - name: Package
+        run: bash scripts/package-linux.sh
+
+      - name: Keep the file
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-linux
+          path: dist/noobify-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # The macOS and Linux files, added to the release the Windows job made on the GitHub
+  # mirror. After it, and only when it published: neither of them holds a Windows
+  # release back, and whichever of the two was built is added without the other.
+  # Nothing a copy of noobify reads is touched: the setup program, the zip and the
+  # update manifest are the Windows job's, under the names they always had.
+  unix-assets:
+    needs: [publish, macos, linux]
+    if: ${{ !cancelled() && github.ref_type == 'tag' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Add them to the release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=(dist/Noobify-*-macos-arm64.zip dist/noobify-*-linux-x86_64.tar.gz)
+          [ "${#files[@]}" -gt 0 ] || { echo "neither the macOS nor the Linux file was built; nothing to add"; exit 0; }
+          sha256sum "${files[@]}"
+          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --repo "$RELEASE_REPO" --clobber

@@ -1,0 +1,568 @@
+/* 16:9 Stage, Visualizer controls, and Editorial Lyrics for /live/.
+   All colours come strictly from /css/tokens.css so all 7 themes (including Light)
+   work cleanly with >= 4.5:1 text contrast, including over covers.
+   YouTube compliance: .stage-player-slot stays visible, >= 200x200 px, and 100%
+   uncovered in Video, Visualizer, and Lyrics modes. */
+
+.stage-shell {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.stage-shell [hidden] {
+  display: none !important;
+}
+
+.stage-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--r-tile);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"],
+.stage-frame[data-stage-mode="lyrics"][data-stage-empty="0"] {
+  min-height: 216px;
+}
+
+/* ---- Layer 0: alive backdrop, cross-fading blurred cover, protective scrim ---- */
+.stage-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.stage-bg-art {
+  position: absolute;
+  inset: -14%;
+  width: 128%;
+  height: 128%;
+  object-fit: cover;
+  opacity: 0;
+  filter: blur(22px) saturate(1.15);
+  transform: scale(1.04);
+  transition: opacity 0.65s ease;
+}
+
+.stage-bg-art.is-current {
+  opacity: 0.48;
+}
+
+.stage-ambient-glow {
+  position: absolute;
+  inset: -10%;
+  background:
+    radial-gradient(56% 52% at 22% 24%, var(--glow-a), transparent 72%),
+    radial-gradient(52% 48% at 80% 78%, var(--glow-b), transparent 74%);
+  animation: stage-drift 18s ease-in-out infinite alternate;
+}
+
+@keyframes stage-drift {
+  0% { transform: translate3d(-2%, -1.5%, 0) scale(1); }
+  100% { transform: translate3d(2%, 1.5%, 0) scale(1.04); }
+}
+
+.stage-frame.is-reduced .stage-ambient-glow {
+  animation: none;
+}
+
+.stage-scrim {
+  position: absolute;
+  inset: 0;
+  background: var(--scrim);
+}
+
+.stage-frame[data-stage-mode="lyrics"] .stage-scrim {
+  background: var(--scrim-strong);
+}
+
+/* ---- Layer 1: Visualizer canvas ---- */
+.stage-viz-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.stage-viz-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* ---- Layer 2: Lyrics pane (strictly beside the YouTube dock, never over it) ---- */
+.stage-lyrics-layer {
+  position: absolute;
+  z-index: 2;
+  top: 12px;
+  right: 16px;
+  bottom: 12px;
+  left: calc(clamp(200px, 34%, 340px) + 32px);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--r-tile);
+  border: 1px solid var(--border);
+  background: var(--scrim-strong);
+  box-shadow: inset 0 1px 0 var(--highlight);
+  overflow: hidden;
+}
+
+.stage-lyrics-host {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.stage-dock-meta {
+  position: absolute;
+  z-index: 2;
+  left: 16px;
+  bottom: 14px;
+  width: clamp(200px, 34%, 340px);
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+}
+
+.stage-dock-title {
+  margin: 0;
+  font: 600 13px/1.3 var(--font);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-dock-artist {
+  margin: 0;
+  font: 400 12px/1.3 var(--font);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- Layer 3: YouTube player slot — ALWAYS visible, >= 200x200 px, 100% uncovered ---- */
+.stage-player-slot {
+  position: absolute;
+  z-index: 3;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.stage-player-slot > * {
+  width: 100%;
+  height: 100%;
+}
+
+/* Visualizer mode: fixed >= 200x200 px inner corner dock; visualizer draws around it. */
+.stage-frame[data-stage-mode="visualizer"] .stage-player-slot {
+  inset: auto auto 16px 16px;
+  width: clamp(204px, 28%, 268px);
+  height: 204px;
+  min-width: 204px;
+  min-height: 204px;
+  border-radius: var(--r-tile);
+  border: 1px solid var(--border-strong);
+}
+
+/* Lyrics mode: fixed >= 200x200 px inner left dock, lyrics sit strictly to its right. */
+.stage-frame[data-stage-mode="lyrics"] .stage-player-slot {
+  inset: 16px auto auto 16px;
+  width: clamp(204px, 34%, 340px);
+  height: max(204px, calc(100% - 88px));
+  min-width: 204px;
+  min-height: 204px;
+  border-radius: var(--r-tile);
+  border: 1px solid var(--border-strong);
+}
+
+/* ---- Empty state: alive backdrop + clickable starter songs ---- */
+.stage-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  overflow: auto;
+}
+
+.stage-empty-card {
+  width: min(560px, 100%);
+  display: grid;
+  gap: 12px;
+  padding: 20px;
+  border-radius: var(--r-tile);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  box-shadow: inset 0 1px 0 var(--highlight);
+}
+
+.stage-empty-kicker {
+  margin: 0;
+  font: 600 11px/1.2 var(--font);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent-ink);
+}
+
+.stage-empty-title {
+  margin: 0;
+  font: 600 clamp(1.125rem, 2.4vw, 1.5rem)/1.2 var(--font-display);
+  color: var(--text);
+}
+
+.stage-starters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.stage-starter {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 54px;
+  padding: 6px 10px 6px 6px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.stage-starter:hover {
+  border-color: var(--accent);
+  background: var(--bg-alt);
+}
+
+.stage-starter-art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  overflow: hidden;
+  flex: none;
+}
+
+.stage-starter-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.stage-note-svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: var(--dim);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.stage-starter-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.stage-starter-t {
+  font: 600 13px/1.25 var(--font);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-starter-a {
+  font: 400 12px/1.25 var(--font);
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---- Stage toolbar (strictly outside/below the 16:9 frame) ---- */
+.stage-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stage-modes,
+.stage-presets {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.stage-mode-btn,
+.stage-preset-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: var(--r-chip);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  color: var(--text);
+  font: 500 12px/1 var(--font);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.stage-mode-btn:hover,
+.stage-preset-btn:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+
+.stage-mode-btn[aria-selected="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.stage-preset-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--hover);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+/* ---- Editorial Lyrics typography & states ---- */
+.lyr-root {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+
+.lyr-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 20px 22px 48px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.lyr-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.lyr-line {
+  margin: 0;
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid transparent;
+  font: 400 clamp(0.95rem, 1.45vw, 1.1rem)/1.5 var(--font);
+  color: var(--dim);
+  text-align: start;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  line-break: strict;
+  transition: color 0.2s ease, border-color 0.2s ease;
+}
+
+.lyr-line.is-active {
+  color: var(--text);
+  border-inline-start-color: var(--accent);
+  font-weight: 600;
+  font-size: clamp(1.06rem, 1.7vw, 1.28rem);
+}
+
+.lyr-line.is-near {
+  color: var(--dim);
+}
+
+.lyr-line.is-past,
+.lyr-line.is-future {
+  color: var(--dim);
+}
+
+.lyr-line.is-plain-line {
+  color: var(--text);
+  border-inline-start: 0;
+  padding-inline-start: 0;
+}
+
+.lyr-line.lyr-break {
+  min-height: 0.7em;
+  color: var(--dim);
+}
+
+.lyr-plain-note {
+  margin: 0 0 6px;
+  font: 600 11px/1.3 var(--font);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent-ink);
+}
+
+.lyr-empty {
+  height: 100%;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+  gap: 6px;
+  padding: 20px;
+}
+
+.lyr-empty-title {
+  margin: 0;
+  font: 600 1rem/1.35 var(--font-display);
+  color: var(--text);
+}
+
+.lyr-empty-sub {
+  margin: 0;
+  font: 400 0.875rem/1.4 var(--font);
+  color: var(--dim);
+  max-width: 36ch;
+}
+
+.lyr-skel {
+  display: grid;
+  gap: 8px;
+  width: min(220px, 70%);
+  margin-bottom: 8px;
+}
+
+.lyr-skel span {
+  display: block;
+  height: 10px;
+  border-radius: var(--r-ctl);
+  background: var(--hover);
+  animation: lyr-pulse 1.6s ease-in-out infinite;
+}
+
+.lyr-skel span:nth-child(2) { width: 82%; }
+.lyr-skel span:nth-child(3) { width: 64%; }
+
+@keyframes lyr-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 0.9; }
+}
+
+.lyr-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-solid);
+  flex: none;
+}
+
+.lyr-source {
+  font: 500 11px/1.3 var(--font);
+  color: var(--dim);
+}
+
+.lyr-recenter {
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+  font: 500 11px/1 var(--font);
+  cursor: pointer;
+}
+
+.lyr-recenter:hover {
+  border-color: var(--accent);
+}
+
+/* ---- Narrow screens: keep >= 200x200 px YouTube dock uncovered at all times ---- */
+@media (max-width: 639px) {
+  .stage-starters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .stage-frame[data-stage-mode="visualizer"] .stage-player-slot {
+    inset: auto auto 6px 6px;
+    width: 204px;
+    height: 204px;
+  }
+
+  .stage-frame[data-stage-mode="lyrics"] .stage-player-slot {
+    inset: 6px auto auto 6px;
+    width: 204px;
+    height: 204px;
+  }
+
+  .stage-dock-meta {
+    display: none;
+  }
+
+  .stage-lyrics-layer {
+    top: 6px;
+    right: 6px;
+    bottom: 6px;
+    left: 216px;
+  }
+
+  .lyr-scroll {
+    padding: 12px 12px 32px;
+  }
+
+  .stage-mode-btn,
+  .stage-preset-btn {
+    min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-ambient-glow,
+  .lyr-skel span {
+    animation: none;
+  }
+
+  .stage-bg-art,
+  .lyr-line,
+  .stage-starter,
+  .stage-mode-btn,
+  .stage-preset-btn {
+    transition: none;
+  }
+}

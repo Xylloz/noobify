@@ -1,0 +1,147 @@
+/* The live pages' 7 browser themes: depth, atmosphere, glass surfaces with solid fallback,
+   and fine highlight hairlines — built strictly on /css/tokens.css variables.
+   For /live/* only: the marketing pages wear /css/noobify.css and never load this file
+   (site/test-home.mjs checks both ways).
+   Midnight is pure black, with no glow and no grain; moods carry twin glows matching
+   src/theme.rs; Light is warm off-white paper. */
+
+/* ---- Layered atmospheric ground (always behind page content, never over video) ---- */
+body {
+  background-color: var(--bg);
+  background-attachment: fixed;
+  background-repeat: no-repeat;
+  background-size: cover;
+}
+
+:root[data-theme="dusk"] body {
+  background-image:
+    radial-gradient(66% 52% at 14% 8%, var(--glow-a), transparent 72%),
+    radial-gradient(58% 54% at 88% 92%, var(--glow-b), transparent 74%);
+}
+
+:root[data-theme="ember"] body {
+  background-image:
+    radial-gradient(68% 54% at 10% 10%, var(--glow-a), transparent 70%),
+    radial-gradient(60% 48% at 94% 96%, var(--glow-b), transparent 72%);
+}
+
+:root[data-theme="sakura"] body {
+  background-image:
+    radial-gradient(64% 52% at 16% 6%, var(--glow-a), transparent 72%),
+    radial-gradient(58% 52% at 86% 94%, var(--glow-b), transparent 74%);
+}
+
+:root[data-theme="moss"] body {
+  background-image:
+    radial-gradient(62% 54% at 12% 10%, var(--glow-a), transparent 72%),
+    radial-gradient(56% 50% at 90% 92%, var(--glow-b), transparent 74%);
+}
+
+:root[data-theme="nord"] body {
+  background-image:
+    radial-gradient(64% 52% at 18% 6%, var(--glow-a), transparent 74%),
+    radial-gradient(58% 52% at 88% 94%, var(--glow-b), transparent 74%);
+}
+
+:root[data-theme="light"] body {
+  background-image:
+    radial-gradient(68% 56% at 10% 4%, var(--glow-a), transparent 72%),
+    radial-gradient(60% 52% at 94% 96%, var(--glow-b), transparent 74%);
+}
+
+/* Subtle tactile grain behind all interactive content (none at all on Midnight, light touch elsewhere). */
+:root:not([data-theme="midnight"]) body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: url("/img/grain.png");
+  background-repeat: repeat;
+  background-size: 64px 64px;
+  opacity: var(--grain, 0);
+}
+
+main,
+.app {
+  position: relative;
+  z-index: 1;
+}
+
+.app {
+  position: fixed;
+  isolation: isolate;
+}
+
+/* ---- Glass surfaces with solid fallback & fine highlight hairline ----
+   Default is solid var(--surface-solid) so every browser and phone reads crisply.
+   Progressive enhancement applies ONE single-pass blur on top-level tiles only
+   (never nested blur stacks that make cheap phones stutter). */
+.surface-glass,
+.tile,
+.theme-list,
+.menu,
+.live-dialog {
+  background-color: var(--surface-solid);
+  box-shadow: inset 0 1px 0 var(--highlight);
+}
+
+@supports (backdrop-filter: blur(8px)) {
+  @media (hover: hover) and (pointer: fine) and (prefers-reduced-transparency: no-preference) {
+    .surface-glass,
+    .tile,
+    .theme-list,
+    .menu {
+      background-color: var(--surface-glass);
+      -webkit-backdrop-filter: blur(10px);
+      backdrop-filter: blur(10px);
+    }
+
+    /* Prevent nested blur stacks: anything inside a blurred surface stays solid. */
+    .tile .tile,
+    .tile .surface-glass,
+    .tile .theme-list,
+    .surface-glass .surface-glass,
+    .surface-glass .tile {
+      background-color: var(--surface-solid);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
+}
+
+/* Transparent front-door header wears no floating tile hairline or glass blur. */
+body[data-view="front"] .top {
+  background-color: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* Midnight's tiles are its ground, pure black, parted by their edges alone: no glass, nothing to blur. */
+:root[data-theme="midnight"] .tile,
+:root[data-theme="midnight"] .surface-glass {
+  background-color: var(--surface-solid);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+#live-bar.on,
+.stage-frame.is-playing {
+  box-shadow: inset 0 1px 0 var(--highlight-strong);
+}
+
+/* ---- Light theme (warm paper) refinements ---- */
+:root[data-theme="light"] .theme-list {
+  box-shadow: inset 0 1px 0 var(--highlight), 0 18px 40px -18px color-mix(in srgb, var(--text) 24%, transparent);
+}
+
+:root[data-theme="light"] .sw {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-theme="midnight"]) body::before {
+    transition: none;
+  }
+}

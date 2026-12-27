@@ -1,0 +1,152 @@
+/* Local demo page styles (site/tools, not shipped). Strictly uses tokens.css. */
+.demo-pill {
+  margin-left: 8px;
+  padding: 4px 10px;
+  border-radius: var(--r-chip);
+  border: 1px solid var(--border-strong);
+  font: 500 12px/1.2 var(--mono);
+  color: var(--dim);
+}
+
+.demo-main {
+  padding: 20px 0 40px;
+}
+
+.demo-grid {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+}
+
+@media (min-width: 980px) {
+  .demo-grid {
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+}
+
+.demo-stage-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+@media (max-width: 639px) {
+  .demo-main .wrap {
+    width: 100%;
+  }
+  .demo-stage-card {
+    padding: 8px 0 12px;
+    border-inline: 0;
+    border-radius: 0;
+  }
+  .demo-stage-card .stage-toolbar,
+  .demo-stage-card .demo-transport {
+    padding-inline: 12px;
+  }
+  .demo-stage-card .stage-frame {
+    border-inline: 0;
+    border-radius: 0;
+  }
+}
+
+.demo-transport {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.demo-clock {
+  margin-left: auto;
+  font: 600 13px/1 var(--mono);
+  color: var(--text);
+}
+
+.demo-song-label {
+  font: 400 12px/1.3 var(--font);
+  color: var(--dim);
+}
+
+.demo-tracks {
+  display: grid;
+  gap: 6px;
+  padding: 0 16px 16px;
+}
+
+.demo-track-btn {
+  display: grid;
+  gap: 2px;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.demo-track-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--bg-alt);
+}
+
+.demo-track-btn strong {
+  font: 600 13px/1.3 var(--font);
+}
+
+.demo-track-btn span {
+  font: 400 12px/1.3 var(--font);
+  color: var(--dim);
+}
+
+/* Simulated YouTube player surface (clearly marked so compliance is inspectable). */
+.demo-yt {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  background: var(--bg-alt);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.demo-yt-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.42;
+}
+
+.demo-yt-inner {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  justify-items: center;
+  text-align: center;
+  padding: 12px 14px;
+  border-radius: var(--r-ctl);
+  background: var(--scrim-strong);
+  border: 1px solid var(--border-strong);
+}
+
+.demo-yt-badge {
+  font: 600 11px/1.2 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent-ink);
+}
+
+.demo-yt-title {
+  font: 600 14px/1.25 var(--font);
+  color: var(--text);
+}
+
+.demo-yt-time {
+  font: 500 12px/1.2 var(--mono);
+  color: var(--dim);
+}

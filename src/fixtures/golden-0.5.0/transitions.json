@@ -1,0 +1,32 @@
+{
+  "noobify-list-1": {
+    "enabled": true,
+    "default_mode": "bass_swap",
+    "default_fade_secs": 6,
+    "edges": [
+      {
+        "from_uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "to_uri": "youtube:dQw4w9WgXcQ",
+        "mode": "hard_cut",
+        "fade_secs": 0,
+        "out_trim_ms": 1500,
+        "in_offset_ms": 250
+      },
+      {
+        "from_uri": "youtube:dQw4w9WgXcQ",
+        "to_uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+        "from_slot": 3,
+        "mode": "rise",
+        "fade_secs": 8,
+        "out_trim_ms": 0,
+        "in_offset_ms": 0
+      }
+    ]
+  },
+  "noobify-list-2": {
+    "enabled": false,
+    "default_mode": null,
+    "default_fade_secs": null,
+    "edges": []
+  }
+}

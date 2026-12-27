@@ -1,0 +1,105 @@
+[
+  {
+    "stretch": {
+      "room": "party-1234",
+      "me": "me-id",
+      "hosted": true,
+      "host": "Mara",
+      "host_id": "mara-id",
+      "people": [
+        [
+          "mara-id",
+          "Mara"
+        ],
+        [
+          "me-id",
+          "You"
+        ]
+      ],
+      "unnamed": 1,
+      "start": 1764700000000,
+      "last": 1764703600000,
+      "plays": [
+        {
+          "key": "youtube:dQw4w9WgXcQ",
+          "track": {
+            "uri": "youtube:dQw4w9WgXcQ",
+            "name": "Never Gonna Give You Up",
+            "artists": "Rick Astley",
+            "artist_id": "",
+            "credits": [],
+            "uploader": "",
+            "album": "",
+            "album_id": "",
+            "art": null,
+            "art_big": null,
+            "duration_ms": 213000,
+            "explicit": false,
+            "added_at": 0
+          },
+          "mix": {
+            "uri": "youtube:dQw4w9WgXcQ",
+            "name": "Never Gonna Give You Up",
+            "artists": "Rick Astley",
+            "artist_id": "",
+            "credits": [],
+            "uploader": "",
+            "album": "",
+            "album_id": "",
+            "art": null,
+            "art_big": null,
+            "duration_ms": 213000,
+            "explicit": false,
+            "added_at": 0
+          },
+          "by": "mara-id",
+          "at": 1764700001000,
+          "heard": 200000
+        }
+      ],
+      "reactions": [
+        {
+          "play": 0,
+          "from": "mara-id",
+          "emoji": "fire",
+          "n": 3
+        }
+      ],
+      "reacts_kept": true,
+      "faces": [
+        [
+          "mara-id",
+          "/9j/4AAQSkZJRg=="
+        ]
+      ],
+      "time_in": [
+        [
+          "mara-id",
+          3600000
+        ],
+        [
+          "me-id",
+          3500000
+        ]
+      ],
+      "likes": [
+        [
+          "youtube:dQw4w9WgXcQ",
+          "me-id"
+        ]
+      ],
+      "beats": [
+        [
+          0,
+          3
+        ],
+        [
+          5,
+          1
+        ]
+      ]
+    },
+    "name": "Friday night",
+    "saved": true
+  }
+]

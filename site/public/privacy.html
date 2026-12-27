@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy · noobify</title>
+<meta name="description" content="What noobify keeps about you: very little. No accounts, no third-party analytics. What the listening party relay passes on, and when it forgets it.">
+<link rel="canonical" href="https://noobify.xyz/privacy">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="noobify">
+<meta property="og:url" content="https://noobify.xyz/privacy">
+<meta property="og:title" content="Privacy · noobify">
+<meta property="og:description" content="No accounts, no third-party analytics. What the relay keeps for a short while (block codes last up to 24 hours), and when it forgets it.">
+<meta property="og:image" content="https://noobify.xyz/img/v6/og-home.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Privacy · noobify">
+<meta name="twitter:description" content="No accounts, no third-party analytics. What the relay keeps for a short while (block codes last up to 24 hours), and when it forgets it.">
+<meta name="twitter:image" content="https://noobify.xyz/img/v6/og-home.jpg">
+<meta name="twitter:image:alt" content="The noobify logo and “All your music. One native player.” beside noobify playing a music video in Theater mode, Midnight theme, with the Stage visualizer glowing under it">
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/selawik-semibold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/css/tokens.css">
+<link rel="stylesheet" href="/css/noobify.css">
+<link rel="stylesheet" href="/css/mobile.css" media="(max-width: 767px)">
+<script src="/js/theme.js"></script>
+<script src="/js/noobify.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="bar page-bar" id="bar">
+  <div class="wrap bar-in">
+    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="28" height="28" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+    <details class="theme-menu">
+      <summary><span class="sw sw-now" aria-hidden="true"></span><span class="sr">Theme: </span><span data-theme-name>Midnight</span></summary>
+      <div class="theme-list" role="group" aria-label="Paint this page in a theme">
+          <button type="button" data-wear="midnight" aria-pressed="true" data-about="Midnight: Pure black, deep blue."><span class="sw sw-midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button type="button" data-wear="dusk" aria-pressed="false" data-about="Dusk: Indigo slate, terracotta."><span class="sw sw-dusk" aria-hidden="true"></span><span>Dusk</span></button>
+          <button type="button" data-wear="ember" aria-pressed="false" data-about="Ember: Charcoal and firelight."><span class="sw sw-ember" aria-hidden="true"></span><span>Ember</span></button>
+          <button type="button" data-wear="sakura" aria-pressed="false" data-about="Sakura: Plum, blossom pink."><span class="sw sw-sakura" aria-hidden="true"></span><span>Sakura</span></button>
+          <button type="button" data-wear="moss" aria-pressed="false" data-about="Moss: Forest floor, jade."><span class="sw sw-moss" aria-hidden="true"></span><span>Moss</span></button>
+          <button type="button" data-wear="nord" aria-pressed="false" data-about="Nord: Arctic slate, frost."><span class="sw sw-nord" aria-hidden="true"></span><span>Nord</span></button>
+      </div>
+    </details>
+    <a class="btn btn-sm dl" href="/download">Download</a>
+  </div>
+</header>
+
+<main id="main" class="page">
+  <div class="wrap narrow prose">
+    <p class="eyebrow">Privacy</p>
+    <h1>Nothing about you is kept.</h1>
+    <p class="lede">noobify has no accounts, no ads and no third-party tracking. Here is everything it sends anywhere, and what happens to it.</p>
+
+    <h2>No account, ever</h2>
+    <p>You never sign up for noobify. There's nothing to sign up to, and we keep no list of the people who use it. noobify is an app running on your own PC.</p>
+
+    <h2>What stays on your PC</h2>
+    <p>Your library, your own playlists, your likes, listening stats and settings, and your name and picture live in noobify's folder on your PC, and nowhere else, unless you choose to share a playlist or card, link a phone, or show your stats to a friend in a party (all below). So do the songs, covers, lyrics and searches noobify keeps so that replays start at once. Uninstall it and delete that folder, and it's all gone.</p>
+
+    <h2>Who noobify talks to</h2>
+    <p>noobify talks to these services straight from your PC, the way a browser would. Their own privacy policies apply to what they see.</p>
+    <ul>
+      <li><b>YouTube and SoundCloud</b>, for search and to play songs.</li>
+      <li><b>Spotify</b>, only if you sign in, to read your playlists, liked songs and albums, and the lyrics of its own songs. noobify asks Spotify only for permission to read and play, never to change anything in your account.</li>
+      <li><b>MusicBrainz, Deezer and Apple's iTunes search</b>, for which record a song is and its cover. A music file of your own that has no cover is looked up there too, by its artist and title. A public Apple Music playlist page is fetched only when you paste its link to bring that playlist in.</li>
+      <li><b>LRCLIB</b>, for lyrics, and <b>NetEase Cloud Music</b> when LRCLIB has no timed lyrics for a song. LRCLIB is asked by the song's artist, title and length, NetEase by its artist and title.</li>
+      <li><b>Last.fm</b>, for what its listeners play alongside a song, which recommendations draw on. Your plays are scrobbled only if you connect your Last.fm account.</li>
+      <li><b>Discogs</b>, when you dig through Discogs records.</li>
+      <li><b>Discord</b>, to show your song in your Discord status. It's on from the start, and one switch in Settings turns it off. It goes through the Discord app on your PC, and it's paused while Work offline is on.</li>
+      <li><b>noobify's downloads</b> (downloads.noobify.xyz, on Cloudflare), to check for updates and download them. Every update is verified before it's installed. Update checks are counted once per address per day by version using a salted hash stored only until the daily 9 AM Eastern rollover (when the hashes and salt are deleted); no raw IPs, device IDs, or cross-day history are ever stored.</li>
+      <li><b>Microsoft's connection test page</b>, the one Windows itself uses, when your connection drops or changes, to learn whether the internet is there. Nothing about you or your music goes with it, and it's never asked while Work offline is on.</li>
+      <li><b>Our relay</b>, during a listening party or while Discord status is enabled (so friends can click Listen along). See below.</li>
+      <li><b>Feedback</b>: the in-app feedback form is opt-in. What you write (and a contact or diagnostics, only if you add them) is sent to us only when you click Send, and passed to a private channel; our relay keeps none of it.</li>
+      <li><b>Shared playlists</b>: when you click Share on a playlist, its title and its songs' details (title, artists, length, and where online songs play from) are stored at a random, unlisted link on our relay. The link expires automatically (after 24 hours by default; you can choose 1 hour, 7 days or up to 30 days), and you can delete it early from the app. Your files stay on your PC and are never uploaded. For your own files, a link carries only title, artists and length, and only if you turn that on.</li>
+      <li><b>Shared stats cards and party recaps</b>: only when you press Share link, then Make link, under your stats card or a party's recap. The preview shows every word the page will. A stats card holds its title (this week, this month, all-time or a year), your hours, plays and streak, your listening rhythm and peak hour, where you played from and your sound as shares, and your top artists, songs and album, with their covers from Spotify, YouTube, SoundCloud or Deezer. A recap holds the day, how long the party lasted, how many were there (a number, never their names), plays, reactions, and its top songs, styles and artists. Your name goes only if you tick Show my name. A song, album or artist known only from your own files is left out, and so is where your files are. It's kept on our relay at a random, unlisted link (/c/… for a stats card, /r/… for a recap) for 24 hours, 7 days (unless you choose) or 30 days, then deleted automatically. Delete link in the app takes it down within about a minute, with a key only your PC holds. The relay keeps no address, account or log with it.</li>
+      <li><b>Your phone</b>, only if you click Link Phone in Settings (for the iPhone app in development). Your library's online songs (where each plays from, title, artists and length; never your own files or covers) are sealed on your PC with a key only your PC and phone share, and our relay keeps only that sealed copy, which it can't read, until 30 days after the last change. Unlink in Settings deletes it.</li>
+    </ul>
+
+    <h2>The listening party relay</h2>
+    <p>The relay is the one thing we run. It's a small program on Cloudflare that passes a party's music between its host and their friends. This is everything it does:</p>
+    <ul>
+      <li><b>What passes through it:</b> the song playing, pauses, skips and jumps; the party's queue; what members ask the host for; and each member's name and small picture (64 pixels, sent once), so the party can show who's in it. When someone in the party opens your stats card, your noobify answers them alone with a summary of the last 30 days, only what you chose to show; one switch in Settings stops sharing stats in parties. It passes through and isn't kept.</li>
+      <li><b>What it keeps while the party lasts:</b> the keys and tokens that let the host and the friends they accepted in, and the song playing. The song is forgotten if the host has been gone for more than 20 seconds. Pictures are never stored.</li>
+      <li><b>When it forgets:</b> when the party ends, or when it has had no host for 10 minutes, its room is wiped. Only the fact that it ended is kept, for a week, so an old invite can say so. Then that goes too.</li>
+      <li><b>No addresses:</b> the relay keeps nothing of anyone's IP address. To stop floods, Cloudflare counts how often one address opens rooms or asks to join, and forgets it within a minute.</li>
+      <li><b>Names are only what people say:</b> nothing checks a name. A request to join is shown to the host as "Someone who says they are" and the name, and the host decides who comes in.</li>
+    </ul>
+    <p>Cloudflare runs the servers the private-party relay, this website and noobify's downloads are on, and handles the connections to them under <a class="link" href="https://www.cloudflare.com/privacypolicy/">its own privacy policy</a>.</p>
+
+    <h2>Public rooms, the matchmaker and house radio</h2>
+    <p>Public rooms, the stranger matchmaker, 24/7 house radio and public room chat are off by default. If and when they are turned on, they run on a separate Linux server we host at live.noobify.xyz (reached through Cloudflare or direct TLS), apart from the Cloudflare relay above. Here is everything that server handles and stores:</p>
+    <ul>
+      <li><b>Public rooms and house radio:</b> a room's title, vibe tag, listener count, queue (including the display name of whoever queued a song), playback state, reactions and the names people choose while they are in it. Listed rooms appear in the public directory while open. When everyone leaves, a room or radio station closes after a 30-second grace period (with a 10-minute cap on keeping an empty room open while people request join tickets without connecting) and its room data is wiped.</li>
+      <li><b>Public chat (off by default):</b> if room chat is turned on, messages are forwarded to people in the room in memory only. Chat text is never written to disk or logged, and chat can be switched off immediately across all rooms.</li>
+      <li><b>The stranger match:</b> pairs two waiting listeners in memory, sooner if they typed an interest in common (interests are optional, never stored, and only shown to a match who typed the same one), and puts them in an unlisted two-person room. No listening history is saved. After a match, a short-lived receipt (30 minutes) lets either person block the other; a block is kept for 24 hours so you aren't paired again, then deleted.</li>
+      <li><b>What the Linux server stores on disk:</b> two local SQLite databases hold active room listings, hashed room host keys, active room queues (with requester display names), moderation records (bans, mutes and reports for active rooms), permanent owner-delist tombstones (kept until an owner restores the room), matchmaker receipts (30 minutes) and blocks (24 hours), and daily rotating salts. It never writes raw IP addresses, chat messages or user accounts to disk or logs. Deleted rows are overwritten in place and cleared from the database write-ahead log automatically.</li>
+      <li><b>Addresses and abuse limits:</b> in memory, the server holds normalized network addresses (per IPv4 address or IPv6 /64, and per IPv6 /48 for flood caps) for short-lived rate limits, active concurrent-connection caps, and waiting matchmaker listeners (to prevent self-matches and build block hashes); those entries expire within minutes or when a connection or wait ends and are never written to disk. For bans, mutes, reports and match blocks, the server computes and stores only ephemeral keyed hashes of your network address; matchmaker block salts rotate daily and unused salts are deleted after their receipts and blocks expire.</li>
+      <li><b>Optional room pseudonyms:</b> if a room uses optional keypair pseudonyms, the server checks a 30-second challenge in memory, sees and broadcasts the per-room pseudonym public key alongside its derived tag while you are in the room, and never keeps an account.</li>
+    </ul>
+
+    <h2>Shared song pages</h2>
+    <p>When you share a song or a party from noobify, the link opens a page made entirely from what's in the link: the song's name and where it's from. Nothing about you or the person opening it is kept.</p>
+
+    <h2>This website</h2>
+    <p>noobify.xyz is a set of plain files. It sets no cookies, runs no third-party analytics and loads nothing from anyone else: its fonts and pictures are its own. The Download button goes through the relay to the newest installer at noobify's downloads, which counts how many times it's used, as a number alone. If you pick a theme for the site, your browser remembers it on your own device; it is never sent anywhere. On /live/, your browser also stores a per-tab sessionStorage key (<code>noobify-live-viz</code>: <code>{now, look, at}</code>) as a visualizer animation clock so the wave carries smoothly between /live/ pages; it holds no personal data, is never sent anywhere, and clears when you close the tab.</p>
+
+    <h2>Questions</h2>
+    <p>Ask on <a class="link" href="https://github.com/Xylloz/noobify/issues">noobify's GitHub</a>.</p>
+    <p class="small">Last updated 11 December 2026.</p>
+  </div>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-in">
+    <div class="foot-brand">
+      <a class="brand" href="/"><svg class="logo" viewBox="0 0 100 100" width="24" height="24" aria-hidden="true" focusable="false"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
+      <p>A free, open-source, local-first music player. Windows first; macOS and Linux builds too.</p>
+    </div>
+    <nav class="foot-nav" aria-label="More">
+      <div>
+        <p class="tag">Get it</p>
+        <ul>
+          <li><a href="/download">Download</a></li>
+          <li><a href="/releases">Releases</a></li>
+          <li><a href="https://github.com/Xylloz/noobify">Source code</a></li>
+        </ul>
+      </div>
+      <div>
+        <p class="tag">Help</p>
+        <ul>
+          <li><a href="/#verify">Is it safe?</a></li>
+          <li><a href="https://github.com/Xylloz/noobify/issues">Report a problem</a></li>
+          <li><a href="/privacy" aria-current="page">Privacy</a></li>
+        </ul>
+      </div>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

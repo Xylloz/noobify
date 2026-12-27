@@ -1,0 +1,9 @@
+{
+  "version": "9.1.0-beta.2",
+  "url": "https://downloads.noobify.xyz/v9.1.0-beta.2/Noobify-9.1.0-beta.2-setup.exe",
+  "sha256": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+  "notes": "Fünf neue Räume, “faster” search → and 日本語 too.",
+  "signed": true,
+  "page": "https://noobify.xyz/",
+  "signature": "323a4c391c01bf051bc409ddf4fe372659de26bd96153f34567b34478a1e05dc6b30002bc1449b539893b9c51a3441cc9de1e0412b7e0373a0d63b9423202903"
+}

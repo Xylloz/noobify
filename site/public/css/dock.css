@@ -1,0 +1,743 @@
+/* The player bar as the app draws it: three zones (song, seek, volume and buttons), a soft glow of the Aurora's
+   colour at its edge while music plays, one violet hairline on top, no outline. */
+#live-bar { position: relative; overflow: hidden; border-radius: var(--r-tile); border: 1px solid var(--border); background: var(--surface-glass); }
+#live-bar > .bar-in { position: relative; z-index: 1; }
+#live-bar::before { content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none; opacity: 0; transition: opacity 0.6s ease; background: radial-gradient(70% 160% at 50% 130%, color-mix(in srgb, var(--accent) 26%, transparent), transparent 70%); }
+#live-bar.on::before { opacity: 1; }
+body.is-lost #live-bar::before { opacity: 0; }
+#live-bar.on { border-color: var(--border); border-top-color: var(--dock-top); }
+.bar-in .now { gap: 14px; }
+.bar-in .cover-slot .cov { border-radius: 10px; }
+.bar-in .now-track { font: 600 14px/1.25 var(--font); color: var(--text); }
+.bar-in .now-artist { font-size: 12px; }
+.bar-in .mid2 { justify-content: center; }
+.bar-in .progress-wrap { max-width: 560px; }
+.bar-in .progress-bar { height: 4px; border-radius: 2px; }
+.bar-in .end { gap: 10px; }
+.bar-in .volume-wrap input[type="range"] { width: 96px; }
+:root[data-theme="light"] .volume-wrap input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--ctl-edge);
+}
+:root[data-theme="light"] .volume-wrap input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  cursor: pointer;
+}
+:root[data-theme="light"] body.is-lost .volume-wrap input[type="range"]::-webkit-slider-thumb {
+  background: var(--dim);
+}
+@media (min-width: 768px) and (max-width: 1099px) {
+  .bar-in { grid-template-columns: minmax(150px, 1fr) minmax(236px, 1.45fr) auto; gap: 8px; }
+  .bar-in .end, .bar-in .acts { gap: 6px; }
+  .bar-in .skip-btn { padding: 0 10px; }
+  .bar-in .volume-wrap { display: none; }
+  .player-controls .mute-btn { display: inline-grid; }
+}
+@media (min-width: 1100px) {
+  .bar-in { grid-template-columns: minmax(160px, 1fr) minmax(240px, 1.5fr) auto; }
+}
+@media (prefers-reduced-motion: reduce) { #live-bar::before { transition: none; } }
+
+/* Wide windows: Now Playing is split. The video fills the left column at 16:9, as large as the column and the height allow,
+   centred against the lyrics rail on the right; no box around the two. */
+.stage-t .stage-dock-meta { display: none; } /* the title is under the stage and in the bar */
+/* The video is always a 16:9 picture (never portrait, at any width). Lyrics and Aurora are the same stage with the frame
+   as a size container: 900px and up the shell fills the window's free space; below that the page scrolls and the frame
+   is as tall as its parts. */
+.stage-t .stage-frame[data-stage-mode="lyrics"], .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] { border-color: transparent; background: transparent; box-shadow: none; }
+.stage-t .stage-frame[data-stage-mode="lyrics"] .stage-backdrop, .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] .stage-backdrop { display: none; }
+.stage-t .stage-frame[data-stage-mode="lyrics"] .stage-player-slot, .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] .stage-player-slot {
+  order: -1; width: 100%; height: auto; aspect-ratio: 16 / 9; min-width: 0; min-height: 200px; max-height: none; inset: auto; position: relative; border: 0; border-radius: 14px; background: var(--bg); box-shadow: 0 10px 40px rgba(0, 0, 0, 0.35);
+}
+[data-theme="light"] .stage-t .stage-frame[data-stage-mode="lyrics"] .stage-player-slot,
+[data-theme="light"] .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] .stage-player-slot {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+}
+.stage-t .stage-frame[data-stage-mode="lyrics"], .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] { aspect-ratio: auto; height: auto; display: grid; gap: 12px; align-content: start; justify-items: center; min-height: 0; }
+.stage-t .stage-frame[data-stage-mode="lyrics"] .stage-lyrics-layer { position: relative; inset: auto; width: 100%; height: 260px; border-radius: 14px; }
+.stage-t .stage-frame[data-stage-mode="lyrics"] .stage-dock-meta { display: none; }
+/* a song with no words: no empty box, the picture centred with its name under it */
+.stage-t .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"] .stage-lyrics-layer { display: none; }
+.stage-t .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"] .stage-dock-meta { display: grid; justify-items: center; text-align: center; gap: 2px; position: static; }
+.stage-t .stage-dock-title { font: 600 18px/1.25 var(--font); margin: 0; color: var(--text); }
+.stage-t .stage-dock-artist { font: 400 13px/1.3 var(--font); margin: 0; color: var(--dim); }
+@media (min-width: 900px) {
+  /* Keep .stage-strip at one fixed top-right coordinate across Sync, Lyrics, and Aurora. */
+  .vwrap .stage-shell:has(.stage-frame[data-stage-mode="video"][data-stage-empty="0"]) { width: 100cqw; height: 100cqh; display: grid; grid-template-rows: auto minmax(0, 1fr); justify-items: center; }
+  .vwrap .stage-shell:has(.stage-frame[data-stage-mode="video"][data-stage-empty="0"]) .stage-strip { justify-self: stretch; }
+  .vwrap .stage-shell:has(.stage-frame[data-stage-mode="video"][data-stage-empty="0"]) .stage-frame { width: min(100cqw, calc((100cqh - 44px) * 16 / 9)); align-self: center; }
+  /* the Aurora, or a song with no words: the picture centred in the free space with the Aurora behind it */
+  .vwrap .stage-shell:has(.stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"], .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"]) { width: 100cqw; height: 100cqh; grid-template-rows: auto minmax(0, 1fr); }
+  .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"], .stage-t .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"] { align-self: stretch; min-height: 216px; container-type: size; display: block; }
+  .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] .stage-player-slot, .stage-t .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"] .stage-player-slot {
+    --vw: max(360px, min(70cqw, calc((100cqh - 64px) * 16 / 9)));
+    position: absolute; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: var(--vw); min-width: 360px; min-height: 0;
+  }
+  .stage-t .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"] .stage-player-slot { --vw: max(360px, min(70cqw, calc((100cqh - 110px) * 16 / 9))); inset: calc(50% - 22px) auto auto 50%; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"] .stage-dock-meta { position: absolute; left: 0; right: 0; bottom: 0; }
+}
+/* 900 to 1099 with words, a window tall enough: the video on top, the rail under it at 160px or more; the tile scrolls if it must.
+   With the sidebar open on a short window the frame is too narrow for a video and a 220px rail side by side, so it stacks too. */
+@media (min-width: 900px) and (max-width: 1099px) and (min-height: 681px) {
+  .stage-t:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { overflow-y: auto; }
+  .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { flex: none; width: 100%; height: auto; container-type: normal; }
+  .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) .stage-shell { width: 100%; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-player-slot { max-width: 400px; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-lyrics-layer { height: clamp(160px, 34vh, 260px); min-height: 160px; }
+}
+@media (min-width: 900px) and (max-width: 1099px) and (max-height: 680px) {
+  body:not(.theater) .stage-t:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { overflow-y: auto; }
+  body:not(.theater) .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { flex: none; width: 100%; height: auto; container-type: normal; }
+  body:not(.theater) .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) .stage-shell { width: 100%; }
+  body:not(.theater) .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-player-slot { max-width: 400px; }
+  body:not(.theater) .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-lyrics-layer { height: clamp(160px, 34vh, 260px); min-height: 160px; }
+}
+/* 1100 and up: the video left, the rail right, both filling the free height (nothing to scroll) */
+@media (min-width: 1100px) {
+  .vwrap .stage-shell:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { width: 100cqw; height: 100cqh; grid-template-rows: auto minmax(0, 1fr); }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] { align-self: stretch; min-height: 216px; container-type: size; display: block; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-player-slot { --vw: max(360px, min(58cqw, calc((100cqh - 32px) * 16 / 9))); position: absolute; inset: 50% auto auto 8px; transform: translateY(-50%); width: var(--vw); min-width: 360px; min-height: 0; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-lyrics-layer { --vw: max(360px, min(58cqw, calc((100cqh - 32px) * 16 / 9))); position: absolute; inset: 0 0 0 calc(var(--vw) + 26px); width: auto; height: auto; }
+}
+/* a short window with Theater (the whole width is free): the same split */
+@media (min-width: 900px) and (max-width: 1099px) and (max-height: 680px) {
+  body.theater .vwrap .stage-shell:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { width: 100cqw; height: 100cqh; grid-template-rows: auto minmax(0, 1fr); }
+  body.theater .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] { align-self: stretch; min-height: 216px; container-type: size; display: block; }
+  body.theater .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-player-slot { --vw: max(360px, min(60cqw, calc((100cqh - 32px) * 16 / 9))); position: absolute; inset: 50% auto auto 0; transform: translateY(-50%); width: var(--vw); min-width: 360px; min-height: 0; }
+  body.theater .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-lyrics-layer { --vw: max(360px, min(60cqw, calc((100cqh - 32px) * 16 / 9))); position: absolute; inset: 0 0 0 calc(var(--vw) + 20px); width: auto; height: auto; }
+}
+/* the rail's edges fade, so a line cut by the edge is never a hard slice through its letters */
+.stage-t .lyr-scroll { -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 4px, #000 26px, #000 calc(100% - 22px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, transparent 4px, #000 26px, #000 calc(100% - 22px), transparent 100%); }
+
+/* ---- The stage's pill strip at its top right, above the picture so nothing lies over the player: [Sync] [Lyrics] [Theater] [Aurora] ---- */
+.stage-strip { position: relative; z-index: 6; display: grid; justify-items: end; gap: 6px; margin: 0 0 8px; flex: 0 0 auto; }
+.stage-shell:has(.stage-frame[data-stage-empty="1"]) .stage-strip { display: none; }
+.stage-modes { display: inline-flex; align-items: center; gap: 4px; padding: 3px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-solid); }
+.stage-strip .stage-mode-btn { min-height: 30px; padding: 0 14px; border: 0; border-radius: 999px; background: transparent; color: var(--text); font: 500 12px/1 var(--font); transition: none; }
+.stage-strip .stage-mode-btn:hover { color: var(--text); background: var(--hover); }
+.stage-strip .stage-mode-btn[aria-selected="true"], .stage-strip .stage-mode-btn[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+.stage-strip .stage-presets { position: absolute; top: 100%; right: 0; z-index: 7; display: grid; gap: 2px; padding: 6px; border-radius: 14px; border: 1px solid var(--border-strong); background: var(--surface-solid); }
+.stage-strip .stage-presets[hidden] { display: none; }
+.stage-strip .stage-preset-btn { justify-content: flex-start; min-height: 30px; border: 0; background: transparent; border-radius: 8px; font: 500 12px/1 var(--font); }
+.stage-strip .stage-preset-btn[aria-pressed="true"] { background: var(--hover); color: var(--accent-ink); }
+@media (max-width: 899px) and (min-height: 481px) {
+  .stage-strip .stage-mode-btn { min-height: 44px; }
+  /* Higher specificity than stage.css (.stage-shell { display: grid }) so the switch strip stays button-height in every mode. */
+  .vwrap .stage-shell { display: flex; flex-direction: column; }
+  /* One fixed place across all widths and modes: directly above the stage frame. */
+  .stage-strip { order: 0; flex: 0 0 auto; margin: 0 0 6px; justify-items: stretch; }
+  .stage-modes { justify-content: space-between; }
+  .stage-strip .stage-mode-btn { flex: 1 1 0; }
+  /* Fit the lyrics panel strictly into the remaining stage height above #live-bar (never cut off, never wasted space). */
+  .stage-t:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { overflow: hidden; }
+  .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; width: 100%; }
+  .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) .stage-mount { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; width: 100%; height: auto; }
+  .vwrap:has(.stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"]) .stage-shell { flex: 1 1 0; min-height: 0; width: 100%; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] { flex: 1 1 0; min-height: 0; width: 100%; grid-template-rows: auto minmax(0, 1fr); align-content: stretch; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"]:not([data-rail="none"])[data-stage-empty="0"] .stage-lyrics-layer { height: 100%; min-height: 48px; }
+}
+@media (max-width: 767px) {
+  .vwrap:has(.stage-frame[data-stage-empty="0"]) .stage-strip { padding: 0 8px; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"] { gap: 6px; }
+}
+@media (max-width: 359px) {
+  /* True 16:9 (310x174) on 320px phones so Lyrics + lost banner fit cleanly above the bar. */
+  .stage-t .stage-frame[data-stage-empty="0"],
+  .stage-t .stage-frame[data-stage-mode="lyrics"] .stage-player-slot,
+  .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] .stage-player-slot { min-height: 0; }
+}
+@media (max-width: 767px) and (max-height: 640px) {
+  .stage-strip { margin: 0 0 4px; }
+  .stage-strip .stage-mode-btn { min-height: 36px; padding: 0 10px; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"] .lyr-scroll { padding: 8px 14px 12px; -webkit-mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 10px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 10px), transparent 100%); }
+  .stage-t .stage-frame[data-stage-mode="lyrics"] .lyr-list { gap: 4px; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"] .lyr-line { font-size: 13px; line-height: 1.35; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"] .lyr-line.is-active { font-size: 14px; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"] .lyr-foot { display: none; }
+}
+body.theater #live-app.room { grid-template-columns: minmax(0, 1fr); }
+body.theater .side { display: none; }
+
+/* ---- The turn, as one line ---- */
+@media (min-width: 1100px) {
+  .turn { display: inline-flex; align-self: flex-start; gap: 10px; padding: 4px 6px 4px 6px; border-radius: 999px; background: var(--surface-glass); }
+  .turn .s { display: none; }
+  .turn .who2 { gap: 6px; flex: none; }
+  .turn .who2.me, .turn .who2.them { flex: none; }
+  .turn .av { width: 24px; height: 24px; font-size: 11px; }
+  .turn .k { font-size: 12px; }
+  .turn .who2.next .k { font-size: 12px; text-transform: none; }
+  .turn .turn-go { margin-left: 4px; min-height: 30px; height: 30px; padding: 0 12px; border-radius: 999px; }
+  .turn .arrow { display: none; }
+  .turn .who2.them::before { content: "·"; color: var(--dim); margin-right: 4px; }
+}
+
+/* ---- The deck (wide windows): reactions, the sound pill and skip above the scrubber; volume at the end ---- */
+.deck { display: flex; align-items: center; justify-content: center; gap: 16px; min-width: 0; margin-bottom: 4px; }
+.deck[hidden] { display: none; }
+.deck-l, .deck-r { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.deck-m { display: inline-flex; align-items: center; gap: 12px; min-width: 0; }
+.deck .react-quick { display: inline-flex; gap: 2px; }
+.deck .tap-sound-pill { min-height: 34px; padding: 0 18px; border: 0; border-radius: 999px; background: var(--accent); color: var(--on-accent); font: 600 13px/1 var(--font); box-shadow: 0 0 18px color-mix(in srgb, var(--accent) 55%, transparent); }
+.deck .skip-btn { height: 34px; }
+.dock-pills { display: none; }
+@media (min-width: 1100px) {
+  .bar-in .volume-wrap input[type="range"] { width: 76px; }
+  .bar-in .phone-btn { display: none !important; }
+}
+/* Avoid naming the song twice (once under stage, once in the bottom bar): keep the one title in the bar. */
+.stage-t .under { display: none; }
+/* every button and label is the proportional face; only the times keep tabular figures */
+button, .btn, .qbtn, .chip, label, select, input { font-family: var(--font); }
+.deck-sync { color: var(--dim); font: 500 12px/1 var(--font); white-space: nowrap; }
+.mute-btn[aria-pressed="true"] { color: var(--dim); opacity: 0.7; }
+.player-controls .mute-btn { display: none; }
+@media (min-width: 1100px) { .player-controls .mute-btn { display: inline-grid; } .volume-wrap > span:last-child { display: none; } }
+/* the lyric rail is solid: the Aurora and the cover blur never lie behind the words */
+.stage-t .stage-lyrics-layer { background: var(--surface-solid); }
+.now-acts { display: none; }
+@media (min-width: 1100px) { .now-acts { display: inline-flex; align-items: center; gap: 2px; flex: none; } .bar-in .now { justify-content: flex-start; } .bar-in .now-text { flex: 0 1 auto; } }
+
+/* ---------- nobody yet: one centred stack over the Aurora ---------- */
+.status-box.centre-in.empty-stack { max-width: 520px; padding: 28px 32px 20px; border-radius: 18px; gap: 14px; background: color-mix(in srgb, var(--surface-solid) 72%, transparent); }
+.empty-stack h1, .empty-stack .lede { text-wrap: balance; }
+.empty-stack h1 { font-size: clamp(30px, 6vw, 44px); line-height: 1.1; margin: 0; }
+.empty-stack .lede { max-width: 38ch; margin: 0; }
+.empty-actions { display: flex; gap: 10px; justify-content: center; align-items: center; flex-wrap: wrap; }
+.empty-actions .empty-btn { height: 44px; min-height: 44px; padding: 0 22px; box-sizing: border-box; font: 600 15px/1 var(--font); }
+.empty-links { display: flex; gap: 6px 18px; justify-content: center; flex-wrap: wrap; font-size: 13px; }
+.empty-links a, .empty-links .link-btn { color: var(--dim); background: none; border: 0; padding: 6px 2px; font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.empty-links a:hover, .empty-links .link-btn:hover { color: var(--text); }
+
+/* "Tap for sound" keeps its full words at every size (never icon-only on phones or tablets) */
+.bar-in .tap-sound-pill { min-height: 34px; padding: 0 12px; border-radius: 999px; font: 600 12px/1 var(--font); white-space: nowrap; flex: none; }
+.under-tap { display: none; }
+@media (max-width: 767px) {
+  .bar-in .tap-sound-pill { min-height: 44px; height: 44px; padding: 0 10px; font-size: 12px; gap: 6px; }
+  .bar-in .tap-sound-pill .i { width: 16px; height: 16px; }
+}
+@media (max-width: 359px) {
+  .bar-in .tap-sound-pill { padding: 0 8px; font-size: 11px; gap: 4px; }
+}
+
+/* Aurora view: the stage tile lets its Aurora through; the video is the centrepiece over it, in its own rounded card */
+.stage-t:has(.stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"]) { background: transparent; border-color: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
+/* a song with no words: its name goes under the picture, once */
+.stage-t .stage-dock-meta { background: none; border: 0; padding: 0; width: auto; max-width: 90%; }
+.stage-t .stage-dock-title, .stage-t .stage-dock-artist { white-space: normal; text-align: center; }
+.stage-t:has(.stage-frame[data-stage-mode="lyrics"][data-rail="none"][data-stage-empty="0"]) .under-txt { display: none; }
+
+/* Nothing is queued yet: the starter card is the stage, and the frame is tall enough for all of it, at every width */
+.stage-t .stage-frame[data-stage-empty="1"] { aspect-ratio: auto; height: auto; min-height: 360px; container-type: normal; display: block; border-color: var(--border); background: var(--bg); }
+.stage-t .stage-frame[data-stage-empty="1"] .stage-backdrop { display: block; }
+@media (max-width: 767px) {
+  .stage-t .stage-frame[data-stage-empty="1"] { min-height: 0; }
+  .stage-t .stage-frame[data-stage-empty="1"] .stage-empty { position: relative; inset: auto; padding: 10px; overflow: visible; }
+  .stage-t .stage-frame[data-stage-empty="1"] .stage-starter:nth-child(n+3) { display: none; }
+}
+/* a phone: the video runs edge to edge inside the tile (no side padding or border while something plays), so 16:9 reaches
+   200px from 356 wide up (375 gives 211); narrower keeps the 200px floor. The lyric rail keeps a small margin and its own edge. */
+@media (max-width: 767px) {
+  .vwrap:has(.stage-frame[data-stage-empty="0"]) { padding: 0; }
+  .stage-t .stage-frame[data-stage-empty="0"] { border-width: 0; border-radius: 0; }
+  .stage-t .stage-frame[data-stage-empty="0"] .stage-player-slot { border-radius: 0; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"][data-stage-empty="0"] .stage-player-slot, .stage-t .stage-frame[data-stage-mode="visualizer"][data-stage-empty="0"] .stage-player-slot { width: 100%; max-width: none; }
+  .stage-t .stage-frame[data-stage-mode="lyrics"][data-stage-empty="0"] .stage-lyrics-layer { width: calc(100% - 16px); }
+}
+@media (max-width: 899px) { .bar-in .cover-slot { display: none; } }
+@media (max-width: 1099px) { .volume-wrap > span:last-child { display: none; } }
+/* a phone bar keeps all its buttons at 44px down to 320 wide: tight padding and no gaps between them leave the title 72px or more */
+@media (max-width: 767px) { #live-bar { padding: 0 6px; } .bar-in { column-gap: 4px; } .end, .acts { gap: 0; } }
+/* a short landscape phone keeps its own sizing: the frame is set by the height there */
+@media (max-height: 480px) and (min-width: 600px) {
+  .vwrap .stage-frame[data-stage-empty="1"] { width: auto; height: min(100cqh, calc((100cqw - 150px) * 9 / 16)); min-height: 0; aspect-ratio: 16 / 9; display: block; }
+  .vwrap .stage-frame[data-stage-empty="1"] .stage-empty { position: absolute; inset: 0; padding: 20px; overflow: auto; }
+}
+
+/* ---------- /live/ start page: living Stage/Aurora visualizer + docked On Air bar ---------- */
+/* Soft ambient light radiating around the start page (on #live-app, never body or .tile) so the stage
+   breathes into the page instead of sitting in a stark black void. */
+#live-app.front-main:has(.hub) {
+  background:
+    radial-gradient(64% 52% at 62% 24%, color-mix(in srgb, var(--viz-1) 20%, transparent), transparent 72%),
+    radial-gradient(52% 48% at 24% 74%, color-mix(in srgb, var(--viz-2) 15%, transparent), transparent 74%),
+    radial-gradient(48% 44% at 86% 80%, color-mix(in srgb, var(--viz-1) 14%, transparent), transparent 74%);
+}
+:root[data-theme="light"] #live-app.front-main:has(.hub) {
+  background:
+    radial-gradient(64% 52% at 62% 24%, color-mix(in srgb, var(--viz-1) 11%, transparent), transparent 72%),
+    radial-gradient(52% 48% at 24% 74%, color-mix(in srgb, var(--viz-2) 10%, transparent), transparent 74%);
+}
+
+/* Seamless readability cushion behind centered text on /live/duet so the elevated Strangers aurora
+   can shine brightly around it while keeping WCAG AA contrast on every line with zero visible box edge. */
+.centre.start {
+  padding-top: 48px;
+  padding-bottom: 56px;
+  background: radial-gradient(ellipse closest-side at 50% 44%, color-mix(in srgb, var(--bg) 88%, transparent) 0%, color-mix(in srgb, var(--bg) 78%, transparent) 54%, color-mix(in srgb, var(--bg) 36%, transparent) 78%, transparent 100%);
+}
+.centre.start .lede {
+  color: var(--text);
+}
+
+/* Fallback themed artwork for square covers without an album image (stations/rooms across /live/*) */
+.cov:not(:has(img)) {
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--viz-1) 46%, var(--surface-solid)) 0%, color-mix(in srgb, var(--viz-2) 38%, var(--surface-solid)) 100%);
+  border-color: color-mix(in srgb, var(--viz-1) 42%, var(--border));
+}
+.cov:not(:has(img)) > .i {
+  color: var(--text);
+  opacity: 0.92;
+}
+
+.hub {
+  width: min(100% - 48px, var(--max));
+  margin: 12px auto 24px;
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+.hub .copy {
+  margin: 0;
+  padding: 0;
+  max-width: none;
+}
+.hub .kick {
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--text);
+}
+.hub h1.big {
+  margin-top: 8px;
+  font: 700 clamp(2.15rem, 3.8vw, 3.75rem) / 1.04 var(--font-display);
+  letter-spacing: -0.03em;
+}
+.hub .hl-1, .hub .hl-2 {
+  white-space: nowrap;
+}
+.hub .lede {
+  margin-top: 10px;
+  max-width: 48ch;
+  font: 400 17px/1.5 var(--font);
+  color: var(--text);
+  text-wrap: balance;
+}
+.hub-cta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 16px;
+}
+.hub-cta .btn.lg, .hub-cta .qbtn.lg {
+  height: 48px;
+  padding: 0 24px;
+  font: 600 16px/1 var(--font);
+}
+.hub .entries {
+  margin-top: 0;
+  max-width: none;
+  gap: 14px;
+}
+.hub .entry {
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  grid-template-areas: "i t m" "i s m";
+  padding: 14px 18px;
+  min-height: 74px;
+  column-gap: 14px;
+  row-gap: 2px;
+  align-items: center;
+  background: var(--surface-solid);
+  box-shadow: inset 0 1px 0 var(--highlight);
+  transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.15s ease;
+}
+.hub .entry:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}
+.hub .entry-i {
+  width: 42px;
+  height: 42px;
+  background: color-mix(in srgb, var(--viz-1) 16%, transparent);
+  border-color: color-mix(in srgb, var(--viz-1) 42%, var(--ctl-edge));
+}
+.hub .entry-t {
+  font: 650 17px/1.2 var(--font);
+}
+.hub .entry-s {
+  font-size: 14px;
+  line-height: 1.35;
+}
+.hub .entry-m {
+  grid-area: m;
+  font: 600 14px/1.2 var(--font);
+  color: var(--accent-ink);
+  white-space: nowrap;
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-radius: 999px;
+}
+.hub .hub-slim-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+/* Living visualizer stage container: canvas on top (100% unobstructed), docked On Air bar below */
+.hub-stage {
+  position: relative;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--viz-1) 42%, var(--border-strong));
+  background: var(--surface-solid);
+  box-shadow:
+    0 0 72px -14px color-mix(in srgb, var(--viz-1) 38%, transparent),
+    0 0 120px -28px color-mix(in srgb, var(--viz-2) 24%, transparent),
+    inset 0 1px 0 var(--highlight-strong);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  isolation: isolate;
+}
+:root[data-theme="light"] .hub-stage {
+  box-shadow:
+    0 12px 38px -16px color-mix(in srgb, var(--viz-1) 24%, transparent),
+    inset 0 1px 0 var(--highlight-strong);
+}
+.hub-stage-top {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.hub-viz-area {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 356px;
+  overflow: hidden;
+  isolation: isolate;
+}
+.hub-viz-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+.live-viz-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.hub-viz-pick {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--ctl-edge);
+  border-radius: 999px;
+  background: var(--surface-solid);
+}
+.hub-viz-btn {
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dim);
+  font: 600 14px/1 var(--font);
+  cursor: pointer;
+}
+.hub-viz-btn:hover { color: var(--text); }
+.hub-viz-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* On-air strip docked cleanly BELOW the visualizer bars (never overlapping the canvas) */
+.hub-onair {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 0;
+  padding: 10px 18px;
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--viz-1) 6%, var(--surface-solid));
+  min-width: 0;
+}
+.hub-onair .cov {
+  width: 46px;
+  height: 46px;
+  border-radius: 8px;
+}
+.hub-onair-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--yes);
+  flex: none;
+}
+.hub-onair-txt {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 0;
+}
+.hub-onair-k {
+  font: 600 13px/1.2 var(--font);
+  color: var(--accent-ink);
+}
+.hub-onair-t {
+  font: 650 15px/1.25 var(--font);
+  color: var(--text);
+}
+.hub-onair-s {
+  font-size: 14px;
+  line-height: 1.25;
+}
+.hub-onair-go {
+  flex: none;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 18px;
+  font-size: 15px;
+}
+
+/* ---- Full-width Stage Showcase with docked On Air bar, slim 2-card row, 4 stations above 886 px ---- */
+.hub-hero {
+  display: block;
+}
+.hub .hub-stage-top > .hub-viz-area {
+  grid-area: 1 / 1;
+  min-height: 368px;
+}
+.hub .hub-stage-top > .hub-viz-area::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(96deg, var(--scrim-strong) 0%, color-mix(in srgb, var(--scrim) 90%, transparent) 24%, color-mix(in srgb, var(--scrim) 28%, transparent) 40%, transparent 54%);
+}
+.hub .hub-copy {
+  grid-area: 1 / 1;
+  position: relative;
+  z-index: 2;
+  align-self: center;
+  justify-self: start;
+  max-width: 580px;
+  padding: 28px 36px !important;
+  pointer-events: none;
+}
+.hub .hub-copy > * {
+  pointer-events: auto;
+}
+
+/* ---- Playing Right Now shelf ---- */
+.hub-shelf {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.hub-shelf-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.hub-shelf-head h2 {
+  font: 650 19px/1.2 var(--font-display);
+}
+.hub-shelf-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  color: var(--accent-ink);
+  font: 600 15px/1.2 var(--font);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.hub-live-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+.hub-live-card {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--surface-solid);
+  box-shadow: inset 0 1px 0 var(--highlight);
+  min-width: 0;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.hub-live-card:hover {
+  border-color: var(--accent);
+  background: var(--hover);
+}
+.hub-live-card .cov {
+  width: 52px;
+  height: 52px;
+  border-radius: 8px;
+}
+.hub-live-body {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.hub-live-kind {
+  font: 600 13px/1.2 var(--font);
+  color: var(--dim);
+}
+.hub-live-kind.is-live {
+  color: var(--yes);
+}
+.hub-live-name {
+  font: 650 15px/1.25 var(--font);
+  color: var(--text);
+}
+.hub-live-song {
+  font-size: 14px;
+  line-height: 1.3;
+}
+.hub-live-end {
+  display: grid;
+  justify-items: end;
+  gap: 3px;
+  flex: none;
+}
+.hub-live-meta {
+  font-size: 14px;
+  white-space: nowrap;
+}
+.hub-live-cta {
+  color: var(--accent-ink);
+  font: 650 14px/1.2 var(--font);
+}
+.hub-shelf-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 20px;
+  background: var(--surface-solid);
+}
+.hub-shelf-empty-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+/* Footer row: trust badge */
+.hub-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.hub-foot .trust {
+  margin-top: 0;
+  max-width: 52em;
+}
+.hub-foot .trust-badge {
+  min-height: 44px;
+  font-size: 14px;
+}
+.hub-foot .trust-long {
+  font-size: 14px;
+}
+
+/* Calm ambient background inside Rooms & Radio list pages (sits above tile ground, below cards/text) */
+.page.has-ambient > .front-aurora {
+  position: fixed;
+  top: var(--top-h, 76px);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+.page.has-ambient > :not(.front-aurora) {
+  position: relative;
+  z-index: 1;
+}
+/* Align Radio's with-rail view to the same desktop left & right edges as the top bar */
+@media (min-width: 1100px) {
+  #live-app.list.with-rail {
+    width: min(100% - 48px, var(--max));
+    margin-inline: auto;
+  }
+  #live-app.list.with-rail > .page {
+    padding: 24px 28px;
+  }
+}
+
+/* ---- Responsive breakpoints for /live/ start page (320px to 2560px) ---- */
+@media (max-width: 1279px) {
+  .hub .hub-live-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 1099px) {
+  .hub { width: min(100% - 32px, var(--max)); gap: 16px; }
+  .hub .entry { grid-template-columns: 42px minmax(0, 1fr); grid-template-areas: "i t" "i s" "i m"; }
+  .hub .entry-m { padding: 0; border: 0; margin-top: 2px; }
+}
+@media (max-width: 767px) {
+  .hub { width: calc(100% - 24px); margin: 10px auto 24px; gap: 14px; }
+  .hub h1.big { font-size: clamp(1.85rem, 8vw, 2.35rem); }
+  .hub .lede { font-size: 15px; margin-top: 8px; }
+  .hub-cta { margin-top: 12px; gap: 10px; }
+  .hub-cta .btn.lg, .hub-cta .qbtn.lg { flex: 1 1 150px; height: 46px; padding: 0 16px; font-size: 15px; }
+  /* Phone: copy sits cleanly above the visualizer with zero gap, followed by unobstructed 20-col bars and docked On Air strip */
+  .hub .hub-stage { border: 0; background: transparent; box-shadow: none; overflow: visible; gap: 0; }
+  .hub .hub-stage-top { display: flex; flex-direction: column; gap: 12px; }
+  .hub .hub-copy { order: 1; padding: 0 !important; max-width: none; pointer-events: auto; }
+  .hub .hub-stage-top > .hub-viz-area {
+    order: 2;
+    min-height: 196px;
+    height: 196px;
+    border-radius: 12px 12px 0 0;
+    border: 1px solid color-mix(in srgb, var(--viz-1) 42%, var(--border-strong));
+    border-bottom: 0;
+    background: var(--surface-solid);
+    box-shadow: 0 0 42px -10px color-mix(in srgb, var(--viz-1) 34%, transparent);
+  }
+  .hub .hub-stage-top > .hub-viz-area::after { background: none; }
+  .hub .hub-onair {
+    border: 1px solid color-mix(in srgb, var(--viz-1) 36%, var(--border-strong));
+    border-radius: 0 0 12px 12px;
+  }
+  .hub-viz-area { min-height: 196px; height: 196px; }
+  .hub .hub-slim-row, .hub .hub-live-grid { grid-template-columns: minmax(0, 1fr); }
+  .hub .entry { padding: 12px 14px; min-height: 68px; }
+  .hub-onair { flex-wrap: nowrap; gap: 10px; padding: 10px 12px; }
+  .hub-onair .cov { width: 42px; height: 42px; }
+  .hub-onair-go { width: auto; padding: 0 14px; font-size: 14px; }
+  .hub-live-card { grid-template-columns: 46px minmax(0, 1fr) auto; padding: 10px 12px; }
+  .hub-live-card .cov { width: 46px; height: 46px; }
+  .hub-shelf-more { min-height: 44px; }
+  .hub-viz-pick { top: 8px; right: 8px; }
+  .hub-viz-btn { min-height: 44px; padding: 0 12px; }
+}
+@media (max-width: 359px) {
+  .hub .hl-1, .hub .hl-2 { white-space: normal; }
+  .hub-onair { flex-wrap: wrap; }
+  .hub-onair-go { width: 100%; }
+  .hub-live-card { grid-template-columns: 44px minmax(0, 1fr); }
+  .hub-live-end { grid-column: 1 / -1; display: flex; justify-content: space-between; width: 100%; }
+}

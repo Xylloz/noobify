@@ -1,0 +1,6 @@
+# The public half of the key noobify's updates are signed with: 64 hex digits (Ed25519),
+# one key to a line. It is built into noobify (src/update.rs), which takes an update's
+# manifest only when one of these keys signed it, and none at all while there is no key
+# here. The private half never comes near this repository. To make the two, and what
+# to do with each: scripts/sign-manifest.mjs.
+50e1337235be799d335153947c50f12f30fbfe4219fb750275815aecead20186
