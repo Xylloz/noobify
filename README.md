@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.8-606ef5" alt="Version 0.5.8"></a>
+  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.8.1-606ef5" alt="Version 0.5.8.1"></a>
   <a href="https://noobify.xyz/download"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11"></a>
   <a href="https://github.com/Xylloz/noobify-releases/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20preview-555" alt="macOS on Apple Silicon, preview"></a>
   <a href="https://github.com/Xylloz/noobify-releases/releases/latest"><img src="https://img.shields.io/badge/Linux-x86__64-555" alt="Linux x86_64"></a>

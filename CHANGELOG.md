@@ -6,6 +6,10 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.8.1
+
+Fixes for 0.5.8.
+
 ## 0.5.8
 
 Updates signed by noobify, another version of a song heard sooner, and playlists and saved songs brought over from Spotify's own export.
