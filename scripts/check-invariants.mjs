@@ -30,6 +30,9 @@
 //                         README, the changelog, the site), or `LOOKS` listed without `offered`
 //   shader-contract       every uniform of a src/*.glsl set by the call its type takes, what one
 //                         stage hands on taken alike by the other, and no `pow` of a bare base
+//   unchecked-slice       (src/views*.rs, src/views/) no `rows[first..last]` by two names: a
+//                         range worked out from a scroll can start after it ends or run past
+//                         the list, and the window closes. `.get(first..last)` can't
 //   relay-fail-open       (relay/src/**/*.js, relay/node/*.mjs but its tests) no
 //                         `catch { return true }`: a check that breaks refuses
 //   relay-raw-limit       a rate limit asked (`.limit({`) nowhere but in
@@ -303,6 +306,9 @@ const WIRE_TRACK = /\bfrom_(?:value|slice|str|reader)\s*::\s*<\s*(?:(?:Vec|Optio
 const WIRE_FILES = new Set(["src/along.rs", "src/share.rs", "src/reactions.rs", "src/member_stats.rs", "src/sync.rs"]);
 const BARE_COMMAND = /\b(?:Command\s*::\s*new|quiet_cmd)\s*\(\s*"(?:explorer|cmd|powershell|pwsh)(?:\.exe)?"/i;
 
+const UNCHECKED_SLICE = /&?[a-zA-Z0-9_.]+\[[a-zA-Z_][a-zA-Z0-9_]*\.\.[a-zA-Z_][a-zA-Z0-9_]*\]/;
+const VIEW_FILES = /^src\/views(?:[^/]*\.rs$|\/)/;
+
 const ENV_HOMES = new Set(["src/args.rs", "src/config.rs"]);
 
 function inSpans(spans, pos) {
@@ -368,6 +374,9 @@ export function scanRust(file, src) {
     }
     if (WIRE_FILES.has(file)) {
       each(WIRE_TRACK, cl, (w) => push("wire-full-struct", at(w.index), "a whole Track read from what someone else sent: read a WireTrack and check it"));
+    }
+    if (VIEW_FILES.test(file)) {
+      each(UNCHECKED_SLICE, cl, (s) => push("unchecked-slice", at(s.index), `${s[0].trim()} panics when the range is the wrong way round or past the end: .get(..) it`));
     }
     each(BARE_COMMAND, tl, (c) => push("bare-command", at(c.index), `a Windows tool started by its name alone (${c[0].trim()}): give its full path`));
     each(SUBSTRING_HOST, tl, (h) => push("substring-host", at(h.index), `a host looked for anywhere in an address (${h[0].trim()}): parse its host`));
@@ -701,6 +710,8 @@ export function runProve(repoRoot = REPO) {
     ["bare-command", "src/procs.rs", 'fn f() { let _ = Command::new("explorer").arg(x); }', "explorer by its name alone"],
     ["bare-command", "src/update.rs", 'fn f() { let _ = std::process::Command::new("cmd.exe"); }', "cmd.exe by its name alone"],
     ["bare-command", "src/update.rs", 'fn f() { let _ = crate::procs::quiet_cmd("powershell"); }', "powershell by its name alone"],
+    ["unchecked-slice", "src/views.rs", "fn f() { crate::playfirst::in_view(tracks, &shown[first..last]); }", "&shown[first..last] in views.rs"],
+    ["unchecked-slice", "src/views/side.rs", "fn f() { let rows = self.queue[from..to].to_vec(); }", "self.queue[from..to] in views/"],
     ["substring-host", "src/youtube.rs", 'fn f(link: &str) -> bool { link.contains("//soundcloud.com/") }', '.contains("//soundcloud.com/") in youtube.rs, once excused'],
   ];
   for (const [rule, file, snippet, name] of bad) {
@@ -730,6 +741,8 @@ export function runProve(repoRoot = REPO) {
     ["src/analyze.rs", "fn f(p: impl Read) { let _ = p\n  .take(MOST as u64 + 1)\n  .read_to_end(&mut bytes); let s = std::fs::read_to_string(x); let b = r.body_mut().read_to_string(); }", "a bounded read over lines, and whole-file helpers"],
     ["src/along.rs", "fn f(v: Value) { let t = serde_json::from_value::<WireTrack>(v); let m = serde_json::from_value::<Member>(w); }", "a WireTrack read in along.rs"],
     ["src/procs.rs", 'fn f() { let _ = Command::new(explorer()); let _ = Command::new("xdg-open"); }', "Explorer by its full path"],
+    ["src/views.rs", 'fn f() { g(shown.get(first..last).unwrap_or(&[])); let a = &row[..1]; let b = &s[i..]; let c = [0..n]; let d = "x[a..b]"; }\n#[cfg(test)]\nfn t() { let w = &src[start..end]; }', "a checked slice, a one-sided one, a string and a test's own"],
+    ["src/stats.rs", "fn f() { let a = &days[from..to]; }", "a slice outside the views"],
   ];
   for (const [file, snippet, name] of good) {
     const got = scanRust(file, snippet);
@@ -788,6 +801,7 @@ export function runProve(repoRoot = REPO) {
   mutate("src/procs.rs", "pipe.by_ref().take(most).read_to_end", "pipe.read_to_end", "unbounded-read", "src/procs.rs reading a helper without end");
   mutate("src/along.rs", "from_value::<Member>", "from_value::<Track>", "wire-full-struct", "src/along.rs reading a whole Track from the relay");
   mutate("src/procs.rs", "Command::new(explorer())", 'Command::new("explorer")', "bare-command", "src/procs.rs starting explorer by its name");
+  mutate("src/views.rs", "shown.get(visible.clone()).unwrap_or(&[])", "&shown[first..last]", "unchecked-slice", "src/views.rs slicing a table's rows by what was scrolled to, unchecked");
   mutate("src/youtube.rs", /is_sound_link\(&?(\w+)\)/, '$1.contains("//soundcloud.com/")', "substring-host", "src/youtube.rs looking for soundcloud.com anywhere in a link again");
   if (relayThere) mutate("relay/src/lists.js", "export async function createList(request, env, url) {", 'export async function createList(request, env, url) {\n  const other = request.headers.get("CF-Connecting-IP");', "raw-client-ip", "a raw address read in relay/src/lists.js", scanRelay);
   if (relayThere) mutate("relay/src/lists.js", "export async function createList(request, env, url) {", "export async function createList(request, env, url) {\n  try { x(); } catch { return true; }", "fail-open-catch", "a catch { return true } in relay/src/lists.js", scanRelay);

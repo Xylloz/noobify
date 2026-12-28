@@ -68,7 +68,9 @@ const FEATURING: [&str; 6] = ["feat.", "feat", "ft.", "ft", "featuring", "with"]
 
 /// The names after "feat." in `text`, if it starts so.
 fn featuring(text: &str) -> Option<Vec<String>> {
-    let low = text.trim().to_lowercase();
+    // (ASCII letters only: a whole lowercase can be longer than what it is of, "İ" is, and
+    // its places are then not `text`'s.)
+    let low = text.trim().to_ascii_lowercase();
     let word = FEATURING.iter().find(|w| low.starts_with(*w) && low[w.len()..].starts_with([' ', '.']))?;
     let names = text.trim()[word.len()..].trim_start_matches('.').trim();
     Some(names_in(names))
@@ -85,7 +87,7 @@ fn names_in(text: &str) -> Vec<String> {
 
 /// Cuts "feat. X" off the end of `text` (outside brackets): (what is left, X's names).
 fn cut_featuring(text: &str) -> (String, Vec<String>) {
-    let low = text.to_lowercase();
+    let low = text.to_ascii_lowercase();
     let at = FEATURING.iter().filter(|w| **w != "with").filter_map(|w| low.find(&format!(" {w} "))).min();
     match at {
         Some(at) if text.is_char_boundary(at) => (text[..at].trim().to_owned(), featuring(&text[at..]).unwrap_or_default()),
@@ -677,6 +679,17 @@ impl Dialog {
 mod tests {
     use super::*;
     use crate::search::tests::{Canned, song};
+
+    /// A letter whose lowercase is longer than it is ("İ") before "feat." moves nothing:
+    /// the names and what is left are cut where they are.
+    #[test]
+    fn letters_that_grow_in_lowercase_dont_move_the_cut() {
+        assert_eq!(cut_featuring("İİİ feat. Ayşe"), ("İİİ".to_owned(), vec!["Ayşe".to_owned()]));
+        assert_eq!(cut_featuring("İSTANBUL İÇİN FT. Ada & İnci"), ("İSTANBUL İÇİN".to_owned(), vec!["Ada".to_owned(), "İnci".to_owned()]));
+        assert_eq!(cut_featuring("İİİİİİİİ"), ("İİİİİİİİ".to_owned(), Vec::new()));
+        assert_eq!(featuring("Feat. İlhan"), Some(vec!["İlhan".to_owned()]));
+        assert_eq!(featuring("İ"), None);
+    }
 
     fn video(name: &str, channel: &str) -> Track {
         Track { uri: "youtube:aaaaaaaaaaa".into(), name: name.into(), artists: channel.into(), duration_ms: 200_000, ..Default::default() }

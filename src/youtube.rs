@@ -4929,7 +4929,7 @@ fn strip_format_tail(s: &str) -> &str {
             cur = ed;
             continue;
         }
-        let low = cur.to_lowercase();
+        let low = cur.to_ascii_lowercase();
         let mut stripped = false;
         for tag in TAGS {
             if low.ends_with(tag) && cur.len() > tag.len() && cur.is_char_boundary(cur.len() - tag.len()) {
@@ -4948,6 +4948,16 @@ fn strip_format_tail(s: &str) -> &str {
         }
     }
     cur
+}
+
+#[cfg(test)]
+#[test]
+fn a_format_tail_goes_whatever_letters_come_before_it() {
+    assert_eq!(strip_format_tail("İSTANBUL Official Video"), "İSTANBUL");
+    assert_eq!(strip_format_tail("Kış İİİ (HD"), "Kış İİİ");
+    for whole in ["İİİ", "İhd", "ẞİ4k", "日本mv"] {
+        assert_eq!(strip_format_tail(whole), whole);
+    }
 }
 
 /// Strips a leading artist-name prefix (e.g. `"Nova Kade 'Glass' Official Video"` ->

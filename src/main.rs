@@ -1557,6 +1557,20 @@ fn start_size() -> [f32; 2] {
     parsed.unwrap_or([1280.0, 800.0])
 }
 
+/// A name typed for a saved song without the ending of a kind of audio, in any case.
+fn without_ending(typed: &str) -> &str {
+    let ending = |(_, e): &(&str, &str)| ["mp3", "wav", "opus", "m4a"].iter().any(|k| e.eq_ignore_ascii_case(k));
+    typed.rsplit_once('.').filter(ending).map_or(typed, |(name, _)| name)
+}
+
+#[cfg(test)]
+#[test]
+fn a_typed_name_loses_its_ending_whatever_letters_it_has() {
+    for (typed, name) in [("Song.mp3", "Song"), ("Song.MP3", "Song"), ("İİİ.Opus", "İİİ"), ("ẞİ.m4a", "ẞİ"), ("a.b.wav", "a.b"), ("Song", "Song"), ("Vol. 2", "Vol. 2"), ("日本.flac", "日本.flac"), ("İ", "İ"), (".mp3", "")] {
+        assert_eq!(without_ending(typed), name, "{typed}");
+    }
+}
+
 /// Where a song's lyrics are kept.
 fn lyrics_file(uri: &str) -> std::path::PathBuf {
     let hash = crate::hash::fnv1a64(uri.bytes());
@@ -6478,7 +6492,7 @@ impl App {
             let folder = picked.parent().map(|d| d.to_path_buf()).unwrap_or(start);
             // The ending is the kind's own, whatever was typed after the name.
             let typed = picked.file_name().and_then(|n| n.to_str()).unwrap_or(&name);
-            let named = ["mp3", "wav", "opus", "m4a"].iter().find_map(|e| typed.to_lowercase().ends_with(&format!(".{e}")).then(|| typed[..typed.len() - e.len() - 1].to_owned())).unwrap_or_else(|| typed.to_owned());
+            let named = without_ending(typed).to_owned();
             config::update(|c| c.seed_exports(&folder));
             say(format!("Saving {} as {what}…", track.name));
             say(match youtube::export(&track, kind, &folder, Some(&named)) {
@@ -7623,10 +7637,10 @@ impl App {
             },
             Nav::Album(id) => match show_set() {
                 Some(_) => {
-                    let first = tracks[0].clone();
+                    let first = tracks.first().cloned().unwrap_or_default();
                     Page { label: "album", title: first.album.clone(), sub: first.artists.clone(), tracks: tracks.iter().filter(|t| t.album == first.album).cloned().collect(), ..Default::default() }
                 }
-                None => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..12].to_vec(), ..Default::default() },
+                None => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..tracks.len().min(12)].to_vec(), ..Default::default() },
             },
             Nav::Artist(c) if c.id == DEMO_KIN => self.demo_kin(c),
             // A channel on its own (`--page channel`), as a YouTube channel's page is.
@@ -7640,12 +7654,12 @@ impl App {
                 sub: "Since 2014 · 12 albums · 12 singles and EPs".into(),
                 tracks: match show_set() {
                     Some(_) => tracks.iter().filter(|t| t.artists == c.name).cloned().collect(),
-                    None => tracks[..10].to_vec(),
+                    None => tracks[..tracks.len().min(10)].to_vec(),
                 },
                 sections: vec![
                     shelf("Albums", Kind::Album, Self::demo_cards("2024 · Album")),
                     shelf("Singles and EPs", Kind::Album, Self::demo_cards("2023 · Single")),
-                    shelf("Radio", Kind::Radio, [artist_radio("demo", &c.name, None)].into_iter().chain(tracks[..5].iter().map(radio_card)).collect()),
+                    shelf("Radio", Kind::Radio, [artist_radio("demo", &c.name, None)].into_iter().chain(tracks.iter().take(5).map(radio_card)).collect()),
                     shelf("Fans also like", Kind::Artist, Self::demo_cards("Artist")),
                 ],
                 ..Default::default()
@@ -7666,7 +7680,7 @@ impl App {
                     // puts at its top.)
                     #[cfg(feature = "dev")]
                     tiles: artists.iter().filter(|c| c.name.eq_ignore_ascii_case(q.trim())).map(|c| (Kind::Artist, Card { sub: String::new(), ..c.clone() })).collect(),
-                    tracks: found.unwrap_or_else(|| tracks[..6].to_vec()),
+                    tracks: found.unwrap_or_else(|| tracks[..tracks.len().min(6)].to_vec()),
                     sections: [shelf("Albums", Kind::Album, albums), shelf("Artists", Kind::Artist, artists)].into_iter().filter(|s| !s.cards.is_empty()).collect(),
                     ..Default::default()
                 }

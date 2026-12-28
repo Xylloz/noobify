@@ -540,7 +540,7 @@ fn clean(pieces: &[(u32, i32)], off: &[(u32, u32)], unsure: &[(u32, u32)], sure:
 fn settle(song: &[f32], video: &[f32], spans: &[(usize, usize)], lag_ms: i64) -> (i64, f32) {
     let w = WINDOW_MS / FINE_MS;
     let mean = song.iter().map(|x| x * x).sum::<f32>() / song.len().max(1) as f32;
-    let starts: Vec<usize> = spans.iter().flat_map(|&(from, to)| (from..to.saturating_sub(w)).step_by(w)).filter(|&from| song[from..from + w].iter().map(|x| x * x).sum::<f32>() / w as f32 >= mean * 0.05).collect();
+    let starts: Vec<usize> = spans.iter().flat_map(|&(from, to)| (from..to.saturating_sub(w)).step_by(w)).filter(|&from| song.get(from..from + w).is_some_and(|part| part.iter().map(|x| x * x).sum::<f32>() / w as f32 >= mean * 0.05)).collect();
     if starts.is_empty() {
         return (lag_ms, 0.0);
     }

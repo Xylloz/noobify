@@ -100,7 +100,7 @@ pub fn library() {
             Ok(lists) => {
                 println!("{:5.2}s {} playlists, {} with a picture", started.elapsed().as_secs_f32(), lists.len(), lists.iter().filter(|l| l.art.is_some()).count());
                 for l in lists.iter().take(4) {
-                    println!("        {} (owner {} letters) {:?}", l.name, l.owner.len(), l.art.as_deref().map(|a| &a[..a.len().min(40)]));
+                    println!("        {} (owner {} letters) {:?}", l.name, l.owner.len(), l.art.as_deref().map(|a| a.chars().take(40).collect::<String>()));
                 }
             }
             Err(e) => println!("playlists failed: {e}"),

@@ -2096,8 +2096,8 @@ impl App {
             // A row dragged among the pins: where it would go, marked by a line.
             if let (Some(dragged), Some(at)) = (&self.lib_drag, pointer) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                if let Some((spot, y)) = drop_spot(&pinned_rows, dragged, at.y).filter(|_| ui.clip_rect().x_range().contains(at.x)) {
-                    ui.painter().hline(pinned_rows[0].0.x_range(), y, Stroke::new(2.0, p.accent));
+                if let (Some((spot, y)), Some((first, ..))) = (drop_spot(&pinned_rows, dragged, at.y).filter(|_| ui.clip_rect().x_range().contains(at.x)), pinned_rows.first()) {
+                    ui.painter().hline(first.x_range(), y, Stroke::new(2.0, p.accent));
                     drop_at = Some(spot);
                 }
             }
@@ -4202,7 +4202,7 @@ impl App {
                     // In a narrow window: the first way alone, or the words alone, never overlapping.
                     let room = row.width() - used - 14.0;
                     let width = |ways: &[&str]| ways.iter().map(|w| keycaps_w(ui.painter(), w) + 10.0).sum::<f32>();
-                    let ways = if width(ways) <= room { ways } else if width(&ways[..1]) <= room { &ways[..1] } else { &[] };
+                    let ways = if width(ways) <= room { ways } else { ways.get(..1).filter(|first| width(first) <= room).unwrap_or(&[]) };
                     let mut right = row.right() - 2.0;
                     for way in ways.iter().rev() {
                         right -= keycaps(ui.painter(), pos2(right, row.center().y), way, alpha) + 10.0;
@@ -7788,7 +7788,7 @@ impl App {
             let playlists = &self.playlists;
             egui::ScrollArea::vertical().id_salt(("room-queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, room.len(), |ui, rows| {
                 for i in rows {
-                    let (t, by) = &room[i];
+                    let Some((t, by)) = room.get(i) else { continue };
                     let liked = self.is_liked(&t.uri);
                     let place = if steer { Site::queued(i, true) } else { Site::on(Surface::Queue) };
                     let picked = party.as_ref().map(|party| picker(by, party));
@@ -8021,7 +8021,7 @@ impl App {
                     add_all |= resp.clicked();
                     continue;
                 }
-                let t = fresh[i];
+                let Some(&t) = fresh.get(i) else { continue };
                 let liked = self.is_liked(&t.uri);
                 let place = Site::on(Surface::ForYou);
                 let playlists = &self.playlists;
@@ -8148,8 +8148,8 @@ fn album_by(page: &crate::Page) -> Option<Vec<(String, Option<Nav>)>> {
             parts.push((", ".to_owned(), None));
         }
         // The longest run of words from here that a credit spells; else one word, plain.
-        let (end, nav) = (at + 1..=words.len()).rev().find_map(|end| page_of(&words[at..end].join(", ")).map(|nav| (end, Some(nav)))).unwrap_or((at + 1, None));
-        parts.push((words[at..end].join(", "), nav));
+        let (end, nav) = (at + 1..=words.len()).rev().find_map(|end| page_of(&words.get(at..end)?.join(", ")).map(|nav| (end, Some(nav)))).unwrap_or((at + 1, None));
+        parts.push((words.get(at..end).unwrap_or(&[]).join(", "), nav));
         at = end;
     }
     if parts.iter().all(|p| p.1.is_none()) {
@@ -16667,11 +16667,15 @@ fn mix_bar(ui: &mut Ui, list: &str, m: &crate::transitions::PlaylistMix) {
     });
 }
 
-/// The rows (`first..last`, of `n`) to draw of a table starting at `top`, a row each
+/// The rows (of `n`, none past the last, never the wrong way round) to draw of a table starting at `top`, a row each
 /// `pitch`, with the seam editor (`editor_h` tall) open under row `open`'s seam strip,
 /// for what is in view (`clip`, top to bottom). The row an open editor belongs to is
 /// drawn as long as any of its editor is in view, even with the row itself above it.
-fn rows_in_view(top: f32, pitch: f32, open: Option<usize>, editor_h: f32, clip: std::ops::RangeInclusive<f32>, n: usize) -> (usize, usize) {
+fn rows_in_view(top: f32, pitch: f32, open: Option<usize>, editor_h: f32, clip: std::ops::RangeInclusive<f32>, n: usize) -> std::ops::Range<usize> {
+    let (clip_top, clip_bottom) = (*clip.start(), *clip.end());
+    if n == 0 || !pitch.is_finite() || pitch <= 0.0 || clip_bottom < clip_top {
+        return 0..0;
+    }
     // Which row is at `y` (in rows, from the first).
     let row_at = |y: f32| {
         let mut rel = y - top;
@@ -16680,7 +16684,6 @@ fn rows_in_view(top: f32, pitch: f32, open: Option<usize>, editor_h: f32, clip: 
         }
         rel / pitch
     };
-    let (clip_top, clip_bottom) = (*clip.start(), *clip.end());
     let mut first = row_at(clip_top).floor().max(0.0) as usize;
     if let Some(o) = open.filter(|&o| {
         let ed_top = top + (o + 1) as f32 * pitch;
@@ -16688,8 +16691,11 @@ fn rows_in_view(top: f32, pitch: f32, open: Option<usize>, editor_h: f32, clip: 
     }) {
         first = first.min(o);
     }
+    // Scrolled past its end, the table has its last row above the view: none, not a
+    // range that starts after it ends.
     let last = (row_at(clip_bottom).ceil().max(0.0) as usize).min(n);
-    (first, last)
+    let first = first.min(last);
+    first..last
 }
 
 #[cfg(test)]
@@ -16699,16 +16705,103 @@ fn an_open_seam_editor_stays_drawn_with_its_row_scrolled_above() {
     let (top, pitch, editor_h, n) = (100.0, ROW_H + SEAM_H, seam_editor_h(800.0), 20);
     let ed_top = top + 4.0 * pitch;
     // Scrolled 10 below where row 3's editor starts: row 3 (and its editor) still drawn.
-    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + 10.0..=ed_top + 410.0, n);
+    let std::ops::Range { start: first, end: last } = rows_in_view(top, pitch, Some(3), editor_h, ed_top + 10.0..=ed_top + 410.0, n);
     assert!(first <= 3 && 3 < last, "{first}..{last}");
     // Its last pixel still in view: still drawn.
-    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h - 1.0..=ed_top + editor_h + 200.0, n);
+    let std::ops::Range { start: first, end: last } = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h - 1.0..=ed_top + editor_h + 200.0, n);
     assert!(first <= 3 && 3 < last, "{first}..{last}");
     // The editor scrolled past: the rows under it only.
-    let (first, last) = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h + pitch + 10.0..=ed_top + editor_h + 6.0 * pitch, n);
+    let std::ops::Range { start: first, end: last } = rows_in_view(top, pitch, Some(3), editor_h, ed_top + editor_h + pitch + 10.0..=ed_top + editor_h + 6.0 * pitch, n);
     assert_eq!((first, last), (5, 10));
     // Mix off (no strip, no open editor): as ever.
-    assert_eq!(rows_in_view(top, ROW_H, None, 0.0, top + 2.0 * ROW_H + 5.0..=top + 7.0 * ROW_H - 5.0, n), (2, 7));
+    assert_eq!(rows_in_view(top, ROW_H, None, 0.0, top + 2.0 * ROW_H + 5.0..=top + 7.0 * ROW_H - 5.0, n), 2..7);
+}
+
+/// However a table is scrolled, the rows asked for are rows it has, in order.
+#[cfg(test)]
+#[test]
+fn the_rows_in_view_are_always_rows_there_are() {
+    let (top, pitch, n) = (300.0, ROW_H, 5);
+    let at = |from: f32, to: f32| rows_in_view(top, pitch, None, 0.0, top + from * pitch..=top + to * pitch, n);
+    // An artist's five songs, scrolled far past: it was 6..5.
+    assert_eq!(at(6.5, 18.0), 5..5);
+    assert_eq!(at(5.0, 5.0), 5..5);
+    // Some of them above the view, then some of them below it, then all.
+    assert_eq!(at(3.5, 14.0), 3..5);
+    assert_eq!(at(-4.0, 1.5), 0..2);
+    assert_eq!(at(-1.0, 9.0), 0..5);
+    // All of them still under the view.
+    assert_eq!(at(-9.0, -1.0), 0..0);
+    // No rows, a view the wrong way round, and rows of no height or none that is one.
+    assert_eq!(rows_in_view(top, pitch, None, 0.0, 0.0..=9e3, 0), 0..0);
+    assert_eq!(at(4.0, 1.0), 0..0);
+    for odd in [0.0, -ROW_H, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(rows_in_view(top, odd, None, 0.0, 0.0..=9e3, n), 0..0, "{odd}");
+    }
+    // The last seam's editor open, scrolled off the top with every row.
+    let (mix_pitch, editor_h) = (ROW_H + SEAM_H, seam_editor_h(800.0));
+    let end = top + 5.0 * mix_pitch + editor_h;
+    assert_eq!(rows_in_view(top, mix_pitch, Some(3), editor_h, end + 2.0 * mix_pitch..=end + 9.0 * mix_pitch, n), 5..5);
+
+    // And so for any table, anywhere, in any view.
+    let places = [f32::NEG_INFINITY, -1e9, -700.0, -52.5, 0.0, 51.9, 300.0, 611.0, 2e3, 1e9, f32::INFINITY, f32::NAN];
+    for n in [0, 1, 2, 5, 300] {
+        for open in [None, Some(0), Some(3), Some(400)] {
+            for pitch in [COMPACT_ROW_H, ROW_H, ROW_H + SEAM_H, 0.0, f32::NAN] {
+                for (&top, &from) in places.iter().flat_map(|t| places.iter().map(move |f| (t, f))) {
+                    for &to in &places {
+                        let rows = rows_in_view(top, pitch, open, if open.is_some() { 240.0 } else { 0.0 }, from..=to, n);
+                        assert!(rows.start <= rows.end && rows.end <= n, "{rows:?} of {n}: top {top}, pitch {pitch}, open {open:?}, view {from}..={to}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A list drawn while it is scrolled far above the view (an artist's five songs, with
+/// the albums under them on screen) draws none of its rows, and doesn't end noobify:
+/// with YouTube answering and while it refuses, with a header and without.
+#[cfg(test)]
+#[test]
+fn a_list_scrolled_past_its_end_is_drawn_without_a_crash() {
+    let tracks: Vec<Track> = (0..5).map(|i| Track { uri: format!("spotify:track:past{i}"), name: format!("Song {i}"), artists: "Artist".into(), ..Default::default() }).collect();
+    let shown: Vec<usize> = (0..tracks.len()).collect();
+    let songs_drawn = |refused: bool, headless: bool, above: f32| {
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // (Offline, songs are passed over as they are while YouTube refuses; said
+                // for this thread alone.)
+                if refused {
+                    crate::net::offline_here();
+                }
+                let ctx = egui::Context::default();
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0));
+                let info = RowInfo { liked: &|_| false, playlist_id: None, view: Default::default(), dated: false, picked: false, playlists: &[], kept: false, drag: None, one_album: false, surface: Surface::Artist, headless };
+                let mut act = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    let list = Rect::from_min_size(pos2(0.0, -above), vec2(900.0, 4000.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+                        ui.set_clip_rect(view);
+                        track_rows(ui, &tracks, &shown, None, false, false, &info, &mut act, None);
+                    });
+                });
+                out.textures_delta.clear();
+                crate::poster::guard::texts(&out.shapes).iter().filter(|t| t.text.starts_with("Song ")).count()
+            })
+            .join()
+            .unwrap_or_else(|_| panic!("refused {refused}, headless {headless}, {above} above the view: it crashed"))
+        })
+    };
+    for refused in [false, true] {
+        for headless in [false, true] {
+            assert_eq!(songs_drawn(refused, headless, 0.0), 5, "refused {refused}, headless {headless}: in view");
+            for rows_past in [1.5, 6.5, 40.0] {
+                let above = 26.0 + (5.0 + rows_past) * ROW_H;
+                assert_eq!(songs_drawn(refused, headless, above), 0, "refused {refused}, headless {headless}: {rows_past} rows past");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -16793,9 +16886,9 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let top = area.top() + head;
     // Where row `row` starts, and which row is at `y` (in rows, from the first).
     let row_y = |row: usize| top + row as f32 * pitch + if open.is_some_and(|o| row > o) { editor_h } else { 0.0 };
-    let (first, last) = rows_in_view(top, pitch, open, editor_h, clip.top()..=clip.bottom(), shown.len());
+    let visible = rows_in_view(top, pitch, open, editor_h, clip.top()..=clip.bottom(), shown.len());
     if !info.headless {
-        crate::playfirst::in_view(tracks, &shown[first..last]);
+        crate::playfirst::in_view(tracks, shown.get(visible.clone()).unwrap_or(&[]));
     }
 
     // Column edges: number, title (with artist beneath), album, date added, the tag
@@ -16857,12 +16950,12 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let refused = crate::youtube::refused() || offline;
     // (And stand-ins are looked for for the songs on screen, after what plays next.)
     if refused {
-        crate::standin::want(crate::standin::Tier::Page, &shown[first..last].iter().map(|&i| tracks[i].clone()).collect::<Vec<_>>());
+        crate::standin::want(crate::standin::Tier::Page, &shown.get(visible.clone()).unwrap_or(&[]).iter().map(|&i| tracks[i].clone()).collect::<Vec<_>>());
     }
     let stand_ins = refused || crate::standin::heard_from(&Track { uri: playing.unwrap_or_default().to_owned(), ..Default::default() }).is_some();
     // The rows on screen and where, for a song dragged among them.
     let mut on_screen: Vec<(usize, Rect)> = Vec::new();
-    for row in first..last {
+    for row in visible {
         let index = shown[row];
         let t = &tracks[index];
         let rect = snap(ui, Rect::from_min_size(pos2(area.left(), row_y(row)), vec2(width, row_h)));
