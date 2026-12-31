@@ -1,11 +1,12 @@
-//! The "rice": colours pulled from the desktop wallpaper, a blurred copy of it as
+//! The "rice": colours pulled from the desktop wallpaper, copies of it as
 //! the window backdrop, and the system's Nerd Font for text and icons.
 
 use crate::Locked;
+use crate::surface::{self, Glass, Surface, Tones};
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 use std::path::PathBuf;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 pub const GAP: i8 = 8;
@@ -41,6 +42,16 @@ pub struct Palette {
 }
 
 static PALETTE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
+/// The same without the accents' motion (see `hue`): what they move round.
+static STEADY: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
+
+/// `p` with its accents where they rest, when it is the palette on screen with them in
+/// motion. A turned accent is never harder to read than its own (see `hue::turned`), so what
+/// is worked out for these holds for it, and need not be worked out again at every frame.
+pub fn at_rest(p: &Palette) -> Palette {
+    let steady = *STEADY.read().unwrap();
+    if *p == (Palette { accent: p.accent, accent2: p.accent2, ..steady }) && *p == *PALETTE.read().unwrap() { steady } else { *p }
+}
 
 pub fn pal() -> Palette {
     if let Some(lent) = LENT.with(|l| l.get()) {
@@ -68,7 +79,45 @@ pub fn lit_tiles(k: f32) {
 /// as the visualiser across the app comes in behind it. Exactly `tile` while it is
 /// not shown.
 pub fn tile_fill(p: &Palette) -> Color32 {
-    let k = f32::from_bits(LIT.load(Ordering::Relaxed));
+    let lit = f32::from_bits(LIT.load(Ordering::Relaxed));
+    match crate::feel::solid_here() {
+        // (A part's own ground is as solid as asked, or as its words need: see `feel`.)
+        Some(a) => tile_fill_at(&as_solid(p, a), lit),
+        None => tile_fill_at(p, lit),
+    }
+}
+
+/// `p` with its tiles `a` solid, lit or not.
+fn as_solid(p: &Palette, a: u8) -> Palette {
+    let [r, g, b, _] = p.tile.to_srgba_unmultiplied();
+    let tile = Color32::from_rgba_unmultiplied(r, g, b, a);
+    Palette { tile, lit_tile: tile, ..*p }
+}
+
+/// What was worked out last for each of a few: the parts of the window can each have a ground
+/// of their own, and are all drawn every frame.
+struct Kept<K, V>(RwLock<Vec<(K, V)>>);
+
+impl<K: PartialEq, V: Copy> Kept<K, V> {
+    const fn new() -> Self {
+        Self(RwLock::new(Vec::new()))
+    }
+
+    fn of(&self, key: K, make: impl FnOnce() -> V) -> V {
+        if let Some((_, v)) = self.0.read().unwrap().iter().find(|(k, _)| *k == key) {
+            return *v;
+        }
+        let v = make();
+        let mut all = self.0.write().unwrap();
+        if all.len() >= 6 {
+            all.remove(0);
+        }
+        all.push((key, v));
+        v
+    }
+}
+
+fn tile_fill_at(p: &Palette, k: f32) -> Color32 {
     let own = floor_tile_now(p);
     if k <= 0.0 { own } else { own.lerp_to_gamma(lit_tile_now(p), k) }
 }
@@ -77,17 +126,19 @@ pub fn tile_fill(p: &Palette) -> Color32 {
 /// (see `Palette::floor_tile`): `tile` itself wherever they read on it already, which
 /// is every theme over a dark picture or none. Worked out once per palette and ground.
 fn floor_tile_now(p: &Palette) -> Color32 {
-    static KEPT: RwLock<Option<(Palette, [Color32; 3], Color32)>> = RwLock::new(None);
-    let grounds = floor_grounds(p);
-    if let Some((kp, kg, tile)) = *KEPT.read().unwrap()
-        && kp == *p
-        && kg == grounds
-    {
-        return tile;
+    floor_tile_with(p, pane().guarded)
+}
+
+/// `floor_tile_now` with the Readability Guard on or off: off, as solid as picked, and
+/// no more.
+fn floor_tile_with(p: &Palette, guarded: bool) -> Color32 {
+    if !guarded {
+        return p.tile;
     }
-    let tile = p.floor_tile(&grounds);
-    *KEPT.write().unwrap() = Some((*p, grounds, tile));
-    tile
+    let p = &at_rest(p);
+    static KEPT: Kept<(Palette, [Color32; 3]), Color32> = Kept::new();
+    let grounds = floor_grounds(p);
+    KEPT.of((*p, grounds), || p.floor_tile(&grounds))
 }
 
 /// What the tiles of `p` lie over now, at its plainest, darkest and brightest: its
@@ -100,7 +151,7 @@ fn floor_grounds(p: &Palette) -> [Color32; 3] {
         return [dark, dark, bright];
     }
     let plain = behind_tiles(p);
-    let (dark, bright) = EXTREMES.read().unwrap().unwrap_or((plain, plain));
+    let (dark, bright) = behind().picture.map_or((plain, plain), |t| (t.dark, t.bright));
     [plain, dark, bright]
 }
 
@@ -116,29 +167,31 @@ static ANY_GROUND: AtomicBool = AtomicBool::new(true);
 /// The lit tile for `p` now, over what is behind its tiles (any ground, where that
 /// can be anything): worked out once per palette and ground.
 fn lit_tile_now(p: &Palette) -> Color32 {
-    static KEPT: RwLock<Option<(Palette, bool, Color32, [Color32; 3], Color32)>> = RwLock::new(None);
+    lit_tile_with(p, pane().guarded)
+}
+
+/// `lit_tile_now` with the Readability Guard on or off, as `floor_tile_with`.
+fn lit_tile_with(p: &Palette, guarded: bool) -> Color32 {
+    if !guarded {
+        return p.lit_tile;
+    }
+    let p = &at_rest(p);
+    static KEPT: Kept<(Palette, bool, u8, Color32, [Color32; 3]), Color32> = Kept::new();
     let any = ANY_GROUND.load(Ordering::Relaxed);
     let ground = behind_tiles(p);
     let floor = floor_grounds(p);
-    if let Some((kp, ka, kg, kf, tile)) = *KEPT.read().unwrap()
-        && kp == *p
-        && ka == any
-        && kg == ground
-        && kf == floor
-    {
-        return tile;
-    }
-    let mut grounds = vec![ground];
-    if any {
-        grounds.extend(any_grounds(p));
-    }
-    // Over the tile as it is drawn without the visualiser (see `floor_tile_now`): a
-    // theme whose lit tile is its tile is never less solid lit than not.
-    let own = floor_tile_now(p);
-    let floored = Palette { tile: own, lit_tile: if p.lit_tile == p.tile { own } else { p.lit_tile }, ..*p };
-    let tile = floored.wide_tile(&grounds, WIDE_STRENGTH);
-    *KEPT.write().unwrap() = Some((*p, any, ground, floor, tile));
-    tile
+    // (Any ground is seen through the tint, whatever these two are: see `any_grounds`.)
+    KEPT.of((*p, any, pane().tint, ground, floor), || {
+        let mut grounds = vec![ground];
+        if any {
+            grounds.extend(any_grounds(p));
+        }
+        // Over the tile as it is drawn without the visualiser (see `floor_tile_now`): a
+        // theme whose lit tile is its tile is never less solid lit than not.
+        let own = floor_tile_with(p, guarded);
+        let floored = Palette { tile: own, lit_tile: if p.lit_tile == p.tile { own } else { p.lit_tile }, ..*p };
+        floored.wide_tile(&grounds, WIDE_STRENGTH)
+    })
 }
 
 /// Theater's glow from the bottom edge at its strongest, as an opacity (see
@@ -154,16 +207,19 @@ pub const WASH_MOST: f32 = 0.75;
 /// laid over that at `cover`, under its lit tile. Worked out once per palette, ground,
 /// cover and colours.
 pub fn theater_wash(p: &Palette, cover: f32, inks: &[Color32]) -> Color32 {
-    type Kept = (Palette, bool, Color32, [Color32; 3], u32, Vec<Color32>, Color32);
+    type Kept = (Palette, bool, u8, Color32, Color32, u32, Vec<Color32>, Color32);
     static KEPT: RwLock<Option<Kept>> = RwLock::new(None);
     let any = ANY_GROUND.load(Ordering::Relaxed);
     let ground = behind_tiles(p);
-    let floor = floor_grounds(p);
-    if let Some((kp, ka, kg, kf, kc, ki, wash)) = &*KEPT.read().unwrap()
+    // (The tile itself: with the guard switched, it is another over the same grounds.)
+    let tile = lit_tile_now(p);
+    let tint = pane().tint;
+    if let Some((kp, ka, kt, kg, kl, kc, ki, wash)) = &*KEPT.read().unwrap()
         && *kp == *p
         && *ka == any
+        && *kt == tint
         && *kg == ground
-        && *kf == floor
+        && *kl == tile
         && *kc == cover.to_bits()
         && ki.as_slice() == inks
     {
@@ -173,15 +229,15 @@ pub fn theater_wash(p: &Palette, cover: f32, inks: &[Color32]) -> Color32 {
     if any {
         grounds.extend(any_grounds(p));
     }
-    let wash = p.lyric_wash(&grounds, cover, WIDE_STRENGTH, lit_tile_now(p), inks);
-    *KEPT.write().unwrap() = Some((*p, any, ground, floor, cover.to_bits(), inks.to_vec(), wash));
+    let wash = p.lyric_wash(&grounds, cover, WIDE_STRENGTH, tile, inks);
+    *KEPT.write().unwrap() = Some((*p, any, tint, ground, tile, cover.to_bits(), inks.to_vec(), wash));
     wash
 }
 
 /// What the tiles of `p` can lie over when it could be anything: every grey and a
 /// spread of colours dark to light, as the theme lays them behind its tiles (a
-/// picture dimmed as `backdrop_of` dims it; Clear's tint over whatever is behind the
-/// window).
+/// picture under Desktop's own tint, or a lighter one picked; Clear's tint over whatever
+/// is behind the window).
 fn any_grounds(p: &Palette) -> Vec<Color32> {
     let mut pictures: Vec<Color32> = (0..=255).step_by(15).map(|v| Color32::from_gray(v as u8)).collect();
     pictures.push(Color32::WHITE);
@@ -191,7 +247,8 @@ fn any_grounds(p: &Palette) -> Vec<Color32> {
         }
     }
     let solid = |c: Color32| Color32::from_rgb(c.r(), c.g(), c.b());
-    pictures.into_iter().map(|c| solid(if p.base.a() < 255 { over(p.base, c) } else { over(c.gamma_multiply(0.74), p.bg) })).collect()
+    let shows = 1.0 - pane().tint.min(crate::surface::DESKTOP.tint) as f32 / 100.0;
+    pictures.into_iter().map(|c| solid(if p.base.a() < 255 { over(p.base, c) } else { over(c.gamma_multiply(shows), p.bg) })).collect()
 }
 
 pub fn hsl(h: f32, s: f32, l: f32) -> [u8; 3] {
@@ -290,6 +347,17 @@ impl Palette {
     }
 }
 
+/// The file behind the tiles now, for noticing that it is another.
+pub fn picture_path() -> Option<PathBuf> {
+    match picked().1 {
+        Behind::Media => crate::own_wallpaper::live().path(),
+        behind if behind.ground(1) == Ground::Wallpaper => wallpaper_path(),
+        // (Not drawn there, but its colours are followed.)
+        Behind::Glass if picked().2 => wallpaper_path(),
+        _ => None,
+    }
+}
+
 /// Where the current desktop wallpaper lives, if we can tell: Wallpaper Engine's
 /// wallpaper while it runs (its preview picture), else the Windows one.
 pub fn wallpaper_path() -> Option<PathBuf> {
@@ -341,8 +409,104 @@ pub fn modified(path: &std::path::Path) -> Option<SystemTime> {
 
 pub struct Rice {
     pub palette: Palette,
-    /// Blurred, darkened wallpaper to paint behind the tiles.
-    pub backdrop: Option<ColorImage>,
+    /// What is painted behind the tiles.
+    pub backdrop: Option<Backdrop>,
+    /// The glass the tiles are drawn as.
+    pub glass: Glass,
+    /// Its colours are the listener's own (`ColorMode::Custom`).
+    pub custom: bool,
+}
+
+/// What is painted behind a theme's tiles.
+#[derive(Clone)]
+pub enum Backdrop {
+    /// Two soft pools of the accents (see `glow`).
+    Glow(Glow),
+    /// The desktop's wallpaper, or the listener's own.
+    Picture(Picture),
+}
+
+/// A picture behind the tiles, and how it measures.
+#[derive(Clone)]
+pub struct Picture {
+    /// Its own number: another for every file read.
+    pub id: u64,
+    /// The listener's own, not the desktop's.
+    pub own: bool,
+    /// Its copies (see `surface::Copies`), sharpest first; none when the window has this
+    /// very picture already (see `ON_SCREEN`), so a slider dragged reads no file again.
+    pub levels: Vec<ColorImage>,
+    tones: [Tones; 4],
+}
+
+/// All a theme's glow is made of (see `glow_at`): its background, its two accents, and how
+/// strong it is (as `f32` bits). Nothing else of a theme makes it another.
+pub type GlowKey = (Color32, Color32, Color32, u32);
+
+#[derive(Clone)]
+pub struct Glow {
+    pub key: GlowKey,
+    pub img: std::sync::Arc<ColorImage>,
+    /// How it measures, taken once with it.
+    tones: Option<Tones>,
+}
+
+impl Backdrop {
+    /// How it measures under `glass` in `bg`: what words over it are checked against.
+    fn tones(&self, glass: &Glass, bg: Color32) -> Option<Tones> {
+        match self {
+            Backdrop::Glow(glow) => glow.tones,
+            Backdrop::Picture(p) => Some(crate::surface::tones(&p.tones, glass, bg)),
+        }
+    }
+}
+
+/// The Backdrop row: what the listener has behind the tiles, on whichever theme.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Behind {
+    /// The theme's own background, plain or with its glow.
+    #[default]
+    Theme,
+    /// The desktop's wallpaper (Wallpaper Engine's while it runs).
+    Desktop,
+    /// Whatever is behind the window, through Windows' frosted glass.
+    Glass,
+    /// Their own picture or loop (see `own_wallpaper`).
+    Media,
+}
+
+impl Behind {
+    pub const ALL: [Behind; 4] = [Behind::Theme, Behind::Desktop, Behind::Glass, Behind::Media];
+    pub const NAMES: [&'static str; 4] = ["Theme", "Desktop", "Clear Glass", "Custom Media"];
+
+    pub(crate) fn key(self) -> &'static str {
+        ["theme", "desktop", "glass", "media"][self as usize]
+    }
+
+    /// What `n`'s tiles are then over.
+    pub fn ground(self, n: u8) -> Ground {
+        match self {
+            Behind::Theme if theme(n).ground == Ground::Glass => Ground::Colour,
+            Behind::Theme => theme(n).ground,
+            Behind::Glass if glass::possible() => Ground::Glass,
+            Behind::Desktop | Behind::Glass => Ground::Wallpaper,
+            Behind::Media => Ground::Media,
+        }
+    }
+}
+
+impl serde::Serialize for Behind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.key().serialize(s)
+    }
+}
+
+/// Read leniently: one this noobify doesn't know is the theme's own.
+impl<'de> serde::Deserialize<'de> for Behind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let read = <serde_json::Value as serde::Deserialize>::deserialize(d)?;
+        Ok(Self::ALL.into_iter().find(|b| read.as_str() == Some(b.key())).unwrap_or_default())
+    }
 }
 
 /// What shows behind a theme's tiles.
@@ -357,6 +521,20 @@ pub enum Ground {
     Gradient,
     /// Whatever is behind the window, blurred by Windows (see `glass`).
     Glass,
+    /// The listener's own picture or loop (see `own_wallpaper`).
+    Media,
+}
+
+impl Ground {
+    /// Whether the tiles are panes of glass over it: it is a picture, or the window's behind.
+    pub fn glazed(self) -> bool {
+        matches!(self, Ground::Wallpaper | Ground::Glass | Ground::Media)
+    }
+
+    /// Whether noobify draws a picture there itself.
+    pub fn pictured(self) -> bool {
+        matches!(self, Ground::Wallpaper | Ground::Media)
+    }
 }
 
 /// One theme: its name, what is behind its tiles, and its colours.
@@ -377,7 +555,7 @@ pub const RETIRED: u8 = 5;
 
 /// The themes, in the order of the numbers the settings save (the pickers' order is
 /// `LISTED`). Desktop takes its colours from the desktop's wallpaper.
-pub static THEMES: [Theme; 10] = [
+pub static THEMES: [Theme; 11] = [
     Theme { n: 0, name: "Desktop", ground: Ground::Wallpaper, palette: None, swatch: [c(52, 56, 66), c(214, 218, 226), c(128, 150, 190)] },
     Theme { n: 1, name: "Dark", ground: Ground::Colour, palette: Some(DARK), swatch: [DARK.bg, DARK.accent, DARK.accent2] },
     Theme { n: 2, name: "Midnight", ground: Ground::Colour, palette: Some(MIDNIGHT), swatch: [MIDNIGHT.bg, MIDNIGHT.accent, MIDNIGHT.accent2] },
@@ -390,26 +568,58 @@ pub static THEMES: [Theme; 10] = [
     Theme { n: 8, name: "Sakura", ground: Ground::Gradient, palette: Some(SAKURA), swatch: [SAKURA.bg, SAKURA.accent, SAKURA.accent2] },
     Theme { n: 9, name: "Moss", ground: Ground::Gradient, palette: Some(MOSS), swatch: [MOSS.bg, MOSS.accent, MOSS.accent2] },
     Theme { n: 10, name: "Nord", ground: Ground::Gradient, palette: Some(NORD), swatch: [NORD.bg, NORD.accent, NORD.accent2] },
+    Theme { n: 11, name: "Abyss", ground: Ground::Gradient, palette: Some(ABYSS), swatch: [ABYSS.bg, ABYSS.accent, ABYSS.accent2] },
 ];
 
-/// The themes in the order the pickers list them, most used first, Clear beside the
-/// other that shows the desktop, and the moods beside Ember, the first of them.
-pub const LISTED: [u8; 10] = [0, 6, 1, 2, 3, 4, 7, 8, 9, 10];
+/// The themes in the order the pickers list them. (Desktop, Dusk, Moss and Nord are no
+/// longer offered, and are here for the settings, theme codes and saved themes that name
+/// them: see `now`.)
+pub const LISTED: [u8; 7] = [6, 2, 1, 3, 8, 4, 11];
 
 /// The theme after `n` in the pickers (Ctrl+T), round to the first again.
 pub fn next(n: u8) -> u8 {
-    let at = LISTED.iter().position(|t| *t == n).unwrap_or(0);
+    let at = LISTED.iter().position(|t| *t == n).unwrap_or(LISTED.len() - 1);
     LISTED[(at + 1) % LISTED.len()]
 }
 
-/// Why theme `n` can't look as it should on this computer, if so.
-pub fn unavailable(n: u8) -> Option<&'static str> {
-    (theme(n).ground == Ground::Glass && !glass::possible()).then_some(NO_GLASS)
+/// How a theme of any list is said now.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Now {
+    pub theme: u8,
+    /// What it always had behind its tiles; None where that is the listener's to say.
+    pub backdrop: Option<Behind>,
+    pub picture_colors: bool,
+    /// The theme no longer offered whose colours these are (see `ThemeOverrides::kept`).
+    pub kept: Option<u8>,
 }
 
-/// Why Clear looks like Desktop here. Windows 10 is told what it would take; a Mac or
-/// Linux, which no version of Windows is the answer for, only that it isn't here.
-const NO_GLASS: &str = if cfg!(windows) { "Clear needs Windows 11: here it looks like Desktop." } else { concat!("Clear's frosted glass isn't available on ", crate::os::this_pc!(), ": here it looks like Desktop.") };
+/// Theme `n` as it is said now: Desktop is Dark over the desktop, in the colours picked up
+/// from it, and Dusk, Moss and Nord are their own colours laid over Ember, whose glow is
+/// made as theirs is.
+pub fn now(n: u8) -> Now {
+    let as_is = Now { theme: n, backdrop: None, picture_colors: false, kept: None };
+    match n {
+        0 => Now { theme: 1, backdrop: Some(Behind::Desktop), picture_colors: true, ..as_is },
+        6 => Now { backdrop: Some(Behind::Glass), ..as_is },
+        7 | 9 | 10 => Now { theme: 4, kept: Some(n), ..as_is },
+        _ => as_is,
+    }
+}
+
+/// The theme a code names for `theme` over `behind`: Dark over the desktop in its colours is
+/// said as Desktop, which is what it was and what every noobify reads.
+pub fn code_number(theme: u8, behind: Behind, picture_colors: bool) -> u8 {
+    if (theme, behind, picture_colors) == (1, Behind::Desktop, true) { 0 } else { theme }
+}
+
+/// Why there is no glass here, if there isn't (Clear Glass is then the desktop's wallpaper).
+pub fn no_glass() -> Option<&'static str> {
+    (!glass::possible()).then_some(NO_GLASS)
+}
+
+/// Windows 10 is told what the glass would take; a Mac or Linux, which no version of Windows
+/// is the answer for, only that it isn't here.
+const NO_GLASS: &str = if cfg!(windows) { "Clear Glass needs Windows 11: here it shows your wallpaper, frosted." } else { concat!("Clear Glass isn't available on ", crate::os::this_pc!(), ": here it shows your wallpaper, frosted.") };
 
 /// The theme saved as `n`, if this noobify has it.
 pub fn numbered(n: u8) -> Option<&'static Theme> {
@@ -453,7 +663,7 @@ impl ColorMode {
     pub const ALL: [ColorMode; 3] = [ColorMode::Theme, ColorMode::Accent, ColorMode::Custom];
 
     /// As it is written in config.json and (its first letter) in a theme code.
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             ColorMode::Theme => "theme",
             ColorMode::Accent => "accent",
@@ -462,7 +672,7 @@ impl ColorMode {
     }
 
     /// Read back; anything this noobify doesn't know is the theme as it comes.
-    fn from_key(key: &str) -> Self {
+    pub(crate) fn from_key(key: &str) -> Self {
         Self::ALL.into_iter().find(|m| m.key() == key).unwrap_or_default()
     }
 }
@@ -491,7 +701,7 @@ impl Slot {
     }
 
     /// As it is written in config.json: the palette's own name for it.
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         ["accent", "accent2", "text", "dim", "bg", "tile", "border"][self as usize]
     }
 
@@ -509,8 +719,8 @@ impl Slot {
 }
 
 /// How see-through the listener can make the tiles, as an alpha out of 255: never
-/// so thin that there is no tile (they are made as solid as their words need over a
-/// bright ground anyway, see `Palette::floor_tile`).
+/// so thin that there is no tile. Drawn as picked, over whatever is behind (but with the
+/// Readability Guard switched on by hand, see `ThemeOverrides::own_glass`).
 pub const TILE_ALPHA: std::ops::RangeInclusive<u8> = 60..=255;
 /// How strong the listener can make the glow behind the tiles, as a percentage of
 /// the theme's own (0: none).
@@ -530,6 +740,13 @@ pub struct ThemeOverrides {
     /// `GLOW_MOST`): 0 for none, and on a theme without one (Dark, Midnight) it adds
     /// one. Not for a theme with a picture or glass behind it.
     pub glow: Option<u8>,
+    /// The glass of Desktop and Clear (see `surface`), whatever the mode: it is of the
+    /// panes, not the colours, so it stays through a change of theme.
+    pub surface: Surface,
+    /// The theme no longer offered (Dusk, Moss or Nord) whose own colours these lie over, in
+    /// place of the theme's: what a listener had is what they have (see `now`). Goes with a
+    /// change of theme.
+    pub kept: Option<u8>,
 }
 
 /// `#rrggbb`.
@@ -571,8 +788,10 @@ pub const ACCENTS: [(&str, Rgb, Rgb); 10] = [
 
 /// What a theme code starts with.
 pub const CODE_PREFIX: &str = "noobify-theme:";
-/// The longest a theme code can be (a full one is under 100 characters).
+/// The longest a theme code can be (a full one is under 130 characters).
 const CODE_MOST: usize = 160;
+/// The keys of a theme code that say its glass: frost, tint, gloss and the guard.
+const CODE_GLASS: [&str; 4] = ["f", "i", "l", "r"];
 
 impl ThemeOverrides {
     /// Nothing picked, in `mode`.
@@ -597,9 +816,9 @@ impl ThemeOverrides {
     /// accents for Accent, everything for Custom.
     fn counted(&self) -> Self {
         match self.mode {
-            ColorMode::Theme => Self::default(),
+            ColorMode::Theme => Self { surface: self.surface, kept: self.kept, ..Self::default() },
             ColorMode::Accent => {
-                let mut only = Self { mode: ColorMode::Accent, ..Self::default() };
+                let mut only = Self { mode: ColorMode::Accent, surface: self.surface, kept: self.kept, ..Self::default() };
                 only.set(Slot::Accent, self.get(Slot::Accent));
                 only.set(Slot::Secondary, self.get(Slot::Secondary));
                 only
@@ -608,18 +827,24 @@ impl ThemeOverrides {
         }
     }
 
-    /// Whether it changes anything of the theme it is laid on.
+    /// Whether it changes any colour of the theme it is laid on.
     pub fn changes(&self) -> bool {
-        self.counted() != Self { mode: self.mode, ..Self::default() }
+        self.counted() != self.uncoloured()
+    }
+
+    /// The theme's own colours again, the mode and the glass as they are.
+    pub fn uncoloured(&self) -> Self {
+        Self { surface: self.surface, kept: self.kept, ..Self::none(self.mode) }
     }
 
     /// As the theme is changed for another: the accents picked in Accent stay, on
     /// whichever theme; Custom starts again from the new theme's own colours.
     pub fn on_new_theme(&self) -> Self {
+        let this = Self { kept: None, ..*self };
         match self.mode {
-            ColorMode::Custom => Self { mode: ColorMode::Custom, ..Self::default() },
+            ColorMode::Custom => this.uncoloured(),
             _ => {
-                let mut kept = Self { mode: self.mode, ..Self::default() };
+                let mut kept = this.uncoloured();
                 kept.set(Slot::Accent, self.get(Slot::Accent));
                 kept.set(Slot::Secondary, self.get(Slot::Secondary));
                 kept
@@ -656,8 +881,9 @@ impl ThemeOverrides {
             let [r, g, b] = o.get(Slot::Tiles).unwrap_or(Slot::Tiles.of(&own));
             let alpha = o.tile_alpha.map_or(own.tile.a(), |a| a.clamp(*TILE_ALPHA.start(), *TILE_ALPHA.end()));
             p.tile = Color32::from_rgba_unmultiplied(r, g, b, alpha);
-            // Lit, the same tile, or (Midnight) as see-through as the theme's lit one.
-            p.lit_tile = if own.lit_tile == own.tile { p.tile } else { Color32::from_rgba_unmultiplied(r, g, b, own.lit_tile.a()) };
+            // Lit, the same tile: as see-through as it was asked to be. With no more than its
+            // colour picked, Midnight's stays as see-through as the theme's lit one.
+            p.lit_tile = if o.tile_alpha.is_some() || own.lit_tile == own.tile { p.tile } else { Color32::from_rgba_unmultiplied(r, g, b, own.lit_tile.a()) };
         }
         if let Some([r, g, b]) = o.get(Slot::Border) {
             p.border = Color32::from_rgba_unmultiplied(r, g, b, own.border.a());
@@ -683,24 +909,52 @@ impl ThemeOverrides {
     }
 
     /// A theme (its colours and backdrop as `rice`, over `ground`) as the listener's
-    /// own colours leave it: laid over it, its glow in them and as strong as asked,
-    /// and the accents made to read as words on it (see `Palette::settled`).
+    /// own colours leave it: laid over it, its glow in them and as strong as asked.
     /// Nothing picked, it is `rice` itself, untouched.
+    ///
+    /// An accent picked in Accent goes on any theme, so it is made to read as words on this
+    /// one (see `Palette::settled`). Custom's colours are drawn exactly as picked: what is
+    /// hard to read is only said (see `Palette::faint`).
     pub fn dressed(&self, rice: Rice, ground: Ground) -> Rice {
+        let own = self.own_glass(ground);
+        // (Without glass there is no switch for the guard to be seen on, so none is heard.)
+        let glass = if ground.glazed() { Glass::of(own, &self.surface) } else { own };
+        let mut rice = Rice { glass, custom: self.mode == ColorMode::Custom, ..rice };
+        // (The tint is the colour laid over the window, all but as solid as asked.)
+        if ground == Ground::Glass && self.surface.tint.is_some() {
+            let [r, g, b] = rice.palette.window_tint();
+            rice.palette.base = Color32::from_rgba_unmultiplied(r, g, b, (glass.tint as f32 * 2.55).round() as u8);
+        }
         if !self.changes() {
             return rice;
         }
         let glows = matches!(ground, Ground::Gradient | Ground::Colour);
+        let glow = |palette: Palette| self.glow_on(ground).map(|k| Backdrop::Glow(glow_at(palette, k)));
         let mut palette = self.laid_on(rice.palette);
-        let mut backdrop = if glows { self.glow_on(ground).map(|k| glow_at(palette, k)) } else { rice.backdrop };
-        // (Twice: the glow is of the accents, and they are settled over the glow.)
-        for _ in 0..2 {
-            palette = palette.settled(&grounds_under(&palette, backdrop.as_ref()));
-            if glows {
-                backdrop = self.glow_on(ground).map(|k| glow_at(palette, k));
+        let mut backdrop = if glows { glow(palette) } else { rice.backdrop };
+        if !rice.custom && rice.glass.guarded {
+            // (Twice: the glow is of the accents, and they are settled over the glow.)
+            for _ in 0..2 {
+                palette = palette.settled(&grounds_under(&palette, backdrop.as_ref(), &rice.glass));
+                if glows {
+                    backdrop = glow(palette);
+                }
             }
         }
-        Rice { palette, backdrop }
+        Rice { palette, backdrop, ..rice }
+    }
+
+    /// The glass a theme on `ground` has of its own under these: over the listener's own
+    /// colours (Custom) the Readability Guard is off until they switch it on.
+    pub(crate) fn own_glass(&self, ground: Ground) -> Glass {
+        Glass { guarded: self.mode != ColorMode::Custom, ..own_glass(ground) }
+    }
+
+
+
+    /// These over the theme no longer offered `kept`, or over none.
+    pub fn over_kept(self, kept: Option<u8>) -> Self {
+        Self { kept, ..self }
     }
 
     /// As config.json holds it: only what is set.
@@ -720,6 +974,10 @@ impl ThemeOverrides {
         if let Some(g) = self.glow {
             map.insert("glow".into(), g.into());
         }
+        self.surface.write(&mut map);
+        if let Some(t) = self.kept.and_then(numbered) {
+            map.insert("kept".into(), t.name.into());
+        }
         serde_json::Value::Object(map)
     }
 
@@ -734,15 +992,21 @@ impl ThemeOverrides {
         let number = |key: &str| map.get(key).and_then(|n| n.as_u64()).map(|n| n.min(255) as u8);
         o.tile_alpha = number("tile_alpha").map(|a| a.clamp(*TILE_ALPHA.start(), *TILE_ALPHA.end()));
         o.glow = number("glow").map(|g| g.min(GLOW_MOST));
+        o.surface = Surface::read(map);
+        o.kept = map.get("kept").and_then(|k| k.as_str()).and_then(|k| THEMES.iter().find(|t| t.name == k)).map(|t| t.n).filter(|n| now(*n).kept.is_some());
         o
     }
 
     /// The look as a line of text to pass on: `noobify-theme:1;b=4;k=c;a=ff8a40;…`.
     /// The theme it is over by its number (`b`), its mode (`k`: t, a or c), then
     /// what counts of what is set: the colours by `Slot::letter`, six hex digits each,
-    /// the tiles' alpha (`o`) and the glow (`w`).
+    /// the tiles' alpha (`o`), the glow (`w`), and the glass: its frost (`f`), tint (`i`),
+    /// gloss (`l`) and guard (`r`: 1 on, 0 off, d as it comes). A theme with glass always
+    /// says its guard, so its code says the whole of its glass even with none of it set.
     pub fn code(&self, theme: u8) -> String {
         let o = self.counted();
+        // (Over a theme no longer offered it says that one, as it always did.)
+        let theme = o.kept.unwrap_or(theme);
         let mut out = format!("{CODE_PREFIX}1;b={theme};k={}", &self.mode.key()[..1]);
         for slot in Slot::ALL {
             if let Some(c) = o.get(slot) {
@@ -755,7 +1019,27 @@ impl ThemeOverrides {
         if let Some(g) = o.glow {
             out.push_str(&format!(";w={g}"));
         }
+        for (key, value) in CODE_GLASS.iter().zip([o.surface.frost, o.surface.tint, o.surface.gloss]) {
+            if let Some(v) = value {
+                out.push_str(&format!(";{key}={v}"));
+            }
+        }
+        match o.surface.guard {
+            Some(on) => out.push_str(if on { ";r=1" } else { ";r=0" }),
+            None if self::theme(theme).ground.glazed() => out.push_str(";r=d"),
+            None => {}
+        }
         out
+    }
+
+    /// A theme code pasted over `glass`, which stays as it is where the code says nothing
+    /// of glass (one from before it did, or of a theme without any).
+    pub fn pasted(text: &str, glass: Surface) -> Result<(u8, Self), &'static str> {
+        let (theme, mut o) = Self::from_code(text)?;
+        if !text.split(';').any(|part| part.split_once('=').is_some_and(|(key, _)| CODE_GLASS.contains(&key))) {
+            o.surface = glass;
+        }
+        Ok((theme, o))
     }
 
     /// A theme code read back: the theme it is over and the colours. Strictly: the
@@ -774,7 +1058,7 @@ impl ThemeOverrides {
             return Err("That theme code is from a newer noobify");
         }
         let number = |v: &str| (!v.is_empty() && v.len() <= 3 && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse::<u16>().ok()).flatten().map(|n| n.min(255) as u8);
-        let (mut theme, mut mode, mut o) = (None, None, Self::default());
+        let (mut theme, mut mode, mut guard, mut o) = (None, None, None, Self::default());
         for part in parts {
             let (key, value) = part.split_once('=').ok_or(DAMAGED)?;
             if let Some(slot) = Slot::ALL.into_iter().find(|s| s.letter() == key) {
@@ -791,6 +1075,10 @@ impl ThemeOverrides {
                 "k" => mode.replace(ColorMode::ALL.into_iter().find(|m| &m.key()[..1] == value).ok_or(DAMAGED)?).is_none(),
                 "o" => o.tile_alpha.replace(number(value).ok_or(DAMAGED)?.clamp(*TILE_ALPHA.start(), *TILE_ALPHA.end())).is_none(),
                 "w" => o.glow.replace(number(value).ok_or(DAMAGED)?.min(GLOW_MOST)).is_none(),
+                "f" => o.surface.frost.replace(number(value).ok_or(DAMAGED)?.min(surface::MOST)).is_none(),
+                "i" => o.surface.tint.replace(number(value).ok_or(DAMAGED)?.min(surface::TINT_MOST)).is_none(),
+                "l" => o.surface.gloss.replace(number(value).ok_or(DAMAGED)?.min(surface::MOST)).is_none(),
+                "r" => guard.replace([("1", Some(true)), ("0", Some(false)), ("d", None)].into_iter().find(|g| g.0 == value).ok_or(DAMAGED)?.1).is_none(),
                 _ => return Err(DAMAGED),
             };
             if !fresh {
@@ -802,6 +1090,7 @@ impl ThemeOverrides {
             return Err("That theme code is for a theme this noobify doesn't have");
         }
         o.mode = mode.ok_or(DAMAGED)?;
+        o.surface.guard = guard.flatten();
         Ok((theme, o.counted()))
     }
 }
@@ -822,13 +1111,22 @@ impl<'de> serde::Deserialize<'de> for ThemeOverrides {
 /// (its average, or the background colour), then its darkest and brightest parts;
 /// for a theme seen through, its solid background and its tint over a black and a
 /// white window (see `floor_grounds`).
-fn grounds_under(p: &Palette, backdrop: Option<&ColorImage>) -> Vec<Color32> {
+fn grounds_under(p: &Palette, backdrop: Option<&Backdrop>, glass: &Glass) -> Vec<Color32> {
     if p.base.a() < 255 {
         return vec![p.bg, over(p.base, Color32::BLACK), over(p.base, Color32::WHITE)];
     }
-    match backdrop.and_then(|b| Some((average(b)?, extremes(b)?))) {
-        Some((all, (dark, bright))) => vec![all, dark, bright],
+    match backdrop.and_then(|b| b.tones(glass, p.bg)) {
+        Some(t) => vec![t.all, t.dark, t.bright],
         None => vec![p.bg],
+    }
+}
+
+/// The glass a theme on `ground` has of its own.
+pub fn own_glass(ground: Ground) -> Glass {
+    match ground {
+        Ground::Wallpaper | Ground::Media => surface::DESKTOP,
+        Ground::Glass => surface::CLEAR,
+        _ => surface::NONE,
     }
 }
 
@@ -858,32 +1156,81 @@ impl Palette {
         p
     }
 
-    /// The words that are hard to read in this theme, its tiles over `grounds`, and
-    /// how they measure at their worst on a tile or a popup: the text, else the
-    /// quiet text, when it keeps less than 4.5:1 there. For a warning beside colours
-    /// the listener picked, which are theirs to pick.
-    pub fn faint_words(&self, grounds: &[Color32]) -> Option<(&'static str, f32)> {
-        let on: Vec<Color32> = grounds.iter().map(|g| self.surfaces(*g)[0]).chain([self.bg]).collect();
-        [("Text", self.text), ("Muted text", self.dim)].into_iter().find_map(|(name, c)| {
-            let c = Color32::from_rgb(c.r(), c.g(), c.b());
-            let least = on.iter().map(|s| contrast(c, *s)).fold(f32::MAX, f32::min);
-            (least < TEXT_CONTRAST).then_some((name, least))
-        })
+    /// The words that are hard to read in this theme, its tiles over `grounds`: each of the
+    /// text and the quiet text that keeps less than `text` and `quiet` where it reads worst.
+    /// For a word beside colours the listener picked, which are theirs to pick.
+    fn faint(&self, grounds: &[Color32], text: f32, quiet: f32) -> Vec<Faint> {
+        let on: Vec<(&str, Color32)> = grounds.iter().map(|g| ("tiles", self.surfaces(*g)[0])).chain([("background", self.bg)]).collect();
+        let worst = |words, ink: Color32, least: f32| {
+            let ink = Color32::from_rgb(ink.r(), ink.g(), ink.b());
+            let (on, ratio) = on.iter().map(|(name, s)| (*name, contrast(ink, *s))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+            (ratio < least).then_some(Faint { words, on, ratio })
+        };
+        [worst("Text", self.text, text), worst("Muted text", self.dim, quiet)].into_iter().flatten().collect()
     }
+
+    /// The first of them, at 4.5:1 for both.
+    pub fn faint_words(&self, grounds: &[Color32]) -> Option<(&'static str, f32)> {
+        self.faint(grounds, TEXT_CONTRAST, TEXT_CONTRAST).first().map(|f| (f.words, f.ratio))
+    }
+}
+
+/// Words that are hard to read (see `Palette::faint`), on what, and their contrast there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Faint {
+    pub words: &'static str,
+    pub on: &'static str,
+    pub ratio: f32,
+}
+
+/// The words that are hard to read in the listener's own colours now: the text under 4.5:1
+/// or the quiet text under 3:1, on the tiles as they are drawn or on the background. With
+/// the visualiser across the app (`wide`, playing or not) also on the tiles lit by it, in
+/// the theme's own accents: whatever song plays, the same is said.
+pub fn faint_custom(wide: bool) -> Vec<Faint> {
+    let p = pal();
+    faint_over(&p, &grounds_beneath(&p), pane().guarded, wide)
+}
+
+fn faint_over(p: &Palette, grounds: &[Color32], guarded: bool, wide: bool) -> Vec<Faint> {
+    let own = Palette { tile: floor_tile_with(p, guarded), ..*p };
+    let mut found = own.faint(grounds, TEXT_CONTRAST, MARK_CONTRAST);
+    if wide {
+        let lit = Palette { tile: lit_tile_with(p, guarded), ..*p };
+        let marked = |g: &Color32| {
+            let ink = VizInk::on(*g);
+            [p.accent, p.accent2].map(|c| over(ink.color(c).gamma_multiply(WIDE_STRENGTH), ink.ground))
+        };
+        for f in lit.faint(&grounds.iter().flat_map(marked).collect::<Vec<_>>(), TEXT_CONTRAST, MARK_CONTRAST) {
+            match found.iter_mut().find(|had| had.words == f.words) {
+                Some(had) if had.ratio <= f.ratio => {}
+                Some(had) => *had = f,
+                None => found.push(f),
+            }
+        }
+    }
+    found
 }
 
 /// The words that are hard to read in the theme on screen now, if any (see
 /// `Palette::faint_words`).
 pub fn faint_words() -> Option<(&'static str, f32)> {
-    let (p, grounds) = pal_now();
-    p.faint_words(&grounds)
+    #[cfg(test)]
+    if LENT_GROUND.with(|g| g.get()).is_some() {
+        let (p, grounds) = pal_now();
+        return p.faint_words(&grounds);
+    }
+    // (Over every part of what is behind the tiles, not what it comes to on average: a
+    // word can lie over the one bright patch, or Clear over a white window.)
+    let p = pal();
+    Palette { tile: floor_tile_now(&p), ..p }.faint_words(&grounds_beneath(&p))
 }
 
 /// How strong theme `n`'s own glow is, as `ThemeOverrides::glow` counts it: 100
 /// for one that glows, 0 for a plain one (which can be given one); None for a
 /// theme with a picture or glass behind it, which has no glow to set.
-pub fn own_glow(n: u8) -> Option<u8> {
-    match theme(n).ground {
+pub fn own_glow(n: u8, behind: Behind) -> Option<u8> {
+    match behind.ground(n) {
         Ground::Gradient => Some(100),
         Ground::Colour => Some(0),
         _ => None,
@@ -936,6 +1283,11 @@ const MOSS: Palette = Palette { bg: c(10, 14, 11), base: c(10, 14, 11), tile: rg
 /// a little more solid.
 const NORD: Palette = Palette { bg: c(24, 28, 36), base: c(24, 28, 36), tile: rgba([40, 46, 58], 165), lit_tile: rgba([40, 46, 58], 165), border: c(82, 92, 112), hover: c(56, 63, 79), text: c(236, 239, 244), dim: c(178, 188, 204), accent: c(136, 198, 214), accent2: c(166, 178, 238) };
 
+/// Abyss: deep water with the last light far above. A navy that leans to indigo rather than
+/// to steel, edges a shade of violet, ink warmed a little off white so it never glares, and
+/// a clear lagoon blue beside a soft lilac.
+const ABYSS: Palette = Palette { bg: c(9, 10, 26), base: c(9, 10, 26), tile: rgba([22, 23, 50], 158), lit_tile: rgba([22, 23, 50], 158), border: c(64, 62, 108), hover: c(38, 39, 78), text: c(238, 235, 244), dim: c(170, 168, 198), accent: c(106, 178, 255), accent2: c(190, 164, 255) };
+
 /// How frosted Clear's glass is, over the blur Windows gives it: how much dark tint
 /// (out of 255) lies over the whole window, and then over each tile on top of that.
 /// More reads more easily over a bright window behind; less is clearer. The tile's
@@ -943,6 +1295,7 @@ const NORD: Palette = Palette { bg: c(24, 28, 36), base: c(24, 28, 36), tile: rg
 /// window (see `Palette::floor_tile`; at 120 the quiet words were 3.17:1 there and
 /// the accent 2.67:1), since what is behind the window can't be known.
 const CLEAR_WINDOW_TINT: u8 = 64;
+const CLEAR_TINT: Rgb = [10, 12, 18];
 const CLEAR_TILE_TINT: u8 = 169;
 /// Clear: Windows' frosted glass under a light dark tint, so what is behind noobify
 /// shows through. Its text is brighter than the other dark themes' to stay readable
@@ -950,7 +1303,7 @@ const CLEAR_TILE_TINT: u8 = 169;
 /// Popups and text boxes are solid, in `bg`.
 const CLEAR: Palette = Palette {
     bg: c(18, 20, 26),
-    base: rgba([10, 12, 18], CLEAR_WINDOW_TINT),
+    base: rgba(CLEAR_TINT, CLEAR_WINDOW_TINT),
     tile: rgba([12, 14, 20], CLEAR_TILE_TINT),
     lit_tile: rgba([12, 14, 20], CLEAR_TILE_TINT),
     border: rgba([255, 255, 255], 44),
@@ -961,25 +1314,85 @@ const CLEAR: Palette = Palette {
     accent2: c(196, 172, 255),
 };
 
+/// The most solid a theme's tiles come over a picture or the glass: any more and there would
+/// be little of it to see (Midnight's are solid black over its own). The Readability Guard
+/// makes them more so where their words need it.
+const GLAZED_TILE: u8 = 150;
+/// The least and the most of its quiet colour washed over a pointed-at row there.
+const HOVER_WASH: (u8, u8) = (16, 44);
+
 impl Palette {
+    /// The theme over `ground` in place of its own background: its tiles see-through, and
+    /// over the glass its background only a tint. As it is over its own.
+    fn over_ground(self, ground: Ground) -> Self {
+        let mut p = self;
+        let solid = |c: Color32| Color32::from_rgb(c.r(), c.g(), c.b());
+        if ground != Ground::Glass {
+            p.base = solid(p.bg);
+        } else if p.base.a() == 255 {
+            let [r, g, b] = p.window_tint();
+            p.base = Color32::from_rgba_unmultiplied(r, g, b, CLEAR_WINDOW_TINT);
+        }
+        if ground.glazed() && self.bg != CLEAR.bg {
+            let thin = |c: Color32| {
+                let [r, g, b, a] = c.to_srgba_unmultiplied();
+                if a > GLAZED_TILE { Color32::from_rgba_unmultiplied(r, g, b, GLAZED_TILE) } else { c }
+            };
+            p.tile = thin(p.tile);
+            p.lit_tile = p.tile;
+            // (A wash over whatever the tile comes to there: one flat colour is, over some
+            // picture or other, the very one the tile has.)
+            // As strong as leaves the words in a popup's row readable.
+            let wash = |a: u8| Color32::from_rgba_unmultiplied(self.dim.r(), self.dim.g(), self.dim.b(), a);
+            let reads = |a: &u8| [p.text, p.dim, p.accent].iter().all(|c| contrast(*c, over(wash(*a), solid(p.bg))) >= TEXT_CONTRAST);
+            p.hover = wash((HOVER_WASH.0..=HOVER_WASH.1).rev().find(reads).unwrap_or(HOVER_WASH.0));
+        }
+        p
+    }
+
+    /// The colour its tint over the glass is of.
+    fn window_tint(&self) -> Rgb {
+        if self.bg == CLEAR.bg { CLEAR_TINT } else { [self.bg.r(), self.bg.g(), self.bg.b()] }
+    }
+
     /// Whether the background is pure black (Midnight), which no cover tints.
     pub fn black(&self) -> bool {
         self.bg == Color32::BLACK
     }
 
-    /// Whether this is a light theme (dark text on a pale background).
+    /// Whether this is a light theme (dark text on pale tiles): by the tile as it comes out
+    /// over the background, which is what words and marks are drawn on, whatever either is
+    /// alone.
     pub fn light(&self) -> bool {
-        self.bg.r() as u32 + self.bg.g() as u32 + self.bg.b() as u32 > 384
+        darker_on(over(self.tile, Color32::from_rgb(self.bg.r(), self.bg.g(), self.bg.b())))
     }
 
     /// Each tile's fill while the visualiser across the app is drawn behind it at
     /// `strength` over any of `grounds` (what is behind the tiles, see `viz_ground`):
     /// `lit_tile`, made more solid where it must be, as little as keeps its words
     /// readable (see `reads_over`). The same tile, its colour kept, only less see-through.
+    ///
+    /// Words that barely read on the tile alone have nothing to give up, and would have it
+    /// solid, with no visualiser left to see: past `LIT_MOST` they give up a little
+    /// (`LIT_KEEPS`) instead.
     pub fn wide_tile(&self, grounds: &[Color32], strength: f32) -> Color32 {
+        let least = self.lit_as_reads(grounds, strength, 1.0);
+        if least.a() <= LIT_MOST || self.lit_tile.a() >= LIT_MOST {
+            return if self.lit_tile.a() >= LIT_MOST { self.lit_tile } else { least };
+        }
+        let eased = self.lit_as_reads(grounds, strength, LIT_KEEPS);
+        if eased.a() > LIT_MOST {
+            return eased;
+        }
+        let [r, g, b, _] = self.lit_tile.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, LIT_MOST)
+    }
+
+    /// `lit_tile`, as much more solid as its words need to keep `keeps` of what they must.
+    fn lit_as_reads(&self, grounds: &[Color32], strength: f32, keeps: f32) -> Color32 {
         let [r, g, b, a] = self.lit_tile.to_srgba_unmultiplied();
         let fill = |alpha: u8| Color32::from_rgba_unmultiplied(r, g, b, alpha);
-        let reads = |tile: Color32| grounds.iter().all(|&ground| self.reads_over(tile, ground, strength));
+        let reads = |tile: Color32| grounds.iter().all(|&ground| self.keeps_over(tile, ground, strength, keeps));
         if reads(self.lit_tile) {
             return self.lit_tile;
         }
@@ -993,7 +1406,7 @@ impl Palette {
 
     /// The theme's tile over any of `grounds` (what is behind the tiles), with no
     /// visualiser behind it: `tile`, made more solid where it must be for the words,
-    /// the quiet words and the accent on it to keep 4.5:1, and by no more than that.
+    /// the quiet words and both accents on it to keep 4.5:1, and by no more than that.
     /// The same tile, its colour kept, only less see-through: over a dark ground
     /// (where they read already) it is `tile` exactly. A colour that could not read
     /// even on a solid tile asks nothing of it.
@@ -1007,7 +1420,7 @@ impl Palette {
         }
         let fill = |alpha: u8| Color32::from_rgba_unmultiplied(r, g, b, alpha);
         let solid = Color32::from_rgb(r, g, b);
-        let inks = [self.text, self.dim, self.accent].map(|c| (contrast(c, solid) >= TEXT_CONTRAST).then_some(c));
+        let inks = [self.text, self.dim, self.accent, self.accent2].map(|c| (contrast(c, solid) >= TEXT_CONTRAST).then_some(c));
         let reads = |tile: Color32| {
             grounds.iter().all(|ground| {
                 let under = over(tile, Color32::from_rgb(ground.r(), ground.g(), ground.b()));
@@ -1078,13 +1491,24 @@ impl Palette {
     /// as it does). Measured at its worst: a solid mark in white or black, the
     /// brightest and darkest a look can draw (a pale or a dark cover's colours, its
     /// highlights), lit up behind every word, so it holds whatever the song is.
+    #[cfg(test)]
     pub fn reads_over(&self, tile: Color32, ground: Color32, strength: f32) -> bool {
+        self.keeps_over(tile, ground, strength, 1.0)
+    }
+
+    /// `reads_over`, at `keeps` of that contrast.
+    fn keeps_over(&self, tile: Color32, ground: Color32, strength: f32, keeps: f32) -> bool {
         let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
         let alone = over(self.tile, ground);
-        let (words, quiet) = (contrast(self.text, alone).min(WIDE_WORDS), contrast(self.dim, alone).min(WIDE_QUIET));
+        let mut least = [(self.text, WIDE_WORDS), (self.dim, WIDE_QUIET)].map(|(ink, most)| (ink, contrast(ink, alone).min(most)));
+        if keeps < 1.0 {
+            // (Words that only read for what shows through the tile can't ask for it solid.)
+            let [r, g, b, _] = tile.to_srgba_unmultiplied();
+            least = least.map(|(ink, least)| (ink, least.min(contrast(ink, Color32::from_rgb(r, g, b))) * keeps));
+        }
         [Color32::WHITE, Color32::BLACK].into_iter().all(|c| {
             let under = over(tile, over(c.gamma_multiply(strength), ground));
-            contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet
+            least.iter().all(|(ink, least)| contrast(*ink, under) >= *least)
         })
     }
 }
@@ -1142,7 +1566,10 @@ impl Palette {
     /// The surface over any of `grounds` that is hardest to read on: the lightest
     /// of a dark theme's, the darkest of a light one's.
     pub fn hardest(&self, grounds: &[Color32]) -> Color32 {
-        let all = grounds.iter().flat_map(|g| self.surfaces(*g));
+        // (Pale tiles over a dark background, or the other way: no colour reads on both, and
+        // the tiles are where the words are. Popups count while they are of a kind.)
+        let count = if darker_on(self.bg) == self.light() { 4 } else { 2 };
+        let all = grounds.iter().flat_map(|g| self.surfaces(*g).into_iter().take(count));
         let by = |a: &Color32, b: &Color32| luminance(*a).total_cmp(&luminance(*b));
         if self.light() { all.min_by(by) } else { all.max_by(by) }.unwrap_or(self.bg)
     }
@@ -1382,6 +1809,10 @@ pub fn place_colour(place: &str) -> Color32 {
 /// for small text for the quiet ones.
 pub const WIDE_WORDS: f32 = 10.0;
 pub const WIDE_QUIET: f32 = 4.5;
+/// How solid (out of 255) a see-through tile is made for that, unless its words would then
+/// keep less than `LIT_KEEPS` of it: any more and there is no visualiser to see.
+const LIT_MOST: u8 = 234;
+const LIT_KEEPS: f32 = 0.8;
 
 // The visualisers' colours against what they are drawn on. Every look takes its
 // colours through a `VizInk` made for the ground under it, so a song's colours (or a
@@ -1407,8 +1838,14 @@ pub const EDGE_CONTRAST: f32 = 4.5;
 /// How light a ground is (luminance) for the look to be drawn as ink on it.
 const INK_GROUND: f32 = 0.4;
 fn linear(v: u8) -> f32 {
-    let v = v as f32 / 255.0;
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    // (Worked out once for each there is: some looks ask thousands of times a frame.)
+    static ALL: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|v| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        })
+    });
+    ALL[usize::from(v)]
 }
 
 /// Relative luminance of a colour's own red, green and blue (its alpha left out).
@@ -1559,11 +1996,37 @@ impl VizInk {
     }
 }
 
-/// The average colours of the theme's backdrop picture and of the playing song's
-/// cover backdrop, while there are those (see `note_backdrop`).
-static PICTURE: RwLock<Option<Color32>> = RwLock::new(None);
-/// The darkest and brightest parts of the theme's backdrop picture (see `extremes`).
-static EXTREMES: RwLock<Option<(Color32, Color32)>> = RwLock::new(None);
+/// What is behind the tiles now (see `note_backdrop`).
+#[derive(Clone, Copy)]
+struct Under {
+    /// The tones of the theme's backdrop picture as it is drawn, while it has one.
+    picture: Option<surface::Tones>,
+    /// The glass the tiles are drawn as.
+    pane: Glass,
+    /// The colours are the listener's own (see `Rice::custom`).
+    custom: bool,
+}
+
+impl Under {
+    const NOTHING: Self = Self { picture: None, pane: surface::NONE, custom: false };
+}
+
+#[cfg(not(test))]
+static BEHIND: RwLock<Under> = RwLock::new(Under::NOTHING);
+// (Each test its own: they run side by side.)
+#[cfg(test)]
+thread_local! {
+    static BEHIND: RwLock<Under> = const { RwLock::new(Under::NOTHING) };
+}
+
+fn behind() -> Under {
+    #[cfg(not(test))]
+    return *BEHIND.read().unwrap();
+    #[cfg(test)]
+    BEHIND.with(|b| *b.read().unwrap())
+}
+
+/// The average colour of the playing song's cover backdrop, while there is one.
 static COVER: RwLock<Option<Color32>> = RwLock::new(None);
 
 /// A picture's average colour (averaged as light is, then back to sRGB).
@@ -1595,11 +2058,21 @@ pub fn extremes(img: &ColorImage) -> Option<(Color32, Color32)> {
     Some((solid(dark), solid(bright)))
 }
 
-/// Notes the theme's backdrop picture (None for a theme without one), for `viz_ground`
-/// and for how solid the tiles over it must be (see `floor_tile_now`).
-pub fn note_backdrop(img: Option<&ColorImage>) {
-    *PICTURE.write().unwrap() = img.and_then(average);
-    *EXTREMES.write().unwrap() = img.and_then(extremes);
+/// The glass the tiles are drawn as now.
+pub fn pane() -> Glass {
+    behind().pane
+}
+
+/// Notes the theme's backdrop (None for a theme without one) and its glass, for
+/// `viz_ground` and for how solid the tiles over it must be (see `floor_tile_now`).
+pub fn note_backdrop(rice: &Rice) {
+    let now = Under { picture: rice.backdrop.as_ref().and_then(|b| b.tones(&rice.glass, rice.palette.bg)), pane: rice.glass, custom: rice.custom };
+    #[cfg(not(test))]
+    {
+        *BEHIND.write().unwrap() = now;
+    }
+    #[cfg(test)]
+    BEHIND.with(|b| *b.write().unwrap() = now);
 }
 
 /// Notes the playing song's cover backdrop (None once there is none).
@@ -1621,25 +2094,44 @@ pub fn viz_ground(cover: f32, in_tile: bool) -> Color32 {
     if in_tile { over(tile_fill(&p), ground) } else { ground }
 }
 
+/// All that a look drawn inside a tile may lie on, for what must read over it wherever it
+/// is: what `viz_ground` stands for it all with, then the tile over the darkest and the
+/// brightest parts of what is behind it.
+pub fn viz_grounds(cover: f32) -> [Color32; 4] {
+    let p = pal();
+    let (tile, art) = (tile_fill(&p), *COVER.read().unwrap());
+    let [plain, dark, bright] = floor_grounds(&p).map(|ground| {
+        let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
+        over(tile, art.filter(|_| cover > 0.0).map_or(ground, |art| over(art.gamma_multiply(cover), ground)))
+    });
+    [viz_ground(cover, true), plain, dark, bright]
+}
+
+/// What the visualiser across the app is drawn on, with the cover at `cover`: the tile over
+/// it all, as on Now Playing; but behind the pages' tiles (`pages`), where those are pale
+/// over a dark ground or dark over a pale one, that ground: in the tile's own ink it would
+/// sink into what it is painted on.
+pub fn wide_ground(cover: f32, pages: bool) -> Color32 {
+    let on = viz_ground(cover, true);
+    let bare = viz_ground(0.0, false);
+    if pages && darker_on(bare) != darker_on(on) { bare } else { on }
+}
+
 /// What is behind the tiles of `p` on the pages, as one colour: its background or its
 /// picture. (Clear's window is see-through: what is behind it can't be known, so its
 /// solid background stands for it.)
 fn behind_tiles(p: &Palette) -> Color32 {
     let ground = if p.base.a() == 255 { p.base } else { p.bg };
-    PICTURE.read().unwrap().unwrap_or(ground)
-}
-
-/// Three colours that stand for a theme in the quick switcher: background and the
-/// two accents.
-pub fn swatch(n: u8) -> (Color32, Color32, Color32) {
-    let [bg, a, b] = theme(n).swatch;
-    (bg, a, b)
+    behind().picture.map_or(ground, |t| t.all)
 }
 
 /// A song's cover as a window backdrop: shrunk, properly blurred and pulled towards
 /// the theme's background so text on top stays readable. `wide` covers are video
 /// stills, cut to the same middle square the app shows as the cover.
-pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<(ColorImage, crate::vibe::Cover)> {
+///
+/// With it, what the cover says of its colours: to the visualisers, and its accents (see
+/// `song_accents`).
+pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<(ColorImage, crate::vibe::Cover, Option<Accents>)> {
     let img = crate::decode::cover(bytes).ok()?.to_rgb8();
     let img = if wide {
         let (w, h) = img.dimensions();
@@ -1649,8 +2141,10 @@ pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<(ColorImage, crate::vibe
     };
     let thumb = image::imageops::thumbnail(&img, 144, 144);
     let cover = crate::vibe::read_cover(thumb.as_raw());
+    let accents = hues_of(&thumb).map(|[_, pop, second]| Accents { pop, second });
     let small = image::imageops::blur(&thumb, 7.0);
-    let p = pal();
+    // (The theme itself, not what is on screen halfway through a fade to it.)
+    let p = *BASE.read().unwrap();
     let keep = if p.light() { 0.4 } else { 0.5 };
     let [br, bg, bb, _] = p.bg.to_array();
     let mut pixels = small.into_raw();
@@ -1659,42 +2153,206 @@ pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<(ColorImage, crate::vibe
             *c = (*c as f32 * keep + base as f32 * (1.0 - keep)) as u8;
         }
     }
-    Some((ColorImage::from_rgb([144, 144], &pixels), cover))
+    Some((ColorImage::from_rgb([144, 144], &pixels), cover, accents))
 }
 
-/// Whether the backdrop is the desktop wallpaper (lined up with the desktop) rather
-/// than a picture of the theme's own (stretched over the window).
-static WALLPAPER: AtomicBool = AtomicBool::new(true);
+/// How light the overlay's cover (`art_vivid`) is, from its darkest to its brightest, on a dark
+/// theme and on a light one: dark enough, or light enough, for the theme's words whatever
+/// the cover is.
+pub const VIVID: [[f32; 2]; 2] = [[0.34, 0.70], [0.84, 0.95]];
+
+/// The cover of `art_backdrop` for the overlay: its own colors again, fuller, and as light as
+/// `VIVID` says, so nothing gray has to be laid over it to be read on. Laid out for what is
+/// far wider than it is high: the cover's top at the left, its foot at the right. The colors
+/// are mixed as the eye does (OKLab), wide enough that nothing of the picture is left but
+/// they, and one goes into the next with no patch between.
+pub fn art_vivid(mixed: &ColorImage) -> ColorImage {
+    const SIDE: usize = 48;
+    const FROM: usize = 24;
+    let p = *BASE.read().unwrap();
+    let keep = if p.light() { 0.4 } else { 0.5 };
+    let [w, h] = mixed.size;
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| mixed.pixels.len() < n) {
+        return ColorImage::filled([SIDE, SIDE], Color32::from_rgb(p.bg.r(), p.bg.g(), p.bg.b()));
+    }
+    let own = |c: u8, bg: u8| ((f32::from(c) - f32::from(bg) * (1.0 - keep)) / keep).clamp(0.0, 255.0) as u8;
+    let seen: Vec<[f32; 3]> = (0..FROM * FROM).map(|i| {
+        let c = mixed.pixels[((i / FROM) * h / FROM) * w + (i % FROM) * w / FROM];
+        let [l, c, h] = crate::hue::to_oklch(vivid(Color32::from_rgb(own(c.r(), p.bg.r()), own(c.g(), p.bg.g()), own(c.b(), p.bg.b())), p.light()));
+        [l, c * h.to_radians().cos(), c * h.to_radians().sin()]
+    }).collect();
+    // Each place is what lies round it, near more than far.
+    let near: Vec<f32> = (0..2 * FROM * FROM).map(|d| (-(d as f32) / (2.0 * 3.0 * 3.0)).exp()).collect();
+    let at = |x: usize, y: usize| {
+        let (u, v) = (x as f32 / (SIDE - 1) as f32, y as f32 / (SIDE - 1) as f32);
+        // (A little aslant: what is over is not only what is before.)
+        let (cx, cy) = (egui::lerp(0.75..=0.25, v) * FROM as f32, (0.04 + 0.80 * u + 0.12 * v) * FROM as f32);
+        let (mut sum, mut all) = ([0.0f32; 3], 0.0);
+        for (i, c) in seen.iter().enumerate() {
+            let (dx, dy) = ((i % FROM) as f32 + 0.5 - cx, (i / FROM) as f32 + 0.5 - cy);
+            let k = near[((dx * dx + dy * dy) as usize).min(near.len() - 1)];
+            (0..3).for_each(|n| sum[n] += k * c[n]);
+            all += k;
+        }
+        let [l, a, b] = sum.map(|v| v / all);
+        crate::hue::from_oklch([l, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)])
+    };
+    ColorImage::new([SIDE, SIDE], (0..SIDE * SIDE).map(|i| at(i % SIDE, i / SIDE)).collect())
+}
+
+/// `c` as the overlay's cover has it. (A yellow this dark is olive and an orange brown, so on a
+/// dark theme both go toward red, and the green next to them stays green.)
+pub fn vivid(c: Color32, light: bool) -> Color32 {
+    let ([l, c, h], [from, to]) = (crate::hue::to_oklch(c), VIVID[usize::from(light)]);
+    let l = from + (to - from) * l.clamp(0.0, 1.0);
+    if light {
+        return crate::hue::from_oklch([l, c, h]);
+    }
+    let warm = match h {
+        20.0..100.0 => 20.0 + (h - 20.0) * 0.35,
+        100.0..145.0 => 48.0 + (h - 100.0) * (97.0 / 45.0),
+        _ => h,
+    };
+    crate::hue::from_oklch([l, (c * 1.65).min(0.23), warm])
+}
+
+/// Whether noobify draws a picture behind the tiles (the desktop's wallpaper, or the
+/// listener's own) rather than the theme's background, and whether it is the desktop's.
+static PICTURED: AtomicBool = AtomicBool::new(true);
+static DESKTOP: AtomicBool = AtomicBool::new(true);
+
+pub fn pictured() -> bool {
+    PICTURED.load(Ordering::Relaxed)
+}
 
 pub fn wallpapered() -> bool {
-    WALLPAPER.load(Ordering::Relaxed)
+    DESKTOP.load(Ordering::Relaxed)
 }
 
 /// A quiet backdrop for the plain dark themes: the background colour with two soft
 /// pools of the theme's accents, so the tiles have something to sit on.
-fn glow(p: Palette) -> ColorImage {
+fn glow(p: Palette) -> Glow {
     glow_at(p, 1.0)
+}
+
+/// The last few glows made, newest last. A colour dragged asks for its theme again at every
+/// step; the glow is painted again only when it is of other colours.
+#[cfg(not(test))]
+static GLOWN: std::sync::Mutex<Vec<Glow>> = std::sync::Mutex::new(Vec::new());
+// (Each test its own, as `BEHIND`, and how many it has painted.)
+#[cfg(test)]
+thread_local! {
+    static GLOWN: std::sync::Mutex<Vec<Glow>> = const { std::sync::Mutex::new(Vec::new()) };
+    static GLOWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn glown<T>(f: impl FnOnce(&mut Vec<Glow>) -> T) -> T {
+    #[cfg(not(test))]
+    return f(&mut GLOWN.locked());
+    #[cfg(test)]
+    GLOWN.with(|g| f(&mut g.locked()))
 }
 
 /// `glow`, its pools `k` times as strong as the themes' own (never so strong that
 /// a pool is the accent itself).
-fn glow_at(p: Palette, k: f32) -> ColorImage {
+pub(crate) fn glow_at(p: Palette, k: f32) -> Glow {
+    let key = (p.bg, p.accent, p.accent2, k.to_bits());
+    if let Some(had) = glown(|kept| kept.iter().find(|g| g.key == key).cloned()) {
+        return had;
+    }
+    let img = paint_glow(p, k);
+    let made = Glow { key, tones: Tones::of(&img), img: std::sync::Arc::new(img) };
+    glown(|kept| {
+        // (Room for the theme's own, and the listener's on its way to settling.)
+        if kept.len() >= 4 {
+            kept.remove(0);
+        }
+        kept.push(made.clone());
+    });
+    made
+}
+
+fn paint_glow(p: Palette, k: f32) -> ColorImage {
+    #[cfg(test)]
+    GLOWS.with(|n| n.set(n.get() + 1));
     const W: usize = 320;
     const H: usize = 200;
-    let rgb = |c: Color32| [c.r() as f32, c.g() as f32, c.b() as f32];
-    let (bg, a, b) = (rgb(p.bg), rgb(p.accent), rgb(p.accent2));
+    let of = [p.bg, p.accent, p.accent2];
     let mut pixels = Vec::with_capacity(W * H * 3);
     for y in 0..H {
         for x in 0..W {
-            let (fx, fy) = (x as f32 / W as f32, y as f32 / H as f32);
-            let pool = |cx: f32, cy: f32, r: f32| (1.0 - ((fx - cx).powi(2) + ((fy - cy) * 0.7).powi(2)).sqrt() / r).clamp(0.0, 1.0).powi(2);
-            let (ka, kb) = ((pool(0.12, 0.05, 0.75) * 0.17 * k).min(0.6), (pool(0.95, 1.0, 0.8) * 0.13 * k).min(0.6));
-            for i in 0..3 {
-                pixels.push((bg[i] + (a[i] - bg[i]) * ka + (b[i] - bg[i]) * kb).clamp(0.0, 255.0) as u8);
-            }
+            pixels.extend(glow_in(of, k, x as f32 / W as f32, y as f32 / H as f32));
         }
     }
     ColorImage::from_rgb([W, H], &pixels)
+}
+
+/// The glow of a background and two accents at a point of the window, each way from 0 to 1.
+fn glow_in([bg, a, b]: [Color32; 3], k: f32, fx: f32, fy: f32) -> Rgb {
+    let rgb = |c: Color32| [c.r() as f32, c.g() as f32, c.b() as f32];
+    let (bg, a, b) = (rgb(bg), rgb(a), rgb(b));
+    let pool = |cx: f32, cy: f32, r: f32| (1.0 - ((fx - cx).powi(2) + ((fy - cy) * 0.7).powi(2)).sqrt() / r).clamp(0.0, 1.0).powi(2);
+    let (ka, kb) = ((pool(0.12, 0.05, 0.75) * 0.17 * k).min(0.6), (pool(0.95, 1.0, 0.8) * 0.13 * k).min(0.6));
+    [0, 1, 2].map(|i| (bg[i] + (a[i] - bg[i]) * ka + (b[i] - bg[i]) * kb).clamp(0.0, 255.0) as u8)
+}
+
+/// The glow that `was` was painted for, in the accents on screen while they move (see
+/// `hue`): the same pools, over `area` as a net of points a graphics card fills in.
+pub fn moving_glow(was: &GlowKey, area: eframe::egui::Rect) -> eframe::egui::Mesh {
+    const ACROSS: u32 = 32;
+    const DOWN: u32 = 20;
+    let p = pal();
+    let mut mesh = eframe::egui::Mesh::default();
+    for y in 0..=DOWN {
+        for x in 0..=ACROSS {
+            let (fx, fy) = (x as f32 / ACROSS as f32, y as f32 / DOWN as f32);
+            let [r, g, b] = glow_in([was.0, p.accent, p.accent2], f32::from_bits(was.3), fx, fy);
+            mesh.colored_vertex(area.lerp_inside(eframe::egui::vec2(fx, fy)), Color32::from_rgb(r, g, b));
+        }
+    }
+    for y in 0..DOWN {
+        for x in 0..ACROSS {
+            let at = y * (ACROSS + 1) + x;
+            mesh.add_triangle(at, at + 1, at + ACROSS + 1);
+            mesh.add_triangle(at + 1, at + ACROSS + 2, at + ACROSS + 1);
+        }
+    }
+    mesh
+}
+
+/// `c` turned as the accents on screen are, on a light theme or a dark one.
+pub fn turned_now(c: Color32, light: bool) -> Color32 {
+    let turn = *TURN.locked();
+    if turn == crate::hue::Turn::NONE { c } else { turn.of(c, light) }
+}
+
+/// Whether the accents on screen are turned from where they rest now.
+pub fn turning() -> bool {
+    let (p, steady) = (*PALETTE.read().unwrap(), *STEADY.read().unwrap());
+    (p.accent, p.accent2) != (steady.accent, steady.accent2)
+}
+
+/// Theme `n` over `behind` with `colors` laid over it, for a picture of it elsewhere than
+/// on screen: nothing of the window's own is touched.
+pub fn shown_in(n: u8, behind: Behind, colors: &ThemeOverrides) -> Palette {
+    let n = colors.kept.unwrap_or(n);
+    colors.laid_on(theme(n).palette.unwrap_or(DARK).over_ground(behind.ground(n)))
+}
+
+/// `shown_in`, its accents in the colours of the picture `img` behind it.
+pub(crate) fn shown_over(n: u8, behind: Behind, colors: &ThemeOverrides, img: &image::RgbImage) -> Palette {
+    let own = theme(colors.kept.unwrap_or(n)).palette.unwrap_or(DARK).over_ground(behind.ground(n));
+    let grounds = surface::Copies::of(img).map_or_else(|| vec![own.bg], |c| {
+        let t = surface::tones(&c.tones, &Glass::of(own_glass(behind.ground(n)), &colors.surface), own.bg);
+        vec![t.all, t.dark, t.bright]
+    });
+    let p = colors.laid_on(own);
+    hues_of(img).map_or(p, |hues| colors.in_hues(p, hues, &grounds))
+}
+
+/// `a` with `k` of `b` in it.
+pub fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+    a.lerp_to_gamma(b, k)
 }
 
 /// Reads the theme's picture, if it has one, and derives the palette and backdrop.
@@ -1703,57 +2361,245 @@ pub fn compute() -> Rice {
     compute_with(&crate::config::load().theme_colors)
 }
 
+/// The theme and what is behind it as saved, or as a developer's command line has them for
+/// one run: `--theme N` (of any list, see `now`) and `--backdrop theme|desktop|glass|media`.
+fn picked() -> (u8, Behind, bool, Option<u8>) {
+    let cfg = crate::config::load();
+    let said = |what: &str| crate::args::all().skip_while(|a| a != what).nth(1);
+    let (mut theme, mut behind, mut follow, mut kept) = (cfg.theme, cfg.backdrop, cfg.picture_colors, cfg.theme_colors.kept);
+    if let Some(now) = said("--theme").and_then(|n| n.parse().ok()).map(now) {
+        (theme, behind, follow, kept) = (now.theme, now.backdrop.unwrap_or(behind), now.picture_colors, now.kept);
+    }
+    if let Some(b) = said("--backdrop").and_then(|b| Behind::ALL.into_iter().find(|k| k.key() == b)) {
+        behind = b;
+    }
+    (theme, behind, follow, kept)
+}
+
 /// `compute` with `colors` for the listener's own (see `ThemeOverrides::dressed`):
 /// the saved ones, or what Settings shows while a colour is being picked.
 pub fn compute_with(colors: &ThemeOverrides) -> Rice {
-    // `--theme N` picks a theme for one run without changing the saved choice.
-    let theme = crate::args::all().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
-    compute_as(theme, colors)
+    let (theme, behind, follow, kept) = picked();
+    compute_as(theme, behind, follow, &ThemeOverrides { kept: colors.kept.or(kept), ..*colors })
 }
 
-/// Theme `theme` with `colors` laid over it.
-fn compute_as(theme: u8, colors: &ThemeOverrides) -> Rice {
-    let rice = plain(theme);
-    *OWN.write().unwrap() = rice.palette;
-    // (Clear without its glass is Desktop, as `plain` has it.)
-    let ground = if unavailable(theme).is_some() { Ground::Wallpaper } else { self::theme(theme).ground };
-    colors.dressed(rice, ground)
-}
-
-/// Theme `theme` as it comes: its colours and its backdrop.
-fn plain(theme: u8) -> Rice {
-    let fallback = Rice { palette: Palette::neutral(), backdrop: None };
-    // Only Desktop has a moving wallpaper, and only for a video one.
-    crate::wallpaper::set_source(None);
-    // Without the glass (before Windows 11), Clear is Desktop: the
-    // nearest look to seeing the desktop through the window.
-    let t = if unavailable(theme).is_some() { &THEMES[0] } else { self::theme(theme) };
-    // Every theme but Desktop is laid over the window rather than lined up with the desktop.
-    WALLPAPER.store(t.ground == Ground::Wallpaper, Ordering::Relaxed);
-    ANY_GROUND.store(matches!(t.ground, Ground::Wallpaper | Ground::Glass), Ordering::Relaxed);
-    let palette = t.palette.unwrap_or_else(Palette::neutral);
-    match t.ground {
-        // (The glass is Windows' own, put up by `apply` once these colours are on.)
-        Ground::Colour | Ground::Glass => return Rice { palette, backdrop: None },
-        // Light, Ember and the moods glow softly from two corners, like paper in the sun and a fire.
-        Ground::Gradient => return Rice { palette, backdrop: Some(glow(palette)) },
-        Ground::Wallpaper => {}
+/// Theme `theme` over `behind` with `colors` laid over it; `follow`: its accents in the
+/// colours of the picture there (see `Palette::in_hues`).
+fn compute_as(theme: u8, behind: Behind, follow: bool, colors: &ThemeOverrides) -> Rice {
+    let (rice, ground, hues) = plain(colors.kept.unwrap_or(theme), behind, follow);
+    let own = ThemeOverrides { surface: colors.surface, ..Default::default() };
+    *OWN.write().unwrap() = match hues {
+        Some(hues) => own.followed(own.dressed(Rice { backdrop: rice.backdrop.clone(), ..rice }, ground), hues).palette,
+        None => rice.palette,
+    };
+    let rice = colors.dressed(rice, ground);
+    match hues {
+        Some(hues) => colors.followed(rice, hues),
+        None => rice,
     }
-    let engine = crate::wallpaper::engine().filter(|_| crate::args::var_os("NOOBIFY_WALLPAPER").is_none());
-    let Some(path) = engine.as_ref().map(|e| e.still.clone()).or_else(wallpaper_path) else { return fallback };
-    let Some(img) = crate::decode::wallpaper(path.as_ref()) else { return fallback };
-    let img = img.to_rgb8();
+}
+
+/// Theme `theme` as it comes, over `behind`: its colours and its backdrop, what that came to
+/// (its own background again, for a picture that isn't there), and with `follow` the colours
+/// of the picture there. Behind Clear Glass that is the desktop's wallpaper, though it is
+/// Windows that shows it.
+fn plain(theme: u8, behind: Behind, follow: bool) -> (Rice, Ground, Option<Hues>) {
+    let rice = |palette, backdrop| Rice { palette, backdrop, glass: surface::NONE, custom: false };
+    let mut ground = behind.ground(theme);
+    let own = self::theme(theme).palette.unwrap_or(DARK);
+    let found = ground.pictured().then(|| if ground == Ground::Media { own_picture() } else { desktop_picture() }).flatten();
+    if !matches!(found, Some((.., Some(_)))) {
+        crate::wallpaper::set_source(None);
+    }
+    if ground == Ground::Media && found.is_none() {
+        ground = Behind::Theme.ground(theme);
+    }
+    PICTURED.store(ground.pictured(), Ordering::Relaxed);
+    DESKTOP.store(ground == Ground::Wallpaper, Ordering::Relaxed);
+    ANY_GROUND.store(ground.glazed(), Ordering::Relaxed);
+    let palette = own.over_ground(ground);
+    let hues = follow.then(|| if ground == Ground::Glass { desktop_hues() } else { found.as_ref().and_then(|f| f.0) }).flatten();
+    let made = match ground {
+        // (The glass is Windows' own, put up by `apply` once these colours are on.)
+        Ground::Colour | Ground::Glass => rice(palette, None),
+        // Light, Ember and the moods glow softly from two corners, like paper in the sun and a fire.
+        Ground::Gradient => rice(palette, Some(Backdrop::Glow(glow(palette)))),
+        Ground::Wallpaper | Ground::Media => {
+            let picture = found.map(|(_, picture, moving)| {
+                if moving.is_some() {
+                    crate::wallpaper::set_source(moving);
+                }
+                Backdrop::Picture(picture)
+            });
+            rice(palette, picture)
+        }
+    };
+    (made, ground, hues)
+}
+
+/// The three colours of a picture (see `hues_of`), each a (hue, saturation).
+type Hues = [(f32, f32); 3];
+
+/// The least chroma a tile tinted by a picture has: enough to be seen, on a tile that has a
+/// colour at all.
+const TINT_LEAST: f32 = 0.012;
+
+impl ThemeOverrides {
+    /// `rice`, which these are laid over already, in the colours of the picture behind it:
+    /// the accents, and the faintest tint of its tiles. What the listener picked stays as it
+    /// is drawn without them, and nothing else of it is another: its glass, how solid
+    /// anything is and what is behind it.
+    fn followed(&self, rice: Rice, hues: Hues) -> Rice {
+        let palette = self.in_hues(rice.palette, hues, &grounds_under(&rice.palette, rice.backdrop.as_ref(), &rice.glass));
+        Rice { palette, ..rice }
+    }
+
+    /// `p`, with these laid over it, in the hues of a picture (see `followed`).
+    fn in_hues(&self, p: Palette, hues: Hues, grounds: &[Color32]) -> Palette {
+        let o = self.counted();
+        let mut out = p.in_hues(hues, grounds);
+        if o.get(Slot::Accent).is_some() {
+            out.accent = p.accent;
+        }
+        if o.get(Slot::Secondary).is_some() {
+            out.accent2 = p.accent2;
+        }
+        if o.get(Slot::Tiles).is_some() || o.get(Slot::Background).is_some() { out } else { out.tinted(hues[0], grounds) }
+    }
+}
+
+/// The OKLCH hue of a (hue, saturation) of a picture.
+fn hue_of((h, s): (f32, f32)) -> f32 {
+    crate::hue::to_oklch(rgb(hsl(h, s.max(0.5), 0.55)))[2]
+}
+
+impl Palette {
+    /// The theme with its accents turned to a picture's: the hue of each, as light and as
+    /// strong as the theme's own, and from there only as far as it takes to read at 4.5:1 on
+    /// every surface over `grounds`.
+    fn in_hues(self, [_, pop, second]: Hues, grounds: &[Color32]) -> Self {
+        // (The tile as it is drawn there now: another accent is no reason for another.)
+        let tile = self.floor_tile(grounds);
+        let on = Palette { tile, ..self };
+        let plain = &grounds[..grounds.len().min(1)];
+        let under: Vec<Color32> = grounds.iter().map(|g| over(tile, g.to_opaque())).chain([on.hardest(plain)]).collect();
+        let reads = |c: Color32| under.iter().all(|u| contrast(c, *u) >= PICKED_CONTRAST);
+        let accent = |own: Color32, to: (f32, f32)| {
+            let [l, c, _] = crate::hue::to_oklch(own);
+            let at = |l: f32| crate::hue::from_oklch([l, c, hue_of(to)]);
+            let steps = |end: f32| (0..=200).map(move |n| l + (end - l) * n as f32 / 200.0);
+            // (Tiles picked dark over a light theme's page: nothing reads on both, and it is
+            // as light as the theme has it.)
+            let (first, then) = if self.light() { (0.0, 1.0) } else { (1.0, 0.0) };
+            steps(first).chain(steps(then)).map(at).find(|c| reads(*c)).unwrap_or_else(|| at(l))
+        };
+        Self { accent: accent(self.accent, pop), accent2: accent(self.accent2, second), ..self }
+    }
+
+    /// With the faintest of a picture's main colour in its tiles, no lighter or darker and no
+    /// more or less solid than they were; black ones as they are.
+    fn tinted(self, base: (f32, f32), grounds: &[Color32]) -> Self {
+        let tint = |own: Color32| {
+            let [r, g, b, a] = own.to_srgba_unmultiplied();
+            let [l, c, _] = crate::hue::to_oklch(Color32::from_rgb(r, g, b));
+            if a == 0 || l < 0.02 || l > 0.995 {
+                return own;
+            }
+            let c = crate::hue::from_oklch([l, c.max(TINT_LEAST), hue_of(base)]);
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+        };
+        let p = Self { tile: tint(self.tile), lit_tile: tint(self.lit_tile), ..self };
+        // (A tint that would have them drawn more solid for their words is not worth it.)
+        if p.floor_tile(grounds).a() > self.floor_tile(grounds).a() { self } else { p }
+    }
+}
+
+/// A picture for the backdrop: the colours it gives, itself, and what moves in its place.
+type Found = (Option<Hues>, Picture, Option<crate::wallpaper::Source>);
+
+/// Wallpaper Engine's, where the desktop's picture `path` is its own. (One given for a test
+/// is not.)
+fn engine_of(path: &std::path::Path) -> Option<crate::wallpaper::Engine> {
+    crate::wallpaper::engine().filter(|e| path == e.still)
+}
+
+/// What moves on the desktop: a video wallpaper's video.
+fn moving_of(engine: crate::wallpaper::Engine) -> Option<crate::wallpaper::Source> {
+    Some(crate::wallpaper::Source { video: engine.video?, since: engine.since, own: None })
+}
+
+/// The desktop's wallpaper.
+fn desktop_picture() -> Option<Found> {
+    let path = wallpaper_path()?;
+    let (hues, picture) = read_picture(&path, 0.0, false, || crate::decode::wallpaper(&path).map(|i| i.into_rgb8()))?;
     // A video wallpaper: its colours from across the whole loop, so they hold still
     // while it plays, and the video for the moving backdrop.
-    if let Some(engine) = engine
-        && let Some(video) = engine.video
+    let moving = engine_of(&path).and_then(moving_of);
+    let hues = moving.as_ref().and_then(crate::wallpaper::sampled).map_or(hues, |frames| hues_of(&frames));
+    Some((hues, picture, moving))
+}
+
+/// The colours of the desktop's wallpaper alone, for a window it is seen through and not
+/// drawn in. Kept for the last one: a picker being dragged asks at every step.
+fn desktop_hues() -> Option<Hues> {
+    type Kept = (PathBuf, Option<SystemTime>, Option<Hues>);
+    static LAST: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+    let path = wallpaper_path()?;
+    let when = modified(&path);
+    if let Some((p, w, hues)) = &*LAST.locked()
+        && (p, *w) == (&path, when)
     {
-        let palette = crate::wallpaper::sampled(&video).map_or_else(|| palette_of(&img), |frames| palette_of(&frames));
-        crate::wallpaper::set_source(Some((video, engine.since)));
-        return Rice { palette, backdrop: Some(backdrop_of(&img, palette)) };
+        return *hues;
     }
-    let palette = palette_of(&img);
-    Rice { palette, backdrop: Some(backdrop_of(&img, palette)) }
+    let frames = engine_of(&path).and_then(moving_of).as_ref().and_then(crate::wallpaper::sampled);
+    let hues = frames.or_else(|| crate::decode::wallpaper(&path).map(|i| i.into_rgb8())).as_ref().and_then(hues_of);
+    *LAST.locked() = Some((path, when, hues));
+    hues
+}
+
+/// The listener's own picture or loop.
+fn own_picture() -> Option<Found> {
+    let own = crate::own_wallpaper::live();
+    let path = own.path()?;
+    let Some(own_loop) = own.plays() else {
+        let (hues, picture) = read_picture(&path, 0.0, true, || crate::decode::wallpaper(&path).map(|i| i.into_rgb8()))?;
+        return Some((hues, picture, None));
+    };
+    let source = crate::wallpaper::Source { video: path.clone(), since: SystemTime::UNIX_EPOCH, own: Some(own_loop) };
+    let (hues, mut picture) = read_picture(&path, own_loop.start, true, || crate::wallpaper::still(&source))?;
+    // (Its colours and what words must read over, from the whole loop and not its first picture.)
+    let Some(frames) = crate::wallpaper::sampled(&source) else { return Some((hues, picture, Some(source))) };
+    if let Some(copies) = surface::Copies::of(&frames) {
+        picture.tones = copies.tones;
+    }
+    Some((hues_of(&frames), picture, Some(source)))
+}
+
+/// The picture the window holds now (its `Picture::id`), 0 for none: what need not be
+/// read again to be drawn with other glass.
+pub static ON_SCREEN: AtomicU64 = AtomicU64::new(0);
+
+/// The picture at `path` (for a loop, `from` there) with its colours, read unless it is the one on screen. How the
+/// last one measured is kept, and never its copies: they are tens of megabytes, and the
+/// graphics card has them.
+fn read_picture(path: &std::path::Path, from: f32, own: bool, read: impl FnOnce() -> Option<image::RgbImage>) -> Option<(Option<Hues>, Picture)> {
+    type Kept = ((PathBuf, u32, bool), Option<SystemTime>, Option<Hues>, Picture);
+    static LAST: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let when = modified(path);
+    let mut last = LAST.locked();
+    if let Some((p, w, hues, picture)) = &*last
+        && (p.0.as_path(), p.1, p.2, *w) == (path, from.to_bits(), own, when)
+        && picture.id == ON_SCREEN.load(Ordering::Relaxed)
+    {
+        return Some((*hues, picture.clone()));
+    }
+    let img = read()?;
+    let copies = surface::Copies::of(&img)?;
+    let hues = hues_of(&img);
+    let picture = Picture { id: COUNT.fetch_add(1, Ordering::Relaxed) + 1, own, levels: Vec::new(), tones: copies.tones };
+    *last = Some(((path.to_owned(), from.to_bits(), own), when, hues, picture.clone()));
+    Some((hues, Picture { levels: copies.levels, ..picture }))
 }
 
 // ---- A card's picture in a theme of its own ----
@@ -1810,7 +2656,14 @@ impl Drop for LentOn {
 }
 
 /// The colours a picture gives.
-fn palette_of(img: &image::RgbImage) -> Palette {
+pub(crate) fn palette_of(img: &image::RgbImage) -> Palette {
+    // (A greyscale one: nothing to pick up.)
+    hues_of(img).map_or_else(Palette::neutral, |[base, pop, second]| Palette::build(base, pop, second))
+}
+
+/// The three colours of a picture, each a (hue, saturation): what covers the most of it,
+/// what pops, and a quieter one to go with that. None for a picture without colour.
+fn hues_of(img: &image::RgbImage) -> Option<Hues> {
     // Two hue votes over a thumbnail: `area` finds the colour that covers the most of
     // the picture (it tints the surfaces), `vivid` finds the one that pops (the accent).
     let small = image::imageops::thumbnail(img, 128, 72);
@@ -1846,31 +2699,16 @@ fn palette_of(img: &image::RgbImage) -> Palette {
         d.min(BINS - d) * 360 / BINS
     };
     let colour = |bin: usize| ((bin as f32 + 0.5) * 360.0 / BINS as f32, mean_sat(sat_sum[bin], area[bin]));
-    let palette = match (best(&area_s, &|_| true), best(&vivid_s, &|_| true)) {
+    match (best(&area_s, &|_| true), best(&vivid_s, &|_| true)) {
         (Some(base), Some(pop)) if vivid_s[pop] > 0.5 => {
             // Quieter accent: the surface colour itself if the accent contrasts with it,
             // otherwise the next most vivid hue that does.
             let second = if apart(base, pop) >= 50 { Some(base) } else { best(&vivid_s, &|i| apart(i, pop) >= 50 && vivid_s[i] > vivid_s[pop] * 0.1) };
             let pop_c = colour(pop);
-            Palette::build(colour(base), pop_c, second.map_or((pop_c.0 + 35.0, pop_c.1), colour))
+            Some([colour(base), pop_c, second.map_or((pop_c.0 + 35.0, pop_c.1), colour)])
         }
-        _ => Palette::neutral(), // greyscale wallpaper: nothing to pick up
-    };
-    palette
-}
-
-/// A picture as a backdrop: small, blurred and dimmed so text on top stays readable.
-fn backdrop_of(img: &image::RgbImage, palette: Palette) -> ColorImage {
-    let (w, h) = (480, (480 * img.height() / img.width().max(1)).max(1));
-    let blurred = image::imageops::blur(&image::imageops::thumbnail(img, w, h), 5.0);
-    let [br, bg, bb, _] = palette.bg.to_array();
-    let mut pixels = blurred.into_raw();
-    for px in pixels.chunks_exact_mut(3) {
-        for (c, base) in px.iter_mut().zip([br, bg, bb]) {
-            *c = (*c as f32 * 0.74 + base as f32 * 0.26) as u8;
-        }
+        _ => None,
     }
-    ColorImage::from_rgb([w as usize, h as usize], &pixels)
 }
 
 /// Typical saturation of a hue bin. `area` sums sqrt(sat), so this is an estimate that
@@ -1879,8 +2717,7 @@ fn mean_sat(sat_sum: f32, area: f32) -> f32 {
     if area <= 0.0 { 0.5 } else { (sat_sum / area).clamp(0.0, 1.0) }
 }
 
-/// Makes `palette` current and restyles egui's widgets to match.
-/// The theme as chosen, before any fade or drift is mixed in.
+/// The theme as chosen, before the song's accents or any fade are mixed in.
 static BASE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
 /// Whether motion is reduced (Reduce motion in Settings; until that is set, Windows'
 /// own "Animation effects"): no fades, slides or eased scrolling anywhere.
@@ -1888,6 +2725,10 @@ static STILL: AtomicBool = AtomicBool::new(false);
 
 /// Whether motion is reduced now.
 pub fn still() -> bool {
+    #[cfg(test)]
+    if let Some(still) = tests::STILL_HERE.get() {
+        return still;
+    }
     STILL.load(Ordering::Relaxed)
 }
 
@@ -1900,7 +2741,7 @@ pub fn set_still(ctx: &egui::Context, on: bool) {
 
 /// How long a fade or slide of `secs` takes: none with motion reduced.
 pub fn secs(secs: f32) -> f32 {
-    if still() { 0.0 } else { secs }
+    if still() { 0.0 } else { secs * crate::record::slow() }
 }
 
 /// Whether the system asks for no animations: Windows' "Animation effects"
@@ -1917,37 +2758,169 @@ pub fn system_still() -> bool {
     false
 }
 
-/// A change of theme in progress: the colours it started from, and when.
-static FADE: std::sync::Mutex<Option<(Palette, std::time::Instant)>> = std::sync::Mutex::new(None);
-/// Switches to `palette`, fading from the colours on screen now.
-pub fn apply(ctx: &egui::Context, palette: Palette) {
-    *FADE.locked() = Some((pal(), std::time::Instant::now()));
-    *BASE.write().unwrap() = palette;
+// ---- The accent of the song playing (Settings, "Tint accent from current song").
+
+/// A cover's accents, each a (hue, saturation): how light they are is the theme's to say.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Accents {
+    pop: (f32, f32),
+    second: (f32, f32),
+}
+
+/// The setting.
+static TINTED: AtomicBool = AtomicBool::new(false);
+/// The accents of the song playing now: None for no song, or a cover without colour.
+static SONG: RwLock<Option<Accents>> = RwLock::new(None);
+
+/// Turns the setting on or off, the accents easing over.
+pub fn tint_from_song(ctx: &egui::Context, on: bool) {
+    if TINTED.swap(on, Ordering::Relaxed) != on {
+        ease_accents(ctx);
+    }
+}
+
+/// Whether a song's accents are kept to tint with.
+#[cfg(test)]
+pub fn has_song_accents() -> bool {
+    SONG.read().unwrap().is_some()
+}
+
+/// The song playing changed, or there is none.
+pub fn song_accents(ctx: &egui::Context, accents: Option<Accents>) {
+    let was = std::mem::replace(&mut *SONG.write().unwrap(), accents);
+    if was != accents && TINTED.load(Ordering::Relaxed) {
+        ease_accents(ctx);
+    }
+}
+
+impl Palette {
+    /// With a song's accents for its own: their hues, at a lightness that suits the theme,
+    /// and with `guarded` moved from there until they read as words over `grounds` (see
+    /// `settled`).
+    fn sung(self, song: Accents, grounds: &[Color32], guarded: bool) -> Self {
+        let (deep, soft) = if self.light() { (0.36, 0.34) } else { (0.66, 0.74) };
+        let p = Self { accent: rgb(hsl(song.pop.0, song.pop.1.clamp(0.55, 0.92), deep)), accent2: rgb(hsl(song.second.0, song.second.1.clamp(0.4, 0.75), soft)), ..self };
+        if guarded { p.settled(grounds) } else { p }
+    }
+}
+
+impl Palette {
+    /// The accents alone made to read as words on the tiles over `grounds` exactly as they
+    /// are, and on the background. (Nothing goes by the text: that picked anew moves no
+    /// accent.)
+    fn accents_apart(self, grounds: &[Color32]) -> Self {
+        let on = Palette { hover: Color32::TRANSPARENT, ..self };
+        let plain = &grounds[..grounds.len().min(1)];
+        let reads = |c| on.reads(c, plain, PICKED_CONTRAST);
+        Palette { accent: reads(self.accent), accent2: reads(self.accent2), ..self }
+    }
+}
+
+/// What the tiles of `p` lie over now, as `grounds_under` has it.
+fn grounds_beneath(p: &Palette) -> Vec<Color32> {
+    if p.base.a() < 255 {
+        return grounds_under(p, None, &pane());
+    }
+    behind().picture.map_or_else(|| vec![p.bg], |t| vec![t.all, t.dark, t.bright])
+}
+
+/// The theme `base` as it is shown: with the song's accents, while they are asked for.
+fn with_song(base: Palette) -> Palette {
+    match *SONG.read().unwrap() {
+        Some(song) if TINTED.load(Ordering::Relaxed) => {
+            let behind = behind();
+            let sung = base.sung(song, &grounds_beneath(&base), behind.pane.guarded);
+            // (Over the listener's own colours the guard is off, but a song's accents are
+            // nobody's pick.)
+            if behind.custom && !behind.pane.guarded { sung.accents_apart(&grounds_beneath(&base)) } else { sung }
+        }
+        _ => base,
+    }
+}
+
+/// A change of colours in progress.
+#[derive(Clone, Copy)]
+struct Fade {
+    from: Palette,
+    to: Palette,
+    began: std::time::Instant,
+    secs: f32,
+    /// The accents are kept readable on the way too: halfway between two that read, a
+    /// colour can be darker than both. (Said as it begins: easing back to the theme's
+    /// own, the setting is off already.)
+    guarded: bool,
+}
+
+impl Fade {
+    /// The colours `k` of the way through, eased in and out.
+    fn at(&self, k: f32) -> Palette {
+        let p = self.from.lerp(&self.to, k * k * (3.0 - 2.0 * k));
+        if self.guarded { p.settled(&grounds_beneath(&p)) } else { p }
+    }
+}
+
+static FADE: std::sync::Mutex<Option<Fade>> = std::sync::Mutex::new(None);
+
+/// Switches to `palette`, fading from the colours on screen now. (Its backdrop noted
+/// first, see `note_backdrop`: the song's accents are made to read on it.)
+///
+/// Whether a song's cover mixed into the last one (see `art_backdrop`) is out of date.
+pub fn apply(ctx: &egui::Context, palette: Palette) -> bool {
+    let was = std::mem::replace(&mut *BASE.write().unwrap(), palette);
+    fade_to(ctx, with_song(palette), 0.4, TINTED.load(Ordering::Relaxed) && pane().guarded);
+    (was.bg, was.light()) != (palette.bg, palette.light())
+}
+
+/// The accents over to the song's, or back to the theme's: slowly, as a song comes in.
+fn ease_accents(ctx: &egui::Context) {
+    let base = *BASE.read().unwrap();
+    fade_to(ctx, with_song(base), 1.2, pane().guarded);
+}
+
+fn fade_to(ctx: &egui::Context, to: Palette, secs: f32, guarded: bool) {
+    *FADE.locked() = Some(Fade { from: *STEADY.read().unwrap(), to, began: std::time::Instant::now(), secs, guarded });
     // A theme to be seen through needs the glass up before it fades in (and keeps it
     // until it has faded out, see `tick`).
-    if palette.base.a() < 255 {
+    if to.base.a() < 255 {
         glass::show(true);
     }
     ctx.request_repaint();
 }
 
-/// Call every frame. Carries a theme change through its fade. (The accents are the
-/// theme's own and stay so: the song's colours are the visualiser's, see `vibe`.)
+/// How the accents are turned at this frame.
+static TURN: std::sync::Mutex<crate::hue::Turn> = std::sync::Mutex::new(crate::hue::Turn::NONE);
+
+/// Call every frame. Carries a change of theme or of the song's accents through its fade,
+/// and the accents' own motion over that (see `hue`).
 pub fn tick(ctx: &egui::Context) {
-    const FADE_SECS: f32 = 0.4;
-    let mut fade = FADE.locked();
-    let Some((from, began)) = *fade else { return };
-    let base = *BASE.read().unwrap();
-    let k = if still() { 1.0 } else { began.elapsed().as_secs_f32() / FADE_SECS };
-    let p = if k >= 1.0 {
-        *fade = None;
-        glass::show(base.base.a() < 255);
-        base
-    } else {
-        ctx.request_repaint();
-        from.lerp(&base, k * k * (3.0 - 2.0 * k)) // eased in and out
-    };
-    paint(ctx, p);
+    let steady = fade_on(ctx);
+    let turn = crate::hue::step();
+    let was = std::mem::replace(&mut *TURN.locked(), turn);
+    if steady.is_none() && turn == was {
+        return;
+    }
+    if turn != crate::hue::Turn::NONE && crate::in_view(ctx) {
+        // (Thirty times a second: a hue on its way has no need of more.)
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    let steady = steady.unwrap_or_else(|| *STEADY.read().unwrap());
+    let light = steady.light();
+    paint(ctx, Palette { accent: turn.of(steady.accent, light), accent2: turn.of(steady.accent2, light), ..steady });
+    *STEADY.write().unwrap() = steady;
+}
+
+/// The colours at this point of a change of them, if one is under way.
+fn fade_on(ctx: &egui::Context) -> Option<Palette> {
+    let mut fading = FADE.locked();
+    let fade = (*fading)?;
+    let k = if still() { 1.0 } else { fade.began.elapsed().as_secs_f32() / fade.secs };
+    if k >= 1.0 {
+        *fading = None;
+        glass::show(fade.to.base.a() < 255);
+        return Some(fade.to);
+    }
+    ctx.request_repaint();
+    Some(fade.at(k))
 }
 
 fn paint(ctx: &egui::Context, palette: Palette) {
@@ -1972,10 +2945,11 @@ pub(crate) fn style(ctx: &egui::Context, palette: Palette) {
         // Lists sit on see-through tiles over a picture, so there is no single colour
         // for their ends to fade into; a fade would show as a band.
         s.spacing.scroll.fade.strength = 0.0;
-        // A list's bar shows faintly at rest, so a list that goes on can be told from
-        // one that doesn't (none showed until pointed at); pointed at, it widens to be
-        // grabbed, and its handle is never too short to grab.
-        s.spacing.scroll.dormant_handle_opacity = 0.35;
+        // A list's bar is there only while the list is pointed at (its room beside the list
+        // is kept, so nothing moves): that a list goes on is told by its foot fading out.
+        // Pointed at itself it widens to be grabbed, its handle never too short to.
+        s.spacing.scroll.dormant_handle_opacity = 0.0;
+        s.spacing.scroll.dormant_background_opacity = 0.0;
         s.spacing.scroll.floating_width = 3.0;
         s.spacing.scroll.handle_min_length = 24.0;
         // Motion reduced: egui's own fades and eased scrolling too.
@@ -1988,10 +2962,12 @@ pub(crate) fn style(ctx: &egui::Context, palette: Palette) {
 /// egui's own widgets in the colours of `p`, its tiles over `grounds`.
 fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     let mut v = if p.light() { egui::Visuals::light() } else { egui::Visuals::dark() };
+    // (egui's own wheel redraws as fast as it can: see `spinner`.)
+    v.image_loading_spinners = false;
     // How solid the soft edges of letters are drawn. Thin strokes (a monospace face at
     // small sizes above all) fade into a dark background with the stock setting; this
     // gives them more weight without changing the font. Lower is heavier.
-    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if p.light() { 0.7 } else { 0.4 });
+    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if p.light() { 0.7 } else { 0.4 } * crate::fonts::heft_now());
     // Dark letters on a light background show every pixel they were snapped to: the
     // hinted outlines read as jagged and stiff there. Unhinted, they keep their shape.
     // (On dark backgrounds the heavier edges hide it, and hinting keeps them crisp.)
@@ -1999,8 +2975,9 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     v.panel_fill = p.bg;
     v.window_fill = p.bg;
     v.window_stroke = Stroke::new(1.0, p.border);
-    v.window_corner_radius = CornerRadius::same(RADIUS);
-    v.menu_corner_radius = CornerRadius::same(5);
+    let round = |r: f32, high: f32| CornerRadius::same(crate::feel::rounded(r, high).round() as u8);
+    v.window_corner_radius = CornerRadius::same(crate::feel::radius());
+    v.menu_corner_radius = round(5.0, 24.0);
     // The fill of text boxes: a step darker than the tiles either way.
     v.extreme_bg_color = p.field();
     v.override_text_color = Some(p.text);
@@ -2010,7 +2987,7 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     v.selection.bg_fill = p.under_text(0.55, grounds);
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v.slider_trailing_fill = true;
-    let radius = CornerRadius::same(4);
+    let radius = round(4.0, 20.0);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = radius;
     }
@@ -2034,6 +3011,11 @@ fn visuals(p: Palette, grounds: &[Color32]) -> egui::Visuals {
     v.widgets.active.bg_fill = p.under_text(0.5, grounds);
     v.widgets.active.weak_bg_fill = p.under_text(0.4, grounds);
     v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
+    // (Headings are egui's strong text, its own white or black: beside a text colour picked,
+    // that is one of the page's words left out of it.)
+    if behind().custom {
+        v.widgets.active.fg_stroke.color = p.text;
+    }
     v
 }
 
@@ -2058,6 +3040,11 @@ pub mod glass {
     /// has the same blur, but noobify has not been tried with it there, so it gets
     /// Desktop's look instead. `NOOBIFY_NO_GLASS` says no, to see that.
     pub fn possible() -> bool {
+        // (A copy of the tests that is to have it, wherever it runs.)
+        #[cfg(test)]
+        if std::env::var_os("NOOBIFY_TEST_GLASS").is_some() {
+            return true;
+        }
         static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *CAN.get_or_init(|| crate::args::var_os("NOOBIFY_NO_GLASS").is_none() && build().is_some_and(|b| b >= 22000))
     }
@@ -2146,7 +3133,7 @@ pub mod glass {
 
 /// The heavier cut of the text font, for titles and the line being sung.
 pub fn bold() -> FontFamily {
-    FontFamily::Name("bold".into())
+    family(1).unwrap_or(FontFamily::Name("bold".into()))
 }
 
 /// Text is set in Segoe UI, the Windows interface font: proportional, drawn for
@@ -2257,7 +3244,7 @@ const FALLBACKS: [&[&str]; 8] = [
 
 /// Where fonts are looked for on this PC: Windows' two folders, the user's own on
 /// Linux and macOS (under `home`, `config::home_dir`), then the system's there.
-fn font_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
+pub(crate) fn font_dirs(home: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
@@ -2386,18 +3373,49 @@ fn system_font(fonts: &'static [(&'static str, &'static str)], has: impl Fn(&str
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
-    // `--font N` on the command line overrides the setting, for trying one out.
-    let choice = crate::args::all().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
-    MONO_TEXT.store(matches!(choice, 1 | 2), Ordering::Relaxed);
-    ctx.set_fonts(fonts_for(choice));
+    crate::fonts::install(ctx);
 }
 
-/// The fonts of the text font saved as `choice` (the Font row's chips, in order), as
+/// `text` without the emoji no font here can draw, which were empty boxes: only Windows
+/// has them as outlines (see `FALLBACKS`). A letter no font has stays a box, as a name
+/// with letters missing would be another name; so does text that is nothing but such emoji.
+pub(crate) fn drawable<'a>(ctx: &egui::Context, text: &'a str, font: &egui::FontId) -> std::borrow::Cow<'a, str> {
+    let emoji = |c: char| matches!(c, '\u{2600}'..='\u{27bf}' | '\u{2b00}'..='\u{2bff}' | '\u{1f000}'..='\u{1fbff}');
+    if !text.chars().any(emoji) {
+        return text.into();
+    }
+    let mut kept = String::with_capacity(text.len());
+    let (mut cut, mut any) = (false, false);
+    for c in text.chars() {
+        // (What joins or varies an emoji goes with it.)
+        cut = if emoji(c) { !ctx.fonts_mut(|f| f.has_glyph(font, c)) } else { cut && matches!(c, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') };
+        any |= cut;
+        // (Nor is the space before it left standing: two in a row, or one before a comma.)
+        if any && kept.ends_with(' ') && matches!(c, ' ' | ',' | '.' | ':' | ';' | '!' | '?' | ')') {
+            kept.pop();
+        }
+        if !cut {
+            kept.push(c);
+        }
+    }
+    if !any || kept.trim().is_empty() { text.into() } else { kept.trim().to_owned().into() }
+}
+
+/// The fonts of the text font saved as `choice` (the Font row's first chips, in order), as
 /// this PC has them.
+#[cfg(test)]
 pub(crate) fn fonts_for(choice: u8) -> FontDefinitions {
+    fonts_with(choice, None).0
+}
+
+/// `fonts_for`, or with `other` (a text font by name, regular and heavier, see `fonts`) in its
+/// place; and how heavy its letters are to be drawn (see `fonts::heft_now`).
+pub(crate) fn fonts_with(choice: u8, other: Option<[Option<crate::fonts::Fitted>; 2]>) -> (FontDefinitions, f32) {
     // The regular and heavier files of the text font. JetBrains Mono is the icon
     // font itself, so it needs no file of its own.
-    const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
+    const NERD: &[u8] = JETBRAINS;
+    let named = other.is_some();
+    MONO_TEXT.store(!named && matches!(choice, 1 | 2), Ordering::Relaxed);
     let dirs = font_dirs(crate::config::home_dir());
     let find = |file: &str| mapped(&dirs, file);
     let (regular, heavier) = match choice {
@@ -2409,6 +3427,12 @@ pub(crate) fn fonts_for(choice: u8) -> FontDefinitions {
         // Segoe UI on Windows; elsewhere the system's own font (`system_fonts`).
         _ => system_font(system_fonts(std::env::consts::OS), |file| find(file).is_some()),
     };
+    let own = |file: &str| (!file.is_empty()).then(|| find(file)).flatten();
+    let mut heft = 1.0;
+    let [regular, heavier] = match other {
+        Some(other) => other.map(|f| f.map(|f| (f.data, f.heft))),
+        None => [regular, heavier].map(|file| own(file).map(|data| (data, 1.0))),
+    };
     let mut fonts = FontDefinitions::default();
     // Each family lists its fonts in order; a character missing from one is taken
     // from the next, which is how icons reach text set in Segoe UI.
@@ -2417,28 +3441,90 @@ pub(crate) fn fonts_for(choice: u8) -> FontDefinitions {
     fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "nerd".into());
     text.insert(0, "nerd".into());
     let mut heavy = text.clone();
-    if let Some(font) = (!regular.is_empty()).then(|| find(regular)).flatten() {
+    let mut trust = text.clone();
+    if let Some((font, own)) = regular {
+        heft = own;
+        // (The system's own font elsewhere can be any: some have signs where the icons are.)
+        let font = if named || cfg!(windows) { font } else { crate::fonts::iconless(font) };
         fonts.font_data.insert("ui".into(), font.into());
         text.insert(0, "ui".into());
         heavy.insert(0, "ui".into());
-        if matches!(choice, 1 | 2) {
+        if !named && matches!(choice, 1 | 2) {
             // A monospace choice is used for everything, times and labels included.
             fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "ui".into());
         }
     }
-    if let Some(font) = (!heavier.is_empty()).then(|| find(heavier)).flatten() {
+    if let Some((font, _)) = heavier {
+        let font = if named || cfg!(windows) { font } else { crate::fonts::iconless(font) };
         fonts.font_data.insert("ui-bold".into(), font.into());
         heavy.insert(0, "ui-bold".into());
     }
     for (name, _, font) in fallbacks(find) {
         fonts.font_data.insert(name.clone(), font.into());
-        text.push(name.clone());
-        heavy.push(name.clone());
+        for list in [&mut text, &mut heavy, &mut trust] {
+            list.push(name.clone());
+        }
         fonts.families.entry(FontFamily::Monospace).or_default().push(name);
     }
     fonts.families.insert(FontFamily::Proportional, text);
-    fonts.families.insert(bold(), heavy);
-    fonts
+    fonts.families.insert(FontFamily::Name("bold".into()), heavy);
+    fonts.families.insert(FontFamily::Name(TRUSTED.into()), trust);
+    (fonts, heft)
+}
+
+/// The font built into noobify, its icons too.
+pub(crate) const JETBRAINS: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
+
+/// The family of what asks for trust: only ever the font built into noobify.
+pub(crate) const TRUSTED: &str = "trusted";
+
+thread_local! {
+    /// The text and heavier families drawn with instead of the window's own.
+    static FAMILIES: std::cell::Cell<Option<[&'static str; 2]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Draws `add` in the font built into noobify, whatever font is picked: an update, what a crash
+/// report sends, a theme from a file. A font's letters are its maker's to draw, and there
+/// they decide what is said yes to.
+pub(crate) fn trusted<T>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> T) -> T {
+    in_font(ui, [TRUSTED; 2], add)
+}
+
+/// Draws `add` in `families`: the one for text, and its heavier cut.
+pub(crate) fn in_font<T>(ui: &mut egui::Ui, families: [&'static str; 2], add: impl FnOnce(&mut egui::Ui) -> T) -> T {
+    struct Back(Option<[&'static str; 2]>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            FAMILIES.set(self.0);
+        }
+    }
+    let _back = Back(FAMILIES.replace(Some(families)));
+    ui.scope(|ui| {
+        for font in ui.style_mut().text_styles.values_mut() {
+            font.family = FontFamily::Name(families[0].into());
+        }
+        add(ui)
+    })
+    .inner
+}
+
+/// The font of `trusted` at `size`, for the one line that asks outside it.
+pub fn trusted_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, FontFamily::Name(TRUSTED.into()))
+}
+
+fn family(cut: usize) -> Option<FontFamily> {
+    FAMILIES.get().map(|f| FontFamily::Name(f[cut].into()))
+}
+
+/// The text font at `size`.
+pub fn font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, family(0).unwrap_or(FontFamily::Proportional))
+}
+
+/// The one times and small labels are in, at `size`.
+pub fn mono(size: f32) -> egui::FontId {
+    egui::FontId::new(size, family(0).unwrap_or(FontFamily::Monospace))
 }
 
 pub struct Icons {
@@ -2485,15 +3571,32 @@ pub fn icons() -> &'static Icons {
 
 #[cfg(test)]
 #[path = "theme_contrast_tests.rs"]
-mod contrast_tests;
+pub(crate) mod contrast_tests;
 
 #[cfg(test)]
 #[path = "theme_colors_tests.rs"]
 mod colors_tests;
 
 #[cfg(test)]
-mod tests {
+#[path = "theme_glass_tests.rs"]
+mod glass_tests;
+
+#[cfg(test)]
+#[path = "theme_orthogonal_tests.rs"]
+mod orthogonal_tests;
+
+#[cfg(test)]
+#[path = "theme_follow_tests.rs"]
+mod follow_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Whether motion is reduced as far as this test goes: the others run beside it.
+        pub(crate) static STILL_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
 
     #[test]
     fn capitals_sit_in_the_middle_of_their_line() {
@@ -2663,7 +3766,7 @@ mod tests {
     fn saved_theme_numbers_keep_their_theme() {
         // One whose number moved would change everyone's theme.
         let saved: Vec<_> = THEMES.iter().map(|t| (t.n, t.name)).collect();
-        assert_eq!(saved, [(0, "Desktop"), (1, "Dark"), (2, "Midnight"), (3, "Light"), (4, "Ember"), (6, "Clear"), (7, "Dusk"), (8, "Sakura"), (9, "Moss"), (10, "Nord")]);
+        assert_eq!(saved, [(0, "Desktop"), (1, "Dark"), (2, "Midnight"), (3, "Light"), (4, "Ember"), (6, "Clear"), (7, "Dusk"), (8, "Sakura"), (9, "Moss"), (10, "Nord"), (11, "Abyss")]);
         assert_eq!((numbered(RETIRED).map(|t| t.name), theme(RETIRED).name, theme(200).name), (None, "Dark", "Dark"));
         assert_eq!(theme(6).name, "Clear");
     }
@@ -2676,12 +3779,12 @@ mod tests {
         };
         let tokens = |p: &Palette| [p.bg, p.base, p.tile, p.lit_tile, p.border, p.hover, p.text, p.dim, p.accent, p.accent2];
         let moods: Vec<&Theme> = THEMES[6..].iter().collect();
-        assert_eq!(moods.len(), 4);
+        assert_eq!(moods.len(), 5);
         for t in &moods {
             let p = t.palette.unwrap_or_else(|| panic!("{} has no colours of its own", t.name));
             // A glow of its two accents behind the tiles, as Ember has.
             assert_eq!(t.ground, Ground::Gradient, "{}", t.name);
-            assert_ne!(glow(p).pixels.first(), glow(p).pixels.last(), "{}", t.name);
+            assert_ne!(glow(p).img.pixels.first(), glow(p).img.pixels.last(), "{}", t.name);
             // No token is Dark's or Ember's: not either with another accent.
             for other in [DARK, EMBER] {
                 for (mine, theirs) in tokens(&p).into_iter().zip(tokens(&other)) {
@@ -2700,7 +3803,7 @@ mod tests {
             assert!(luminance(p.border) < luminance(p.dim) && luminance(p.dim) < luminance(p.text), "{}", t.name);
             // Its words read on its tiles over the brightest of its glow as they are
             // (the tile is not made more solid for them), and on a pointed-at row.
-            let (dark, bright) = extremes(&glow(p)).unwrap();
+            let (dark, bright) = extremes(&glow(p).img).unwrap();
             assert_eq!(p.floor_tile(&[dark, bright]), p.tile, "{}", t.name);
             for on in p.surfaces(bright) {
                 for (name, c) in [("text", p.text), ("dim", p.dim), ("accent", p.accent)] {
@@ -2721,12 +3824,14 @@ mod tests {
 
     #[test]
     fn the_pickers_list_every_theme_once_and_ctrl_t_visits_them_all() {
-        let mut listed = LISTED.to_vec();
-        listed.sort();
-        assert_eq!(listed, THEMES.iter().map(|t| t.n).collect::<Vec<_>>());
-        assert_eq!(theme(LISTED[1]).name, "Clear");
+        assert_eq!(LISTED.map(|t| theme(t).name), ["Clear", "Midnight", "Dark", "Light", "Sakura", "Ember", "Abyss"]);
+        // The ones no longer listed are there still, said as something listed.
+        for t in &THEMES {
+            assert!(LISTED.contains(&now(t.n).theme), "{}", t.name);
+            assert_eq!(now(t.n).theme == t.n, LISTED.contains(&t.n), "{}", t.name);
+        }
         let mut seen = vec![LISTED[0]];
-        while seen.len() <= THEMES.len() {
+        while seen.len() <= LISTED.len() {
             seen.push(next(*seen.last().unwrap()));
         }
         assert_eq!(seen[..LISTED.len()], LISTED);
@@ -2786,7 +3891,7 @@ mod tests {
             out.push((format!("{} tile", t.name), over(p.tile, p.bg)));
             out.push((format!("{} lit tile", t.name), over(p.lit_tile, p.bg)));
             if t.ground == Ground::Gradient {
-                out.push((format!("{} glow", t.name), average(&glow(p)).unwrap()));
+                out.push((format!("{} glow", t.name), average(&glow(p).img).unwrap()));
             }
         }
         for v in (0..=255).step_by(15) {
@@ -2872,7 +3977,7 @@ mod tests {
     fn on_light_the_visualiser_is_ink_not_a_faint_glow() {
         // Light's accents on its paper and its glow: deeper than they are, more solid
         // than asked, and its highlights go dark rather than to white.
-        let paper = average(&glow(LIGHT)).unwrap();
+        let paper = average(&glow(LIGHT).img).unwrap();
         for ground in [LIGHT.bg, paper, over(LIGHT.tile, LIGHT.bg)] {
             let ink = VizInk::on(ground);
             assert!(ink.ink());
@@ -2916,7 +4021,7 @@ mod tests {
             let any = matches!(t.ground, Ground::Wallpaper | Ground::Glass);
             let mut palettes = vec![(t.name.to_string(), t.palette.unwrap_or_else(Palette::neutral), None)];
             match t.ground {
-                Ground::Gradient => palettes[0].2 = Some(average(&glow(palettes[0].1)).unwrap()),
+                Ground::Gradient => palettes[0].2 = Some(average(&glow(palettes[0].1).img).unwrap()),
                 Ground::Wallpaper => {
                     for h in (0..360).step_by(60) {
                         for tint in [0.1, 0.45] {
@@ -2924,7 +4029,7 @@ mod tests {
                         }
                     }
                 }
-                Ground::Colour | Ground::Glass => {}
+                Ground::Colour | Ground::Glass | Ground::Media => {}
             }
             for (name, p, picture) in palettes {
                 let mut grounds = vec![picture.unwrap_or(if p.base.a() == 255 { p.base } else { p.bg })];

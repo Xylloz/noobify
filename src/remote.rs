@@ -68,7 +68,7 @@ static APP_WINDOW: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceL
 /// Has the window drawn again soon: something it shows changed on another thread.
 pub fn repaint() {
     if let Some(ctx) = APP_WINDOW.get() {
-        ctx.request_repaint();
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
     }
 }
 
@@ -79,8 +79,8 @@ pub fn repaint() {
 #[cfg(all(feature = "e2e", not(windows)))]
 pub fn draw_unseen() {
     if let Some(ctx) = APP_WINDOW.get() {
-        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::RequestPaintWhileHidden);
-        ctx.request_repaint();
+        ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, eframe::egui::ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
     }
 }
 
@@ -88,7 +88,7 @@ pub fn draw_unseen() {
 #[cfg(feature = "e2e")]
 pub fn close() {
     if let Some(ctx) = APP_WINDOW.get() {
-        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, eframe::egui::ViewportCommand::Close);
     }
 }
 
@@ -166,6 +166,22 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// Opens wallpaper `id`'s page of the Steam Workshop in Steam: the one address noobify opens
+/// that is not a web page's, and all of it but the number is written here.
+pub fn open_in_steam(id: u64) {
+    let url = format!("steam://url/CommunityFilePage/{id}");
+    if cfg!(test) || crate::offscreen() {
+        crate::trace(&format!("would open {url}"));
+        WANTED.locked().push(url);
+        return;
+    }
+    drop(crate::pool::spawn(move || {
+        if !in_browser(&url) {
+            crate::trace(&format!("couldn't open {url}"));
+        }
+    }));
+}
+
 /// Hands a web address to Windows to open in the default browser, as a click on a link
 /// does (ShellExecute's "open"): no console, no window of noobify's own.
 /// ShellExecute may hand the address to a shell extension that needs COM, so the pool
@@ -211,9 +227,10 @@ fn in_browser(url: &str) -> bool {
 pub fn come_forward() {
     if let Some(ctx) = APP_WINDOW.get() {
         use eframe::egui::ViewportCommand;
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
-        ctx.request_repaint();
+        crate::overlay::come_back();
+        ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Focus);
+        ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
     }
 }
 
@@ -529,9 +546,10 @@ fn commands(from: &mut impl BufRead, out: &SyncSender<Arc<str>>) {
             if let Some(ctx) = APP_WINDOW.get() {
                 use eframe::egui::ViewportCommand;
                 let before = FRAMES.load(Ordering::Relaxed);
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-                ctx.request_repaint();
+                crate::overlay::come_back();
+        ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, ViewportCommand::Focus);
+                ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
                 // Said only once the window has really drawn, so the noobify asking
                 // knows this one is alive.
                 let drawn = (0..60).any(|_| {
@@ -557,12 +575,7 @@ fn commands(from: &mut impl BufRead, out: &SyncSender<Arc<str>>) {
             Some("volume") => {
                 if let Some(v) = msg["v"].as_f64() {
                     // The window's own slider picks this up from the player (App::poll).
-                    let v = (v as f32).clamp(0.0, 1.0);
-                    player.set_volume(v);
-                    crate::config::update(|c| c.volume = v);
-                    if let Some(ctx) = APP_WINDOW.get() {
-                        ctx.request_repaint();
-                    }
+                    set_volume(&player, v as f32);
                 }
             }
             Some("play") => {
@@ -584,6 +597,15 @@ fn commands(from: &mut impl BufRead, out: &SyncSender<Arc<str>>) {
             _ => {}
         }
     }
+}
+
+/// Sets the volume from outside the window, which takes it up from the player, and keeps
+/// it.
+pub(crate) fn set_volume(player: &PlayerHandle, v: f32) {
+    let v = v.clamp(0.0, 1.0);
+    player.set_volume(v);
+    crate::config::update(|c| c.volume = v);
+    repaint();
 }
 
 /// What more than the first commands this feed takes, said in every state line.

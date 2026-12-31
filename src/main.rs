@@ -6,6 +6,7 @@ mod arrange;
 mod artists;
 mod auth;
 mod config;
+mod crash;
 mod vibe;
 mod discord;
 mod discord_link;
@@ -27,6 +28,13 @@ mod share;
 mod web_card;
 mod qr;
 mod sync;
+mod companion;
+mod companion_audio;
+mod companion_live;
+mod lan;
+mod lan_index;
+mod lan_server;
+mod origin;
 mod export;
 #[cfg(test)]
 mod stress;
@@ -40,6 +48,7 @@ mod procs;
 mod http;
 mod store;
 mod mem;
+mod message_box;
 mod keys;
 #[cfg(not(windows))]
 mod hotkeys;
@@ -47,6 +56,7 @@ mod hotkeys;
 mod keyring;
 mod panel;
 mod thumbbar;
+mod overlay;
 mod player;
 mod playfirst;
 mod pool;
@@ -71,11 +81,15 @@ mod folders;
 mod welcome;
 mod pin;
 mod radio;
+mod react;
 mod reactions;
+mod party_chat;
+mod emoji;
 mod rejoin;
 mod record;
 mod scale;
 mod speed;
+mod spinner;
 mod search;
 mod versions;
 #[cfg(test)]
@@ -99,6 +113,7 @@ mod brainz;
 mod art;
 mod os;
 mod output;
+mod own_wallpaper;
 mod transitions;
 mod analyze;
 mod captions;
@@ -114,6 +129,10 @@ mod taste;
 mod discogs;
 mod genres;
 mod hash;
+mod hue;
+mod media;
+mod pack;
+mod themes;
 mod eq;
 mod video;
 mod details;
@@ -121,6 +140,12 @@ mod lyrics;
 mod said;
 mod scenes;
 mod flow;
+mod feel;
+mod fonts;
+mod layers;
+mod split;
+mod mask;
+mod barviz;
 mod ear;
 mod horizon;
 mod phase;
@@ -128,14 +153,18 @@ mod cover_fade;
 mod viz;
 #[cfg(feature = "dev")]
 mod viz_lab;
+mod surface;
 mod theme;
+mod theme_text;
 mod tour;
+mod wall;
 mod wallpaper;
 mod sync_ui;
 mod views;
 mod settings;
 mod lastfm;
 mod stats;
+mod party_anchors;
 mod party_log;
 mod poster;
 mod recap;
@@ -334,6 +363,10 @@ const HOME_ROW_CRATE: u8 = 1;
 const HOME_ROW_SCENE: u8 = 2;
 /// Home's "On repeat", put in again when its stretch is changed (see `Msg::Row`).
 const HOME_ROW_REPEAT: u8 = 3;
+/// Home's row of what is popular (see `Section::slot`), past a search's own slots.
+const HOME_SLOT_POPULAR: u8 = 7;
+/// What it is called for someone who has played nothing yet.
+const POPULAR_NOW: &str = "Popular this month";
 
 /// A search's shelves, in the order shown under its top result and songs.
 const SLOT_ARTISTS: u8 = 1;
@@ -551,7 +584,7 @@ enum Msg {
     /// What looking for a song's official music video found (by uri).
     VideoKind(String, video::Found),
     /// A song's backdrop is ready: (song uri, its sharpest cover url, blurred cover).
-    Backdrop(String, String, egui::ColorImage),
+    Backdrop(String, String, egui::ColorImage, Option<theme::Accents>),
     /// No cover could be found for this song.
     NoBackdrop(String),
     Tempo(String, Option<(f32, String)>),
@@ -599,6 +632,8 @@ enum Msg {
     LibraryImported(String),
     /// A playlist's one file, being made or opened (see `views::parcel`).
     Parcel(views::parcel::Parcelled),
+    /// A saved theme's file, opened or made (see `views::studio`).
+    Studio(views::studio::Said),
     /// What a song known by name may be (see `views::suggest`).
     Guessed(views::suggest::Suggested),
 }
@@ -834,9 +869,10 @@ struct App {
     theater_lit: bool,
     /// The window is too narrow for the library open: it shows folded, whatever was chosen.
     lib_narrow: bool,
-    /// The library's edge is being dragged across where it folds: from its rail out to
-    /// open it, or in to fold it, the one drag going both ways until let go.
-    lib_edge_drag: bool,
+    /// How wide the library is open; and its panel as it is drawn, dragged and folded
+    /// (see `split`), as the side panel's is.
+    lib_w: f32,
+    lib_pane: split::SplitPaneController,
     recent: Vec<Track>,
     /// Every song played in noobify, newest first, with when (seconds since 1970).
     /// Kept on disk, so songs from days ago can be found again.
@@ -920,6 +956,8 @@ struct App {
     news: Option<String>,
     /// The feedback form, while open (see `feedback`).
     feedback: Option<feedback::Draft>,
+    /// The crash report, while open (see `crash`).
+    crash_report: Option<feedback::Draft>,
     /// The error the message on screen is about (when it is one), which its "Report"
     /// opens the feedback form on.
     toast_report: Option<(Instant, String)>,
@@ -941,6 +979,12 @@ struct App {
     export_job: Option<ExportJob>,
     /// A playlist's one file being made or opened (see `views::parcel`).
     parcel: views::parcel::Parcel,
+    /// What is asked about a saved theme now (see `views::studio`).
+    studio: views::studio::Studio,
+    /// The clicks on the logo, five of which are Party Mode (see `hue::Clicks`).
+    logo_clicks: hue::Clicks,
+    /// How the listener's own picture moves with the music now (see `react`).
+    body: react::Body,
     /// What the shared playlist's songs known by name may be (see `views::suggest`).
     suggest: views::suggest::Suggest,
     /// Metadata for the latest export completion toast ("Open folder" / Original fallback).
@@ -1038,11 +1082,6 @@ struct App {
     show_lyrics: bool,
     /// How the sung line is lit (see `Config::lyric_words`).
     lyric_words: u8,
-    /// The window is shrunk to a small always-on-top player.
-    mini: bool,
-    mini_wanted: bool,
-    /// Window size to return to when leaving the mini player.
-    full_place: Option<(Option<egui::Pos2>, egui::Vec2, bool)>,
     /// How hard the bass is hitting right now (0 to 1), for the background glow.
     pulse: f32,
     /// The visualiser's beat, from 1 as a kick lands down to 0.
@@ -1053,6 +1092,11 @@ struct App {
     /// The colours of the glow behind Now Playing and of the player bar's visualiser.
     glow_tint: flow::Tinting,
     bar_tint: flow::Tinting,
+    /// The player bar's visualiser, and what it hears.
+    bar_drawn: barviz::BarViz,
+    /// Where what stands over it is.
+    bar_words: Vec<barviz::Over>,
+    bar_ear: ear::Ear,
     /// Where Now Playing last drew its visualiser (None while it drew none), for the
     /// visualiser across the app to come in onto and open out from.
     np_viz_at: Option<egui::Rect>,
@@ -1080,25 +1124,36 @@ struct App {
     /// are searched for in the background (`search_ahead`).
     typed: Option<(String, Instant)>,
     filter: String,
-    show_queue: bool,
+    /// The side panel (the queue, or the party): open, folded to its covers, or put away;
+    /// how wide it is open; whether it was never touched, and waits for a first song;
+    /// its edge being dragged; and it sliding from one to another (see `views::side`).
+    side: fluid::Side,
+    side_w: f32,
+    side_waits: bool,
+    side_pane: split::SplitPaneController,
     /// The side panel was asked for on a window too narrow for it beside the page: it
     /// shows as a drawer over the page there. Never on its own (see `views::queue_as`).
     queue_drawer: bool,
+    /// What the panel was when that was asked for, and is again once the drawer is shut.
+    drawer_from: fluid::Side,
     /// The window is too narrow for even the library's covers beside the page (as last
     /// drawn): it opens over the page, and `lib_drawer` is it asked for there.
     lib_over: bool,
     lib_drawer: bool,
     /// The window is too narrow for the side panel beside the page (as last drawn).
     queue_narrow: bool,
-    /// The side panel shows the listening party (who is in it, inviting) in place of the
-    /// queue: the party button in the player bar opens it, the Queue button goes back.
+    /// Out of a party, the side panel shows how to start one in place of the queue: the party
+    /// button in the player bar opens it, the Queue button goes back. (In one the panel is
+    /// the party's, its queue within it: see `views::party`.)
     side_party: bool,
-    /// The party view shows its host's settings (who controls, who the link lets in)
-    /// in place of who is in it: opened from its menu, closed by its back arrow.
+    /// The party's panel is on its chat (see `views::chat`), not its queue.
+    side_chat: bool,
+    /// The party's panel shows its host's settings (who controls, who the link lets in)
+    /// in place of all else: opened from its menu, closed by its back arrow.
     party_settings: bool,
-    /// The queue was showing when the party was opened over it: closing the party goes
-    /// back to it, not away with the whole panel.
-    queue_under_party: bool,
+    /// What the side panel was when the party was opened in it: closing the party goes
+    /// back to that.
+    side_before_party: fluid::Side,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
     /// The song of the playlist open being dragged to a new place in it: its row.
@@ -1141,11 +1196,11 @@ struct App {
     muted: Option<f32>,
     /// Fraction of the song the user is dragging the seek bar to.
     seeking: Option<f32>,
-    backdrop: Option<egui::TextureHandle>,
+    backdrop: Option<surface::Shown>,
     /// The backdrop before a change of wallpaper or theme (None: it had no picture), fading
     /// out, since when, and how solid it had got to when put away. And whether there has
     /// been a theme at all: the first is no change.
-    backdrop_was: Option<(Option<egui::TextureHandle>, Instant, f32)>,
+    backdrop_was: Option<(Option<surface::Shown>, Instant, f32)>,
     dressed: bool,
     /// A video wallpaper playing (see `wallpaper`): its newest picture, that picture's
     /// number, and when it first showed (it fades in over the still one).
@@ -1198,43 +1253,13 @@ struct App {
 }
 
 /// Records why noobify died in crash.log in the settings folder, and with `tell` says
-/// so in a message box. There is no console, so without this a crash or a failed
-/// start is only a window that vanishes or never appears.
+/// so in a message box. There is no console, so without this a failed start is only a
+/// window that never appears. (A crash is told of by `crash::panicked`.)
 fn report_fatal(what: &str, tell: bool) {
-    use std::io::Write;
-    let _ = std::fs::create_dir_all(config::dir());
-    let log = config::dir().join("crash.log");
-    let secs = now_secs();
-    let (y, m, d) = stats::civil((secs / 86_400) as i64);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        // (crash.log goes with bug reports: no tokens in it.)
-        let _ = writeln!(f, "{y}-{m:02}-{d:02} {:02}:{:02} UTC  noobify {}  {}", secs % 86_400 / 3600, secs % 3600 / 60, update::CURRENT, secrets::redacted(what));
-    }
+    crash::log(what);
     if tell {
-        alert(&format!("{what}\n\nThis was saved to {}", log.display()));
+        message_box::alert(&format!("{what}\n\nThis was saved to {}", config::dir().join("crash.log").display()));
     }
-}
-
-/// A message box, for what has to be said when there is no window to say it in.
-pub(crate) fn alert(text: &str) {
-    // Off the screen (a test's run) nothing pops up on the desktop: it is only said.
-    #[cfg(windows)]
-    if !crate::offscreen() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, title) = (wide(text), wide("noobify"));
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
-    }
-    #[cfg(windows)]
-    if crate::offscreen() {
-        eprintln!("noobify: {text}");
-    }
-    // macOS, Linux: on stderr only (a terminal, a log). No message
-    // box there: one would mean starting another program (osascript, zenity, kdialog),
-    // and every program noobify starts is held to the no-popup check
-    // (scripts/check-no-popup.mjs), which is not given an exception for it.
-    #[cfg(not(windows))]
-    eprintln!("noobify: {text}");
 }
 
 /// Whether noobify.exe was opened straight out of the zip: Windows then unpacks the
@@ -1278,23 +1303,6 @@ mod inside_zip_tests {
         // Nor anywhere outside the temporary folder.
         assert!(!super::inside_zip(std::path::Path::new("somewhere").join("noobify").as_path(), &temp));
         let _ = std::fs::remove_dir_all(&temp);
-    }
-}
-
-/// A yes-or-no question in a message box, for before there is a window.
-fn ask(text: &str) -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, title) = (wide(text), wide("noobify"));
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
-    }
-    // (No box to ask in: taken as "no", and what was asked is said.)
-    #[cfg(not(windows))]
-    {
-        eprintln!("noobify: {text}");
-        false
     }
 }
 
@@ -1407,11 +1415,7 @@ fn main() -> eframe::Result {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default(info);
-        if std::thread::current().name() == Some("main") {
-            report_fatal(&format!("noobify crashed and has to close.\n{info}"), true);
-        } else {
-            report_fatal(&format!("a background task crashed: {info}"), false);
-        }
+        crash::panicked(info);
     }));
     if let Some(most) = crate::args::all().skip_while(|a| a != "--probe-lyrics").nth(1) {
         return Ok(probe::lyrics(most.parse().unwrap_or(20)));
@@ -1440,7 +1444,7 @@ fn main() -> eframe::Result {
     // (Windows only: see `started_inside_zip`.)
     #[cfg(windows)]
     if started_inside_zip() {
-        alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
+        message_box::alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
         return Ok(());
     }
     // Two at once would share one settings folder and overwrite each other's saves.
@@ -1451,13 +1455,14 @@ fn main() -> eframe::Result {
     if running && !remote::show_running() {
         // (Asked on Windows alone: elsewhere there is no box to ask in, and no closing
         // the other one from here, so how to close it is said at once.)
-        if cfg!(windows) && !ask("noobify is already open, but it isn't responding.\n\nClose it and start noobify again?") {
+        if cfg!(windows) && !message_box::ask("noobify is already open, but it isn't responding.\n\nClose it and start noobify again?") {
             return Ok(());
         }
         if close_others() == 0 {
-            alert(&stuck_words(std::env::consts::OS));
+            message_box::alert(&stuck_words(std::env::consts::OS));
             return Ok(());
         }
+        crash::closed_by_choice();
     } else if running {
         return Ok(());
     }
@@ -1476,9 +1481,10 @@ fn main() -> eframe::Result {
             // The app draws its own title bar: the top bar moves the window and holds its buttons.
             .with_decorations(false)
             .with_icon(theme::icon(theme::pal()))
-            // See-through where it is drawn so, for the Clear theme's glass: only a
-            // window opened so can be, and every other theme draws it solid.
-            .with_transparent(theme::glass::possible())
+            // See-through where it is drawn so, for the Clear theme's glass and the
+            // overlay: only a window opened so can be (the overlay's goes by this one's),
+            // and every theme but Clear draws this one solid.
+            .with_transparent(true)
             .with_inner_size(start_size())
 
             .with_min_inner_size(scale::LEAST),
@@ -1506,9 +1512,15 @@ fn main() -> eframe::Result {
         config::update(|c| (c.font, c.font_list) = (if c.font == 3 { 1 } else { c.font }, 1));
     }
     if config::load().theme_list < 2 {
-        config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme, c.theme_list), 2));
+        config::update(|c| {
+            (c.theme, c.theme_list) = (theme::migrated(c.theme, c.theme_list), 2);
+            config::settle_theme(c);
+        });
     }
+    themes::shelve_kept();
     let settings = config::load();
+    hue::set(settings.color_motion);
+    hue::set_party(settings.party_mode);
     eq::set(settings.eq_on, &settings.eq);
     vibe::ON.store(settings.drift, std::sync::atomic::Ordering::Relaxed);
     vibe::keep(&settings.viz_vibe);
@@ -1534,16 +1546,22 @@ fn main() -> eframe::Result {
     // Back from an update in a listening party: back into it (before the party's recap
     // is read, which waits for that).
     along::rejoin_read();
+    crash::begin();
     let run = eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
     if let Err(e) = &run {
         report_fatal(&format!("noobify could not open its window: {e}\n\nThis is often a graphics driver without OpenGL 2.0 or newer: a virtual machine, Remote Desktop, or a missing driver."), true);
     }
+    // (The window told it already, unless it never opened.)
+    crash::ended();
+    overlay::tray::closing();
     // What played in the party so far is written down, for its recap on the next start;
     // and a listening party hosted here carries on without this noobify, at once.
     party_log::closing();
     along::closing();
     // (A playlist file being made or opened stops, and takes away what it had begun.)
     views::parcel::closing();
+    // The phone's song copy: the port let go of, its announcement taken back.
+    lan_server::closing();
     // The window is closed and everything is saved: the moment to hand over to setup.
     update::finish();
     run
@@ -1652,6 +1670,13 @@ fn apply_lyrics_msg(
 fn lyrics_key_file(track: &Track) -> std::path::PathBuf {
     let audio = youtube::matched_id(track).unwrap_or_default();
     lyrics_file(&format!("{} {audio}", track.uri))
+}
+
+/// The words kept for `track` as it is heard here, if any are (none: "it has none" is
+/// kept too, and is an empty answer).
+pub(crate) fn lyrics_on_disk(track: &Track) -> Option<Vec<lyrics::Line>> {
+    let kept = std::fs::read(lyrics_key_file(track)).ok()?;
+    serde_json::from_slice::<(u64, Vec<lyrics::Line>, Vec<(u32, String)>)>(&kept).ok().map(|(_, lines, _)| lines)
 }
 
 /// Removes cached on-disk lyrics files for `track` (both its record/upload key and,
@@ -3057,8 +3082,12 @@ pub(crate) fn offscreen() -> bool {
     *OFF.get_or_init(|| crate::args::all().any(|a| a == "--offscreen" || a == "--bench"))
 }
 
-/// Whether the window can be seen: not minimized (nor covered, where Windows says).
+/// Whether the window can be seen: not minimized (nor covered, where Windows says), nor put
+/// away in the tray.
 pub(crate) fn in_view(ctx: &egui::Context) -> bool {
+    if ctx.viewport_id() == egui::ViewportId::ROOT && overlay::away() {
+        return false;
+    }
     ctx.input(|i| i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true))
 }
 
@@ -3102,6 +3131,12 @@ pub(crate) struct ShowFriend {
     /// How the song plays for them: "playing" (the default), "soundcloud" or "ready".
     #[serde(default)]
     pub status: String,
+}
+
+/// Whether `size` bytes from `url` are a cover: YouTube answers a still it doesn't have
+/// with a tiny grey one. (A file on this PC is what it is, however small.)
+fn is_cover(url: &str, size: usize) -> bool {
+    url.starts_with("file://") || size > 3000
 }
 
 #[derive(serde::Deserialize, Clone)]
@@ -3585,11 +3620,13 @@ impl App {
         theme::glass::attach(cc);
         attention::attach(cc);
         remote::window(ctx);
+        overlay::start(ctx);
         update::start(ctx);
 
         let (tx, rx) = channel();
         let cfg = config::load();
         theme::set_still(ctx, cfg.reduce_motion.unwrap_or_else(theme::system_still));
+        theme::tint_from_song(ctx, cfg.song_accent);
         let mut app = Self {
             tx,
             rx,
@@ -3615,6 +3652,7 @@ impl App {
                 let saved = youtube::saved();
                 bank::start();
                 limits::pretend_from_args();
+                crash::pretend_from_args();
                 limits::start();
                 net::start(config::load().work_offline);
                 // (Only now: it asks GitHub, which a start working offline must not.)
@@ -3622,6 +3660,14 @@ impl App {
                 lastfm::start();
                 // A linked phone's library, kept in step (nothing until Link Phone).
                 sync::start();
+                // The phone's copy of the listener's own songs, when they turned it on.
+                lan_server::apply_soon();
+                // What the app itself fetched and exported, listed once from what is
+                // there on the first start with the list (see `origin`), gently.
+                let _ = std::thread::Builder::new().name("origin-fill".into()).spawn(|| {
+                    lan_index::lower_this_thread();
+                    origin::fill_until_kept();
+                });
                 // Songs imported by name alone are looked up, gently (see `resolve`).
                 resolve::start();
                 youtube::set_levelling(config::load().level());
@@ -3648,6 +3694,7 @@ impl App {
             // (`--news` shows it whatever was seen, for looking at it.)
             news: (crate::args::all().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !crate::args::all().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             feedback: None,
+            crash_report: None,
             toast_report: None,
             versions: None,
             dialog: None,
@@ -3659,6 +3706,9 @@ impl App {
             export_picking: false,
             export_job: None,
             parcel: Default::default(),
+            studio: Default::default(),
+            logo_clicks: Default::default(),
+            body: Default::default(),
             suggest: Default::default(),
             export_notice: None,
             pending_export: export::load_pending(),
@@ -3703,15 +3753,15 @@ impl App {
             spectrum_peaks: Vec::new(),
             show_lyrics: config::load().lyrics,
             lyric_words: config::load().lyric_words,
-            mini: false,
-            mini_wanted: crate::args::all().any(|a| a == "--mini"),
-            full_place: None,
             pulse: 0.0,
             beat: 0.0,
             flow: Default::default(),
             flow_preview: Default::default(),
             glow_tint: Default::default(),
             bar_tint: Default::default(),
+            bar_drawn: Default::default(),
+            bar_words: Vec::new(),
+            bar_ear: Default::default(),
             np_viz_at: None,
             np_strip: None,
             np_theater: false,
@@ -3743,7 +3793,8 @@ impl App {
             lib_open_playing: false,
             theater_lit: false,
             lib_narrow: false,
-            lib_edge_drag: false,
+            lib_w: cfg.lib_w,
+            lib_pane: Default::default(),
             recent: Vec::new(),
             history: {
                 let history = HISTORY.read(Vec::clone);
@@ -3786,15 +3837,19 @@ impl App {
             side_visit: 0,
             filter: String::new(),
             // (`--no-queue`: shut, for a look at the page without it.)
-            show_queue: views::QUEUE_AT_START.0
-                && !crate::args::all().any(|a| a == "--no-queue"),
-            queue_drawer: views::QUEUE_AT_START.1,
+            side: cfg.side.unwrap_or(fluid::Side::Hidden),
+            side_w: cfg.side_w,
+            side_waits: cfg.side.is_none() && !crate::args::all().any(|a| a == "--no-queue"),
+            side_pane: Default::default(),
+            queue_drawer: false,
+            drawer_from: fluid::Side::Hidden,
             lib_over: false,
             lib_drawer: false,
             queue_narrow: false,
             side_party: false,
+            side_chat: false,
             party_settings: false,
-            queue_under_party: false,
+            side_before_party: fluid::Side::Hidden,
             queue_drag: None,
             list_drag: None,
             queue_to_top: false,
@@ -3895,13 +3950,47 @@ impl App {
         });
     }
 
+    /// Puts a theme's backdrop behind the window. The picture there already is only drawn
+    /// with its new glass; another comes in as the old one fades out under it, as the
+    /// colours do.
+    fn show_backdrop(&mut self, ctx: &egui::Context, rice: theme::Rice) {
+        let (glass, bg) = (rice.glass, rice.palette.bg);
+        // (The very glow that is there: nothing to put up, nor to fade from.)
+        if let (Some(theme::Backdrop::Glow(glow)), Some(now)) = (&rice.backdrop, self.backdrop.as_mut())
+            && now.glow == Some(glow.key)
+        {
+            (now.glass, now.bg) = (glass, bg);
+            return;
+        }
+        let new = match rice.backdrop {
+            Some(theme::Backdrop::Picture(p)) => {
+                if let Some(now) = self.backdrop.as_mut().filter(|b| b.id == p.id) {
+                    (now.glass, now.bg) = (glass, bg);
+                    return;
+                }
+                // (Its copies left out for being on screen, and since then they aren't: read again.)
+                if p.levels.is_empty() {
+                    theme::ON_SCREEN.store(self.backdrop.as_ref().map_or(0, |b| b.id), std::sync::atomic::Ordering::Relaxed);
+                    return self.show_theme_colors(ctx, self.settings.colors_now());
+                }
+                let levels = p.levels.into_iter().enumerate().map(|(i, img)| ctx.load_texture(format!("wallpaper-{i}"), img, if i == 0 { surface::SHARP } else { egui::TextureOptions::LINEAR })).collect();
+                Some(surface::Shown { id: p.id, glow: None, own: p.own, levels, glass, bg })
+            }
+            Some(theme::Backdrop::Glow(glow)) => Some(surface::Shown { id: 0, glow: Some(glow.key), own: false, levels: vec![ctx.load_texture("backdrop", glow.img, egui::TextureOptions::LINEAR)], glass, bg }),
+            None => None,
+        };
+        theme::ON_SCREEN.store(new.as_ref().map_or(0, |b| b.id), std::sync::atomic::Ordering::Relaxed);
+        self.backdrop_was = views::put_away(&mut self.dressed, self.backdrop_was.as_ref(), self.backdrop.take(), Instant::now());
+        self.backdrop = new;
+    }
+
     /// Re-derives the theme whenever the desktop wallpaper changes.
     fn watch_wallpaper(&self, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
             let mut seen = None;
             loop {
-                let path = theme::wallpaper_path();
+                let path = theme::picture_path();
                 let key = (path.as_deref().and_then(theme::modified), path);
                 if seen.as_ref() != Some(&key) {
                     seen = Some(key);
@@ -3959,6 +4048,7 @@ impl App {
         self.load_id.fetch_add(1, Ordering::Relaxed);
         (self.api, self.player, self.reconnecting) = (None, None, None);
         self.notice = Some("Spotify ended noobify's sign-in (its access was removed, or it was signed in again elsewhere). Sign in to carry on: your library and pages are kept.".into());
+        self.welcome.reopen_music();
     }
 
     /// Signs in on a worker thread: silently with a stored token, else through the browser.
@@ -3990,6 +4080,7 @@ impl App {
     }
 
     fn signed_in(&mut self, ctx: &egui::Context, auth: Arc<Auth>) {
+        self.welcome.left();
         // The library as it was last time, until the fresh one arrives.
         // (Less what was taken out of noobify since it was kept.)
         let hidden = hidden_ids();
@@ -4227,6 +4318,7 @@ impl App {
     /// Starts noobify as a YouTube player: everything but the Spotify library, search
     /// and radio. Remembered, until Spotify is connected from the account menu.
     fn start_without_spotify(&mut self, ctx: &egui::Context) {
+        self.welcome.left();
         config::update(|c| c.youtube_only = true);
         self.no_spotify = true;
         let_go_of_spotify();
@@ -4276,6 +4368,7 @@ impl App {
         crate::bank::clear_pages(false);
         self.nav = None;
         self.page = Page::default();
+        self.welcome.reopen_music();
     }
 
     /// Navigates to `nav`, remembering the current page for the back button.
@@ -4461,7 +4554,7 @@ impl App {
         self.playing_from = None;
         dig::covers_asked_on_leaving(&mut self.covers_asked, &mut lock(&self.covers_failed));
         // (Home's rows that ask YouTube may be made again while it is being opened.)
-        dig::set_home_shown(matches!(nav, Nav::Home) && !self.mini && in_view(ctx));
+        dig::set_home_shown(matches!(nav, Nav::Home) && in_view(ctx));
 
         // Pages that need no network.
         match &nav {
@@ -5037,6 +5130,7 @@ impl App {
                         // The quick-access grid, from what is on this PC alone (see `home::grid`):
                         // it shows at once, offline too, and waits for no service.
                         let folder_lists: Vec<Card> = playlists.iter().filter(|c| crate::folders::fills(&c.id)).cloned().collect();
+                        let newcomer = dig::newcomer();
                         let grid = home::grid(liked_card(), &row, &playlists, &folder_lists);
                         let quick = |_: &[Card]| -> Vec<(Kind, Card)> { grid.clone() };
                         // `--home-kept` (a developer switch, for filming with `--net`): Home is
@@ -5049,6 +5143,12 @@ impl App {
                             return Ok(());
                         }
                         send(Msg::Page(id, Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() }));
+                        // Nothing played yet: Home leads with what everyone is playing, its
+                        // heading there at once and its songs as they come.
+                        let popular = |cards: Vec<Card>, note: &str| Section { slot: HOME_SLOT_POPULAR, note: note.into(), ..shelf(if newcomer { POPULAR_NOW } else { "Popular this month around what you play" }, Kind::YtVideo, cards) };
+                        if newcomer {
+                            send(Msg::Section(id, popular(Vec::new(), "Finding what people are playing\u{2026}")));
+                        }
                         // YouTube's picks take a few seconds, so they are fetched alongside.
                         // They are made again at most every half hour, and only while Home
                         // is being opened or is the page showing (see `dig::HOME_ASKS_EVERY`);
@@ -5117,7 +5217,9 @@ impl App {
                         // What is being played a lot right now, around what was played here.
                         let mut trending = trending.join().ok().flatten().map(|t| (*t).clone()).unwrap_or_default();
                         if !trending.songs.is_empty() {
-                            send(Msg::Section(id, shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
+                            send(Msg::Section(id, popular(std::mem::take(&mut trending.songs), "")));
+                        } else if newcomer {
+                            send(Msg::Section(id, popular(Vec::new(), "Popular songs show up here once you're online.")));
                         }
                         // A couple of them make no shelf.
                         if trending.flips.len() >= 5 {
@@ -5853,7 +5955,7 @@ impl App {
         }
         let was = said.map_or(youtube::Pace::Calm, |(p, _)| p);
         // (Nor just after "YouTube is back": the asks counted are from before the hold.)
-        let now = if youtube::refused() || limits::YOUTUBE.back_within(30) { youtube::Pace::Calm } else { youtube::pace() };
+        let now = if youtube::refused() || limits::YOUTUBE_MEDIA.back_within(30) { youtube::Pace::Calm } else { youtube::pace() };
         // "Changing songs quickly" only when songs are being started quickly: not after
         // opening pages (an artist's or an album's asks YouTube too) or a search.
         let skipping = crate::player::starts_within(Duration::from_secs(60)) >= 4;
@@ -5879,13 +5981,13 @@ impl App {
             if service != "YouTube" {
                 continue;
             }
-            let words = if held { format!(concat!("{}. Songs on ", crate::os::this_pc!(), ", and stand-ins from elsewhere, still play."), limits::words(service, limits::YOUTUBE.minutes())) } else { format!("{}.", limits::back_words(service)) };
+            let words = if held { format!(concat!("{}. Songs on ", crate::os::this_pc!(), ", and stand-ins from elsewhere, still play."), limits::words(service, limits::YOUTUBE_MEDIA.minutes())) } else { format!("{}.", limits::back_words(service)) };
             self.say(words, None);
             // Back: a song stopped on YouTube's limit no longer says so (clicked again,
             // it comes from YouTube as usual).
             if !held && let Some(p) = &self.player {
                 let mut s = p.state.locked();
-                if s.failed && s.error.as_deref().is_some_and(|e| limits::is_limit_words(e, "YouTube") || e == youtube::NO_SOUND_COPY) {
+                if s.failed && s.error.as_deref().is_some_and(|e| limits::is_limit_words(e, "YouTube") || e == youtube::NO_SOUND_COPY || e == youtube::ONLY_TAKES) {
                     (s.failed, s.error) = (false, None);
                 }
             }
@@ -5917,10 +6019,10 @@ impl App {
         }
         // What the listener's "Try now" found, said once. (Its being back is said above.)
         static CHECKED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-        if let Some(limits::Check::Found(found, at)) = limits::YOUTUBE.check()
+        if let Some(limits::Check::Found(found, at)) = limits::YOUTUBE_MEDIA.check()
             && found != limits::Probe::Back
             && std::mem::replace(&mut *CHECKED.lock().unwrap(), at) < at
-            && let Some(words) = limits::YOUTUBE.check_words()
+            && let Some(words) = limits::YOUTUBE_MEDIA.check_words()
         {
             self.say(words, None);
             self.check_said = self.toast.as_ref().map(|(at, _)| *at);
@@ -6227,12 +6329,12 @@ impl App {
                 }
             }
             for url in urls {
-                let bytes = crate::http::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
-                // YouTube answers a missing size with a tiny grey placeholder.
-                let Some(bytes) = bytes.filter(|b| b.len() > 3000) else { continue };
-                if let Some((image, cover)) = theme::art_backdrop(&bytes, wide) {
+                // (A file of the listener's own has its cover on this PC.)
+                let bytes = if url.starts_with("file://") { crate::art::picture(&url).ok().map(|b| b.to_vec()) } else { crate::http::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok()) };
+                let Some(bytes) = bytes.filter(|b| is_cover(&url, b.len())) else { continue };
+                if let Some((image, cover, accents)) = theme::art_backdrop(&bytes, wide) {
                     vibe::cover(&uri, cover);
-                    let _ = tx.send(Msg::Backdrop(uri, url, image));
+                    let _ = tx.send(Msg::Backdrop(uri, url, image, accents));
                     ctx.request_repaint();
                     return;
                 }
@@ -6241,6 +6343,15 @@ impl App {
             let _ = tx.send(Msg::NoBackdrop(uri));
             ctx.request_repaint();
         });
+    }
+
+    /// No song's cover behind the window any more, nor its accents.
+    fn drop_cover(&mut self, ctx: &egui::Context) {
+        theme::song_accents(ctx, None);
+        theme::note_cover(None);
+        overlay::note_cover(None);
+        self.cover_fade.show(None);
+        self.big_art = None;
     }
 
     /// Starts working out the tempo, key and samples of `track`, unless already asked.
@@ -6313,7 +6424,7 @@ impl App {
             Duration::ZERO
         };
         // Made ready while nothing else is going on; at once if For You is on screen.
-        let shown = self.side_open() && !self.side_party && self.queue_tab == 1;
+        let shown = self.queue_shown() && self.queue_tab == 1;
         let find = move || {
             std::thread::sleep(wait);
             let key = format!("for-you {}", track.uri);
@@ -6336,53 +6447,6 @@ impl App {
         } else {
             jobs::later(jobs::Pri::Idle, find);
         }
-    }
-
-    /// Switches between the full window and a small player that stays on top.
-    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
-        use egui::ViewportCommand as Cmd;
-        // (Its own move: a pinned window is held at its new place once it settles.)
-        pin::moving();
-        let (outer, inner, monitor, maximized) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.outer_rect, v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false))
-        });
-        // Keeps a window of `size` wholly on the screen.
-        let on_screen = |at: egui::Pos2, size: egui::Vec2| match monitor {
-            Some(m) => egui::pos2(at.x.clamp(0.0, (m.x - size.x).max(0.0)), at.y.clamp(0.0, (m.y - size.y).max(0.0))),
-            None => at,
-        };
-        if on {
-            // Remember the full window exactly as it is, to put it back later. (In
-            // screen points, so a size changed meanwhile puts it back the same.)
-            self.full_place = Some((outer.map(|r| scale::to_screen(r.min.to_vec2()).to_pos2()), inner.map_or(egui::vec2(1280.0, 800.0), |r| scale::to_screen(r.size())), maximized));
-            let size = egui::vec2(420.0, 128.0);
-            ctx.send_viewport_cmd(Cmd::Maximized(false));
-            ctx.send_viewport_cmd(Cmd::MinInnerSize(scale::MINI_MIN));
-            ctx.send_viewport_cmd(Cmd::InnerSize(size));
-            // The mini player returns to wherever it was last left.
-            if let Some([x, y]) = config::load().mini_pos {
-                ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(scale::from_screen(ctx, egui::pos2(x, y)), size)));
-            }
-        } else {
-            if let Some(at) = outer.map(|r| scale::to_screen(r.min.to_vec2())) {
-                config::update(|c| c.mini_pos = Some([at.x, at.y]));
-            }
-            let (at, size, was_maximized) = self.full_place.take().unwrap_or((None, egui::vec2(1280.0, 800.0), false));
-            let (at, size) = (at.map(|at| scale::from_screen(ctx, at)), size / ctx.zoom_factor());
-            ctx.send_viewport_cmd(Cmd::MinInnerSize(scale::LEAST));
-            ctx.send_viewport_cmd(Cmd::InnerSize(size.max(scale::FULL_MIN)));
-            // Back where the full window was; with nowhere remembered, the middle of
-            // the screen rather than wherever the mini player happened to be.
-            let at = at.or(monitor.map(|m| egui::pos2((m.x - size.x) / 2.0, (m.y - size.y) / 2.0)));
-            if let Some(at) = at {
-                ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(at, size)));
-            }
-            if was_maximized {
-                ctx.send_viewport_cmd(Cmd::Maximized(true));
-            }
-        }
-        self.mini = on;
     }
 
     fn is_liked(&self, uri: &str) -> bool {
@@ -6900,6 +6964,12 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // Songs liked, or no longer, on the linked phone.
+        for t in companion_live::take_likes() {
+            let on = !self.is_liked(&t.uri);
+            self.set_liked(t, on);
+        }
+        companion_live::liked_there(|| self.liked.iter().filter(|(uri, on)| **on && !self.unliked.contains(*uri)).map(|(uri, _)| uri.clone()).collect());
         // The volume can be set from outside (remote.rs): the slider follows the player.
         if let Some(v) = self.player.as_ref().map(|p| p.volume()).filter(|v| (v - self.volume).abs() > 0.0005) {
             self.volume = v;
@@ -7021,14 +7091,14 @@ impl App {
             }
             match msg {
                 Msg::Rice(rice) => {
-                    theme::apply(ctx, rice.palette);
+                    // (What the tiles and visualisers are drawn on, to keep their colours off it.)
+                    theme::note_backdrop(&rice);
+                    if theme::apply(ctx, rice.palette) {
+                        self.art_for.clear(); // mixed again, with the new background
+                    }
                     // The taskbar icon follows the wallpaper too.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(theme::icon(rice.palette)))));
-                    // The old one fades out under the new, as the colours do.
-                    self.backdrop_was = views::put_away(&mut self.dressed, self.backdrop_was.as_ref(), self.backdrop.take(), Instant::now());
-                    // (What the visualisers are drawn on, to keep their colours off it.)
-                    theme::note_backdrop(rice.backdrop.as_ref());
-                    self.backdrop = rice.backdrop.map(|img| ctx.load_texture("backdrop", img, egui::TextureOptions::LINEAR));
+                    self.show_backdrop(ctx, rice);
                 }
                 // Approved just as it was dropped for another way in: let go of.
                 Msg::Auth(Ok(_)) if !self.signing_in => self.sign_in_cancelled = false,
@@ -7050,6 +7120,7 @@ impl App {
                     self.signing_in = false;
                     if !std::mem::take(&mut self.sign_in_cancelled) {
                         self.notice = Some(e);
+                        self.welcome.reopen_music();
                     }
                 }
                 Msg::Me(name) => self.user = name,
@@ -7236,18 +7307,18 @@ impl App {
                         facts.samples = Some((uses, used_by));
                     }
                 }
-                Msg::Backdrop(uri, url, image) => {
+                Msg::Backdrop(uri, url, image, accents) => {
                     if uri == self.art_for {
+                        theme::song_accents(ctx, accents);
                         theme::note_cover(Some(&image));
+                        overlay::note_cover(Some(ctx.load_texture("overlay-cover", theme::art_vivid(&image), egui::TextureOptions::LINEAR)));
                         self.cover_fade.show(Some(ctx.load_texture("art-backdrop", image, egui::TextureOptions::LINEAR)));
                         self.big_art = Some((uri, url));
                     }
                 }
                 Msg::NoBackdrop(uri) => {
                     if uri == self.art_for {
-                        theme::note_cover(None);
-                        self.cover_fade.show(None);
-                        self.big_art = None;
+                        self.drop_cover(ctx);
                     }
                 }
                 Msg::Toast(text) => {
@@ -7315,6 +7386,7 @@ impl App {
                 Msg::ImportedPlaylists(results) => self.imported_playlists(ctx, results),
                 Msg::Guessed(said) => self.suggested(said),
                 Msg::Parcel(said) => self.parcelled(ctx, said),
+                Msg::Studio(said) => self.studio_said(ctx, said),
                 Msg::LibraryImported(said) => {
                     self.toast = Some((Instant::now(), said));
                     self.stats = None;
@@ -7503,6 +7575,11 @@ impl App {
                         _ => {}
                     }
                     self.page_error = result.err();
+                    // A channel whose uploads couldn't be listed shows what is here of
+                    // theirs, under why (see `artists`).
+                    if let (Some(Nav::Artist(r @ ArtistRef::Channel(_))), Some(_), true) = (&self.nav, &self.page_error, self.page.tracks.is_empty()) {
+                        self.page.tracks = artists::ArtistViewModel::of(r, &artists::pool()).tracks;
+                    }
                     if self.page_error.is_none() {
                         // As fetched, it is as it was when asked for: what was changed
                         // here meanwhile (see `as_changed_here`) is still so.
@@ -7787,6 +7864,25 @@ impl App {
         self.recent = Self::demo_tracks().into_iter().rev().take(20).collect();
         // (While YouTube limits noobify, some of its songs have stand-ins, none looked up.)
         standin::demo(&Self::demo_tracks());
+        let mut queue = Self::demo_tracks();
+        // `--long-names`: the queue's songs called as long as real ones are, every other
+        // one liked.
+        if crate::args::all().any(|a| a == "--long-names") {
+            let named = [("Conversations We Never Finished on the Last Train Home (Extended Version)", "Marguerite Delacroix-Whitfield, The Northern Harbour Ensemble"), ("Everything the Lighthouse Keeper Remembered About That Winter", "Sundial Choir, Neon Pines, The Wireframes")];
+            for (i, t) in queue.iter_mut().enumerate() {
+                (t.name, t.artists) = (format!("{}{}", ["", "Reprise: "][i / 2 % 2], named[i % 2].0), named[i % 2].1.into());
+                t.credits.clear();
+                self.liked.insert(t.uri.clone(), i % 2 == 0);
+            }
+        }
+        // `--scripts`: the queue's songs in the scripts and signs a font picked may not have.
+        if crate::args::all().any(|a| a == "--scripts") {
+            let named = [("真夜中のドア", "松原みき"), ("밤편지", "아이유"), ("月亮代表我的心", "鄧麗君"), ("Ночной поезд 🚆", "Кино"), ("Ångström & Çelik", "Sigur Rós"), ("Summer 🌊🌴 ’24", "Ωmega ♥")];
+            for (t, (name, by)) in queue.iter_mut().zip(named.into_iter().cycle()) {
+                (t.name, t.artists) = (name.into(), by.into());
+                t.credits.clear();
+            }
+        }
         let repaint = ctx.clone();
         if let Ok(p) = PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
             // `--video <id>` puts a YouTube video on, to look at the music video player;
@@ -7803,8 +7899,8 @@ impl App {
                 // playing from 0:12 on, its lyrics and clock moving, though nothing is
                 // heard (for the site's clips).
                 None => match crate::args::all().skip_while(|a| a != "--playing").nth(1).and_then(|s| s.parse::<f32>().ok()) {
-                    Some(from) => p.seem_playing(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }, (from * 1000.0) as u32),
-                    None => p.play_tracks(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }),
+                    Some(from) => p.seem_playing(queue, if show_set().is_some() { 0 } else { 2 }, (from * 1000.0) as u32, !crate::args::all().any(|a| a == "--paused")),
+                    None => p.play_tracks(queue, if show_set().is_some() { 0 } else { 2 }),
                 },
             }
             // `--shuffle on` / `--shuffle smart`: the demo's list shuffled, or smart
@@ -7925,7 +8021,34 @@ impl App {
         // `--try-now`: "Try now" pressed at the start, while YouTube limits noobify (with
         // `--pretend-limit`, nothing is sent: it is found still limited).
         if crate::args::all().any(|a| a == "--try-now") {
-            limits::YOUTUBE.try_now();
+            limits::YOUTUBE_MEDIA.try_now();
+        }
+        // Looks at a limit (with `--pretend-limit`): `--bar-error only-takes` (or
+        // `no-copy`) has the song on now not played for it, `--offer-take` offers its
+        // closest take besides, `--unlisted` has the open channel's uploads refused, with
+        // songs of theirs kept here, and `--limit-log` opens the log as a report.
+        let bar_error = match crate::args::all().skip_while(|a| a != "--bar-error").nth(1).as_deref() {
+            Some("only-takes") => Some(youtube::ONLY_TAKES),
+            Some(_) => Some(youtube::NO_SOUND_COPY),
+            None => None,
+        };
+        if let (Some(e), Some(player)) = (bar_error, &self.player) {
+            let mut s = player.state.locked();
+            (s.playing, s.failed, s.error) = (false, true, Some(e.to_owned()));
+            if let Some(t) = s.current().cloned() {
+                // (As the player does: see `Engine::song_failed`.)
+                standin::nobody_has(&t.uri);
+                if crate::args::all().any(|a| a == "--offer-take") {
+                    youtube::offer_demo(&t, &format!("{} (Hardstyle Remix)", t.name), "Harbour Edits");
+                }
+            }
+        }
+        if crate::args::all().any(|a| a == "--unlisted") {
+            self.page_error = Some(limits::words("YouTube", 24));
+            self.page.tracks.truncate(3);
+        }
+        if crate::args::all().any(|a| a == "--limit-log") {
+            self.feedback = Some(feedback::Draft::rate_limit_log());
         }
         // "Choose a version" for the demo's song, with versions from everywhere (YouTube's
         // left out while it limits noobify); `--versions live` looks them up for real.
@@ -7959,7 +8082,7 @@ impl App {
             self.open_save_to(ctx, Self::demo_tracks().remove(2), egui::Rect::from_center_size(egui::pos2(300.0, 659.0), egui::vec2(26.0, 26.0)));
         }
         if crate::args::all().any(|a| a == "--no-queue") {
-            self.show_queue = false;
+            self.side = fluid::Side::Hidden;
         }
         // `--party`: a listening party to look at, hosted here, with friends in it who
         // aren't really there (nothing goes to the relay). `--party queue` opens on its
@@ -7968,8 +8091,14 @@ impl App {
         if crate::args::all().any(|a| a == "--party") {
             let coming = self.player.as_ref().map(|p| p.state.locked().coming(6)).unwrap_or_default();
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
+            crate::party_chat::demo();
             let queue = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
-            (self.show_queue, self.queue_drawer, self.side_party) = (true, true, !queue);
+            (self.side, self.queue_drawer, self.side_party) = (fluid::Side::Expanded, true, !queue);
+            // (`--party-chat`: on its chat, or on the rail, see `party_chat::demo`.)
+            self.side_chat = crate::args::all().skip_while(|a| a != "--party-chat").nth(1).is_some_and(|how| !queue && !matches!(how.as_str(), "bubbles" | "party"));
+            if crate::args::all().any(|a| a == "--party-rail") {
+                (self.side, self.queue_drawer, self.side_party) = (fluid::Side::Minimized, false, false);
+            }
         }
         // `--party-recap [rich|small|old|crowd] [past|mix]`: the recap of a made-up
         // party, as one shows when your time in it ends (see `party_log::demo_recap`);
@@ -7981,7 +8110,7 @@ impl App {
             let songs = self.player.as_ref().map(|p| p.state.locked().queue.clone()).unwrap_or_default();
             crate::party_log::demo_recap(&songs, how, !has("past") && !has("mix"));
             if has("past") {
-                (self.show_queue, self.queue_drawer, self.side_party) = (true, true, true);
+                (self.side, self.queue_drawer, self.side_party) = (fluid::Side::Expanded, true, true);
             }
             if has("mix") && let Some(r) = crate::party_log::past().first() {
                 self.open(ctx, Nav::YouTube(crate::recap::mix_link(r.id())));
@@ -8995,6 +9124,16 @@ mod soundcloud_late_tests {
     }
 }
 #[cfg(test)]
+mod cover_size_tests {
+    #[test]
+    fn a_small_cover_of_ones_own_is_a_cover_and_youtubes_grey_one_is_not() {
+        use super::is_cover;
+        assert!(is_cover("file:///music/cover.png", 420) && is_cover("https://i.ytimg.com/vi/a/hq720.jpg", 3001));
+        assert!(!is_cover("https://i.ytimg.com/vi/a/hq720.jpg", 1097));
+    }
+}
+
+#[cfg(test)]
 mod dig_key_tests {
     use super::{dig, dig_key, discogs};
 
@@ -9293,11 +9432,10 @@ mod history_tests {
     /// listener was, kept for the back button.
     #[test]
     fn a_party_members_stats_card_opens_its_page_with_a_way_back() {
-        let views = include_str!("views.rs");
-        let code = &views[..views.find("#[cfg(test)]").unwrap()];
-        let at = code.find("crate::member_stats::show(ui.ctx(), &party)").expect("the member's card");
+        let code = include_str!("views/party.rs");
+        let at = code.find("crate::member_stats::show(ctx, party)").expect("the member's card");
         let then = &code[at..at + 200];
-        assert!(then.contains("self.open(ui.ctx(), nav);") && !then.contains("self.go("), "{then}");
+        assert!(then.contains("self.open(ctx, nav);") && !then.contains("self.go("), "{then}");
     }
 
     /// Back and Forward keep the last `HISTORY_KEPT` pages, the oldest let go of
@@ -9598,6 +9736,20 @@ mod playlist_page_tests {
         assert!(page[..page.find("self.page_offline").unwrap()].contains("lists_as_now(&mut page, &self.playlists, &hidden_ids());"));
         let section = &code[code.find("                Msg::Section(id, s) if id == current => {").unwrap()..];
         assert!(section[..section.find("\n                }\n").unwrap()].contains("lists_as_now(page, &self.playlists, &hidden_ids());"));
+    }
+
+    /// Home leads with "Popular this month" for someone who has played nothing: its heading
+    /// at once, with a line in place of the songs until they come, and one row of it.
+    #[test]
+    fn a_newcomers_home_has_what_is_popular_this_month() {
+        assert_eq!(POPULAR_NOW, "Popular this month");
+        let popular = |cards: Vec<Card>, note: &str| Section { slot: HOME_SLOT_POPULAR, note: note.into(), ..shelf(POPULAR_NOW, Kind::YtVideo, cards) };
+        let mut page = Page::default();
+        put_section(&mut page, popular(Vec::new(), "Finding"));
+        put_section(&mut page, shelf("Scenes right now", Kind::YtList, Vec::new()));
+        put_section(&mut page, popular(vec![Card { id: "youtube:popular0001".into(), ..Default::default() }], ""));
+        assert_eq!(page.sections.iter().map(|s| (s.title.as_str(), s.cards.len(), s.note.as_str())).collect::<Vec<_>>(), [(POPULAR_NOW, 1, ""), ("Scenes right now", 0, "")]);
+        assert!(![SLOT_ARTISTS, SLOT_ALBUMS, SLOT_PLAYLISTS, SLOT_LIBRARY, SLOT_YOUTUBE, SLOT_SOUNDCLOUD].contains(&HOME_SLOT_POPULAR));
     }
 
     /// The library kept for the next start holds Spotify's own alone. One followed here

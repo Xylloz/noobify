@@ -1,10 +1,13 @@
-//! Pinning the window: the pin in the top bar (and on the mini player) keeps noobify
+//! Pinning the window: the pin in the top bar keeps noobify
 //! over other windows and holds it where it is, the same size, until it is unpinned.
 //! What pinning does can be narrowed from the pin's right-click menu: only staying on
 //! top, or only staying put. A pinned window comes back pinned, in the same place.
 //!
 //! While locked, the window can't be dragged, resized or maximised from noobify, and
 //! if anything else moves it (Windows' snapping keys, say) it goes back.
+//!
+//! The monitors are known here, so where the overlay goes on them is worked out here too
+//! (`Monitor`): held to their edges as it is dragged, and brought back from one unplugged.
 
 use crate::config;
 use eframe::egui::{self, Context, Pos2, Ui};
@@ -17,7 +20,7 @@ struct State {
     top: bool,
     lock: bool,
     /// The place being held, once known, in screen points (see `scale`). Taken again
-    /// shortly after noobify itself moves the window (into or out of the mini player).
+    /// shortly after what pinning does is changed.
     at: Option<Pos2>,
     /// Frames to wait before taking the place, while the window settles.
     settle: u32,
@@ -53,7 +56,7 @@ pub fn start_at() -> Option<[f32; 2]> {
 /// A monitor as Windows has it: its area in pixels, the part of it left to windows
 /// (all but the taskbar), and its display scale (1.5 at 150%).
 #[derive(Clone, Copy, Debug)]
-struct Screen {
+pub(crate) struct Screen {
     left: i32,
     top: i32,
     right: i32,
@@ -116,8 +119,14 @@ fn hold(at: Pos2, now: Pos2, screens: &[Screen]) -> Hold {
 /// give every place in the main monitor's points.
 #[cfg(windows)]
 fn screens() -> Vec<Screen> {
+    monitors().into_iter().map(|m| m.screen).collect()
+}
+
+/// The same, each with its name.
+#[cfg(windows)]
+pub fn monitors() -> Vec<Monitor> {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     type SetAwareness = unsafe extern "system" fn(isize) -> isize;
     type GetDpi = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
@@ -155,12 +164,14 @@ fn screens() -> Vec<Screen> {
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut found as *mut Vec<HMONITOR> as LPARAM) };
     let mut out = Vec::new();
     for m in found {
-        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let mut named: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        named.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         let (mut x, mut y) = (0u32, 0u32);
-        if unsafe { GetMonitorInfoW(m, &mut info) } != 0 && unsafe { dpi(m, EFFECTIVE, &mut x, &mut y) } >= 0 && x > 0 {
-            let (r, w) = (info.rcMonitor, info.rcWork);
-            out.push(Screen { left: r.left, top: r.top, right: r.right, bottom: r.bottom, work: [w.left, w.top, w.right, w.bottom], scale: x as f32 / 96.0 });
+        if unsafe { GetMonitorInfoW(m, &mut named as *mut MONITORINFOEXW as *mut MONITORINFO) } != 0 && unsafe { dpi(m, EFFECTIVE, &mut x, &mut y) } >= 0 && x > 0 {
+            let (r, w) = (named.monitorInfo.rcMonitor, named.monitorInfo.rcWork);
+            let screen = Screen { left: r.left, top: r.top, right: r.right, bottom: r.bottom, work: [w.left, w.top, w.right, w.bottom], scale: x as f32 / 96.0 };
+            let name = String::from_utf16_lossy(&named.szDevice).trim_end_matches('\0').to_owned();
+            out.push(Monitor { name, screen });
         }
     }
     out
@@ -181,19 +192,118 @@ fn screens() -> Vec<Screen> {
     Vec::new()
 }
 
-/// noobify is about to move the window itself: the place held is taken again once it
-/// has settled.
-pub fn moving() {
+/// The monitors as X has them, the main one first (none without an X display). Only the
+/// overlay goes by these: a pinned window is held by the window manager's own say.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn monitors() -> Vec<Monitor> {
+    crate::overlay::system::x11_monitors().unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+pub fn monitors() -> Vec<Monitor> {
+    Vec::new()
+}
+
+/// A monitor, by the name the system has for it.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+    pub name: String,
+    pub(crate) screen: Screen,
+}
+
+/// A display scale there can be: what else a system may say is taken as 100%.
+fn sound(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale.clamp(0.25, 8.0) } else { 1.0 }
+}
+
+/// Back to pixels from the wider numbers places are reckoned in: settings may hold any.
+pub fn px(v: i64) -> i32 {
+    v.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+}
+
+/// `v` moved as little as has all of `size` between `from` and `to` (its start, where it is
+/// larger than that).
+fn between(v: i64, size: i32, from: i32, to: i32) -> i32 {
+    px(v.min(i64::from(to) - i64::from(size)).max(from.into()))
+}
+
+impl Monitor {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn new(name: String, [left, top, right, bottom]: [i32; 4], work: [i32; 4], scale: f32) -> Self {
+        Monitor { name, screen: Screen { left, top, right, bottom, work, scale: sound(scale) } }
+    }
+
+    pub fn has_room(&self) -> bool {
+        let [l, t, r, b] = self.screen.work;
+        l < r && t < b
+    }
+
+    /// Its corner, in pixels.
+    pub fn corner(&self) -> [i32; 2] {
+        [self.screen.left, self.screen.top]
+    }
+
+    /// The part of it left to windows, in pixels.
+    pub fn work(&self) -> [i32; 4] {
+        self.screen.work
+    }
+
+    fn away(&self, p: [i64; 2]) -> i64 {
+        let s = &self.screen;
+        let off = |v: i64, from: i32, to: i32| (i64::from(from) - v).max(v - (i64::from(to) - 1)).max(0);
+        off(p[0], s.left, s.right).saturating_pow(2).saturating_add(off(p[1], s.top, s.bottom).saturating_pow(2))
+    }
+}
+
+/// How near an edge the overlay is drawn to it, and how far from it it then stands, in
+/// points of the monitor it is on.
+pub const EDGE: f32 = 14.0;
+const PULL: f32 = 14.0;
+
+/// The one of `all` that a window at `at`, `size` big, is on: the one its middle is on, or
+/// else is nearest to.
+pub fn monitor_of(all: &[Monitor], at: [i32; 2], size: [i32; 2]) -> Option<&Monitor> {
+    let middle = [0, 1].map(|i| i64::from(at[i]) + i64::from(size[i]) / 2);
+    // (One without any room is no place to be.)
+    all.iter().filter(|m| m.has_room()).min_by_key(|m| m.away(middle))
+}
+
+/// Where a window dragged to `at` goes: held `EDGE` from an edge of its monitor's room (the
+/// taskbar's taken off) that it comes near, both edges in a corner, and to the middle of a
+/// side. All of it in pixels, whatever scale each monitor is at.
+pub fn snapped(all: &[Monitor], at: [i32; 2], size: [i32; 2]) -> [i32; 2] {
+    let Some(m) = monitor_of(all, at, size) else { return at };
+    let pixels = |points: f32| (points * sound(m.screen.scale)).round() as i64;
+    let one = |v: i32, size: i32, from: i32, to: i32| {
+        let [v, size, from, to] = [v, size, from, to].map(i64::from);
+        let near = [from + pixels(EDGE), to - pixels(EDGE) - size, from + (to - from - size) / 2];
+        // (Past an edge too, but not on its way to the next monitor.)
+        px(near.into_iter().filter(|n| (n - v).abs() <= pixels(EDGE + PULL)).min_by_key(|n| (n - v).abs()).unwrap_or(v))
+    };
+    let w = m.screen.work;
+    [one(at[0], size[0], w[0], w[2]), one(at[1], size[1], w[1], w[3])]
+}
+
+/// Where a window left at `at` goes with the monitors that there are now: there, if all of
+/// it is in one's room; or else the nearest place that is. From one since unplugged that is
+/// on the nearest one left.
+pub fn brought_back(all: &[Monitor], at: [i32; 2], size: [i32; 2]) -> [i32; 2] {
+    let Some(m) = monitor_of(all, at, size) else { return at };
+    let w = m.screen.work;
+    [between(at[0].into(), size[0], w[0], w[2]), between(at[1].into(), size[1], w[1], w[3])]
+}
+
+/// The place held is taken again once the window has settled.
+fn moving() {
     let mut s = state();
     s.at = None;
     s.settle = 20;
 }
 
 /// Each frame: keeps the window's level, and a locked window where it was pinned.
-pub fn keep(ctx: &Context, mini: bool) {
+pub fn keep(ctx: &Context) {
     let mut s = state();
-    // (The mini player always stays on top.)
-    let top = mini || (s.pin && s.top);
+    let top = s.pin && s.top;
     if s.level != Some(top) {
         s.level = Some(top);
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal }));
@@ -228,28 +338,22 @@ pub fn keep(ctx: &Context, mini: bool) {
     };
     if take {
         s.at = Some(now);
-        // (The full window's place is the one it opens at next time.)
-        if !mini {
-            config::update(|c| c.pin_at = Some([now.x, now.y]));
-        }
+        // (The place it opens at next time.)
+        config::update(|c| c.pin_at = Some([now.x, now.y]));
     }
 }
 
 /// The pin, in `rect`: click to pin or unpin, right-click for what pinning does.
-pub fn button(ui: &Ui, rect: egui::Rect, mini: bool) {
+pub fn button(ui: &Ui, rect: egui::Rect) {
     let p = crate::theme::pal();
     let (pin, top, lock) = {
         let s = state();
         (s.pin, s.top, s.lock)
     };
-    let hint = match (pin, mini) {
-        (true, _) => "Unpin (right-click for options)",
-        (false, true) => "Pin in place (right-click for options)",
-        (false, false) => "Pin: stay on top and in place (right-click for options)",
-    };
+    let hint = if pin { "Unpin (right-click for options)" } else { "Pin: stay on top and in place (right-click for options)" };
     // The pin stands upright when pinned, leans when not.
     let glyph = "\u{f08d}";
-    let resp = crate::views::ctl_at(ui, rect, "pin", glyph, if mini { 12.0 } else { 13.0 }, if pin { p.accent } else { p.dim }, hint);
+    let resp = crate::views::ctl_at(ui, rect, "pin", glyph, 13.0, if pin { p.accent } else { p.dim }, hint);
     if pin {
         ui.painter().circle_filled(rect.center_bottom() + egui::vec2(0.0, -2.0), 1.6, p.accent);
     }
@@ -292,7 +396,7 @@ pub fn set(on: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hold, Screen, hold, on_screens, work_around};
+    use super::{Hold, Monitor, Screen, brought_back, hold, monitor_of, on_screens, snapped, work_around};
     use eframe::egui::Pos2;
 
     fn screen(left: i32, top: i32, w: i32, h: i32, scale: f32) -> Screen {
@@ -390,5 +494,54 @@ mod tests {
         assert_eq!(hold(held, rescued, &[main]), Hold::Take);
         // At 150% on the main monitor too: held 2000 points in is off it.
         assert_eq!(hold(Pos2::new(2000.0, 100.0), rescued, &[screen(0, 0, 2560, 1440, 1.5)]), Hold::Take);
+    }
+
+    fn named(name: &str, screen: Screen) -> Monitor {
+        Monitor { name: name.into(), screen }
+    }
+
+    /// Dragged near an edge or into a corner, the overlay stands 14 points off it, in that
+    /// monitor's own pixels, the taskbar's room kept clear; anywhere else it is left alone.
+    #[test]
+    fn the_overlay_is_drawn_to_the_edges_of_the_monitor_it_is_on() {
+        let two = [named("main", screen(0, 0, 1920, 1080, 1.0)), named("big", screen(1920, 0, 3840, 2160, 1.5))];
+        let size = [340, 76];
+        // The four corners of the main one, from a little in and from a little past.
+        assert_eq!(snapped(&two, [5, 30], size), [14, 14]);
+        assert_eq!(snapped(&two, [-9, -9], size), [14, 14]);
+        assert_eq!(snapped(&two, [1555, 25], size), [1920 - 14 - 340, 14]);
+        assert_eq!(snapped(&two, [20, 930], size), [14, 1080 - 48 - 14 - 76]);
+        // One edge alone, and nowhere near one.
+        assert_eq!(snapped(&two, [20, 300], size), [14, 300]);
+        assert_eq!(snapped(&two, [400, 300], size), [400, 300]);
+        // The middle of the top.
+        assert_eq!(snapped(&two, [800, 20], size), [790, 14]);
+        // At 150% it is 21 pixels off, and drawn from half as far again.
+        let size = [510, 114];
+        assert_eq!(snapped(&two, [1960, 40], size), [1920 + 21, 21]);
+        assert_eq!(snapped(&two, [5760 - 510 - 60, 2160 - 48 - 114 - 60], size), [5760 - 510 - 21, 2160 - 48 - 114 - 21]);
+        for (at, off) in [([1920 + 21 + 42, 700], 21), ([1920 + 21 + 43, 700], 21 + 43)] {
+            assert_eq!(snapped(&two, at, size), [1920 + off, 700]);
+        }
+        // With nothing known of the monitors it is where it is.
+        assert_eq!(snapped(&[], [5, 5], size), [5, 5]);
+    }
+
+    /// A monitor unplugged with the overlay on it: it comes to the nearest place on one
+    /// that is left, whole and clear of the taskbar, and one still on a monitor stays.
+    #[test]
+    fn an_overlay_on_a_monitor_since_unplugged_comes_back_onto_one_that_is_there() {
+        let (main, left) = (named("main", screen(0, 0, 1920, 1080, 1.0)), named("left", screen(-2560, 0, 2560, 1440, 1.5)));
+        let size = [340, 76];
+        let both = [main.clone(), left];
+        assert_eq!(brought_back(&both, [-2000, 1200], size), [-2000, 1200]);
+        assert_eq!(monitor_of(&both, [-2000, 1200], size).unwrap().name, "left");
+        let one = [main];
+        assert_eq!(brought_back(&one, [-2000, 1200], size), [0, 1080 - 48 - 76]);
+        assert_eq!(brought_back(&one, [9000, -500], size), [1920 - 340, 0]);
+        assert_eq!(brought_back(&one, [700, 500], size), [700, 500]);
+        assert_eq!(brought_back(&[], [9000, 9000], size), [9000, 9000]);
+        // One larger than the monitor shows its top left.
+        assert_eq!(brought_back(&one, [50, 50], [4000, 3000]), [0, 0]);
     }
 }

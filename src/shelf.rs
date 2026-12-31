@@ -435,6 +435,7 @@ pub fn fill(player: &crate::player::PlayerHandle, uris: Vec<String>) {
         return;
     }
     let total = uris.len();
+    let _over = FillOver;
     for (n, some) in uris.chunks(50).enumerate() {
         *FILLING.locked() = Some((n * 50, total));
         while crate::now_secs().saturating_sub(BUSY.load(std::sync::atomic::Ordering::Relaxed)) < 4 || player.state.locked().loading {
@@ -445,7 +446,27 @@ pub fn fill(player: &crate::player::PlayerHandle, uris: Vec<String>) {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    *FILLING.locked() = None;
+}
+
+/// The filling in is over however it ended, a crash too: the sidebar says no more of it.
+struct FillOver;
+
+impl Drop for FillOver {
+    fn drop(&mut self) {
+        *FILLING.locked() = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_filling_in_that_crashes_is_not_said_to_go_on() {
+    let crashed = std::thread::spawn(|| {
+        let _over = FillOver;
+        *FILLING.locked() = Some((50, 400));
+        std::panic::resume_unwind(Box::new("made to"));
+    });
+    assert!(crashed.join().is_err());
+    assert_eq!(*FILLING.locked(), None);
 }
 
 /// A playlist's name, description and picture, for one opened from a link.

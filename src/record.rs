@@ -29,7 +29,11 @@
 //!
 //! `--viz-still <second>` holds the demo's made-up music (see `views::made_up_music`)
 //! at that second, its peaks with it, so pictures of the visualisers taken in
-//! different runs show the same moment.
+//! different runs show the same moment. `--viz-level 0.3` makes that music as loud as a
+//! quiet verse (1 is as loud as it is made up).
+//!
+//! `--slow 20` has everything that moves take twenty times as long, to film what is over
+//! in a few frames.
 //!
 //! `--record-alpha` keeps the window's see-through parts (Clear's glass) in the
 //! frames: RGBA PNGs whose colours are premultiplied by their alpha, as the window
@@ -80,6 +84,18 @@ pub fn pixels() -> f32 {
 pub fn viz_still() -> Option<f32> {
     static STILL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *STILL.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-still").nth(1).and_then(|s| s.parse().ok()).filter(|_| crate::offscreen()))
+}
+
+/// How loud the made-up music is (`--viz-level`, 1 as it is made up), in a test run.
+pub fn viz_level() -> f32 {
+    static LEVEL: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-level").nth(1).and_then(|s| s.parse().ok()).filter(|_| crate::offscreen()).unwrap_or(1.0))
+}
+
+/// How many times as long what moves takes (`--slow`), in a test run.
+pub fn slow() -> f32 {
+    static SLOW: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(|| crate::args::all().skip_while(|a| a != "--slow").nth(1).and_then(|s| s.parse().ok()).filter(|s: &f32| crate::offscreen() && (1.0..=100.0).contains(s)).unwrap_or(1.0))
 }
 
 /// Times one frame's `ui` for `--frame-times`, from when it is made to when it is

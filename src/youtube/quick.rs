@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn two_consecutive_403s_send_the_third_song_the_thorough_way() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         again();
         // (Each notes which way it was asked.)
         WAYS.lock().unwrap().clear();
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn clean_quick_yt_dlp_download_in_fill_by_resets_quick_403_streak() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         again();
         WAYS.lock().unwrap().clear();
         let quote = if cfg!(windows) { "" } else { "'" };

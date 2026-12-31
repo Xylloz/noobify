@@ -161,7 +161,7 @@ pub fn drive_name(dir: &Path) -> String {
 /// Why nothing can be saved to the bank in `dir` just now.
 pub fn missing_said(dir: &Path) -> String {
     format!(
-        "Your songs are kept on {} ({}), which isn't connected. Nothing is saved to another drive meanwhile: plug it back in, or pick another place in Settings > Library > Offline & cache storage.",
+        "Your songs are kept on {} ({}), which isn't connected. Nothing is saved to another drive meanwhile: plug it back in, or pick another place in Settings > Library > Offline songs & storage.",
         drive_name(dir),
         dir.display()
     )

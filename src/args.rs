@@ -19,10 +19,10 @@ pub const TEST_ARGS: &str = "NOOBIFY_TEST_ARGS";
 pub fn all() -> std::vec::IntoIter<String> {
     static ARGS: OnceLock<Vec<String>> = OnceLock::new();
     // (The sweep's copies of the tests run the app itself, with its switches: see
-    // `views::sweep`.)
+    // `views::sweep`; § is a space within one.)
     #[cfg(test)]
     if let Ok(line) = std::env::var(TEST_ARGS) {
-        return ARGS.get_or_init(|| std::iter::once("noobify".to_owned()).chain(line.split_whitespace().map(str::to_owned)).collect()).clone().into_iter();
+        return ARGS.get_or_init(|| std::iter::once("noobify".to_owned()).chain(line.split_whitespace().map(|word| word.replace('§', " "))).collect()).clone().into_iter();
     }
     ARGS.get_or_init(|| heard(std::env::args().collect(), cfg!(feature = "dev"))).clone().into_iter()
 }

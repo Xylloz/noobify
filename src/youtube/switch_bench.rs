@@ -218,7 +218,7 @@ fn another_version_picked() {
     let Some(out) = crate::args::var_os("NOOBIFY_SWITCH_BENCH") else { return };
     let _turn = crate::limits::tests::lock();
     crate::store::test_profile();
-    crate::limits::tests::open(&crate::limits::YOUTUBE);
+    crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
     make_bank();
     BACKGROUND_GATE.store(true, Ordering::Relaxed);
     *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(60), Duration::from_secs(60)));

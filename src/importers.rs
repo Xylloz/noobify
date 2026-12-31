@@ -999,6 +999,11 @@ pub fn read_path(path: &Path) -> Result<Imported, String> {
     }
 }
 
+/// Asks for what to import, in the system's own dialog: it waits, so off the window's thread.
+pub(crate) fn pick_files() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new().set_title("Pick what to import: Apple Music's Library.xml or privacy export, a CSV of songs, an M3U, or Spotify's data export").add_filter("Music library", &["xml", "csv", "zip", "m3u", "m3u8", "json", crate::bundle::EXT]).pick_files()
+}
+
 impl crate::App {
     /// Imports music libraries from elsewhere: the files `paths` (dropped), or picked
     /// now (Settings' one Import, and Stats' link). Read and saved off the main thread;
@@ -1011,7 +1016,7 @@ impl crate::App {
         crate::pool::spawn(move || {
             let paths = match paths {
                 Some(p) => p,
-                None => match rfd::FileDialog::new().set_title("Pick what to import: Apple Music's Library.xml or privacy export, a CSV of songs, an M3U, or Spotify's data export").add_filter("Music library", &["xml", "csv", "zip", "m3u", "m3u8", "json", crate::bundle::EXT]).pick_files() {
+                None => match pick_files() {
                     Some(p) => p,
                     None => return,
                 },

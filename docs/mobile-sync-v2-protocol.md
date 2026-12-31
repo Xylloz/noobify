@@ -112,7 +112,11 @@ A reader MUST reject any wire shorter than 28 bytes, and any blob whose tag fail
     "dig": { "mode": 0, "sounds": 0, "places": 0, "eras": 0, "depth": 0 },  // the Dig page's filter (u8/u16 bit sets)
     "saved": ["spotify:track:…"]          // liked songs that were found while digging, by uri
   },
-  "lyrics_offsets": [ { "u": "youtube:…", "audio": "<youtube id or ->", "ms": -400 } ]
+  "lyrics_offsets": [ { "u": "youtube:…", "audio": "<youtube id or ->", "ms": -400 } ],
+  "endpoint": {                 // optional, last: where the phone finds this computer
+    "lanCapable": true, "lanVersion": 1, "port": 47823,
+    "lanIps": ["192.168.1.20"], "tailscaleIp": "100.64.0.7"
+  }
 }
 ```
 
@@ -137,6 +141,38 @@ PLAYABLE (the relay's own rule, `relay/src/page.js`):
 
 A track with no PLAYABLE `u` is known only by its title and artists. A reader matches
 it by name, as noobify does with imported songs.
+
+### Endpoint
+
+`endpoint` is optional and was added without a new `v`: readers from before it ignore
+it, and a library without it reads exactly as before. It tells the phone where to ask
+for songs ([`lan-transfer-v1.md`](lan-transfer-v1.md)), so nobody types an address. It
+travels only inside the encrypted payload; the relay never sees it.
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `lanCapable` | boolean | always | `true`: this desktop version can copy songs to a phone, whether or not that is switched on |
+| `lanVersion` | integer | always | the song copy protocol's version: `1` |
+| `port` | integer, 1 to 65535 | only while song copying is on and listening | the port in use |
+| `lanIps` | array of strings, at most 4 | always (`[]` when there are none, or song copying is off) | the computer's own private IPv4 addresses (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), the default route's first |
+| `tailscaleIp` | string | only when the system has an interface in 100.64.0.0/10 and song copying is on | that IPv4 address |
+
+- The names are written exactly so, in this order, as the payload's last field. An
+  absent value is left out, never `null`.
+- Addresses are four decimal numbers with no leading zeros. No host names, no IPv6, no
+  public address, and no address of a virtual or container interface.
+- A writer that supports song copying SHOULD always send `endpoint`. A change of any
+  value is a change of the library: it is sent like an edit, after the same 8 seconds.
+- A reader MUST NOT let `endpoint` stop a sync. A missing one means an older desktop. One
+  that is not an object, or has no boolean `lanCapable`, counts as missing. An address
+  outside the ranges above is left out and the others are kept.
+- The addresses are hints. The phone MUST check the signed ping's proof
+  (`lan-transfer-v1.md`, section 4) before it believes anything found there.
+- The phone tries, in order: Bonjour, each of `lanIps`, then `tailscaleIp`. It says
+  nothing about Tailscale when `tailscaleIp` is absent.
+
+[`mobile-sync-v2-endpoint.vectors.json`](mobile-sync-v2-endpoint.vectors.json) holds
+libraries sealed with and without it, and values a reader must survive.
 
 Privacy rules. Writers MUST follow them, and readers SHOULD enforce them:
 

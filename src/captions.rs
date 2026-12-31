@@ -56,7 +56,7 @@ pub fn fetch(id: &str, title: &str) -> Option<Captions> {
     if crate::youtube::holding_extras() {
         return None;
     }
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::YOUTUBE_MEDIA.gate().ok()?;
     crate::youtube::asked("captions");
     let out = crate::procs::output_within(crate::youtube::yt_dlp(&pass)
         .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--skip-download", "-J", "--"])
@@ -74,7 +74,7 @@ pub fn fetch(id: &str, title: &str) -> Option<Captions> {
     let tracks = if written { subs } else { auto };
     let url = tracks[lang.as_str()].as_array()?.iter().find(|f| f["ext"] == "json3")?["url"].as_str()?.to_owned();
     // (YouTube's own: asked through its gate, as everything of YouTube's is.)
-    let body: Value = crate::youtube::ask_youtube(&crate::limits::YOUTUBE.gate().ok()?, &url, None, 8)?;
+    let body: Value = crate::youtube::ask_youtube(&crate::limits::YOUTUBE_MEDIA.gate().ok()?, &url, None, 8)?;
     read(&body, written)
 }
 

@@ -21,20 +21,25 @@
 //!
 //! An installed copy downloads the setup program the manifest names, and offers it
 //! only once its SHA-256 is the manifest's; restarting then runs it silently and it
-//! starts noobify again (see `[Run]` in installer.iss). A portable copy, unzipped
-//! somewhere of the user's choosing, only says that a newer version is out.
+//! starts noobify again (see `[Run]` in installer.iss). Closing noobify instead installs
+//! it too, and opens nothing (see `setup_args`). A portable copy, unzipped somewhere of
+//! the user's choosing, only says that a newer version is out.
 //!
 //! Release builds look at noobify's own downloads, `https://downloads.noobify.xyz/latest.json`
 //! (package.sh builds that in; release.sh puts the files there, laid out as written at
 //! `hosted_versions`). Builds up to 0.5.0-beta.15 looked at a GitHub repository's
 //! releases, and a build told to still does: both kinds of address are understood.
 //!
-//! An installed copy can also go back to an older version (Settings, Older versions):
-//! the past releases are read from the list beside the manifest (`releases.json`, see
-//! `hosted_versions`) or from GitHub's list of them (see `past_versions`), and
-//! the one picked is fetched and checked the same way as an update, from the manifest
-//! uploaded with it. Once it runs, updates are held there (`Config::update_hold`):
-//! newer versions are offered, not fetched, until the listener chooses to update.
+//! An installed copy can also be put on any version there is (Settings, Versions): the
+//! releases are read from the list beside the manifest (`releases.json`, see
+//! `hosted_versions`) or from GitHub's list of them (see `past_versions`), and the one
+//! picked is fetched and checked the same way as an update, from the manifest uploaded
+//! with it. It is kept as the listener's choice from then on (`Config::pinned_version`):
+//! newer versions are offered, not fetched, until they choose one or the latest.
+//!
+//! What the listener asks for always wins: each thing asked for is a `Job`, which ends
+//! the one before it wherever that is, and one that has ended changes nothing more.
+//! What a version found means for this copy is decided in one place (`decide`).
 
 use crate::config;
 use eframe::egui;
@@ -43,8 +48,8 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 pub const CURRENT: &str = env!("NOOBIFY_VERSION");
 // What noobify says it is when it asks for its manifests and list of releases (and
@@ -52,10 +57,17 @@ pub const CURRENT: &str = env!("NOOBIFY_VERSION");
 // (0.3.6.1, not Cargo's 0.3.6+1), so noobify's own server can tell which versions are
 // looking (see `http::USER_AGENT`; MusicBrainz wants the address after it).
 use crate::http::USER_AGENT;
-/// A day between looks, and an hour between asking whether a day has passed: noobify
-/// can stay open for days, or be asleep with the computer when one ends.
+/// How long between looks for an update, in seconds. (One that finds nothing changed is
+/// answered with no manifest at all: see `Kept`.)
+const POLL: u64 = 20 * 60;
+/// How often it is asked whether one is due: noobify can be asleep with the computer
+/// when that comes, so it is known within this of waking.
+const TICK: Duration = Duration::from_secs(30);
 const DAY: u64 = 86_400;
-const HOUR: Duration = Duration::from_secs(3600);
+/// A download nothing arrives of for this long is given up, and tried again later.
+const STALL: Duration = Duration::from_secs(60);
+/// The longest one may take in all, on a slow connection.
+const DOWNLOAD_MOST: Duration = Duration::from_secs(6 * 3600);
 /// No setup program is anywhere near this size; a download that is has gone wrong.
 const LIMIT: u64 = 1 << 30;
 /// Nor a manifest, which is a few lines.
@@ -199,8 +211,8 @@ pub enum State {
     /// Setup ran for this version and noobify is still the old one (setup's log
     /// says why): installed from the release page, or tried again.
     NotInstalled(Manifest),
-    /// A newer version is out, and this copy is the older one the listener went back
-    /// to: it waits for them to choose to update (see `held`).
+    /// A newer version is out, and this copy is the one the listener chose: it waits for
+    /// them to choose another (see `Config::pinned_version`).
     Held(Manifest),
     Failed(String),
 }
@@ -212,26 +224,82 @@ impl State {
             State::Off => "This copy does not look for updates.".to_owned(),
             State::Unchecked => "Has not looked for updates yet.".to_owned(),
             State::Checking => "Looking for updates...".to_owned(),
+            State::Current if settled(&choice(), running()) => format!("Staying on {}, the version you chose. Nothing newer is out.", label(running())),
             State::Current => "Up to date.".to_owned(),
             State::Available(m) if going_back(&m.version) && installed() => format!("Stable noobify {} is out, to go back to from this experimental version.", m.version),
             State::Available(m) if going_back(&m.version) => format!("Stable noobify {} is out, to go back to. {}", m.version, by_hand(crate::os::HERE)),
             State::Available(m) if installed() => format!("noobify {} is out.", label(&m.version)),
             State::Available(m) => format!("noobify {} is out. {}", label(&m.version), by_hand(crate::os::HERE)),
             State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", label(&m.version)),
-            State::Ready(m) if going_back(&m.version) => format!("Stable noobify {} is ready. Restarting goes back to it; your library and settings are kept.", m.version),
-            State::Ready(m) if older(&m.version) => format!("noobify {} is ready. Restarting goes back to it; your library and settings are kept, and updates wait until you choose to update.", label(&m.version)),
-            State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", label(&m.version)),
-            State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, CURRENT),
-            State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: {} Your settings and songs are kept.", m.version, CURRENT, if hosted() { "download the installer from noobify.xyz and run it.".to_owned() } else { format!("download Noobify-{}-setup.exe from GitHub and run it.", m.version) }),
-            State::Held(m) => format!("You went back to this version, so updates wait. noobify {} is available: Update installs it, and updates carry on as before.", label(&m.version)),
+            State::Ready(m) if going_back(&m.version) => format!("Stable noobify {} is ready. Restart to switch now, or it switches when you close noobify. Your library and settings are kept.", m.version),
+            State::Ready(m) if pending(&choice(), running()) => format!("noobify {} is ready. Restart to switch now, or it switches when you close noobify, and stays until you choose another. Your library and settings are kept.", label(&m.version)),
+            State::Ready(m) => format!("noobify {} is ready. Restart to update now, or it installs when you close noobify.", label(&m.version)),
+            State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, running()),
+            State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: {} Your settings and songs are kept.", m.version, running(), if hosted() { "download the installer from noobify.xyz and run it.".to_owned() } else { format!("download Noobify-{}-setup.exe from GitHub and run it.", m.version) }),
+            State::Held(m) => format!("Staying on {}, the version you chose. noobify {} is available: Update installs it and follows the latest again.", label(running()), label(&m.version)),
             State::Failed(why) => format!("The update didn't come through. {}", crate::said::short(why, host())),
         }
     }
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Off);
-/// One check or download at a time.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Which job is the newest asked for, and whether it is still at work.
+struct Flight {
+    turn: u64,
+    busy: bool,
+}
+
+static FLIGHT: Mutex<Flight> = Mutex::new(Flight { turn: 0, busy: false });
+
+/// One look, download or switch. Only the newest one asked for (`Job::asked`) may say
+/// what the state is: an older one, wherever it is, finds itself over and stops. So
+/// nothing fetched for what was wanted before is ever offered in place of what is
+/// wanted now.
+struct Job(u64);
+
+impl Job {
+    /// Something the listener asked for: whatever was under way is over.
+    fn asked() -> Job {
+        let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        (f.turn, f.busy) = (f.turn + 1, true);
+        Job(f.turn)
+    }
+
+    /// Something noobify does by itself: only while nothing else is under way.
+    fn idle() -> Option<Job> {
+        let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if f.busy {
+            return None;
+        }
+        (f.turn, f.busy) = (f.turn + 1, true);
+        Some(Job(f.turn))
+    }
+
+    /// Does `then` only while this is still the newest, which it stays meanwhile.
+    fn still<T>(&self, then: impl FnOnce() -> T) -> Option<T> {
+        let f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        (f.turn == self.0).then(then)
+    }
+
+    fn over(&self) -> bool {
+        self.still(|| ()).is_none()
+    }
+
+    fn set(&self, state: State) {
+        self.still(|| set(state));
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if f.turn == self.0 {
+            f.busy = false;
+        }
+    }
+}
+
 /// The window, to redraw when the state changes and to close for the restart.
 static WINDOW: OnceLock<egui::Context> = OnceLock::new();
 /// Set by `restart`: once the window has closed, `finish` runs the setup program.
@@ -253,37 +321,204 @@ pub fn pretend_applying() {
 
 /// The verified setup program, held open from the moment it is checked until noobify
 /// is gone, so nothing can swap the file between the check and the run.
-static HELD: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
+struct Held {
+    file: PathBuf,
+    _open: std::fs::File,
+    manifest: Manifest,
+}
+
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
 /// Whether experimental updates are on (`Config::update_experimental`), read once.
 static EXPERIMENTAL: OnceLock<AtomicBool> = OnceLock::new();
-/// The older version picked to go back to, from the moment it is picked: what is
-/// fetched and offered is that one, whatever a look for updates finds meanwhile.
-static CHOSEN: Mutex<Option<String>> = Mutex::new(None);
+
+/// The settings that say which version the listener chose, as last read or written: they
+/// are asked of on every frame.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Choice {
+    /// `Config::pinned_version`, `pinned_from` and `dismissed_version`.
+    pinned: String,
+    from: String,
+    dismissed: String,
+}
+
+static CHOICE: Mutex<Option<Choice>> = Mutex::new(None);
+
+fn choice_of(c: &config::Config) -> Choice {
+    Choice { pinned: c.pinned_version.clone(), from: c.pinned_from.clone(), dismissed: c.dismissed_version.clone() }
+}
+
+fn choice() -> Choice {
+    CHOICE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| choice_of(&config::load())).clone()
+}
+
+/// Changes the settings kept in `Choice`, which nothing else does.
+fn choose(f: impl FnOnce(&mut config::Config)) {
+    let mut kept = CHOICE.lock().unwrap_or_else(|e| e.into_inner());
+    config::update(|c| {
+        f(c);
+        *kept = Some(choice_of(c));
+    });
+}
+
+/// Whether `current` is the version chosen: it stays, and newer ones are only offered.
+fn settled(c: &Choice, current: &str) -> bool {
+    !c.pinned.is_empty() && c.pinned == current
+}
+
+/// Whether another version was chosen here and isn't the one running yet.
+fn pending(c: &Choice, current: &str) -> bool {
+    !c.pinned.is_empty() && c.pinned != current && c.from == current
+}
+
+/// Settles what was chosen before with the version now running: a choice of neither this
+/// version nor one made on it is over (noobify was updated since, by hand say). One made
+/// by a noobify that knew only of `update_hold` is taken over.
+fn settle(c: &mut config::Config, current: &str) {
+    if c.pinned_version.is_empty() && !c.update_hold.is_empty() {
+        c.pinned_version = c.update_hold.clone();
+    }
+    // (One that is no version would never be older than what is out: see `banner_for`.)
+    if order(&c.dismissed_version).is_none() {
+        c.dismissed_version.clear();
+    }
+    let now = choice_of(c);
+    if settled(&now, current) {
+        c.pinned_from.clear();
+        c.pinned_before.clear();
+        c.update_hold = current.to_owned();
+    } else {
+        c.update_hold.clear();
+        if !pending(&now, current) {
+            follow(c);
+        }
+    }
+}
+
+/// Back to the latest version: nothing chosen, nothing dismissed.
+fn follow(c: &mut config::Config) {
+    c.pinned_version.clear();
+    c.pinned_from.clear();
+    c.pinned_before.clear();
+    c.update_hold.clear();
+    c.dismissed_version.clear();
+}
+
+/// The version chosen can't be had, or is no longer wanted: the choice before it stands,
+/// if that is the version running, whatever became of the other's setup meanwhile.
+fn unchoose(c: &mut config::Config, current: &str) {
+    c.pinned_version = if c.pinned_before == current { current.to_owned() } else { String::new() };
+    c.update_hold = c.pinned_version.clone();
+    c.pinned_from.clear();
+    c.pinned_before.clear();
+}
+
 /// What is known of the versions there are to go back to (see `look_for_older`).
 static OLDER: Mutex<Older> = Mutex::new(Older::Unasked);
-
-fn chosen() -> Option<String> {
-    CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
 
 fn experimental_on() -> bool {
     EXPERIMENTAL.get_or_init(|| AtomicBool::new(config::load().update_experimental)).load(Ordering::Relaxed)
 }
 
-/// The "Experimental updates" switch: kept, and looked for at once (an experimental
-/// version, or the stable one to go back to).
+/// The "Experimental updates" switch: kept, and the version it now means is fetched at
+/// once (an experimental one, or the stable one to go back to), whatever was under way
+/// or ready before, and whether or not updates come automatically.
 pub fn set_experimental(on: bool) {
-    config::update(|c| c.update_experimental = on);
+    let job = Job::asked();
+    choose(|c| {
+        c.update_experimental = on;
+        c.update_retry = Retry::default();
+        // Asking for experimental versions, or to be off the one running, is asking for
+        // another version than the one chosen before. (Turned off on a stable version
+        // chosen before, that one stays.)
+        if on || experimental(running()) || experimental(&c.pinned_version) {
+            follow(c);
+        }
+    });
     EXPERIMENTAL.get_or_init(|| AtomicBool::new(on)).store(on, Ordering::Relaxed);
-    // The versions to go back to include experimental ones only with this on.
+    // The versions there are to choose from include experimental ones only with this on.
     if !matches!(older_versions(), Older::Looking) {
         set_older(Older::Unasked);
     }
-    check_now();
+    begin(job, Why::Switch);
+}
+
+/// The "Update automatically" switch. On, it looks at once unless something is under way;
+/// off, an update that came by itself is let go of (one asked for is not).
+pub fn set_auto(on: bool) {
+    config::update(|c| c.update_auto = on);
+    if on {
+        if let Some(job) = Job::idle() {
+            begin(job, Why::Poll);
+        }
+        return;
+    }
+    if let State::Ready(m) | State::Downloading(m, _) = state()
+        && !switching(&m.version, &choice(), running())
+    {
+        Job::asked().set(State::Available(m));
+    }
+}
+
+/// Why a job was begun.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Why {
+    /// By itself: said nothing of while it only looks.
+    Poll,
+    /// "Check for updates".
+    Asked,
+    /// Another version than before is wanted: what was on offer no longer is.
+    Switch,
+}
+
+/// Off the window's thread. (A test's own way through is on its own.)
+fn aside(f: impl FnOnce() + Send + 'static) {
+    #[cfg(test)]
+    f();
+    #[cfg(not(test))]
+    crate::pool::spawn(f);
+}
+
+fn begin(job: Job, why: Why) {
+    if source().is_none() {
+        return;
+    }
+    let before = state();
+    if why != Why::Poll {
+        job.set(State::Checking);
+    }
+    aside(move || work(&job, why, before));
+}
+
+/// Gets the version there should be: the one chosen, or the latest.
+fn work(job: &Job, why: Why, before: State) {
+    let chosen = choice();
+    if pending(&chosen, running()) {
+        if !matches!(&before, State::Ready(m) if m.version == chosen.pinned) {
+            get_chosen(job, &chosen.pinned, why != Why::Poll);
+        } else {
+            job.set(before);
+        }
+        WATCH.lock().unwrap_or_else(|e| e.into_inner()).looked(crate::now_secs(), true);
+    } else {
+        look(job, why, before);
+    }
+}
+
+/// The version running: `CURRENT`, or what a test says.
+fn running() -> &'static str {
+    #[cfg(test)]
+    if let Some((_, version)) = tests::HERE.get() {
+        return version;
+    }
+    CURRENT
 }
 
 /// Where this build looks for the manifest.
 fn source() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some((source, _)) = tests::HERE.get() {
+        return Some(source);
+    }
     option_env!("NOOBIFY_UPDATE_URL").map(str::trim).filter(|url| !url.is_empty())
 }
 
@@ -371,8 +606,19 @@ pub fn by_hand(os: crate::os::Os) -> &'static str {
 /// (Never on macOS or Linux, whatever sits beside the program: setup is Windows' own,
 /// and a copy there is replaced by hand, told of a new version and where to get it.)
 pub fn installed() -> bool {
+    #[cfg(test)]
+    if tests::HERE.get().is_some() {
+        return true;
+    }
     static IS: OnceLock<bool> = OnceLock::new();
-    *IS.get_or_init(|| cfg!(windows) && std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").exists()))
+    *IS.get_or_init(|| pretending() || cfg!(windows) && std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").exists()))
+}
+
+/// `--pretend-update` (with `--offscreen` or `--bench`): this copy is taken as installed,
+/// and the settings' `update_seen` as what a look found, for a look at what is shown.
+/// Nothing is fetched or run.
+fn pretending() -> bool {
+    crate::offscreen() && crate::args::all().any(|a| a == "--pretend-update")
 }
 
 /// Downloaded setup programs, and the log of the last one run.
@@ -422,31 +668,133 @@ fn newer(version: &str, than: &str) -> bool {
 
 /// Whether `version` is the stable one this experimental copy goes back to, now that
 /// experimental updates are off: whatever the newest stable one is, though older.
-pub fn going_back(version: &str) -> bool {
-    experimental(CURRENT) && !experimental(version) && order(version).is_some() && version != CURRENT && !experimental_on() && !newer(FLOOR, version)
+fn going_back(version: &str) -> bool {
+    goes_back(version, running(), experimental_on())
 }
 
-/// Whether this copy should move to `version`: a newer one, or the way back.
-fn wanted(version: &str) -> bool {
-    newer(version, CURRENT) || going_back(version)
+fn goes_back(version: &str, current: &str, early: bool) -> bool {
+    experimental(current) && !experimental(version) && order(version).is_some() && version != current && !early && !newer(FLOOR, version)
+}
+
+/// Whether `current` should move to `version`: a newer one of those wanted (experimental
+/// ones only with those on), or the way back.
+fn wanted(version: &str, current: &str, early: bool) -> bool {
+    (newer(version, current) && (early || !experimental(version))) || goes_back(version, current, early)
 }
 
 /// Whether `version` is an older one than this.
-pub fn older(version: &str) -> bool {
-    newer(CURRENT, version)
+fn older(version: &str) -> bool {
+    newer(running(), version)
 }
 
-/// Whether going back to `hold` keeps `current` from moving to `version`: only while
-/// `current` is that version, and only from newer ones. Updating by any other way
-/// (the Update button, setup run by hand) ends the hold (see `hold_over`).
-fn held(hold: &str, current: &str, version: &str) -> bool {
-    !hold.is_empty() && hold == current && newer(version, current)
+/// Whether moving to `version` is switching to another rather than updating: it was
+/// chosen, it is older, or it is the first experimental one.
+fn switching(version: &str, c: &Choice, current: &str) -> bool {
+    (pending(c, current) && c.pinned == version) || newer(current, version) || (experimental(version) && !experimental(current))
 }
 
-/// Whether a hold no longer means anything: the version running isn't the one gone
-/// back to (it was updated since, or going back never installed).
-fn hold_over(hold: &str, current: &str) -> bool {
-    !hold.is_empty() && hold != current
+/// Whether what is ready to install is a switch (see `switching`), for its words.
+pub fn is_switch(version: &str) -> bool {
+    switching(version, &choice(), running())
+}
+
+/// Whether another version was chosen and is on its way.
+pub fn chosen_next() -> bool {
+    pending(&choice(), running())
+}
+
+/// Whether the version running is one the listener chose, which stays (see `latest`).
+pub fn pinned_here() -> bool {
+    settled(&choice(), running())
+}
+
+/// What "Update automatically" says while a version chosen keeps it from doing so, on or not:
+/// the same chosen version the row above speaks of. None while updates come as usual.
+pub fn auto_paused() -> Option<String> {
+    paused_words(&choice(), running())
+}
+
+fn paused_words(c: &Choice, current: &str) -> Option<String> {
+    (settled(c, current) || pending(c, current)).then(|| format!("Paused while you stay on {}, the version you chose. You're told when a newer one is out, and it installs only if you choose it.", label(&c.pinned)))
+}
+
+/// Whether `version` is a later one than this.
+pub fn ahead(version: &str) -> bool {
+    newer(version, running())
+}
+
+/// A version that didn't download or install, and when it is tried again: after a
+/// minute, then twice as long each time; after `MOST` times, once a day begins again.
+/// Never for good: another version, "Check for updates" and the internet coming back
+/// (for a download) all start afresh.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+#[serde(default)]
+pub struct Retry {
+    version: String,
+    fails: u32,
+    /// Not before this (seconds since 1970).
+    next: u64,
+    /// Its setup program was run, not only fetched.
+    setup: bool,
+}
+
+/// How long to wait after `fails` failures in a row, in seconds.
+fn backoff(fails: u32) -> u64 {
+    60 << fails.saturating_sub(1).min(10)
+}
+
+impl Retry {
+    const MOST: u32 = 6;
+
+    /// This, after `version` failed (or its setup was started, which has failed if this
+    /// version is still running when noobify next opens).
+    fn failed(&self, version: &str, now: u64, setup: bool) -> Retry {
+        let fails = if self.version == version && self.fails < Self::MOST { self.fails + 1 } else { 1 };
+        let wait = if fails >= Self::MOST { DAY } else { backoff(fails) };
+        Retry { version: version.to_owned(), fails, next: now + wait, setup }
+    }
+
+    /// Whether `version` is still to be left alone. (A clock set back doesn't make that
+    /// longer than it could ever be.)
+    fn waits(&self, version: &str, now: u64) -> bool {
+        self.version == version && now < self.next && self.next - now <= DAY
+    }
+}
+
+/// When noobify last looked for an update, and whether that worked.
+#[derive(Default)]
+struct Watch {
+    last: Option<u64>,
+    fails: u32,
+}
+
+static WATCH: Mutex<Watch> = Mutex::new(Watch { last: None, fails: 0 });
+
+impl Watch {
+    fn looked(&mut self, now: u64, answered: bool) {
+        self.last = Some(now);
+        self.fails = if answered { 0 } else { self.fails + 1 };
+    }
+
+    /// Whether to look now: the first time, `POLL` after the last, sooner after one that
+    /// failed, and when something that failed is to be tried again (`retry`), but no
+    /// sooner for that while looks fail too. A clock set back is no reason to wait for it.
+    fn due(&self, now: u64, retry: Option<u64>) -> bool {
+        let Some(last) = self.last else { return true };
+        let wait = if self.fails > 0 { backoff(self.fails).min(POLL) } else { POLL };
+        now < last || now - last >= wait || (self.fails == 0 && retry.is_some_and(|at| now >= at))
+    }
+}
+
+/// Set (and told) to have the watch ask at once whether a look is due.
+static POKED: Mutex<bool> = Mutex::new(false);
+static POKE: Condvar = Condvar::new();
+
+/// The window has the focus again (the computer woken or unlocked, say): looked for an
+/// update now, if the last look is `POLL` ago.
+pub fn focused() {
+    *POKED.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    POKE.notify_one();
 }
 
 /// Whether an address may be fetched: https, so nobody on the way can change what
@@ -463,7 +811,7 @@ pub(crate) fn local(url: &str) -> bool {
 }
 
 fn agent(url: &str, patience: Duration) -> ureq::Agent {
-    crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(patience)).https_only(!local(url)))
+    crate::http::agent_with(ureq::Agent::config_builder().timeout_connect(Some(crate::http::CONNECT)).timeout_global(Some(patience)).https_only(!local(url)))
 }
 
 /// The file a version's setup program is saved as. None for a version that is not
@@ -474,16 +822,26 @@ fn installer(version: &str) -> Option<PathBuf> {
     Some(folder().join(format!("noobify-{version}-setup.exe")))
 }
 
-/// Starts looking for updates: a few seconds after the window opens, then once a day.
+/// Starts looking for updates: a few seconds after the window opens, then every `POLL`.
 pub fn start(window: &egui::Context) {
     // (A test run looks only when told to, at a build pointed at this computer. One
     // given `--releases` shows what the settings say of the last look, fetching
     // nothing.)
+    if pretending() {
+        let _ = WINDOW.set(window.clone());
+        choose(|c| settle(c, running()));
+        let job = Job::asked();
+        return match config::load().update_seen {
+            Some(seen) if pending(&choice(), running()) => job.set(State::Ready(seen)),
+            Some(seen) => consider(&job, seen, Why::Poll),
+            None => job.set(State::Current),
+        };
+    }
     if crate::offscreen() && !(crate::args::all().any(|a| a == "--updates") && source().is_some_and(local)) {
         if fixture().is_some() {
             let _ = WINDOW.set(window.clone());
             match config::load().update_seen {
-                Some(seen) => consider(seen),
+                Some(seen) => consider(&Job::asked(), seen, Why::Poll),
                 None => set(State::Current),
             }
         }
@@ -501,62 +859,80 @@ pub fn start(window: &egui::Context) {
         // was ready is offered again, one that was cut short is fetched again.
         // (Read back from the settings file, which other programs can write: checked
         // again, as if just fetched.)
-        if let Some(seen) = config::load().update_seen.and_then(|m| verified(m).ok()) {
-            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-            consider(seen.0);
+        if !pending(&choice(), running())
+            && let Some(seen) = config::load().update_seen.and_then(|m| verified(m).ok())
+            && let Some(job) = Job::idle()
+        {
+            consider(&job, seen.0, Why::Poll);
         }
-        // Whether this run has looked yet: every start looks once, however recently an
-        // earlier run did (a second experimental version can come out the same day).
-        let mut looked = false;
+        let mut was_up = true;
         loop {
             // (Offline, or working offline, not looked for: looked for once back.)
             let up = crate::net::up();
-            if up && look_due(looked, crate::now_secs(), config::load().update_checked) && check() {
-                looked = true;
+            if up && !was_up {
+                back_online();
             }
-            std::thread::sleep(pause(looked, up));
+            was_up = up;
+            if up
+                && WATCH.lock().unwrap_or_else(|e| e.into_inner()).due(crate::now_secs(), retry_at())
+                && let Some(job) = Job::idle()
+            {
+                work(&job, Why::Poll, state());
+            }
+            let mut poked = POKED.lock().unwrap_or_else(|e| e.into_inner());
+            if !*poked {
+                poked = POKE.wait_timeout(poked, TICK).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            *poked = false;
         }
     });
 }
 
-/// Whether it is time to look for an update: always until this run has looked once
-/// (`looked`), then once a day since the last look, for noobify left open for days.
-fn look_due(looked: bool, now: u64, checked: u64) -> bool {
-    !looked || now.saturating_sub(checked) >= DAY
+/// When what failed is to be tried again, while it is what the state is about.
+fn retry_at() -> Option<u64> {
+    matches!(state(), State::Failed(_) | State::NotInstalled(_)).then(|| config::load().update_retry).filter(|r| !r.version.is_empty()).map(|r| r.next)
 }
 
-/// How long to wait before asking again whether it is time to look. Until this run has
-/// looked it asks soon (offline: noobify looks within half a minute of being back
-/// online; a look that failed is tried again in five minutes), then hourly.
-fn pause(looked: bool, up: bool) -> Duration {
-    match (looked, up) {
-        (true, _) => HOUR,
-        (false, false) => Duration::from_secs(30),
-        (false, true) => Duration::from_secs(300),
+/// The internet is back: what didn't come through for want of it is tried again at once.
+fn back_online() {
+    let retry = config::load().update_retry;
+    let cut_short = !retry.version.is_empty() && !retry.setup;
+    if cut_short {
+        config::update(|c| c.update_retry = Retry::default());
+    }
+    let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if cut_short || watch.fails > 0 {
+        *watch = Watch::default();
     }
 }
 
 /// Clears out setup programs that are no longer wanted: all but one for a version
-/// newer than this. After an update that leaves none.
+/// this may still move to. After an update that leaves none.
 fn tidy() {
-    let cfg = config::load();
-    if !cfg.update_tried.is_empty() && !wanted(&cfg.update_tried) {
-        config::update(|c| c.update_tried.clear());
-    }
-    if !cfg.update_blocked.is_empty() && !wanted(&cfg.update_blocked) {
-        config::update(|c| c.update_blocked.clear());
-    }
-    if hold_over(&cfg.update_hold, CURRENT) {
-        if cfg.update_tried == cfg.update_hold {
-            failed_back(&cfg.update_hold, format!("Going back to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again{}.", cfg.update_hold, CURRENT, if hosted() { "" } else { ", or install it yourself from GitHub" }));
+    let current = running();
+    choose(|c| {
+        settle(c, running());
+        let ahead = |v: &str| v == c.pinned_version && v != running() || wanted(v, running(), c.update_experimental);
+        let (tried, blocked) = (ahead(&c.update_retry.version) && c.update_retry.setup, ahead(&c.update_blocked));
+        // (A download that failed in an earlier run is tried again in this one.)
+        if !tried {
+            c.update_retry = Retry::default();
         }
-        config::update(|c| c.update_hold.clear());
+        if !blocked {
+            c.update_blocked.clear();
+        }
+    });
+    let (chosen, tried) = (choice(), config::load().update_retry);
+    let waiting = pending(&chosen, running());
+    if waiting && tried.setup {
+        let why = format!("Switching to noobify {} didn't finish installing, so this is still {current}, which works as before. Click Try again{}.", chosen.pinned, if hosted() { "" } else { ", or install it yourself from GitHub" });
+        failed_back(&chosen.pinned, why, true);
     }
     let Ok(files) = std::fs::read_dir(folder()) else { return };
     for file in files.flatten().map(|f| f.path()) {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let version = name.strip_prefix("noobify-").and_then(|n| n.strip_suffix("-setup.exe"));
-        let keep = version.is_some_and(wanted) || file == setup_log();
+        let keep = version.is_some_and(|v| (waiting && v == chosen.pinned) || wanted(v, running(), experimental_on())) || file == setup_log();
         if !keep {
             let _ = std::fs::remove_file(&file);
         }
@@ -565,52 +941,59 @@ fn tidy() {
 
 /// The "Check for updates" button: looks now, and tries again what failed before.
 pub fn check_now() {
-    crate::pool::spawn(|| {
-        config::update(|c| c.update_tried.clear());
-        check();
-    });
+    let job = Job::asked();
+    config::update(|c| (c.update_retry, c.update_blocked) = (Retry::default(), String::new()));
+    begin(job, Why::Asked);
 }
 
-/// Looks for an update. Whether a look was made and answered (not when another is
-/// under way, or the manifest couldn't be had).
-fn check() -> bool {
-    let Some(url) = source() else { return false };
-    let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return false };
-    // Going back to an older version is under way: what is offered is that.
-    if chosen().is_some() {
-        return false;
+/// Looks for an update. `before` is the state it was asked in.
+fn look(job: &Job, why: Why, before: State) {
+    let Some(url) = source() else { return };
+    if before == State::Unchecked {
+        job.set(State::Checking);
     }
-    let before = state();
-    set(State::Checking);
-    // With experimental updates on, whichever is newer; one of the two missing is no
-    // reason to miss the other.
-    let found = match experimental_source().filter(|_| experimental_on()) {
-        None => fetch(url),
-        Some(early) => match (fetch(url), fetch(&early)) {
-            (Ok(stable), Ok(early)) => Ok(if newer(&early.version, &stable.version) { early } else { stable }),
-            (Ok(one), Err(e)) | (Err(e), Ok(one)) => {
-                log::warn!("update: one of the two manifests couldn't be read: {e}");
-                Ok(one)
-            }
-            (Err(e), Err(_)) => Err(e),
-        },
-    };
+    let found = newest(url, experimental_source().filter(|_| experimental_on()).as_deref());
+    if job.over() {
+        return;
+    }
+    let answered = matches!(found, Ok((_, None)));
+    WATCH.lock().unwrap_or_else(|e| e.into_inner()).looked(crate::now_secs(), answered);
+    const FAILED: &str = "Couldn't look for updates. noobify keeps working as it is: try again later.";
     match found {
-        Ok(manifest) => {
-            config::update(|c| (c.update_checked, c.update_seen) = (crate::now_secs(), Some(manifest.0.clone())));
-            consider(manifest.0);
-            true
+        Ok((manifest, missed)) => {
+            if config::load().update_seen.as_ref() != Some(&manifest.0) {
+                config::update(|c| c.update_seen = Some(manifest.0.clone()));
+                // (There is another version to choose too.)
+                if matches!(older_versions(), Older::Found(_)) {
+                    set_older(Older::Unasked);
+                }
+            }
+            consider(job, manifest.0, why);
+            // One of the two wasn't to be had, and the other has nothing: that isn't
+            // "Up to date".
+            if let Some(e) = missed
+                && state() == State::Current
+            {
+                job.set(State::Failed(crate::said::with_details(FAILED, e)));
+            }
         }
-        // Not written down as a look, so it is tried again soon. An update that
-        // was already found stays on offer.
-        Err(_) if matches!(before, State::Available(_) | State::Ready(_)) => {
-            set(before);
-            false
+        // An update that was already found stays on offer, unless another was asked for.
+        Err(_) if why != Why::Switch && matches!(before, State::Available(_) | State::Ready(_) | State::Held(_) | State::Blocked(_) | State::NotInstalled(_)) => job.set(before),
+        Err(e) => job.set(State::Failed(crate::said::with_details(FAILED, e))),
+    }
+}
+
+/// The newest version, of the stable one and (with an address for it) the experimental
+/// one. One of the two missing is no reason to miss the other, and is told beside it.
+fn newest(stable: &str, early: Option<&str>) -> Result<(VerifiedManifest, Option<String>), String> {
+    let Some(early) = early else { return fetch(stable).map(|m| (m, None)) };
+    match (fetch(stable), fetch(early)) {
+        (Ok(stable), Ok(early)) => Ok((if newer(&early.version, &stable.version) { early } else { stable }, None)),
+        (Ok(one), Err(e)) | (Err(e), Ok(one)) => {
+            log::warn!("update: one of the two manifests couldn't be read: {e}");
+            Ok((one, Some(e)))
         }
-        Err(e) => {
-            set(State::Failed(crate::said::with_details("Couldn't look for updates. noobify keeps working as it is: try again later.", e)));
-            false
-        }
+        (Err(e), Err(_)) => Err(e),
     }
 }
 
@@ -647,117 +1030,280 @@ fn no_stats_enabled() -> bool {
     no_stats_from(env_val.as_deref(), marker.as_deref())
 }
 
+/// A manifest as last fetched and found signed, with where from and its ETag: asked for
+/// again with that, one that hasn't changed isn't sent again.
+struct Kept {
+    url: String,
+    etag: String,
+    manifest: VerifiedManifest,
+}
+
+static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
 /// The manifest at `url`, once it is found signed (see `verified`).
 fn fetch(url: &str) -> Result<VerifiedManifest, String> {
     fetch_with(url, no_stats_enabled())
 }
 
 fn fetch_with(url: &str, no_stats: bool) -> Result<VerifiedManifest, String> {
+    answer(url, no_stats).and_then(|believed| believed)
+}
+
+/// What is at `url`: nothing that is a manifest, or one, and then whether it is believed.
+fn answer(url: &str, no_stats: bool) -> Result<Result<VerifiedManifest, String>, String> {
     if !trusted(url) {
         return Err("the update address is not https".into());
     }
+    let kept = KEPT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|k| k.url == url).map(|k| (k.etag.clone(), k.manifest.clone()));
     let mut req = agent(url, Duration::from_secs(10)).get(url).header("User-Agent", USER_AGENT);
     if no_stats {
         req = req.header("X-Noobify-No-Stats", "1");
     }
-    let mut answer = req.call().map_err(|e| e.to_string())?;
-    verified(answer.body_mut().with_config().limit(MANIFEST_MOST).read_json().map_err(|e| e.to_string())?)
+    if let Some((etag, _)) = &kept {
+        req = req.header("If-None-Match", etag);
+    }
+    // (ureq takes 304 for an error unless told otherwise.)
+    let mut answer = req.config().http_status_as_error(false).build().call().map_err(|e| e.to_string())?;
+    match (answer.status().as_u16(), kept) {
+        (304, Some((_, manifest))) => return Ok(Ok(manifest)),
+        (200..=299, _) => {}
+        (status, _) => return Err(format!("http status: {status}")),
+    }
+    let etag = answer.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    let manifest = match verified(answer.body_mut().with_config().limit(MANIFEST_MOST).read_json().map_err(|e| e.to_string())?) {
+        Ok(manifest) => manifest,
+        no => return Ok(no),
+    };
+    let mut all = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|k| k.url != url);
+    if !etag.is_empty() {
+        all.push(Kept { url: url.to_owned(), etag, manifest: manifest.clone() });
+    }
+    Ok(Ok(manifest))
+}
+
+/// This copy and its settings, as far as they decide what a version found means for it.
+struct Here<'a> {
+    current: &'a str,
+    choice: Choice,
+    /// `Config::update_experimental` and `update_auto`.
+    early: bool,
+    auto: bool,
+    why: Why,
+    installed: bool,
+    smart_app_control: bool,
+    blocked: String,
+    retry: Retry,
+    now: u64,
+}
+
+/// What a version found means for this copy.
+#[derive(PartialEq, Debug)]
+enum Step {
+    /// Nothing: it is this one, or none to move to.
+    Current,
+    /// Offered beside the version chosen.
+    Hold,
+    Offer,
+    Blocked,
+    /// Its setup didn't install it, and it isn't time to try again.
+    NotInstalled,
+    /// Nor is it for one that didn't download: it stays as it was said.
+    Wait,
+    Get,
+}
+
+fn decide(m: &Manifest, h: &Here) -> Step {
+    if !wanted(&m.version, h.current, h.early) {
+        Step::Current
+    } else if settled(&h.choice, h.current) {
+        Step::Hold
+    } else if !h.installed {
+        Step::Offer
+    } else if h.blocked == m.version || (!m.signed && h.smart_app_control) {
+        // Its setup would be blocked: no use downloading it, or restarting for it.
+        Step::Blocked
+    } else if h.retry.waits(&m.version, h.now) {
+        if h.retry.setup { Step::NotInstalled } else { Step::Wait }
+    } else if h.auto || goes_back(&m.version, h.current, h.early) || (h.why == Why::Switch && switching(&m.version, &h.choice, h.current)) {
+        Step::Get
+    } else {
+        Step::Offer
+    }
 }
 
 /// Decides what a manifest means for this copy, and acts on it.
-fn consider(manifest: Manifest) {
-    if chosen().is_some() {
-        return;
-    }
-    if !wanted(&manifest.version) {
-        return set(State::Current);
-    }
+fn consider(job: &Job, m: Manifest, why: Why) {
     let cfg = config::load();
-    if held(&cfg.update_hold, CURRENT, &manifest.version) {
-        set(State::Held(manifest));
-    } else if !installed() {
-        set(State::Available(manifest));
-    } else if cfg.update_blocked == manifest.version {
-        set(State::Blocked(manifest));
-    } else if !manifest.signed && smart_app_control_on() {
-        // Its setup would be blocked: no use downloading it, or restarting for it.
-        set(State::Blocked(manifest));
-    } else if cfg.update_tried == manifest.version {
-        // Setup ran for this version and noobify is still the old one. Running it
-        // again on every start would close noobify each time for nothing.
-        log::warn!("update: {} did not install; setup's log is {}", manifest.version, setup_log().display());
-        set(State::NotInstalled(manifest));
-    } else if !cfg.update_auto {
-        set(State::Available(manifest));
-    } else {
-        download(manifest);
+    let here = Here { current: running(), choice: choice(), early: experimental_on(), auto: cfg.update_auto, why, installed: installed(), smart_app_control: smart_app_control_on(), blocked: cfg.update_blocked, retry: cfg.update_retry, now: crate::now_secs() };
+    act(job, decide(&m, &here), m);
+}
+
+fn act(job: &Job, step: Step, m: Manifest) {
+    match step {
+        Step::Current => job.set(State::Current),
+        Step::Hold => job.set(State::Held(m)),
+        Step::Offer => job.set(State::Available(m)),
+        Step::Blocked => job.set(State::Blocked(m)),
+        Step::NotInstalled => {
+            log::warn!("update: {} did not install; setup's log is {}", m.version, setup_log().display());
+            job.set(State::NotInstalled(m));
+        }
+        Step::Wait if matches!(state(), State::Failed(_)) => {}
+        Step::Wait => job.set(State::Available(m)),
+        // (Found again as it was: nothing to do.)
+        Step::Get if state() == State::Ready(m.clone()) => {}
+        Step::Get => {
+            download(job, m);
+        }
     }
 }
 
 /// The "Download" button, for when "Update automatically" is off.
 pub fn download_now() {
-    crate::pool::spawn(|| {
-        let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
-        if let State::Available(manifest) = state() {
-            download(manifest);
-        }
+    if let State::Available(m) = state() {
+        get_now(m);
+    }
+}
+
+/// The "Update" button beside a version that was chosen: the choice is over, this newer
+/// one is fetched, and updates carry on as they would have.
+pub fn resume() {
+    if let State::Held(m) = state() {
+        choose(follow);
+        get_now(m);
+    }
+}
+
+fn get_now(m: Manifest) {
+    let job = Job::asked();
+    if pretending() {
+        return job.set(State::Ready(m));
+    }
+    job.set(State::Downloading(m.clone(), 0));
+    aside(move || {
+        download(&job, m);
     });
 }
 
-/// Makes the setup program of `manifest` ready to run: downloaded and verified.
-fn download(manifest: Manifest) {
+/// "Follow the latest": the version chosen before no longer stays, and updates carry on
+/// from the newest there is.
+pub fn latest() {
+    let job = Job::asked();
+    choose(follow);
+    begin(job, Why::Asked);
+}
+
+/// Makes the setup program of `manifest` ready to run: downloaded and verified. Whether
+/// it is.
+fn download(job: &Job, manifest: Manifest) -> bool {
+    if pretending() {
+        job.set(State::Ready(manifest));
+        return true;
+    }
     // (macOS, Linux: there is no setup program to fetch or run; the version is only
     // told of. Nothing asks for this there, see `installed`.)
-    if cfg!(not(windows)) {
-        return set(State::Available(manifest));
+    if cfg!(all(not(windows), not(test))) {
+        job.set(State::Available(manifest));
+        return false;
     }
+    let version = manifest.version.clone();
+    let failed = |why: String| {
+        job.still(|| {
+            config::update(|c| c.update_retry = c.update_retry.failed(&version, crate::now_secs(), false));
+            log::warn!("update: {version}: {why}");
+            set(State::Failed(why));
+        });
+        false
+    };
     // (However it came to be asked for, only what noobify signed is fetched or run.)
     let manifest = match verified(manifest) {
         Ok(m) => m,
-        Err(e) => return set(State::Failed(crate::said::with_details("The update couldn't be checked, so it wasn't downloaded. noobify keeps working as it is.", e))),
+        Err(e) => return failed(crate::said::with_details("The update couldn't be checked, so it wasn't downloaded. noobify keeps working as it is.", e)),
     };
-    let Some(file) = installer(&manifest.version) else { return set(State::Failed("The update's details couldn't be read. Try again later.".into())) };
+    let Some(file) = installer(&manifest.version) else { return failed("The update's details couldn't be read. Try again later.".into()) };
     // Already here from an earlier run.
     let have = std::fs::File::open(&file).and_then(digest);
     if !have.is_ok_and(|have| have.eq_ignore_ascii_case(&manifest.sha256)) {
-        set(State::Downloading(manifest.0.clone(), 0));
-        if let Err(e) = pull(&manifest, &file) {
-            return set(State::Failed(e));
+        job.set(State::Downloading(manifest.0.clone(), 0));
+        if let Err(e) = pull(job, &manifest, &file, STALL) {
+            return !job.over() && failed(e);
         }
     }
-    set(State::Ready(manifest.0));
+    job.set(State::Ready(manifest.0));
     // `--apply-update` installs it without waiting to be asked, for testing the
     // whole way through with nobody at the window.
-    if crate::args::all().any(|a| a == "--apply-update") {
+    if !job.over() && crate::args::all().any(|a| a == "--apply-update") {
         restart();
     }
+    !job.over()
+}
+
+/// What arrives of a download, from the thread that reads it.
+enum Piece {
+    Size(Option<u64>),
+    Bytes(Vec<u8>),
+    End,
 }
 
 /// Downloads the setup program to `file`. It only gets that name once every byte has
-/// arrived and their SHA-256 is the manifest's; anything else is deleted.
-fn pull(manifest: &VerifiedManifest, file: &Path) -> Result<(), String> {
-    let part = file.with_extension("part");
+/// arrived and their SHA-256 is the manifest's; anything else is deleted. It stops as
+/// soon as `job` is over, and when nothing arrives for `stall`.
+fn pull(job: &Job, manifest: &VerifiedManifest, file: &Path, stall: Duration) -> Result<(), String> {
+    // (Each its own: one that is over may still be letting go of its file.)
+    let part = file.with_extension(format!("{}.part", job.0));
+    let (tx, rx) = mpsc::sync_channel::<Result<Piece, String>>(8);
+    let url = manifest.url.clone();
+    // Read on a thread of its own, as a read that nothing answers can't be called off;
+    // it ends once nobody takes what it reads.
+    crate::pool::spawn(move || {
+        let read = || -> Result<(), String> {
+            let answer = agent(&url, DOWNLOAD_MOST).get(&url).header("User-Agent", USER_AGENT).call().map_err(|e| e.to_string())?;
+            let _ = tx.send(Ok(Piece::Size(answer.body().content_length())));
+            let mut body = answer.into_body().into_reader().take(LIMIT);
+            loop {
+                let mut chunk = vec![0u8; 1 << 16];
+                let n = body.read(&mut chunk).map_err(|e| e.to_string())?;
+                chunk.truncate(n);
+                let end = n == 0;
+                if tx.send(Ok(if end { Piece::End } else { Piece::Bytes(chunk) })).is_err() || end {
+                    return Ok(());
+                }
+            }
+        };
+        if let Err(e) = read() {
+            let _ = tx.send(Err(e));
+        }
+    });
     let done = (|| -> Result<String, String> {
         std::fs::create_dir_all(folder()).map_err(|e| e.to_string())?;
-        let answer = agent(&manifest.url, Duration::from_secs(1800)).get(&manifest.url).call().map_err(|e| e.to_string())?;
-        let size = answer.body().content_length();
-        let mut body = answer.into_body().into_reader().take(LIMIT);
         let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
         let mut hash = Sha256::new();
-        let mut chunk = vec![0u8; 1 << 16];
-        let (mut got, mut shown) = (0u64, 0u8);
+        let (mut size, mut got, mut shown) = (None, 0u64, 0u8);
+        let mut heard = Instant::now();
         loop {
-            let n = body.read(&mut chunk).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
+            if job.over() {
+                return Err("another version was asked for".into());
             }
-            hash.update(&chunk[..n]);
-            out.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
-            got += n as u64;
-            let percent = size.filter(|&size| size > 0).map_or(0, |size| (got * 100 / size).min(100) as u8);
-            if percent != shown {
-                shown = percent;
-                set(State::Downloading(manifest.0.clone(), percent));
+            let piece = match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(piece) => piece?,
+                Err(mpsc::RecvTimeoutError::Timeout) if heard.elapsed() < stall => continue,
+                Err(_) => return Err("nothing more arrived".into()),
+            };
+            heard = Instant::now();
+            match piece {
+                Piece::Size(of) => size = of.filter(|&n| n > 0),
+                Piece::Bytes(chunk) => {
+                    hash.update(&chunk);
+                    out.write_all(&chunk).map_err(|e| e.to_string())?;
+                    got += chunk.len() as u64;
+                    let percent = size.map_or(0, |size| (got * 100 / size).min(100) as u8);
+                    if percent != shown {
+                        shown = percent;
+                        job.set(State::Downloading(manifest.0.clone(), percent));
+                    }
+                }
+                Piece::End => break,
             }
         }
         out.sync_all().map_err(|e| e.to_string())?;
@@ -794,30 +1340,38 @@ fn open_held(file: &Path) -> std::io::Result<std::fs::File> {
     how.open(file)
 }
 
-/// Installs the update that is ready: verifies the setup program one last time, then
-/// closes the window. `finish` runs setup once noobify has put its things away.
+/// The setup program of `m`, verified one last time and held open: the file has sat on
+/// disk since it was downloaded, so it is read again, through the handle that then keeps
+/// it from being changed.
+fn hold(m: &Manifest) -> Result<Held, String> {
+    let m = verified(m.clone()).map_err(|_| "The update couldn't be checked, so it wasn't run. noobify keeps working as it is.")?;
+    let file = installer(&m.version).ok_or("The update's details couldn't be read. Try again later.")?;
+    let held = open_held(&file).and_then(|held| Ok((digest(held.try_clone()?)?, held)));
+    match held {
+        Ok((sum, open)) if sum.eq_ignore_ascii_case(&m.sha256) => Ok(Held { file, _open: open, manifest: m.0 }),
+        _ => {
+            let _ = std::fs::remove_file(&file);
+            Err("The downloaded update was damaged, so it wasn't run. Click Try again to download it again.".into())
+        }
+    }
+}
+
+/// "Restart": installs the update that is ready, then closes the window. `finish` runs
+/// setup once noobify has put its things away, and setup opens noobify again.
 pub fn restart() {
-    crate::pool::spawn(|| {
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let State::Ready(manifest) = state() else { return };
-        let Ok(manifest) = verified(manifest) else { return set(State::Failed("The update couldn't be checked, so it wasn't run. noobify keeps working as it is.".into())) };
-        let Some(file) = installer(&manifest.version) else { return };
-        // The file has sat on disk since it was downloaded, so it is read again, through
-        // the handle that then keeps it from being changed.
-        let held = open_held(&file).and_then(|held| Ok((digest(held.try_clone()?)?, held)));
-        match held {
-            Ok((sum, held)) if sum.eq_ignore_ascii_case(&manifest.sha256) => {
-                *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some((file, held));
+    let State::Ready(manifest) = state() else { return };
+    let job = Job::asked();
+    aside(move || match hold(&manifest) {
+        Ok(held) => {
+            job.still(|| {
+                *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
                 APPLY.store(true, Ordering::SeqCst);
                 if let Some(window) = WINDOW.get() {
-                    window.send_viewport_cmd(egui::ViewportCommand::Close);
+                    window.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
                 }
-            }
-            _ => {
-                let _ = std::fs::remove_file(&file);
-                set(State::Failed("The downloaded update was damaged, so it wasn't run. Click Try again to download it again.".into()));
-            }
+            });
         }
+        Err(why) => job.set(State::Failed(why)),
     });
 }
 
@@ -826,6 +1380,11 @@ pub fn restart() {
 pub enum Act {
     /// Downloaded and verified: restarting installs it.
     Restart,
+    /// The same, for a version switched to rather than updated to (see `switching`).
+    Switch,
+    /// A newer one than the version chosen: fetched if asked for, or dismissed, until
+    /// an even newer one is out.
+    Newer,
     /// An installed copy with "Update automatically" off: fetch it.
     Download,
     /// A copy that was unzipped: the page it is got from by hand.
@@ -841,11 +1400,12 @@ pub struct Banner {
     pub act: Act,
 }
 
-/// The version whose banner was put away with "Later", for this run only: a newer
+/// The version whose banner was put away for this run only ("Install on close", "Not now"): a newer
 /// version, or the next start, shows it again.
 static LATER: Mutex<String> = Mutex::new(String::new());
 
-/// "Later" on the banner for `version`: it stays away for the rest of this run.
+/// The banner for `version` put away: it stays away for the rest of this run, and what is
+/// ready still installs as noobify closes.
 pub fn later(version: &str) {
     *LATER.lock().unwrap_or_else(|e| e.into_inner()) = version.to_owned();
     if let Some(window) = WINDOW.get() {
@@ -853,23 +1413,38 @@ pub fn later(version: &str) {
     }
 }
 
-/// The banner to show now, if any.
-pub fn banner() -> Option<Banner> {
-    let put_away = LATER.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    banner_for(&state(), &put_away, installed())
+/// "Dismiss" on the banner for a version newer than the one chosen: neither it nor one
+/// before it is said again.
+pub fn dismiss(version: &str) {
+    choose(|c| c.dismissed_version = version.to_owned());
+    if let Some(window) = WINDOW.get() {
+        window.request_repaint();
+    }
 }
 
-/// `banner` for a given state: only for a version newer than this one (not the way
-/// back to a stable one, nor one waiting on a hold, which were asked for), and not the
-/// one put away with "Later".
-fn banner_for(state: &State, put_away: &str, installed: bool) -> Option<Banner> {
+/// The banner to show now, if any.
+pub fn banner() -> Option<Banner> {
+    let state = state();
+    if !matches!(state, State::Ready(_) | State::Available(_) | State::Held(_)) {
+        return None;
+    }
+    let put_away = LATER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    banner_for(&state, &put_away, &choice(), installed(), running())
+}
+
+/// `banner` for a given state: for a version newer than `current` or one switched to, and
+/// not one put away (`later`, `dismiss`).
+fn banner_for(state: &State, put_away: &str, c: &Choice, installed: bool, current: &str) -> Option<Banner> {
     let (m, act) = match state {
+        State::Ready(m) if m.version == current => return None,
+        State::Ready(m) if switching(&m.version, c, current) => (m, Act::Switch),
         State::Ready(m) => (m, Act::Restart),
-        State::Available(m) if installed => (m, Act::Download),
-        State::Available(m) => (m, Act::Page),
+        State::Held(m) if order(&c.dismissed).is_none() || newer(&m.version, &c.dismissed) => (m, Act::Newer),
+        State::Available(m) if !newer(&m.version, current) => return None,
+        State::Available(m) => (m, if installed { Act::Download } else { Act::Page }),
         _ => return None,
     };
-    if !newer(&m.version, CURRENT) || m.version == put_away {
+    if m.version == put_away || order(&m.version).is_none() {
         return None;
     }
     let summary = m.notes.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned();
@@ -899,70 +1474,105 @@ fn page_for(m: &Manifest, hosted: bool) -> String {
     }
 }
 
-/// Called when the window has closed. If that was for an update, runs the setup
-/// program: silently, closing whatever still uses noobify's files, and with the word
-/// that makes it start noobify again the way this one was started.
+/// What to do about an update as noobify ends.
+#[derive(PartialEq, Debug)]
+enum Leave {
+    Nothing,
+    /// "Restart" was clicked: installed, and noobify opened again.
+    AndBack,
+    /// Closed with one ready: installed, and nothing opened or said.
+    Quietly,
+}
+
+/// `restarting` is whether "Restart" was clicked, `ending` whether the computer is being
+/// shut down or signed out of: a setup begun then would be cut off halfway.
+fn leave(restarting: bool, state: &State, ending: bool) -> Leave {
+    match state {
+        _ if restarting => Leave::AndBack,
+        State::Ready(_) if !ending => Leave::Quietly,
+        _ => Leave::Nothing,
+    }
+}
+
+#[cfg(windows)]
+fn shutting_down() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
+#[cfg(not(windows))]
+fn shutting_down() -> bool {
+    false
+}
+
+/// What setup is run with: silently, closing whatever still uses noobify's files. Only
+/// with `back` (what noobify was started with) does it open noobify afterwards, whether
+/// it installed or not: every entry of installer.iss that could asks for /RELAUNCH, in
+/// each version there is to go back to as well.
+fn setup_args(back: Option<&[String]>, log: &Path) -> Vec<String> {
+    let mut args = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS"].map(str::to_owned).to_vec();
+    if let Some(back) = back {
+        args.push("/RELAUNCH".to_owned());
+        args.push(format!("/RELAUNCHARGS={}", back.join(" ")));
+    }
+    args.push(format!("/LOG={}", log.display()));
+    args
+}
+
+/// Called when the window has closed: runs the setup program of an update that is ready
+/// (see `leave`).
 pub fn finish() {
-    // (Setup is Windows' own: nothing is ever run in noobify's place elsewhere.)
-    if cfg!(not(windows)) || !APPLY.load(Ordering::SeqCst) {
+    // (Setup is Windows' own: nothing is ever run in noobify's place elsewhere. Nor by a
+    // test run that was only closed.)
+    if cfg!(not(windows)) {
         return;
     }
-    let Some((file, _held)) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let state = state();
+    let how = leave(APPLY.load(Ordering::SeqCst), &state, crate::offscreen() || shutting_down());
+    let held = match (&how, state) {
+        (Leave::AndBack, _) => HELD.lock().unwrap_or_else(|e| e.into_inner()).take(),
+        (Leave::Quietly, State::Ready(m)) => hold(&m).inspect_err(|e| log::warn!("update: not installed on closing: {e}")).ok(),
+        _ => None,
+    };
+    let Some(Held { file, _open, manifest }) = held else { return };
     // Not while a new Spotify token is being got and saved (see `auth::EXCHANGING`):
     // setup closes noobify, and the saved sign-in would be lost with it.
     let _exchanging = crate::auth::EXCHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    let State::Ready(manifest) = state() else { return };
     // Arguments with spaces or quotes would not survive the trip through setup's
     // command line; noobify has none that matter.
     let args: Vec<String> = crate::args::all().skip(1).filter(|a| a != "--apply-update" && !a.contains([' ', '"'])).collect();
-    // Going back holds updates at the version gone back to, for a version that knows
-    // of holds. One from before them passes over the setting, and only offers what is
-    // newer: it installs nothing unless asked.
-    let back = chosen().is_some_and(|v| v == manifest.version);
-    config::update(|c| {
-        c.update_tried = manifest.version.clone();
-        if back {
-            c.update_hold = manifest.version.clone();
-        }
-    });
+    let back = how == Leave::AndBack;
+    // The version chosen stays once it runs, for one that knows only of `update_hold` too.
+    // One from before that passes over the setting, and only offers what is newer: it
+    // installs nothing unless asked.
+    let chosen = choice();
+    let hold = if pending(&chosen, running()) && chosen.pinned == manifest.version { manifest.version.clone() } else { String::new() };
+    config::update(|c| (c.update_retry, c.update_hold) = (c.update_retry.failed(&manifest.version, crate::now_secs(), true), hold));
     // Outside noobify's job: setup closes noobify, and must not close with it.
-    let started = crate::procs::outside(
-        std::process::Command::new(&file)
-            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/RELAUNCH"])
-            .arg(format!("/RELAUNCHARGS={}", args.join(" ")))
-            .arg(format!("/LOG={}", setup_log().display())),
-    );
+    let started = crate::procs::outside(std::process::Command::new(&file).args(setup_args(back.then_some(&args), &setup_log())));
+    let Err(e) = started else { return };
+    log::warn!("update: setup for {} couldn't be started: {e}", manifest.version);
     // Windows' Smart App Control (or a work PC's app policy) runs only programs it
     // already trusts, and a new version's setup is new to it. That is no crash.
     // Running it by hand is blocked the same way, so the listener is told so plainly
     // rather than sent off to download it, and noobify comes back as it was.
-    if let Err(e) = &started {
-        if matches!(e.raw_os_error(), Some(4551 | 1260)) {
-            log::warn!("update: Windows blocked the setup program ({e})");
-            config::update(|c| (c.update_blocked, c.update_tried, c.update_hold) = (manifest.version.clone(), String::new(), String::new()));
-            crate::alert(&format!(
-                "Windows' Smart App Control blocked the update to noobify {}.\n\nIt only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself would be blocked the same way, so there's no need to download it.\n\nnoobify {} keeps working as it is and starts again when you click OK. Updates come through once noobify is signed.",
-                manifest.version, CURRENT
-            ));
-            let _ = crate::procs::outside(std::process::Command::new(std::env::current_exe().unwrap_or_default()).args(&args));
-            return;
-        }
+    let blocked = matches!(e.raw_os_error(), Some(4551 | 1260));
+    if blocked {
+        config::update(|c| (c.update_blocked, c.update_retry, c.update_hold) = (manifest.version.clone(), Retry::default(), String::new()));
     }
-    if let Err(e) = started {
-        crate::report_fatal(&format!("The update could not be started ({e}).\n\nnoobify is unchanged: start it again as usual."), true);
+    // (Closed for good, noobify says it the next time it is opened.)
+    if !back {
+        return;
     }
-}
-
-/// The "Update" button while held: the hold ends, and updates carry on as they would
-/// have (fetched by themselves, or offered with Download when that is off).
-pub fn resume() {
-    crate::pool::spawn(|| {
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        config::update(|c| c.update_hold.clear());
-        if let State::Held(manifest) = state() {
-            consider(manifest);
-        }
-    });
+    if blocked {
+        crate::message_box::alert(&format!(
+            "Windows' Smart App Control blocked the update to noobify {}.\n\nIt only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself would be blocked the same way, so there's no need to download it.\n\nnoobify {} keeps working as it is and starts again when you click OK. Updates come through once noobify is signed.",
+            manifest.version, running()
+        ));
+        let _ = crate::procs::outside(std::process::Command::new(std::env::current_exe().unwrap_or_default()).args(&args));
+        return;
+    }
+    crate::report_fatal(&format!("The update could not be started ({e}).\n\nnoobify is unchanged: start it again as usual."), true);
 }
 
 /// The oldest version there is to go back to: 0.5.0, the first stable one, as those
@@ -977,11 +1587,11 @@ pub const FLOOR: &str = "0.5.0";
 
 /// Whether this copy is `FLOOR` or later, so there can be older versions to go back to.
 pub fn past_floor() -> bool {
-    !newer(FLOOR, CURRENT)
+    !newer(FLOOR, running())
 }
 
 /// A past release there is to go back to.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Past {
     pub version: String,
     /// When it came out, as 2026-11-25.
@@ -1009,8 +1619,8 @@ pub fn older_versions() -> Older {
     OLDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Going back to a version that didn't happen: the version, and why, said on the
-/// Older versions row (with Try again) and once as a toast (see `said`).
+/// Switching to a version that didn't happen: the version, and why, said on the
+/// Versions row (with Try again) and once as a toast (see `said`).
 #[derive(Clone, PartialEq, Debug)]
 pub struct Failed {
     pub version: String,
@@ -1029,9 +1639,12 @@ pub fn said() -> Option<String> {
     TO_SAY.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-fn failed_back(version: &str, why: String) {
-    log::warn!("update: going back to {version}: {why}");
-    *TO_SAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::said::short(&why, host()));
+/// `say`: as a toast too, not when noobify tried again by itself.
+fn failed_back(version: &str, why: String, say: bool) {
+    log::warn!("update: switching to {version}: {why}");
+    if say {
+        *TO_SAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::said::short(&why, host()));
+    }
     *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failed { version: version.to_owned(), why });
     if let Some(window) = WINDOW.get() {
         window.request_repaint();
@@ -1098,7 +1711,7 @@ struct Asset {
     digest: Option<String>,
 }
 
-/// The versions in GitHub's list of releases (`json`) that `current` can go back to,
+/// The versions in GitHub's list of releases (`json`) that `current` can be put on,
 /// newest first: stable ones from `FLOOR` on, and experimental ones too when
 /// `experimental` is on, each with the setup program and manifest a release has.
 pub fn past_versions(json: &str, current: &str, experimental: bool) -> Result<Vec<Past>, String> {
@@ -1127,13 +1740,13 @@ pub fn past_versions(json: &str, current: &str, experimental: bool) -> Result<Ve
     Ok(past)
 }
 
-/// Whether a listed release is one `current` can go back to: a version (nothing else
+/// Whether a listed release is one `current` can be put on: a version (nothing else
 /// gets into an address or a file's name), marked as what it is (a release marked
 /// other than its version says is not one of these), experimental only when those
-/// are wanted, older than `current`, and never from before `FLOOR`.
+/// are wanted, another than `current`, and never from before `FLOOR`.
 fn offered(version: &str, prerelease: bool, current: &str, experimental: bool) -> bool {
     let early = self::experimental(version);
-    order(version).is_some() && prerelease == early && (!early || experimental) && newer(current, version) && !newer(FLOOR, version)
+    order(version).is_some() && prerelease == early && (!early || experimental) && order(version) != order(current) && !newer(FLOOR, version)
 }
 
 /// One release in `releases.json` (see `hosted_versions`).
@@ -1151,7 +1764,7 @@ struct Hosted {
 }
 
 /// The versions in noobify's own list of releases (`json`, the `releases.json` beside
-/// the manifest in `base`) that `current` can go back to, newest first, by the same
+/// the manifest in `base`) that `current` can be put on, newest first, by the same
 /// rules as `past_versions`.
 ///
 /// What release.sh puts under `base` (https://downloads.noobify.xyz):
@@ -1181,7 +1794,7 @@ struct Hosted {
 /// The order in the file doesn't matter.
 ///
 /// Going back then fetches `v<version>/manifest.json` and takes the setup program
-/// only if the two agree on its address and SHA-256 (see `back_to`), and the download
+/// only if the two agree on its address and SHA-256 (see `manifest_at`), and the download
 /// is checked against that SHA-256 as an update's is.
 pub fn hosted_versions(json: &str, base: &str, current: &str, experimental: bool) -> Result<Vec<Past>, String> {
     #[derive(Deserialize)]
@@ -1216,8 +1829,8 @@ pub fn hosted_versions(json: &str, base: &str, current: &str, experimental: bool
 /// own list for a build that looks there, GitHub's otherwise (and from `--releases`).
 fn past(json: &str) -> Result<Vec<Past>, String> {
     match source().and_then(flat_base).filter(|_| fixture().is_none()) {
-        Some(base) => hosted_versions(json, base, CURRENT, experimental_on()),
-        None => past_versions(json, CURRENT, experimental_on()),
+        Some(base) => hosted_versions(json, base, running(), experimental_on()),
+        None => past_versions(json, running(), experimental_on()),
     }
 }
 
@@ -1244,10 +1857,10 @@ fn listed_file() -> PathBuf {
     folder().with_file_name("releases.json")
 }
 
-/// Not asked again for this long: past releases rarely change.
-const LISTED_FOR: u64 = 6 * 3600;
+/// Not asked again for this long.
+const LISTED_FOR: u64 = POLL;
 
-/// The "Install an older version" button: finds the versions there are to go back to,
+/// The "Choose a version" button: finds the versions there are,
 /// unless they are known already or being found.
 pub fn look_for_older() {
     if matches!(older_versions(), Older::Looking | Older::Found(..)) {
@@ -1258,7 +1871,7 @@ pub fn look_for_older() {
         let found = releases_json().and_then(|json| past(&json));
         set_older(match found {
             Ok(past) => Older::Found(past),
-            Err(e) => Older::Failed(crate::said::with_details(&format!("Couldn't get the list of older versions from {}. Try again in a while.", host()), e)),
+            Err(e) => Older::Failed(crate::said::with_details(&format!("Couldn't get the list of versions from {}. Try again in a while.", host()), e)),
         });
     });
 }
@@ -1299,64 +1912,106 @@ fn releases_json() -> Result<String, String> {
     Ok(kept.body)
 }
 
-/// An "Install" button in the list of older versions: fetches that version's manifest
-/// from its release, then downloads and checks its setup program as an update's is.
-/// Restarting then installs it (see `finish`), and updates are held there.
-pub fn go_back(past: Past) {
-    if fixture().is_some() || !installed() {
+/// An "Install" button in the list of versions: the version is the listener's choice from
+/// now on, and its manifest is fetched from its release, then its setup program
+/// downloaded and checked as an update's is. Restarting then installs it (see `finish`).
+pub fn switch_to(version: &str) {
+    if fixture().is_some() || !installed() || order(version).is_none() {
         return;
     }
-    crate::pool::spawn(move || back_to(&past));
-}
-
-/// Try again, after going back to `version` didn't happen: finds it among the
-/// versions there are to go back to and goes back to it.
-pub fn retry_back(version: String) {
-    if fixture().is_some() || !installed() {
-        return;
-    }
-    crate::pool::spawn(move || {
-        let found = releases_json().and_then(|json| past(&json));
-        match found {
-            Ok(past) => {
-                let one = past.iter().find(|p| p.version == version).cloned();
-                set_older(Older::Found(past));
-                match one {
-                    Some(one) => back_to(&one),
-                    None => failed_back(&version, format!("noobify {version} is no longer offered to go back to.")),
-                }
-            }
-            Err(e) => failed_back(&version, crate::said::with_details(&format!("Couldn't get the list of older versions from {}. Try again in a while.", host()), e)),
+    let job = Job::asked();
+    choose(|c| {
+        // (Another picked before the last came through: the one before them both.)
+        if c.pinned_version == running() {
+            c.pinned_before = running().to_owned();
+        } else if c.pinned_before != running() {
+            c.pinned_before.clear();
         }
+        (c.pinned_version, c.pinned_from) = (version.to_owned(), running().to_owned());
+        c.dismissed_version.clear();
+        c.update_retry = Retry::default();
     });
+    *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    begin(job, Why::Switch);
 }
 
-fn back_to(past: &Past) {
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let manifest = match fetch(&past.manifest) {
-        Ok(m) => m,
-        Err(e) => return failed_back(&past.version, crate::said::with_details(&format!("Couldn't get noobify {} from {}. Check your internet connection and click Try again.", past.version, host()), e)),
-    };
+/// Gets the version chosen ready: found in the list of versions, its manifest fetched and
+/// checked, and its setup program downloaded. One that can't be had for want of an answer
+/// stays chosen and is tried again (see `Retry`); one that is refused doesn't. `say` as in
+/// `failed_back`.
+fn get_chosen(job: &Job, version: &str, say: bool) {
+    let retry = config::load().update_retry;
+    let waits = retry.waits(version, crate::now_secs());
+    if waits && !say {
+        // (Its setup ran and it isn't running: said on the row already.)
+        let words = if retry.setup { "setup didn't finish" } else { "it didn't download" };
+        return match state() {
+            State::Failed(_) => {}
+            _ => job.set(State::Failed(format!("Switching to noobify {version}: {words}. It's tried again in a while."))),
+        };
+    }
+    job.set(State::Checking);
+    match manifest_of(version) {
+        Ok(m) => {
+            if download(job, m) {
+                *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            } else if let State::Failed(why) = state()
+                && !job.over()
+            {
+                failed_back(version, format!("noobify {version} didn't download. {}", crate::said::short(&why, host())), say);
+            }
+        }
+        Err(Lacks::Answer(why)) => {
+            job.still(|| {
+                config::update(|c| c.update_retry = c.update_retry.failed(version, crate::now_secs(), false));
+                set(State::Failed(why.clone()));
+                failed_back(version, why, say);
+            });
+        }
+        Err(Lacks::Trust(why)) => {
+            // (Not chosen any more only if it still was: another can't be picked meanwhile.)
+            let refused = job.still(|| {
+                choose(|c| unchoose(c, running()));
+                failed_back(version, why, true);
+            });
+            if refused.is_none() {
+                return;
+            }
+            look(job, Why::Poll, State::Unchecked);
+        }
+    }
+}
+
+/// Why a version chosen isn't to be had.
+#[derive(Debug)]
+enum Lacks {
+    /// Nothing answered, or not with what was asked for: it may yet.
+    Answer(String),
+    /// What there is of it is refused.
+    Trust(String),
+}
+
+/// The manifest of `version`, by the list of versions and its own release.
+fn manifest_of(version: &str) -> Result<Manifest, Lacks> {
+    let list = releases_json().and_then(|json| past(&json)).map_err(|e| Lacks::Answer(crate::said::with_details(&format!("Couldn't get the list of versions from {}. Try again in a while.", host()), e)))?;
+    let one = list.iter().find(|p| p.version == version).ok_or_else(|| Lacks::Trust(format!("noobify {version} is no longer offered.")))?;
+    manifest_at(one)
+}
+
+fn manifest_at(past: &Past) -> Result<Manifest, Lacks> {
+    let current = running();
+    let manifest = answer(&past.manifest, no_stats_enabled())
+        .map_err(|e| Lacks::Answer(crate::said::with_details(&format!("Couldn't get noobify {} from {}. Check your internet connection and click Try again.", past.version, host()), e)))?
+        .map_err(|e| Lacks::Trust(crate::said::with_details(&format!("noobify {} couldn't be checked as noobify's own, so it wasn't downloaded. {current} keeps working as it is.", past.version), e)))?;
     // The release's own manifest names this version's setup program, and the file
     // the list of releases holds is the one it names.
     if manifest.version != past.version || manifest.url != past.setup || (!past.digest.is_empty() && !past.digest.eq_ignore_ascii_case(&manifest.sha256)) {
-        return failed_back(&past.version, format!("The details of noobify {} didn't add up, so it wasn't downloaded. {} keeps working as it is.", past.version, CURRENT));
+        return Err(Lacks::Trust(format!("The details of noobify {} didn't add up, so it wasn't downloaded. {current} keeps working as it is.", past.version)));
     }
     if !manifest.signed && smart_app_control_on() {
-        return failed_back(&past.version, format!("Windows' Smart App Control won't run noobify {}: it isn't signed. {} keeps working as it is.", past.version, CURRENT));
+        return Err(Lacks::Trust(format!("Windows' Smart App Control won't run noobify {}: it isn't signed. {current} keeps working as it is.", past.version)));
     }
-    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(past.version.clone());
-    download(manifest.0);
-    // A download that didn't come through leaves nothing chosen, and says so.
-    if let State::Failed(why) = state() {
-        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        failed_back(&past.version, format!("noobify {} didn't download. {}", past.version, crate::said::short(&why, host())));
-        match config::load().update_seen {
-            Some(seen) if verified(seen.clone()).is_ok() => consider(seen),
-            _ => set(State::Current),
-        }
-    }
+    Ok(manifest.0)
 }
 
 /// What a version from before each of these doesn't show of what newer ones keep,
@@ -1366,7 +2021,7 @@ const NEWER: [(&str, &str); 5] = [("0.5.0-beta.2", "the order of your pins"), ("
 /// `secrets`): one from before reads none of them.
 const SEALED_SINCE: &str = "0.5.0-beta.3";
 
-/// What to expect going back to `version`, in two or three lines.
+/// What to expect of `version` before it is installed, in two or three lines.
 pub fn going_back_to(version: &str) -> String {
     let mut said = Vec::new();
     if newer(SEALED_SINCE, version) {
@@ -1378,25 +2033,27 @@ pub fn going_back_to(version: &str) -> String {
         said.push(format!("It doesn't show {list}, and some of that may be lost when it saves."));
     }
     said.push("Your library, playlists and history stay.".to_owned());
-    format!("Going back to noobify {}. {}", label(version), said.join(" "))
+    format!("{} noobify {}. {}", if older(version) { "Going back to" } else { "Switching to" }, label(version), said.join(" "))
 }
 
-/// "Stay on this version", once an older one is ready: offers again what the last
-/// look for updates found.
+/// "Stay on this version", once another is ready or being fetched: the choice before it
+/// stands, and what the last look for updates found is offered again.
 pub fn stay() {
-    crate::pool::spawn(|| {
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        match config::load().update_seen {
-            Some(seen) => consider(seen),
-            None => set(State::Unchecked),
-        }
-    });
+    let job = Job::asked();
+    choose(|c| unchoose(c, running()));
+    *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    begin(job, Why::Switch);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Manifest, pinned, signed_bytes, verified, verified_by};
+
+    thread_local! {
+        /// Where this test's noobify looks for its manifest, and the version it runs as:
+        /// an installed copy (see `update_tests.rs`).
+        pub(super) static HERE: std::cell::Cell<Option<(&'static str, &'static str)>> = const { std::cell::Cell::new(None) };
+    }
 
     /// The key the tests sign with, made from a number anyone can write down: it is in no
     /// noobify that is built (see `verified`), and nothing real is signed with it.
@@ -1413,7 +2070,7 @@ mod tests {
         format!("# the tests' own\n{}\n", hex(test_pair().public_key().as_ref()))
     }
 
-    fn signed(m: Manifest) -> Manifest {
+    pub(super) fn signed(m: Manifest) -> Manifest {
         let signature = hex(test_pair().sign(&signed_bytes(&m)).as_ref());
         Manifest { signature, ..m }
     }
@@ -1540,7 +2197,7 @@ mod tests {
 
     /// Serializes tests that read or temporarily flip `EXPERIMENTAL` (via `going_back` or
     /// `State::words`) so parallel test threads never observe a transient toggle.
-    static EXPERIMENTAL_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static EXPERIMENTAL_LOCK: Mutex<()> = Mutex::new(());
 
     /// A copy that can't update itself is told how it is replaced on its own system:
     /// only Windows' was "unzipped, not installed".
@@ -1643,13 +2300,10 @@ mod tests {
             assert!(!going_back("0.4.5"), "stable copy never goes back below FLOOR");
         }
 
-        // On stable channels `experimental(CURRENT)` short-circuits `going_back`, so also
-        // pin the `FLOOR` clause in `going_back`'s body so removing it fails on every channel.
-        let src = include_str!("update.rs").replace("\r\n", "\n");
-        let prod = &src[..src.find("\n#[cfg(test)]").expect("test module marker")];
-        let fn_start = prod.find("pub fn going_back(").expect("going_back definition");
-        let body = &prod[fn_start..prod[fn_start..].find("\n}").expect("end of going_back") + fn_start];
-        assert!(body.contains("!newer(FLOOR, version)"), "going_back must enforce FLOOR: {body}");
+        // Whichever version this is built as.
+        for (current, early, version, goes) in [("0.6.0-beta.5", false, "0.5.0", true), ("0.6.0-beta.5", false, "0.5.9", true), ("0.6.0-beta.5", false, "0.4.9", false), ("0.6.0-beta.5", false, "0.5.0-beta.12", false), ("0.6.0-beta.5", true, "0.5.9", false), ("0.5.9", false, "0.5.8", false)] {
+            assert_eq!(goes_back(version, current, early), goes, "{current} to {version}");
+        }
     }
 
     #[test]
@@ -1678,25 +2332,6 @@ mod tests {
         assert_eq!(versions, ["0.4.3.1", "0.4.5", "0.4.5.1", "0.4.10", "0.5.0-beta.1", "0.5.0-beta.2", "0.5.0-beta.10", "0.5.0", "0.5.0.1"]);
         assert!(!newer("0.5.0", FLOOR) && !newer(FLOOR, "0.5.0"));
         assert!(newer(FLOOR, "0.4.5.1") && newer(FLOOR, "0.5.0-beta.12") && newer("0.5.0.1", FLOOR));
-    }
-
-    #[test]
-    fn a_hold_keeps_back_only_newer_versions_of_the_one_gone_back_to() {
-        // On 0.4.5.1, gone back to: newer ones wait, experimental or not.
-        assert!(held("0.4.5.1", "0.4.5.1", "0.5.0"));
-        assert!(held("0.4.5.1", "0.4.5.1", "0.4.5.2"));
-        assert!(held("0.5.0-beta.1", "0.5.0-beta.1", "0.5.0-beta.2"));
-        // Nothing older or the same is held back (nor wanted anyway).
-        assert!(!held("0.4.5.1", "0.4.5.1", "0.4.5.1"));
-        assert!(!held("0.4.5.1", "0.4.5.1", "0.4.5"));
-        // No hold, or a hold on another version than the one running: as usual.
-        assert!(!held("", "0.4.5.1", "0.5.0"));
-        assert!(!held("0.4.5.1", "0.5.0", "0.5.1"));
-        // Cleared by updating past it (or by going back not installing).
-        assert!(hold_over("0.4.5.1", "0.5.0"));
-        assert!(hold_over("0.4.5.1", "0.5.0-beta.2"));
-        assert!(!hold_over("0.4.5.1", "0.4.5.1"));
-        assert!(!hold_over("", "0.5.0"));
     }
 
     const RELEASES: &str = include_str!("fixtures/github-releases.json");
@@ -1872,13 +2507,13 @@ mod tests {
         // Whatever order the file is in: newest first, a hotfix after its version, an
         // experimental one before it, one listed twice once.
         let json = list(&[entry("0.5.1", false), entry("0.6.0-beta.2", true), entry("0.5.0", false), entry("0.5.2.1", false), entry("0.5.2", false), entry("0.5.1", false), entry("0.6.0", false), entry("0.4.6", false), entry("0.5.0-beta.15", true)]);
-        // Only older than the one running; nothing from before the floor, betas of it included.
+        // Every one but the one running; nothing from before the floor, betas of it included.
         assert_eq!(versions(&hosted_versions(&json, BASE, "0.6.0", true).unwrap()), ["0.6.0-beta.2", "0.5.2.1", "0.5.2", "0.5.1", "0.5.0"]);
         // Experimental ones only with experimental updates on.
         assert_eq!(versions(&hosted_versions(&json, BASE, "0.6.0", false).unwrap()), ["0.5.2.1", "0.5.2", "0.5.1", "0.5.0"]);
-        assert_eq!(versions(&hosted_versions(&json, BASE, "0.5.2", true).unwrap()), ["0.5.1", "0.5.0"]);
-        assert!(hosted_versions(&json, BASE, FLOOR, true).unwrap().is_empty());
-        let one = &hosted_versions(&json, BASE, "0.5.1", false).unwrap()[0];
+        assert_eq!(versions(&hosted_versions(&json, BASE, "0.5.2", true).unwrap()), ["0.6.0", "0.6.0-beta.2", "0.5.2.1", "0.5.1", "0.5.0"]);
+        assert_eq!(versions(&hosted_versions(&json, BASE, FLOOR, false).unwrap()), ["0.6.0", "0.5.2.1", "0.5.2", "0.5.1"]);
+        let one = &hosted_versions(&json, BASE, "0.5.1", false).unwrap()[3];
         assert_eq!(one, &Past { version: "0.5.0".into(), date: "2026-11-28".into(), summary: "What 0.5.0 brings.".into(), setup: format!("{BASE}/v0.5.0/Noobify-0.5.0-setup.exe"), manifest: format!("{BASE}/v0.5.0/manifest.json"), digest: SUM.into() });
         // Only what is needed, and things this version doesn't know of.
         let bare = format!(r#"{{"releases": [{{"version": "0.5.1", "url": "{BASE}/v0.5.1/Noobify-0.5.1-setup.exe", "sha256": "{SUM}", "channel": "stable", "size": 5}}], "updated": "x"}}"#);
@@ -1948,71 +2583,15 @@ mod tests {
     }
 
     #[test]
-    fn every_start_looks_once_however_recently_the_last_one_did() {
-        let now = 1_000_000;
-        // A fresh start, the last look five minutes ago: looks.
-        assert!(look_due(false, now, now - 300));
-        // Never looked: looks.
-        assert!(look_due(false, now, 0));
-        // The same run's next tick, five minutes after: doesn't look again.
-        assert!(!look_due(true, now, now - 300));
-        assert!(!look_due(true, now, now - (DAY - 1)));
-        // Left open for a day: looks again.
-        assert!(look_due(true, now, now - DAY));
-    }
-
-    #[test]
-    fn a_start_offline_asks_again_soon_and_looks_once_back() {
-        assert!(pause(false, false) < Duration::from_secs(60));
-        assert!(pause(false, true) < HOUR);
-        assert_eq!(pause(true, true), HOUR);
-        assert_eq!(pause(true, false), HOUR);
-        // Online ten minutes later, nothing looked yet, last look long ago or just now: due.
-        assert!(look_due(false, 10_000, 9_900));
-    }
-
-    fn manifest(version: &str, notes: &str) -> Manifest {
-        Manifest { version: version.to_owned(), notes: notes.to_owned(), ..Default::default() }
-    }
-
-    #[test]
-    fn the_banner_offers_a_newer_version_ready_or_available() {
-        let ready = banner_for(&State::Ready(manifest("99.0.0", "Faster search.\nMore.")), "", true).unwrap();
-        assert_eq!((ready.version.as_str(), ready.summary.as_str(), &ready.act), ("99.0.0", "Faster search.", &Act::Restart));
-        assert_eq!(banner_for(&State::Available(manifest("99.0.0", "")), "", true).unwrap().act, Act::Download);
-        let portable = banner_for(&State::Available(manifest("99.0.0", "")), "", false).unwrap();
-        assert_eq!((portable.act, portable.summary.as_str()), (Act::Page, ""));
-    }
-
-    #[test]
-    fn the_banner_is_for_nothing_else() {
-        let m = || manifest("99.0.0", "x");
-        for state in [State::Off, State::Unchecked, State::Checking, State::Current, State::Downloading(m(), 5), State::Blocked(m()), State::NotInstalled(m()), State::Held(m()), State::Failed("x".into())] {
-            assert_eq!(banner_for(&state, "", true), None, "{state:?}");
-        }
-        // The version running, or an older one (the way back), is no update.
-        assert_eq!(banner_for(&State::Ready(manifest(CURRENT, "x")), "", true), None);
-        assert_eq!(banner_for(&State::Ready(manifest("0.0.1", "x")), "", true), None);
-    }
-
-    #[test]
-    fn later_puts_a_banner_away_for_that_version_only() {
-        let ready = |v: &str| State::Ready(manifest(v, "x"));
-        assert!(banner_for(&ready("99.0.0"), "", true).is_some());
-        assert_eq!(banner_for(&ready("99.0.0"), "99.0.0", true), None);
-        // A newer version shows it again.
-        assert_eq!(banner_for(&ready("99.0.1"), "99.0.0", true).unwrap().version, "99.0.1");
-        // (It is only in memory, so the next run starts with none put away.)
-    }
-
-    #[test]
     fn the_floor_is_where_it_was() {
         assert_eq!(FLOOR, "0.5.0");
         // Nothing from before it is offered by either list, however it is marked.
         assert!(!offered("0.4.9", false, "0.6.0", true) && !offered("0.5.0-beta.15", true, "0.6.0", true));
         assert!(offered("0.5.0", false, "0.6.0", false) && offered("0.5.1-beta.1", true, "0.6.0", true));
-        // Nor the version running, a newer one, or something that isn't a version.
-        assert!(!offered("0.6.0", false, "0.6.0", true) && !offered("0.6.1", false, "0.6.0", true) && !offered("latest", false, "0.6.0", true));
+        // Nor the version running, or something that isn't a version. A newer one is: a
+        // stable one can be chosen over a newer experimental one.
+        assert!(!offered("0.6.0", false, "0.6.0", true) && !offered("0.6", false, "0.6.0", true) && !offered("latest", false, "0.6.0", true));
+        assert!(offered("0.6.1", false, "0.6.0", true) && offered("0.5.9", false, "0.5.8", true));
     }
 
     #[test]
@@ -2025,12 +2604,6 @@ mod tests {
         assert!(to_beta.contains("sign in") && !to_beta.contains("pins") && to_beta.contains("the interface size"), "{to_beta}");
         // A version with sealed sign-ins and all of these says only what stays.
         assert_eq!(going_back_to("0.5.0"), "Going back to noobify 0.5.0. Your library, playlists and history stay.");
-    }
-
-    #[test]
-    fn settings_from_before_holds_have_none() {
-        let old: crate::config::Config = serde_json::from_str(r#"{"update_auto": true}"#).unwrap();
-        assert!(old.update_hold.is_empty());
     }
 
     #[test]
@@ -2113,3 +2686,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "update_tests.rs"]
+mod flow_tests;

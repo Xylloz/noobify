@@ -24,7 +24,7 @@ const SKIP_DIRS = new Set([".git", "node_modules", "target", "dist", ".wrangler"
 
 // Explicit allowlist for Rust `Command::new(...)` sites that intentionally launch a
 // user-facing Windows GUI app via `procs::outside` (Explorer, only ever from `procs::open`
-// and `procs::reveal`; the installer and a relaunch from src/update.rs), run only on non-Windows (`open`,
+// and `procs::reveal`; Wallpaper Engine; the installer and a relaunch from src/update.rs), run only on non-Windows (`open`,
 // `xdg-open`, `xdg-mime`, a test's `sh`; all four live in src/procs.rs behind `#[cfg(not(windows))]`),
 // or are a `#[cfg(test)]` dummy sentinel. Entries are anchored by `(file, anchor, count)`
 // rather than hardcoded line numbers so unrelated edits never cause false positives, while
@@ -36,6 +36,13 @@ export const ALLOWED_RUST = Object.freeze([
     count: 2,
     kind: "GUI_OUTSIDE",
     reason: "#[cfg(windows)] procs::open and procs::reveal: Explorer opens a folder or file, or shows one selected (every caller goes through these two)",
+  },
+  {
+    file: "src/procs.rs",
+    anchor: "outside(Command::new(program)",
+    count: 1,
+    kind: "GUI_OUTSIDE",
+    reason: "procs::ask_wallpaper_engine: Wallpaper Engine's own GUI program, on a click, by its documented -control command line",
   },
   {
     file: "src/procs.rs",
@@ -71,6 +78,13 @@ export const ALLOWED_RUST = Object.freeze([
     count: 1,
     kind: "NON_WINDOWS",
     reason: "#[cfg(unix)] #[test] procs::tests::helpers_end_once_noobify_is_gone: the helpers' watcher, started afresh as this test program",
+  },
+  {
+    file: "src/theme_follow_tests.rs",
+    anchor: "let run = std::process::Command::new(std::env::current_exe().unwrap())",
+    count: 1,
+    kind: "NON_WINDOWS",
+    reason: '#[cfg(target_os = "linux")] #[test] matching_the_wallpapers_colors_changes_nothing_but_the_accents_hue: this test program again, with a home of its own',
   },
   {
     file: "src/update.rs",

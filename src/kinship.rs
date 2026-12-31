@@ -171,7 +171,7 @@ pub fn kin_of_link(url: &str) -> Option<String> {
             parts.get(at + 1).filter(|id| id.chars().all(|c| c.is_ascii_digit())).map(|id| format!("deezer:{id}"))
         }
         "youtube.com" => match parts.as_slice() {
-            ["channel", id] if id.starts_with("UC") => Some(format!("https://www.youtube.com/channel/{id}")),
+            ["channel", id] if crate::youtube::is_channel_id(id) => Some(format!("https://www.youtube.com/channel/{id}")),
             _ => None,
         },
         "soundcloud.com" => match parts.as_slice() {

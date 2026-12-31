@@ -891,6 +891,20 @@ impl State {
         if self.shuffle { self.order.get(self.at + 1..).unwrap_or_default().to_vec() } else { (cur + 1..self.queue.len()).collect() }
     }
 
+    /// Where the song playing is among all of the queue in the order it plays, and how
+    /// many there are. (Nowhere, while a song that isn't the queue's plays.)
+    pub fn place(&self) -> (Option<usize>, usize) {
+        let at = self.index.filter(|_| !self.bridging());
+        if self.shuffle { (at.map(|_| self.at), self.order.len()) } else { (at, self.queue.len()) }
+    }
+
+    /// The queue's songs in the order they play, from place `from`, `n` at most: each
+    /// with its queue index.
+    pub fn in_order(&self, from: usize, n: usize) -> Vec<(usize, Track)> {
+        let order: Vec<usize> = if self.shuffle { self.order.iter().skip(from).take(n).copied().collect() } else { (0..self.queue.len()).skip(from).take(n).collect() };
+        order.into_iter().filter_map(|i| Some((i, self.queue.get(i)?.clone()))).collect()
+    }
+
     /// The songs to come at places `rows` (counted from the next song), each with its
     /// place, its queue index and whether smart shuffle mixed it in: read together, so
     /// a row never shows one song with another's index or mark. Only those rows are
@@ -2135,7 +2149,7 @@ fn own_picks_from(seed: &str) -> Option<&'static crate::limits::Limiter> {
     if youtube::is_sound(seed) {
         Some(&crate::limits::SOUNDCLOUD)
     } else if youtube::is_video(seed) {
-        Some(&crate::limits::YOUTUBE)
+        Some(&crate::limits::YOUTUBE_MEDIA)
     } else {
         None
     }
@@ -2394,15 +2408,16 @@ impl PlayerHandle {
     }
 
     /// For the demo's clips (`--playing`): `tracks` queued and the one at `index` shown
-    /// playing from `from_ms`, its clock running, though nothing is loaded or heard.
-    pub fn seem_playing(&self, tracks: Vec<Track>, index: usize, from_ms: u32) {
+    /// playing from `from_ms`, its clock running, though nothing is loaded or heard; or
+    /// paused there (`--paused`).
+    pub fn seem_playing(&self, tracks: Vec<Track>, index: usize, from_ms: u32, playing: bool) {
         let mut s = self.state.locked();
         s.queue = tracks;
         s.fresh_run();
         s.mine.clear();
         s.select(index);
         s.set_pos(from_ms);
-        (s.playing, s.loading) = (true, false);
+        (s.playing, s.loading) = (playing, false);
     }
 
     /// A party's member played `first` from a list (see `along::obey`): it plays now,
@@ -2579,7 +2594,7 @@ impl PlayerHandle {
     /// Nothing for a guest of a listening party, whose host's order the party plays in:
     /// their own shuffle stays as it was, as their repeat does (see `views::repeat_after`).
     pub fn cycle_shuffle(&self) {
-        if !crate::along::capability().can(crate::along::Action::Shuffle) {
+        if !Self::shuffles_its_own() {
             return;
         }
         let queue = {
@@ -2602,6 +2617,31 @@ impl PlayerHandle {
         }
         self.remember();
         self.next_changed();
+    }
+
+    /// Whether the shuffle is this listener's to turn (see `cycle_shuffle`).
+    fn shuffles_its_own() -> bool {
+        crate::along::capability().can(crate::along::Action::Shuffle)
+    }
+
+    /// Shuffle on or off, as the linked phone asks (see `cycle_shuffle`, which this is
+    /// but for smart shuffle).
+    pub fn shuffle_to(&self, on: bool) {
+        if !Self::shuffles_its_own() || self.state.locked().shuffle() == on {
+            return;
+        }
+        let hints = crate::shuffle::hints(&self.state.locked().queue.clone());
+        let mut s = self.state.locked();
+        s.hints = hints;
+        s.set_shuffle(on);
+        drop(s);
+        self.remember();
+        self.next_changed();
+    }
+
+    /// Pauses this player, whatever party it is in (see `companion_audio::guard`).
+    pub fn pause_here(&self) {
+        let _ = self.tx.send(Cmd::Pause);
     }
 
     /// Repeat set (the repeat button and its key), and kept for next time.
@@ -2782,6 +2822,9 @@ impl PlayerHandle {
             self.load_chosen();
         } else if s.failed {
         } else {
+            if !s.playing {
+                crate::companion_audio::pressed();
+            }
             let _ = self.tx.send(if s.playing { Cmd::Pause } else { Cmd::Play });
         }
     }
@@ -2964,7 +3007,8 @@ impl PlayerHandle {
         self.load_chosen();
     }
 
-    fn load_chosen(&self) {
+    pub(crate) fn load_chosen(&self) {
+        crate::companion_audio::pressed();
         let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
         self.chosen.store(n, Ordering::SeqCst);
         let _ = self.tx.send(Cmd::LoadCurrent(n));
@@ -4402,7 +4446,7 @@ impl Engine {
         }
         let here = |s: &youtube::Source| matches!(s, youtube::Source::File(_)) || youtube::is_here(s);
         let (Some(a), Some(b)) = (self.source_now(&ask.from).filter(here), self.source_now(&ask.to).filter(here)) else {
-            return refuse("Download both songs to preview this seam.");
+            return refuse("Download both songs to preview this change.");
         };
         // The songs' lengths are read from their files (as the seam is played: see
         // `State::audio_len`), beside the player, which never waits on it: the preview
@@ -4480,7 +4524,7 @@ impl Engine {
     fn preview_event(&mut self, number: u64, second: bool, ev: youtube::Event) {
         let Some(run) = self.preview.as_mut().filter(|r| r.number == number) else { return };
         match ev {
-            youtube::Event::Failed(e) => self.preview_stop(Some(format!("Couldn't preview this seam: {e}"))),
+            youtube::Event::Failed(e) => self.preview_stop(Some(format!("Couldn't preview this change: {e}"))),
             youtube::Event::Paused(_) if second => run.ready.1 = true,
             youtube::Event::Paused(_) if !run.ready.0 => {
                 run.ready.0 = true;
@@ -5001,6 +5045,9 @@ impl Engine {
             (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(why), true, None);
             return;
         };
+        if why == youtube::ONLY_TAKES || why == youtube::NO_SOUND_COPY {
+            crate::standin::nobody_has(&track.uri);
+        }
         let following = crate::along::listening_along();
         let outcome = crate::resilience::failed(&track.uri, failure, !self.listener, trial);
         // A file of this PC's that isn't there, come up by itself: kept out for the
@@ -5923,7 +5970,7 @@ pub fn set_panel(on: bool) {
 /// Carries out a button from the media panel on the current player.
 pub fn drive(act: impl FnOnce(&PlayerHandle)) {
     if let Some((player, woke)) = HOTKEY_PLAYER.locked().as_ref() {
-        act(player);
+        crate::companion_audio::here(|| act(player));
         woke();
     }
 }
@@ -6519,19 +6566,24 @@ pub(crate) fn anywhere_taken(taken: Vec<crate::keys::Anywhere>) {
 #[cfg(not(windows))]
 pub(crate) fn anywhere_pressed(act: crate::keys::Anywhere) {
     use crate::keys::Anywhere;
+    // (The overlay's do what they do with nothing playing too.)
+    if crate::overlay::pressed(act) {
+        return;
+    }
     let held = HOTKEY_PLAYER.locked();
     let Some((player, woke)) = held.as_ref() else { return };
     let volume = |step: f32| {
         player.set_volume(player.volume() + step);
         VOLUME_NUDGED.store(true, Ordering::Relaxed);
     };
-    match act {
+    crate::companion_audio::here(|| match act {
         Anywhere::PlayPause => player.toggle(),
         Anywhere::Next => player.next(),
         Anywhere::Prev => player.prev(),
         Anywhere::Louder => volume(0.05),
         Anywhere::Quieter => volume(-0.05),
-    }
+        Anywhere::Overlay | Anywhere::ClickThrough | Anywhere::OverlayLayout => {}
+    });
     woke();
 }
 
@@ -6574,6 +6626,7 @@ fn hotkeys() {
         // The thread's message queue, made before anyone is told where to post.
         PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
         HOTKEY_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        crate::companion_audio::by_hand_here();
         take();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == WM_APP {
@@ -6581,6 +6634,9 @@ fn hotkeys() {
                 continue;
             }
             if msg.message != WM_HOTKEY {
+                continue;
+            }
+            if msg.wParam.checked_sub(MEDIA.len() + 1).and_then(|n| GLOBAL.get(n)).is_some_and(|g| crate::overlay::pressed(g.act)) {
                 continue;
             }
             let held = HOTKEY_PLAYER.locked();
@@ -6604,7 +6660,7 @@ fn hotkeys() {
                     Some(Anywhere::Prev) => player.prev(),
                     Some(Anywhere::Louder) => volume(0.05),
                     Some(Anywhere::Quieter) => volume(-0.05),
-                    None => {}
+                    Some(Anywhere::Overlay | Anywhere::ClickThrough | Anywhere::OverlayLayout) | None => {}
                 },
             }
             woke();
@@ -6639,6 +6695,9 @@ fn filter_autoplay_uploads(list: &mut Vec<Track>, intent: crate::blend::Intent, 
         crate::blend::class_allowed(cls, intent, remix_score)
     });
 }
+
+#[cfg(test)]
+pub(crate) use steady_ten::silent;
 
 #[cfg(test)]
 mod tests {
@@ -6757,7 +6816,7 @@ mod tests {
     /// first with where it says that a version's work is over.
     fn rematching(names: [&str; 2], whole: bool) -> (Engine, Lanes, Arc<Mutex<State>>, [Track; 2], std::sync::mpsc::Receiver<()>) {
         crate::store::test_profile();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let _ = std::fs::create_dir_all(youtube::bank_dir());
         let tracks = names.map(|id| Track { uri: format!("spotify:track:{id}"), name: "Glass".into(), artists: "Nova Kade".into(), duration_ms: 200_000, ..Default::default() });
         for track in &tracks {
@@ -6870,7 +6929,7 @@ mod tests {
 
     #[test]
     fn autoplay_waits_only_on_the_services_its_batch_asks() {
-        use crate::limits::{SOUNDCLOUD, YOUTUBE};
+        use crate::limits::{SOUNDCLOUD, YOUTUBE_MEDIA as YOUTUBE};
         let from = |uri: &str| own_picks_from(uri).map(|l| l as *const _);
         assert_eq!(from("youtube:dQw4w9WgXcQ"), Some(&YOUTUBE as *const _));
         assert_eq!(from("soundcloud:123"), Some(&SOUNDCLOUD as *const _));
@@ -7089,7 +7148,7 @@ mod tests {
             });
             let guard = first.then(crate::limits::tests::lock);
             if first {
-                crate::limits::tests::open(&crate::limits::YOUTUBE);
+                crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
                 crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
             }
             Gates(guard)
@@ -7100,7 +7159,7 @@ mod tests {
         fn drop(&mut self) {
             GATES_HELD.with(|held| held.set(held.get() - 1));
             if self.0.is_some() {
-                crate::limits::tests::open(&crate::limits::YOUTUBE);
+                crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
                 crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
             }
         }
@@ -7645,7 +7704,7 @@ mod tests {
     #[test]
     fn no_trial_is_let_through_while_its_service_limits_noobify() {
         let rig = Rig::new(vec![tune("soundcloud:1")]);
-        for (provider, gate) in [(Provider::SoundCloud, &crate::limits::SOUNDCLOUD), (Provider::YouTube, &crate::limits::YOUTUBE)] {
+        for (provider, gate) in [(Provider::SoundCloud, &crate::limits::SOUNDCLOUD), (Provider::YouTube, &crate::limits::YOUTUBE_MEDIA)] {
             rig.open_breaker(provider, crate::resilience::BACKOFF_MS[0]);
             crate::limits::tests::hold(gate);
             assert_eq!(crate::resilience::admit(provider), crate::resilience::Admit::No);
@@ -10875,6 +10934,12 @@ mod steady_ten {
     fn handle_of(s: State) -> PlayerHandle {
         let (tx, _rx) = lanes();
         PlayerHandle { state: Arc::new(Mutex::new(s)), tx, loads: Default::default(), chosen: Default::default(), volume: Default::default() }
+    }
+
+    /// One with no engine behind it, for the overlay's tests: it has a state to show, and
+    /// plays nothing.
+    pub(crate) fn silent() -> PlayerHandle {
+        handle_of(plain_state(0))
     }
 
     /// Clear leaves no cleared song marked as smart shuffle's, nor as one that plays

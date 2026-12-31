@@ -26,6 +26,8 @@ const HIGHEST: f32 = 16_000.0;
 pub const TRACE: usize = 2048;
 /// How many of both sides' bands make the song's ceiling.
 const LOUDEST: usize = 10;
+/// From here on what is heard is bent, not cut off, under the top of its picture.
+const SHOULDER: f32 = 0.75;
 /// Quieter than this (about -55 dB) is silence.
 const SILENT: f32 = 0.0018;
 /// What is struck is measured against what was heard this long before (seconds).
@@ -183,9 +185,11 @@ fn bands_for(rate: f32) -> Vec<Band> {
         .collect()
 }
 
-/// Full up to 0.8, and from there on ever closer to 1.
-fn knee(v: f32) -> f32 {
-    if v < 0.8 { v } else { 0.8 + 0.2 * ((v - 0.8) / 0.2).tanh() }
+/// As it is up to `SHOULDER`, and from there on ever closer to 1, never quite there: what is
+/// louder than loud still stands over it. (A broken number is nothing.)
+pub fn knee(v: f32) -> f32 {
+    let v = if v.is_nan() { 0.0 } else { v.max(0.0) };
+    if v < SHOULDER { v } else { SHOULDER + (1.0 - SHOULDER) * ((v - SHOULDER) / (1.0 - SHOULDER)).tanh() }
 }
 
 impl Default for Ear {

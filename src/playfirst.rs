@@ -162,6 +162,41 @@ fn left(lane: Lane) -> bool {
     ASKED.with(|hour, _| hour.count() < lane.stops_at()) && youtube::checks_left_for(youtube::Spend::Listed) > 0
 }
 
+/// How often YouTube is asked for what is only got ready: a few at once was what a quick
+/// look down a list or through a song's versions came to, and what YouTube takes for a
+/// bot. Two may go together, then one every `REFILL`; whatever is wanted next waits, and
+/// what is no longer wanted by then is never asked for.
+pub(crate) struct Spacing {
+    /// The earliest times each of the two may be used again (see `now_ms`).
+    again: [u64; 2],
+}
+
+/// How long after one is asked for its place is free again (ms).
+const REFILL: u64 = 6_000;
+
+impl Spacing {
+    pub(crate) const fn new() -> Self {
+        Self { again: [0; 2] }
+    }
+
+    /// Takes a turn at `now`; false when there is none yet.
+    pub(crate) fn take(&mut self, now: u64) -> bool {
+        let last = self.again[0].max(self.again[1]);
+        let Some(free) = self.again.iter_mut().find(|at| **at <= now) else { return false };
+        // (One every `REFILL` however they are spread, once the two are used.)
+        *free = last.max(now) + REFILL;
+        true
+    }
+}
+
+static SPACING: Mutex<Spacing> = Mutex::new(Spacing::new());
+
+/// Takes the next turn to ask YouTube for something only got ready (see `Spacing`): for
+/// a song on screen, the one pointed at, or a version likely to be picked.
+pub(crate) fn a_turn() -> bool {
+    crate::lock(&SPACING).take(now_ms())
+}
+
 /// How many songs on screen are got ready: fewer on a small PC, where starting yt-dlp
 /// is felt.
 fn on_screen() -> usize {
@@ -361,7 +396,14 @@ fn work() {
             Next::Ready(lane, key) => {
                 let Some(w) = plan(|p| p.wanted(&key).cloned()) else { continue };
                 // (Here, or prepared already: nothing to ask.)
-                let done = youtube::address::ready(&w.source) || take(lane, &key) && youtube::address::prepare(&w.source, &|| plan(|p| p.wanted(&key).is_some()) && mode() != Mode::Strict);
+                let here = youtube::address::ready(&w.source);
+                // (Not its turn yet: what is wanted most is looked at again when it is.)
+                if !here && !a_turn() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                let of = if lane == Lane::Rest { crate::limits::flight::Lane::Rest } else { crate::limits::flight::Lane::View };
+                let done = here || take(lane, &key) && crate::limits::in_lane(of, || youtube::address::prepare(&w.source, &|| plan(|p| p.wanted(&key).is_some()) && mode() != Mode::Strict));
                 // (Dropped for a song played, or no longer wanted: its turn may come again.)
                 if done || plan(|p| p.wanted(&key).is_some()) && !crate::jobs::foreground_loading() {
                     plan(|p| p.note_tried(now_ms(), &key));
@@ -375,7 +417,7 @@ fn work() {
                     plan(|p| p.note_tried(now_ms(), &w.key));
                     if take(Lane::Trickle, &w.key) {
                         crate::trace(&format!("trickle: {}", youtube::words(&w.source)));
-                        youtube::bring(w.source);
+                        crate::limits::in_lane(crate::limits::flight::Lane::Trickle, || youtube::bring(w.source));
                     }
                 }
             }
@@ -435,6 +477,21 @@ pub(crate) mod tests {
             }
         }
         got
+    }
+
+    /// However many are wanted at once, two are asked for, then one every six seconds.
+    #[test]
+    fn what_is_got_ready_is_asked_for_a_little_at_a_time() {
+        let mut turns = Spacing::new();
+        let asked: Vec<u64> = (0..60_000).step_by(100).filter(|now| turns.take(*now)).collect();
+        assert_eq!(asked[..2], [0, 100], "the first two go together");
+        assert!(asked[2..].windows(2).all(|w| w[1] - w[0] >= REFILL), "{asked:?}");
+        assert!((9..=11).contains(&asked.len()), "{asked:?}");
+        for start in 0..asked.len() {
+            assert!(asked[start..].iter().take_while(|at| **at < asked[start] + 6_000).count() <= 2, "{asked:?}");
+        }
+        // Left alone a while, two are there again, and never more.
+        assert!(turns.take(200_000) && turns.take(200_000) && !turns.take(200_000));
     }
 
     /// Scrolled through fast, 5,000 songs ask for nothing; stopping, the few then on

@@ -26,8 +26,16 @@
 //! past (`FORGOTTEN`, so a hold kept from days ago doesn't go on at the longest), and a
 //! hold kept from before this start is probed soon after it (`ON_START`), not after all
 //! of the wait it had.
+//!
+//! YouTube has two gates, each held by itself: `YOUTUBE_MEDIA`, what a song is played
+//! from (its player and its audio, all yt-dlp's), and `YOUTUBE_BROWSE`, what is only
+//! read (searches, channels, playlists). The bot check is the player's: it closed the
+//! lists too, so a channel couldn't be opened nor a playlist's link pasted while YouTube
+//! would have answered both as usual.
 
 use std::sync::Mutex;
+
+pub mod flight;
 
 /// How long a hold lasts before the probe: short at first, as most pass within
 /// minutes, and longer for each probe in a row that is refused. "Too Many Requests"
@@ -88,6 +96,22 @@ impl Why {
         }
     }
 
+    /// What to do about it, for the listener: the two pass in different ways.
+    pub fn advice(self) -> &'static str {
+        match self {
+            Why::TooMany => "Too many songs were asked for in a short while. It passes by itself, sooner the less is asked: Strict Play-Only asks only for what you play.",
+            Why::Bot => "YouTube wants to be sure this isn't a bot asking. It is about the internet connection, not about you or your songs, and it usually passes by itself.",
+        }
+    }
+
+    /// Its badge.
+    pub fn badge(self) -> &'static str {
+        match self {
+            Why::TooMany => "Rate limited",
+            Why::Bot => "YouTube bot check",
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Why::TooMany => "too_many",
@@ -125,15 +149,40 @@ struct State {
     /// What it said when it last refused this computer, and when (unix seconds).
     why: Option<Why>,
     refused_at: u64,
+    /// How many holds in a row were for the bot check, this one among them: past the
+    /// first it isn't passing by itself (see `youtube::health`).
+    bot_holds: u32,
 }
 
 impl State {
+    /// As it is written down.
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({ "held": self.held, "until": self.until, "level": self.level, "opened": self.opened, "why": self.why.map(Why::key), "refused_at": self.refused_at, "bot_holds": self.bot_holds })
+    }
+
+    /// From what was written down, as noobify starts at `now`.
+    fn kept(v: &serde_json::Value, now: u64) -> State {
+        let until = v["until"].as_u64().unwrap_or(0);
+        let held = v["held"].as_bool().unwrap_or(until > now);
+        let level = v["level"].as_u64().or(v["in_a_row"].as_u64()).unwrap_or(0) as usize;
+        let why = v["why"].as_str().and_then(Why::from_key);
+        State { held, until, level, opened: v["opened"].as_u64().unwrap_or(0), probing: false, why, refused_at: v["refused_at"].as_u64().unwrap_or(0), bot_holds: v["bot_holds"].as_u64().unwrap_or(0) as u32 }.on_start(now)
+    }
+
     /// A refusal: by the probe, or by a request let through while the gate was open.
     /// True when that closed the gate (it was open).
     fn refused(&mut self, by_probe: bool, retry_after: Option<u64>, why: Why, now: u64) -> bool {
         // Long after the last refusal, this one is the first of its own.
         let forgotten = now.saturating_sub(self.refused_at) >= FORGOTTEN;
         self.noted(why, now);
+        if by_probe || !self.held {
+            let afresh = forgotten || !by_probe && now.saturating_sub(self.opened) >= SETTLED;
+            self.bot_holds = match why {
+                Why::Bot if afresh => 1,
+                Why::Bot => self.bot_holds.saturating_add(1),
+                Why::TooMany => 0,
+            };
+        }
         if by_probe {
             self.probing = false;
             self.level = if forgotten { 0 } else { (self.level + 1).min(STEPS - 1) };
@@ -184,8 +233,10 @@ impl State {
 
 /// A service that can limit noobify, with its gate.
 pub struct Limiter {
-    /// Its name, as said to the listener.
+    /// Its name: which gate it is.
     pub name: &'static str,
+    /// The service's name, as said to the listener (YouTube's, for either of its gates).
+    pub service: &'static str,
     /// The file its hold is kept in (in the settings folder).
     file: &'static str,
     /// The cheapest question that tells whether it answers again. Run only by the
@@ -215,11 +266,18 @@ pub struct Pass {
 enum By {
     /// Anything, through the open gate.
     Gate,
-    /// The probe.
-    Probe,
+    /// The probe; whether the listener sent it ("Retry now"), which lengthens no wait.
+    Probe { by_listener: bool },
 }
 
 impl Pass {
+    /// How many holds in a row will have been for the bot check, should this probe be
+    /// refused for it (see `State::bot_holds`). None by the listener's own ("Retry now"),
+    /// which lengthens no wait and is waited for.
+    pub fn bot_holds_if_refused(&self) -> u32 {
+        if matches!(self.by, By::Probe { by_listener: true }) { 0 } else { self.of.bot_holds().saturating_add(1) }
+    }
+
     /// The service refused what was asked ("Too Many Requests"): see `refused_for`.
     pub fn refused(&self, retry_after: Option<u64>) {
         self.refused_for(retry_after, Why::TooMany);
@@ -229,10 +287,23 @@ impl Pass {
     /// open. Only the probe's refusal makes the wait longer. (The probe's is kept for
     /// what the probe then finds: one refusal, however it is told.)
     pub fn refused_for(&self, retry_after: Option<u64>, why: Why) {
+        if self.of_youtube() {
+            flight::came(why.into());
+        }
         match self.by {
-            By::Probe => *self.of.told.lock().unwrap() = Some((retry_after, why)),
+            By::Probe { .. } => *self.of.told.lock().unwrap() = Some((retry_after, why)),
             By::Gate => self.of.refused(false, retry_after, why, crate::now_secs()),
         }
+    }
+
+    /// Whether a refusal was told through it (a probe's: see `refused_for`).
+    pub(crate) fn was_refused(&self) -> bool {
+        self.of.told.lock().unwrap().is_some()
+    }
+
+    /// Whether it is YouTube that is asked.
+    pub(crate) fn of_youtube(&self) -> bool {
+        self.of.service == "YouTube"
     }
 
     #[cfg(test)]
@@ -312,7 +383,12 @@ pub fn news() -> Vec<(&'static str, bool)> {
 
 impl Limiter {
     pub const fn new(name: &'static str, file: &'static str, probe: fn(&Pass) -> Probe, lifted: fn()) -> Self {
-        Self { name, file, probe, lifted, state: Mutex::new(None), told: Mutex::new(None), tried: Mutex::new(0), check: Mutex::new(None) }
+        Self::of(name, name, file, probe, lifted)
+    }
+
+    /// One gate (`name`) of a service that has several.
+    pub const fn of(service: &'static str, name: &'static str, file: &'static str, probe: fn(&Pass) -> Probe, lifted: fn()) -> Self {
+        Self { name, service, file, probe, lifted, state: Mutex::new(None), told: Mutex::new(None), tried: Mutex::new(0), check: Mutex::new(None) }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -322,7 +398,7 @@ impl Limiter {
         let out = f(state);
         let after = *state;
         drop(guard);
-        if (before.held, before.until, before.level, before.opened, before.why, before.refused_at) != (after.held, after.until, after.level, after.opened, after.why, after.refused_at) {
+        if (State { probing: false, ..before }) != (State { probing: false, ..after }) {
             self.write(&after);
         }
         out
@@ -335,19 +411,14 @@ impl Limiter {
             return State::default();
         }
         let Ok(v) = std::fs::read_to_string(crate::config::dir().join(self.file)).map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap_or_default()) else { return State::default() };
-        let until = v["until"].as_u64().unwrap_or(0);
-        let held = v["held"].as_bool().unwrap_or(until > crate::now_secs());
-        let level = v["level"].as_u64().or(v["in_a_row"].as_u64()).unwrap_or(0) as usize;
-        let why = v["why"].as_str().and_then(Why::from_key);
-        State { held, until, level, opened: v["opened"].as_u64().unwrap_or(0), probing: false, why, refused_at: v["refused_at"].as_u64().unwrap_or(0) }.on_start(crate::now_secs())
+        State::kept(&v, crate::now_secs())
     }
 
     fn write(&self, s: &State) {
         if cfg!(test) || self.file.is_empty() {
             return;
         }
-        let json = serde_json::json!({ "held": s.held, "until": s.until, "level": s.level, "opened": s.opened, "why": s.why.map(Why::key), "refused_at": s.refused_at });
-        let _ = crate::config::save(crate::config::dir().join(self.file), json.to_string());
+        let _ = crate::config::save(crate::config::dir().join(self.file), s.json().to_string());
     }
 
     /// Leave to ask this service one thing; while it limits noobify, why not, and
@@ -357,24 +428,24 @@ impl Limiter {
     pub fn gate(&'static self) -> Result<Pass, Limited> {
         // Counted before anything can turn it away: a sealed run then counts what it
         // would have asked (see `wanted`).
-        want(self.name);
+        want(self.service);
         if !crate::net::up() {
-            return Err(Limited { service: self.name, minutes: 0, offline: true });
+            return Err(Limited { service: self.service, minutes: 0, offline: true });
         }
         // (In tests and the e2e stress test, what would have been asked of it, sealed or
         // not: the rate-limit stress test counts that nothing at all is while it holds.)
         #[cfg(any(test, feature = "e2e"))]
-        if !self.limited() && !budget_spent(self.name) {
+        if !self.limited() && !budget_spent(self.service) {
             e2e_counts::attempted(self.name);
         }
-        if self.limited() || sealed() || budget_spent(self.name) {
+        if self.limited() || sealed() || budget_spent(self.service) {
             #[cfg(test)]
             tests::turned_away(self.name);
             // (A sealed run says what it would have asked, for a dry run's count.)
             if sealed() {
                 crate::trace(&format!("limits: sealed, not asking {}", self.name));
             }
-            return Err(Limited { service: self.name, minutes: self.minutes(), offline: false });
+            return Err(Limited { service: self.service, minutes: self.minutes(), offline: false });
         }
         // (With `--trace`, each request is said, to count what a run asked.)
         crate::trace(&format!("limits: asking {}", self.name));
@@ -427,11 +498,23 @@ impl Limiter {
         }
         crate::trace(&format!("limits: the listener asked to check {} now", self.name));
         crate::pool::spawn(move || {
-            let (found, why) = if sealed() { (Probe::NoAnswer, Why::TooMany) } else { self.send_probe() };
+            let (found, why) = if sealed() { (Probe::NoAnswer, Why::TooMany) } else { self.send_probe(true) };
             self.probed(found, why, true, crate::now_secs());
             *self.check.lock().unwrap() = Some(Check::Found(found, crate::now_secs()));
         });
         true
+    }
+
+    /// Asks it once, another way (`how`), while it holds noobify off: answered, the hold is
+    /// over; refused or not answered, the wait stays as it was.
+    pub fn try_by(&'static self, how: fn(&Pass) -> Probe) {
+        if !self.with(|s| s.held && !s.probing && { s.probing = true; true }) {
+            return;
+        }
+        crate::pool::spawn(move || {
+            let (found, why) = self.send(how, true);
+            self.probed(found, why, true, crate::now_secs());
+        });
     }
 
     fn checking(&self) -> bool {
@@ -456,29 +539,33 @@ impl Limiter {
     /// asked noobify to prove it isn't a bot at 23:35".
     pub fn said_words(&self) -> Option<String> {
         let (why, at) = self.said()?;
-        Some(format!("{} {} {}", self.name, why.words(), crate::stats::when_said(at, crate::now_secs())))
+        Some(format!("{} {} {}", self.service, why.words(), crate::stats::when_said(at, crate::now_secs())))
     }
 
     /// What "Try now" found, in a line, while it limits noobify.
     pub fn check_words(&self) -> Option<String> {
         Some(match self.check()? {
             Check::Checking => "Checking\u{2026}".to_owned(),
-            Check::Found(Probe::Back, _) => format!("{}.", back_words(self.name)),
+            Check::Found(Probe::Back, _) => format!("{}.", back_words(self.service)),
             Check::Found(Probe::Refused(_), _) => format!("Still limited. noobify checks again by itself in about {}.", wait(self.minutes())),
-            Check::Found(Probe::NoAnswer, _) => format!(concat!("{} didn't answer. Is ", crate::os::this_pc!(), " online?"), self.name),
+            Check::Found(Probe::NoAnswer, _) => format!(concat!("{} didn't answer. Is ", crate::os::this_pc!(), " online?"), self.service),
         })
     }
 
     /// The probe, with what was told through its pass (a refusal, however it is told),
     /// and what a refusal said ("Too Many Requests" unless told otherwise).
-    fn send_probe(&'static self) -> (Probe, Why) {
+    fn send_probe(&'static self, by_listener: bool) -> (Probe, Why) {
         // (The e2e stress test's probe: what it was told to find, with nothing sent.)
         #[cfg(feature = "e2e")]
         if let Some(found) = e2e_counts::probe_says(self.name) {
             return (found, Why::TooMany);
         }
+        self.send(self.probe, by_listener)
+    }
+
+    fn send(&'static self, how: fn(&Pass) -> Probe, by_listener: bool) -> (Probe, Why) {
         *self.told.lock().unwrap() = None;
-        let found = (self.probe)(&Pass { of: self, by: By::Probe });
+        let found = how(&Pass { of: self, by: By::Probe { by_listener } });
         match self.told.lock().unwrap().take() {
             Some((retry_after, why)) => (Probe::Refused(retry_after), why),
             None => (found, Why::TooMany),
@@ -498,12 +585,42 @@ impl Limiter {
         until.saturating_sub(crate::now_secs()).div_ceil(60).max(1)
     }
 
+    /// How many holds in a row were for the bot check, while it holds noobify off for it
+    /// (0: it doesn't).
+    pub fn bot_holds(&self) -> u32 {
+        if pretended(self.name).is_some() {
+            return pretended_bot_holds();
+        }
+        self.with(|s| if s.held && s.why == Some(Why::Bot) { s.bot_holds } else { 0 })
+    }
+
+    /// Which of `holds` is waited, from 0.
+    pub fn level(&self) -> usize {
+        self.with(|s| s.level)
+    }
+
+    /// How far the hold has come (0 to 1), and the seconds left of it; none while it
+    /// holds nothing.
+    pub fn waited(&self) -> Option<(f32, u64)> {
+        let now = crate::now_secs();
+        let (from, until) = match PRETEND.lock().unwrap().iter().find(|(n, ..)| n == self.name) {
+            Some((_, until, from)) => (*from, *until),
+            None => self.with(|s| s.held.then(|| (s.until.saturating_sub(holds(s.why.unwrap_or(Why::TooMany))[s.level.min(STEPS - 1)]).max(s.opened), s.until)))?,
+        };
+        let left = until.saturating_sub(now);
+        Some((1.0 - (left as f32 / until.saturating_sub(from).max(1) as f32).clamp(0.0, 1.0), left))
+    }
+
     fn refused(&self, by_probe: bool, retry_after: Option<u64>, why: Why, now: u64) {
         let (closed, level, until) = self.with(|s| (s.refused(by_probe, retry_after, why, now), s.level, s.until));
         if closed || by_probe {
             crate::trace(&format!("limits: {} refused {} ({why:?}); asked again in {} min (hold {level})", self.name, if by_probe { "the probe" } else { "noobify" }, until.saturating_sub(now).div_ceil(60)));
         }
         if closed {
+            // (What noobify had asked until then, kept for a report: see `flight`.)
+            if self.service == "YouTube" {
+                flight::freeze(!ALL.iter().any(|l| l.service == self.service && l.name != self.name && l.limited()));
+            }
             *self.check.lock().unwrap() = None;
             NEWS.lock().unwrap().push((self.name, true));
         }
@@ -531,7 +648,7 @@ impl Limiter {
             return;
         }
         crate::pool::spawn(move || {
-            let (found, why) = self.send_probe();
+            let (found, why) = self.send_probe(false);
             self.probed(found, why, false, crate::now_secs());
         });
     }
@@ -655,6 +772,8 @@ pub struct Tag {
     pub unchecked: bool,
     /// A test's own run, so tests beside it count (and keep answers) apart.
     pub run: u64,
+    /// Which part of noobify asks, for the flight recorder.
+    pub lane: flight::Lane,
 }
 
 impl Tag {
@@ -670,7 +789,7 @@ impl Tag {
     }
 }
 
-thread_local!(static TAG: std::cell::Cell<Tag> = const { std::cell::Cell::new(Tag { area: "", what: "", part: "", check: false, unchecked: false, run: 0 }) });
+thread_local!(static TAG: std::cell::Cell<Tag> = const { std::cell::Cell::new(Tag { area: "", what: "", part: "", check: false, unchecked: false, run: 0, lane: flight::Lane::Other }) });
 
 /// This thread's tag.
 pub fn tag() -> Tag {
@@ -707,6 +826,11 @@ pub fn part<R>(part: &'static str, f: impl FnOnce() -> R) -> R {
 /// Runs `f` as a YouTube player check.
 pub fn checking<R>(f: impl FnOnce() -> R) -> R {
     with_tag(Tag { check: true, ..tag() }, f)
+}
+
+/// Runs `f` as work of `lane` (see `flight`).
+pub fn in_lane<R>(lane: flight::Lane, f: impl FnOnce() -> R) -> R {
+    with_tag(Tag { lane, ..tag() }, f)
 }
 
 /// Requests wanted of each service so far, by label: every one that came to a gate,
@@ -750,6 +874,12 @@ pub fn pretend_from_args() {
         let (name, minutes) = part.split_once('=').map_or((part, 30), |(n, m)| (n, m.trim().parse().unwrap_or(30)));
         pretend(name, minutes, now);
     }
+    if YOUTUBE_MEDIA.limited() {
+        flight::pretend();
+        if pretended_bot_holds() >= crate::youtube::health::LOOKS_FROM {
+            crate::youtube::health::pretend();
+        }
+    }
 }
 
 /// Pretends `service` (by name, any case) limits noobify for `minutes` from `now`.
@@ -760,6 +890,12 @@ pub fn pretend(service: &str, minutes: u64, now: u64) {
     p.push((l.name.to_owned(), now + minutes.max(1) * 60, now));
     crate::trace(&format!("limits: pretending {} limits noobify for {minutes} min", l.name));
     NEWS.lock().unwrap().push((l.name, true));
+}
+
+/// How many holds in a row a pretended limit is said to be (`--pretend-bot-holds 3`,
+/// one unless told), for looking at what is said of one that doesn't pass.
+fn pretended_bot_holds() -> u32 {
+    crate::args::all().skip_while(|a| a != "--pretend-bot-holds").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1)
 }
 
 /// Until when a limit of `name` is pretended, if one is.
@@ -820,13 +956,19 @@ fn budget_spent(service: &'static str) -> bool {
     false
 }
 
-pub static YOUTUBE: Limiter = Limiter::new("YouTube", "youtube-limited.json", crate::youtube::probe, crate::youtube::lifted);
+/// YouTube's player and what it sends: the audio, a video's own page and its picture,
+/// and the checks of what a video is. What it is called everywhere is "YouTube".
+pub static YOUTUBE_MEDIA: Limiter = Limiter::new("YouTube", "youtube-limited.json", crate::youtube::probe, crate::youtube::lifted);
+/// What is only read of YouTube: searches, channels, playlists (its web service's
+/// `search`, `browse` and `next`, a channel's feed, and yt-dlp's flat lists, none of
+/// which touches the player).
+pub static YOUTUBE_BROWSE: Limiter = Limiter::of("YouTube", "YouTube browse", "youtube-browse-limited.json", crate::youtube::browse::probe, nothing);
 pub static SOUNDCLOUD: Limiter = Limiter::new("SoundCloud", "soundcloud-limited.json", crate::youtube::sound_probe, nothing);
 pub static SPOTIFY: Limiter = Limiter::new("Spotify", "spotify-limited.json", crate::api::probe, nothing);
 pub static LASTFM: Limiter = Limiter::new("Last.fm", "lastfm-limited.json", crate::lastfm::probe, nothing);
 pub static DEEZER: Limiter = Limiter::new("Deezer", "deezer-limited.json", crate::catalog::probe, nothing);
 
-pub static ALL: [&Limiter; 5] = [&YOUTUBE, &SOUNDCLOUD, &SPOTIFY, &LASTFM, &DEEZER];
+pub static ALL: [&Limiter; 6] = [&YOUTUBE_MEDIA, &YOUTUBE_BROWSE, &SOUNDCLOUD, &SPOTIFY, &LASTFM, &DEEZER];
 
 /// Starts the keeper that sends each service's probe when it is due.
 pub fn start() {
@@ -1115,6 +1257,43 @@ pub(crate) mod tests {
 
     pub(crate) fn open(l: &'static Limiter) {
         l.with(|s| *s = State::default());
+    }
+
+    /// YouTube's two gates are held each by itself, and kept across a restart each in a
+    /// file of its own: the player's under the name the one gate had, so a hold from
+    /// before there were two is the player's.
+    #[test]
+    fn songs_and_lists_are_held_apart() {
+        let _g = lock();
+        open(&YOUTUBE_MEDIA);
+        open(&YOUTUBE_BROWSE);
+        for (refused, other) in [(&YOUTUBE_MEDIA, &YOUTUBE_BROWSE), (&YOUTUBE_BROWSE, &YOUTUBE_MEDIA)] {
+            refused.gate().unwrap().refused_for(None, Why::Bot);
+            assert!(refused.limited() && refused.gate().is_err());
+            assert!(!other.limited() && other.gate().is_ok());
+            assert_eq!(refused.gate().err().unwrap().to_string().split('.').next(), Some("YouTube is limiting noobify for now"));
+            open(refused);
+        }
+        assert_eq!((YOUTUBE_MEDIA.file, YOUTUBE_BROWSE.file), ("youtube-limited.json", "youtube-browse-limited.json"));
+        let held = State { held: true, until: 90_000, level: 2, why: Some(Why::Bot), refused_at: 80_000, bot_holds: 3, ..Default::default() };
+        let back = State::kept(&held.json(), 80_500);
+        assert_eq!((back.held, back.level, back.why, back.bot_holds, back.refused_at), (true, 2, Some(Why::Bot), 3, 80_000));
+        assert!(State::kept(&serde_json::json!({ "until": 90_000 }), 80_500).held);
+        assert!(!State::kept(&serde_json::json!({}), 80_500).held);
+    }
+
+    /// The bot check's holds are counted while they come one after another; "too many
+    /// requests", or YouTube answering, starts the count again.
+    #[test]
+    fn holds_for_the_bot_check_are_counted_in_a_row() {
+        let mut s = State::default();
+        assert!(s.refused(false, None, Why::Bot, 10_000));
+        assert_eq!(s.bot_holds, 1);
+        s.refused(true, None, Why::Bot, 10_200);
+        s.refused(true, None, Why::Bot, 10_600);
+        assert_eq!(s.bot_holds, 3);
+        s.refused(true, None, Why::TooMany, 11_000);
+        assert_eq!(s.bot_holds, 0);
     }
 
     #[test]

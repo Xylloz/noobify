@@ -545,26 +545,92 @@ pub fn files_for(query: &str, files: Vec<Track>) -> Vec<Track> {
         .collect()
 }
 
+/// What a lookup was answered, before any of it is measured against the song.
+#[derive(Clone, Default)]
+struct Looked {
+    songs: Vec<Track>,
+    sounds: Vec<Track>,
+}
+
+/// The words of a lookup however they were written, for telling whether two are the same
+/// ("Imogen Heap - Headlock", "imogen heap  headlock").
+fn norm_words(query: &str) -> String {
+    query.split_whitespace().map(norm).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The lookups of late, by their words and whether YouTube was among those asked: the
+/// window opened, closed and opened again for a song, or for two copies of it, asks
+/// everyone once. One being asked is waited for rather than asked beside.
+struct Looks {
+    all: std::sync::Mutex<Vec<(Words, Slot)>>,
+    /// How long an answer is good for.
+    good: std::time::Duration,
+}
+
+type Words = (String, bool);
+/// One lookup's answer and when it came: held while it is being asked.
+type Slot = Arc<std::sync::Mutex<Option<(std::time::Instant, Looked)>>>;
+
+static LOOKS: Looks = Looks::new(std::time::Duration::from_secs(10 * 60));
+
+impl Looks {
+    const fn new(good: std::time::Duration) -> Self {
+        Self { all: std::sync::Mutex::new(Vec::new()), good }
+    }
+
+    /// The answer for these words: the one there is, or `ask`'s. One that failed or found
+    /// nothing is not kept.
+    fn look(&self, words: Words, ask: impl FnOnce() -> Result<Looked, String>) -> Result<Looked, String> {
+        let slot = {
+            let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+            match all.iter().find(|(w, _)| *w == words) {
+                Some((_, slot)) => slot.clone(),
+                None => {
+                    if all.len() >= 30 {
+                        all.remove(0);
+                    }
+                    let slot = Slot::default();
+                    all.push((words, slot.clone()));
+                    slot
+                }
+            }
+        };
+        let mut answer = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, looked)) = answer.as_ref().filter(|(at, _)| at.elapsed() < self.good) {
+            return Ok(looked.clone());
+        }
+        let looked = ask()?;
+        if !looked.songs.is_empty() || !looked.sounds.is_empty() {
+            *answer = Some((std::time::Instant::now(), looked.clone()));
+        }
+        Ok(looked)
+    }
+}
+
 /// Looks for a song's versions: with `query`, for those words, as typed; without, for
 /// the record the song is (see `canonical`). As the top bar's search finds them, but
 /// with nothing asked of YouTube while it limits noobify, and every upload it answers
 /// kept, the record's own audio too (see `search::every_version`).
 pub fn look(src: Arc<dyn crate::search::Sources>, own: &Track, query: Option<String>, files: impl FnOnce() -> Vec<Track>) -> Result<Found, String> {
     let query = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).unwrap_or_else(|| canonical(own).query());
-    let youtube = !crate::youtube::refused();
-    // (Which of the records are explicit, only YouTube Music says: see `explicitly`.)
-    let marks = youtube.then(|| {
-        let query = query.clone();
-        crate::pool::spawn(move || crate::youtube::learn_marks(&query))
-    });
-    let (songs, sounds) = crate::search::every_version(src, &query, youtube)?;
-    let sounds = sounds.join().unwrap_or_default();
-    if let Some(marks) = marks {
-        let _ = marks.join();
-    }
+    let youtube = !crate::youtube::refused() && !crate::limits::YOUTUBE_BROWSE.limited();
+    let looked = LOOKS.look((norm_words(&query), youtube), || {
+        // (Which of the records are explicit, only YouTube Music says: see `explicitly`.)
+        let marks = youtube.then(|| {
+            let query = query.clone();
+            crate::pool::spawn(move || crate::youtube::learn_marks(&query))
+        });
+        let (songs, sounds) = crate::search::every_version(src, &query, youtube)?;
+        let sounds = sounds.join().unwrap_or_default();
+        if let Some(marks) = marks {
+            let _ = marks.join();
+        }
+        Ok(Looked { songs: songs.tracks, sounds })
+    })?;
+    let Looked { songs, sounds } = looked;
     let files = files_for(&query, files());
     let now = crate::youtube::heard_upload(own);
-    Ok(Found { versions: merge(own, now.as_deref(), songs.tracks, sounds, files, youtube), query, youtube_left_out: !youtube })
+    Ok(Found { versions: merge(own, now.as_deref(), songs, sounds, files, youtube), query, youtube_left_out: !youtube })
 }
 
 /// The files here, not missing, for `look`.
@@ -909,7 +975,7 @@ mod tests {
     #[test]
     fn while_youtube_limits_noobify_a_lookup_asks_nothing_of_it() {
         let _held = crate::limits::tests::lock();
-        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::YOUTUBE_MEDIA);
         let src = Arc::new(Canned {
             // (Another take of the song, as YouTube's search has it.)
             youtube: vec![song("youtube:bbbbbbbbbbb", "Vela", "Low Tide (Live)", 240)],
@@ -922,7 +988,7 @@ mod tests {
         let found = look(src.clone(), &own, Some("KIDS SEE GHOSTS Feel The Love".into()), Vec::new);
         // (Not even turned away at the gate: it wasn't asked.)
         let turned = crate::limits::tests::turned("YouTube") - turned;
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let found = found.unwrap();
         assert!(src.asked_of("YouTube").is_empty());
         assert_eq!(turned, 0);
@@ -941,7 +1007,7 @@ mod tests {
     #[test]
     fn the_versions_keep_the_uploads_that_are_the_record_itself() {
         let _held = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let record = song("deezer:124603270", "Drake, Wizkid, Kyla", "One Dance", 174);
         let src = Arc::new(Canned {
             catalogue: vec![record.clone()],
@@ -1071,5 +1137,55 @@ mod tests {
         for (title, shown) in table {
             assert_eq!(without_upload_noise(title), *shown, "{title}");
         }
+    }
+
+    /// Two windows for the same song, however its words were written, ask everyone once,
+    /// even at the same moment; and again only once the answer is old, or was none.
+    #[test]
+    fn a_song_looked_for_twice_is_asked_for_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert_eq!(norm_words("Imogen Heap - Headlock"), norm_words("  imogen heap  headlock "));
+        assert_ne!(norm_words("Imogen Heap Headlock"), norm_words("Imogen Heap Hide"));
+        let (looks, asked) = (Looks::new(std::time::Duration::from_secs(600)), AtomicUsize::new(0));
+        let ask = |looks: &Looks, words: &str, youtube: bool| {
+            looks.look((norm_words(words), youtube), || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                Ok(Looked { songs: vec![Track { uri: "youtube:look0000001".into(), ..Default::default() }], sounds: Vec::new() })
+            })
+        };
+        std::thread::scope(|s| {
+            for words in ["Imogen Heap - Headlock", "imogen heap headlock", "Imogen Heap  Headlock"] {
+                let (looks, ask) = (&looks, &ask);
+                s.spawn(move || assert_eq!(ask(looks, words, true).unwrap().songs.len(), 1));
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "asked beside the one being asked");
+        // With YouTube left out it is another question.
+        ask(&looks, "imogen heap headlock", false).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // Old, it is asked again; and what failed or found nothing isn't an answer.
+        let short = Looks::new(std::time::Duration::ZERO);
+        ask(&short, "a", true).unwrap();
+        ask(&short, "a", true).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert!(looks.look(("b".into(), true), || Err("offline".into())).is_err());
+        assert!(looks.look(("b".into(), true), || Ok(Looked::default())).unwrap().songs.is_empty());
+        ask(&looks, "b", true).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 5);
+    }
+
+    /// "Choose a version" opened, closed and opened again: everyone is asked once.
+    #[test]
+    fn a_window_opened_again_asks_nobody_again() {
+        let _held = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
+        let src = Arc::new(Canned { youtube: vec![song("youtube:bbbbbbbbbbb", "Vela", "Harbour Twice (Live)", 240)], soundcloud: vec![v("soundcloud:9", 181)], catalogue: vec![v("deezer:1", 180)], ..Default::default() });
+        let own = record("Harbour Twice", &["Vela"]);
+        let first = look(src.clone(), &own, Some("Vela Harbour Twice".into()), Vec::new).unwrap();
+        let again = look(src.clone(), &own, Some("vela  harbour twice".into()), Vec::new).unwrap();
+        let uris = |f: &Found| f.versions.iter().map(|v| v.track.uri.clone()).collect::<Vec<_>>();
+        assert_eq!(uris(&first), uris(&again));
+        assert_eq!((src.asked_of("YouTube").len(), src.asked_of("SoundCloud").len(), src.asked_of("catalogue").len()), (1, 1, 1));
     }
 }

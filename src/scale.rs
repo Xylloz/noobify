@@ -5,7 +5,7 @@
 //!
 //! egui's own zoom keys are turned off: they stepped by tenths and saved nothing.
 //!
-//! Places kept for the window (the mini player's, a pinned window's) are in "screen
+//! Places kept for the window (a pinned window's) are in "screen
 //! points", Windows' points before this zoom, so they stay put when the size changes.
 
 use crate::config;
@@ -17,14 +17,12 @@ use std::sync::Mutex;
 pub const NAMES: [&str; 3] = ["Default", "Large", "Larger"];
 const ZOOM: [f32; 3] = [1.0, 1.15, 1.3];
 
-/// The room the full window comes back to from the mini player with, and that a larger
-/// size keeps on the screen, in points.
+/// The room a larger size keeps on the screen, in points.
 pub const FULL_MIN: Vec2 = vec2(860.0, 540.0);
-/// The least the full window can be made, and the mini player. As points they grow
+/// The least the window can be made. As points it grows
 /// with the zoom, so a larger size also asks Windows for a larger window rather than
 /// squeezing the layout.
 pub const LEAST: Vec2 = vec2(360.0, 480.0);
-pub const MINI_MIN: Vec2 = vec2(320.0, 110.0);
 
 struct State {
     /// The size picked (an index into `NAMES`), once read from the settings.
@@ -36,10 +34,8 @@ struct State {
     measured: f32,
     /// The screen's size in screen points, once measured.
     screen: Option<Vec2>,
-    /// The zoom and the window (mini or full) the smallest size was last set for.
-    sized: Option<(f32, bool)>,
-    /// The mini player's size in points before the zoom changed, to keep.
-    mini_was: Option<Vec2>,
+    /// The zoom the smallest size was last set for.
+    sized: Option<f32>,
     /// A size picked since the zoom last changed: the full window grows or shrinks
     /// with it (not for a zoom only held to what fits the screen).
     picked: bool,
@@ -53,7 +49,7 @@ struct State {
     full_kept: Option<(Vec2, Vec2)>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { size: None, last: None, measured: 1.0, screen: None, sized: None, mini_was: None, picked: false, full_to: None, full_kept: None });
+static STATE: Mutex<State> = Mutex::new(State { size: None, last: None, measured: 1.0, screen: None, sized: None, picked: false, full_to: None, full_kept: None });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -81,7 +77,7 @@ pub fn set(ctx: &Context, size: u8) {
 }
 
 /// Draws the first frame at the size picked already, so nothing is laid out in the
-/// usual size first (the mini player, opened at the start, would keep it).
+/// usual size first.
 pub fn start(ctx: &Context) {
     ctx.set_zoom_factor(zoom(size()));
 }
@@ -168,7 +164,7 @@ pub fn from_screen(ctx: &Context, at: Pos2) -> Pos2 {
 /// the window and the screen arrive in the old zoom's points for one frame more: the
 /// screen is measured only once they agree, and the window from egui's own area,
 /// which egui keeps right through the change.
-pub fn keep(ctx: &Context, mini: bool) {
+pub fn keep(ctx: &Context) {
     // (A window held in place by its pin keeps its size too.)
     let locked = crate::pin::locked();
     for act in keys::pressed(ctx) {
@@ -193,12 +189,10 @@ pub fn keep(ctx: &Context, mini: bool) {
     let picked = pick_taken(&mut s.picked, want, now);
     if (want - now).abs() > 0.001 {
         ctx.set_zoom_factor(want);
-        // The mini player's few things are laid out for its size in points: it grows
-        // and shrinks with them. So does the full window, by as much, while the screen
+        // The window grows and shrinks with it, by as much, while the screen
         // has room for it: not maximised or full screen, and not past the room its
         // monitor leaves to windows. (Where it can't, it keeps its size, as a browser's
         // does.)
-        s.mini_was = mini.then_some(room);
         let pending = s.full_to.take().map(|(to, _)| to);
         let measured = s.measured;
         let (maximized, fullscreen, outer) = ctx.input(|i| {
@@ -206,7 +200,6 @@ pub fn keep(ctx: &Context, mini: bool) {
             (v.maximized.unwrap_or(false), v.fullscreen.unwrap_or(false), v.outer_rect)
         });
         if picked
-            && !mini
             && !locked
             && !maximized
             && !fullscreen
@@ -224,32 +217,25 @@ pub fn keep(ctx: &Context, mini: bool) {
         // (Sizes asked for now would be read in this zoom's points: next frame.)
         return;
     }
-    let least = if mini { MINI_MIN } else { LEAST };
     // Windows holds the smallest size in pixels: given again in points, it follows
     // the zoom.
-    if s.sized != Some((now, mini)) {
-        s.sized = Some((now, mini));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(least));
-        if s.mini_was.is_none() {
-            // (A frame for that to take. Into or out of the mini player, `set_mini`
-            // sizes the window itself. Asked for now, or an idle window would wait for
-            // its next redraw to be resized.)
-            if s.full_to.is_some() || room.x < least.x - 0.5 || room.y < least.y - 0.5 {
-                ctx.request_repaint();
-            }
-            return;
+    if s.sized != Some(now) {
+        s.sized = Some(now);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(LEAST));
+        // (A frame for that to take. Asked for now, or an idle window would wait for
+        // its next redraw to be resized.)
+        if s.full_to.is_some() || room.x < LEAST.x - 0.5 || room.y < LEAST.y - 0.5 {
+            ctx.request_repaint();
         }
+        return;
     }
     // That holds the window only while it is dragged: one resized from code, as for a
     // larger size, or started small, is grown to the least room here.
-    let full_to = s.full_to.take().filter(|_| !mini);
-    let size = match s.mini_was.take() {
-        Some(was) if mini => was,
-        _ => full_to.map_or(room, |(to, _)| to.size() / now),
-    };
+    let full_to = s.full_to.take();
+    let size = full_to.map_or(room, |(to, _)| to.size() / now);
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if !maximized && (size != room || room.x < least.x - 0.5 || room.y < least.y - 0.5) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.max(least)));
+    if !maximized && (size != room || room.x < LEAST.x - 0.5 || room.y < LEAST.y - 0.5) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.max(LEAST)));
     }
     if let Some((to, true)) = full_to
         && !maximized

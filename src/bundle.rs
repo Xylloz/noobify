@@ -787,7 +787,7 @@ pub fn own(uri: &str) -> Option<Own> {
 
 #[cfg(test)]
 #[path = "bundle_fuzz.rs"]
-mod fuzz;
+pub(crate) mod fuzz;
 
 #[cfg(test)]
 mod tests {

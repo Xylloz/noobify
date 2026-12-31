@@ -4,6 +4,16 @@
 
 use super::*;
 
+pub(super) fn rice(palette: Palette, backdrop: Option<Backdrop>) -> Rice {
+    Rice { palette, backdrop, glass: surface::NONE, custom: false }
+}
+
+/// A picture behind the tiles, as `read_picture` reads one.
+pub(super) fn picture_of(img: &image::RgbImage) -> Backdrop {
+    let copies = surface::Copies::of(img).unwrap();
+    Backdrop::Picture(Picture { id: 1, own: false, levels: copies.levels, tones: copies.tones })
+}
+
 /// Every theme as it comes, with what is behind its tiles: the written-out ones
 /// with their glow or none, and Desktop as a wallpaper
 /// with no colour to pick up leaves it, over a black, a mid and a white one.
@@ -12,16 +22,25 @@ pub(super) fn rices() -> Vec<(String, u8, Rice, Ground)> {
     for t in &THEMES {
         let n = t.n;
         match t.ground {
-            Ground::Colour | Ground::Glass => out.push((t.name.to_string(), n, Rice { palette: t.palette.unwrap(), backdrop: None }, t.ground)),
-            Ground::Gradient => out.push((t.name.to_string(), n, Rice { palette: t.palette.unwrap(), backdrop: Some(glow(t.palette.unwrap())) }, t.ground)),
+            Ground::Colour | Ground::Glass => out.push((t.name.to_string(), n, rice(t.palette.unwrap(), None), t.ground)),
+            Ground::Gradient => out.push((t.name.to_string(), n, rice(t.palette.unwrap(), Some(Backdrop::Glow(glow(t.palette.unwrap())))), t.ground)),
+            Ground::Media => unreachable!("no theme is over the listener's own picture by itself"),
             Ground::Wallpaper => {
                 for (paper, grey) in [("black", 0u8), ("mid", 128), ("white", 255)] {
                     let flat = image::RgbImage::from_pixel(64, 36, image::Rgb([grey; 3]));
                     let palette = Palette::neutral();
-                    out.push((format!("{} neutral over a {paper} wallpaper", t.name), n, Rice { backdrop: Some(backdrop_of(&flat, palette)), palette }, t.ground));
+                    out.push((format!("{} neutral over a {paper} wallpaper", t.name), n, rice(palette, Some(picture_of(&flat))), t.ground));
                 }
             }
         }
+    }
+    // Every theme the pickers list over a picture too, and over the glass.
+    for t in LISTED.map(theme) {
+        for (paper, grey) in [("black", 0u8), ("white", 255)] {
+            let flat = image::RgbImage::from_pixel(64, 36, image::Rgb([grey; 3]));
+            out.push((format!("{} over a {paper} wallpaper", t.name), t.n, rice(t.palette.unwrap().over_ground(Ground::Media), Some(picture_of(&flat))), Ground::Media));
+        }
+        out.push((format!("{} over the glass", t.name), t.n, rice(t.palette.unwrap().over_ground(Ground::Glass), None), Ground::Glass));
     }
     out
 }
@@ -43,8 +62,18 @@ fn all_custom() -> ThemeOverrides {
     o
 }
 
+/// Its pictures, as they are kept.
+fn images(b: &Option<Backdrop>) -> &[ColorImage] {
+    match b {
+        Some(Backdrop::Glow(glow)) => std::slice::from_ref(&*glow.img),
+        Some(Backdrop::Picture(p)) => &p.levels,
+        None => &[],
+    }
+}
+
 fn same(a: &Rice, b: &Rice) -> bool {
-    a.palette == b.palette && a.backdrop.as_ref().map(|i| (&i.size, &i.pixels)) == b.backdrop.as_ref().map(|i| (&i.size, &i.pixels))
+    let of = |r: &Rice| images(&r.backdrop).iter().map(|i| (i.size, i.pixels.clone())).collect::<Vec<_>>();
+    a.palette == b.palette && of(a) == of(b)
 }
 
 #[test]
@@ -55,10 +84,10 @@ fn with_nothing_picked_every_theme_is_exactly_as_it_comes() {
     dormant.mode = ColorMode::Theme;
     for o in [ThemeOverrides::default(), ThemeOverrides::none(ColorMode::Accent), ThemeOverrides::none(ColorMode::Custom), dormant] {
         assert!(!o.changes(), "{o:?}");
-        for (name, _, rice, ground) in rices() {
-            let (palette, backdrop) = (rice.palette, rice.backdrop.clone());
-            let dressed = o.dressed(rice, ground);
-            assert!(same(&dressed, &Rice { palette, backdrop }), "{name} with {o:?}");
+        for (name, _, own, ground) in rices() {
+            let (palette, backdrop) = (own.palette, own.backdrop.clone());
+            let dressed = o.dressed(own, ground);
+            assert!(same(&dressed, &rice(palette, backdrop)), "{name} with {o:?}");
             assert_eq!(o.laid_on(palette), palette, "{name}");
         }
     }
@@ -138,10 +167,10 @@ fn custom_sets_each_colour_the_tiles_and_the_glow() {
         let dressed = o.dressed(rice, ground);
         match ground {
             Ground::Gradient | Ground::Colour => {
-                let glow = dressed.backdrop.unwrap_or_else(|| panic!("{name} has no glow"));
+                let glow = images(&dressed.backdrop).first().unwrap_or_else(|| panic!("{name} has no glow"));
                 assert_ne!(glow.pixels.first(), glow.pixels.last(), "{name}");
             }
-            _ => assert_eq!(dressed.backdrop.map(|b| b.pixels), had.map(|b| b.pixels), "{name}"),
+            _ => assert_eq!(images(&dressed.backdrop), images(&had), "{name}"),
         }
     }
     // One colour alone leaves the rest the theme's.
@@ -149,14 +178,19 @@ fn custom_sets_each_colour_the_tiles_and_the_glow() {
     let mut one = ThemeOverrides::none(ColorMode::Custom);
     one.set(Slot::Text, Some([200, 210, 220]));
     assert_eq!(Palette { text: ember.text, ..one.laid_on(ember) }, ember);
-    // The tiles' alpha alone keeps their colour; Midnight's lit tile stays its own.
+    // The tiles' alpha alone keeps their colour, and is the lit tile's too.
     let mut thin = ThemeOverrides::none(ColorMode::Custom);
     thin.tile_alpha = Some(90);
     let p = thin.laid_on(ember);
     assert!(near(Slot::Tiles.of(&p), [36, 25, 20], 90), "{:?}", Slot::Tiles.of(&p));
     assert_eq!((p.tile.a(), p.lit_tile), (90, p.tile));
     let midnight = written("Midnight");
-    assert_eq!(thin.laid_on(midnight).lit_tile, midnight.lit_tile);
+    let p = thin.laid_on(midnight);
+    assert_eq!((p.tile.a(), p.lit_tile), (90, p.tile));
+    // (Only their colour picked, Midnight's lets the look through as it does.)
+    let mut black = ThemeOverrides::none(ColorMode::Custom);
+    black.set(Slot::Tiles, Some([0, 0, 0]));
+    assert_eq!((black.laid_on(midnight).tile, black.laid_on(midnight).lit_tile), (midnight.tile, midnight.lit_tile));
     // Out of range, the alpha is brought in.
     thin.tile_alpha = Some(3);
     assert_eq!(thin.laid_on(ember).tile.a(), *TILE_ALPHA.start());
@@ -170,7 +204,7 @@ fn the_glow_can_be_turned_off_up_or_on() {
         o.glow = glow;
         // (With a colour set too, so there is something to dress.)
         o.set(Slot::Border, Some(Slot::Border.of(&rice.palette)));
-        o.dressed(rice, ground).backdrop
+        images(&o.dressed(rice, ground).backdrop).first().cloned()
     };
     let spread = |img: &ColorImage| {
         let (dark, bright) = extremes(img).unwrap();
@@ -178,19 +212,20 @@ fn the_glow_can_be_turned_off_up_or_on() {
     };
     // Ember's own, off, and twice as strong; Dark has none until it is given one.
     let own = glow_of("Ember", None).unwrap();
-    assert_eq!(own.pixels, glow(written("Ember")).pixels);
+    assert_eq!(own.pixels, glow(written("Ember")).img.pixels);
     assert!(glow_of("Ember", Some(0)).is_none());
     assert!(spread(&glow_of("Ember", Some(200)).unwrap()) > spread(&own));
     assert!(spread(&glow_of("Ember", Some(50)).unwrap()) < spread(&own));
     assert!(glow_of("Dark", None).is_none() && glow_of("Dark", Some(0)).is_none());
     assert!(glow_of("Dark", Some(100)).is_some());
-    assert_eq!((own_glow(4), own_glow(1), own_glow(6), own_glow(0)), (Some(100), Some(0), None, None));
-    for mood in 7..11 {
-        assert_eq!(own_glow(mood), Some(100));
+    assert_eq!([4, 1, 6].map(|n| own_glow(n, Behind::Theme)), [Some(100), Some(0), Some(0)]);
+    assert!([Behind::Desktop, Behind::Glass, Behind::Media].iter().all(|b| own_glow(4, *b).is_none()));
+    for mood in 7..12 {
+        assert_eq!(own_glow(mood, Behind::Theme), Some(100));
     }
     // Never so strong that a pool is the accent itself, whatever is asked.
     let most = glow_at(written("Ember"), 50.0);
-    assert!(contrast(extremes(&most).unwrap().1, written("Ember").accent) > 1.5);
+    assert!(contrast(extremes(&most.img).unwrap().1, written("Ember").accent) > 1.5);
 }
 
 #[test]
@@ -217,11 +252,17 @@ fn a_new_theme_keeps_an_accent_and_starts_custom_again() {
     left.mode = ColorMode::Accent;
     let kept = left.on_new_theme();
     assert_eq!((kept.get(Slot::Accent), kept.get(Slot::Text), kept.tile_alpha, kept.glow), (custom.get(Slot::Accent), None, None, None));
-    // And changing the theme does that (the one place the saved theme changes).
+    // And changing the theme goes further, in the one place it changes: only the accents of
+    // colours picked one by one go along, and on the theme they were picked on all of them
+    // are there again.
+    let mut cfg = crate::config::Config { theme: 1, theme_colors: custom, ..Default::default() };
+    crate::layers::settle(&mut cfg);
+    crate::layers::pick_own(&mut cfg, 3);
+    assert_eq!(cfg.theme_colors, kept);
+    crate::layers::pick_own(&mut cfg, 1);
+    assert_eq!(cfg.theme_colors, custom);
     let views = include_str!("views.rs");
-    let set = &views[views.find("fn set_theme(").unwrap()..views.find("fn retheme(").unwrap()];
-    assert!(set.contains("c.theme_colors = c.theme_colors.on_new_theme();"));
-    assert_eq!(views.matches("c.theme = theme").count(), 1);
+    assert_eq!((views.matches("layers::pick_own(").count(), views.matches("c.theme = ").count(), views.matches("(c.theme, ").count()), (1, 0, 0));
 }
 
 #[test]
@@ -239,7 +280,7 @@ fn a_theme_code_comes_back_as_it_was_copied() {
     for theme in LISTED {
         for o in &looks {
             let code = o.code(theme);
-            assert!(code.starts_with("noobify-theme:1;") && code.len() <= 100 && code.is_ascii(), "{code}");
+            assert!(code.starts_with("noobify-theme:1;") && code.len() <= 130 && code.is_ascii(), "{code}");
             assert_eq!(ThemeOverrides::from_code(&code), Ok((theme, *o)), "{code}");
             // (As it is pasted: with room around it.)
             assert_eq!(ThemeOverrides::from_code(&format!("  {code}\n")), Ok((theme, *o)));
@@ -279,7 +320,7 @@ fn a_theme_code_that_is_not_one_is_refused_whole_and_never_panics() {
         "noobify-theme:1;k=t",
         "noobify-theme:1;b=4",
         "noobify-theme:1;b=5;k=t",
-        "noobify-theme:1;b=11;k=t",
+        "noobify-theme:1;b=12;k=t",
         "noobify-theme:1;b=255;k=t",
         "noobify-theme:1;b=-1;k=t",
         "noobify-theme:1;b=4.0;k=t",
@@ -379,7 +420,7 @@ fn settings_has_the_row_under_theme_with_its_three_ways() {
     let settings = include_str!("settings.rs");
     let look = &settings[settings.find("fn look_rows(").unwrap()..settings.find("fn theme_color_rows(").unwrap()];
     let (theme, colors, wallpaper) = (look.find("f.shows(Row::Theme)").unwrap(), look.find("f.shows(Row::ThemeColors)").unwrap(), look.find("f.shows(Row::Wallpaper)").unwrap());
-    assert!(theme < colors && colors < wallpaper);
+    assert!(theme < wallpaper && wallpaper < colors, "what is behind the tiles is under the theme, and the colors under both");
     assert!(settings.contains(r#"choice(ui, &["Theme's", "Accent", "Custom"], was.mode as usize)"#));
     assert_eq!(ColorMode::ALL.map(|m| m as usize), [0, 1, 2]);
     assert_eq!(Slot::ALL.map(Slot::name), ["Accent", "Secondary", "Text", "Muted text", "Background", "Tiles", "Border"]);

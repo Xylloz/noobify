@@ -85,10 +85,10 @@ pub struct Config {
     pub viz_wide_rev: u8,
     /// Before 0.3.5: whether the player bar had its spectrum (see `bar_viz`).
     pub viz_in_bar: bool,
-    /// The player bar's visualiser: 1 a wave, 2 bars, 3 none; 0 until it was moved
-    /// over from `viz_in_bar`.
+    /// The player bar's visualiser: 1 a wave, 2 bars, 3 none, and from 0.5.9 the others of
+    /// `barviz::BarVizKind`; 0 until it was moved over from `viz_in_bar`.
     pub bar_viz: u8,
-    /// Colour theme, by its number in `theme::THEMES`: 0 desktop (follows the wallpaper), 1 dark, 2 midnight, 3 light, 4 ember, 6 clear, 7 dusk, 8 sakura, 9 moss, 10 nord. (5 was Skyline: see `settle_theme`.)
+    /// Colour theme, by its number in `theme::THEMES`: 1 dark, 2 midnight, 3 light, 4 ember, 6 clear, 8 sakura, 11 abyss. (0, 5, 7, 9 and 10 were others: see `settle_theme`.)
     #[serde(deserialize_with = "theme_number")]
     pub theme: u8,
     /// What the listener changed of the theme's colours (Settings, Theme colors):
@@ -96,14 +96,59 @@ pub struct Config {
     /// without it read as before and an older noobify passes over it.
     #[serde(default, skip_serializing_if = "crate::theme::ThemeOverrides::is_default")]
     pub theme_colors: crate::theme::ThemeOverrides,
+    /// What is behind the tiles, on whichever theme.
+    pub backdrop: crate::theme::Behind,
+    /// The theme's colours are picked up from the picture behind it, as the theme Desktop
+    /// had them (see `settle_theme`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picture_colors: bool,
+    /// How the accents move (see `hue`), and whether Party Mode is on.
+    #[serde(skip_serializing_if = "crate::hue::ColorMotion::is_default")]
+    pub color_motion: crate::hue::ColorMotion,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub party_mode: bool,
+    /// The saved theme last picked (see `themes`), changed since or not; the look there was
+    /// before it, where that is saved nowhere else; and whether a theme no longer offered
+    /// was put with the saved ones.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub saved_theme: String,
+    #[serde(deserialize_with = "crate::themes::lenient", skip_serializing_if = "Option::is_none")]
+    pub look_before: Option<crate::themes::Look>,
+    /// What the look above is made of: the theme beneath, and what the listener set over it
+    /// (see `layers`, which keeps these and the fields together); and what there was before
+    /// the last reset, remix or theme's text, to go back to.
+    #[serde(deserialize_with = "crate::layers::lenient", skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Box<crate::layers::Layers>>,
+    #[serde(deserialize_with = "crate::layers::lenient_before", skip_serializing_if = "Option::is_none")]
+    pub layers_before: Option<Box<crate::layers::Before>>,
+    /// Corners, spacing and borders (see `feel`).
+    #[serde(skip_serializing_if = "crate::feel::Feel::is_default")]
+    pub feel: crate::feel::Feel,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kept_shelved: bool,
+    /// The accents are the playing song's cover's, not the theme's (see
+    /// `theme::song_accents`).
+    pub song_accent: bool,
+    /// The listener's own picture or loop, how it is framed and how it moves. Not written
+    /// until there is one.
+    #[serde(default, skip_serializing_if = "crate::own_wallpaper::OwnBackdrop::is_default")]
+    pub own_wallpaper: crate::own_wallpaper::OwnBackdrop,
     /// When the queue is on its last song, add similar songs so the music carries on.
     pub autoplay: bool,
     /// Shuffle as last left: 0 off, 1 shuffle, 2 smart shuffle (see `player::State::modes`).
     pub shuffle: u8,
     /// Repeat as last left: 0 off, 1 all, 2 this song only.
     pub repeat: u8,
-    /// Where the mini player was last left on the screen.
+    /// Before 0.5.9: where the mini player was last left on the screen, where the overlay
+    /// first comes.
     pub mini_pos: Option<[f32; 2]>,
+    /// The overlay (see `overlay`): on, how it looks, and where on each monitor. Not written
+    /// until something of it is picked.
+    #[serde(deserialize_with = "crate::overlay::look::lenient", skip_serializing_if = "crate::overlay::look::Kept::is_default")]
+    pub overlay: crate::overlay::look::Kept,
+    /// The minimize button puts the window away in the system tray.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub to_tray: bool,
     /// The window is pinned (see `pin`): what that does, and where it was left.
     pub pin: bool,
     pub pin_top: bool,
@@ -112,6 +157,14 @@ pub struct Config {
     /// Text font: 0 Segoe UI with monospace accents, 1 JetBrains Mono (the default),
     /// 2 Cascadia Code, 3 Bahnschrift with monospace accents.
     pub font: u8,
+    /// The text font by name where it is another (see `fonts`); `font` is what stands in for
+    /// it, here and in a noobify that knows only those.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub font_name: String,
+    /// JetBrains Mono was picked by hand, not only what noobify comes in: the overlay is in it
+    /// too then (see `fonts::install`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub font_mono: bool,
     /// 1 once the font list has Bahnschrift where Consolas was: a Consolas setting
     /// from before is moved to JetBrains Mono once, a monospace font like it.
     pub font_list: u8,
@@ -151,6 +204,8 @@ pub struct Config {
     pub reduce_motion: Option<bool>,
     /// Draw the reactions sent in a listening party (see `reactions`).
     pub reactions: bool,
+    /// A listening party's chat comes up by itself nowhere: no bubbles (see `party_chat`).
+    pub chat_muted: bool,
     /// Desktop with a Wallpaper Engine video wallpaper: the video plays behind noobify
     /// too. Off, its still preview shows.
     pub moving_wallpaper: bool,
@@ -206,6 +261,14 @@ pub struct Config {
     pub lib_rail: bool,
     /// The library closed altogether (the icon at the top left brings it back).
     pub lib_hidden: bool,
+    /// The queue's panel as it was last left; `None` until it is opened, folded or put
+    /// away by hand: it then stays out of the way until there is something in it.
+    #[serde(deserialize_with = "side_or_none")]
+    pub side: Option<crate::fluid::Side>,
+    /// How wide it is open.
+    pub side_w: f32,
+    /// How wide the library is open.
+    pub lib_w: f32,
     /// How the library lists what isn't pinned.
     pub lib_sort: crate::arrange::LibSort,
     /// What the Dig page is kept to (see `dig::Filter`).
@@ -262,18 +325,26 @@ pub struct Config {
     /// off there would mean "take me back to stable" before they ever chose anything.
     /// A saved settings file always has this written, so it never changes anyone's choice.
     pub update_experimental: bool,
-    /// When the update manifest was last fetched (seconds since 1970), what it said,
-    /// and the version setup was last run for: still being older than that on the
-    /// next start means the update failed.
-    pub update_checked: u64,
+    /// What the last look for an update found.
     pub update_seen: Option<crate::update::Manifest>,
-    pub update_tried: String,
+    /// The version that didn't download or install, and when it is tried again.
+    pub update_retry: crate::update::Retry,
     /// The version whose setup Windows refused to run (Smart App Control): it is
     /// installed by hand from the release page, not downloaded and tried again.
     pub update_blocked: String,
-    /// The older version the listener went back to (Settings, Older versions): while
-    /// it is the one running, newer ones are only offered, never fetched by themselves
-    /// (see `update::held`). Empty when updates come as usual.
+    /// The version the listener chose (Settings, Versions), and the one they chose it on:
+    /// it is installed, and stays. Newer ones are only offered, never fetched by
+    /// themselves, until another or the latest is chosen. Empty when updates come as usual.
+    pub pinned_version: String,
+    pub pinned_from: String,
+    /// While another version is on its way: the one running, if it was itself chosen before.
+    /// It is again the one chosen if the other isn't wanted after all, or can't be had.
+    pub pinned_before: String,
+    /// The newer version whose offer was dismissed on the one chosen: it isn't offered
+    /// again, only an even newer one is.
+    pub dismissed_version: String,
+    /// `pinned_version` while it is the one running, by the name noobify up to 0.5.8 knows
+    /// it by: gone back to one of those, it stays there too.
     pub update_hold: String,
     /// Spotify's recently played (listens on the account from its other apps, a phone
     /// say) is added to the listening stats here (see `stats::keep_recent`). On by
@@ -294,6 +365,10 @@ pub struct Config {
     /// seconds; 0 never). Neither is a secret.
     pub sync_rev: u64,
     pub sync_at: u64,
+    /// Whether the linked phone may copy the listener's own songs from this computer
+    /// over the network (see `lan`). Linking a phone turns it on, and nothing listens
+    /// before; Settings turns it off.
+    pub lan_on: bool,
 }
 
 /// `Config::crossfade_mode` as read: never a hard cut, and a fade for anything not
@@ -314,20 +389,58 @@ fn theme_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> 
 /// No theme's number: the default is taken instead (see `settle_theme`).
 const NO_THEME: u8 = u8::MAX;
 
+/// The list of themes `Config::theme` counts in now.
+pub const THEME_LIST: u8 = 3;
+
 /// Settings saved in Skyline, a theme there was, or with no number for a theme, start
 /// again from the default one, as any change of theme does (see
 /// `ThemeOverrides::on_new_theme`). Under an earlier list of themes 5 was another
 /// one's (see `theme::migrated`).
-fn settle_theme(cfg: &mut Config) {
+///
+/// Up to list 2 what is behind the tiles was the theme's own to say, and there were four
+/// more themes. Each of those is what it was, only said in two parts: Desktop is Dark over
+/// the desktop with its colours picked up from there, Clear is over the glass, and Dusk,
+/// Moss and Nord are kept with the listener's colours (see `theme::now`).
+pub(crate) fn settle_theme(cfg: &mut Config) {
     if cfg.theme == NO_THEME || cfg.theme == crate::theme::RETIRED && cfg.theme_list >= 2 {
-        (cfg.theme, cfg.theme_list) = (fresh_theme(crate::theme::glass::possible()), 2);
+        let glass = crate::theme::glass::possible();
+        (cfg.theme, cfg.theme_list, cfg.backdrop) = (fresh_theme(glass), THEME_LIST, fresh_backdrop(glass));
         cfg.theme_colors = cfg.theme_colors.on_new_theme();
     }
+    // (An earlier list is brought to the second first: see `main`.)
+    if cfg.theme_list < 2 {
+        return;
+    }
+    let now = crate::theme::now(cfg.theme);
+    if cfg.theme_list == 2 {
+        cfg.backdrop = now.backdrop.unwrap_or_default();
+    } else if now.theme != cfg.theme {
+        cfg.backdrop = now.backdrop.unwrap_or(cfg.backdrop);
+    }
+    if cfg.theme_list == 2 || now.theme != cfg.theme {
+        use crate::theme::Behind;
+        // (Their own picture was in the desktop's place, on Clear too where there is no glass.)
+        let stood_in = cfg.backdrop == Behind::Desktop || cfg.backdrop == Behind::Glass && !crate::theme::glass::possible();
+        if stood_in && cfg.own_wallpaper.picked() {
+            cfg.backdrop = Behind::Media;
+        }
+        cfg.picture_colors = now.picture_colors || stood_in;
+        if now.kept.is_some() {
+            cfg.theme_colors.kept = now.kept;
+        }
+        cfg.theme = now.theme;
+    }
+    cfg.theme_list = THEME_LIST;
+}
+
+/// What is behind the tiles on a fresh install: Clear's glass, where it starts in that.
+fn fresh_backdrop(glass: bool) -> crate::theme::Behind {
+    if glass { crate::theme::Behind::Glass } else { crate::theme::Behind::Theme }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, genius_notes: true, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), fetching: Default::default(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: fresh_theme(crate::theme::glass::possible()), theme_colors: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reduce_motion: None, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, share_names: false, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, recent_searches: Vec::new(), video_share: VIDEO_SHARE, video_share_rev: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new(), sync_key: String::new(), sync_rev: 0, sync_at: 0 }
+        Self { lyric_words: 1, genius_notes: true, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), fetching: Default::default(), bank_set: false, bank_dir: String::new(), bank_from: String::new(), bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: fresh_theme(crate::theme::glass::possible()), theme_colors: Default::default(), backdrop: fresh_backdrop(crate::theme::glass::possible()), picture_colors: false, color_motion: Default::default(), party_mode: false, saved_theme: String::new(), look_before: None, layers: None, layers_before: None, feel: Default::default(), font_name: String::new(), font_mono: false, kept_shelved: false, song_accent: false, own_wallpaper: Default::default(), autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, overlay: Default::default(), to_tray: false, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: THEME_LIST, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_audio: Default::default(), video_focus: false, video_rev: 0, calm: false, reduce_motion: None, reactions: true, chat_muted: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, crossfade_secs: 0, crossfade_mode: Default::default(), flow_shuffle: true, download_dir: String::new(), export_dir: None, share_names: false, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_seen: None, update_retry: Default::default(), update_blocked: String::new(), pinned_version: String::new(), pinned_from: String::new(), pinned_before: String::new(), dismissed_version: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, side: None, side_w: crate::fluid::SIDE_USUAL, lib_w: crate::fluid::LIBRARY_USUAL, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, recent_searches: Vec::new(), video_share: VIDEO_SHARE, video_share_rev: 0, pin_track_info: false, video_px: 0, keep_spotify_recent: true, output_device: String::new(), sync_key: String::new(), sync_rev: 0, sync_at: 0, lan_on: false }
     }
 }
 
@@ -400,6 +513,13 @@ pub fn viz_wide_once(c: &mut Config) {
 pub const VIDEO_SHARE: f32 = 0.65;
 pub const VIDEO_SHARE_LEAST: f32 = 0.3;
 pub const VIDEO_SHARE_MOST: f32 = 0.75;
+
+/// The queue's panel as kept. One this version doesn't know (a later one's, gone back
+/// from) is as if never picked, and not a settings file that can't be read.
+fn side_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::fluid::Side>, D::Error> {
+    let kept = <serde_json::Value as Deserialize>::deserialize(d)?;
+    Ok(serde_json::from_value(kept).unwrap_or_default())
+}
 
 /// A share dragged to, held to what it can be.
 pub fn video_share_held(share: f32) -> f32 {
@@ -488,6 +608,9 @@ fn migrated(cfg: &mut Config) {
     }
     video_share_once(cfg);
     settle_theme(cfg);
+    if cfg.layers.is_none() {
+        crate::layers::settle(cfg);
+    }
 }
 
 pub fn load() -> Config {
@@ -518,6 +641,7 @@ fn changed(settings: &crate::store::Store<Config>, secrets: &std::path::Path, f:
         crate::secrets::settle_again(cfg, secrets);
         migrated(cfg);
         f(cfg);
+        crate::layers::settle(cfg);
         // (Before config.json is written without them.)
         crate::secrets::keep(cfg, secrets);
     });
@@ -655,6 +779,20 @@ mod tests {
         assert_eq!(written["theme_colors"], serde_json::json!({"mode": "accent", "accent": "#ff80aa", "accent2": "#ffbec8"}));
         let written = serde_json::to_value(super::Config { theme_colors: one, ..Default::default() }).unwrap();
         assert_eq!(written["theme_colors"], serde_json::json!({"mode": "custom", "border": "#010203"}));
+    }
+
+    #[test]
+    fn the_glass_the_own_picture_and_the_song_accent_are_kept_as_saved() {
+        // (Through JSON alone, so the same test runs on a noobify from before them.)
+        let set = r##"{"theme": 0, "song_accent": true, "theme_colors": {"frost": 12, "tint": 40, "gloss": 80, "guard": false}, "own_wallpaper": {"file": "wallpaper-0123456789abcdef.png", "follow": true, "zoom": 1.5, "focal": [0.25, 0.75]}}"##;
+        let read: super::Config = serde_json::from_str(set).unwrap();
+        let (written, asked) = (serde_json::to_value(&read).unwrap(), serde_json::from_str::<serde_json::Value>(set).unwrap());
+        for key in ["song_accent", "theme_colors", "own_wallpaper"] {
+            assert_eq!(written.get(key), asked.get(key), "{key}");
+        }
+        // Nothing of it set: nothing written.
+        let fresh = serde_json::to_value(super::Config::default()).unwrap();
+        assert!(fresh.get("theme_colors").is_none() && fresh.get("own_wallpaper").is_none());
     }
 
     #[test]
@@ -1137,7 +1275,7 @@ mod tests {
     /// before stay as they were, Clear among them.
     #[test]
     fn a_fresh_install_without_glass_starts_in_a_theme_of_its_own() {
-        use crate::theme::{Ground, glass, theme, unavailable};
+        use crate::theme::{Ground, glass, theme};
         assert_eq!(super::fresh_theme(true), 6);
         assert_eq!(theme(super::fresh_theme(true)).ground, Ground::Glass);
         let plain = super::fresh_theme(false);
@@ -1145,10 +1283,10 @@ mod tests {
         assert_eq!(theme(plain).ground, Ground::Colour, "drawn from noobify's own colours, not the wallpaper or the glass");
         // The default is the one for this machine, in the list of themes as it is now.
         let fresh = super::Config::default();
-        assert_eq!((fresh.theme, fresh.theme_list), (super::fresh_theme(glass::possible()), 2));
+        assert_eq!((fresh.theme, fresh.theme_list), (super::fresh_theme(glass::possible()), super::THEME_LIST));
         if !glass::possible() {
             assert_eq!(fresh.theme, 2);
-            assert_eq!(unavailable(fresh.theme), None, "a fresh install is never told its theme can't be drawn");
+            assert!(fresh.backdrop != crate::theme::Behind::Glass || crate::theme::no_glass().is_none(), "a fresh install is never told its theme can't be drawn");
         }
         // Saved settings are read as written: Clear stays Clear, glass or none, and so
         // does every other theme.
@@ -1183,7 +1321,7 @@ mod tests {
         };
         for saved in [r#"5, "theme_list": 2"#, r#""Skyline", "theme_list": 2"#, r#""skyline", "theme_list": 2"#, r#""Skyline""#, r#""skyline""#, r#"null"#, r#"900"#] {
             let cfg = settled(&format!(r##"{{"theme": {saved}, "volume": 0.3, "theme_colors": {{"mode": "custom", "bg": "#010203"}}}}"##));
-            assert_eq!((cfg.theme, cfg.theme_list, cfg.volume), (fresh, 2, 0.3), "{saved}");
+            assert_eq!((cfg.theme, cfg.theme_list, cfg.volume), (fresh, super::THEME_LIST, 0.3), "{saved}");
             assert!(!cfg.theme_colors.changes(), "{saved}: colours picked over Skyline are laid on another theme");
             // As it is written after, it stays.
             let again = settled(&serde_json::to_string(&cfg).unwrap());
@@ -1193,7 +1331,7 @@ mod tests {
         let accent = settled(r##"{"theme": 5, "theme_list": 2, "theme_colors": {"mode": "accent", "accent": "#ff80aa"}}"##);
         assert_eq!((accent.theme, accent.theme_colors.mode), (fresh, ColorMode::Accent));
         for t in &crate::theme::THEMES {
-            assert_eq!(settled(&format!(r#"{{"theme": {}, "theme_list": 2}}"#, t.n)).theme, t.n);
+            assert_eq!(settled(&format!(r#"{{"theme": {}, "theme_list": 2}}"#, t.n)).theme, crate::theme::now(t.n).theme);
         }
         let old = settled(r#"{"theme": 5, "theme_list": 0}"#);
         assert_eq!((old.theme, crate::theme::migrated(old.theme, old.theme_list)), (5, 4));
@@ -1204,8 +1342,58 @@ mod tests {
         assert_eq!(super::loaded(&STORE, &secrets).theme, fresh);
         super::changed(&STORE, &secrets, |c| c.volume = 0.4);
         let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!((written["theme"].as_u64(), written["theme_list"].as_u64()), (Some(fresh.into()), Some(2)), "{written}");
+        assert_eq!((written["theme"].as_u64(), written["theme_list"].as_u64()), (Some(fresh.into()), Some(super::THEME_LIST.into())), "{written}");
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Settings from before the backdrop was the listener's to pick look exactly as they did:
+    /// every theme there was, with its colours to the last one, what was behind it and how
+    /// the listener had set all of it, read, written and read again.
+    #[test]
+    fn settings_from_every_older_theme_look_as_they_did() {
+        use crate::theme::{Behind, THEMES, glass, shown_in};
+        use eframe::egui;
+        let settled = |json: &str| {
+            let mut cfg: super::Config = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+            super::migrated(&mut cfg);
+            // (Settled once is settled: written and read, nothing of it moves.)
+            let mut again: super::Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+            super::migrated(&mut again);
+            assert_eq!(serde_json::to_value(&cfg).unwrap(), serde_json::to_value(&again).unwrap());
+            cfg
+        };
+        let old = |name: &str, more: &str| settled(&format!(r##"{{"theme": {}, "theme_list": 2, "volume": 0.3{more}}}"##, THEMES.iter().find(|t| t.name == name).unwrap().n));
+        let custom = r##", "theme_colors": {"mode": "accent", "accent": "#ff80aa", "tint": 40, "guard": false}"##;
+        let own = r##", "own_wallpaper": {"file": "wallpaper-0123456789abcdef.png", "follow": true, "zoom": 1.5, "focal": [0.25, 0.5]}"##;
+        for name in ["Dusk", "Moss", "Nord"] {
+            let cfg = old(name, custom);
+            let theirs = THEMES.iter().find(|t| t.name == name).unwrap();
+            assert_eq!((cfg.theme, cfg.backdrop, cfg.picture_colors, cfg.volume), (4, Behind::Theme, false, 0.3));
+            assert_eq!(cfg.theme_colors.kept, Some(theirs.n));
+            assert!(serde_json::to_value(cfg.theme_colors).unwrap()["kept"] == name);
+            // Its palette whole, and with the listener's accent over it as it was.
+            assert_eq!(shown_in(cfg.theme, cfg.backdrop, &old(name, "").theme_colors), theirs.palette.unwrap(), "{name}");
+            let accent = shown_in(cfg.theme, cfg.backdrop, &cfg.theme_colors);
+            assert_eq!((accent.accent, accent.bg), (egui::Color32::from_rgb(255, 128, 170), theirs.palette.unwrap().bg));
+        }
+        let desktop = old("Desktop", custom);
+        assert_eq!((desktop.theme, desktop.backdrop, desktop.picture_colors), (1, Behind::Desktop, true));
+        assert_eq!(desktop.theme_colors.surface.tint, Some(40), "its glass went");
+        // Their own picture was in the desktop's place: there it is still, framed as it was.
+        let picture = old("Desktop", own);
+        assert_eq!((picture.backdrop, picture.picture_colors, picture.own_wallpaper.framing.zoom, picture.own_wallpaper.picked()), (Behind::Media, true, 1.5, true));
+        let clear = old("Clear", own);
+        assert_eq!((clear.theme, clear.backdrop), (6, if glass::possible() { Behind::Glass } else { Behind::Media }));
+        // And kept, unseen, by one on a theme that never showed it.
+        let ember = old("Ember", own);
+        assert_eq!((ember.theme, ember.backdrop, ember.own_wallpaper.picked()), (4, Behind::Theme, true));
+        for name in ["Dark", "Midnight", "Light", "Ember", "Sakura"] {
+            let cfg = old(name, custom);
+            assert_eq!((crate::theme::theme(cfg.theme).name, cfg.backdrop, cfg.picture_colors, cfg.theme_colors.kept), (name, Behind::Theme, false, None));
+        }
+        // What is picked since is not taken for something older.
+        let since = settled(r#"{"theme": 1, "theme_list": 3, "backdrop": "media", "own_wallpaper": {"file": "0123456789abcdef0123456789abcdef.gif", "moves": true}}"#);
+        assert_eq!((since.theme, since.backdrop, since.picture_colors), (1, Behind::Media, false));
     }
 
     /// Settings as 0.5.0 (`update::FLOOR`, the oldest a copy can go back to) wrote

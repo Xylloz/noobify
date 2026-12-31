@@ -527,7 +527,7 @@ pub fn is_history_drop(path: &std::path::Path) -> bool {
 /// Reading a `.zip` without unpacking it anywhere: its list of files, and one file's
 /// bytes into memory. Only "stored" and "deflated" files, not split or locked ones nor
 /// ZIP64 (a Spotify export is none of those).
-mod zip {
+pub(crate) mod zip {
     use std::io::{Read, Seek, SeekFrom};
 
     pub struct Entry {
@@ -612,9 +612,21 @@ mod zip {
         Ok(out)
     }
 
-    /// One file's text, read into memory and checked against its checksum. At most
-    /// `max` bytes are unpacked, whatever the `.zip` says its size is.
+    impl Entry {
+        /// How many times larger it says it unpacks to than it is.
+        pub fn unfolds(&self) -> u64 {
+            self.size / self.packed.max(1)
+        }
+    }
+
+    /// One file's text (see `bytes`).
     pub fn read(path: &std::path::Path, e: &Entry, max: u64) -> Result<String, String> {
+        String::from_utf8(bytes(path, e, max)?).map_err(|_| format!("{} in that .zip couldn't be read", e.name))
+    }
+
+    /// One file, read into memory and checked against its checksum. At most `max` bytes are
+    /// unpacked, whatever the `.zip` says its size is.
+    pub fn bytes(path: &std::path::Path, e: &Entry, max: u64) -> Result<Vec<u8>, String> {
         let bad = || format!("{} in that .zip couldn't be read", e.name);
         if e.flags & 1 != 0 {
             return Err(format!("{} in that .zip is locked with a password", e.name));
@@ -646,7 +658,7 @@ mod zip {
         if bytes.len() as u64 != e.size || crc.sum() != e.crc {
             return Err(bad());
         }
-        String::from_utf8(bytes).map_err(|_| bad())
+        Ok(bytes)
     }
 }
 
@@ -3045,7 +3057,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.spinner();
+                ui.add(crate::spinner::Spinner::new());
                 ui.label(RichText::new("Adding up your listening\u{2026}").color(p.dim));
             });
             return;

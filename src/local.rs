@@ -95,6 +95,11 @@ pub fn entry(uri: &str) -> Option<Entry> {
     with(|all| all.get(uri).cloned())
 }
 
+/// Every local song's entry, taken in one go (for the phone's song copy, see `lan_index`).
+pub fn entries() -> HashMap<String, Entry> {
+    with(|all| all.clone())
+}
+
 /// The id of the file at `path`: its size and its first 64 KB, so two copies of one
 /// file are one song, and a moved one is known again.
 pub(crate) fn id_of(path: &Path) -> Option<(String, u64)> {

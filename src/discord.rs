@@ -350,13 +350,13 @@ fn showing(s: &Seen) -> Showing {
 const IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// Whether the listener is browsing noobify, and if so whether digging (`Some(true)`):
-/// the setting on, the window out where it is seen, a page in it (not the mini player),
+/// the setting on, the window out where it is seen, a page in it,
 /// and touched within `IDLE`. (Nothing playing and no party are `showing`'s to say.)
 fn browsing(on: bool, in_sight: bool, page: Option<bool>, idle: Option<Duration>) -> Option<bool> {
     (on && in_sight && idle.is_some_and(|i| i < IDLE)).then_some(page).flatten()
 }
 
-/// The page the window shows, as it last drew: 0 none to browse (the mini player, or
+/// The page the window shows, as it last drew: 0 none to browse (minimized, or
 /// signing in), 1 a page, 2 Dig or a crate.
 static PAGE: AtomicU8 = AtomicU8::new(0);
 
@@ -1157,7 +1157,7 @@ mod tests {
         let now = Some(Duration::from_secs(20));
         assert_eq!(browsing(true, true, Some(false), now), Some(false));
         assert_eq!(browsing(true, true, Some(true), now), Some(true));
-        // The setting off, the window minimized or hidden, or the mini player (no page).
+        // The setting off, the window minimized or hidden, or no page.
         assert_eq!(browsing(false, true, Some(false), now), None);
         assert_eq!(browsing(true, false, Some(false), now), None);
         assert_eq!(browsing(true, true, None, now), None);

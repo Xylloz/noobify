@@ -52,6 +52,11 @@ impl Glide {
         Self { at, speed: 0.0 }
     }
 
+    /// Whether it is at nought, to `within`, and hardly moving.
+    pub fn rests(&self, within: f32) -> bool {
+        self.at.abs() < within && self.speed.abs() < within * 20.0
+    }
+
     /// `dt` seconds on its way `to`, all but a hundredth of which take `secs` (worked out
     /// exactly, so it is the same at every frame rate; with no `secs` it is there).
     pub fn step(&mut self, to: f32, dt: f32, secs: f32) {
@@ -151,7 +156,8 @@ impl Tint {
     /// How solid a mark of strength `a` is drawn (see `VizInk::alpha`).
     pub fn alpha(&self, a: f32) -> f32 {
         let a = a.clamp(0.0, 1.0);
-        a + (1.0 - (1.0 - a).powf(2.6) - a) * self.light()
+        let light = self.light();
+        if light <= 0.0 { a } else { a + (1.0 - (1.0 - a).powf(2.6) - a) * light }
     }
 
     /// What highlights lean towards (see `VizInk::glint`).

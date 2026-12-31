@@ -279,11 +279,11 @@ fn every_surface_draws_a_song_s_chrome_through_song_chrome() {
         "chrome(ui, &Site::on(Surface::Search), t, is_liked(&t.uri), playlists, (\"top-result\", &t.uri), Chrome { on: Some(&resp), ..Default::default() })",
         "chrome(ui, &Site::on(Surface::Search), t, liked, playlists, (\"top-song\", &t.uri), Chrome { on: Some(&resp), heart: Some(heart), more: Some(l.more), hot: Some(hot), ..Default::default() })",
         // The queue: the song playing, what is next, Recent; and For You.
-        "chrome(ui, &Site::on(Surface::Queue), &cur, liked, &self.playlists, \"queue-now\", Chrome { on: Some(&row_resp), heart: Some(heart), more: Some(more), hot: Some(hot), ..Default::default() })",
+        "chrome(ui, &Site::on(Surface::Queue), &cur, liked, &self.playlists, \"queue-now\", Chrome { on: Some(&row_resp), heart: ends.heart, more: Some(end_spot(row, 0.0)), hot: Some(hot), ..Default::default() })",
         "let place = Site::queued(i, false);",
         "(self.is_liked(&t.uri), Site::recent());",
         "let place = Site::on(Surface::ForYou);",
-        "let did = chrome(ui, site, t, liked, playlists, id, Chrome { on: Some(&resp), heart: Some(spot(1)), more: Some(spot(0)), hot: Some(hot), ..Default::default() });",
+        "let did = chrome(ui, site, t, liked, playlists, id, Chrome { on: Some(&resp), heart: ends.heart, more: Some(end_spot(rect, 0.0)), hot: Some(hot), ..Default::default() });",
         // The song playing: its page and the player bar.
         "chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, \"now-playing-title\", Chrome { on: Some(&title), ..Default::default() })",
         "song_chrome(&words_ui, &Site::on(Surface::NowPlaying), &t, liked, &self.playlists, \"now-playing\", Chrome { more: Some(",

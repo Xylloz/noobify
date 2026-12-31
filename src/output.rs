@@ -3,6 +3,7 @@
 //! through 44.1 kHz and resampled a second time by Windows.
 
 use crate::Locked;
+use crate::companion_audio::{Link, OutputTarget, Tap};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -812,6 +813,10 @@ struct Decks {
     pending: Option<Pending>,
     /// Over a beat-locked blend: both decks' tempo glide (see `Glide`).
     glide: Option<Glide>,
+    /// How often the sound playing was cut short (a seek, a skip, a song let go of with
+    /// some of it still to play): what the phone holds of it is then not played either
+    /// (see `companion_audio::Tap::begin`). A song handing over to the next is no cut.
+    cuts: u64,
     /// Frames a glide's end had read ahead, played before the primary's queue (see
     /// `Resampler::left`): how many are left, from the back of `carry`.
     carry: [[f32; 2]; 3],
@@ -837,6 +842,7 @@ impl Decks {
             done: false,
             pending: None,
             glide: None,
+            cuts: 0,
             carry: [[0.0; 2]; 3],
             carry_n: 0,
             #[cfg(test)]
@@ -975,6 +981,9 @@ impl Decks {
     fn claim(&mut self, id: u64, fade: Option<Blend>) {
         // (Whatever was armed to take over is taken over from too.)
         self.pending = None;
+        if fade.is_none() && !self.primary.is_empty() {
+            self.cuts += 1;
+        }
         // (A cut too: made on its frame, as a blend is begun on it.)
         if let Some(blend) = fade.filter(|_| self.primary_id != 0) {
             if let (Some(at), Some(here)) = (blend.at, self.playhead()) {
@@ -1203,11 +1212,21 @@ impl Decks {
     }
 }
 
-/// One frame of the speakers' callback: the gain glides a step towards `target`, and
+/// How far the gain goes towards its target in one frame, at `rate`: as long a glide on
+/// every device (a headset's 16 kHz has a third of the frames).
+fn glide(rate: f32) -> f32 {
+    (0.002 * 48_000.0 / rate).min(1.0)
+}
+
+/// One frame of the speakers' callback: the gain glides a `step` (see `glide`) towards `target`, and
 /// both decks give their next frame, summed (see `Decks::frame`). None while paused and
 /// faded out: both are held where they are, their fades too, until played on.
-fn tick(decks: &mut Decks, paused: bool, gain: &mut f32, target: f32, primary: &mut fault::Pace, fading: &mut fault::Pace) -> Option<(f32, f32)> {
-    *gain += (target - *gain) * 0.002;
+fn tick(decks: &mut Decks, paused: bool, gain: &mut f32, step: f32, target: f32, primary: &mut fault::Pace, fading: &mut fault::Pace) -> Option<(f32, f32)> {
+    *gain += (target - *gain) * step;
+    // (Silent is silent: not ever smaller numbers. 120 dB down, the last step is no click.)
+    if target == 0.0 && *gain < 1e-6 {
+        *gain = 0.0;
+    }
     if paused && *gain < 0.0005 {
         return None;
     }
@@ -1218,13 +1237,78 @@ fn tick(decks: &mut Decks, paused: bool, gain: &mut f32, target: f32, primary: &
 /// none for, once sound had begun (see `Shared::dry`). Looked at before the frame is
 /// taken: the last frame queued, played, is no break in the sound.
 #[allow(clippy::too_many_arguments)]
-fn tick_counted(decks: &mut Decks, paused: bool, begun: bool, dry: &mut u64, gain: &mut f32, target: f32, primary: &mut fault::Pace, fading: &mut fault::Pace) -> Option<(f32, f32)> {
+fn tick_counted(decks: &mut Decks, paused: bool, begun: bool, dry: &mut u64, gain: &mut f32, step: f32, target: f32, primary: &mut fault::Pace, fading: &mut fault::Pace) -> Option<(f32, f32)> {
     let starved = begun && !paused && decks.primary.is_empty();
-    let frame = tick(decks, paused, gain, target, primary, fading);
+    let frame = tick(decks, paused, gain, step, target, primary, fading);
     if frame.is_some() {
         *dry += starved as u64;
     }
     frame
+}
+
+/// What plays the decks, a block at a time: the speakers' callback, or the clock in
+/// their place (`Output::clock`). Once it runs, nothing in it is allocated.
+struct Player {
+    shared: Arc<Shared>,
+    /// Glides to the volume setting, so moving the slider never clicks; to nothing while
+    /// paused, and while the phone plays in place of the speakers.
+    gain: f32,
+    step: f32,
+    heard: Vec<(f32, f32)>,
+    eq: crate::eq::Eq,
+    rate: f32,
+    paces: (fault::Pace, fault::Pace),
+    /// The way to the phone, for the songs played (a seam's preview has none).
+    tap: Option<Tap>,
+}
+
+impl Player {
+    fn new(shared: Arc<Shared>, rate: u32, paces: (fault::Pace, fault::Pace), tap: Option<Tap>) -> Self {
+        // (Asked once here: the first answer reads the program's arguments, which the
+        // callback is not to do.)
+        let _ = silent();
+        // (Longer than any block a device asks for.)
+        Self { shared, gain: 0.0, step: glide(rate as f32), heard: Vec::with_capacity(16_384), eq: crate::eq::Eq::new(), rate: rate as f32, paces, tap }
+    }
+
+    /// Fills `out`, of `channels` samples a frame.
+    fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(&mut self, out: &mut [T], channels: usize) {
+        let v = f32::from_bits(self.shared.volume.load(Ordering::Relaxed));
+        let paused = self.shared.paused.load(Ordering::Relaxed);
+        let away = self.tap.as_ref().is_some_and(|t| t.target() == OutputTarget::CompanionOnly);
+        // (A test run plays everything, but silently.)
+        let target = if paused || away || silent() { 0.0 } else { crate::player::loudness(v) };
+        self.eq.sync(self.rate);
+        let mut decks = self.shared.decks.locked();
+        let (mut dry, begun) = (0, self.shared.begun.load(Ordering::Relaxed));
+        if !decks.primary.is_empty() {
+            crate::speed::sounding();
+        }
+        let mut tap = self.tap.as_mut().and_then(|t| t.begin(!paused, decks.cuts).then_some(t));
+        for frame in out.chunks_mut(channels) {
+            let (l, r) = match tick_counted(&mut decks, paused, begun, &mut dry, &mut self.gain, self.step, target, &mut self.paces.0, &mut self.paces.1) {
+                // The equaliser, the phone and the visualiser, then the volume, as for one song.
+                Some((l, r)) => {
+                    let (l, r) = self.eq.run(l, r);
+                    if let Some(tap) = tap.as_mut() {
+                        tap.put(l, r);
+                    }
+                    self.heard.push((l, r)); // for the visualiser, before the volume
+                    (l * self.gain, r * self.gain)
+                }
+                None => (0.0, 0.0),
+            };
+            place(frame, l, r);
+        }
+        if let Some(tap) = tap {
+            tap.end();
+        }
+        drop(decks);
+        if dry > 0 {
+            self.shared.dry.fetch_add(dry, Ordering::Relaxed);
+        }
+        show(crate::viz::Source::Output, &mut self.heard, self.rate);
+    }
 }
 
 struct Shared {
@@ -1240,6 +1324,12 @@ struct Shared {
     begun: AtomicBool,
 }
 
+impl Shared {
+    fn new(volume: Arc<AtomicU32>) -> Self {
+        Self { decks: Mutex::new(Decks::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) }
+    }
+}
+
 /// The speakers, open: one stream for every song played through them, kept open while
 /// any deck plays (see `Deck`), so one song can blend into the next. (cpal's stream
 /// can't leave the thread that opened it: it is held by a thread of its own, which
@@ -1251,6 +1341,8 @@ struct Output {
     /// How many samples a deck's queue may hold: about a fifth of a second.
     room: usize,
     watch: Mutex<Watch>,
+    /// A clock in place of speakers (see `Output::clock`), and for which phone.
+    clock_of: Option<Arc<Link>>,
     /// Dropped, the thread holding the stream lets it go.
     close: Option<std::sync::mpsc::Sender<()>>,
     holder: Option<std::thread::JoinHandle<()>>,
@@ -1611,19 +1703,72 @@ pub fn device_rate() -> Option<u32> {
     if tests::LISTENING.get() {
         return Some(48_000);
     }
-    Some(fault::Hooks::now().rate(output_device()?.default_output_config().ok()?.sample_rate().0))
+    let device = || output_device()?.default_output_config().ok();
+    // (With the phone what plays, and no speakers: its clock's, see `Output::open`.)
+    let to_phone = crate::companion_audio::link().target() == OutputTarget::CompanionOnly;
+    if to_phone && crate::offscreen() {
+        return Some(crate::companion_audio::RATE);
+    }
+    device().map(|d| fault::Hooks::now().rate(d.sample_rate().0)).or(to_phone.then_some(crate::companion_audio::RATE))
 }
 
 impl Output {
     /// Opens the device to play through (see `output_device`), falling back to
     /// Windows' default if the one picked won't open: on a thread of its own, which
     /// holds the stream until this is dropped.
-    fn open(volume: Arc<AtomicU32>) -> Result<Self, String> {
+    /// `link`: the way to the phone, for the songs played (none for a seam's preview).
+    /// With the phone what plays, no speakers are needed: where there are none (a
+    /// computer with no sound device), and in a test run, a clock takes their place.
+    fn open(volume: Arc<AtomicU32>, link: Option<Arc<Link>>) -> Result<Self, String> {
+        let to_phone = link.clone().filter(|link| link.target() == OutputTarget::CompanionOnly);
+        if let Some(link) = to_phone.clone().filter(|_| cfg!(test) || crate::offscreen()) {
+            return Self::clock(volume, link);
+        }
+        match (Self::speakers(volume.clone(), link), to_phone) {
+            (Err(e), Some(link)) => {
+                crate::trace(&format!("audio: no speakers ({e}); the phone's sound goes by a clock"));
+                Self::clock(volume, link)
+            }
+            (opened, _) => opened,
+        }
+    }
+
+    /// In place of speakers: takes the sound as they would, 10 ms at a time at 48 kHz,
+    /// by the computer's clock, and lets none of it be heard here.
+    fn clock(volume: Arc<AtomicU32>, link: Arc<Link>) -> Result<Self, String> {
+        const RATE: u32 = crate::companion_audio::RATE;
+        const BLOCK: usize = RATE as usize / 100;
+        let shared = Arc::new(Shared::new(volume));
+        let hooks = fault::Hooks::now();
+        let mut player = Player::new(shared.clone(), RATE, (hooks.pace(RATE), hooks.pace(RATE)), Some(link.tap(RATE)));
+        let (close, closed) = std::sync::mpsc::channel::<()>();
+        DEVICE_DELAY_MS.store(0, Ordering::Relaxed);
+        let holder = std::thread::Builder::new()
+            .name("speakers-clock".into())
+            .spawn(move || {
+                let mut out = [0f32; BLOCK * 2];
+                let mut due = Instant::now();
+                // (Until `close` is dropped.)
+                while closed.recv_timeout(due.saturating_duration_since(Instant::now())) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    player.play(&mut out, 2);
+                    due += Duration::from_millis(10);
+                    // (The computer slept, or was very busy: on from now, not all at once.)
+                    if due.elapsed() > Duration::from_millis(200) {
+                        due = Instant::now();
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { shared, rate: RATE, room: RATE as usize * 2 / 5, watch: Mutex::new(Watch::new(None)), clock_of: Some(link), close: Some(close), holder: Some(holder) })
+    }
+
+    /// The device's own (see `open`).
+    fn speakers(volume: Arc<AtomicU32>, link: Option<Arc<Link>>) -> Result<Self, String> {
         let (said, told) = std::sync::mpsc::channel();
         let (close, closed) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::Builder::new()
             .name("speakers".into())
-            .spawn(move || match open_on(|device| Self::open_device(volume.clone(), device)) {
+            .spawn(move || match open_on(|device| Self::open_device(volume.clone(), device, link.clone())) {
                 Ok((stream, opened)) => {
                     let _ = said.send(Ok(opened));
                     // (Until `close` is dropped.)
@@ -1637,7 +1782,7 @@ impl Output {
             .map_err(|e| e.to_string())?;
         let opened = told.recv().map_err(|_| "The speakers couldn't be opened".to_owned()).and_then(|got| got);
         match opened {
-            Ok((shared, rate, watch)) => Ok(Self { shared, rate, room: rate as usize * 2 / 5, watch: Mutex::new(watch), close: Some(close), holder: Some(holder) }),
+            Ok((shared, rate, watch)) => Ok(Self { shared, rate, room: rate as usize * 2 / 5, watch: Mutex::new(watch), clock_of: None, close: Some(close), holder: Some(holder) }),
             Err(e) => {
                 let _ = holder.join();
                 Err(e)
@@ -1646,7 +1791,7 @@ impl Output {
     }
 
     #[allow(clippy::type_complexity)]
-    fn open_device(volume: Arc<AtomicU32>, device: cpal::Device) -> Result<(cpal::Stream, (Arc<Shared>, u32, Watch)), String> {
+    fn open_device(volume: Arc<AtomicU32>, device: cpal::Device, link: Option<Arc<Link>>) -> Result<(cpal::Stream, (Arc<Shared>, u32, Watch)), String> {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
         let watch = Watch::new(Some(Speakers::of(&device)));
@@ -1654,24 +1799,18 @@ impl Output {
         let hooks = watch.hooks;
         let rate = hooks.rate(config.sample_rate().0);
         let paces = (hooks.pace(config.sample_rate().0), hooks.pace(config.sample_rate().0));
-        let shared = Arc::new(Shared { decks: Mutex::new(Decks::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
-        let (fill, fail) = (shared.clone(), shared.clone());
+        let shared = Arc::new(Shared::new(volume));
+        let fail = shared.clone();
         let on_error = move |_| fail.broken.store(true, Ordering::Relaxed);
         // One callback for every sample format: it produces floats, `convert` fits them.
         fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(
             device: &cpal::Device,
             config: &cpal::StreamConfig,
             channels: usize,
-            shared: Arc<Shared>,
             on_error: impl FnMut(cpal::StreamError) + Send + 'static,
             hooks: fault::Hooks,
-            (mut pace, mut fading_pace): (fault::Pace, fault::Pace),
+            mut player: Player,
         ) -> Result<cpal::Stream, cpal::BuildStreamError> {
-            // The gain glides to the volume setting, so moving the slider never clicks.
-            let mut gain = 0.0f32;
-            let mut heard: Vec<(f32, f32)> = Vec::new();
-            let mut eq = crate::eq::Eq::new();
-            let rate = config.sample_rate.0 as f32;
             device.build_output_stream(
                 config,
                 move |out: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -1679,47 +1818,23 @@ impl Output {
                     if let Some(ahead) = stamp.playback.duration_since(&stamp.callback) {
                         DEVICE_DELAY_MS.store(ahead.as_millis().min(2000) as u32, Ordering::Relaxed);
                     }
-                    if held(hooks, out) {
-                        return;
+                    if !held(hooks, out) {
+                        player.play(out, channels);
                     }
-                    let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-                    let paused = shared.paused.load(Ordering::Relaxed);
-                    // (A test run plays everything, but silently.)
-                    let target = if paused || silent() { 0.0 } else { crate::player::loudness(v) };
-                    eq.sync(rate);
-                    let mut decks = shared.decks.locked();
-                    let (mut dry, begun) = (0, shared.begun.load(Ordering::Relaxed));
-                    if !decks.primary.is_empty() {
-                        crate::speed::sounding();
-                    }
-                    for frame in out.chunks_mut(channels) {
-                        let (l, r) = match tick_counted(&mut decks, paused, begun, &mut dry, &mut gain, target, &mut pace, &mut fading_pace) {
-                            // The equaliser and the visualiser, then the volume, as for one song.
-                            Some((l, r)) => {
-                                let (l, r) = eq.run(l, r);
-                                heard.push((l, r)); // for the visualiser, before the volume
-                                (l * gain, r * gain)
-                            }
-                            None => (0.0, 0.0),
-                        };
-                        place(frame, l, r);
-                    }
-                    drop(decks);
-                    if dry > 0 {
-                        shared.dry.fetch_add(dry, Ordering::Relaxed);
-                    }
-                    show(crate::viz::Source::Output, &mut heard, rate);
                 },
                 on_error,
                 None,
             )
         }
+        // (What comes out of the decks is at the device's own rate: see `fault::Pace`.)
+        let real = config.sample_rate().0;
+        let player = Player::new(shared.clone(), real, paces, link.map(|link| link.tap(real)));
         let stream_config: cpal::StreamConfig = config.clone().into();
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fill, on_error, hooks, paces),
-            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fill, on_error, hooks, paces),
-            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fill, on_error, hooks, paces),
-            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fill, on_error, hooks, paces),
+            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, on_error, hooks, player),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, on_error, hooks, player),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, on_error, hooks, player),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, on_error, hooks, player),
             other => return Err(format!("Unsupported audio format {other:?}")),
         }
         .map_err(|e| e.to_string())?;
@@ -1735,6 +1850,13 @@ impl Output {
     /// Counts the speakers as gone once Windows plays through others (looked at about
     /// once a second), so they are opened again just as after a stream error.
     fn watch(&self) {
+        // (The speakers are what plays again: opened now, in place of the clock.)
+        if let Some(link) = &self.clock_of {
+            if link.target() == OutputTarget::Speakers && !(cfg!(test) || crate::offscreen()) {
+                self.shared.broken.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let watch = self.watch.locked();
         #[cfg(not(test))]
         let moved = watch.moved(default_speakers);
@@ -1785,6 +1907,11 @@ impl Lane {
             Lane::Preview => &PREVIEW_MIXER,
         }
     }
+
+    /// The songs played go to the phone when it is what plays; a preview never does.
+    fn link(self) -> Option<Arc<Link>> {
+        (self == Lane::Main).then(|| crate::companion_audio::link().clone())
+    }
 }
 
 /// How many decks were claimed: each has the next number.
@@ -1818,7 +1945,7 @@ impl Deck {
         let out = match mixer.upgrade().filter(|out| !out.broken()) {
             Some(out) => out,
             None => {
-                let out = Arc::new(Output::open(volume.clone())?);
+                let out = Arc::new(Output::open(volume.clone(), lane.link())?);
                 *mixer = Arc::downgrade(&out);
                 out
             }
@@ -1914,6 +2041,7 @@ impl Deck {
         }
         if decks.primary_id == self.id {
             decks.clear();
+            decks.cuts += 1;
             drop(decks);
             self.out.shared.begun.store(false, Ordering::Relaxed);
             crate::speed::cleared();
@@ -1998,7 +2126,7 @@ impl Deck {
             Some(out) if out.shared.decks.locked().primary_id != 0 => return Ok(false),
             Some(out) => out,
             None => {
-                let out = Arc::new(Output::open(volume.clone())?);
+                let out = Arc::new(Output::open(volume.clone(), self.lane.link())?);
                 *mixer = Arc::downgrade(&out);
                 out
             }
@@ -2025,6 +2153,7 @@ impl Drop for Deck {
             // blend with.)
             decks.start_pending(false);
         } else if decks.primary_id == self.id {
+            decks.cuts += u64::from(!decks.primary.is_empty());
             decks.drop_primary();
             decks.primary_id = 0;
         } else if decks.fading.as_ref().is_some_and(|f| f.id == self.id) {
@@ -2357,13 +2486,13 @@ pub(crate) mod tests {
         let (mut pa, mut pb) = paces();
         let (mut gain, mut dry) = (1.0, 0);
         for _ in 0..2 {
-            tick_counted(&mut decks, false, true, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
+            tick_counted(&mut decks, false, true, &mut dry, &mut gain, glide(48_000.0), 1.0, &mut pa, &mut pb);
         }
         assert_eq!(dry, 0, "the chunk's last frame was counted as a break");
-        tick_counted(&mut decks, false, true, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
+        tick_counted(&mut decks, false, true, &mut dry, &mut gain, glide(48_000.0), 1.0, &mut pa, &mut pb);
         assert_eq!(dry, 1);
-        tick_counted(&mut decks, false, false, &mut dry, &mut gain, 1.0, &mut pa, &mut pb);
-        tick_counted(&mut decks, true, true, &mut dry, &mut gain, 0.0, &mut pa, &mut pb);
+        tick_counted(&mut decks, false, false, &mut dry, &mut gain, glide(48_000.0), 1.0, &mut pa, &mut pb);
+        tick_counted(&mut decks, true, true, &mut dry, &mut gain, glide(48_000.0), 0.0, &mut pa, &mut pb);
         assert_eq!(dry, 1, "counted before sound began, or while paused");
     }
 
@@ -3001,8 +3130,8 @@ pub(crate) mod tests {
     /// Speakers with no device behind them, for what the decks do (no stream: the
     /// callback is `tick`, driven by the test).
     fn speakers() -> Arc<Output> {
-        let shared = Arc::new(Shared { decks: Mutex::new(Decks::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume: Arc::new(AtomicU32::new(1f32.to_bits())), dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
-        Arc::new(Output { shared, rate: 48_000, room: 48_000 * 2 / 5, watch: Mutex::new(Watch::new(None)), close: None, holder: None })
+        let shared = Arc::new(Shared::new(Arc::new(AtomicU32::new(1f32.to_bits()))));
+        Arc::new(Output { shared, rate: 48_000, room: 48_000 * 2 / 5, watch: Mutex::new(Watch::new(None)), clock_of: None, close: None, holder: None })
     }
 
     /// Held by the tests that stand something in for the previews' speakers.
@@ -3036,7 +3165,7 @@ pub(crate) mod tests {
                     let ((mut pace, mut fading), mut gain) = (paces(), 1.0);
                     while !over.load(Ordering::Relaxed) {
                         let mut decks = out.shared.decks.locked();
-                        let sound = (0..4_800).filter(|_| tick(&mut decks, false, &mut gain, 1.0, &mut pace, &mut fading).is_some_and(|(l, _)| l != 0.0)).count();
+                        let sound = (0..4_800).filter(|_| tick(&mut decks, false, &mut gain, glide(48_000.0), 1.0, &mut pace, &mut fading).is_some_and(|(l, _)| l != 0.0)).count();
                         drop(decks);
                         heard.fetch_add(sound as u64, Ordering::Relaxed);
                         std::thread::sleep(Duration::from_millis(5));
@@ -3139,17 +3268,17 @@ pub(crate) mod tests {
         let mut decks = out.shared.decks.locked();
         let mut gain = 1.0;
         for _ in 0..100 {
-            assert!(tick(&mut decks, false, &mut gain, 1.0, &mut pa, &mut pb).is_some());
+            assert!(tick(&mut decks, false, &mut gain, glide(48_000.0), 1.0, &mut pa, &mut pb).is_some());
         }
         // Paused: the gain glides down, then nothing moves.
-        while tick(&mut decks, true, &mut gain, 0.0, &mut pa, &mut pb).is_some() {}
+        while tick(&mut decks, true, &mut gain, glide(48_000.0), 0.0, &mut pa, &mut pb).is_some() {}
         let held = (decks.primary.len(), decks.fading.as_ref().map(|f| (f.queue.len(), f.fade_pos)), decks.primary_fade);
         for _ in 0..10_000 {
-            assert!(tick(&mut decks, true, &mut gain, 0.0, &mut pa, &mut pb).is_none());
+            assert!(tick(&mut decks, true, &mut gain, glide(48_000.0), 0.0, &mut pa, &mut pb).is_none());
         }
         assert_eq!((decks.primary.len(), decks.fading.as_ref().map(|f| (f.queue.len(), f.fade_pos)), decks.primary_fade), held, "a deck moved while paused");
         // Played on: both move again, in step.
-        assert!(tick(&mut decks, false, &mut gain, 1.0, &mut pa, &mut pb).is_some());
+        assert!(tick(&mut decks, false, &mut gain, glide(48_000.0), 1.0, &mut pa, &mut pb).is_some());
         assert_eq!(decks.primary.len(), held.0 - 2);
         assert_eq!(decks.fading.as_ref().map(|f| f.fade_pos), held.1.map(|(_, at)| at + 1));
         drop(decks);
@@ -3515,5 +3644,185 @@ pub(crate) mod tests {
         assert!(decks.fading.is_none() && decks.shaper.is_none() && decks.tail.len() <= RAMP * 2);
         drop(decks);
         drop((a, b));
+    }
+
+    // ---- The way to the phone (see `companion_audio`).
+
+    /// A song's place in speakers that are a clock (see `Output::clock`), for the tests
+    /// of what the phone hears.
+    pub(crate) fn clocked(link: &Arc<Link>, volume: f32) -> Deck {
+        let out = Output::clock(Arc::new(AtomicU32::new(volume.to_bits())), link.clone()).unwrap();
+        Deck::take(Arc::new(out), DECKS.fetch_add(1, Ordering::Relaxed) + 1, None)
+    }
+
+    /// The speakers' callback, called by the test, with a steady tone queued.
+    fn played_to(link: &Arc<Link>) -> (Player, Arc<Output>, Deck) {
+        played_at(link, 48_000)
+    }
+
+    fn played_at(link: &Arc<Link>, rate: u32) -> (Player, Arc<Output>, Deck) {
+        let out = speakers();
+        let deck = deck(&out, 1, None);
+        (Player::new(out.shared.clone(), rate, paces(), Some(link.tap(rate))), out, deck)
+    }
+
+    fn tone(from: usize, frames: usize) -> Vec<f32> {
+        (from..from + frames).flat_map(|n| [(std::f32::consts::TAU * 440.0 * n as f32 / 48_000.0).sin() * 0.5; 2]).collect()
+    }
+
+    /// Switched to the phone in the middle of a song, the speakers go silent without a
+    /// click (no step larger than the music's own), to nothing at all; the phone has
+    /// every frame from there on at full scale, whatever the volume here. Switched back,
+    /// they come in the same way.
+    #[test]
+    fn the_speakers_fall_silent_without_a_click_as_the_phone_takes_over() {
+        let link = Arc::new(Link::new());
+        let (mut player, _out, deck) = played_to(&link);
+        let mut heard = Vec::new();
+        let mut at = 0;
+        let mut run = |player: &mut Player, blocks: usize| {
+            let from = heard.len();
+            for _ in 0..blocks {
+                assert!(deck.write(&tone(at, 480), || true));
+                at += 480;
+                let mut out = [0f32; 960];
+                player.play(&mut out, 2);
+                heard.extend(out.chunks(2).map(|f| f[0]));
+            }
+            heard[from..].to_vec()
+        };
+        let before = run(&mut player, 100);
+        let peak = |x: &[f32]| x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak(&before[24_000..]) > 0.49, "the speakers play");
+        let mut taker = link.take().unwrap();
+        let mut got = vec![0f32; 48_000];
+        link.set_target(OutputTarget::CompanionOnly);
+        let falling = run(&mut player, 20);
+        let n = taker.pull_all(&mut got);
+        let phone = got[..n].to_vec();
+        run(&mut player, 100);
+        let silent = run(&mut player, 10);
+        assert!(silent.iter().all(|&v| v == 0.0), "nothing at all, not next to nothing");
+        // (60 dB down within 80 ms.)
+        assert!(peak(&falling[480 * 8..]) < 0.0005, "{}", peak(&falling[480 * 8..]));
+        assert_eq!(phone.len(), 480 * 20 * 2);
+        assert!((peak(&phone) - 0.5).abs() < 0.001, "full scale: {}", peak(&phone));
+        assert_eq!(phone[..960], tone(100 * 480, 480)[..], "from the very frame, as it is");
+        link.set_target(OutputTarget::Speakers);
+        let rising = run(&mut player, 50);
+        assert!(peak(&rising[12_000..]) > 0.49);
+        // (The tone's own largest step, and a little for the glide's.)
+        let own = std::f32::consts::TAU * 440.0 / 48_000.0 * 0.5;
+        let step = heard.windows(2).skip(4_800).fold(0f32, |m, w| m.max((w[1] - w[0]).abs()));
+        assert!(step < own * 1.05, "a step of {step}, the music's own are {own}");
+    }
+
+    /// It takes as long on every device, a headset's 16 kHz too: all but silent (60 dB
+    /// down) within a tenth of a second, and at nothing at all within a fifth.
+    #[test]
+    fn the_speakers_fall_silent_as_soon_at_every_rate() {
+        for rate in [8_000u32, 16_000, 44_100, 48_000, 96_000, 192_000] {
+            let link = Arc::new(Link::new());
+            let (mut player, _out, deck) = played_at(&link, rate);
+            let tenth = rate as usize / 10;
+            let mut run = || {
+                assert!(deck.write(&vec![0.5f32; tenth * 2], || true));
+                let mut out = vec![0f32; tenth * 2];
+                player.play(&mut out, 2);
+                out
+            };
+            let on = (0..5).map(|_| run()).last().unwrap();
+            assert!(on.iter().all(|&v| v > 0.499), "{rate}: the speakers play");
+            link.set_target(OutputTarget::CompanionOnly);
+            let first = run();
+            assert!(first[0] > 0.45 && first.windows(4).all(|w| w[2] <= w[0]), "{rate}: a glide, not a click");
+            assert!(first[tenth * 2 - 1] < 0.0005, "{rate}: {} after a tenth", first[tenth * 2 - 1]);
+            assert_eq!(run()[tenth * 2 - 1], 0.0, "{rate}: after a fifth");
+        }
+    }
+
+    /// The callback asks nothing of the heap, over 10,000 frames and more, with the phone
+    /// taking the sound, with nobody taking it (the ring full), paused, sought and
+    /// switched back and forth.
+    #[test]
+    fn the_callback_allocates_nothing_on_the_way_to_the_phone() {
+        use crate::bundle::fuzz::heap;
+        if cfg!(not(feature = "memprobe")) {
+            assert_eq!(heap::asked(|| drop(std::hint::black_box(vec![1u8; 10]))).1, 2, "the heap is counted");
+        }
+        let link = Arc::new(Link::new());
+        let (mut player, out, deck) = played_to(&link);
+        link.set_target(OutputTarget::CompanionOnly);
+        let mut block = [0f32; 960];
+        // (The visualiser's own buffer grows once, at the start.)
+        for _ in 0..40 {
+            deck.write(&tone(0, 480), || true);
+            player.play(&mut block, 2);
+        }
+        let mut asked = 0;
+        let mut frames = 0;
+        let mut taker = None;
+        let mut got = vec![0f32; 48_000];
+        for i in 0..100 {
+            deck.write(&tone(0, 480), || true);
+            match i {
+                30 => taker = link.take(),
+                50 => deck.clear(),
+                55 => out.shared.paused.store(true, Ordering::Relaxed),
+                60 => out.shared.paused.store(false, Ordering::Relaxed),
+                70 => link.set_target(OutputTarget::Speakers),
+                75 => link.set_target(OutputTarget::CompanionOnly),
+                _ => {}
+            }
+            asked += heap::asked(|| player.play(&mut block, 2)).1;
+            frames += 480;
+            if let Some(t) = taker.as_mut() {
+                t.pull_all(&mut got);
+            }
+        }
+        assert!(frames >= 10_000);
+        assert_eq!(asked, 0, "asked of the heap in {frames} frames");
+    }
+
+    /// A seek, a skip and a pause each begin an epoch with the callback's next block; a
+    /// song that hands over at its end doesn't.
+    #[test]
+    fn a_cut_begins_an_epoch_and_a_hand_over_does_not() {
+        let link = Arc::new(Link::new());
+        let (mut player, out, first) = played_to(&link);
+        link.set_target(OutputTarget::CompanionOnly);
+        let mut block = [0f32; 960];
+        let mut play = |deck: &Deck| {
+            deck.write(&tone(0, 480), || true);
+            player.play(&mut block, 2);
+            link.epoch()
+        };
+        let mut was = play(&first);
+        let mut then = |now: u32, by: u32, what: &str| {
+            assert_eq!(now.wrapping_sub(was), by, "{what}");
+            was = now;
+        };
+        then(play(&first), 0, "playing on");
+        first.write(&tone(0, 480), || true);
+        first.clear();
+        then(play(&first), 1, "a seek");
+        first.pause(true);
+        then(play(&first), 1, "a pause");
+        then(play(&first), 0, "still paused");
+        first.pause(false);
+        then(play(&first), 0, "played on: the pause's own");
+        // (Skipped, with sound still queued.)
+        first.write(&tone(0, 960), || true);
+        let second = deck(&out, 2, None);
+        then(play(&second), 1, "a skip");
+        // (Its last sound played: the next takes over with nothing cut.)
+        then(play(&second), 0, "to its end");
+        while !out.shared.decks.locked().primary.is_empty() {
+            play(&second);
+            out.shared.decks.locked().primary.clear();
+        }
+        drop(second);
+        let third = deck(&out, 3, None);
+        then(play(&third), 0, "a hand-over");
     }
 }

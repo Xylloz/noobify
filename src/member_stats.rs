@@ -928,7 +928,18 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<Did> {
                     View::Card(card) => taste_with(&m.id, card),
                     _ => None,
                 };
-                shadowed(ui, |ui| crate::stats_card::show_matched(ui, &who, &body, taste.as_ref()))
+                let did = shadowed(ui, |ui| crate::stats_card::show_matched(ui, &who, &body, taste.as_ref()));
+                // (For the party's host, at the end of its heading: muting them in the chat.)
+                if party.me == party.host.id && crate::party_chat::on() {
+                    let is = crate::party_chat::rules().mutes.contains(&m.id);
+                    let at = egui::Rect::from_center_size(pos2(ui.min_rect().right() - 26.0, ui.min_rect().top() + 33.0), egui::vec2(28.0, 28.0));
+                    let p = crate::theme::pal();
+                    ui.painter().rect_filled(at, 8.0, p.bg.to_opaque());
+                    if crate::views::party::plate(ui, at, "card-mute", "\u{f086}", 13.0, if is { p.accent } else { p.dim }, if is { "Unmute in chat" } else { "Mute in chat" }).clicked() {
+                        crate::party_chat::mute(&m.id, &m.who, !is);
+                    }
+                }
+                did
             }
         }
     });

@@ -165,6 +165,15 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/rele
   const github = [...home.matchAll(/href="(https:\/\/github\.com\/Xylloz\/noobify-releases[^"]*)"/g)].map((m) => m[1]);
   check(!privacy.includes("noobify-releases/releases") && github.length > 0 && github.every((u) => u === "https://github.com/Xylloz/noobify-releases/releases/latest"), "none of them to GitHub's list; GitHub's newest release only for the macOS and Linux files");
   check(to(home, "Ask on GitHub").join() === "https://github.com/Xylloz/noobify/issues" && to(home, "Report a problem").join() === to(home, "Ask on GitHub").join() && to(privacy, "Report a problem").join() === to(home, "Ask on GitHub").join(), "questions and problems still go to GitHub's issues");
+  // Primary Windows .exe installer CTA + smaller portable .zip (/releases) + Chrome .crdownload hint.
+  const heroSec = (/<section class="hero"[\s\S]*?<\/section>/.exec(home) || [""])[0];
+  const getSec = (/<section class="get" id="download"[\s\S]*?<\/section>/.exec(home) || [""])[0];
+  const exeCta = /<a class="btn btn-lg dl" href="\/download">(?:(?!<\/a>)[\s\S])*?\.exe(?:(?!<\/a>)[\s\S])*?<\/a>/i;
+  const zipAlt = /<p class="dl-alt">(?:(?!<\/p>)[\s\S])*?href="\/releases"(?:(?!<\/p>)[\s\S])*?Portable(?:(?!<\/p>)[\s\S])*?\.zip(?:(?!<\/p>)[\s\S])*?<\/p>/i;
+  const crHint = /<p class="dl-hint">(?:(?!<\/p>)[\s\S])*?\.crdownload(?:(?!<\/p>)[\s\S])*?Ctrl\+J(?:(?!<\/p>)[\s\S])*?Keep(?:(?!<\/p>)[\s\S])*?<\/p>/i;
+  check(exeCta.test(heroSec) && exeCta.test(getSec), "hero and #download primary /download CTAs name the Windows .exe installer");
+  check(zipAlt.test(heroSec) && zipAlt.test(getSec), "hero and #download offer the portable .zip option on /releases underneath the primary CTA");
+  check(crHint.test(heroSec) && crHint.test(getSec), "hero and #download show the Chrome .crdownload (Ctrl+J -> Keep) helper hint");
 }
 
 // And the site's own don't.

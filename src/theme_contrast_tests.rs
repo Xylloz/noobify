@@ -7,7 +7,7 @@ use super::*;
 /// One theme as it can be on screen: its name, its colours, and what its tiles lie
 /// over: first what stands for it all (the background, or the average of its
 /// picture: `behind_tiles`), then the darkest and brightest parts of it.
-pub(super) struct Shown {
+pub(crate) struct Shown {
     pub name: String,
     pub p: Palette,
     pub grounds: Vec<Color32>,
@@ -26,7 +26,7 @@ impl Shown {
     }
 }
 
-/// A picture's backdrop as `backdrop_of` dims it, for one flat colour of picture.
+/// A picture as Desktop's own tint dims it, for one flat colour of picture.
 fn dimmed(c: Color32, p: &Palette) -> Color32 {
     let f = |c: u8, base: u8| (c as f32 * 0.74 + base as f32 * 0.26) as u8;
     Color32::from_rgb(f(c.r(), p.bg.r()), f(c.g(), p.bg.g()), f(c.b(), p.bg.b()))
@@ -36,7 +36,7 @@ fn dimmed(c: Color32, p: &Palette) -> Color32 {
 /// Clear over its stand-in and a black and a white window,
 /// and Desktop as a spread of wallpapers picks its colours, each over a black, a mid
 /// and a white wallpaper.
-pub(super) fn shown() -> Vec<Shown> {
+pub(crate) fn shown() -> Vec<Shown> {
     let mut out = Vec::new();
     for t in &THEMES {
         match t.ground {
@@ -44,13 +44,14 @@ pub(super) fn shown() -> Vec<Shown> {
             Ground::Gradient => {
                 let p = t.palette.unwrap();
                 let glow = glow(p);
-                let (dark, bright) = extremes(&glow).unwrap();
-                out.push(Shown { name: t.name.into(), p, grounds: vec![average(&glow).unwrap(), dark, bright] });
+                let (dark, bright) = extremes(&glow.img).unwrap();
+                out.push(Shown { name: t.name.into(), p, grounds: vec![average(&glow.img).unwrap(), dark, bright] });
             }
             Ground::Glass => {
                 let p = t.palette.unwrap();
                 out.push(Shown { name: t.name.into(), p, grounds: vec![p.bg, over(p.base, Color32::BLACK), over(p.base, Color32::WHITE)] });
             }
+            Ground::Media => unreachable!("no theme is over the listener's own picture by itself"),
             Ground::Wallpaper => {
                 let mut palettes = vec![("neutral".to_string(), Palette::neutral())];
                 for h in (0..360).step_by(30) {
@@ -66,6 +67,16 @@ pub(super) fn shown() -> Vec<Shown> {
                 }
             }
         }
+    }
+    // Every theme the pickers list over a picture too, and over the glass.
+    // (A picture of the listener's own is dimmed as the desktop's is.)
+    for t in LISTED.map(theme) {
+        let p = t.palette.unwrap().over_ground(Ground::Media);
+        for (paper, c) in [("black", Color32::BLACK), ("mid", Color32::from_gray(128)), ("white", Color32::WHITE)] {
+            out.push(Shown { name: format!("{} over a {paper} wallpaper", t.name), p, grounds: vec![dimmed(c, &p)] });
+        }
+        let p = t.palette.unwrap().over_ground(Ground::Glass);
+        out.push(Shown { name: format!("{} over the glass", t.name), p, grounds: vec![p.bg, over(p.base, Color32::BLACK), over(p.base, Color32::WHITE)] });
     }
     out
 }
@@ -263,7 +274,7 @@ fn the_accent_reads_as_words_on_a_pointed_at_row_in_every_theme() {
         for on in [tile, popup, popup_row] {
             assert!(contrast(p.accent, on) >= TEXT_CONTRAST - 0.01, "{}: the accent on {on:?} is {:.2}:1", s.name, contrast(p.accent, on));
         }
-        let bright = s.name.contains("mid wallpaper") || s.name.contains("white wallpaper");
+        let bright = over_a_bright_wallpaper(&s);
         let least = if bright { MARK_CONTRAST } else { TEXT_CONTRAST - 0.01 };
         assert!(contrast(p.accent, row) >= least, "{}: the accent on a pointed-at row is {:.2}:1", s.name, contrast(p.accent, row));
         // And what is drawn on a disc of it (the listener's initial) reads.
@@ -339,9 +350,9 @@ fn the_pages_draw_those_through_the_theme() {
     assert!(ink[..300].contains("p.on_accent()") && !ink[..300].contains("from_gray"));
 }
 
-/// The words a tile carries: its text, its quiet text and its accent.
-fn tile_inks(p: &Palette) -> [(&'static str, Color32); 3] {
-    [("text", p.text), ("dim", p.dim), ("accent", p.accent)]
+/// The words a tile carries: its text, its quiet text and its accents.
+fn tile_inks(p: &Palette) -> [(&'static str, Color32); 4] {
+    [("text", p.text), ("dim", p.dim), ("accent", p.accent), ("accent2", p.accent2)]
 }
 
 #[test]
@@ -373,8 +384,9 @@ fn see_through_tiles_are_as_solid_as_their_words_need_over_a_bright_ground() {
         assert!([r.abs_diff(tr), g.abs_diff(tg), b.abs_diff(tb)].iter().all(|d| *d <= 2), "{}: {tile:?}", s.name);
         assert!(tile.a() >= s.p.tile.a(), "{}", s.name);
         if tile.a() > s.p.tile.a() {
-            let less = over(Color32::from_rgba_unmultiplied(r, g, b, tile.a() - 1), *s.grounds.last().unwrap());
-            assert!(tile_inks(&s.p).iter().any(|(_, c)| contrast(*c, less) < TEXT_CONTRAST), "{}: {} would do", s.name, tile.a() - 1);
+            // (Over one of its grounds: a dark theme's brightest, a light one's darkest.)
+            let less = s.grounds.iter().map(|under| over(Color32::from_rgba_unmultiplied(r, g, b, tile.a() - 1), *under));
+            assert!(less.into_iter().any(|less| tile_inks(&s.p).iter().any(|(_, c)| contrast(*c, less) < TEXT_CONTRAST)), "{}: {} would do", s.name, tile.a() - 1);
         }
     }
 }
@@ -385,7 +397,10 @@ fn over_a_dark_ground_every_tile_is_as_it_was() {
         // The written-out themes over their own grounds; a wallpaper's over a dark
         // wallpaper; Clear over a dark window.
         let dark: Vec<Color32> = match s.name.split(' ').next().unwrap() {
-            "Desktop" => vec![dimmed(Color32::BLACK, &s.p), dimmed(Color32::from_gray(48), &s.p), dimmed(Color32::from_rgb(16, 32, 72), &s.p)],
+            _ if s.name.ends_with("over the glass") => continue,
+            // (Pale tiles are the other way round: a bright picture asks nothing of them.)
+            _ if s.name.contains("wallpaper") && s.p.light() => vec![dimmed(Color32::WHITE, &s.p), dimmed(Color32::from_gray(230), &s.p)],
+            _ if s.name.contains("wallpaper") => vec![dimmed(Color32::BLACK, &s.p), dimmed(Color32::from_gray(48), &s.p), dimmed(Color32::from_rgb(16, 32, 72), &s.p)],
             "Clear" => continue,
             _ => s.grounds.clone(),
         };
@@ -500,7 +515,7 @@ fn a_cards_round_play_button_has_its_triangle_in_the_themes_ink() {
 // break it. Words 4.5:1, what is clicked and its marks 3:1.
 
 /// The ten themes by name: the six bases, Ember and the four moods.
-const PRESETS: [&str; 10] = ["Desktop", "Dark", "Midnight", "Light", "Ember", "Clear", "Dusk", "Sakura", "Moss", "Nord"];
+const PRESETS: [&str; 11] = ["Desktop", "Dark", "Midnight", "Light", "Ember", "Clear", "Dusk", "Sakura", "Moss", "Nord", "Abyss"];
 
 /// Accents picked to be unreadable somewhere: white, black, and the two colours
 /// brightest and most garish.
@@ -509,8 +524,9 @@ const ADVERSARIAL: [Rgb; 4] = [[255, 255, 255], [0, 0, 0], [255, 255, 0], [255, 
 /// Whether a theme shown is over a wallpaper bright enough that a pointed-at row
 /// on it is lighter than the tile under it: there the accent on a row is kept a
 /// mark that stands out (see `the_accent_reads_as_words_on_a_pointed_at_row_in_every_theme`).
-fn over_a_bright_wallpaper(name: &str) -> bool {
-    name.contains("mid wallpaper") || name.contains("white wallpaper")
+/// Light's tiles are the other way round: its row is the darker one, over a dark one.
+fn over_a_bright_wallpaper(s: &Shown) -> bool {
+    s.name.contains("mid wallpaper") || s.name.contains(if s.p.light() { "black wallpaper" } else { "white wallpaper" })
 }
 
 /// The matrix for one theme as shown: its words, and what is clicked in it.
@@ -518,7 +534,7 @@ fn holds_the_matrix(s: &Shown, what: &str) {
     let (p, plain) = s.now();
     let name = format!("{} {what}", s.name);
     let [tile, row, popup, popup_row] = p.surfaces(plain[0]);
-    let bright = over_a_bright_wallpaper(&s.name);
+    let bright = over_a_bright_wallpaper(s);
     // Body text: the words and the quiet words, on a tile and in a popup, and on a
     // pointed-at row of each.
     for (ink_name, ink) in [("text", p.text), ("dim", p.dim)] {
@@ -587,7 +603,7 @@ fn holds_the_matrix(s: &Shown, what: &str) {
 }
 
 #[test]
-fn the_wcag_matrix_holds_in_all_ten_themes() {
+fn the_wcag_matrix_holds_in_every_theme() {
     let all = shown();
     for preset in PRESETS {
         assert!(all.iter().any(|s| s.name == preset || s.name.starts_with(&format!("{preset} "))), "{preset} is not shown");
@@ -614,8 +630,8 @@ fn dressed(colors: &ThemeOverrides) -> Vec<Shown> {
     as_they_come()
         .iter()
         .map(|(name, _, rice, ground)| {
-            let rice = colors.dressed(Rice { palette: rice.palette, backdrop: rice.backdrop.clone() }, *ground);
-            Shown { name: name.clone(), grounds: grounds_under(&rice.palette, rice.backdrop.as_ref()), p: rice.palette }
+            let rice = colors.dressed(super::colors_tests::rice(rice.palette, rice.backdrop.clone()), *ground);
+            Shown { name: name.clone(), grounds: grounds_under(&rice.palette, rice.backdrop.as_ref(), &rice.glass), p: rice.palette }
         })
         .collect()
 }
@@ -630,9 +646,9 @@ fn the_wcag_matrix_holds_with_any_accent_picked_on_any_theme() {
     picks.push(("black and white".into(), [0, 0, 0], [255, 255, 255]));
     picks.extend(ACCENTS.iter().map(|a| (a.0.to_owned(), a.1, a.2)));
     for (pick, accent, second) in picks {
-        // (Custom lays an accent on as Accent does: the ten by name are tried in one.)
-        let named = ACCENTS.iter().any(|a| a.0 == pick);
-        for mode in [ColorMode::Accent, ColorMode::Custom].into_iter().take(if named { 1 } else { 2 }) {
+        // (In Custom it is drawn as picked, whatever it reads like: see the end.)
+        {
+            let mode = ColorMode::Accent;
             let mut colors = ThemeOverrides::none(mode);
             colors.set(Slot::Accent, Some(accent));
             colors.set(Slot::Secondary, Some(second));
@@ -640,15 +656,21 @@ fn the_wcag_matrix_holds_with_any_accent_picked_on_any_theme() {
             for preset in PRESETS {
                 assert!(all.iter().any(|s| s.name == preset || s.name.starts_with(&format!("{preset} "))), "{preset} is not shown");
             }
+            let mut picked = colors;
+            picked.mode = ColorMode::Custom;
+            for s in dressed(&picked) {
+                assert_eq!((Slot::Accent.of(&s.p), Slot::Secondary.of(&s.p)), (accent, second), "{} with {pick} in Custom", s.name);
+                assert!(contrast(s.p.on_accent(), s.p.accent) >= TEXT_CONTRAST, "{} with {pick} in Custom: words on it", s.name);
+            }
             for s in &all {
-                holds_the_matrix(s, &format!("with {pick} picked ({mode:?})"));
+                holds_the_matrix(s, &format!("with {pick} picked"));
                 // Still the colour picked: its hue kept (where it has one), and where
                 // it read already, itself.
                 let own = Color32::from_rgb(accent[0], accent[1], accent[2]);
                 if to_hsl(own).1 > 0.2 && to_hsl(s.p.accent).1 > 0.2 {
                     assert!(hue_apart(s.p.accent, own) < 8.0, "{} with {pick}: became {:?}", s.name, s.p.accent);
                 }
-                if s.told() && mode == ColorMode::Accent && ADVERSARIAL.contains(&accent) {
+                if s.told() && ADVERSARIAL.contains(&accent) {
                     eprintln!("{} with {pick}: accent {:?} {:.2}:1 at worst, on it {:?} {:.2}:1", s.name, s.p.accent, least_on(&s.now().0, s.p.accent, &s.now().1), s.p.on_accent(), contrast(s.p.on_accent(), s.p.accent));
                 }
             }
@@ -758,7 +780,7 @@ fn custom_words_that_are_hard_to_read_are_said_and_left_as_picked() {
     // And Settings says it beside Custom's colours, as a pill, blocking nothing.
     let settings = include_str!("settings.rs");
     let tray = &settings[settings.find("fn custom_tray(").unwrap()..settings.find("fn visualizer_rows(").unwrap()];
-    assert!(tray.contains("if let Some((what, ratio)) = theme::faint_words()") && tray.contains("is hard to read here"));
+    assert!(tray.contains("faint_badge(ui, &theme::faint_custom(wide));") && settings.contains("Low contrast: {}"));
 }
 
 /// Every state of every control reads in every theme as it is on screen (the Desktop
@@ -772,7 +794,7 @@ fn custom_words_that_are_hard_to_read_are_said_and_left_as_picked() {
 /// same pointed at as not (1.000:1) and had no ring with the keys on it, and resting
 /// edges were 1.10 to 2.80:1.
 #[test]
-fn every_control_state_reads_in_all_ten_themes() {
+fn every_control_state_reads_in_every_theme() {
     use crate::ui_probe::{Probe, State, look, states};
     type Draw = fn(&mut egui::Ui) -> Vec<egui::Rect>;
     // (Name, how it is drawn, whether it is told apart by its edge, whether the keys
@@ -804,12 +826,7 @@ fn every_control_state_reads_in_all_ten_themes() {
         ("Settings chip, lit", |ui| vec![crate::views::control_chip(ui, "Normal", true).rect], false, true, true),
         ("segmented", |ui| vec![ui.scope(|ui| crate::settings::segmented(ui, &["Off", "Normal", "Loud"], 0)).response.rect], true, true, true),
         ("switch", |ui| vec![ui.scope(|ui| crate::settings::switch(ui, false)).response.rect], true, true, true),
-        ("theme grid", |ui| {
-            // (One to a row; the first of them, with the last one picked.)
-            ui.set_max_width(130.0);
-            let grid = ui.scope(|ui| crate::settings::theme_grid(ui, LISTED.len() - 1, |_| String::new())).response.rect;
-            vec![grid.with_max_y(grid.top() + crate::views::CONTROL_HEIGHT)]
-        }, true, true, true),
+        ("theme list", |ui| vec![crate::settings::studio_rows::theme_button(ui, "Midnight", theme(2).swatch).rect], true, true, true),
         ("combo box", |ui| {
             let mut at = 0usize;
             vec![egui::ComboBox::from_id_salt("probe combo").selected_text("Speakers").show_ui(ui, |ui| ui.selectable_value(&mut at, 1, "Headphones")).response.rect]

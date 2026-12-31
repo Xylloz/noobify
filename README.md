@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.8.1-606ef5" alt="Version 0.5.8.1"></a>
+  <a href="https://noobify.xyz/releases"><img src="https://img.shields.io/badge/version-v0.5.9-606ef5" alt="Version 0.5.9"></a>
   <a href="https://noobify.xyz/download"><img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 and 11"></a>
   <a href="https://github.com/Xylloz/noobify-releases/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20preview-555" alt="macOS on Apple Silicon, preview"></a>
   <a href="https://github.com/Xylloz/noobify-releases/releases/latest"><img src="https://img.shields.io/badge/Linux-x86__64-555" alt="Linux x86_64"></a>
@@ -202,10 +202,11 @@ in the app or on the website: nothing reports what you play. See
   a friend's card shows your taste match and blends a queue of both.
 - Paste any Spotify, YouTube or SoundCloud playlist link to open it.
 - Chapters for long mixes, and downloads as MP3 or WAV.
-- **10 themes & Theme colors**: Desktop (follows your wallpaper, including Wallpaper Engine
-  and video wallpapers), Dark, Midnight, Light, Ember, Clear (Windows 11), Dusk,
-  Sakura, Moss and Nord — plus a Theme colors customizer with contrast checks and shareable
-  codes, and built-in visualisers.
+- **7 themes, any backdrop**: Clear, Midnight, Dark, Light, Sakura, Ember and Abyss, each over
+  its own background, your desktop (Wallpaper Engine and video wallpapers too), Windows'
+  frosted glass, or your own picture, GIF or video. Colors and backdrops can move with the
+  music. Save a look as a theme of your own, or share it as one `.noobifytheme` file
+  or a picture for a chat.
 - Last.fm scrobbling, global hotkeys, media keys and system media controls (Windows SMTC,
   macOS Now Playing, Linux MPRIS).
 
@@ -298,11 +299,14 @@ git config core.hooksPath .githooks
 | `src/lyrics.rs`, `captions.rs` | Lyrics from LRCLIB, timed against YouTube captions |
 | `src/video.rs` | Music videos lined up with the record |
 | `src/viz.rs`, `scenes.rs`, `vibe.rs`, `theme.rs` | Visualisers, song colours, themes |
-| `src/wallpaper.rs` | Wallpaper Engine, and video wallpapers behind the Desktop theme |
+| `src/themes.rs`, `pack.rs` | Saved themes, and themes as one file or a picture |
+| `src/layers.rs`, `feel.rs`, `fonts.rs`, `theme_text.rs` | What you set over any theme: corners, spacing, borders and font, and all of it as text |
+| `src/hue.rs`, `react.rs` | Colours and backdrops that move with the music, Party Mode |
+| `src/own_wallpaper.rs`, `media.rs`, `wallpaper.rs` | Your own backdrop, what may be one, and the loops behind the window |
 | `src/discord.rs`, `along.rs`, `link.rs` | Discord status, listening along, `noobify://` links |
 | `src/panel.rs`, `keys.rs` | Windows' media panel, keyboard shortcuts |
 | `src/update.rs`, `news.rs` | Updates, and What's new |
-| `src/feedback.rs` | The in-app feedback form |
+| `src/feedback.rs`, `crash.rs` | The in-app feedback form, and crash reports sent only when asked to |
 | `src/stats.rs`, `lastfm.rs` | Listening stats, Last.fm |
 | `src/mem.rs`, `jobs.rs` | Memory tracking (`--trace`), background job scheduling |
 | `site/` | noobify.xyz: the website's pages, and the Worker that hands the relay its paths |
@@ -353,9 +357,14 @@ a salted hash stored only until the daily 9 AM Eastern rollover (when the hashes
 are deleted); no raw IPs, device IDs, or cross-day history are ever stored. Downloads from
 the website are counted as a number. A playlist, stats card or party recap you share is
 kept at an unlisted link only for the time you chose, and you can delete it early; a
-linked phone's library is kept only end-to-end encrypted. The in-app feedback form is opt-in: what you write is
-sent only when you click Send. [noobify.xyz/privacy](https://noobify.xyz/privacy) lists
-everything it talks to.
+linked phone's library is kept only end-to-end encrypted. A linked phone copies your own
+music files straight from your computer, over your home network or Tailscale and never
+through our relay ([its protocol](docs/lan-transfer-v1.md)), and can play and control what
+plays here the same way, encrypted ([how](docs/companion-stream-v1.md)); Settings turns
+that off. The in-app feedback form is opt-in: what you write is
+sent only when you click Send. So is a crash report: after a crash noobify shows you all of
+one, with names, paths, links, email addresses and anything quoted taken out, and sends it
+only if you say so. [noobify.xyz/privacy](https://noobify.xyz/privacy) lists everything it talks to.
 
 **Trademarks.** Noobify is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Spotify AB, Google LLC / YouTube, SoundCloud, Deezer, or Discord Inc.
 All trademarks belong to their respective owners.
@@ -364,7 +373,7 @@ All trademarks belong to their respective owners.
 
 [GNU General Public License, version 3](LICENSE) (GPL-3.0-only). Copyright © 2026 xylloz.
 noobify ships with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT), each
-under its own license. The listening party's reaction emoji (`assets/twemoji`) are from
+under its own license. The listening party's emoji (`assets/twemoji`) are from
 [Twemoji](https://github.com/jdecked/twemoji), © Twitter, Inc and other contributors,
 licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
@@ -373,6 +382,11 @@ Also by others, each under its own license:
 - The font built into noobify.exe, [JetBrainsMono Nerd Font](https://www.nerdfonts.com), is
   [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), © The JetBrains Mono Project
   Authors, under the [SIL Open Font License 1.1](assets/JetBrainsMono-OFL.txt).
+- Inter, Nunito, Outfit, Rubik and Sora, the other fonts it can be set in, are © their Project
+  Authors, under the [SIL Open Font License 1.1](assets/fonts/OFL.txt).
+- The sound sent to a linked phone is made by [unsafe-libopus](https://github.com/DCNick3/unsafe-libopus),
+  the Opus codec, © Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin and others, under the
+  [BSD 3-Clause License](assets/unsafe-libopus-BSD3.txt).
 - The Spotify session uses [librespot](https://github.com/librespot-org/librespot)
   (`librespot-core` and its sister crates, MIT) for the library, playlists, lyrics and
   sign-in; it plays no sound. `vendor/librespot-core` is a copy with one change, described in `vendor/librespot-core/NOOBIFY.md`.

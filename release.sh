@@ -251,6 +251,11 @@ else
     echo "release.sh: the manifests are not signed (no NOOBIFY_SIGNING_KEY_FILE): no copy of noobify would take them" >&2
 fi
 [ -z "$publish" ] || node scripts/sign-manifest.mjs verify "${manifests[@]}" >/dev/null
+# And with these in place, so is every other one served: the other channel's newest, and
+# each version there is to go back to.
+if [ -n "$publish" ] && [ -n "$r2" ]; then
+    node scripts/check-release-manifests.mjs --base "$base" dist/r2 || { echo "release.sh: nothing was uploaded (see scripts/check-release-manifests.mjs)" >&2; exit 1; }
+fi
 
 echo
 echo "noobify $version is built."

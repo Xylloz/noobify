@@ -204,10 +204,10 @@ impl PlaylistMix {
     }
 
     /// What it is, in a few words, as a shared list's page says it: "Mix · Bass Swap 6s",
-    /// "Mix · 3 custom seams", or both.
+    /// "Mix · 3 set by hand", or both.
     pub fn summary(&self) -> String {
         let seams = self.edges.len();
-        let seams = (seams > 0).then(|| format!("{seams} custom seam{}", if seams == 1 { "" } else { "s" }));
+        let seams = (seams > 0).then(|| format!("{seams} set by hand"));
         let way = self.default_mode.map(|m| match m {
             TransitionMode::HardCut | TransitionMode::Auto => m.name().to_owned(),
             _ => format!("{} {}s", m.name(), self.default_fade_secs.filter(|&s| s > 0).unwrap_or(DEFAULT_FADE_SECS).min(MAX_FADE_SECS)),
@@ -648,10 +648,10 @@ mod shared_tests {
         let mut m = PlaylistMix { enabled: true, default_mode: Some(TransitionMode::BassSwap), default_fade_secs: Some(6), ..Default::default() };
         assert_eq!(m.summary(), "Mix \u{b7} Bass Swap 6s");
         m.edges = vec![edge("a", "b", TransitionMode::Rise, 4); 3];
-        assert_eq!(m.summary(), "Mix \u{b7} Bass Swap 6s + 3 custom seams");
+        assert_eq!(m.summary(), "Mix \u{b7} Bass Swap 6s + 3 set by hand");
         m.default_mode = None;
         m.edges.truncate(1);
-        assert_eq!(m.summary(), "Mix \u{b7} 1 custom seam");
+        assert_eq!(m.summary(), "Mix \u{b7} 1 set by hand");
     }
 
     /// Mixes in the shape the first version with them wrote (0.5.4-beta.1; 0.5.0,

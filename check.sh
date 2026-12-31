@@ -69,6 +69,8 @@ else
   gate unix-tools bash scripts/test-unix-tools.sh
   # What signs the update manifests, and that src/update.rs checks what it signs.
   gate signing node scripts/test-sign-manifest.mjs
+  # What stops a release while any manifest served is unsigned.
+  gate served node scripts/test-check-release-manifests.mjs
   if [ -d relay ]; then
     # What noobify.xyz hands to the relay (a shared playlist's paths among them).
     gate routes node site/test-routes.mjs

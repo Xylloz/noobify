@@ -1,0 +1,829 @@
+{
+ "resolved": {
+  "endpoint": {
+   "browseEndpoint": {
+    "browseId": "UCdemoLowTideTapes000001",
+    "params": "EgC4AQCSAwDyBgQKAjIA"
+   }
+  }
+ },
+ "videos": {
+  "contents": {
+   "twoColumnBrowseResultsRenderer": {
+    "tabs": [
+     {
+      "tabRenderer": {
+       "title": "Home"
+      }
+     },
+     {
+      "tabRenderer": {
+       "title": "Videos",
+       "selected": true,
+       "content": {
+        "richGridRenderer": {
+         "contents": [
+          {
+           "richItemRenderer": {
+            "content": {
+             "lockupViewModel": {
+              "contentImage": {
+               "thumbnailViewModel": {
+                "image": {
+                 "sources": [
+                  {
+                   "url": "https://i.ytimg.com/vi/tapesVid001/hqdefault.jpg",
+                   "width": 336,
+                   "height": 188
+                  }
+                 ]
+                },
+                "overlays": [
+                 {
+                  "thumbnailBottomOverlayViewModel": {
+                   "badges": [
+                    {
+                     "thumbnailBadgeViewModel": {
+                      "text": "4:32"
+                     }
+                    }
+                   ]
+                  }
+                 }
+                ]
+               }
+              },
+              "metadata": {
+               "lockupMetadataViewModel": {
+                "title": {
+                 "content": "Harbour Diary"
+                },
+                "metadata": {
+                 "contentMetadataViewModel": {
+                  "metadataRows": [
+                   {
+                    "metadataParts": [
+                     {
+                      "text": {
+                       "content": "1 month ago"
+                      }
+                     }
+                    ]
+                   },
+                   {
+                    "badges": [
+                     {
+                      "badgeViewModel": {
+                       "badgeText": "Members only",
+                       "iconName": "SPONSORSHIP_STAR"
+                      }
+                     }
+                    ]
+                   }
+                  ],
+                  "delimiter": " • "
+                 }
+                }
+               }
+              },
+              "contentId": "tapesVid001",
+              "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+             }
+            }
+           }
+          },
+          {
+           "richItemRenderer": {
+            "content": {
+             "lockupViewModel": {
+              "contentImage": {
+               "thumbnailViewModel": {
+                "image": {
+                 "sources": [
+                  {
+                   "url": "https://i.ytimg.com/vi/tapesVid002/hqdefault.jpg",
+                   "width": 336,
+                   "height": 188
+                  }
+                 ]
+                },
+                "overlays": [
+                 {
+                  "thumbnailBottomOverlayViewModel": {
+                   "badges": [
+                    {
+                     "thumbnailBadgeViewModel": {
+                      "text": "9:15"
+                     }
+                    }
+                   ]
+                  }
+                 }
+                ]
+               }
+              },
+              "metadata": {
+               "lockupMetadataViewModel": {
+                "title": {
+                 "content": "Night Drive (Official Video)"
+                },
+                "metadata": {
+                 "contentMetadataViewModel": {
+                  "metadataRows": [
+                   {
+                    "metadataParts": [
+                     {
+                      "text": {
+                       "content": "96K views"
+                      }
+                     },
+                     {
+                      "text": {
+                       "content": "1 month ago"
+                      }
+                     }
+                    ]
+                   }
+                  ],
+                  "delimiter": " • "
+                 }
+                }
+               }
+              },
+              "contentId": "tapesVid002",
+              "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+             }
+            }
+           }
+          },
+          {
+           "richItemRenderer": {
+            "content": {
+             "lockupViewModel": {
+              "contentImage": {
+               "thumbnailViewModel": {
+                "image": {
+                 "sources": [
+                  {
+                   "url": "https://i.ytimg.com/vi/tapesVid003/hqdefault.jpg",
+                   "width": 336,
+                   "height": 188
+                  }
+                 ]
+                },
+                "overlays": [
+                 {
+                  "thumbnailBottomOverlayViewModel": {
+                   "badges": [
+                    {
+                     "thumbnailBadgeViewModel": {
+                      "text": "3:41"
+                     }
+                    }
+                   ]
+                  }
+                 }
+                ]
+               }
+              },
+              "metadata": {
+               "lockupMetadataViewModel": {
+                "title": {
+                 "content": "Low Tide #ambient"
+                },
+                "metadata": {
+                 "contentMetadataViewModel": {
+                  "metadataRows": [
+                   {
+                    "metadataParts": [
+                     {
+                      "text": {
+                       "content": "175K views"
+                      }
+                     },
+                     {
+                      "text": {
+                       "content": "3 months ago"
+                      }
+                     }
+                    ]
+                   }
+                  ],
+                  "delimiter": " • "
+                 }
+                }
+               }
+              },
+              "contentId": "tapesVid003",
+              "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+             }
+            }
+           }
+          },
+          {
+           "richItemRenderer": {
+            "content": {
+             "lockupViewModel": {
+              "contentImage": {
+               "thumbnailViewModel": {
+                "image": {
+                 "sources": [
+                  {
+                   "url": "https://i.ytimg.com/vi/tapesVid004/hqdefault.jpg",
+                   "width": 336,
+                   "height": 188
+                  }
+                 ]
+                },
+                "overlays": [
+                 {
+                  "thumbnailBottomOverlayViewModel": {
+                   "badges": [
+                    {
+                     "thumbnailBadgeViewModel": {
+                      "text": "LIVE"
+                     }
+                    }
+                   ]
+                  }
+                 }
+                ]
+               }
+              },
+              "metadata": {
+               "lockupMetadataViewModel": {
+                "title": {
+                 "content": "Live from the pier"
+                },
+                "metadata": {
+                 "contentMetadataViewModel": {
+                  "metadataRows": [
+                   {
+                    "metadataParts": [
+                     {
+                      "text": {
+                       "content": "1.2K watching"
+                      }
+                     }
+                    ]
+                   }
+                  ],
+                  "delimiter": " • "
+                 }
+                }
+               }
+              },
+              "contentId": "tapesVid004",
+              "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+             }
+            }
+           }
+          },
+          {
+           "continuationItemRenderer": {
+            "continuationEndpoint": {
+             "continuationCommand": {
+              "token": "demo-more-uploads",
+              "request": "CONTINUATION_REQUEST_TYPE_BROWSE"
+             }
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     }
+    ]
+   }
+  },
+  "header": {
+   "pageHeaderRenderer": {
+    "pageTitle": "Low Tide Tapes",
+    "content": {
+     "pageHeaderViewModel": {
+      "metadata": {
+       "contentMetadataViewModel": {
+        "metadataRows": [
+         {
+          "metadataParts": [
+           {
+            "text": {
+             "content": "@LowTideTapes"
+            }
+           }
+          ]
+         },
+         {
+          "metadataParts": [
+           {
+            "text": {
+             "content": "762K subscribers"
+            }
+           },
+           {
+            "text": {
+             "content": "1K videos"
+            }
+           }
+          ]
+         }
+        ]
+       }
+      },
+      "banner": {
+       "imageBannerViewModel": {
+        "image": {
+         "sources": [
+          {
+           "url": "https://yt3.googleusercontent.com/banner=w1060",
+           "width": 1060,
+           "height": 175
+          },
+          {
+           "url": "https://yt3.googleusercontent.com/banner=w1138",
+           "width": 1138,
+           "height": 188
+          },
+          {
+           "url": "https://yt3.googleusercontent.com/banner=w1707",
+           "width": 1707,
+           "height": 283
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "metadata": {
+   "channelMetadataRenderer": {
+    "title": "Low Tide Tapes",
+    "externalId": "UCdemoLowTideTapes000001",
+    "avatar": {
+     "thumbnails": [
+      {
+       "url": "https://yt3.googleusercontent.com/face=s900",
+       "width": 900,
+       "height": 900
+      }
+     ]
+    }
+   }
+  }
+ },
+ "gone": {
+  "alerts": [
+   {
+    "alertRenderer": {
+     "type": "ERROR",
+     "text": {
+      "simpleText": "This channel does not exist."
+     }
+    }
+   }
+  ]
+ },
+ "list": {
+  "contents": {
+   "twoColumnBrowseResultsRenderer": {
+    "tabs": [
+     {
+      "tabRenderer": {
+       "selected": true,
+       "content": {
+        "sectionListRenderer": {
+         "contents": [
+          {
+           "itemSectionRenderer": {
+            "contents": [
+             {
+              "lockupViewModel": {
+               "contentImage": {
+                "thumbnailViewModel": {
+                 "image": {
+                  "sources": [
+                   {
+                    "url": "https://i.ytimg.com/vi/listVideo01/hqdefault.jpg",
+                    "width": 336,
+                    "height": 188
+                   }
+                  ]
+                 },
+                 "overlays": [
+                  {
+                   "thumbnailBottomOverlayViewModel": {
+                    "badges": [
+                     {
+                      "thumbnailBadgeViewModel": {
+                       "text": "3:55"
+                      }
+                     }
+                    ]
+                   }
+                  }
+                 ]
+                }
+               },
+               "metadata": {
+                "lockupMetadataViewModel": {
+                 "title": {
+                  "content": "Night Drive (Official Video)"
+                 },
+                 "metadata": {
+                  "contentMetadataViewModel": {
+                   "metadataRows": [
+                    {
+                     "metadataParts": [
+                      {
+                       "text": {
+                        "content": "Low Tide Tapes",
+                        "commandRuns": [
+                         {
+                          "startIndex": 0,
+                          "length": 14,
+                          "onTap": {
+                           "innertubeCommand": {
+                            "browseEndpoint": {
+                             "browseId": "UCdemoLowTideTapes000001"
+                            }
+                           }
+                          }
+                         }
+                        ]
+                       }
+                      }
+                     ]
+                    },
+                    {
+                     "metadataParts": [
+                      {
+                       "text": {
+                        "content": "793K views"
+                       }
+                      },
+                      {
+                       "text": {
+                        "content": "3 years ago"
+                       }
+                      }
+                     ]
+                    }
+                   ],
+                   "delimiter": " • "
+                  }
+                 }
+                }
+               },
+               "contentId": "listVideo01",
+               "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+              }
+             },
+             {
+              "lockupViewModel": {
+               "contentImage": {
+                "thumbnailViewModel": {
+                 "image": {
+                  "sources": [
+                   {
+                    "url": "https://i.ytimg.com/vi/listVideo02/hqdefault.jpg",
+                    "width": 336,
+                    "height": 188
+                   }
+                  ]
+                 },
+                 "overlays": [
+                  {
+                   "thumbnailBottomOverlayViewModel": {
+                    "badges": [
+                     {
+                      "thumbnailBadgeViewModel": {
+                       "text": "10:50"
+                      }
+                     }
+                    ]
+                   }
+                  }
+                 ]
+                }
+               },
+               "metadata": {
+                "lockupMetadataViewModel": {
+                 "title": {
+                  "content": "Static Bloom"
+                 },
+                 "metadata": {
+                  "contentMetadataViewModel": {
+                   "metadataRows": [
+                    {
+                     "metadataParts": [
+                      {
+                       "text": {
+                        "content": "Paper Lanterns - Topic",
+                        "commandRuns": [
+                         {
+                          "startIndex": 0,
+                          "length": 22,
+                          "onTap": {
+                           "innertubeCommand": {
+                            "browseEndpoint": {
+                             "browseId": "UCdemoPaperLanterns00001"
+                            }
+                           }
+                          }
+                         }
+                        ]
+                       }
+                      }
+                     ]
+                    },
+                    {
+                     "metadataParts": [
+                      {
+                       "text": {
+                        "content": "32K views"
+                       }
+                      },
+                      {
+                       "text": {
+                        "content": "3 years ago"
+                       }
+                      }
+                     ]
+                    }
+                   ],
+                   "delimiter": " • "
+                  }
+                 }
+                }
+               },
+               "contentId": "listVideo02",
+               "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+              }
+             },
+             {
+              "continuationItemViewModel": {
+               "continuationCommand": {
+                "innertubeCommand": {
+                 "continuationCommand": {
+                  "token": "demo-page-2",
+                  "request": "CONTINUATION_REQUEST_TYPE_BROWSE"
+                 }
+                }
+               }
+              }
+             }
+            ]
+           }
+          },
+          {
+           "continuationItemViewModel": {
+            "continuationCommand": {
+             "innertubeCommand": {
+              "continuationCommand": {
+               "token": "demo-recommended",
+               "request": "CONTINUATION_REQUEST_TYPE_BROWSE"
+              }
+             }
+            }
+           }
+          }
+         ]
+        }
+       }
+      }
+     }
+    ]
+   }
+  },
+  "header": {
+   "pageHeaderRenderer": {
+    "pageTitle": "Quiet Hours",
+    "content": {
+     "pageHeaderViewModel": {
+      "metadata": {
+       "contentMetadataViewModel": {
+        "metadataRows": [
+         {
+          "metadataParts": [
+           {
+            "avatarStack": {
+             "avatarStackViewModel": {
+              "text": {
+               "content": "by Kestrel"
+              }
+             }
+            }
+           }
+          ]
+         },
+         {
+          "metadataParts": [
+           {
+            "text": {
+             "content": "Playlist"
+            }
+           },
+           {
+            "text": {
+             "content": "5 videos"
+            }
+           },
+           {
+            "text": {
+             "content": "1,045 views"
+            }
+           }
+          ]
+         }
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "metadata": {
+   "playlistMetadataRenderer": {
+    "title": "Quiet Hours"
+   }
+  }
+ },
+ "list_more": {
+  "onResponseReceivedActions": [
+   {
+    "appendContinuationItemsAction": {
+     "continuationItems": [
+      {
+       "lockupViewModel": {
+        "contentImage": {
+         "thumbnailViewModel": {
+          "image": {
+           "sources": [
+            {
+             "url": "https://i.ytimg.com/vi/listVideo03/hqdefault.jpg",
+             "width": 336,
+             "height": 188
+            }
+           ]
+          },
+          "overlays": [
+           {
+            "thumbnailBottomOverlayViewModel": {
+             "badges": [
+              {
+               "thumbnailBadgeViewModel": {
+                "text": "4:26"
+               }
+              }
+             ]
+            }
+           }
+          ]
+         }
+        },
+        "metadata": {
+         "lockupMetadataViewModel": {
+          "title": {
+           "content": "Glass Hours"
+          },
+          "metadata": {
+           "contentMetadataViewModel": {
+            "metadataRows": [
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "Low Tide Tapes",
+                 "commandRuns": [
+                  {
+                   "startIndex": 0,
+                   "length": 14,
+                   "onTap": {
+                    "innertubeCommand": {
+                     "browseEndpoint": {
+                      "browseId": "UCdemoLowTideTapes000001"
+                     }
+                    }
+                   }
+                  }
+                 ]
+                }
+               }
+              ]
+             },
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "3.6K views"
+                }
+               },
+               {
+                "text": {
+                 "content": "3 years ago"
+                }
+               }
+              ]
+             }
+            ],
+            "delimiter": " • "
+           }
+          }
+         }
+        },
+        "contentId": "listVideo03",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+       }
+      },
+      {
+       "lockupViewModel": {
+        "contentImage": {
+         "thumbnailViewModel": {
+          "image": {
+           "sources": [
+            {
+             "url": "https://i.ytimg.com/vi/listVideo04/hqdefault.jpg",
+             "width": 336,
+             "height": 188
+            }
+           ]
+          },
+          "overlays": [
+           {
+            "thumbnailBottomOverlayViewModel": {
+             "badges": [
+              {
+               "thumbnailBadgeViewModel": {
+                "text": "1:07:18"
+               }
+              }
+             ]
+            }
+           }
+          ]
+         }
+        },
+        "metadata": {
+         "lockupMetadataViewModel": {
+          "title": {
+           "content": "Ember Line"
+          },
+          "metadata": {
+           "contentMetadataViewModel": {
+            "metadataRows": [
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "Paper Lanterns - Topic",
+                 "commandRuns": [
+                  {
+                   "startIndex": 0,
+                   "length": 22,
+                   "onTap": {
+                    "innertubeCommand": {
+                     "browseEndpoint": {
+                      "browseId": "UCdemoPaperLanterns00001"
+                     }
+                    }
+                   }
+                  }
+                 ]
+                }
+               }
+              ]
+             },
+             {
+              "metadataParts": [
+               {
+                "text": {
+                 "content": "6.7K views"
+                }
+               },
+               {
+                "text": {
+                 "content": "3 years ago"
+                }
+               }
+              ]
+             }
+            ],
+            "delimiter": " • "
+           }
+          }
+         }
+        },
+        "contentId": "listVideo04",
+        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "feed": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns:yt=\"http://www.youtube.com/xml/schemas/2015\">\n <yt:channelId>demoLowTideTapes000001</yt:channelId>\n <title>Low Tide Tapes</title>\n <entry>\n  <id>yt:video:tapesVid002</id>\n  <yt:videoId>tapesVid002</yt:videoId>\n  <title>Night Drive &amp; Rain &quot;Live&quot;</title>\n </entry>\n <entry>\n  <yt:videoId>../../etc/x</yt:videoId>\n  <title>Not an upload</title>\n </entry>\n <entry>\n  <yt:videoId>tapesVid003</yt:videoId>\n  <title>Low Tide</title>\n </entry>\n</feed>\n"
+}

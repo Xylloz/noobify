@@ -88,15 +88,44 @@ pub const RAIL: f32 = 80.0;
 pub const LIBRARY: f32 = 280.0;
 pub const QUEUE: f32 = 240.0;
 
+/// The queue's panel folded to its covers: the library's rail, on the other side.
+pub const SIDE_RAIL: f32 = RAIL;
+/// The narrowest either side panel is left open, where the window has the room: the
+/// queue's tabs and its two buttons side by side. Only while it is dragged is it narrower
+/// (see `split`).
+pub const SIDE_LEAST: f32 = 252.0;
+/// How wide each opens at first, where the window has the room.
+pub const SIDE_USUAL: f32 = 290.0;
+pub const LIBRARY_USUAL: f32 = LIBRARY;
+/// The widest the panel is while it says how to start a party: a name, a button and a few
+/// short rows, which only leave the rest of a wider one empty. (The queue, with its long
+/// titles, may be wider, in a party as out of one.)
+pub const PARTY_MOST: f32 = 340.0;
+
+/// The panel on the right (the queue, or the party): put away, a rail of covers, or
+/// open. One of the three, always; its edge dragged goes between the last two, and only
+/// its ×, its button and its key put it away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Hidden,
+    Minimized,
+    Expanded,
+}
+
 /// The side panels a window has room for beside a page.
 pub struct Panes;
 
 impl Panes {
-    /// The narrowest window with the queue beside the page: it goes first.
+    /// The narrowest window with the queue open beside the page: it folds to its rail first.
     pub const QUEUE_FROM: f32 = PAGE + LIBRARY + QUEUE;
-    /// Then the library folds to its covers.
+    /// Then the library folds to its covers: beside the queue's rail, and with nothing on the
+    /// other side.
+    pub const BOTH_FROM: f32 = PAGE + LIBRARY + SIDE_RAIL;
     pub const LIBRARY_FROM: f32 = PAGE + LIBRARY;
-    /// Then the covers go too: the library opens over the page.
+    /// Then the queue's rail goes: it opens over the page.
+    pub const SIDE_RAIL_FROM: f32 = 760.0;
+    /// Then the library's too.
     pub const RAIL_FROM: f32 = 600.0;
 
     /// The widest the library (or the queue) may be dragged, with `beside` taken by the
@@ -111,7 +140,7 @@ impl Panes {
 /// away gives the page room; its header does not unfold again for it.
 pub fn steady(window: f32, page: f32) -> f32 {
     let at = |from: f32, least: f32| if window < from { least } else { f32::INFINITY };
-    page.min(at(Panes::QUEUE_FROM, PAGE)).min(at(Panes::RAIL_FROM, Panes::RAIL_FROM - RAIL))
+    page.min(at(Panes::QUEUE_FROM, PAGE)).min(at(Panes::SIDE_RAIL_FROM, Panes::SIDE_RAIL_FROM - RAIL - SIDE_RAIL)).min(at(Panes::RAIL_FROM, Panes::RAIL_FROM - RAIL))
 }
 
 /// `least` at `from` and under, `most` at `to` and over, evenly between: a size that
@@ -144,7 +173,7 @@ pub enum Bar {
     Song,
 }
 
-/// What goes first in the player bar, into its ⋯ (which takes the mini player's
+/// What goes first in the player bar, into its ⋯ (which takes the overlay button's
 /// button's place). The song, the three transport controls and the seek bar never go.
 pub const BAR: &[Step<Bar>] = &[
     (Bar::Note, Shown::Tight),
@@ -324,23 +353,24 @@ mod tests {
     /// grows while the window gets narrower.
     #[test]
     fn the_room_a_header_goes_by_never_grows_as_the_window_narrows() {
-        let page = |w: f32| {
-            let library = if w >= Panes::LIBRARY_FROM { LIBRARY } else if w >= Panes::RAIL_FROM { RAIL } else { 0.0 };
-            w - library - if w >= Panes::QUEUE_FROM { QUEUE } else { 0.0 }
-        };
-        let (mut was, mut jumped) = (f32::INFINITY, 0);
-        for tenth in (3600..=25600).rev() {
-            let w = tenth as f32 / 10.0;
-            let room = steady(w, page(w));
-            assert!(room <= was + 1e-3, "{w}: {was} then {room}");
-            assert!(room <= page(w) + 1e-3);
-            jumped += usize::from(page(w) > page(w + 0.1) + 1.0);
-            was = room;
-        }
-        assert_eq!(jumped, 3, "the page itself gets wider as each panel goes: what `steady` is for");
-        // And no window with a panel open leaves the page less than its least.
-        for w in [Panes::QUEUE_FROM, Panes::LIBRARY_FROM] {
-            assert!((page(w) - PAGE).abs() < 1e-3);
+        for beside in [true, false] {
+            let page = |w: f32| {
+                let library = if w >= if beside { Panes::BOTH_FROM } else { Panes::LIBRARY_FROM } { LIBRARY } else if w >= Panes::RAIL_FROM { RAIL } else { 0.0 };
+                w - library - if !beside || w < Panes::SIDE_RAIL_FROM { 0.0 } else if w >= Panes::QUEUE_FROM { QUEUE } else { SIDE_RAIL }
+            };
+            let (mut was, mut jumped) = (f32::INFINITY, 0);
+            for tenth in (3600..=25600).rev() {
+                let w = tenth as f32 / 10.0;
+                let room = steady(w, page(w));
+                assert!(room <= was + 1e-3, "{w}: {was} then {room}");
+                assert!(room <= page(w) + 1e-3);
+                jumped += usize::from(page(w) > page(w + 0.1) + 1.0);
+                was = room;
+            }
+            assert_eq!(jumped, if beside { 4 } else { 2 }, "the page itself gets wider as each panel folds or goes: what `steady` is for");
+            // And no window with a panel open leaves the page less than its least.
+            let least: &[f32] = if beside { &[Panes::QUEUE_FROM, Panes::BOTH_FROM] } else { &[Panes::LIBRARY_FROM] };
+            assert!(least.iter().all(|w| (page(*w) - PAGE).abs() < 1e-3));
         }
     }
 

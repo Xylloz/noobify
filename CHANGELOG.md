@@ -6,6 +6,40 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.9
+
+Themes you can shape, move with the music and share, an overlay that stays on top, a redesigned listening party with a chat, and panels that fold away.
+
+### New
+- **Living Theme Studio**: Settings → Appearance puts any theme over its own background, your desktop, Clear Glass or your own picture, GIF or video. Corners, spacing, borders and fonts are yours to pick, and stay as you switch themes.
+- **Themes to keep and share**: Save a look under a name, send it as one file or as a picture for a chat, and take only the parts you like from someone else's. A theme from anyone is checked before you see it, and nothing is kept until you say yes.
+- **Wallpaper Engine, with your theme**: Sharing a theme over your desktop or Clear Glass links the Wallpaper Engine wallpaper you have on, and you can take it off. Whoever opens it gets a button that applies that wallpaper, or its Steam Workshop page if they don't have it.
+- **A note with your theme**: Leave up to 140 letters for whoever gets it.
+- **Colors and glass that move with the music**: Accents can breathe or go round the spectrum, your own backdrop can follow the kick and the beat, and Party mode does it all at once. Reduce motion rests all of it.
+- **Mini player overlay**: The mini player is now a small window of its own that stays on top while noobify is open, minimized or in the tray. Pick from five layouts and five surfaces, and let clicks go through it to your game.
+- **One panel for listening parties**: Who is here, the queue and the chat share one panel, and nothing in it moves as you switch. Someone asking to join shows on both tabs.
+- **Party chat**: Write to the party and attach the song playing. A message shows beside whoever says it, and the chat is gone when the party ends. The host can mute someone or clear it.
+- **Visualizers in the player bar**: Liquid Horizon, Pulse and VU Matrix join Wave and Bars, and all of them keep clear of the words.
+- **Play on a linked phone**: Settings → Connections → Phone can play your music on a linked phone and be steered from it. It is ready for noobify's iPhone app, which is still in development.
+- **Switch versions**: Settings → Updates lists the versions you can run, stable or experimental. Each is checked against noobify's own signature, and the one you pick stays.
+- **Crash reports, if you want**: After a crash you can send the developer a report. You see what is in it first, and nothing is sent without your yes.
+
+### Improved
+- **Match wallpaper colors**: It now changes only the accents and a faint tint, and works behind Clear Glass too. Your glass, brightness and the colors you picked stay exactly as they were.
+- **Panels that fold**: The library and the queue fold to a narrow strip and open again where you left them. In a small window they make room by themselves.
+- **When YouTube limits you**: Songs and lists are limited apart, so pages keep opening while songs wait. One card says what the limit is, when it ends and what you can do.
+- **No remix by surprise**: While YouTube is limited, a remix or a sped-up copy is offered by its own name and never plays in the song's place unasked.
+- **Updates**: noobify looks for a new version more often without downloading the list again, retries what failed, and installs what is ready when you close it.
+- **First start and tour**: You pick a look first, then where your music comes from, and the tour is four short stops.
+
+### Changed
+- **Themes offered**: The list is now Clear, Midnight, Dark, Light, Sakura, Ember and Abyss. If you wore Dusk, Moss or Nord you keep it, and it is with your saved themes.
+- **Ending a party**: End party and Leave party are in the party's ⋯ menu.
+
+### Fixed
+- **Long lists**: Scrolling far past the end of a list no longer closes noobify.
+- **Closing buttons**: The queue's tabs are never over its fold and close buttons.
+
 ## 0.5.8.1
 
 Fixes for 0.5.8.

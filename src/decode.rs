@@ -5,6 +5,7 @@
 //! the `image` crate's readers: scripts/check-invariants.mjs, raw-image-decode.)
 
 use std::io::Read;
+use image::ImageDecoder;
 use image::ImageFormat::{self, Gif, Jpeg, Png, WebP};
 
 /// The kinds of picture noobify reads.
@@ -70,9 +71,80 @@ pub fn cover(bytes: &[u8]) -> Result<image::DynamicImage, Unread> {
     decode_image(bytes, &ALL, COVER_MOST, COVER_ALLOC)
 }
 
-/// The desktop's wallpaper, or the still of a moving one, from its file.
+/// The desktop's wallpaper, the still of a moving one or the listener's own, from its file.
 pub fn wallpaper(path: &std::path::Path) -> Option<image::DynamicImage> {
-    decode_image(&file(path).ok()?, &ALL, WALLPAPER_MOST, WALLPAPER_ALLOC).ok()
+    wallpaper_of(&file(path).ok()?).ok().map(|(img, _)| img)
+}
+
+/// A wallpaper from its bytes, within the same bounds, and which kind of picture it is.
+/// Upright: a phone's photograph lies on its side and says so, and Windows turns it.
+pub fn wallpaper_of(bytes: &[u8]) -> Result<(image::DynamicImage, ImageFormat), Unread> {
+    let mut img = decode_image(bytes, &ALL, WALLPAPER_MOST, WALLPAPER_ALLOC)?;
+    let kind = image::guess_format(bytes).map_err(|_| Unread::NotOne)?;
+    // (Only read once the picture itself has passed; one that can't say is left as it is.)
+    let turned = image::ImageReader::with_format(std::io::Cursor::new(bytes), kind).into_decoder().and_then(|mut d| d.orientation());
+    if let Ok(turned) = turned {
+        img.apply_orientation(turned);
+    }
+    Ok((img, kind))
+}
+
+/// The most a loop's pictures measure on a side, and unpacked: 4K, and a little over.
+const LOOP_MOST: u32 = 4096;
+const LOOP_ALLOC: u64 = 40 << 20;
+
+/// Whether the GIF or WebP in `bytes` has more than one picture. (Its first is read, so one
+/// that is broken, or too large, is neither.)
+pub fn moves(bytes: &[u8]) -> Result<bool, Unread> {
+    let mut seen = 0;
+    animation(bytes, |_, _| {
+        seen += 1;
+        seen < 2
+    })?;
+    Ok(seen > 1)
+}
+
+/// Every picture of the GIF or WebP in `bytes`, one at a time as it is shown, with how many
+/// milliseconds for, until `each` says that is enough. Its size is looked at first, as
+/// `decode_image` does.
+pub fn animation(bytes: &[u8], mut each: impl FnMut(image::RgbaImage, u32) -> bool) -> Result<(), Unread> {
+    use image::AnimationDecoder;
+    let format = image::guess_format(bytes).map_err(|_| Unread::NotOne)?;
+    let from = || std::io::Cursor::new(bytes);
+    let sized = |(w, h): (u32, u32)| if w == 0 || h == 0 { Err(Unread::NotOne) } else if w.max(h) > LOOP_MOST || !fits(w, h, LOOP_ALLOC) { Err(Unread::TooLarge) } else { Ok(()) };
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(LOOP_MOST), Some(LOOP_MOST), Some(LOOP_ALLOC * 3));
+    let frames = match format {
+        Gif => {
+            let mut d = image::codecs::gif::GifDecoder::new(from()).map_err(|_| Unread::NotOne)?;
+            sized(d.dimensions())?;
+            d.set_limits(limits).map_err(|_| Unread::TooLarge)?;
+            d.into_frames()
+        }
+        WebP => {
+            let mut d = image::codecs::webp::WebPDecoder::new(from()).map_err(|_| Unread::NotOne)?;
+            sized(d.dimensions())?;
+            d.set_limits(limits).map_err(|_| Unread::TooLarge)?;
+            if !d.has_animation() {
+                return Ok(());
+            }
+            d.into_frames()
+        }
+        _ => return Err(Unread::NotOne),
+    };
+    let mut any = false;
+    for frame in frames {
+        // (Cut short after the first: what there is of it is shown.)
+        let Ok(frame) = frame else { return if any { Ok(()) } else { Err(Unread::NotOne) } };
+        any = true;
+        let (up, down) = frame.delay().numer_denom_ms();
+        // (No time at all, or next to none, is a tenth of a second, as browsers have it.)
+        let ms = Some(up / down.max(1)).filter(|ms| *ms > 10).unwrap_or(100);
+        if !each(frame.into_buffer(), ms) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A picture file's bytes, `FILE_MOST` of them at most: a longer one is an error,
@@ -96,6 +168,14 @@ pub fn said(why: Unread) -> String {
     match why {
         Unread::NotOne => "That picture couldn't be read. Try a JPEG, PNG, GIF or WebP".to_owned(),
         Unread::TooLarge => format!("That picture is too large. Pick one of at most {COVER_MOST} by {COVER_MOST}"),
+    }
+}
+
+/// The same of a wallpaper, which may be larger.
+pub fn said_wallpaper(why: Unread) -> String {
+    match why {
+        Unread::NotOne => said(why),
+        Unread::TooLarge => format!("That picture is too large. Pick one of at most {} megapixels", (WALLPAPER_ALLOC >> 20) / 4),
     }
 }
 
@@ -190,6 +270,30 @@ pub(crate) mod tests {
         }
         std::fs::write(&at, png(image::DynamicImage::ImageLuma8(image::GrayImage::new(13_000, 13_000)))).unwrap();
         assert!(wallpaper(&at).is_none(), "676 MB as RGBA");
+    }
+
+    /// A photograph as phones save it: on its side, with a note (EXIF) of how it is to be
+    /// turned. As a wallpaper it stands upright, as Windows shows it.
+    #[test]
+    fn a_wallpaper_photographed_upright_stands_upright() {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 32, |x, _| if x < 32 { image::Rgb([250, 0, 0]) } else { image::Rgb([0, 0, 250]) }))
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), Jpeg)
+            .unwrap();
+        // One tag, Orientation, 6: its left edge is the top turned a quarter clockwise.
+        let exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut turned = jpeg[..2].to_vec();
+        turned.extend([0xff, 0xe1]);
+        turned.extend(((exif.len() + 2) as u16).to_be_bytes());
+        turned.extend(exif);
+        turned.extend(&jpeg[2..]);
+        let at = crate::store::test_run().join("wallpaper-turned.jpg");
+        std::fs::write(&at, &turned).unwrap();
+        let shown = wallpaper(&at).unwrap().to_rgb8();
+        assert_eq!(shown.dimensions(), (32, 64));
+        assert!(shown.get_pixel(16, 8)[0] > 200 && shown.get_pixel(16, 56)[2] > 200, "the wrong way up");
+        std::fs::write(&at, &jpeg).unwrap();
+        assert_eq!(wallpaper(&at).map(|i| (i.width(), i.height())), Some((64, 32)), "one that says nothing is as it is");
     }
 
     #[test]

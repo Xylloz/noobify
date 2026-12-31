@@ -11,7 +11,7 @@ use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver
 use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 /// How long a connection may take to open.
-const CONNECT: Duration = Duration::from_secs(8);
+pub(crate) const CONNECT: Duration = Duration::from_secs(8);
 /// How long a whole request may take, answer included. Everything asked this way is a
 /// small answer or a cover image, which a working server sends well within this.
 const WHOLE: Duration = Duration::from_secs(20);

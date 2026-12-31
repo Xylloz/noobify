@@ -118,7 +118,7 @@ pub fn cues(app: &mut crate::App, ctx: &eframe::egui::Context) {
                         (s.queue.clone(), s.index)
                     };
                     let next = at.map_or(0, |at| at + 1) % songs.len().max(1);
-                    p.seem_playing(songs, next, 0);
+                    p.seem_playing(songs, next, 0, true);
                 }
             }
         }

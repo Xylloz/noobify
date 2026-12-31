@@ -472,7 +472,7 @@ pub fn start() {
             // more than once in `YOUTUBE_GAP`, and as one of the hour's few for what goes
             // on by itself (see `playfirst`): what is playing comes first.
             let youtube = |words: &str| {
-                let held = || crate::playfirst::mode() != crate::playfirst::Mode::Trickle || crate::limits::YOUTUBE.limited() || !crate::net::up() || crate::net::sealed();
+                let held = || crate::playfirst::mode() != crate::playfirst::Mode::Trickle || crate::limits::YOUTUBE_MEDIA.limited() || !crate::net::up() || crate::net::sealed();
                 if held() {
                     return None;
                 }

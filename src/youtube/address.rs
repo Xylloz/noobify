@@ -112,6 +112,12 @@ pub(super) fn keep_url(source: &Source, id: &str, url: &str, size: u64) {
     keep(key_of(source), Address { upload: id.into(), url: url.into(), size, headers: Vec::new(), until: u64::MAX, other: false, quick: false });
 }
 
+/// None of those known is good any more: YouTube is asked from elsewhere from here on
+/// (over IPv4 only, see `health`).
+pub(super) fn forget_all() {
+    KNOWN.lock().unwrap().clear();
+}
+
 fn forget(key: &str, upload: &str) {
     KNOWN.lock().unwrap().retain(|(k, a)| k != key || a.upload != upload);
 }
@@ -151,7 +157,7 @@ fn prepare_as(source: &Source, version: Option<&str>, wanted: &dyn Fn() -> bool)
             FREED.notify_all();
         }
     }
-    let Ok(pass) = crate::limits::YOUTUBE.gate() else { return false };
+    let Ok(pass) = crate::limits::YOUTUBE_MEDIA.gate() else { return false };
     let key = key_of(source);
     let claimed = Arc::new(AtomicBool::new(false));
     GOING.lock().unwrap().push(Going { key: key.clone(), upload: version.map(str::to_owned), other: version.is_some(), claimed: claimed.clone() });
@@ -200,6 +206,7 @@ fn ask(upload: &str, pass: &crate::limits::Pass, dropped: &dyn Fn() -> bool) -> 
     asked("page");
     let mut cmd = yt_dlp(pass);
     let quick = !quick::off();
+    crate::limits::flight::quick(quick);
     let longest = if quick { LONGEST } else { LONGEST_THOROUGH };
     #[cfg(test)]
     if let Some((_, fake)) = FAKE.lock().unwrap().iter().find(|(id, _)| id == upload) {
@@ -238,8 +245,10 @@ fn ask(upload: &str, pass: &crate::limits::Pass, dropped: &dyn Fn() -> bool) -> 
             }
             saw_error(pass, upload, error);
         }
+        crate::limits::flight::came(crate::limits::flight::Outcome::Failed);
         return Asked::Nothing;
     }
+    crate::limits::flight::came(crate::limits::flight::Outcome::Came);
     String::from_utf8_lossy(&out).lines().find_map(|line| read(line, crate::now_secs())).map_or(Asked::Nothing, |a| Asked::Got(Address { quick, ..a }))
 }
 
@@ -268,13 +277,15 @@ pub(super) fn fetch(cache: &Cache, source: &Source, file: &mut impl std::io::Wri
         return None;
     }
     let mut address = for_playing(source, &|| !cache.cancel.load(Ordering::Relaxed))?;
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::YOUTUBE_MEDIA.gate().ok()?;
     crate::trace("audio: reading it from its known address");
     forget(&key, &address.upload);
     // (Noted once something of it is really here: see `piece`.)
     let note = (matches!(source, Source::Match(..)) && chosen(&key).is_none()).then(|| bank().join(&key).with_extension("id"));
     cache.asked.lock().unwrap().push(address.upload.clone());
-    let agent = crate::http::agent_with(ureq::Agent::config_builder().http_status_as_error(false).timeout_connect(Some(Duration::from_secs(5))).timeout_recv_response(Some(Duration::from_secs(8))).timeout_global(Some(Duration::from_secs(25))));
+    // (YouTube's addresses are good only from where they were asked for: see `health`.)
+    let family = if health::ipv4_only() { ureq::config::IpFamily::Ipv4Only } else { ureq::config::IpFamily::Any };
+    let agent = crate::http::agent_with(ureq::Agent::config_builder().ip_family(family).http_status_as_error(false).timeout_connect(Some(Duration::from_secs(5))).timeout_recv_response(Some(Duration::from_secs(8))).timeout_global(Some(Duration::from_secs(25))));
     let (mut at, mut failed, mut renewed) = (0u64, 0, false);
     while address.size == 0 || at < address.size {
         let came = piece(cache, &agent, &mut address, at, file, note.as_deref());
@@ -311,7 +322,7 @@ pub(super) fn fetch(cache: &Cache, source: &Source, file: &mut impl std::io::Wri
     if address.quick && cache.whole.load(Ordering::Relaxed) {
         quick::succeeded();
     }
-    Some(&crate::limits::YOUTUBE)
+    Some(&crate::limits::YOUTUBE_MEDIA)
 }
 
 /// What one request for a piece came to.
@@ -625,7 +636,7 @@ pub(crate) mod tests {
     #[test]
     fn prepared_quick_success_resets_quick_403_streak() {
         let _turn = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         quick::again();
         let all = sound(64_000);
         let (url, _) = serve(all.clone(), 0, |_, _| (206, None));
@@ -657,7 +668,7 @@ pub(crate) mod tests {
     #[test]
     fn prepared_quick_403_falls_straight_to_thorough_without_second_strike() {
         let _turn = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         quick::again();
         WAYS.lock().unwrap().clear();
 

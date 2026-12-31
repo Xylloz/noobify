@@ -1445,6 +1445,22 @@ fn host() {
     });
 }
 
+/// Tells the room what is said in the party's chat, once all there was to say of the song has
+/// gone. False when the connection is lost.
+async fn tell_chat(ws: &mut Ws) -> bool {
+    for text in crate::party_chat::outgoing() {
+        if !put(ws, Message::text(text)).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Has the room told at once of what waits to be said.
+pub(crate) fn wake() {
+    WAKE.notify_one();
+}
+
 /// How a host's connection to its room ended.
 enum Hosted {
     /// Dropped: connected again.
@@ -1486,6 +1502,7 @@ impl Hosting {
     }
 
     async fn run(mut self, mut ws: Ws) -> Hosted {
+        crate::party_chat::came_in(true);
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
@@ -1506,11 +1523,17 @@ impl Hosting {
                     if let Some(done) = self.tick(&mut ws).await {
                         return done;
                     }
+                    if !tell_chat(&mut ws).await {
+                        return Hosted::Lost;
+                    }
                 }
                 // A song held for the party, or its start named: said at once.
                 _ = WAKE.notified() => {
                     if let Some(done) = self.tick(&mut ws).await {
                         return done;
+                    }
+                    if !tell_chat(&mut ws).await {
+                        return Hosted::Lost;
                     }
                 }
             }
@@ -1521,6 +1544,7 @@ impl Hosting {
     fn heard(&mut self, text: &str) {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
         crate::reactions::heard(&v);
+        crate::party_chat::heard(&v);
         if let Some(n) = v["listeners"].as_u64()
             && LISTENERS.swap(n as usize, Ordering::Relaxed) < n as usize
         {
@@ -1698,6 +1722,7 @@ impl Hosting {
                         return Some(Hosted::Lost);
                     }
                     self.pace.sent(now);
+                    crate::party_chat::playing(shared["track"]["uri"].as_str().unwrap_or_default(), shared["track"]["name"].as_str().unwrap_or_default());
                 }
                 None => note("the song is too much to tell the room"),
             }
@@ -1799,6 +1824,13 @@ pub fn answer(r: &Request, yes: bool) {
     } else {
         OUTBOX.lock().unwrap().push(json!({ if yes { "let" } else { "no" }: r.id }));
     }
+}
+
+/// Who was let in and who turned down, of the answers yet to go to the room.
+#[cfg(test)]
+pub fn answers() -> Vec<(String, bool)> {
+    let told = |m: &Value, how: &str| m[how].as_str().map(|id| (id.to_owned(), how == "let"));
+    OUTBOX.lock().unwrap().iter().filter_map(|m| told(m, "let").or_else(|| told(m, "no"))).collect()
 }
 
 /// Names the host blocked in this party (as `clean_name` has them, in lower case): a
@@ -2148,6 +2180,18 @@ pub const CANT: &str = "Can't play this one";
 /// hear (a song of someone's files is now played from each one's own copy, or is `CANT`).
 pub const HOST_ONLY: &str = "A song from the host's PC, which only they can hear";
 
+/// A member's state as short as a row of the party's view has room for at its narrowest.
+/// (What is sent stays as it is: other noobifys know those words.)
+pub fn status_short(status: &str) -> &str {
+    match status {
+        GETTING_READY => "Getting ready",
+        STOOD_IN => "On SoundCloud",
+        CANT => "Can't play this",
+        HOST_ONLY => "Host's own file",
+        said => said,
+    }
+}
+
 /// A member's state in a few more words, for when the pointer rests on them.
 pub fn status_in_full(status: &str) -> Option<&'static str> {
     match status {
@@ -2155,6 +2199,7 @@ pub fn status_in_full(status: &str) -> Option<&'static str> {
         GETTING_READY => Some("their noobify is getting the song ready: it plays for them in a moment"),
         STOOD_IN => Some("YouTube is limiting their PC for a while, so the song plays for them from SoundCloud"),
         CANT => Some("the song won't play on their PC (no copy of it found there, or YouTube limiting it); they hear the next one"),
+        HOST_ONLY => Some("the song is a file on the host's PC, which only the host can hear"),
         _ => None,
     }
 }
@@ -2668,6 +2713,7 @@ fn hello(ask: &Value) -> (bool, bool) {
         None => false,
     };
     drop(roster);
+    crate::party_chat::hello(&id, &who);
     crate::remote::repaint();
     (new, pictured)
 }
@@ -2736,21 +2782,25 @@ pub fn demo_party(coming: Vec<String>) {
     DEMO.store(true, Ordering::Relaxed);
     STARTED.store(true, Ordering::Relaxed);
     let set = crate::show_set().filter(|s| !s.party.is_empty());
-    let friends: Vec<(String, String, &str, Option<Vec<u8>>)> = match set {
+    let mut friends: Vec<(String, String, &str, Option<Vec<u8>>)> = match set {
         Some(set) => set.party.iter().enumerate().map(|(i, f)| (format!("demofriend{i:04}"), f.name.clone(), show_status(&f.status), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect(),
         None => demo_friends(),
     };
     // (`--party arrive`: they come in one by one instead, see `demo_tick`. `--party
     // member`: the party is the first friend's, listened along in here. `--party calm`:
-    // nobody knocks.)
+    // nobody knocks. `--party three`: nor is there anyone but the host and two friends.)
     let how = crate::args::all().skip_while(|a| a != "--party").nth(1).unwrap_or_default();
     let arrive = how == "arrive";
+    let three = how == "three";
+    if three {
+        friends.truncate(2);
+    }
     if how == "member" {
         demo_member(friends);
         return;
     }
     // The demo's own party has one more, on an older noobify, who says no name.
-    LISTENERS.store(if arrive { 0 } else { friends.len() + usize::from(set.is_none()) }, Ordering::Relaxed);
+    LISTENERS.store(if arrive { 0 } else { friends.len() + usize::from(set.is_none() && !three) }, Ordering::Relaxed);
     let mut members = Vec::new();
     for (by, name, status, picture) in &friends {
         let id = public_id(by);
@@ -2769,7 +2819,7 @@ pub fn demo_party(coming: Vec<String>) {
     }
     roster.extend(members);
     drop(roster);
-    if how != "calm" {
+    if how != "calm" && !three {
         asked_to_join(Request::new("demo-knock", &knock, false));
     }
 }
@@ -2865,6 +2915,7 @@ fn demo_friends() -> Vec<(String, String, &'static str, Option<Vec<u8>>)> {
 
 /// The party is over for this host: nobody is in it, nothing was added by anyone.
 fn party_over() {
+    crate::party_chat::over();
     ROSTER.lock().unwrap().clear();
     ADDED.lock().unwrap().clear();
     BLOCKED.lock().unwrap().clear();
@@ -3657,6 +3708,12 @@ fn heard_track(v: &Value) -> Option<Track> {
     Some(sent.believed())
 }
 
+/// A song someone named in the party's chat, by its uri and what they called it, as a track
+/// to play: with no address in it for anything to be fetched from.
+pub(crate) fn song_named(uri: &str, title: &str, artist: &str) -> Option<Track> {
+    heard_track(&json!({"uri": uri, "name": title, "artists": artist})).filter(|t| !is_private(&t.uri))
+}
+
 /// The song the room plays now. One that can't be found by its uri (an older host's
 /// file of its own, which it named some other way, or one made up) is still the
 /// room's song: known here by a name of its own that nothing can play or fetch, so the
@@ -4133,6 +4190,7 @@ pub fn party_on() -> bool {
 /// Stops listening along (the song playing carries on, as the listener's own).
 pub fn leave() {
     if let Some(f) = FOLLOWING.lock().unwrap().take() {
+        crate::party_chat::over();
         *ROOM_QUEUE.lock().unwrap() = None;
         *ROOM_PARTY.lock().unwrap() = None;
         // (Nothing is asked of the party now: not whether to leave it.)
@@ -4184,6 +4242,8 @@ pub(crate) fn follow_as(room: Room, rejoin: bool, player: Option<crate::player::
     if player.is_some() {
         return;
     }
+    // (A party of its own, if it had one, isn't talked with any more.)
+    crate::party_chat::over();
     let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
     let f = Follow { listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: my_by(&room), room, asks, rejoin };
     *FOLLOWING.lock().unwrap() = Some(f.clone());
@@ -4444,6 +4504,7 @@ impl Listening {
 
     async fn run(&mut self, mut ws: Ws, asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Listened {
         let mut heard = Heard { first: true, told: None, hello_at: None, ready_told: None, live: Live::new(Instant::now()) };
+        crate::party_chat::came_in(false);
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             // When the song held here is due to start (see `Cue`).
@@ -4486,11 +4547,17 @@ impl Listening {
                     if let Some(done) = self.tick(&mut ws, &mut heard).await {
                         return done;
                     }
+                    if !tell_chat(&mut ws).await {
+                        return Listened::Lost;
+                    }
                 }
                 // The song held here ready, or due to start: carried out, and said, at once.
                 _ = WAKE.notified() => {
                     if let Some(done) = self.tick(&mut ws, &mut heard).await {
                         return done;
+                    }
+                    if !tell_chat(&mut ws).await {
+                        return Listened::Lost;
                     }
                 }
                 _ = due => {
@@ -4499,6 +4566,9 @@ impl Listening {
                     }
                     if let Some(done) = self.tick(&mut ws, &mut heard).await {
                         return done;
+                    }
+                    if !tell_chat(&mut ws).await {
+                        return Listened::Lost;
                     }
                 }
             }
@@ -4510,6 +4580,7 @@ impl Listening {
     async fn heard(&mut self, text: &str, heard: &mut Heard, ws: &mut Ws) -> Option<Listened> {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return None };
         crate::reactions::heard(&v);
+        crate::party_chat::heard(&v);
         if let Some(n) = v["listeners"].as_u64() {
             self.f.listeners.store(n as usize, Ordering::Relaxed);
         }
@@ -4556,6 +4627,7 @@ impl Listening {
         }
         heard.first = false;
         let track = heard_now(&now["track"])?;
+        crate::party_chat::playing(&track.uri, &track.name);
         *NOW_BY.lock().unwrap() = (track.uri.clone(), now["by"].as_str().unwrap_or(HOST).chars().take(16).collect());
         // (An older host shares no queue: none is shown rather than an empty one.)
         *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
@@ -4575,6 +4647,7 @@ impl Listening {
             && p.host.name != was
         {
             say(&format!("{} is the party's host now", p.host.name));
+            crate::party_chat::new_host();
         }
         *ROOM_PARTY.lock().unwrap() = party;
         let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
@@ -4935,6 +5008,7 @@ fn status_of(a: &Along) -> String {
 /// the room's host said, the old host aside). It keeps the room, so everyone stays in
 /// and the invites still work; the song playing here plays on.
 fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
+    crate::party_chat::new_host();
     let me = public_id(&f.by);
     let party = ROOM_PARTY.lock().unwrap().take();
     // Who the host that went is in the party (an older one says nothing of it).

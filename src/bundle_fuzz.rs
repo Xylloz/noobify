@@ -9,16 +9,19 @@ use crate::bundle_clean::tests::{flac, m4a, mp3};
 use serde_json::{Value, json};
 
 /// Every allocation of this program, reckoned for the thread that made it.
-mod heap {
+pub(crate) mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
     thread_local! {
         static NOW: Cell<isize> = const { Cell::new(0) };
         static MOST: Cell<isize> = const { Cell::new(0) };
+        /// How often anything was asked of the heap, or given back to it.
+        static ASKED: Cell<usize> = const { Cell::new(0) };
     }
 
     fn by(n: isize) {
+        let _ = ASKED.try_with(|asked| asked.set(asked.get() + 1));
         let _ = NOW.try_with(|now| {
             now.set(now.get() + n);
             let _ = MOST.try_with(|most| most.set(most.get().max(now.get())));
@@ -49,6 +52,13 @@ mod heap {
     #[cfg(not(feature = "memprobe"))]
     #[global_allocator]
     static A: Counting = Counting;
+
+    /// How often `work` asked the heap for anything, or gave anything back.
+    pub fn asked<T>(work: impl FnOnce() -> T) -> (T, usize) {
+        let was = ASKED.get();
+        let out = work();
+        (out, ASKED.get() - was)
+    }
 
     /// The most `work` had at once, on top of what there was.
     pub fn most<T>(work: impl FnOnce() -> T) -> (T, usize) {

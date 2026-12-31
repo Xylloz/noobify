@@ -554,7 +554,7 @@ fn official_upload_hierarchy_and_channel_recognition() {
 #[test]
 fn hand_picked_version_never_changes_when_matcher_improves() {
     let _lock = crate::limits::tests::lock();
-    crate::limits::tests::open(&crate::limits::YOUTUBE);
+    crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
     let _ = std::fs::create_dir_all(super::bank());
     let key = "sp-handpicktwofix2";
     let query = "Queen - Bohemian Rhapsody - Remastered 2011";

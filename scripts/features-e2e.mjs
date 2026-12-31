@@ -6,13 +6,15 @@
 // - Offline: going offline greys the streamed songs, a file of this PC's plays on and
 //   skipping passes over the rest; back online, nothing is greyed; Work offline holds
 //   across a restart.
-// - The first screen: a fresh profile shows the one card; "Continue without Spotify" and
-//   "Use it offline" (with its folder step) both reach the app, the last working offline;
-//   with no internet, offline comes first.
+// - The first screen: a fresh profile opens on a look and a name, then on the ways in, and
+//   Back again; "YouTube & SoundCloud", "Skip setup" and "Offline & local folders" (with its
+//   folder step) each reach the app, the last working offline; with no internet, what is
+//   on this computer comes first.
 // - Music folders: a folder added (`--add-folder`) or dropped (`--drop`) is kept: its songs
 //   in "Local files" and in a playlist of its own, a new file in it comes in by itself,
 //   and removing it does as src/folders.rs says; files dropped on a list go into it.
-// - The Download button: a list of only this PC's files says "On this PC".
+// - The Download button: a list of only this PC's files says "On this PC" ("On
+//   this computer" on Linux, see src/os.rs).
 // - A party hosted alone: one that played a song past 30 s has a recap, shown and kept in
 //   parties.json; one started and ended at once has none.
 // - The tour's radio step: what it says with liked songs and with none; offline, its Try
@@ -70,6 +72,7 @@ const arg = (name, or) => {
 const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 // Linux itself, not WSL (where the Windows build is driven, as ever).
 const LINUX = process.platform === "linux" && !process.env.WSL_DISTRO_NAME && !fs.existsSync("/proc/sys/fs/binfmt_misc/WSLInterop");
+const THIS = LINUX ? "this computer" : "this PC";
 const exe = path.resolve(repo, arg("--exe", LINUX ? "target/e2e/debug/noobify" : "target/e2e/release/noobify.exe"));
 const port = Number(arg("--port", "8799"));
 const only = arg("--only", "") ? arg("--only", "").split(",") : null;
@@ -420,28 +423,46 @@ let music;
 
 // ---- The first screen ----
 part("welcome", async () => {
-  // A fresh profile: the one card, its three ways; "Continue without Spotify" goes in.
+  // A fresh profile: a look and a name first, then where the music comes from, and Back
+  // between them; "YouTube & SoundCloud" goes in.
   const wren = new Noobify("Wren", { fresh: true });
   await wren.start();
-  let s = await wren.until((s) => s.shown.screen === "welcome" && s.shown.welcome === "three-ways", "shows the first screen");
-  check(true, "a fresh profile shows the first screen's card, with its three ways in");
+  let s = await wren.until((s) => s.shown.screen === "welcome" && s.shown.welcome === "make-it-yours", "shows the first screen");
+  check(!wren.settings().tour_seen && !wren.settings().youtube_only, "a fresh profile opens on a look and a name, before anything about signing in");
+  wren.say("click welcome continue");
+  await wren.until((s) => s.shown.welcome === "all-ways", "goes on to the ways in");
+  wren.say("click welcome back");
+  await wren.until((s) => s.shown.welcome === "make-it-yours", "goes back to the look");
+  wren.say("click welcome continue");
+  await wren.until((s) => s.shown.welcome === "all-ways", "goes on again");
+  check(true, "Continue goes on to the ways in, and Back to the look");
   wren.say("click welcome without");
   s = await wren.until((s) => s.shown.screen === "app", "goes into the app");
-  check(!s.work_offline && s.net === "Up" && wren.settings().youtube_only === true && !wren.settings().work_offline, "Continue without Spotify reaches the app, online, without Spotify from then on");
+  check(!s.work_offline && s.net === "Up" && wren.settings().youtube_only === true && !wren.settings().work_offline, "YouTube & SoundCloud reaches the app, online, without Spotify from then on");
   await wren.quit();
 
-  // "Use it offline": the folder step (the test's folders offered: one
-  // called Downloads unticked), Start listening, and in, on "Local files" as it fills.
+  // "Skip setup" goes straight in from the first beat.
+  const sky = new Noobify("Sky", { fresh: true });
+  await sky.start();
+  await sky.until((s) => s.shown.welcome === "make-it-yours", "shows the first screen");
+  sky.say("click welcome skip");
+  s = await sky.until((s) => s.shown.screen === "app", "goes into the app");
+  check(!s.work_offline && sky.settings().youtube_only === true, "Skip setup goes straight in, without Spotify");
+  await sky.quit();
+
+  // "Offline & local folders": the folder step (the test's folders offered: one
+  // called Downloads unticked), Start Listening, and in, on "Local files" as it fills.
   const olive = new Noobify("Olive", { fresh: true, args: ["--suggest-folders", `${music.a.dir};${music.downloads}`] });
   await olive.start();
   await olive.until((s) => s.shown.screen === "welcome", "shows the first screen");
+  olive.say("click welcome continue");
   olive.say("click welcome offline");
   s = await olive.until((s) => s.shown.screen === "welcome-folders", "shows the folder step");
   // (Work offline is set once the folder step is done, not at the pick: see welcome.rs.)
-  check(!olive.settings().work_offline, "Use it offline asks where the music is, and Work offline waits for that step");
+  check(!olive.settings().work_offline, "Offline & local folders asks where the music is, and Work offline waits for that step");
   olive.say("click folders start");
   s = await olive.until((s) => s.shown.screen === "app" && same(listOf(s, "Local files"), music.a.songs), "goes in with the folder's songs", 30_000);
-  check(same(s.music_folders, [music.a.dir]), `Start listening keeps the ticked folder only, not Downloads (${s.music_folders})`);
+  check(same(s.music_folders, [music.a.dir]), `Start Listening keeps the ticked folder only, not Downloads (${s.music_folders})`);
   check(s.work_offline && olive.settings().work_offline === true, "it reaches the app working offline, kept in its settings");
   check(/Local files/.test(s.shown.download || ""), `it opens on "Local files" (${s.shown.download})`);
   await olive.quit();
@@ -450,9 +471,11 @@ part("welcome", async () => {
   check(s.work_offline && s.net === "WorkingOffline", "Work offline holds across a restart");
   await olive.quit();
 
-  // With no internet as it opens, offline comes first, and "Continue without Spotify" waits.
+  // With no internet as it opens, offline comes first, and "YouTube & SoundCloud" waits.
   const nell = new Noobify("Nell", { fresh: true, args: ["--pretend-offline"] });
   await nell.start();
+  await nell.until((s) => s.shown.welcome === "make-it-yours", "shows the first screen");
+  nell.say("click welcome continue");
   s = await nell.until((s) => s.shown.welcome === "offline-first", "puts offline first");
   nell.say("click welcome without");
   await sleep(1500);
@@ -477,10 +500,10 @@ part("folders", async () => {
   // The Download button on a list of this PC's files only.
   fay.say("click open Local files");
   s = await fay.until((s) => /^Local files: /.test(s.shown.download || ""), "opens Local files");
-  check(s.shown.download === "Local files: On this PC", `a list of only this PC's files says On this PC (${s.shown.download})`);
+  check(s.shown.download === `Local files: On ${THIS}`, `a list of only this PC's files says On ${THIS} (${s.shown.download})`);
   fay.say("click open AlbumA");
   s = await fay.until((s) => /^AlbumA: /.test(s.shown.download || ""), "opens AlbumA");
-  check(s.shown.download === "AlbumA: On this PC", `so does a folder's own playlist (${s.shown.download})`);
+  check(s.shown.download === `AlbumA: On ${THIS}`, `so does a folder's own playlist (${s.shown.download})`);
   // A new file in the folder comes in by itself.
   const newFile = tone("AlbumA", "a3.mp3", { title: "Alpha Three", artist: "Tone A", hz: 550 });
   s = await fay.until((s) => listOf(s, "AlbumA")?.includes("Alpha Three") && listOf(s, "Local files")?.includes("Alpha Three"), "brings in the new file", 30_000);
@@ -578,13 +601,13 @@ part("recap", async () => {
 // ---- The tour's radio step ----
 part("tour", async () => {
   // Nothing liked: it says to like a few songs first.
-  const tia = new Noobify("Tia", { args: ["--tour", "5"] });
+  const tia = new Noobify("Tia", { args: ["--tour", "4"] });
   await tia.start();
   let s = await tia.until((s) => /^radio /.test(s.shown.tour || ""), "shows the radio step");
   check(s.shown.tour === "radio None", `with nothing liked, the radio step says to like songs first (${s.shown.tour})`);
   await tia.quit();
   // A file dropped on Liked Songs: Try it is offered; greyed offline, and a click does nothing.
-  const lux = new Noobify("Lux", { args: ["--tour", "5", "--drop", music.a.files[0], "--into", "liked"] });
+  const lux = new Noobify("Lux", { args: ["--tour", "4", "--drop", music.a.files[0], "--into", "liked"] });
   await lux.start();
   s = await lux.until((s) => s.liked.length === 1 && s.shown.tour === "radio Some", "offers Liked Songs' radio", 20_000);
   check(true, "with a song liked, the radio step offers to try Liked Songs' radio");
@@ -806,8 +829,10 @@ part("video", async () => {
   vera.say(`playfiles ${music.a.files[0]}`);
   let s = await vera.until((s) => s.sounds && s.at_ms > 1000, "plays a file", 30_000);
   vera.say("click now");
-  // (Asked after whatever the song's own words came to, so these are the ones shown.)
-  await sleep(2500);
+  // (Asked after whatever the song's own words came to, so these are the ones shown: a
+  // slow answer took their place.)
+  await vera.until(() => /lyrics: \d+ lines from/.test(vera.trace()), "looks for the song's own words", 60_000);
+  await sleep(1000);
   vera.say("lyrics 0 first words|6000 second words|12000 third words|30000 last words");
   await vera.saw(/lyrics 4 lines/);
   const lit = (words, ms = 15_000) => vera.until((s) => s.shown.lyric === words, `lights "${words}" (${words})`, ms);

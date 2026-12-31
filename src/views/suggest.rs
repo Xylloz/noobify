@@ -139,11 +139,11 @@ impl App {
                 if held() { None } else { crate::catalog::find_answered(artist, title) }
             };
             let youtube = |words: &str| {
-                if held() || crate::limits::YOUTUBE.limited() {
+                if held() || crate::limits::YOUTUBE_BROWSE.limited() {
                     return None;
                 }
                 paced(&youtube_last, YOUTUBE_GAP);
-                (!held() && !crate::limits::YOUTUBE.limited()).then(|| crate::youtube::search_songs(words))
+                (!held() && !crate::limits::YOUTUBE_BROWSE.limited()).then(|| crate::youtube::search_songs(words))
             };
             look_for(songs, &Lookups { catalog: &catalog, youtube: &youtube }, &stop, |uri, state| tell(Some((uri, state))));
             tell(None);
@@ -191,7 +191,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 if self.suggest.busy {
-                    ui.add(egui::Spinner::new().size(12.0).color(p.dim));
+                    ui.add(crate::spinner::Spinner::new().size(12.0).color(p.dim));
                     ui.label(RichText::new("Looking for matches, one song at a time").size(12.0).color(p.dim));
                 } else if left > 0 {
                     let label = if left > MOST { format!("Suggest matches for the next {MOST}") } else { "Suggest matches".to_owned() };

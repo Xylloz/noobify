@@ -1,7 +1,8 @@
 ; The installer for noobify, built by package.sh with Inno Setup 6:
 ;   ISCC /DAppVersion=0.1.1 [/DAppNumber=0.1.1] /DSourceDir=<the packaged folder> /DIconFile=<noobify.ico> /DOutputName=<file name> installer.iss
-; It installs for the current user only, so it never asks for administrator rights, and
-; noobify can keep the yt-dlp in its own tools folder up to date.
+; It installs for the current user only, so it needs no administrator rights, and
+; noobify can keep the yt-dlp in its own tools folder up to date. (One box, not ticked
+; until somebody ticks it, asks for them once: the firewall's, see [Tasks].)
 
 #define AppName "noobify"
 #define AppExe "noobify.exe"
@@ -62,10 +63,10 @@ RestartApplications=no
 
 [Messages]
 WelcomeLabel1=Welcome to noobify
-WelcomeLabel2=This installs noobify {#AppVersion}, a free music player that puts Spotify, YouTube and SoundCloud in one place: one library, one queue, one search.%n%nIt installs for your Windows user only, so it never asks for administrator rights, and it keeps itself up to date from then on.
-WizardSelectTasks=Desktop shortcut
+WelcomeLabel2=This installs noobify {#AppVersion}, a free music player that puts Spotify, YouTube and SoundCloud in one place: one library, one queue, one search.%n%nIt installs for your Windows user only, so it needs no administrator rights, and it keeps itself up to date from then on.
+WizardSelectTasks=Shortcut and phone
 SelectTasksDesc=noobify goes in the Start menu. It can go on your desktop too.
-SelectTasksLabel2=Untick it if you don't want one, then click Next.
+SelectTasksLabel2=Tick what you want, then click Next.
 FinishedHeadingLabel=noobify is installed
 FinishedLabel=noobify is ready. Find it in the Start menu (and on your desktop, if you chose that).%n%nIt keeps itself up to date, and your settings, history and saved songs stay when it does.
 
@@ -73,9 +74,15 @@ FinishedLabel=noobify is ready. Find it in the Start menu (and on your desktop, 
 ; Ticked: what most people want. The Start menu entry and noobify:// links (the
 ; Discord buttons and listen-along) always go in, as before. (An update keeps what was chosen last time.)
 Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescription: "Shortcuts:"
+; Lets a linked phone in through Windows' firewall, on private networks only. Changing
+; the firewall takes an administrator, so it is ticked by nobody but the person here,
+; and Windows asks them once. Unticked, Windows asks by itself the first time a phone is
+; linked. A silent run never asks (see AllowPhone).
+Name: "phone"; Description: "Let my phone copy my own music from this PC over my home network (Windows asks for permission once)"; GroupDescription: "Phone:"; Flags: unchecked
 
 [Files]
-; README.txt is about the zip (unzip, then run), so it stays out.
+; README.txt is about the zip (unzip, then run), so it stays out. All the rest goes in,
+; the licences too (LICENSES.txt, font-LICENSE.txt, opus-LICENSE.txt).
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "README.txt"; Flags: recursesubdirs ignoreversion
 
 [InstallDelete]
@@ -135,10 +142,55 @@ end;
 var
   Installed: Boolean;
 
+{ The firewall's rule for the phone, by its name. }
+const
+  PhoneRule = 'noobify (phone)';
+
+{ Runs Line, one or more of netsh's, hidden. As an administrator already, at once;
+  otherwise Windows asks the person here, or, with nobody here (Silent), nothing is run. }
+procedure Firewall(Line: String; Silent: Boolean);
+var
+  Code: Integer;
+begin
+  Line := '/D /S /C "' + Line + '"';
+  if IsAdmin then
+    Exec(ExpandConstant('{sys}\cmd.exe'), Line, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code)
+  else if not Silent then
+    ShellExec('runas', ExpandConstant('{sys}\cmd.exe'), Line, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
+{ Whether the rule is there (anyone may look). }
+function PhoneAllowed(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall show rule name="' + PhoneRule + '"', ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ Lets the installed noobify be reached: on private networks, from this network and
+  Tailscale's addresses, and nothing else. What Windows wrote down for it before goes
+  first: a "no" once clicked away would win over this, and the phone would find nothing
+  and be told nothing. }
+procedure AllowPhone();
+var
+  Exe, Tool: String;
+begin
+  Exe := ExpandConstant('{app}\{#AppExe}');
+  { (A % in the folder's name would be read as a variable's: Windows asks later instead.) }
+  if (Pos('%', Exe) > 0) or PhoneAllowed() then
+    Exit;
+  Tool := ExpandConstant('"{sys}\netsh.exe" advfirewall firewall ');
+  Firewall(Tool + 'delete rule name=all dir=in program="' + Exe + '" & ' +
+    Tool + 'add rule name="' + PhoneRule + '" dir=in action=allow enable=yes profile=private remoteip=LocalSubnet,100.64.0.0/10 program="' + Exe + '"', WizardSilent);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
-    Installed := True;
+  if CurStep <> ssPostInstall then
+    Exit;
+  Installed := True;
+  if WizardIsTaskSelected('phone') then
+    AllowPhone();
 end;
 
 { An update noobify started (/RELAUNCH) that failed, or was stopped, opens the
@@ -244,6 +296,9 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if (CurUninstallStep = usUninstall) and not UninstallSilent then
     DeleteSettings := MsgBox('Also delete your {#AppName} settings, history and saved songs?' + #13#10#13#10 + 'Choose No to keep them for the next time {#AppName} is installed.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+  { The firewall's rule goes with it, if the person ticked it. }
+  if (CurUninstallStep = usPostUninstall) and PhoneAllowed() then
+    Firewall(ExpandConstant('"{sys}\netsh.exe" advfirewall firewall delete rule name="') + PhoneRule + '"', UninstallSilent);
   if (CurUninstallStep = usPostUninstall) and DeleteSettings then
     DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
 end;

@@ -45,6 +45,9 @@ pub struct Lay {
     /// The song's block and the title in it.
     pub left: f32,
     pub title: f32,
+    /// What is empty between the song's block and the transport: the song never takes it
+    /// (see `lay`), but why it couldn't be played may, as that is there only then.
+    pub spare: f32,
     /// The buttons' block.
     pub right: f32,
     /// 0 when it is not there.
@@ -61,7 +64,7 @@ fn right(row: &Row<Bar>, z: &Sizes, volume: f32) -> f32 {
     part(Bar::Queue, z.queue[words] + 6.0)
         + part(Bar::Party, z.party + 6.0)
         + if z.react { part(Bar::React, 28.0 + 6.0) } else { 0.0 }
-        // (The mini player's button, or the bar's ⋯ in its place.)
+        // (The overlay's button, or the bar's ⋯ in its place.)
         + BUTTON + 4.0 + 6.0
         + if note > 0.0 { part(Bar::Note, note + 4.0 + 6.0) } else { 0.0 }
         + part(Bar::Audio, 28.0 + 6.0)
@@ -151,7 +154,8 @@ pub fn lay(w: f32, z: &Sizes) -> Lay {
     }
     .min(wide.map_or(VOLUME, |l| l.volume));
     let right = right(&row, z, volume);
-    Lay { beside, left: beside_title(&row, beside) + name, title: name, right, volume, middle: stands, row }
+    let left = beside_title(&row, beside) + name;
+    Lay { beside, left, title: name, spare: (stands - middle(&row, z, beside) - left).max(0.0), right, volume, middle: stands, row }
 }
 
 #[cfg(test)]
@@ -180,6 +184,7 @@ mod tests {
                 let l = lay(w, z);
                 let mid = middle(&l.row, z, l.beside);
                 assert!(l.left <= l.middle - mid + 0.01, "bar {n} at {w}: the song ({}) runs under the transport ({})", l.left, l.middle - mid);
+                assert!(l.spare >= 0.0 && l.left + l.spare <= (l.middle - mid).max(l.left) + 0.01, "bar {n} at {w}: an error ({} more) runs under the transport", l.spare);
                 assert!(l.right <= w - l.middle - mid + 0.01, "bar {n} at {w}: the buttons ({}) run under the transport", l.right);
                 if let Some(was) = &was {
                     assert!(l.row.taken() >= was.row.taken(), "bar {n} at {w}: a step was taken back");

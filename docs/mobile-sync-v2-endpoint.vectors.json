@@ -1,0 +1,252 @@
+{
+  "about": "noobify mobile sync v:2, the optional `endpoint` field. Public test values, never a real key.",
+  "K": "000102030405060708090a0b0c0d0e0f",
+  "id": "52631064427e2f8be3847766fe5be3de",
+  "sealed": [
+    {
+      "name": "none",
+      "rev": 1,
+      "nonce": "b0b0b0b0b0b0b0b0b0b0b0b0",
+      "plaintext": "{\"v\":2,\"rev\":1,\"updated_at\":1767225600,\"device\":{\"kind\":\"desktop\",\"os\":\"windows\",\"app\":\"0.5.8\"},\"lists\":[{\"id\":\"own:1767225600000\",\"title\":\"Friday\",\"tracks\":[{\"t\":\"Harbour Lights\",\"a\":\"Mira Okoye\",\"d\":213000}]}],\"liked\":[],\"follows\":[],\"crates\":{\"dig\":{\"mode\":0,\"sounds\":0,\"places\":0,\"eras\":0,\"depth\":0},\"saved\":[]},\"lyrics_offsets\":[]}",
+      "wire": "b0b0b0b0b0b0b0b0b0b0b0b0f3543a4fbde8295031795279396f32f86f062e1f246c06fa3ebd47f7e21676e5fb602f17aaebb665a235eace2d983df8c01dd3bfb0778be82978d97d45a79b143b00fb25e3b76bf57cdbef82fbc34b7940732771ca77b72a4d50de34a0d93766d0988463e4bf6b96ae509b20e7a1e5f987798f3ceb75786e3cc36edfb5bfb7930ea53ffa28463204d4dc4a2362ad033364a004e03f1e2676841d2a4f13e8586a9cec9fe0e658604138a05bb50f9abdf4a0a060b937f7f0a4d491b0edba2936f84d55e8405ea1470de9eab5a74e1ef9337ecd1ffe0b94231daec5e5eb6ba5bc9b5da25d5128f8b2b217c05c6d2bcb84b9b86e66d7d6b037b3a1b9138179114830e7ee5661f72b2fc87d05b49321a62bc54ae85afd5ecac872af88a7e48c3188ffa58fe2cd309aea1b5691145ab0c09d006a80410e7435dc1c014ddf763342035890b9d1bb86bb5eaf77e9195758445827d3bf297722fa38bd85cb1594cfc8a38b",
+      "endpoint": null
+    },
+    {
+      "name": "wifi",
+      "rev": 2,
+      "nonce": "b1b1b1b1b1b1b1b1b1b1b1b1",
+      "plaintext": "{\"v\":2,\"rev\":2,\"updated_at\":1767225600,\"device\":{\"kind\":\"desktop\",\"os\":\"windows\",\"app\":\"0.5.9\"},\"lists\":[{\"id\":\"own:1767225600000\",\"title\":\"Friday\",\"tracks\":[{\"t\":\"Harbour Lights\",\"a\":\"Mira Okoye\",\"d\":213000}]}],\"liked\":[],\"follows\":[],\"crates\":{\"dig\":{\"mode\":0,\"sounds\":0,\"places\":0,\"eras\":0,\"depth\":0},\"saved\":[]},\"lyrics_offsets\":[],\"endpoint\":{\"lanCapable\":true,\"lanVersion\":1,\"port\":47823,\"lanIps\":[\"192.168.1.20\",\"10.0.0.5\"]}}",
+      "wire": "b1b1b1b1b1b1b1b1b1b1b1b195d31a4c5fdbff8ae1b3a4ac764455bebcbc035e3e10fa881bb3fd2390836338f99b7165a2db56f9c91b7b66b12c867c4b06ee49adcb5c4a804c8dc407572f74cc011f17326d33ee6b4c08a2441192581c44f6e741f334a1ccb94fa7057633c6157aec944711cc8c7d73993dfe088e861af86d10c555e17e9fb0362f17a10a43b3b22f0e65afbce3ebc444070cbe6b0d34c65202b247708d304c0c7d5969dd0f3c8350c135d0f46616c02e7fc94a4ee7ebcbd60a9d9d757b4cfd363888135b621ea5cafd63f4883c3e7ac031355d433106628c0fe941b1ba4df7f3eeff9987b571e73627406dc4ee2d5cb37491d1157d9641ea5acb4908ab8a0216d45de216b38536bcfaf0598a842fb6e91db4491d39cf789532fecbedf5be3142dd90f2b1627c7e09e872733200a0a2b68b3638fbc694a7f60dae9135d2ead849237d330231fd8091cdd4a050935e2b282a44924ac8dec0b2ba437a2e1e7a10f182c53ce1cb71fe9bbe3bf6aa83d6483a29717cd7c70fd44656848bf2fb079c4bae64385c2219489d9985629f8b503e329c03ec73f2212cf119413502a328df165351f31acd01209db5ba57995e84365748355cae8070469e340c891cba14b7c4523aa9a0d1",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      }
+    },
+    {
+      "name": "tailscale",
+      "rev": 3,
+      "nonce": "b2b2b2b2b2b2b2b2b2b2b2b2",
+      "plaintext": "{\"v\":2,\"rev\":3,\"updated_at\":1767225600,\"device\":{\"kind\":\"desktop\",\"os\":\"windows\",\"app\":\"0.5.9\"},\"lists\":[{\"id\":\"own:1767225600000\",\"title\":\"Friday\",\"tracks\":[{\"t\":\"Harbour Lights\",\"a\":\"Mira Okoye\",\"d\":213000}]}],\"liked\":[],\"follows\":[],\"crates\":{\"dig\":{\"mode\":0,\"sounds\":0,\"places\":0,\"eras\":0,\"depth\":0},\"saved\":[]},\"lyrics_offsets\":[],\"endpoint\":{\"lanCapable\":true,\"lanVersion\":1,\"port\":47823,\"lanIps\":[\"192.168.1.20\",\"10.0.0.5\"],\"tailscaleIp\":\"100.64.0.7\"}}",
+      "wire": "b2b2b2b2b2b2b2b2b2b2b2b2c5bafb86f2e1f90f204383faa324bc46766980ef0753797ed3d62cbacdf816a49e46bb1a657b9e0f3e77820c8cc2860bd337bf3080632c16284fc92621c3cd6c325ec9055b274a8c39cc470f4abb8fcd7d5487a76dfadc7d56bd7c1cba7cd3104118d1fbb3f9ede7caea2b581a54cb9ccfe5864eb72e128490600c69324579df6f80f8918956bf8fc4f01c9edad18b47109b7441c479f778a59cc8566be543874fb23451d534c2d388e5be4796b5043aa0e4e6029840645b07cee7a08cf089d00b6e71d652d061d8e23ab4a39732dedc95d595798f69fa7f1569edce747259f703d3e5985ddb2b392ecc68e879dddabaec94758fdfb68ac04eb74c8bc7bb79acaf07bd5db74cb9274e9845831b0a8340c3cce7c8cdffae4ca247d7bec8acb6f626f222942a5f88cc39b46a2a199e8cc80bc1fe1be57518b197dd532264c651530243746f37e986599cfc7606b3e575b07cdbe98a2c439c1dd75c1f1c5985fd9d242c79f667f6eaf3cc791bf1b7db6f4a48f9858e609018ba7aa56757eb38c144e26703273b0384ae4ec7b2ab96149047621ac68c181e21d7ad8f16923c0ab487bc771d428f841f4d94e134892dc5acabd3aec3a3120280960f6b60779d48604e06f9e2e41a5f43e0ccfbf787f66cb68cbc04a20a125210f9efab8c",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ],
+        "tailscaleIp": "100.64.0.7"
+      }
+    },
+    {
+      "name": "off",
+      "rev": 4,
+      "nonce": "b3b3b3b3b3b3b3b3b3b3b3b3",
+      "plaintext": "{\"v\":2,\"rev\":4,\"updated_at\":1767225600,\"device\":{\"kind\":\"desktop\",\"os\":\"windows\",\"app\":\"0.5.9\"},\"lists\":[{\"id\":\"own:1767225600000\",\"title\":\"Friday\",\"tracks\":[{\"t\":\"Harbour Lights\",\"a\":\"Mira Okoye\",\"d\":213000}]}],\"liked\":[],\"follows\":[],\"crates\":{\"dig\":{\"mode\":0,\"sounds\":0,\"places\":0,\"eras\":0,\"depth\":0},\"saved\":[]},\"lyrics_offsets\":[],\"endpoint\":{\"lanCapable\":true,\"lanVersion\":1,\"lanIps\":[]}}",
+      "wire": "b3b3b3b3b3b3b3b3b3b3b3b355777b0f4286b7c0212bfd2ae2917355a796b0ebfd55021167545e1148ac1f38ca9f9bd5f4c35611bd3daeb9fecda9cf28121090126c9c9aad0e7bf71dd912df0e3905ca9768c487473041c91bb13fdc4138f6154077c5132e4c22c928438757152f56116de2acda9471f4acaa5b81c93d75d583e6681a8f5a19505ea6fb2d6c1fafcf7d10141f8e5e36b43228856e84f65d2c828eb08c37dafb7bb855393a0c601a682e987f25b26d28e5c2c960dc7905571cbf5a2ad750a0240bc7e775844174f52bcb88d8bd7b85f4dcde82e7e7351fc6d6e8ee156a1a0fc0a0e260e46cc7b44259dadf498621f110de5de8a7abf0733df6283e159d22ae612e8ba764381577929648bc4098b2ee847d7183bad7b50ee94cf075d3926921e0d901dfc642c79601fce7f4f4a1415ce617a36ec96a1026dae64fd7871770f18f5f36399f181926bec22c974045577bed961d6eff7aeb0db16c6c7a3d2c3cfbd18619665d1c51fb8986ccf0273afe5bc31d29787ac9086a59ac814d58eb3ec0a8bc826fa8a6714e09065eeca80c74e391324ab1bb838ce7503a1543f8d290c16b",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "lanIps": []
+      }
+    }
+  ],
+  "reads": [
+    {
+      "name": "null",
+      "endpoint": null,
+      "keeps": null
+    },
+    {
+      "name": "not an object",
+      "endpoint": "192.168.1.20",
+      "keeps": null
+    },
+    {
+      "name": "empty",
+      "endpoint": {},
+      "keeps": null
+    },
+    {
+      "name": "lanCapable of another type",
+      "endpoint": {
+        "lanCapable": "yes",
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      },
+      "keeps": null
+    },
+    {
+      "name": "unknown fields are ignored",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ],
+        "later": {
+          "a": 1
+        }
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      }
+    },
+    {
+      "name": "public, loopback, link-local, IPv6 and malformed addresses are left out",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "8.8.8.8",
+          "127.0.0.1",
+          "169.254.1.1",
+          "fe80::1",
+          "192.168.1",
+          "192.168.01.2",
+          "172.32.0.1",
+          "172.31.0.9"
+        ]
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "172.31.0.9"
+        ]
+      }
+    },
+    {
+      "name": "at most 4 addresses, each once",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "10.0.0.1",
+          "10.0.0.1",
+          "10.0.0.2",
+          "10.0.0.3",
+          "10.0.0.4",
+          "10.0.0.5"
+        ]
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "10.0.0.1",
+          "10.0.0.2",
+          "10.0.0.3",
+          "10.0.0.4"
+        ]
+      }
+    },
+    {
+      "name": "a tailscaleIp outside 100.64.0.0/10 is left out",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ],
+        "tailscaleIp": "100.128.0.1"
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      }
+    },
+    {
+      "name": "the last address of 100.64.0.0/10",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ],
+        "tailscaleIp": "100.127.255.254"
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 47823,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ],
+        "tailscaleIp": "100.127.255.254"
+      }
+    },
+    {
+      "name": "port 0",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 0,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      }
+    },
+    {
+      "name": "port 65536",
+      "endpoint": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "port": 65536,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      },
+      "keeps": {
+        "lanCapable": true,
+        "lanVersion": 1,
+        "lanIps": [
+          "192.168.1.20",
+          "10.0.0.5"
+        ]
+      }
+    }
+  ]
+}

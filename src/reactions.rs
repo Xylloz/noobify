@@ -27,7 +27,8 @@
 //! The pictures are Twemoji (CC-BY 4.0, see LICENSES.txt), as egui's fonts draw no
 //! emoji in colour.
 
-use eframe::egui::{self, Color32, Pos2, Rect, pos2, vec2};
+use crate::party_anchors::{self, Anchor};
+use eframe::egui::{self, Color32, LayerId, Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -348,6 +349,25 @@ struct Flight {
     seed: f32,
     /// When it was let go early, to make room for newer ones: it fades out from then.
     retired: Option<f64>,
+    /// Where it set off, once it has (see `Start::of`).
+    start: Option<Start>,
+}
+
+/// Where a reaction sets off: from its sender's picture, wherever the window shows it,
+/// or up the lane when it shows none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Start {
+    Face(Anchor),
+    Lane(Rect),
+}
+
+impl Start {
+    fn of(ctx: &egui::Context, from: &str, page: Rect) -> Start {
+        match party_anchors::anchor_for(ctx, from) {
+            Some(face) => Start::Face(face),
+            None => Start::Lane(lane(page, party_anchors::anchor_for(ctx, party_anchors::PILL).map(|a| a.rect))),
+        }
+    }
 }
 
 /// The reactions on their way and waiting to set off, in the order they came.
@@ -377,7 +397,7 @@ impl Sky {
         let born = self.flights.iter().map(|f| f.born + Self::STAGGER).fold(now, f64::max);
         let slot = slot(self.launched);
         self.launched += 1;
-        self.flights.push(Flight { kind, from, born, slot, seed, retired: None });
+        self.flights.push(Flight { kind, from, born, slot, seed, retired: None, start: None });
         true
     }
 
@@ -410,14 +430,6 @@ fn slot(n: u64) -> f32 {
 
 static SKY: Mutex<Sky> = Mutex::new(Sky { flights: Vec::new(), launched: 0 });
 
-/// The party's view as last drawn (and in which frame): reactions rise in it then.
-static PANEL: Mutex<Option<(Rect, u64)>> = Mutex::new(None);
-
-/// The party's view, drawn now (`rect`, what of it can be seen).
-pub fn panel(ctx: &egui::Context, rect: Rect) {
-    *PANEL.lock().unwrap() = Some((rect, ctx.cumulative_frame_nr()));
-}
-
 /// How wide the lane reactions rise in is, how far it reaches up at most, and how far in
 /// from the right edge of where it is.
 const LANE_WIDE: f32 = 120.0;
@@ -426,15 +438,42 @@ const LANE_IN: f32 = 10.0;
 /// A reaction's size, at the height of its flight.
 const SIZE: f32 = 30.0;
 
-/// The lane reactions rise in: up the right side of the party's view when it is open,
-/// else up the right side of the page from just above the player bar (whose reactions
-/// button is at its right end). The same size either way; never over the player bar.
-fn lane(page: Rect, panel: Option<Rect>) -> Rect {
-    let area = panel.map_or(page, |p| p.intersect(page));
-    let wide = LANE_WIDE.min(area.width() - 2.0 * LANE_IN).max(SIZE);
-    let right = area.right() - LANE_IN;
-    Rect::from_min_max(pos2(right - wide, (area.bottom() - LANE_HIGH).max(area.top())), pos2(right, area.bottom()))
+/// The lane reactions rise in with no picture of their sender in sight: over the party's
+/// button (`pill`), else up the right side of the page, from just above the player bar.
+/// Never over the bar.
+fn lane(page: Rect, pill: Option<Rect>) -> Rect {
+    let wide = LANE_WIDE.min(page.width() - 2.0 * LANE_IN).max(SIZE);
+    let most = page.right() - LANE_IN;
+    let right = pill.map_or(most, |p| (p.center().x + wide / 2.0).max(page.left() + LANE_IN + wide).min(most));
+    Rect::from_min_max(pos2(right - wide, (page.bottom() - LANE_HIGH).max(page.top())), pos2(right, page.bottom()))
 }
+
+/// Where a reaction thrown from someone's picture at `from` is, `p` of the way (0 to 1):
+/// up and to the left in an arc, over the page and away from the panel it came from. With
+/// no height left over it (the top bar's corner), it hops left and down instead. All of
+/// it, `size` across, stays in `page` from left to right, and off the player bar.
+fn thrown(from: Pos2, p: f32, slot: f32, seed: f32, size: f32, page: Rect) -> Pos2 {
+    let half = size / 2.0;
+    let room = from.y - page.top() - half;
+    let (far, up) = (80.0 + 70.0 * slot, 130.0 + 60.0 * seed);
+    // The less room to rise in, the further left it goes.
+    let far = far * (1.6 - 0.6 * (room / up).clamp(0.0, 1.0));
+    let (over, end) = if room >= 40.0 {
+        let up = up.min(room);
+        (vec2(-0.2 * far, -1.1 * up), vec2(-far, -up))
+    } else {
+        (vec2(-0.55 * far, -1.5 * room.max(0.0)), vec2(-far, 90.0 + 50.0 * seed))
+    };
+    let q = 1.0 - (1.0 - p.clamp(0.0, 1.0)).powf(1.4);
+    let sway = 5.0 * (q * std::f32::consts::TAU * (1.0 + seed)).sin();
+    let at = from + over * (2.0 * q * (1.0 - q)) + end * (q * q) + vec2(sway, 0.0);
+    let (left, right) = (page.left() + half, (page.right() - half).max(page.left() + half));
+    let top = from.y.min(page.top() + half);
+    pos2(at.x.clamp(left, right), at.y.clamp(top, (page.bottom() - half).max(top)))
+}
+
+/// How long a sender's picture is ringed as one of theirs sets off.
+const RINGED: f64 = 0.45;
 
 fn seed() -> f32 {
     static N: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
@@ -530,9 +569,10 @@ fn fake(ctx: &egui::Context) {
     arrived(ids[n % ids.len()].clone(), [0, 0, 1, 2, 0, 5, 3, 7, 4, 6][n % 10]);
 }
 
-/// Draws the reactions on their way, in their lane (see `lane`): `page` is between the
-/// top bar and the player bar. They are drawn just over the page, under every window,
-/// menu and popup. Asks for the next frame only while one is.
+/// Draws the reactions on their way, each from its sender's picture (see `Start`): `page`
+/// is between the top bar and the player bar. Called once the frame's pictures are drawn.
+/// They are drawn just over what they set off from, under every window, menu and popup.
+/// Asks for the next frame only while one is.
 pub fn paint(ctx: &egui::Context, page: Rect) {
     fake(ctx);
     let now = ctx.input(|i| i.time);
@@ -555,16 +595,38 @@ pub fn paint(ctx: &egui::Context, page: Rect) {
     let pics = pictures(ctx);
     let p = crate::theme::pal();
     let party = crate::along::party();
-    let frame = ctx.cumulative_frame_nr();
-    let shown_panel = PANEL.lock().unwrap().filter(|(_, at)| frame.saturating_sub(*at) <= 2).map(|(r, _)| r);
-    let lane = lane(page, shown_panel);
-    // (Just over the page's own layer: under the windows, menus and popups over it.)
-    let layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("party-reactions"));
-    ctx.set_sublayer(egui::LayerId::background(), layer);
-    // (A little either side of the lane, for the sender's letter at a reaction's foot.)
-    let painter = ctx.layer_painter(layer).with_clip_rect(lane.expand2(vec2(8.0, 0.0)).intersect(page));
-    for f in sky.flights.iter().filter(|f| f.born <= now) {
+    // (Just over the page's own layer, or the drawer's that a picture is in: under the
+    // windows, menus and popups over it.)
+    let over = |parent: LayerId| {
+        let layer = LayerId::new(parent.order, egui::Id::unique("party-reactions"));
+        ctx.set_sublayer(parent, layer);
+        ctx.layer_painter(layer)
+    };
+    for f in sky.flights.iter_mut().filter(|f| f.born <= now) {
         let t = ((now - f.born) / life) as f32;
+        let start = *f.start.get_or_insert_with(|| Start::of(ctx, &f.from, page));
+        let lane = match start {
+            Start::Lane(lane) => lane,
+            Start::Face(face) => {
+                let (_, scale, alpha) = flight_at(t, f.seed, still);
+                let size = SIZE * scale;
+                let from = face.rect.center();
+                // (Not moving, it is beside them.)
+                let at = if still { thrown(from - vec2(face.rect.width() / 2.0 + SIZE + 60.0 * f.slot, 0.0), 0.0, 0.0, 0.0, size, page) } else { thrown(from, t, f.slot, f.seed, size, page) };
+                let around = face.rect.expand(12.0);
+                let painter = over(face.layer).with_clip_rect(Rect::from_min_max(pos2(page.left(), page.top().min(around.top())), page.max));
+                let since = (now - f.born) / RINGED;
+                if since < 1.0 {
+                    let e = if still { 0.3 } else { since as f32 };
+                    let ring = egui::Stroke::new(2.5 - 1.5 * e, p.accent.gamma_multiply(1.0 - since as f32));
+                    painter.circle_stroke(from, face.rect.width() / 2.0 + 2.0 + 7.0 * e, ring);
+                }
+                painter.image(pics[f.kind].id(), Rect::from_center_size(at, vec2(size, size)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha * Sky::kept(f, now)));
+                continue;
+            }
+        };
+        // (A little either side of the lane, for the sender's letter at a reaction's foot.)
+        let painter = over(LayerId::background()).with_clip_rect(lane.expand2(vec2(8.0, 0.0)).intersect(page));
         let (moved, scale, alpha) = flight_at(t, f.seed, still);
         let size = SIZE * scale;
         let origin = if still {
@@ -874,6 +936,57 @@ mod tests {
         assert_eq!(still, egui::Vec2::ZERO);
     }
 
+    /// Thrown from a face on the rail, a row of the party's list, or one's own corner: it
+    /// starts on the picture, goes left, and none of it is ever past the window's side.
+    #[test]
+    fn one_thrown_from_a_picture_arcs_left_and_never_leaves_the_page() {
+        let page = Rect::from_min_max(pos2(4.0, 66.0), pos2(1276.0, 620.0));
+        let faces = [(1240.0, 144.0), (1240.0, 190.0), (1240.0, 330.0), (1011.0, 210.0), (1100.0, 31.0), (1262.0, 610.0), (20.0, 300.0)];
+        for (x, y) in faces {
+            let from = pos2(x, y);
+            for i in 0..=20 {
+                let (slot, seed) = (i as f32 / 20.0, (i * 7 % 21) as f32 / 20.0);
+                let way = |p: f32| thrown(from, p, slot, seed, SIZE, page);
+                if x + SIZE / 2.0 <= page.right() && x - SIZE / 2.0 >= page.left() && y + SIZE / 2.0 <= page.bottom() {
+                    assert!((way(0.0) - from).length() < 0.01, "{from:?}: starts at {:?}", way(0.0));
+                }
+                for n in 0..=60 {
+                    let size = SIZE * flight_at(n as f32 / 60.0, seed, false).1;
+                    let at = thrown(from, n as f32 / 60.0, slot, seed, size, page);
+                    assert!(at.x + size / 2.0 <= page.right() + 0.01 && at.x - size / 2.0 >= page.left() - 0.01, "{from:?}: {at:?}");
+                    assert!(at.y + size / 2.0 <= page.bottom() + 0.01 && at.y >= y.min(page.top() + size / 2.0) - 0.01, "{from:?}: {at:?}");
+                }
+                if x > 200.0 {
+                    let end = way(1.0);
+                    assert!(from.x - end.x > 60.0, "{from:?}: {end:?}");
+                    // Up where there is room to, down from the top bar.
+                    assert_eq!(end.y < from.y, y > 100.0, "{from:?}: {end:?}");
+                }
+            }
+        }
+    }
+
+    /// Whose picture is in sight throws it; else it rises over the party's button, or in
+    /// the page's corner when that isn't drawn either.
+    #[test]
+    fn a_reaction_starts_at_its_sender_s_picture_or_the_party_s_button() {
+        use crate::party_anchors::{PILL, Place, record};
+        let page = Rect::from_min_max(pos2(4.0, 66.0), pos2(1276.0, 620.0));
+        let ctx = egui::Context::default();
+        let (face, pill) = (Rect::from_center_size(pos2(1240.0, 144.0), vec2(36.0, 36.0)), Rect::from_center_size(pos2(900.0, 660.0), vec2(50.0, 28.0)));
+        let raw = || egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))), ..Default::default() };
+        let draw = |ui: &mut egui::Ui| {
+            assert_eq!(Start::of(ui.ctx(), "a1", page), Start::Lane(lane(page, None)));
+            record(ui, PILL, Place::Panel, pill);
+            record(ui, "a1", Place::Panel, face);
+            assert_eq!(Start::of(ui.ctx(), "a1", page), Start::Face(Anchor { rect: face, layer: ui.layer_id() }));
+            for unseen in ["b2", ""] {
+                assert_eq!(Start::of(ui.ctx(), unseen, page), Start::Lane(lane(page, Some(pill))));
+            }
+        };
+        ctx.run_ui(raw(), draw).textures_delta.clear();
+    }
+
     #[test]
     fn a_reaction_keeps_within_where_it_may_go() {
         let bounds = Rect::from_min_max(pos2(100.0, 70.0), pos2(400.0, 600.0));
@@ -963,11 +1076,13 @@ mod tests {
         // Party's view closed: up the page's right side, from just above the player bar.
         let l = lane(page, None);
         assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (700.0, 1262.0, LANE_WIDE, LANE_HIGH));
-        // Open: up its right side, the same size, whichever row a sender is on (the
-        // host's, at its top, too).
-        let panel = Rect::from_min_max(pos2(990.0, 70.0), pos2(1272.0, 696.0));
-        let l = lane(page, Some(panel));
-        assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (696.0, 1262.0, LANE_WIDE, LANE_HIGH));
+        // Over the party's button, the same size, wherever the bar has it: in the page.
+        let pill = |x: f32| Rect::from_center_size(pos2(x, 740.0), vec2(40.0, 28.0));
+        let l = lane(page, Some(pill(1000.0)));
+        assert_eq!((l.bottom(), l.center().x, l.width(), l.height()), (700.0, 1000.0, LANE_WIDE, LANE_HIGH));
+        for x in [0.0, 1270.0] {
+            assert!(page.shrink2(vec2(LANE_IN, 0.0)).contains_rect(lane(page, Some(pill(x)))), "{x}");
+        }
         // A short window: no higher than the page, nor below it.
         let short = Rect::from_min_max(pos2(8.0, 70.0), pos2(600.0, 300.0));
         let l = lane(short, None);

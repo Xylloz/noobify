@@ -1,0 +1,622 @@
+{
+  "protocol": "noobify-lan-v1",
+  "about": "Test values for docs/lan-transfer-v1.md. The secret is a fixed public test value, never a real one.",
+  "keys": {
+    "secret": "000102030405060708090a0b0c0d0e0f",
+    "salt": "noobify-lan-v1",
+    "request": "5e76263f5425c0fed525524f68321ceecd803b539c6ab4b7dec61043fbad387c",
+    "response": "4182b74d030ef9aa0fa4d4261d29719a8f93282b7e7c2ac8dd02df6b9c4474ac",
+    "id": "1959d961f673d7b7ae130190d048bb8b8a251f9659a01fb1eabd63f6c85e588e",
+    "publicId": "1959d961f673d7b7"
+  },
+  "requests": [
+    {
+      "name": "ping",
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": 1767225600,
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/ping\n\n1767225600\n000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe"
+    },
+    {
+      "name": "manifest",
+      "method": "GET",
+      "path": "/v1/manifest",
+      "range": null,
+      "time": 1767225600,
+      "nonce": "101112131415161718191a1b1c1d1e1f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/manifest\n\n1767225600\n101112131415161718191a1b1c1d1e1f",
+      "auth": "5a1ab78d002dc2c0853c1494648774227f4fc6ff35484de38f3ec255785899d6"
+    },
+    {
+      "name": "track, whole",
+      "method": "GET",
+      "path": "/v1/track/3f1c9a0d5e7b2468ace013579bdf0246",
+      "range": null,
+      "time": 1767225600,
+      "nonce": "202122232425262728292a2b2c2d2e2f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/track/3f1c9a0d5e7b2468ace013579bdf0246\n\n1767225600\n202122232425262728292a2b2c2d2e2f",
+      "auth": "688cc4908c011073835ee2e29da585efecef4fd7797d92bbd3b94b37ba78f2fc"
+    },
+    {
+      "name": "track, middle part",
+      "method": "GET",
+      "path": "/v1/track/3f1c9a0d5e7b2468ace013579bdf0246",
+      "range": "bytes=1000-1999",
+      "time": 1767225605,
+      "nonce": "303132333435363738393a3b3c3d3e3f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/track/3f1c9a0d5e7b2468ace013579bdf0246\nbytes=1000-1999\n1767225605\n303132333435363738393a3b3c3d3e3f",
+      "auth": "463e71ffe4fcf4ee4422d730ef2bd88d7e9099abfb59933ddfb4b784305f00a0"
+    },
+    {
+      "name": "track, last 500 bytes",
+      "method": "GET",
+      "path": "/v1/track/3f1c9a0d5e7b2468ace013579bdf0246",
+      "range": "bytes=-500",
+      "time": 1767225606,
+      "nonce": "404142434445464748494a4b4c4d4e4f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/track/3f1c9a0d5e7b2468ace013579bdf0246\nbytes=-500\n1767225606\n404142434445464748494a4b4c4d4e4f",
+      "auth": "dc883978da08814868617fdf50d1e319c790c4a3051d6b46e696f3b264734d45"
+    },
+    {
+      "name": "art",
+      "method": "GET",
+      "path": "/v1/art/3fa405a8301ace34d11cf44a816080b8f0e49a48fbd048b8aef1543a8c58bdb6",
+      "range": null,
+      "time": 1767225607,
+      "nonce": "505152535455565758595a5b5c5d5e5f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/art/3fa405a8301ace34d11cf44a816080b8f0e49a48fbd048b8aef1543a8c58bdb6\n\n1767225607\n505152535455565758595a5b5c5d5e5f",
+      "auth": "8ea6fb3d3281b03588ce227ea1d71304ce02621e3eec562d3971bbfa5e5db583"
+    },
+    {
+      "name": "other method, signed",
+      "method": "POST",
+      "path": "/v1/manifest",
+      "range": null,
+      "time": 1767225600,
+      "nonce": "606162636465666768696a6b6c6d6e6f",
+      "signedText": "noobify-lan-v1\nPOST\n/v1/manifest\n\n1767225600\n606162636465666768696a6b6c6d6e6f",
+      "auth": "e15bf98bcf3e73f91897c668dbdd874670cb6f7eeddfa64b2f3f5dc32815d069"
+    },
+    {
+      "name": "unknown path, signed",
+      "method": "GET",
+      "path": "/v1/track/../../secret",
+      "range": null,
+      "time": 1767225600,
+      "nonce": "707172737475767778797a7b7c7d7e7f",
+      "signedText": "noobify-lan-v1\nGET\n/v1/track/../../secret\n\n1767225600\n707172737475767778797a7b7c7d7e7f",
+      "auth": "6d85daf85c446ff5c7d138f50e7f4dc669d1b7b7f968e54f644f93fa03231a14"
+    }
+  ],
+  "verdicts": [
+    {
+      "name": "good",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 200,
+      "body": null
+    },
+    {
+      "name": "good, phone clock 300 s behind",
+      "now": 1767225900,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 200,
+      "body": null
+    },
+    {
+      "name": "good, phone clock 300 s ahead",
+      "now": 1767225300,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 200,
+      "body": null
+    },
+    {
+      "name": "signed, 301 s old",
+      "now": 1767225901,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "clock"
+    },
+    {
+      "name": "signed, 301 s ahead",
+      "now": 1767225299,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "clock"
+    },
+    {
+      "name": "signed with the response key",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "7958c5cd6a0e651e629f8588f98f65b54699e93dc803671f5919dfc6b37ec14d",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "signed with another secret",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "368e9ddde183237f71a92f86e534b9d462946aa77f80bca8bccee807edd40faf",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "last hex digit of the signature changed",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eef0",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "signature in upper case",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "C033671C36A0DB54F3194A25FC8152A724E51B73CFF9F25307FFE6B3D888EEFE",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "signature cut short",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888ee",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "nonce in upper case",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090A0B0C0D0E0F",
+      "auth": "30ea340f3b231bc529e4af5a3d0b515590b82fc92aa02afcfa0ec8cdb79d77d0",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "nonce of 15 bytes",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e",
+      "auth": "c5afcbc9720d981145a2c36088a48d0bf58453f25bb1245aa533029933ddfc05",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "time with a leading zero",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "01767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "fa81c5ebd6c909870bdcaf9c47bb41b652542d6dd4b89abbe125bf6b4c4673b5",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "time with a plus sign",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "+1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "88051d71aa530c9fc55db870ee8a9446927afa062701eeaf8f8e0d686eea4ad0",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "path changed after signing",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/manifest",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "path with a query added after signing",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping?x=1",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "method changed after signing",
+      "now": 1767225600,
+      "method": "HEAD",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "range added after signing",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": "bytes=0-",
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "time changed after signing",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225601",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "no signature",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": null,
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "no nonce",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": "1767225600",
+      "nonce": null,
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "no time",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/ping",
+      "range": null,
+      "time": null,
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "auth": "c033671c36a0db54f3194a25fc8152a724e51b73cff9f25307ffe6b3d888eefe",
+      "expect": 401,
+      "body": "auth"
+    },
+    {
+      "name": "other method, signed",
+      "now": 1767225600,
+      "method": "POST",
+      "path": "/v1/manifest",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "606162636465666768696a6b6c6d6e6f",
+      "auth": "e15bf98bcf3e73f91897c668dbdd874670cb6f7eeddfa64b2f3f5dc32815d069",
+      "expect": 405,
+      "body": null
+    },
+    {
+      "name": "unknown path, signed",
+      "now": 1767225600,
+      "method": "GET",
+      "path": "/v1/track/../../secret",
+      "range": null,
+      "time": "1767225600",
+      "nonce": "707172737475767778797a7b7c7d7e7f",
+      "auth": "6d85daf85c446ff5c7d138f50e7f4dc669d1b7b7f968e54f644f93fa03231a14",
+      "expect": 404,
+      "body": null
+    }
+  ],
+  "replay": {
+    "name": "the same signed ping twice",
+    "note": "the first is answered 200, the second (same nonce) 401 with the body auth",
+    "first": 0,
+    "expect": [
+      200,
+      401
+    ],
+    "body": "auth"
+  },
+  "proofs": [
+    {
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "status": 200,
+      "body": "{\"version\":1,\"deviceName\":\"Living Room\",\"trackCount\":2}",
+      "bodySha256": "e2dd6dd6fb64438a27ef3339ba596d17cd541393276bd7fd6425e577dcad0bbc",
+      "proofText": "noobify-lan-v1\n000102030405060708090a0b0c0d0e0f\n200\ne2dd6dd6fb64438a27ef3339ba596d17cd541393276bd7fd6425e577dcad0bbc",
+      "proof": "5864158c3e6f9a5423d8329e00fd7241c332da7f21f632f0e4f5cff68236ec84"
+    },
+    {
+      "nonce": "101112131415161718191a1b1c1d1e1f",
+      "status": 200,
+      "body": "{\"version\":1,\"tracks\":[{\"id\":\"3f1c9a0d5e7b2468ace013579bdf0246\",\"title\":\"Morning Light\",\"artist\":\"The Example Band\",\"album\":\"Test Pressing\",\"durationMs\":201000,\"sizeBytes\":4823051,\"sha256\":\"665ed5e0c5a72abe4fa92b1d65577d785fb8d3a398d7218a462c861a9496208b\",\"mime\":\"audio/mpeg\",\"ext\":\"mp3\",\"artHash\":\"3fa405a8301ace34d11cf44a816080b8f0e49a48fbd048b8aef1543a8c58bdb6\",\"mtime\":1767225000},{\"id\":\"a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5\",\"title\":\"untitled demo\",\"artist\":\"\",\"album\":\"\",\"durationMs\":0,\"sizeBytes\":30114202,\"sha256\":\"09a3d1c4128d0df71827f932b9dd949c9e3d5d50ca8fa159f1a0a7de2f066691\",\"mime\":\"audio/flac\",\"ext\":\"flac\",\"artHash\":null,\"mtime\":1767000000}],\"preparing\":3,\"unknownOrigin\":1,\"overLimit\":0}",
+      "bodySha256": "baecdff02c8b990c4ab52f01cf53bcfce5c37fdb38cdf0596d3f225de22e8a4c",
+      "proofText": "noobify-lan-v1\n101112131415161718191a1b1c1d1e1f\n200\nbaecdff02c8b990c4ab52f01cf53bcfce5c37fdb38cdf0596d3f225de22e8a4c",
+      "proof": "a9e7ca3268a002f6508f4054637d69f60c7dbcf4ac41b66a127399ded8aee778"
+    },
+    {
+      "nonce": "000102030405060708090a0b0c0d0e0f",
+      "status": 401,
+      "body": "{\"error\":\"clock\",\"now\":1767225901}",
+      "bodySha256": "f6e5f1cfde09d368d540daad3fceb3249daa307cc38bc0f3c79e3c685c35ad07",
+      "proofText": "noobify-lan-v1\n000102030405060708090a0b0c0d0e0f\n401\nf6e5f1cfde09d368d540daad3fceb3249daa307cc38bc0f3c79e3c685c35ad07",
+      "proof": "b9ba6252c93d26bc867952c49574979b2abd8e80af01d51c1f0cbc22659a0541",
+      "note": "a signed ping received 301 s after its time: the computer's own clock is in now"
+    },
+    {
+      "nonce": "606162636465666768696a6b6c6d6e6f",
+      "status": 405,
+      "body": "{\"error\":\"method\"}",
+      "bodySha256": "898722e53faee414fae0c986de2fda528487f54872f259510949d53d6662faa6",
+      "proofText": "noobify-lan-v1\n606162636465666768696a6b6c6d6e6f\n405\n898722e53faee414fae0c986de2fda528487f54872f259510949d53d6662faa6",
+      "proof": "7c1843e1533bc77403847bfb335d3f8115f9a4c9e8f4ea78ad6857ec947bf04a"
+    },
+    {
+      "nonce": "707172737475767778797a7b7c7d7e7f",
+      "status": 404,
+      "body": "{\"error\":\"not_found\"}",
+      "bodySha256": "d2dfdc9511fbeaa0701d1f8730f4989313b062ca1b61a2bd8bed8f4f5d654b5d",
+      "proofText": "noobify-lan-v1\n707172737475767778797a7b7c7d7e7f\n404\nd2dfdc9511fbeaa0701d1f8730f4989313b062ca1b61a2bd8bed8f4f5d654b5d",
+      "proof": "24955a1bdec19e20e79495eb6247a1247c844a27945630ec231c7c81b08dfdb2"
+    },
+    {
+      "nonce": "202122232425262728292a2b2c2d2e2f",
+      "status": 409,
+      "body": "{\"error\":\"changed\"}",
+      "bodySha256": "bf2218d3b64ea86420c7189156cc92ff5a0e1f844cc67ba245a81268601f6ee0",
+      "proofText": "noobify-lan-v1\n202122232425262728292a2b2c2d2e2f\n409\nbf2218d3b64ea86420c7189156cc92ff5a0e1f844cc67ba245a81268601f6ee0",
+      "proof": "8e0707f2359760585a9a1344657827d87c0b41090313092d537ec879010831ef"
+    },
+    {
+      "nonce": "505152535455565758595a5b5c5d5e5f",
+      "status": 200,
+      "body": "cover",
+      "bodySha256": "3fa405a8301ace34d11cf44a816080b8f0e49a48fbd048b8aef1543a8c58bdb6",
+      "proofText": "noobify-lan-v1\n505152535455565758595a5b5c5d5e5f\n200\n3fa405a8301ace34d11cf44a816080b8f0e49a48fbd048b8aef1543a8c58bdb6",
+      "proof": "15f0deb81e8347ffb4bc2f3cc60affb09124b2f33c56bca97628ecba12f69245",
+      "note": "the body is the five ASCII bytes of the word, standing in for image bytes; its SHA-256 is also the art hash in the path"
+    }
+  ],
+  "wrongProof": {
+    "name": "a proof made with the request key",
+    "note": "a phone must refuse it",
+    "proof": "b6448b007832dbe9b08fe36e60244cacb637a58e6137125c1925afba30fe474c"
+  },
+  "ranges": {
+    "size": 1000,
+    "cases": [
+      {
+        "header": null,
+        "status": 200,
+        "length": 1000
+      },
+      {
+        "header": "bytes=0-",
+        "status": 206,
+        "start": 0,
+        "end": 999,
+        "contentRange": "bytes 0-999/1000"
+      },
+      {
+        "header": "bytes=0-0",
+        "status": 206,
+        "start": 0,
+        "end": 0,
+        "contentRange": "bytes 0-0/1000"
+      },
+      {
+        "header": "bytes=400-599",
+        "status": 206,
+        "start": 400,
+        "end": 599,
+        "contentRange": "bytes 400-599/1000"
+      },
+      {
+        "header": "bytes=900-",
+        "status": 206,
+        "start": 900,
+        "end": 999,
+        "contentRange": "bytes 900-999/1000"
+      },
+      {
+        "header": "bytes=-100",
+        "status": 206,
+        "start": 900,
+        "end": 999,
+        "contentRange": "bytes 900-999/1000"
+      },
+      {
+        "header": "bytes=-5000",
+        "status": 206,
+        "start": 0,
+        "end": 999,
+        "contentRange": "bytes 0-999/1000"
+      },
+      {
+        "header": "bytes=999-999",
+        "status": 206,
+        "start": 999,
+        "end": 999,
+        "contentRange": "bytes 999-999/1000"
+      },
+      {
+        "header": "bytes=990-5000",
+        "status": 206,
+        "start": 990,
+        "end": 999,
+        "contentRange": "bytes 990-999/1000"
+      },
+      {
+        "header": "bytes=1000-",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=1000-1999",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=-0",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=600-400",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=0-99,200-299",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=abc",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "items=0-99",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes= 0-99",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=+0-99",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      },
+      {
+        "header": "bytes=00000000000000000000001-2",
+        "status": 416,
+        "contentRange": "bytes */1000"
+      }
+    ]
+  },
+  "paths": {
+    "note": "each is signed correctly; the computer answers 404 with the body not_found, and never opens a file for it",
+    "notFound": [
+      "/v1/track/",
+      "/v1/track/..",
+      "/v1/track/../manifest",
+      "/v1/track/..%2f..%2fsecret",
+      "/v1/track/%2e%2e%2fsecret",
+      "/v1/track/%2Fetc%2Fpasswd",
+      "/v1/track//etc/passwd",
+      "/v1/track/C:%5CWindows%5Cwin.ini",
+      "/v1/track/C:/Windows/win.ini",
+      "/v1/track/%5C%5Cserver%5Cshare%5Csong.mp3",
+      "/v1/track/\\\\server\\share\\song.mp3",
+      "/v1/track/3F1C9A0D5E7B2468ACE013579BDF0246",
+      "/v1/track/3f1c9a0d5e7b2468ace013579bdf02467",
+      "/v1/track/3f1c9a0d5e7b2468ace013579bdf0246/",
+      "/v1/track/3f1c9a0d5e7b2468ace013579bdf0246?x=1",
+      "/v1/track/3f1c9a0d5e7b2468ace013579bdf0246%00",
+      "/v1/art/..%2f..%2fsecret",
+      "/v1/art/3FA405A8301ACE34D11CF44A816080B8F0E49A48FBD048B8AEF1543A8C58BDB6",
+      "/v1/ping/",
+      "/v1//ping",
+      "/V1/ping",
+      "/v2/ping",
+      "/v1/manifest?all=1",
+      "//v1/ping",
+      "http://example.invalid/v1/ping",
+      "*"
+    ]
+  },
+  "etag": {
+    "sha256": "665ed5e0c5a72abe4fa92b1d65577d785fb8d3a398d7218a462c861a9496208b",
+    "etag": "\"665ed5e0c5a72abe4fa92b1d65577d785fb8d3a398d7218a462c861a9496208b\""
+  },
+  "bonjour": {
+    "type": "_noobify._tcp",
+    "instance": "Noobify 1959",
+    "txt": {
+      "v": "1",
+      "id": "1959d961f673d7b7"
+    }
+  },
+  "bodies": {
+    "auth": "{\"error\":\"auth\"}",
+    "busy": "{\"error\":\"busy\"}"
+  }
+}

@@ -359,6 +359,18 @@ pub fn reveal(file: &std::path::Path) -> std::io::Result<()> {
     outside(Command::new(explorer()).raw_arg(format!("/select,\"{}\"", file.display()))).map(drop)
 }
 
+/// Asks Wallpaper Engine for something by its own command line: `program` is its own, found
+/// and checked where Steam has it, and nothing in between reads what it is given. It is a
+/// window of the listener's, not a helper: it goes on after noobify closes. (Never in a test
+/// run, which changes nobody's desktop: only said.)
+pub fn ask_wallpaper_engine(program: &std::path::Path, args: &[std::ffi::OsString]) -> std::io::Result<()> {
+    if cfg!(test) || crate::offscreen() {
+        crate::trace("would ask Wallpaper Engine for a wallpaper");
+        return Ok(());
+    }
+    outside(Command::new(program).args(args)).map(drop)
+}
+
 /// Ends a helper and everything it started. yt-dlp's program is a launcher that runs
 /// the real yt-dlp as a second process: ending the launcher alone leaves that one
 /// working, and holding open the pipe its output comes through, so whatever reads it

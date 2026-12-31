@@ -31,6 +31,7 @@ pub enum Act {
     Repeat,
     Like,
     Search,
+    Find,
     Home,
     Dig,
     NowPlaying,
@@ -118,7 +119,7 @@ macro_rules! alt {
 }
 
 /// Every shortcut, in the order the sheet lists them.
-pub const ALL: [Shortcut; 31] = [
+pub const ALL: [Shortcut; 33] = [
     s(Act::PlayPause, Key::Space, Held::Nothing, "Space", "Play or pause", PLAYBACK, false),
     s(Act::Next, Key::ArrowRight, Held::Ctrl, ctrl!("→"), "Next song (or chapter)", PLAYBACK, false),
     s(Act::Prev, Key::ArrowLeft, Held::Ctrl, ctrl!("←"), "Previous song (or chapter)", PLAYBACK, false),
@@ -135,6 +136,10 @@ pub const ALL: [Shortcut; 31] = [
     s(Act::NowPlaying, Key::N, Held::Nothing, "N", "Now Playing, and back", GOING, false),
     s(Act::Search, Key::Slash, Held::Nothing, "/", "Search", GOING, false),
     s(Act::Search, Key::K, Held::Ctrl, ctrl!("K"), "Search", GOING, true),
+    // (As a browser's address bar.)
+    s(Act::Search, Key::L, Held::Ctrl, ctrl!("L"), "Search", GOING, true),
+    // The page's own box (a list's Filter, Settings' search), else the search box.
+    s(Act::Find, Key::F, Held::Ctrl, ctrl!("F"), "Find on this page", GOING, true),
     s(Act::Queue, Key::Q, Held::Nothing, "Q", "Show or hide the queue", GOING, false),
     s(Act::PageBack, Key::ArrowLeft, Held::Alt, alt!("←"), "Back (or the mouse's back button)", GOING, false),
     s(Act::PageForward, Key::ArrowRight, Held::Alt, alt!("→"), "Forward", GOING, false),
@@ -157,8 +162,7 @@ pub const ALL: [Shortcut; 31] = [
 ];
 
 /// What is done with a key or the mouse that is no `Shortcut` of the list above
-/// (each is heard where it happens: Settings' search box, the video, the volume
-/// slider, whatever is open), listed in the sheet with them all the same.
+/// (each is heard where it happens: the video, the volume slider, whatever is open), listed in the sheet with them all the same.
 pub struct Also {
     /// As shown, like a shortcut's keys.
     pub keys: &'static str,
@@ -168,10 +172,9 @@ pub struct Also {
 
 /// Those, in the order the sheet lists them, after their group's shortcuts. Kept
 /// short: the sheet leaves a row's keys out rather than write over its words.
-pub const ALSO: [Also; 4] = [
+pub const ALSO: [Also; 3] = [
     Also { keys: "Scroll", what: "Volume, over its slider", group: PLAYBACK },
     Also { keys: "Double-click", what: "Video full screen", group: PLAYBACK },
-    Also { keys: ctrl!("F"), what: "Search in Settings", group: GOING },
     Also { keys: "Esc", what: "Close what's open", group: GOING },
 ];
 
@@ -205,6 +208,10 @@ pub enum Anywhere {
     Next,
     Louder,
     Quieter,
+    /// The overlay (see `overlay`): shown or hidden, clicks going through it, its next layout.
+    Overlay,
+    ClickThrough,
+    OverlayLayout,
 }
 
 /// A key and the modifiers held with it, as Windows' `RegisterHotKey` takes them:
@@ -327,9 +334,15 @@ pub struct Global {
 /// and after, up and down for the volume. Neither macOS nor the Cmd+Option shortcuts
 /// of apps use those; Shift is held too because Ctrl+Option alone with these keys is
 /// what window managers (Rectangle, Magnet) move windows with.
-const fn globals(mac: bool) -> [Global; 5] {
+///
+/// The overlay's have Shift as well, F9 to F11: next to the others, and three held keys are
+/// what a hand in a game doesn't come by. On a Mac, Space, Backspace and Page Down.
+const fn globals(mac: bool) -> [Global; 8] {
     const fn on(mac: bool, pc: u16, mac_key: u16) -> Combo {
         if mac { Combo { ctrl: true, alt: true, shift: true, vk: mac_key } } else { Combo::ctrl_alt(pc) }
+    }
+    const fn all(mac: bool, pc: u16, mac_key: u16) -> Combo {
+        Combo { ctrl: true, alt: true, shift: true, vk: if mac { mac_key } else { pc } }
     }
     [
         Global { act: Anywhere::PlayPause, default: on(mac, 0x75, 0x0D), repeat: false, what: "Play or pause" },
@@ -337,10 +350,13 @@ const fn globals(mac: bool) -> [Global; 5] {
         Global { act: Anywhere::Prev, default: on(mac, 0x76, 0x25), repeat: false, what: "Previous song" },
         Global { act: Anywhere::Louder, default: on(mac, 0x7A, 0x26), repeat: true, what: "noobify louder" },
         Global { act: Anywhere::Quieter, default: on(mac, 0x79, 0x28), repeat: true, what: "noobify quieter" },
+        Global { act: Anywhere::Overlay, default: all(mac, 0x78, 0x20), repeat: false, what: "Show or hide the overlay" },
+        Global { act: Anywhere::ClickThrough, default: all(mac, 0x79, 0x08), repeat: false, what: "Overlay click-through" },
+        Global { act: Anywhere::OverlayLayout, default: all(mac, 0x7A, 0x22), repeat: false, what: "Next overlay layout" },
     ]
 }
 
-pub const GLOBAL: [Global; 5] = globals(cfg!(target_os = "macos"));
+pub const GLOBAL: [Global; 8] = globals(cfg!(target_os = "macos"));
 
 /// The Alt key as it is called here: Option on a Mac.
 pub const ALT: &str = if cfg!(target_os = "macos") { "Option" } else { "Alt" };
@@ -360,6 +376,12 @@ pub struct Chosen {
     next: Option<Combo>,
     louder: Option<Combo>,
     quieter: Option<Combo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay: Option<Combo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    click_through: Option<Combo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlay_layout: Option<Combo>,
 }
 
 impl Chosen {
@@ -370,6 +392,9 @@ impl Chosen {
             Anywhere::Next => &mut self.next,
             Anywhere::Louder => &mut self.louder,
             Anywhere::Quieter => &mut self.quieter,
+            Anywhere::Overlay => &mut self.overlay,
+            Anywhere::ClickThrough => &mut self.click_through,
+            Anywhere::OverlayLayout => &mut self.overlay_layout,
         }
     }
 
@@ -970,6 +995,22 @@ mod tests {
         assert!(press(Key::Minus, egui::Modifiers::NONE).is_empty());
     }
 
+    /// Ctrl+L goes to the search box, as Ctrl+K does; Ctrl+F to what finds things on the
+    /// page. Neither is the plain key's (L likes the song), and both work while typing.
+    #[test]
+    fn ctrl_l_searches_and_ctrl_f_finds_on_the_page() {
+        assert_eq!(press(Key::L, egui::Modifiers::COMMAND), [Act::Search]);
+        assert_eq!(press(Key::F, egui::Modifiers::COMMAND), [Act::Find]);
+        assert_eq!(press(Key::L, egui::Modifiers::NONE), [Act::Like]);
+        assert!(press(Key::F, egui::Modifiers::NONE).is_empty());
+        assert!(ALL.iter().filter(|s| s.held == Held::Ctrl && matches!(s.key, Key::L | Key::F)).all(|s| s.typing));
+        // The page's box takes it where there is one; the search box anywhere else.
+        // (That they do: `views::sweep`, by the app itself.)
+        let views = include_str!("views.rs").replace("\r\n", "\n");
+        assert!(views.contains("if keys::hit(ui.ctx(), Hot::Find) {\n                                        at.request_focus();"));
+        assert_eq!(views[..views.find("#[cfg(test)]").unwrap()].matches("|| self.finds_up_top(ui.ctx())").count(), 2, "the search box, and its glass alone");
+    }
+
     /// Each shortcut is shown with the modifier that works it: Command on a Mac, where
     /// `pressed` takes egui's `command` for `Held::Ctrl`, and Ctrl elsewhere.
     #[test]
@@ -992,8 +1033,7 @@ mod tests {
         assert_eq!((alt!("←"), keys(Act::PageBack)), (format!("{ALT}+←").as_str(), format!("{ALT}+←").as_str()));
     }
 
-    /// The sheet lists what the keys of `ALL` don't cover: Settings' search, Esc,
-    /// the video's double-click and the wheel over the volume, each in a group the
+    /// The sheet lists what the keys of `ALL` don't cover: Esc, the video's double-click and the wheel over the volume, each in a group the
     /// sheet draws, in words short enough to keep its keys beside them.
     #[test]
     fn the_sheet_lists_what_is_done_without_a_shortcut_of_the_list() {
@@ -1003,7 +1043,6 @@ mod tests {
             [
                 ("Scroll", "Volume, over its slider", PLAYBACK),
                 ("Double-click", "Video full screen", PLAYBACK),
-                (if cfg!(target_os = "macos") { "Cmd+F" } else { "Ctrl+F" }, "Search in Settings", GOING),
                 ("Esc", "Close what's open", GOING),
             ]
         );
@@ -1071,7 +1110,7 @@ mod tests {
             assert_eq!(chosen.combo(g.act), g.default);
         }
         // Windows' and Linux's, as they were.
-        assert_eq!(globals(false).map(|g| g.default.name_as(false)), ["Ctrl+Alt+F6", "Ctrl+Alt+F9", "Ctrl+Alt+F7", "Ctrl+Alt+F11", "Ctrl+Alt+F10"]);
+        assert_eq!(globals(false).map(|g| g.default.name_as(false)), ["Ctrl+Alt+F6", "Ctrl+Alt+F9", "Ctrl+Alt+F7", "Ctrl+Alt+F11", "Ctrl+Alt+F10", "Ctrl+Alt+Shift+F9", "Ctrl+Alt+Shift+F10", "Ctrl+Alt+Shift+F11"]);
         let mac = cfg!(target_os = "macos");
         assert_eq!(GLOBAL.map(|g| (g.act, g.default, g.repeat, g.what)), globals(mac).map(|g| (g.act, g.default, g.repeat, g.what)));
         assert_eq!(GLOBAL.map(|g| g.default.name()), globals(mac).map(|g| g.default.name_as(mac)));
@@ -1089,14 +1128,14 @@ mod tests {
             assert!(!(0x70..=0x87).contains(&vk), "{} is an F-key", g.default.name_as(true));
             assert!(ctrl && alt && shift, "{} is without Shift", g.default.name_as(true));
             // (Nothing `refuse` turns away: a key that types nothing, none the system keeps.)
-            assert!(matches!(vk, 0x0D | 0x25..=0x28), "{vk:#x}");
+            assert!(matches!(vk, 0x08 | 0x0D | 0x20 | 0x22 | 0x25..=0x28), "{vk:#x}");
             assert!(macs[n + 1..].iter().all(|o| o.default != g.default), "{} twice", g.default.name_as(true));
             assert!(g.default.name_as(true).starts_with("Ctrl+Option+Shift+") && !g.default.name_as(true).contains("Alt"));
             // What each does, and whether it goes on while held, is as everywhere.
             let pc = &globals(false)[n];
             assert!(g.act == pc.act && g.repeat == pc.repeat && g.what == pc.what);
         }
-        assert_eq!(macs.map(|g| g.default.name_as(true)), ["Ctrl+Option+Shift+Enter", "Ctrl+Option+Shift+→", "Ctrl+Option+Shift+←", "Ctrl+Option+Shift+↑", "Ctrl+Option+Shift+↓"]);
+        assert_eq!(macs.map(|g| g.default.name_as(true)), ["Ctrl+Option+Shift+Enter", "Ctrl+Option+Shift+→", "Ctrl+Option+Shift+←", "Ctrl+Option+Shift+↑", "Ctrl+Option+Shift+↓", "Ctrl+Option+Shift+Space", "Ctrl+Option+Shift+Backspace", "Ctrl+Option+Shift+PgDn"]);
         assert_eq!(c("cas", 0x77).name_as(true), "Ctrl+Option+Shift+F8");
         assert_eq!(c("cs", 0x77).name_as(true), "Ctrl+Shift+F8");
         assert_eq!(ALT, if cfg!(target_os = "macos") { "Option" } else { "Alt" });
@@ -1109,8 +1148,8 @@ mod tests {
         } else {
             assert_eq!(chosen.combo(Anywhere::Quieter), c("ca", 0x79));
         }
-        // Windows' and Linux's are without Shift, as they were.
-        assert!(globals(false).iter().all(|g| g.default.ctrl && g.default.alt && !g.default.shift));
+        // Windows' and Linux's are without Shift, as they were; the overlay's have it.
+        assert!(globals(false).iter().enumerate().all(|(i, g)| g.default.ctrl && g.default.alt && g.default.shift == (i >= 5)));
         let kept: Chosen = serde_json::from_str(r#"{"louder":{"ctrl":true,"alt":true,"shift":false,"vk":122}}"#).unwrap();
         assert_eq!(kept.combo(Anywhere::Louder), c("ca", 0x7A));
     }

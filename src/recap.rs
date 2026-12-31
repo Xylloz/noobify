@@ -1319,7 +1319,7 @@ impl App {
             let s = &r.stretch;
             let saved = r.saved || self.playlists.iter().any(|c| c.name == r.mix_name());
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if saved { "See its recap" } else { "See its recap: its mix isn't saved yet" });
+            let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if saved { "See its recap" } else { "See its recap: its mix isn't saved yet" });
             if resp.hovered() {
                 ui.painter().rect_filled(rect, 8.0, p.hover);
             }
@@ -1334,17 +1334,45 @@ impl App {
             }
             let left = mark.right() + 10.0;
             let mid = rect.center().y;
-            let who = r.name.clone().or_else(|| party_log::with_names(&s.others()).map(|n| format!("With {n}"))).unwrap_or_else(|| "A listening party".to_owned());
-            font_in(ui, Rect::from_min_max(pos2(left, mid - 17.0), pos2(rect.right() - 6.0, mid - 1.0)), &who, FontId::new(14.0, theme::bold()), p.text);
+            let whos = r.name.clone().map_or_else(|| past_with(&s.others()), |name| vec![name]);
+            let words = Rect::from_min_max(pos2(left, mid - 17.0), pos2(rect.right() - 6.0, mid - 1.0));
+            let font = FontId::new(14.0, theme::bold());
+            let who = fitting(ui, &whos, &font, words.width());
+            font_in(ui, words, who, font, p.text);
             let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), today);
             let n = s.counted_len();
-            let sub = format!("{day} \u{b7} {n} song{} \u{b7} {}", if n == 1 { "" } else { "s" }, crate::stats::length(s.length()));
-            text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2(rect.right() - 6.0, mid + 17.0)), &sub, 12.0, p.dim);
+            let long = crate::stats::length(s.length());
+            let subs = [format!("{day} \u{b7} {n} song{} \u{b7} {long}", if n == 1 { "" } else { "s" }), format!("{day} \u{b7} {long}"), day];
+            let sub = fitting(ui, &subs, &FontId::proportional(12.0), words.width());
+            text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2(rect.right() - 6.0, mid + 17.0)), sub, 12.0, p.dim);
+            // (What there was no room for is said when it is pointed at.)
+            if (who, sub) != (&whos[0], &subs[0]) {
+                resp = resp.on_hover_text(format!("{}\n{}", whos[0], subs[0]));
+            }
             if resp.clicked() {
                 party_log::show(Some(r.id()));
             }
         }
     }
+}
+
+/// Who a party without a name was with, in fewer and fewer words.
+fn past_with(names: &[String]) -> Vec<String> {
+    let Some(all) = party_log::with_names(names) else { return vec!["A listening party".to_owned()] };
+    let mut ways = vec![format!("With {all}"), all];
+    if let [first, second, rest @ ..] = names {
+        if !rest.is_empty() {
+            ways.push(format!("{first}, {second} +{}", rest.len()));
+        }
+        ways.push(format!("{first} +{}", rest.len() + 1));
+    }
+    ways
+}
+
+/// The first of `ways` to say something that is no wider than `wide`: the last, if none is.
+fn fitting<'a>(ui: &Ui, ways: &'a [String], font: &FontId, wide: f32) -> &'a String {
+    let fits = |way: &&String| ui.painter().layout_no_wrap((*way).clone(), font.clone(), Color32::WHITE).size().x <= wide;
+    ways.iter().find(fits).unwrap_or(&ways[ways.len() - 1])
 }
 
 /// The widths of "Who was there"'s columns: the names, then each figure.

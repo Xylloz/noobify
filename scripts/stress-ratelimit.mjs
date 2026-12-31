@@ -6,7 +6,8 @@
 //   A  Nothing reaches YouTube while it holds noobify off (the listener's own songs
 //      included), and songs already here play at once.
 //   B  A song not here plays from SoundCloud on the first click, within 3 s; with no
-//      free copy of the record there, its closest take plays, said so on screen; with
+//      free copy of the record there, no other take of it plays by itself: it says so and
+//      offers the closest, which plays once asked for and is never kept as the song; with
 //      only Go+ previews, it says there is no playable copy.
 //   C  SoundCloud's upload played is the record itself: never a Go+ preview, a cover,
 //      a remix, a slowed or karaoke take, or a fan's copy over the artist's own.
@@ -35,7 +36,8 @@ const exe = path.resolve(repo, arg("--exe", "target-ratelimit-fix/release/noobif
 const keep = process.argv.includes("--keep");
 const FIRST_CLICK_MS = 3000;
 const BANKED_MS = 500;
-const CLOSEST_TAKE = "Couldn't find an official SoundCloud release — playing closest match";
+// (The machine by the name its system gives it: see src/os.rs.)
+const ONLY_TAKES = /^YouTube is limiting this (PC|Mac|computer); SoundCloud only has edits\/remixes for this track$/;
 const NO_SOUND_COPY = "No playable copy found on SoundCloud while YouTube is limited";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -149,8 +151,8 @@ function pool(s) {
     }
     case "covers-only":
       // No free copy of the record (nor a fan's, which would count as one): the closest
-      // take, its artist's live one, plays.
-      return { collection: [...previews(base + 1, 10), ...takes, ...more.filter((t) => t.id !== base + 18), ...previews(base + 30, 2)], expect: [base + 17], fixtures: [base + 17] };
+      // take, the first of the record's own length, is offered.
+      return { collection: [...previews(base + 1, 10), ...takes, ...more.filter((t) => t.id !== base + 18), ...previews(base + 30, 2)], expect: [base + 11], fixtures: [base + 11] };
     case "goplus-only":
       return { collection: previews(base + 1, 25), expect: [], fixtures: [] };
     default:
@@ -220,9 +222,9 @@ async function report() {
 }
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // A click on a song: how long until it plays, or says why it can't.
-async function click(s, limit = 20_000) {
+async function click(s, limit = 20_000, how = "rl-play") {
   const from = lines().length;
-  say(`rl-play ${line(s)}`);
+  say(`${how} ${line(s)}`);
   const t0 = Number((await saw(new RegExp(`picked ${esc(s.uri)} (\\d+)`), 20_000, { from }))[1]);
   const until = Date.now() + limit;
   while (Date.now() < until) {
@@ -279,7 +281,11 @@ try {
   const goplus = SONGS.find((s) => s.kind === "goplus-only");
   const guessClick = await click(covers);
   await sleep(800);
-  const guessStatus = await status();
+  const unasked = (await report()).served.map(String).filter((id) => expect.get(covers.uri).includes(id));
+  const takeClick = await click(covers, 20_000, "rl-take");
+  const takeKept = (await report()).take_kept;
+  // (Said to be on SoundCloud until it is clicked and turns out not to be.)
+  say(`rl-found ${goplus.uri}`);
   const goplusClick = await click(goplus);
   await sleep(1500);
   const holdTo = await report();
@@ -303,7 +309,7 @@ try {
   const after = await report();
 
   console.log("\n--- telemetry ---");
-  console.log(JSON.stringify({ pretendClick, clicks: clicks.map((c) => `${c.title}: ${c.how} ${c.ms} ms`), banked: banked.map((c) => `${c.title}: ${c.how} ${c.ms} ms`), guessClick, goplusClick, afterClick, backMs, holdTo, back, after: { yt_fetches: after.yt_fetches, heard_from: after.heard_from } }, null, 1));
+  console.log(JSON.stringify({ pretendClick, clicks: clicks.map((c) => `${c.title}: ${c.how} ${c.ms} ms`), banked: banked.map((c) => `${c.title}: ${c.how} ${c.ms} ms`), guessClick, takeClick, goplusClick, afterClick, backMs, holdTo, back, after: { yt_fetches: after.yt_fetches, heard_from: after.heard_from } }, null, 1));
   console.log("--- asserts ---");
   // A
   check(pretendTo.yt_attempts === pretendFrom.yt_attempts, "A: nothing asked of YouTube while it pretends to limit noobify (storm and a click)", `${pretendTo.yt_attempts - pretendFrom.yt_attempts} asked`);
@@ -314,9 +320,10 @@ try {
   const slow = clicks.filter((c) => c.how !== "plays" || c.ms > FIRST_CLICK_MS);
   const ms = clicks.map((c) => c.ms).sort((a, b) => a - b);
   check(slow.length === 0, `B: ${clicks.length} songs not here play from SoundCloud on the first click within ${FIRST_CLICK_MS} ms`, slow.length ? slow.map((c) => `${c.title} ${c.how} ${c.ms} ms`).join("; ") : `p50 ${ms[Math.floor(ms.length / 2)]} ms, max ${ms[ms.length - 1]} ms`);
-  check(guessClick.how === "plays", "B: a song with no free record plays its closest take", `${guessClick.how} in ${guessClick.ms} ms`);
-  check(holdTo.notices.includes(CLOSEST_TAKE) && guessStatus.shown?.toast === CLOSEST_TAKE, "B: ...and says so on screen", `toast: ${guessStatus.shown?.toast}`);
+  check(guessClick.how === "failed" && ONLY_TAKES.test(guessClick.error) && unasked.length === 0, "B: a song with no free record isn't played by another take, and says why", `${guessClick.how}: ${guessClick.error}`);
+  check(takeClick.how === "plays" && takeKept === false, "B: ...its closest take plays once asked for, and isn't kept as the song", `${takeClick.how} in ${takeClick.ms} ms, kept: ${takeKept}`);
   check(goplusClick.how === "failed" && heldStatus.failed && (goplusClick.error === NO_SOUND_COPY), "B: a song with only Go+ previews says there's no playable copy", `${goplusClick.how}: ${goplusClick.error}`);
+  check(holdTo.current === goplus.uri && holdTo.heard_from === null, "B: ...and is no longer said to be from SoundCloud", `${holdTo.heard_from}`);
   // C
   const served = holdTo.served.map(String);
   const allowed = new Set([...expect.values()].flat());

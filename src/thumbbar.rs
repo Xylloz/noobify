@@ -142,7 +142,7 @@ mod win {
     use windows_sys::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, THB_FLAGS, THB_ICON, THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON, ICONINFO, MSGFLT_ALLOW, RegisterWindowMessageW, SM_CXSMICON, WM_COMMAND, WM_NCDESTROY,
+        ChangeWindowMessageFilterEx, CreateIconIndirect, DestroyIcon, GetSystemMetrics, HICON, ICONINFO, MSGFLT_ALLOW, RegisterWindowMessageW, SM_CXSMICON, WM_COMMAND, WM_ENDSESSION, WM_NCDESTROY,
     };
     use windows_sys::core::GUID;
 
@@ -525,7 +525,7 @@ mod win {
     }
 
     /// noobify's window procedure, ahead of winit's: the buttons' clicks, Explorer
-    /// making the taskbar button, and the window going away. Everything else passes.
+    /// making the taskbar button, Windows shutting down, and the window going away. Everything else passes.
     unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
         // SAFETY: `data` is the boxed Inner, alive while the subclass is installed.
         let inner = unsafe { &*(data as *const Inner) };
@@ -550,6 +550,9 @@ mod win {
             }
         } else if msg == inner.created_msg && msg != 0 {
             inner.on_button_created();
+        } else if msg == WM_ENDSESSION && wparam != 0 {
+            // (Windows shuts down or signs out, and ends noobify right after this.)
+            crate::crash::ended();
         } else if msg == WM_NCDESTROY {
             inner.destroyed.set(true);
             inner.recreate.set(false);

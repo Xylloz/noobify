@@ -201,6 +201,9 @@ pub fn test_profile() -> PathBuf {
     HOME.get_or_init(|| {
         let home = test_run().join("profile");
         unsafe { std::env::set_var("APPDATA", &home) };
+        // (There as it is once noobify has started: a test run by itself found no folder
+        // to keep anything in.)
+        let _ = std::fs::create_dir_all(home.join("noobify"));
         home
     })
     .clone()

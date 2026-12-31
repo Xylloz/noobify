@@ -496,9 +496,8 @@ fn show_with(ui: &mut Ui, who: &Who, body: &Body, tools: Option<&Tools>, taste: 
                     }
                     (Body::Asking, _) => {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-                        egui::Spinner::new().size(20.0).color(p.dim).paint_at(ui, Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(20.0, 20.0)));
+                        crate::spinner::Spinner::new().size(20.0).color(p.dim).paint_at(ui, Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(20.0, 20.0)));
                         ui.painter().text(rect.center() + vec2(0.0, 20.0), Align2::CENTER_CENTER, format!("Asking {}'s noobify…", who.name), FontId::proportional(12.5), p.dim);
-                        ui.ctx().request_repaint();
                     }
                     (Body::Note { icon, title, sub, button }, _) => {
                         if note(ui, icon, title, sub, *button) {
@@ -1221,7 +1220,7 @@ fn small_picture(ui: &mut Ui, who: &Who, card: &Card, made: &crate::poster::Made
             if small.failed {
                 ui.painter().text(at.center(), Align2::CENTER_CENTER, "Couldn't be drawn", FontId::proportional(11.5), p.dim);
             } else {
-                egui::Spinner::new().size(18.0).color(p.dim).paint_at(ui, Rect::from_center_size(at.center(), vec2(18.0, 18.0)));
+                crate::spinner::Spinner::new().size(18.0).color(p.dim).paint_at(ui, Rect::from_center_size(at.center(), vec2(18.0, 18.0)));
             }
         }
     }

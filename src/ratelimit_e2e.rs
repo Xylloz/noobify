@@ -64,13 +64,13 @@ pub fn fill(source: &crate::youtube::Source, file: &mut impl std::io::Write, byt
             let id = id.trim_start_matches("soundcloud:");
             (&crate::limits::SOUNDCLOUD, dir.join(format!("sc-{id}.wav")))
         }
-        Source::Video(id, _) => (&crate::limits::YOUTUBE, dir.join(format!("yt-{id}.wav"))),
-        Source::Match(_, _, key, _) => (&crate::limits::YOUTUBE, dir.join(format!("yt-{key}.wav"))),
+        Source::Video(id, _) => (&crate::limits::YOUTUBE_MEDIA, dir.join(format!("yt-{id}.wav"))),
+        Source::Match(_, _, key, _) => (&crate::limits::YOUTUBE_MEDIA, dir.join(format!("yt-{key}.wav"))),
     };
     if of.limited() {
         return None;
     }
-    if std::ptr::eq(of, &crate::limits::YOUTUBE) {
+    if std::ptr::eq(of, &crate::limits::YOUTUBE_MEDIA) {
         // (As the gate counts what is asked of YouTube.)
         crate::limits::e2e_counts::attempted("YouTube");
         YT_FETCHES.fetch_add(1, Ordering::Relaxed);
@@ -89,6 +89,9 @@ pub fn fill(source: &crate::youtube::Source, file: &mut impl std::io::Write, byt
     bytes.store(data.len() as u64, Ordering::Relaxed);
     Some(Some(of))
 }
+
+/// YouTube's gates, by name.
+const GATES: [&str; 2] = ["YouTube", "YouTube browse"];
 
 /// The player told the listener this (see `youtube::notice`).
 pub fn noticed(words: &str) {
@@ -123,7 +126,7 @@ fn report(player: &PlayerHandle) -> Value {
     drop(s);
     let poisoned = lock(&PLAYED).iter().filter(|(q, secs)| crate::youtube::matched_soundcloud(q, *secs)).count();
     serde_json::json!({
-        "yt_attempts": crate::limits::e2e_counts::attempts("YouTube"),
+        "yt_attempts": GATES.iter().map(|gate| crate::limits::e2e_counts::attempts(gate)).sum::<usize>(),
         "yt_fetches": YT_FETCHES.load(Ordering::Relaxed),
         "yt_limited": crate::youtube::refused(),
         "sc_attempts": crate::limits::e2e_counts::attempts("SoundCloud"),
@@ -136,6 +139,7 @@ fn report(player: &PlayerHandle) -> Value {
         "storms": STORMS.load(Ordering::Relaxed),
         "current": current.as_ref().map(|t| t.uri.clone()),
         "heard_from": current.as_ref().and_then(crate::standin::heard_from),
+        "take_kept": current.as_ref().is_some_and(crate::youtube::is_banked),
         "failed": failed,
         "error": error,
         "sounds": sounds,
@@ -160,19 +164,24 @@ pub fn line(what: &str, rest: &str, player: &PlayerHandle) -> Option<Result<(), 
         "yt-refuse" => {
             let (why, secs) = rest.split_once(' ').unwrap_or((rest, "600"));
             let why = if why == "bot" { crate::limits::Why::Bot } else { crate::limits::Why::TooMany };
-            crate::limits::YOUTUBE.e2e_hold(why, secs.trim().parse().unwrap_or(600));
+            // (Everything of YouTube's: songs and lists, each its own gate.)
+            for gate in [&crate::limits::YOUTUBE_MEDIA, &crate::limits::YOUTUBE_BROWSE] {
+                gate.e2e_hold(why, secs.trim().parse().unwrap_or(600));
+            }
             crate::e2e::said(&format!("yt-refused {}", crate::youtube::refused()));
             Ok(())
         }
         "yt-probe-result" => {
             let found = if rest.trim() == "back" { crate::limits::Probe::Back } else { crate::limits::Probe::Refused(None) };
-            crate::limits::e2e_counts::probe_finds("YouTube", found);
+            for gate in GATES {
+                crate::limits::e2e_counts::probe_finds(gate, found);
+            }
             Ok(())
         }
         "yt-pretend" => {
             match rest.trim().parse::<u64>() {
-                Ok(0) => crate::limits::e2e_unpretend("YouTube"),
-                Ok(mins) => crate::limits::pretend("YouTube", mins, crate::now_secs()),
+                Ok(0) => GATES.iter().for_each(|gate| crate::limits::e2e_unpretend(gate)),
+                Ok(mins) => GATES.iter().for_each(|gate| crate::limits::pretend(gate, mins, crate::now_secs())),
                 Err(_) => return Some(Err("yt-pretend <mins>".into())),
             }
             Ok(())
@@ -185,6 +194,15 @@ pub fn line(what: &str, rest: &str, player: &PlayerHandle) -> Option<Result<(), 
             lock(&PLAYED).push((format!("{} - {}", t.artists, t.name), t.duration_ms / 1000));
             crate::e2e::said(&format!("picked {} {}", t.uri, unix_ms()));
             player.play_tracks(vec![t], 0);
+        }),
+        // "Play closest take" for the song on now, as the offer's button does it.
+        "rl-take" => song_of(rest).and_then(|t| {
+            if !crate::youtube::choose_take(&t) {
+                return Err("no take is offered".into());
+            }
+            crate::e2e::said(&format!("picked {} {}", t.uri, unix_ms()));
+            player.load_chosen();
+            Ok(())
         }),
         "rl-storm" => song_of(rest).map(|t| {
             STORMS.fetch_add(1, Ordering::Relaxed);
@@ -201,6 +219,12 @@ pub fn line(what: &str, rest: &str, player: &PlayerHandle) -> Option<Result<(), 
             crate::pool::spawn(move || drop(crate::youtube::mix("dQw4w9WgXcQ")));
             crate::standin::want(crate::standin::Tier::Page, &[t]);
         }),
+        // A stand-in found for the song a while ago, no longer there: what a click on it
+        // finds out.
+        "rl-found" => {
+            crate::standin::found_there(rest.trim());
+            Ok(())
+        }
         "ratelimit-report" => {
             crate::e2e::said(&format!("ratelimit {}", report(player)));
             Ok(())

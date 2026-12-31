@@ -63,8 +63,28 @@ fn wanted(key: &str, id: &str) -> bool {
     PICKING.lock().unwrap().as_ref().is_some_and(|p| p.key == key && p.picked.as_ref().is_none_or(|(picked, at)| picked == id && at.elapsed() < PICKED_FOR))
 }
 
+/// When versions were picked lately.
+static PICKS: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
+/// More picked than this within `SWITCHING` is trying them out one after another: each
+/// is asked for as it is played, and no more is asked for others beside it.
+const SWITCHES: usize = 2;
+const SWITCHING: Duration = Duration::from_secs(60);
+
+/// Whether nothing is got ready now, however likely: YouTube is asked a lot already, by
+/// songs changed quickly or by versions tried one after another.
+fn sheds(pace: Pace, picks: usize) -> bool {
+    pace >= Pace::Busy || picks > SWITCHES
+}
+
+fn picks_lately() -> usize {
+    let mut picks = PICKS.lock().unwrap();
+    picks.retain(|at| at.elapsed() < SWITCHING);
+    picks.len()
+}
+
 /// The version `id` was picked: the others are let go of.
 pub fn picked(id: &str) {
+    PICKS.lock().unwrap().push(std::time::Instant::now());
     if let Some(p) = PICKING.lock().unwrap().as_mut() {
         p.picked = Some((id.to_owned(), std::time::Instant::now()));
     }
@@ -72,7 +92,7 @@ pub fn picked(id: &str) {
 
 /// These versions (YouTube's ids) are likely to be picked.
 pub fn likely(ids: Vec<String>) {
-    if crate::playfirst::mode() == crate::playfirst::Mode::Strict {
+    if crate::playfirst::mode() == crate::playfirst::Mode::Strict || sheds(pace(), picks_lately()) {
         return;
     }
     for id in ids {
@@ -90,15 +110,18 @@ pub fn likely(ids: Vec<String>) {
 }
 
 fn get_ready(source: &Source, key: &str, id: &str) {
-    // (Not begun once one is picked: it is asked for as it is played.)
-    let still = || PICKING.lock().unwrap().as_ref().is_some_and(|p| p.key == key && p.picked.is_none());
-    while still() && !crate::playfirst::calm() {
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if !still() || address::known_of(key, id) || !crate::playfirst::take(crate::playfirst::Lane::Rest, key) {
+    if address::known_of(key, id) {
         return;
     }
-    address::prepare_version(source, id, &|| wanted(key, id));
+    // (Not begun once one is picked: it is asked for as it is played.)
+    let still = || PICKING.lock().unwrap().as_ref().is_some_and(|p| p.key == key && p.picked.is_none());
+    while still() && !(crate::playfirst::calm() && crate::playfirst::a_turn()) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !still() || sheds(pace(), picks_lately()) || address::known_of(key, id) || !crate::playfirst::take(crate::playfirst::Lane::Rest, key) {
+        return;
+    }
+    crate::limits::in_lane(crate::limits::flight::Lane::Picker, || address::prepare_version(source, id, &|| wanted(key, id)));
 }
 
 #[cfg(test)]
@@ -112,7 +135,7 @@ mod tests {
         let turn = crate::limits::tests::lock();
         let song = crate::jobs::SONG_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         crate::store::test_profile();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         make_bank();
         let track = Track { uri: format!("spotify:track:{id}"), name: "Glass".into(), artists: "Nova Kade".into(), duration_ms: 200_000, ..Default::default() };
         let source = source_for(&track, true).unwrap();
@@ -327,5 +350,27 @@ mod tests {
         }
         assert!(!spare::waiting(&key), "left waiting with the window closed");
         *spare::FAKE.lock().unwrap() = None;
+    }
+
+    /// Versions tried one after another (a third within a minute), or YouTube asked a lot
+    /// already: nothing more is got ready beside what is played.
+    #[test]
+    fn nothing_is_got_ready_while_youtube_is_asked_a_lot() {
+        assert!(!sheds(Pace::Calm, 0) && !sheds(Pace::Calm, SWITCHES));
+        assert!(sheds(Pace::Calm, SWITCHES + 1) && sheds(Pace::Busy, 0));
+        let (_turn, _song, track, _source, _base) = begun("pickShedding000000001");
+        let window = open(&track);
+        let wanted = || PICKING.lock().unwrap().as_ref().map(|p| p.wanted.len());
+        PICKS.lock().unwrap().clear();
+        for id in ["pkShedOne01", "pkShedTwo02", "pkShedThr03"] {
+            picked(id);
+            PICKING.lock().unwrap().as_mut().unwrap().picked = None;
+        }
+        likely(vec!["pkShedFor04".into()]);
+        assert_eq!(wanted(), Some(0), "one was got ready after three picks in a minute");
+        PICKS.lock().unwrap().clear();
+        likely(vec!["pkShedFor04".into()]);
+        assert_eq!(wanted(), Some(1));
+        drop(window);
     }
 }

@@ -27,7 +27,7 @@ pub enum Surface {
     Queue,
     ForYou,
     NowPlaying,
-    /// The player bar, and the mini player.
+    /// The player bar.
     MiniPlayer,
     /// Stats, and a party member's.
     Stats,

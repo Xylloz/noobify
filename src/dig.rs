@@ -3505,7 +3505,7 @@ pub(crate) mod counts {
     /// the hour's player checks all there.
     pub(crate) fn with_fixtures<R>(f: impl FnOnce() -> R) -> R {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
         *crate::youtube::ANSWERS.lock().unwrap() = Some(fixture);
         let got = crate::youtube::with_fresh_checks(f);
@@ -4710,7 +4710,7 @@ pub(crate) mod counts {
         });
     }
 
-    /// An hour of listening with Home not showing (minimised, the mini player, another
+    /// An hour of listening with Home not showing (minimised, another
     /// page): a song every four minutes makes Home again from what is on this PC, but
     /// its rows that ask YouTube stand as made when Home was opened. Showing, they are
     /// made again once the half hour is up, not for every song.

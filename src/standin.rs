@@ -130,6 +130,11 @@ impl Planner {
         self.plan.lock().unwrap().found.get(uri).cloned().flatten()
     }
 
+    /// Nothing stands in for this song after all.
+    fn none_of(&self, uri: &str) {
+        self.plan.lock().unwrap().found.insert(uri.to_owned(), None);
+    }
+
     /// Forgets everything (YouTube answers again), but the song `keep`.
     fn forget(&self, keep: Option<&str>) {
         let mut plan = self.plan.lock().unwrap();
@@ -168,6 +173,12 @@ pub fn demo(tracks: &[Track]) {
         let found = (i % 2 == 0).then(|| StandIn::SoundCloud(format!("soundcloud:stand{i}")));
         plan.found.insert(t.uri.clone(), found);
     }
+}
+
+/// In tests, SoundCloud found to have this song.
+#[cfg(any(test, feature = "e2e"))]
+pub(crate) fn found_there(uri: &str) {
+    PLANNER.plan.lock().unwrap().found.insert(uri.to_owned(), Some(StandIn::SoundCloud("soundcloud:9".into())));
 }
 
 /// Whether stand-ins are wanted now: while YouTube limits noobify, and while this PC is
@@ -211,6 +222,14 @@ pub(crate) fn playing(uri: &str, from: Option<&StandIn>) {
     *PLAYING_FROM.lock().unwrap() = from.map(|s| (uri.to_owned(), s.from()));
 }
 
+/// The player looked for this song everywhere and nobody has it: what was found to stand
+/// in for it before is no more, so nothing goes on saying it comes from there (nor is it
+/// played by itself), until YouTube answers.
+pub(crate) fn nobody_has(uri: &str) {
+    PLANNER.none_of(uri);
+    PLAYING_FROM.lock().unwrap().take_if(|(of, _)| of == uri);
+}
+
 /// Where what is heard of this song comes from, when that is a stand-in, for the
 /// small tag beside it ("from SoundCloud"). The song playing says what it plays from;
 /// another, what it would play from now.
@@ -222,6 +241,9 @@ pub fn heard_from(t: &Track) -> Option<&'static str> {
     }
     if crate::youtube::banked_stand_in(t) {
         return Some("SoundCloud");
+    }
+    if crate::youtube::take_playing(t) {
+        return Some("SoundCloud, another take");
     }
     ready(t).map(|s| s.from())
 }
@@ -291,17 +313,29 @@ pub(crate) fn sound_stand_in(t: &Track) -> Option<String> {
     sound_ranked(t, &|query| paced(&LAST, Duration::from_secs(1), || crate::youtube::sound_candidates(query, SOUND_DEPTH))).studio.into_iter().next().map(|p| p.uri)
 }
 
-/// SoundCloud's uploads to play for a song the listener just started while YouTube
-/// limits noobify, best first, at most three (the next is tried when one won't send):
-/// the record itself if SoundCloud has it free (see `sound_stand_in`), else the closest
-/// full-length take of it there is (a live one, a remix…), said to the listener as
-/// such (the `bool`). Never waits behind the lookups made in the background: asked at
-/// once, through SoundCloud's own gate as everything is.
-pub(crate) fn sound_stand_ins_now(t: &Track) -> (Vec<String>, bool) {
-    let ranked = sound_ranked(t, &|query| crate::youtube::sound_candidates(query, SOUND_DEPTH));
-    let (picks, guess) = if ranked.studio.is_empty() { (ranked.guesses, true) } else { (ranked.studio, false) };
-    let uris: Vec<String> = picks.into_iter().take(3).map(|p| p.uri).collect();
-    (uris.clone(), guess && !uris.is_empty())
+/// What SoundCloud has for a song the listener just started while YouTube limits
+/// noobify.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SoundNow {
+    /// The record itself, best first, at most three (the next is tried when one won't
+    /// send): see `sound_stand_in`.
+    pub studio: Vec<String>,
+    /// With none of those, the closest full-length take of it there is (a live one, a
+    /// remix, slowed down...). Never played by itself: only offered, by its own title
+    /// and uploader, for the listener to play or not (see `youtube::take_offered`).
+    pub take: Option<SoundPick>,
+}
+
+/// SoundCloud asked for a song just started. Never waits behind the lookups made in the
+/// background: asked at once, through SoundCloud's own gate as everything is.
+pub(crate) fn sound_stand_ins_now(t: &Track) -> SoundNow {
+    now_of(sound_ranked(t, &|query| crate::youtube::sound_candidates(query, SOUND_DEPTH)))
+}
+
+fn now_of(ranked: SoundRanked) -> SoundNow {
+    let studio: Vec<String> = ranked.studio.into_iter().take(3).map(|p| p.uri).collect();
+    let take = ranked.guesses.into_iter().next().filter(|_| studio.is_empty());
+    SoundNow { studio, take }
 }
 
 /// How many of SoundCloud's tracks a search for a stand-in asks for: enough that the
@@ -313,6 +347,19 @@ const SOUND_DEPTH: usize = 25;
 /// artist and title, cleaned up, and once more by the words it had before when that
 /// finds nothing that is the record. Nothing while SoundCloud limits noobify.
 pub(crate) fn sound_ranked(t: &Track, search: &dyn Fn(&str) -> Vec<crate::youtube::SoundCandidate>) -> SoundRanked {
+    let ranked = sound_found(t, search);
+    // (yt-dlp's search, when SoundCloud's API couldn't be asked, says nothing of
+    // previews: those are asked about, a few at a time, as everywhere.)
+    let free = |picks: Vec<SoundPick>| -> Vec<SoundPick> {
+        let tracks: Vec<Track> = picks.iter().take(6).map(|p| Track { uri: p.uri.clone(), ..Default::default() }).collect();
+        let ok: Vec<String> = crate::youtube::sound_playable(tracks).into_iter().map(|t| t.uri).collect();
+        picks.into_iter().filter(|p| ok.contains(&p.uri)).collect()
+    };
+    SoundRanked { studio: free(ranked.studio), guesses: free(ranked.guesses) }
+}
+
+/// What the searches for a song find (see `sound_ranked`).
+fn sound_found(t: &Track, search: &dyn Fn(&str) -> Vec<crate::youtube::SoundCandidate>) -> SoundRanked {
     if crate::limits::SOUNDCLOUD.limited() {
         return SoundRanked::default();
     }
@@ -330,14 +377,51 @@ pub(crate) fn sound_ranked(t: &Track, search: &dyn Fn(&str) -> Vec<crate::youtub
         }
         ranked = rank_sound(t, &pool);
     }
-    // (yt-dlp's search, when SoundCloud's API couldn't be asked, says nothing of
-    // previews: those are asked about, a few at a time, as everywhere.)
-    let free = |picks: Vec<SoundPick>| -> Vec<SoundPick> {
-        let tracks: Vec<Track> = picks.iter().take(6).map(|p| Track { uri: p.uri.clone(), ..Default::default() }).collect();
-        let ok: Vec<String> = crate::youtube::sound_playable(tracks).into_iter().map(|t| t.uri).collect();
-        picks.into_iter().filter(|p| ok.contains(&p.uri)).collect()
-    };
-    SoundRanked { studio: free(ranked.studio), guesses: free(ranked.guesses) }
+    // Put up by the artist it features, on their own account ("Nobody New (feat. Lysard)"
+    // is there as Lysard's "nobody new"): looked for once, by the first of them.
+    if ranked.studio.is_empty() && !crate::limits::SOUNDCLOUD.limited() && let Some((query, theirs)) = by_featured(t) {
+        let own: Vec<_> = search(&query).into_iter().filter(|c| own_account(c, &want_of(&theirs).keys)).collect();
+        ranked.studio = rank_sound(&theirs, &own).studio;
+    }
+    ranked
+}
+
+/// A song as the artist it features first, or the second it is by, would have put it up: what to search for, and
+/// what it is measured against. None when it features no one, or its length isn't known
+/// (a name and a title alone are too little to take someone else's account by).
+fn by_featured(t: &Track) -> Option<(String, Track)> {
+    let want = want_of(t);
+    let guest = crate::versions::release_of(t).featured.into_iter().chain(want.shown.iter().skip(1).cloned()).find(|n| crate::search::name_key(n).chars().count() >= 2)?;
+    let lead = want.shown.first().is_some_and(|n| crate::search::name_key(n) == crate::search::name_key(&guest));
+    if want.core.is_empty() || t.duration_ms == 0 || lead {
+        return None;
+    }
+    Some((format!("{guest} {}", want.core.replace(',', " ")), Track { uri: String::new(), name: want.core, artists: guest, duration_ms: t.duration_ms, ..Default::default() }))
+}
+
+/// Whether one of these artists put it up (`keys`: see `Want::keys`): the uploader's name
+/// or its account's is theirs, alone or as "...official", "...music".
+fn own_account(c: &crate::youtube::SoundCandidate, keys: &[String]) -> bool {
+    let (by, perma) = (crate::search::name_key(&c.track.artists), crate::search::name_key(&c.permalink));
+    keys.iter().any(|a| [&by, &perma].iter().any(|k| **k == *a || ["official", "music", "vevo", "records"].iter().any(|s| **k == format!("{a}{s}"))))
+}
+
+/// Whether a title is two songs played over each other, or put to someone else's
+/// pictures ("Naruto & Sasuke X Headlock"): an " x " in it that the song's own title and
+/// artists don't have, but for one between two of its artists ("Kanye West x Ty Dolla
+/// $ign - Carnival").
+fn crossed(title: &str, want: &Want) -> bool {
+    let low = title.to_lowercase().replace('\u{d7}', "x");
+    if want.said.contains(" x ") || !low.contains(" x ") {
+        return false;
+    }
+    let parts: Vec<&str> = low.split(" x ").collect();
+    parts.windows(2).any(|w| {
+        let last = |t: &str| t.rsplit(" - ").next().unwrap_or_default().rsplit(['(', '[', ',', '&']).next().unwrap_or_default().to_owned();
+        let first = |t: &str| t.split(" - ").next().unwrap_or_default().split([')', ']', ',', '&', '(', '[']).next().unwrap_or_default().to_owned();
+        let (a, b) = (crate::search::name_key(&last(w[0])), crate::search::name_key(&first(w[1])));
+        !a.is_empty() && !b.is_empty() && !(want.keys.contains(&a) && want.keys.contains(&b))
+    })
 }
 
 /// The words a song is searched for on SoundCloud: its lead artist (the first credited
@@ -357,6 +441,9 @@ pub fn sound_query(t: &Track) -> (String, String) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundPick {
     pub uri: String,
+    /// What it is called there, and by whom: said of a take before it is played.
+    pub title: String,
+    pub uploader: String,
     pub score: f32,
     pub clean: bool,
 }
@@ -364,7 +451,7 @@ pub struct SoundPick {
 /// SoundCloud's tracks for a song, best first: `studio`, the record itself (each
 /// explicit one before every clean edit); `guesses`, when SoundCloud has no free copy
 /// of the record, its other full-length takes (live, remixed, covered…) of the same
-/// song by name and artist, played only for a song the listener started, and said so.
+/// song by name and artist, only ever offered (see `SoundNow::take`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SoundRanked {
     pub studio: Vec<SoundPick>,
@@ -395,7 +482,7 @@ fn want_of(t: &Track) -> Want {
             break;
         }
         for name in line.split([',', '&']).flat_map(|s| s.split(" feat. ")).flat_map(|s| s.split(" ft. ")).flat_map(|s| s.split(" x ")) {
-            let name = name.trim();
+            let name = name.trim().trim_end_matches(" - Topic");
             if !name.is_empty() && !shown.iter().any(|s| s == name) {
                 shown.push(name.to_owned());
             }
@@ -415,8 +502,12 @@ fn core_of(title: &str) -> String {
             s = head.to_owned();
         }
     }
-    let low = s.to_lowercase();
-    if let Some(at) = [" feat. ", " feat ", " ft. ", " featuring ", " prod. ", " prod by "].iter().filter_map(|w| low.find(w)).min() {
+    // (ASCII letters only: a whole lowercase can be longer than what it is of, "İ" is, and
+    // its places are then not the title's. See `versions::featuring`.)
+    let low = s.to_ascii_lowercase();
+    if let Some(at) = [" feat. ", " feat ", " ft. ", " featuring ", " prod. ", " prod by "].iter().filter_map(|w| low.find(w)).min()
+        && s.is_char_boundary(at)
+    {
         s.truncate(at);
     }
     s.trim().trim_matches('"').trim().to_owned()
@@ -449,15 +540,15 @@ fn says_other(text: &str, words: &[&str], said: &str) -> bool {
 
 /// What makes an upload's title another take of the song, or not the song at all.
 const TAKE_WORDS: &[&str] = &[
-    "cover", "covers", "covered", "remix", "remixed", "remixes", "rmx", "rework", "refix", "flip", "bootleg", "mashup", "mash up", "vip", "karaoke", "instrumental", "acapella", "a cappella", "sped up", "speed up", "spedup", "speedup", "nightcore", "daycore", "slowed", "reverb", "8d", "bass boosted", "live", "concert", "unplugged", "acoustic", "session", "demo", "extended", "tribute", "piano", "guitar", "violin", "strings", "quartet", "orchestra", "orchestral", "lofi", "lo fi", "8 bit", "music box", "lullaby", "chopped", "screwed", "pitched", "phonk", "jersey club", "type beat", "reimagined", "rendition", "stripped", "backing track", "vocals only", "stems", "snippet", "leaked", "medley", "megamix", "1 hour", "loop", "edit", "dub", "club mix", "extended mix", "reprise", "parody",
+    "cover", "covers", "covered", "remix", "remixed", "remixes", "rmx", "rework", "refix", "flip", "bootleg", "mashup", "mash up", "vip", "karaoke", "instrumental", "acapella", "a cappella", "sped up", "speed up", "spedup", "speedup", "nightcore", "daycore", "slowed", "reverb", "8d", "bass boosted", "live", "concert", "unplugged", "acoustic", "session", "demo", "extended", "tribute", "piano", "guitar", "violin", "strings", "quartet", "orchestra", "orchestral", "lofi", "lo fi", "8 bit", "music box", "lullaby", "chopped", "screwed", "pitched", "phonk", "jersey club", "type beat", "reimagined", "rendition", "stripped", "backing track", "vocals only", "stems", "snippet", "leaked", "medley", "megamix", "1 hour", "loop", "edit", "dub", "club mix", "extended mix", "reprise", "parody", "hardstyle", "hoodtrap", "tiktok", "best part", "super slowed", "ultra slowed", "slowedreverb",
 ];
 /// What makes an uploader one who puts up other takes (a cover act, a slowed-down
 /// channel), whatever its titles say.
 const UPLOADER_WORDS: &[&str] = &[
-    "cover", "covers", "karaoke", "piano", "pianos", "slowed", "reverb", "nightcore", "lofi", "lo fi", "tribute", "sped up", "spedup", "instrumental", "instrumentals", "remix", "remixes", "8 bit", "music box", "lullaby", "lullabies", "guitar", "violin", "quartet", "orchestra", "acoustic", "mashup", "mashups", "bootleg", "bootlegs",
+    "cover", "covers", "karaoke", "piano", "pianos", "slowed", "reverb", "nightcore", "lofi", "lo fi", "tribute", "sped up", "spedup", "instrumental", "instrumentals", "remix", "remixes", "8 bit", "music box", "lullaby", "lullabies", "guitar", "violin", "quartet", "orchestra", "acoustic", "mashup", "mashups", "bootleg", "bootlegs", "hardstyle", "hoodtrap", "slowedreverb",
 ];
 /// What an upload's own tags say that makes it another take.
-const TAG_WORDS: &[&str] = &["cover", "remix", "karaoke", "slowed", "sped up", "spedup", "nightcore", "bootleg", "mashup", "instrumental", "8d", "lofi", "lo fi", "reverb"];
+const TAG_WORDS: &[&str] = &["cover", "remix", "karaoke", "slowed", "sped up", "spedup", "nightcore", "bootleg", "mashup", "instrumental", "8d", "lofi", "lo fi", "reverb", "hardstyle", "hoodtrap", "slowedreverb"];
 /// What an upload's title may say beside the song's name that says nothing of it.
 const NOISE_WORDS: &[&str] = &["official", "audio", "video", "music", "lyrics", "lyric", "visualizer", "visualiser", "hq", "hd", "4k", "explicit", "original", "mix", "version", "full", "song", "new", "out", "now", "free", "download"];
 /// What makes it the clean (radio) edit of the record.
@@ -499,7 +590,7 @@ pub fn rank_sound(want: &Track, pool: &[crate::youtube::SoundCandidate]) -> Soun
         let ms = c.track.duration_ms;
         let (by, perma, publisher, full) = (name_key(&c.track.artists), name_key(&c.permalink), name_key(&c.pub_artist), name_key(&c.track.name));
         let names_artist = |k: &str| !k.is_empty() && w.keys.iter().any(|a| k.contains(a.as_str()) || k.chars().count() >= 4 && a.contains(k));
-        let own = w.keys.iter().any(|a| [&by, &perma].iter().any(|k| **k == *a || ["official", "music", "vevo", "records"].iter().any(|s| **k == format!("{a}{s}"))));
+        let own = own_account(c, &w.keys);
         let by_publisher = names_artist(&publisher);
         let credited = names_artist(&by) || names_artist(&perma) || by_publisher || w.keys.iter().any(|a| full.contains(a.as_str()));
         let mentioned = credited || names_artist(&name_key(&c.tags)) || names_artist(&name_key(&c.about));
@@ -529,7 +620,7 @@ pub fn rank_sound(want: &Track, pool: &[crate::youtube::SoundCandidate]) -> Soun
         let clean = says_other(&title_words, CLEAN_WORDS, &w.said);
         // ("Radio Edit" is the clean edit, not another take: its "edit" isn't counted.)
         let unclean = if clean { CLEAN_WORDS.iter().fold(title_words.clone(), |t, cw| t.replace(&format!(" {cw} "), " ")) } else { title_words };
-        let taken = says_other(&unclean, TAKE_WORDS, &w.said) || says_other(&plain(&c.track.artists), UPLOADER_WORDS, &w.said) || says_other(&plain(&c.tags), TAG_WORDS, &w.said);
+        let taken = says_other(&unclean, TAKE_WORDS, &w.said) || says_other(&plain(&c.track.artists), UPLOADER_WORDS, &w.said) || says_other(&plain(&c.tags), TAG_WORDS, &w.said) || crossed(&c.track.name, &w);
         let vouched = c.verified || c.has_isrc || !c.label.is_empty();
         let off = ms.abs_diff(w.ms);
         let length_ok = if w.ms > 0 { ms > 0 && (off <= 8_000 || off <= 12_000 && vouched) } else { ms >= 60_000 && exact && (own || c.verified || c.plays >= 5_000) };
@@ -550,10 +641,12 @@ pub fn rank_sound(want: &Track, pool: &[crate::youtube::SoundCandidate]) -> Soun
         };
         let titled = if exact { 0.20 } else if close { 0.10 } else { 0.0 };
         let liked = 0.10 * ((c.plays.max(1) as f32).log10() / 8.0).min(1.0) + if c.followers >= 10_000 { 0.05 } else { 0.0 };
-        let score = authority + closeness + titled + liked;
+        // (Another take, and one of another length: the last to offer, whoever put it up.)
+        let far = if taken { 0.40 } else { 0.0 } + if w.ms > 0 && off > 15_000 { 0.40 } else { 0.0 };
+        let score = authority + closeness + titled + liked - far;
         let studio = credited && (exact || close) && !taken && length_ok && score >= 0.25;
         if studio || mentioned && named && whole {
-            seen.push(Seen { pick: SoundPick { uri: c.track.uri.clone(), score: if clean && studio { score - 0.35 } else { score }, clean: clean && studio }, explicit: c.explicit, studio });
+            seen.push(Seen { pick: SoundPick { uri: c.track.uri.clone(), title: c.track.name.clone(), uploader: c.track.artists.clone(), score: if clean && studio { score - 0.35 } else { score }, clean: clean && studio }, explicit: c.explicit, studio });
         }
     }
     // Said "not explicit" beside another copy said explicit: that one is the clean edit.
@@ -955,5 +1048,172 @@ mod tests {
         p.forget(Some("playing"));
         assert!(p.found("playing").is_some() && p.found("later").is_none());
         assert!(!p.wanted("later"));
+    }
+
+    /// "Headlock (20th Anniversary Remaster)" as SoundCloud has it: every one of the
+    /// artist's own is a preview (in the country the report came from; whole in others),
+    /// and the rest are edits.
+    fn headlock() -> (Track, Vec<crate::youtube::SoundCandidate>) {
+        let mut pool: Vec<_> = [
+            (1, "imogenheap", "Headlock", 215_385),
+            (2, "imogenheap", "Headlock (20th Anniversary Remaster)", 215_819),
+        ]
+        .into_iter()
+        .map(|(id, by, title, ms)| crate::youtube::SoundCandidate { preview: true, verified: true, pub_artist: "Imogen Heap".into(), track: Track { duration_ms: ms, ..sc(id, by, title, 0).track }, ..Default::default() })
+        .collect();
+        for (n, (by, title, ms)) in [
+            ("mystixcs", "Imogen Heap - Headlock (Slowed & Reverb)", 288_902),
+            ("bluasis", "Underscores - Headlock (Imogen Heap)", 251_546),
+            ("jalenrekt", "imogen heap - headlock (jalenrekt remix but slowed)", 126_491),
+            ("M3z", "imogen heap - ''headlock'' (slowed+reverb) tiktok", 268_768),
+            ("dk", "Headlock (dk Remix)", 260_074),
+            ("BOVSKI", "HEADLOCK (BOVSKI Remix)", 121_584),
+            ("car", "imogen heap - headlock hoodtrap remix", 115_102),
+            ("Christiaan Meijering", "Imogen Heap - Headlock (Hardstyle)", 161_930),
+            ("Cleave", "Naruto & Sasuke X Headlock - Imogen Heap", 221_172),
+            ("I'm Cody.", "Imogen Heap \u{2014} Headlock sped up", 180_475),
+            ("Tony_S", "Headlock - Imogen Heap x Anakin Skywalker (Slowed)", 97_329),
+            ("Flow You", "Imogen_Heap__Headlock_-_hoodtrap remix", 114_436),
+            ("Phrva", "Imogen Heap - Headlock (Phrva & Cozy Kev Flip)", 198_903),
+            ("Aszuras", "Headlock by Imogen Heap feat. Yeat prod. Venace (SlowedReverb)", 313_446),
+            ("ItzMatty", "Imogen Heap - Headlock Best Part (Edited to Perfection)", 68_252),
+            ("Jer\u{f4}me", "Headlock - Imogen Heap (Super Slowed)", 355_715),
+            ("Cryptochronica", "Imogen Heap - Headlock (Cryptochronica Remix)", 203_123),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pool.push(crate::youtube::SoundCandidate { track: Track { duration_ms: ms, ..sc(10 + n as u32, by, title, 0).track }, plays: 400_000, ..Default::default() });
+        }
+        (song("spotify:track:headlock", "Imogen Heap", "Headlock (20th Anniversary Remaster)", 216), pool)
+    }
+
+    /// Nothing but previews and edits: nothing plays by itself. The closest is there to be
+    /// offered, by its own name.
+    #[test]
+    fn only_edits_are_never_played_for_the_song() {
+        let (want, pool) = headlock();
+        let ranked = rank_sound(&want, &pool);
+        assert_eq!(ranked.studio, []);
+        let now = now_of(ranked);
+        assert!(now.studio.is_empty());
+        let take = now.take.expect("the closest take is offered");
+        assert!(!take.title.is_empty() && !take.uploader.is_empty() && !take.uri.is_empty());
+        // The official one whole again, it is the song, and no take is offered.
+        let mut free = pool;
+        free.iter_mut().for_each(|c| c.preview = false);
+        let now = now_of(rank_sound(&want, &free));
+        assert!(now.studio[0] == "soundcloud:1" || now.studio[0] == "soundcloud:2", "{:?}", now.studio);
+        assert_eq!(now.take, None);
+        assert!(now.studio.iter().all(|u| ["soundcloud:1", "soundcloud:2"].contains(&u.as_str())), "{:?}", now.studio);
+    }
+
+    /// Each word that makes an edit of a song of the very same length and name.
+    #[test]
+    fn every_kind_of_edit_is_another_take() {
+        let want = song("", "Imogen Heap", "Headlock", 216);
+        for word in ["Hardstyle", "Hoodtrap", "TikTok", "Best Part", "Super Slowed", "Ultra Slowed", "SlowedReverb", "Reverb", "Flip", "Sped Up", "Anakin Skywalker x Headlock"] {
+            let ranked = rank_sound(&want, &[sc(1, "imogenheap", &format!("Imogen Heap - Headlock ({word})"), 216)]);
+            assert_eq!(ranked.studio, [], "{word}");
+        }
+        assert_eq!(rank_sound(&want, &[sc(1, "imogenheap", "Imogen Heap - Headlock", 216)]).studio.len(), 1);
+        // A song that says so itself is that take.
+        let edit = song("", "Imogen Heap", "Headlock (Hardstyle)", 216);
+        assert_eq!(rank_sound(&edit, &[sc(1, "imogenheap", "Headlock (Hardstyle)", 216)]).studio.len(), 1);
+    }
+
+    #[test]
+    fn two_songs_crossed_are_neither() {
+        let want = song("", "Imogen Heap", "Headlock", 216);
+        for title in ["Naruto & Sasuke X Headlock - Imogen Heap", "Headlock - Imogen Heap x Anakin Skywalker", "Headlock \u{d7} Skyfall"] {
+            assert_eq!(rank_sound(&want, &[sc(1, "Imogen Heap", title, 216)]).studio, [], "{title}");
+            assert!(crossed(title, &want_of(&want)), "{title}");
+        }
+        // Two of its own artists, or a name of the song's own with an x in it.
+        let duo = song("", "Kanye West, Ty Dolla $ign", "Carnival", 264);
+        assert!(!crossed("Kanye West x Ty Dolla $ign - Carnival", &want_of(&duo)));
+        assert!(!crossed("Romeo x Juliet", &want_of(&song("", "Vela", "Romeo x Juliet", 200))));
+    }
+
+    /// "\u{130}" is a byte longer in lower case, which moved where a title is cut at its
+    /// "feat.": into the middle of a letter (and noobify stopped there), or too late.
+    #[test]
+    fn a_title_in_turkish_is_cut_where_its_feat_is() {
+        for (title, core) in [("\u{130}\u{130} feat. Lysard", "\u{130}\u{130}"), ("\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}a feat. \u{11f}", "\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}a"), ("\u{130}stanbul FT. \u{130}rem", "\u{130}stanbul"), ("feat. \u{130}", "feat. \u{130}"), ("\u{130}", "\u{130}")] {
+            assert_eq!(core_of(title), core, "{title}");
+        }
+        let title = "\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}a feat. \u{11f}\u{131}\u{11f}";
+        let want = Track { duration_ms: 200_000, ..song("youtube:turkishDot1", "Vela", title, 0) };
+        let (query, theirs) = by_featured(&want).unwrap();
+        assert_eq!((query.as_str(), theirs.name.as_str()), ("\u{11f}\u{131}\u{11f} \u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}a", "\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}\u{130}a"));
+        // Anybody's title on SoundCloud is measured so, whatever song is looked for.
+        assert_eq!(rank_sound(&song("", "Imogen Heap", "Headlock", 216), &[sc(1, "somebody", title, 216)]).studio, []);
+        assert_eq!(rank_sound(&want, &[sc(2, "Vela", title, 200)]).studio.first().map(|p| p.uri.as_str()), Some("soundcloud:2"));
+    }
+
+    /// Found to stand in, then looked for by the player and had by nobody: the song is no
+    /// longer said to be from there, beside "no SoundCloud copy", nor passed for playable.
+    #[test]
+    fn a_song_nobody_has_is_not_said_to_be_from_anywhere() {
+        let _g = crate::limits::tests::lock();
+        crate::limits::tests::hold(&crate::limits::YOUTUBE_MEDIA);
+        let (t, other) = (song("youtube:nobodyHas01", "Vela", "Low Tide", 165), song("youtube:somebodyH01", "Vela", "Slow Orbit", 165));
+        for t in [&t, &other] {
+            found_there(&t.uri);
+            assert_eq!(heard_from(t), Some("SoundCloud"));
+        }
+        playing(&t.uri, Some(&StandIn::Local("local:x".into())));
+        nobody_has(&t.uri);
+        assert_eq!((heard_from(&t), ready(&t)), (None, None));
+        assert!(!crate::player::playable_now(&t));
+        assert_eq!(heard_from(&other), Some("SoundCloud"), "another song's went with it");
+        // (YouTube back and limiting again, it is looked for afresh.)
+        lifted();
+        assert!(!PLANNER.plan.lock().unwrap().found.contains_key(&t.uri));
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
+    }
+
+    /// Another take of quite another length is offered last, however often it was played.
+    #[test]
+    fn the_take_offered_is_the_closest_in_length() {
+        let want = song("", "Imogen Heap", "Headlock", 216);
+        let far = crate::youtube::SoundCandidate { plays: 90_000_000, followers: 900_000, verified: true, ..sc(1, "imogenheap", "Headlock (Slowed)", 300) };
+        let near = sc(2, "Christiaan", "Imogen Heap - Headlock (Hardstyle)", 214);
+        let ranked = rank_sound(&want, &[far, near]);
+        assert_eq!(ranked.studio, []);
+        assert_eq!(now_of(ranked).take.unwrap().uri, "soundcloud:2");
+    }
+
+    /// "Nobody New (feat. Lysard)" by Enyo The Fallen is on SoundCloud as Lysard's own
+    /// "nobody new": looked for once by the artist it features, and taken only from their
+    /// own account, by title and length.
+    #[test]
+    fn a_song_put_up_by_the_artist_it_features_is_found() {
+        let _g = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        let want = Track { duration_ms: 168_000, ..song("youtube:demoNobody1", "Enyo The Fallen - Topic", "Nobody New (feat. Lysard)", 0) };
+        let theirs = |by: &str, title: &str, ms: u32, id: u32| crate::youtube::SoundCandidate { track: Track { duration_ms: ms, ..sc(id, by, title, 0).track }, permalink: crate::search::name_key(by), plays: 9000, ..Default::default() };
+        let lysards = vec![theirs("The Mar\u{ed}as", "Nobody New", 215_246, 2), theirs("Lysard", "nothing's new", 197_939, 3), theirs("Somebody", "Lysard - nobody new", 168_000, 4), theirs("Lysard", "nobody new", 168_265, 5)];
+        let asked = Mutex::new(Vec::new());
+        let ask = |pool: Vec<crate::youtube::SoundCandidate>| {
+            asked.lock().unwrap().clear();
+            let ranked = sound_found(&want, &|q| {
+                asked.lock().unwrap().push(q.to_owned());
+                if q.to_lowercase().starts_with("lysard") { pool.clone() } else { vec![theirs("Naxmouk", "SET6", 3_239_982, 1)] }
+            });
+            ranked.studio.into_iter().map(|p| p.uri).collect::<Vec<_>>()
+        };
+        assert_eq!(ask(lysards.clone()), ["soundcloud:5"]);
+        assert_eq!(asked.lock().unwrap().iter().filter(|q| q.to_lowercase().starts_with("lysard")).count(), 1, "{:?}", asked.lock().unwrap());
+        // Without their own, nothing: neither a fan's copy, nor another's song of that name.
+        assert_eq!(ask(lysards[..3].to_vec()), Vec::<String>::new());
+        // The same however they are credited.
+        for (by, title) in [("Enyo The Fallen", "Nobody New (with Lysard)"), ("Enyo The Fallen", "Nobody New ft. Lysard"), ("Enyo The Fallen, Lysard", "Nobody New"), ("Enyo The Fallen & Lysard", "Nobody New")] {
+            let (query, theirs) = by_featured(&song("spotify:track:x", by, title, 168)).unwrap_or_else(|| panic!("{by}: {title}"));
+            assert_eq!((query.as_str(), theirs.artists.as_str(), theirs.name.as_str()), ("Lysard Nobody New", "Lysard", "Nobody New"), "{by}: {title}");
+        }
+        assert!(by_featured(&song("spotify:track:x", "Enyo The Fallen", "Nobody New", 168)).is_none());
+        // Nor theirs of another length.
+        assert_eq!(ask(vec![theirs("Lysard", "nobody new", 190_000, 5)]), Vec::<String>::new());
     }
 }

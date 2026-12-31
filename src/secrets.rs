@@ -671,11 +671,29 @@ fn known(now: &Secrets) {
 }
 
 /// `text` with every token, code and key taken out: the saved ones wherever they
-/// are, and whatever follows a word that gives one away ("Bearer", "token=", "code=",
-/// "refresh_token"…). For whatever goes to trace.log, crash.log, the console or an
-/// error's details.
+/// are, whatever follows a word that gives one away ("Bearer", "token=", "code=",
+/// "refresh_token"…), and all of a cookie header. For whatever goes to trace.log,
+/// crash.log, the console or an error's details.
 pub fn redacted(text: &str) -> String {
     without(text, &crate::lock(&KNOWN))
+}
+
+/// `redacted` for whoever may be holding the lock itself (a crash being told of): `None`
+/// when what is secret can't be told within a tenth of a second, and `text` is then not to
+/// be said at all.
+pub fn try_redacted(text: &str) -> Option<String> {
+    try_without(text, &KNOWN)
+}
+
+fn try_without(text: &str, known: &Mutex<Vec<String>>) -> Option<String> {
+    for _ in 0..20 {
+        match known.try_lock() {
+            Ok(known) => return Some(without(text, &known)),
+            Err(std::sync::TryLockError::Poisoned(known)) => return Some(without(text, &known.into_inner())),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    None
 }
 
 fn without(text: &str, known: &[String]) -> String {
@@ -708,18 +726,31 @@ fn without(text: &str, known: &[String]) -> String {
             }
         }
     }
+    // A cookie header (`Cookie:`, `Set-Cookie:`, quoted or not) is hidden to its line's
+    // end: it holds any number of values, some of them short, with spaces between.
+    for (at, word) in low.match_indices("cookie") {
+        let gap = low[at + word.len()..].bytes().take_while(|b| matches!(b, b' ' | b'"' | b'\'' | b'\\' | b':')).count();
+        let start = at + word.len() + gap;
+        // (Lines are joined with " | " for a log. With no `=` it is only a word.)
+        let line = low[start..].split(['\r', '\n']).next().unwrap_or_default();
+        let line = line.split(" | ").next().unwrap_or_default();
+        if low[at + word.len()..start].contains(':') && line.contains('=') {
+            hide.push((start, start + line.len()));
+        }
+    }
     hide.sort();
     let mut said = String::with_capacity(out.len());
     let mut at = 0;
     for (start, end) in hide {
         if start < at {
+            at = at.max(end);
             continue;
         }
         said.push_str(&out[at..start]);
         said.push_str("[hidden]");
         at = end;
     }
-    // (Every cut is beside ASCII, so on a char boundary.)
+    // (Every cut is beside ASCII or at a line's end, so on a char boundary.)
     said.push_str(&out[at..]);
     said
 }
@@ -727,6 +758,40 @@ fn without(text: &str, known: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever holds the lock itself gets no answer, in a moment, rather than wait on
+    /// itself for ever; one left broken by a crash is read all the same.
+    #[test]
+    fn a_crash_holding_the_lock_is_not_waited_on() {
+        let known = Mutex::new(vec!["fake-secret-0123".to_owned()]);
+        let held = known.lock().unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(try_without("has fake-secret-0123", &known), None);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(try_without("has fake-secret-0123", &known).as_deref(), Some("has [hidden]"));
+        std::thread::scope(|s| assert!(s.spawn(|| {
+            let _held = known.lock().unwrap();
+            panic!("as this test has it");
+        }).join().is_err()));
+        assert!(known.is_poisoned());
+        assert_eq!(try_without("has fake-secret-0123", &known).as_deref(), Some("has [hidden]"));
+    }
+
+    /// All of a cookie header goes, however short its values; the lines beside it stay.
+    #[test]
+    fn a_cookie_header_is_hidden_whole() {
+        for (said, left) in [
+            ("Cookie: sp_dc=AQB1; sid=98 | Host: x", "Cookie: [hidden] | Host: x"),
+            ("got\r\nset-cookie: a=b; Path=/; Expires=Wed, 21 Oct 2026\r\nHost: x", "got\r\nset-cookie: [hidden]\r\nHost: x"),
+            (r#"{\"cookie\": \"a=é; token=abcdefghijkl\"}"#, r#"{\"cookie\": \"[hidden]"#),
+            ("no cookie: sign in", "no cookie: sign in"),
+            ("3 cookies=x, a cookie", "3 cookies=x, a cookie"),
+        ] {
+            assert_eq!(without(said, &[]), left, "{said}");
+            assert_eq!(without(left, &[]), left);
+        }
+    }
 
     /// A mark with no token after it but a letter beyond ASCII (as a message in another
     /// language has) is passed over whole, not cut in two.

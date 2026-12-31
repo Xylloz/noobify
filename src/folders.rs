@@ -144,6 +144,12 @@ pub fn revision() -> u64 {
     REVISION.load(Ordering::Relaxed)
 }
 
+/// Each music file the folders were last found holding, by path (for the phone's copy,
+/// see `lan_index`).
+pub(crate) fn files() -> Vec<(String, Known)> {
+    SEEN.read(|s| s.files.iter().map(|(p, k)| (p.clone(), k.clone())).collect())
+}
+
 /// The folders kept in step, as picked.
 pub fn all() -> Vec<String> {
     crate::config::load().folders
@@ -1011,12 +1017,26 @@ fn the_system_says_when_a_folder_changes() {
 /// (those are in the library already, as the songs they are), and the song bank, which
 /// may have been put inside a music folder (its songs aren't music files of yours).
 fn skipped() -> Vec<PathBuf> {
-    vec![crate::youtube::exports(), crate::youtube::bank_dir()]
+    let mut all = vec![crate::youtube::exports(), crate::youtube::bank_dir()];
+    // (A playlist export's own folder, when Settings has one apart.)
+    if let Some(dir) = crate::config::load().export_dir.filter(|d| !d.trim().is_empty()) {
+        all.push(PathBuf::from(dir));
+    }
+    all
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_scan_passes_over_a_playlist_exports_own_folder() {
+        let dir = crate::store::test_run().join("scan-export-dir");
+        crate::config::update(|c| c.export_dir = Some(dir.display().to_string()));
+        let skips = skipped();
+        crate::config::update(|c| c.export_dir = None);
+        assert!(skips.contains(&dir));
+    }
 
     #[test]
     fn the_scan_passes_over_the_song_bank() {

@@ -111,6 +111,10 @@ impl Ink<'_> {
     }
 }
 
+/// The most rows of lights there are over one another, however high the room: no screen has
+/// room for more, and a room without measure would have no end of them.
+pub const ROWS: f32 = 256.0;
+
 /// Where a scene that stands on a floor stands in `area`: the wall of light from `floor`
 /// up `up`, what the floor shines back down `down`, and the room left around it on every
 /// side, so it is seen whole. `most` is how tall the wall may be for its width: in a tall
@@ -257,7 +261,7 @@ impl Scene {
 
     /// Draws look `which` in `area` as of the last `step`, in the colours `tint`.
     pub fn draw(&self, painter: &Painter, area: Rect, which: u8, tint: &Tint) {
-        if self.fine.len() != BANDS || !(area.width() > 0.0 && area.height() > 0.0) {
+        if self.fine.len() != BANDS || !area.is_finite() || !area.is_positive() {
             return; // not a step yet, or nothing of it is on screen
         }
         let ink = Ink { color: tint.color(0.0), tint };
@@ -370,11 +374,13 @@ impl Scene {
             lerp(base, ink.tint.glint().gamma_multiply(base.a() as f32 / 255.0), 0.22 * self.beat * (1.0 - up)).gamma_multiply(bright)
         };
         // (The rows as fine as the wall is small, so it is the same wall further away.)
-        let row = (wall / 26.0).clamp(4.5, 14.0);
+        let row = (wall / 26.0).clamp(4.5, 14.0).round();
         let line = (row * 0.28).clamp(1.5, 3.0);
         // Every column's cells stand on the same rows, so each row's two shades (its
         // top and its foot) are worked out once, not once a column.
-        let rows = (wall / row).ceil() as usize + 1;
+        // Each cell is whole: a column is as many of them as come nearest its height.
+        let rows = (wall / row).clamp(1.0, ROWS) as usize;
+        let cells = |v: f32| ((v * rows as f32).round() as usize).clamp(1, rows);
         let feet: Vec<Color32> = (0..rows).map(|k| shade(k as f32 * row / wall)).collect();
         let tops: Vec<Color32> = (0..rows).map(|k| shade((k as f32 * row + row - line) / wall)).collect();
         // (Columns the strip shows none of, where it is cut short, are left out.)
@@ -386,21 +392,14 @@ impl Scene {
             if x > seen.right() || x + width < seen.left() {
                 continue;
             }
-            let lit = (fine[band(n)] * wall).max(2.0);
+            let lit = cells(fine[band(n)]);
             // Cells of light, a dark line between each row.
-            let mut y = floor;
-            let mut k = 0;
-            while y > floor - lit {
-                let full = y - row + line;
-                let top = full.max(floor - lit);
-                let foot = feet.get(k).copied().unwrap_or_else(|| shade((floor - y) / wall));
-                let head = if top == full { tops.get(k).copied() } else { None }.unwrap_or_else(|| shade((floor - top) / wall));
-                quad(&mut mesh, Rect::from_min_max(pos2(x, top), pos2(x + width, y)), head, foot);
-                y -= row;
-                k += 1;
+            for k in 0..lit {
+                let y = floor - k as f32 * row;
+                quad(&mut mesh, Rect::from_min_max(pos2(x, y - row + line), pos2(x + width, y)), tops[k], feet[k]);
             }
             // The peak, held a moment above the light.
-            let cap = floor - caps[band(n)] * wall - 4.0;
+            let cap = floor - cells(caps[band(n)]).max(lit) as f32 * row - 4.0;
             quad(&mut mesh, Rect::from_min_size(pos2(x, cap), vec2(width, 2.0)), hot, hot);
             // The floor shines back a little of it.
             let mirror = (fine[band(n)] * down * 1.6).min(down - 1.0).max(0.0);
@@ -411,7 +410,7 @@ impl Scene {
         if let Some(edge) = ink.tint.edge(0.0) {
             for n in 0..all {
                 let x = left + n as f32 * step;
-                let lit = (fine[band(n)] * wall).max(2.0);
+                let lit = cells(fine[band(n)]) as f32 * row - line;
                 painter.rect_stroke(Rect::from_min_max(pos2(x, floor - lit), pos2(x + width, floor)), 0.0, Stroke::new(1.0, edge.gamma_multiply(0.8)), StrokeKind::Inside);
             }
         }
@@ -523,6 +522,76 @@ mod tests {
         let peaks = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0, 7.0, 0.5];
         scene.step(10.0, &Sound { bars: &[0.5; 6], peaks: &peaks, beat: 0.0, made_up: true });
         assert_eq!(scene.peaks, [0.0, 0.0, 0.0, 0.0, 1.0, 0.5]);
+    }
+
+    /// The wall is made of whole cells at every size, however loud: none is cut short by how
+    /// high its column is, and of two sounds the louder is never the lower.
+    #[test]
+    fn the_wall_s_cells_are_all_whole() {
+        let ink = crate::theme::VizInk::on(Color32::BLACK);
+        let tint = Tint::of(&ink, Color32::GREEN, |_| Color32::GREEN);
+        for wide in (1000..=2560).step_by(120) {
+            for high in [58.0, 180.0, 431.0, 900.0] {
+                let area = Rect::from_min_size(Pos2::ZERO, vec2(wide as f32, high));
+                let Stand { floor, .. } = Stand::in_(area, 0.62);
+                let mut before = 0;
+                for loud in [0.13, 0.37, 0.61, 0.8, 0.94, 1.0] {
+                    let mut scene = Scene::default();
+                    let bars: Vec<f32> = (0..96).map(|i| loud * (1.0 - 0.7 * i as f32 / 95.0)).collect();
+                    for n in 0..30 {
+                        scene.step(10.0 + n as f64 / 60.0, &Sound { bars: &bars, peaks: &bars, beat: 0.0, made_up: true });
+                    }
+                    let mut out = eframe::egui::Context::default().run_ui(eframe::egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| scene.draw(ui.painter(), area, STAGE, &tint));
+                    out.textures_delta.clear();
+                    let mut cells = Vec::new();
+                    for shape in &out.shapes {
+                        let eframe::egui::Shape::Mesh(mesh) = &shape.shape else { continue };
+                        cells.extend(mesh.vertices.chunks(4).map(|c| Rect::from_points(&[c[0].pos, c[1].pos, c[2].pos, c[3].pos])).filter(|r| r.bottom() <= floor + 0.01));
+                    }
+                    // (A peak's line is two points high, and stands four over a row.)
+                    let row = ((high_of(area) / 26.0).clamp(4.5, 14.0)).round();
+                    let tall = row - (row * 0.28).clamp(1.5, 3.0);
+                    let (whole, rest): (Vec<Rect>, Vec<Rect>) = cells.iter().partition(|r| (((floor - r.bottom()) / row).round() * row - (floor - r.bottom())).abs() < 0.01);
+                    assert!(whole.len() >= 2 * BANDS && whole.iter().all(|r| (r.height() - tall).abs() < 0.01), "{wide}x{high} at {loud}: {:?}", whole.iter().find(|r| (r.height() - tall).abs() >= 0.01));
+                    assert!(rest.iter().all(|r| (r.height() - 2.0).abs() < 0.01), "{wide}x{high} at {loud}: {rest:?}");
+                    assert!(whole.len() >= before, "{wide}x{high}: fewer at {loud}");
+                    before = whole.len();
+                }
+            }
+        }
+    }
+
+    /// A room far higher and wider than any screen, or without measure, has an end of rows; one
+    /// that is no size at all is nothing drawn.
+    #[test]
+    fn a_wall_without_measure_has_an_end() {
+        let ink = crate::theme::VizInk::on(Color32::BLACK);
+        let tint = Tint::of(&ink, Color32::GREEN, |_| Color32::GREEN);
+        let mut scene = Scene::default();
+        scene.step(10.0, &Sound { bars: &[1.0; 96], peaks: &[1.0; 96], beat: 0.0, made_up: true });
+        let corners = |area: Rect| -> usize {
+            let everywhere = Rect::from_min_max(pos2(-1.6e38, -1.6e38), pos2(1.6e38, 1.6e38));
+            let mut out = eframe::egui::Context::default().run_ui(eframe::egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1254.0, 700.0))), ..Default::default() }, |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(everywhere);
+                scene.draw(&painter, area, STAGE, &tint);
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().map(|s| if let eframe::egui::Shape::Mesh(m) = &s.shape { m.vertices.len() } else { 0 }).sum()
+        };
+        let most = 2 * BANDS * (ROWS as usize + 2) * 4;
+        // (The least of them first: without an end the others are more than there is memory for.)
+        for size in [vec2(1e6, 1e6), vec2(1254.0, 1e38), vec2(1e38, 1254.0), vec2(1e38, 1e38)] {
+            let n = corners(Rect::from_min_size(Pos2::ZERO, size));
+            assert!(n > 0 && n <= most, "{size:?}: {n} corners");
+        }
+        for size in [vec2(f32::INFINITY, f32::INFINITY), vec2(1254.0, f32::INFINITY), vec2(f32::NAN, 80.0), vec2(0.0, 80.0), vec2(-9.0, 80.0)] {
+            assert_eq!(corners(Rect::from_min_size(Pos2::ZERO, size)), 0, "{size:?}");
+        }
+    }
+
+    fn high_of(area: Rect) -> f32 {
+        Stand::in_(area, 0.62).up
     }
 
     /// Sparks thrown at a time the clock then went back from are gone, not waited for.

@@ -217,6 +217,9 @@ impl App {
             // there too.)
             if added && std::fs::symlink_metadata(&at).is_ok() {
                 let name = at.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if crate::message_box::quiet() {
+                    return tell(Parcelled::Made(Err(None)));
+                }
                 let said = rfd::MessageDialog::new().set_title("Replace this file?").set_description(format!("There is a file called {name} there already. Replace it?")).set_buttons(rfd::MessageButtons::YesNo).show();
                 if said != rfd::MessageDialogResult::Yes {
                     return tell(Parcelled::Made(Err(None)));
@@ -250,7 +253,7 @@ impl App {
             match look {
                 Err(going) => {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(p.dim));
+                        ui.add(crate::spinner::Spinner::new().size(14.0).color(p.dim));
                         ui.label(RichText::new(format!("Looking at its songs: {} of {}", going.done.load(Ordering::Relaxed), going.of.load(Ordering::Relaxed))).size(13.0).color(p.dim));
                     });
                     ctx.request_repaint_after(Duration::from_millis(100));
@@ -291,7 +294,7 @@ impl App {
         let stopping = going.stop.load(Ordering::Relaxed);
         Frame::new().fill(p.hover.gamma_multiply(0.55)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spinner();
+                ui.add(crate::spinner::Spinner::new());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled_ui(!stopping, |ui| chip(ui, if stopping { "Cancelling\u{2026}" } else { "Cancel" }, false)).inner {
                         going.stop.store(true, Ordering::Relaxed);

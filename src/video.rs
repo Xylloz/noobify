@@ -976,7 +976,7 @@ enum Fetched {
 
 /// `sound_of`: `Err` for a video gone for good, `Ok(None)` for one not fetched now.
 fn fetch_sound(id: &str) -> Result<Option<Vec<f32>>, ()> {
-    let Ok(pass) = crate::limits::YOUTUBE.gate() else { return Ok(None) };
+    let Ok(pass) = crate::limits::YOUTUBE_MEDIA.gate() else { return Ok(None) };
     crate::youtube::asked("video");
     let folder = crate::config::dir().join("lineup");
     if std::fs::create_dir_all(&folder).is_err() {
@@ -1370,7 +1370,7 @@ pub fn dwell(since: Option<Instant>, showing: bool, now: Instant) -> (Option<Ins
 /// What `gate` decides from, each frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GateInput {
-    /// Now Playing is open in the full window (not the mini player).
+    /// Now Playing is open.
     pub on_now_playing: bool,
     pub video_on: bool,
     /// The window isn't minimized or hidden (`in_view`).
@@ -2579,7 +2579,7 @@ impl Stage {
             Stage::Held => "noobify is holding back what it asks of YouTube for now, so music videos wait. The song plays on, and its video shows once that is over.",
             Stage::Refused => "YouTube wouldn't send this song's music video just now. The song plays on without it.",
             Stage::NoFormats => "YouTube has no picture of this song's music video that noobify can show. The song plays on without it.",
-            Stage::Asking => "This song's music video couldn't be fetched just now. The song plays on without it.",
+            Stage::Asking => "This song's music video couldn't be loaded just now. The song plays on without it.",
             Stage::NoFirstBytes => "This song's music video took too long to start arriving. The song plays on without it.",
             Stage::Stalled => "This song's music video stopped arriving. The song plays on without it.",
             Stage::Download => "This song's music video didn't arrive whole. The song plays on without it.",
@@ -2741,7 +2741,7 @@ const DECODER_SAID_KEPT: usize = 4 * 1024;
 /// has said what it is sending, while it arrives. Else where it stopped and what
 /// yt-dlp said (see `Stage`); neither for one the listener left meanwhile.
 fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Result<Fetch, Option<(Stage, String)>> {
-    let pass = match crate::limits::YOUTUBE.gate() {
+    let pass = match crate::limits::YOUTUBE_MEDIA.gate() {
         Ok(pass) => pass,
         Err(held) => return Err(Some((if held.offline { Stage::Offline } else { Stage::Held }, String::new()))),
     };
@@ -3335,7 +3335,7 @@ mod tests {
     #[test]
     fn a_decoder_that_ends_at_once_fails_the_video_and_says_so() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let runs = folder().join("decoder-runs.txt");
         std::fs::create_dir_all(folder()).unwrap();
         let _ = std::fs::remove_file(&runs);
@@ -3372,7 +3372,7 @@ mod tests {
     #[test]
     fn a_video_not_fetched_says_which_stage_stopped_it() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         std::fs::create_dir_all(folder()).unwrap();
         let stage = |fake: &str, id: &str| {
             *FAKE_FETCH.lock().unwrap() = Some(fake.to_owned());
@@ -3393,11 +3393,11 @@ mod tests {
         *FAKE_FETCH.lock().unwrap() = None;
         // Held by noobify's own limiter: nothing run at all, and said so.
         *FAKE_FETCH.lock().unwrap() = Some("echo run > /dev/null; echo 640 360 30".into());
-        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::YOUTUBE_MEDIA);
         let held = fetch(&Shared::new(0, 360.0), "stageheld01", 360).err().flatten().map(|(stage, _)| stage);
         let s = Shared::new(0, 360.0);
         let worked = work(&s, "stageheld01", &|| {});
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         *FAKE_FETCH.lock().unwrap() = None;
         assert_eq!(held, Some(Stage::Held));
         assert!(worked.is_none());
@@ -3498,7 +3498,7 @@ mod tests {
     fn the_gate_lets_the_videos_sound_in_only_while_it_is_watched() {
         use RevoiceAction::*;
         // (on Now Playing, visible, focused): the full window focused on it; unfocused
-        // on it; minimized; elsewhere (Home, Search, Settings) or the mini player.
+        // on it; minimized; elsewhere (Home, Search, Settings).
         let places = [("focused", true, true, true), ("unfocused", true, true, false), ("minimized", true, false, false), ("elsewhere", false, true, true)];
         for (place, on_now_playing, window_visible, window_focused) in places {
             for video_focus_only in [false, true] {
@@ -3785,7 +3785,7 @@ mod tests {
     #[test]
     fn a_music_video_gone_for_good_is_said_once_and_asked_for_no_more() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let age = "ERROR: [youtube] mvgoneage01: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication.";
         let warned = "WARNING: [youtube] mvgoneage01: web client https formats require a GVS PO Token which was not provided.";
         assert_eq!(gone_error(&format!("{warned}\r\n{age}\r\n")), Some(age));
@@ -3838,7 +3838,7 @@ mod tests {
     #[test]
     fn a_picture_comes_whole_whatever_its_fetch_says_on_its_error_output() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         std::fs::create_dir_all(folder()).unwrap();
         let noise = "head -c 220000 /dev/zero | tr '\\0' w >&2";
         *FAKE_FETCH.lock().unwrap() = Some(format!("{noise}; echo 640 360 30; {noise}; printf 'the whole picture' > '{{out}}'; {noise}; exit 0"));

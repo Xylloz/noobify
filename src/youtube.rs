@@ -16,10 +16,15 @@ mod ytm_songs;
 mod official;
 // Where a song's sound is, known before it is played.
 pub(crate) mod address;
+pub(crate) mod browse;
+pub mod health;
 // What is got ready while the listener chooses a version.
 pub(crate) mod picker;
 mod quick;
 mod spare;
+mod takes;
+pub use takes::{Take, choose_take, demo as offer_demo, take_offered, take_playing};
+use takes::offer_take;
 // The matcher's golden corpus (tests only).
 #[cfg(test)]
 mod matcher_golden;
@@ -270,11 +275,11 @@ fn refreshed(came: &std::path::Path, kept: &std::path::Path, version_of: &dyn Fn
 }
 
 /// The folders noobify's own tools are in, the first looked in first: the yt-dlp it
-/// keeps current itself (when the one it came with is `fixed`, and the kept one is the
-/// newer: `kept_is_newer`), then the folder it came with.
+/// keeps current itself (when that is the newer: `kept_is_newer`), then the folder it
+/// came with.
 fn own_dirs() -> Vec<std::path::PathBuf> {
     let Some(own) = own_tools() else { return Vec::new() };
-    let kept = Some(kept_tools()).filter(|kept| fixed(&own) && kept_is_newer(&own.join(exe_name("yt-dlp")), kept));
+    let kept = Some(kept_tools()).filter(|kept| kept_is_newer(&own.join(exe_name("yt-dlp")), kept));
     kept.into_iter().chain([own]).collect()
 }
 
@@ -338,11 +343,12 @@ pub fn keep_current() {
     if crate::net::sealed() || crate::offscreen() {
         return;
     }
-    let Some((fixed, came)) = own_tools().map(|d| (fixed(&d), d.join(exe_name("yt-dlp")))).filter(|(_, exe)| if cfg!(unix) { runnable(exe) } else { exe.exists() }) else { return };
+    let Some((fixed, came)) = own_tools().zip(came_with()).map(|(d, exe)| (fixed(&d), exe)).filter(|(_, exe)| if cfg!(unix) { runnable(exe) } else { exe.exists() }) else { return };
     let stamp = config::dir().join("tools-checked");
     let recent = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3 * 86_400));
     // (Where it came can be changed, there is nothing to do but ask; offline, nothing.)
-    if !fixed && (recent || !crate::net::up()) {
+    let kept = kept_tools().join(exe_name("yt-dlp")).exists();
+    if !fixed && !kept && (recent || !crate::net::up()) {
         return;
     }
     crate::pool::spawn(move || {
@@ -351,46 +357,70 @@ pub fn keep_current() {
         // is the one kept current, and the one used while it is the newer: which is
         // looked at first, offline too, since a newer noobify may have brought a newer
         // one than the one kept.)
-        if fixed {
+        if fixed || kept {
             settle_kept(&came, &kept_tools(), &version_of);
         }
         if recent || !crate::net::up() {
             return;
         }
-        // Within a limit, generous for a slow connection: an update that hangs (a
-        // download that stopped sending) is ended rather than left holding yt-dlp for
-        // the session. yt-dlp swaps itself for the new copy only once that is whole.
-        let update = |mut cmd: Command, exe: &std::path::Path| match crate::procs::output_within(cmd.args(["--ignore-config", "--no-plugin-dirs", "-U", "--no-warnings"]), Duration::from_secs(300)) {
-            Ok(out) if out.status.success() => {
-                crate::trace(&format!("tools: {}", String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default()));
-                true
-            }
-            // Left for the next start: no connection, or the file was in use.
-            Ok(out) => {
-                crate::trace(&format!("tools: yt-dlp could not update itself: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()));
-                false
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                crate::trace(&format!("tools: yt-dlp's update was stopped: it {e}"));
-                false
-            }
-            Err(e) => {
-                crate::trace(&format!("tools: {} did not start: {e}", exe.display()));
-                false
-            }
-        };
-        let done = if fixed {
-            refreshed(&came, &kept_tools(), &version_of, &|staged| update(dressed(Command::new(staged)), staged)).unwrap_or_else(|e| {
-                crate::trace(&format!("tools: yt-dlp could not be kept in {} ({e})", kept_tools().display()));
-                false
-            })
+        // (One kept aside is in use where the one it came with can be changed too, once
+        // YouTube's bot check had a newer one looked for: see `health`.)
+        let done = if fixed || kept_is_newer(&came, &kept_tools()) {
+            made_anew(&came)
         } else {
-            update(tool("yt-dlp"), &came)
+            updated(tool("yt-dlp"), &came)
         };
         if done {
             let _ = crate::config::save(&stamp, b"");
         }
     });
+}
+
+/// The yt-dlp noobify came with.
+fn came_with() -> Option<std::path::PathBuf> {
+    own_tools().map(|d| d.join(exe_name("yt-dlp")))
+}
+
+/// The version of the yt-dlp `tool` starts.
+fn in_use() -> Option<Vec<u32>> {
+    // (Looked for where `tool` looks, in its order.)
+    let dirs: Vec<std::path::PathBuf> = own_dirs().into_iter().chain(winget_dirs()).chain(path_dirs()).chain(usual_dirs()).collect();
+    version_of(&found_in(&dirs, "yt-dlp", true)?)
+}
+
+/// Has a copy of the yt-dlp at `came` brought up to date and kept (see `refreshed`);
+/// whether what is kept is now as new as there is.
+fn made_anew(came: &std::path::Path) -> bool {
+    refreshed(came, &kept_tools(), &version_of, &|staged| updated(dressed(Command::new(staged)), staged)).unwrap_or_else(|e| {
+        crate::trace(&format!("tools: yt-dlp could not be kept in {} ({e})", kept_tools().display()));
+        false
+    })
+}
+
+/// Has the yt-dlp at `exe` (`cmd` starts it) bring itself up to date; whether it managed.
+/// Within a limit, generous for a slow connection: an update that hangs (a download that
+/// stopped sending) is ended rather than left holding yt-dlp for the session. yt-dlp
+/// swaps itself for the new copy only once that is whole.
+fn updated(mut cmd: Command, exe: &std::path::Path) -> bool {
+    match crate::procs::output_within(cmd.args(["--ignore-config", "--no-plugin-dirs", "-U", "--no-warnings"]), Duration::from_secs(300)) {
+        Ok(out) if out.status.success() => {
+            crate::trace(&format!("tools: {}", String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default()));
+            true
+        }
+        // Left for the next start: no connection, or the file was in use.
+        Ok(out) => {
+            crate::trace(&format!("tools: yt-dlp could not update itself: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default()));
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            crate::trace(&format!("tools: yt-dlp's update was stopped: it {e}"));
+            false
+        }
+        Err(e) => {
+            crate::trace(&format!("tools: {} did not start: {e}", exe.display()));
+            false
+        }
+    }
 }
 
 pub fn tool(name: &str) -> Command {
@@ -492,6 +522,12 @@ pub fn is_sound_link(text: &str) -> bool {
     is_link(text) && host.is_some_and(|h| h == "soundcloud.com" || h.ends_with(".soundcloud.com"))
 }
 
+/// Whether this is a YouTube channel's own id, by what it is made of: it goes into the
+/// addresses the channel is asked for at.
+pub(crate) fn is_channel_id(id: &str) -> bool {
+    id.len() > 2 && id.starts_with("UC") && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// The channel or profile a link is the page of, as `channel_page` takes it: a YouTube
 /// channel's (`/@handle`, `/channel/UC…`, `/c/name`, `/user/name`, with or without one
 /// of its tabs) or a SoundCloud profile's (`soundcloud.com/name`, or its tracks). None
@@ -516,7 +552,7 @@ pub fn channel_at(text: &str) -> Option<String> {
         let tab = |rest: &[&str]| rest.is_empty() || (rest.len() == 1 && TABS.contains(&rest[0].to_ascii_lowercase().as_str()));
         return match parts.as_slice() {
             [at, rest @ ..] if at.len() > 1 && at.starts_with('@') && tab(rest) => Some(format!("https://www.youtube.com/{at}")),
-            ["channel", id, rest @ ..] if id.starts_with("UC") && tab(rest) => Some(format!("https://www.youtube.com/channel/{id}")),
+            ["channel", id, rest @ ..] if is_channel_id(id) && tab(rest) => Some(format!("https://www.youtube.com/channel/{id}")),
             [kind @ ("c" | "user"), name, rest @ ..] if tab(rest) => Some(format!("https://www.youtube.com/{kind}/{name}")),
             _ => None,
         };
@@ -614,7 +650,9 @@ fn dump(kind: &'static str, opts: &[&str], target: &str) -> Result<Value, String
     if !sound && !is_link(target) && !target.starts_with("ytsearch") {
         return Err("That link is not YouTube's or SoundCloud's".to_owned());
     }
-    let pass = if sound { crate::limits::SOUNDCLOUD.gate() } else { crate::limits::YOUTUBE.gate() }.map_err(|no| no.to_string())?;
+    // (A search or a list is only read; a video's own page is the player's.)
+    let of = if sound { &crate::limits::SOUNDCLOUD } else if kind == "search" { &crate::limits::YOUTUBE_BROWSE } else { &crate::limits::YOUTUBE_MEDIA };
+    let pass = of.gate().map_err(|no| no.to_string())?;
     let account = if sound { sound_auth() } else { SoundAuth(None) };
     if !sound {
         asked(kind);
@@ -629,7 +667,9 @@ fn dump(kind: &'static str, opts: &[&str], target: &str) -> Result<Value, String
             // id to go by, and as much a refusal of this computer.)
             pass.refused(None);
         }
+        crate::limits::flight::came(crate::limits::flight::Outcome::Failed);
     })?;
+    crate::limits::flight::came(crate::limits::flight::Outcome::Came);
     serde_json::from_slice(&out).map_err(|e| e.to_string())
 }
 
@@ -1330,10 +1370,27 @@ fn track(v: &Value) -> Option<Track> {
 /// yt-dlp for it (about half a second for a search instead of two); every caller
 /// falls back to yt-dlp when this comes back empty.
 fn direct(endpoint: &str, mut body: Value) -> Option<Value> {
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::YOUTUBE_BROWSE.gate().ok()?;
     asked("api");
-    body["context"] = serde_json::json!({ "client": { "clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "en", "gl": "US" } });
-    ask_youtube(&pass, &format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false"), Some(&body), 8)
+    body["context"] = web_client();
+    ask_youtube(&pass, &api_address(endpoint), Some(&body), 8)
+}
+
+/// Where YouTube's web service is asked `endpoint`.
+fn api_address(endpoint: &str) -> String {
+    format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false")
+}
+
+/// Who asks, as its own pages say it.
+fn web_client() -> Value {
+    serde_json::json!({ "client": { "clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "en", "gl": "US" } })
+}
+
+/// A channel's feed (see `browse::channel`), as it is sent.
+fn direct_feed(id: &str) -> Option<String> {
+    let pass = crate::limits::YOUTUBE_BROWSE.gate().ok()?;
+    asked("api");
+    ask_youtube(&pass, &format!("https://www.youtube.com/feeds/videos.xml?channel_id={id}"), None, 8)?.as_str().map(str::to_owned)
 }
 
 /// Every value stored under `key`, anywhere inside `v`.
@@ -1351,7 +1408,7 @@ fn find<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
 
 /// "4:13" or "1:02:03" in milliseconds.
 fn clock_ms(v: &Value) -> u32 {
-    v["simpleText"].as_str().map_or(0, |s| s.split(':').fold(0u32, |total, part| total * 60 + part.trim().parse::<u32>().unwrap_or(0)) * 1000)
+    v["simpleText"].as_str().map_or(0, |s| s.split(':').fold(0u32, |total, part| total.saturating_mul(60).saturating_add(part.trim().parse::<u32>().unwrap_or(0))).saturating_mul(1000))
 }
 
 /// One video from YouTube's own listings (`title` is its heading, `by` the uploader).
@@ -1362,7 +1419,7 @@ fn listed(v: &Value, by: &str) -> Option<Track> {
         uri: format!("youtube:{id}"),
         name: name.to_owned(),
         artists: v[by]["runs"][0]["text"].as_str().unwrap_or_default().trim_end_matches(" - Topic").to_owned(),
-        channel: v[by]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().filter(|id| id.starts_with("UC")).map(|id| format!("https://www.youtube.com/channel/{id}")).unwrap_or_default(),
+        channel: v[by]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().filter(|id| is_channel_id(id)).map(|id| format!("https://www.youtube.com/channel/{id}")).unwrap_or_default(),
         album: "YouTube".into(),
         art: thumb(id),
         art_big: thumb(id),
@@ -1474,6 +1531,9 @@ pub fn open(url: &str) -> Result<Lookup, String> {
         url
     };
     let sounds = is_sound_link(url);
+    if let Some(list) = browse::playlist(url) {
+        return list;
+    }
     let v = dump(link_kind(url), &[], url)?;
     if v["_type"].as_str() == Some("playlist") {
         let tracks: Vec<Track> = if sounds {
@@ -1489,11 +1549,7 @@ pub fn open(url: &str) -> Result<Lookup, String> {
         };
         // Says how many were left out, so a shorter list than on YouTube isn't a mystery.
         let left_out = if sounds { 0 } else { entries(&v).filter(|e| gone(e)).count() };
-        let mut sub = channel(&v);
-        if left_out > 0 {
-            let note = format!("{left_out} deleted or private {} left out", if left_out == 1 { "video" } else { "videos" });
-            sub = if sub.is_empty() { note } else { format!("{sub} · {note}") };
-        }
+        let sub = left_out_said(channel(&v), left_out);
         if tracks.is_empty() {
             return Err(if left_out > 0 { "Every video in this playlist was deleted or made private".into() } else { "This playlist is empty, or private".into() });
         }
@@ -1502,6 +1558,15 @@ pub fn open(url: &str) -> Result<Lookup, String> {
     }
     let t = track(&v).ok_or(if sounds { "That SoundCloud track is not there, or only a preview of it is free to play" } else { "That link is not a YouTube video or playlist" })?;
     Ok(Lookup { title: t.name.clone(), sub: t.artists.clone(), art: t.art.clone(), tracks: vec![t], single: true })
+}
+
+/// Whose a playlist is (`by`), and how many of its videos are left out, when any are.
+fn left_out_said(by: String, left_out: usize) -> String {
+    if left_out == 0 {
+        return by;
+    }
+    let note = format!("{left_out} deleted or private {} left out", if left_out == 1 { "video" } else { "videos" });
+    if by.is_empty() { note } else { format!("{by} · {note}") }
 }
 
 /// Where the page of an upload's artist is, when that artist is whoever put it up (a
@@ -1549,8 +1614,9 @@ pub fn channel_page(at: &str) -> Result<Channel, String> {
     let page = if at.contains("://") { ChannelLink::of(at) } else { ChannelLink::of(&channel_from_upload(at)?) }.ok_or(CHANNEL_GONE)?;
     let link = page.to_string();
     let mut failed = None;
-    let found = kept(&format!("channel {link}"), 6, |c: &Channel| c.tracks.is_empty(), || {
-        let listed = if page.is_sound() { sound_channel(&link) } else { dump("search", &["--playlist-end", &CHANNEL_SONGS.to_string()], &format!("{link}/videos")).map(|v| channel_listing(&v, &link)) };
+    // (Its feed alone, with no length for any, isn't kept: the next look asks for the page.)
+    let found = kept(&format!("channel {link}"), 6, |c: &Channel| c.tracks.iter().all(|t| t.duration_ms == 0), || {
+        let listed = if page.is_sound() { sound_channel(&link) } else { browse::channel(&link) };
         listed.unwrap_or_else(|e| {
             failed = Some(channel_failure(&e));
             Channel::default()
@@ -1668,11 +1734,11 @@ fn channel_from_upload(uri: &str) -> Result<String, String> {
     } else {
         let Some(crate::link::SongId::YouTube(id)) = crate::link::SongId::of(uri) else { return Err(CHANNEL_GONE.to_owned()) };
         // (The gate's own words when YouTube is limiting noobify.)
-        crate::limits::YOUTUBE.gate().map_err(|no| no.to_string())?;
+        crate::limits::YOUTUBE_BROWSE.gate().map_err(|no| no.to_string())?;
         let v = direct("next", serde_json::json!({ "videoId": id })).ok_or_else(|| crate::said::with_details("Couldn't reach YouTube. Check that you're connected to the internet, then try again.", "no answer from its web service"))?;
         let mut owners = Vec::new();
         find(&v, "videoOwnerRenderer", &mut owners);
-        owners.first().and_then(|o| o["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()).filter(|id| id.starts_with("UC")).map(|id| format!("https://www.youtube.com/channel/{id}"))
+        owners.first().and_then(|o| o["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()).filter(|id| is_channel_id(id)).map(|id| format!("https://www.youtube.com/channel/{id}"))
     };
     let link = link.ok_or(CHANNEL_GONE)?;
     channels(|all| {
@@ -1797,7 +1863,7 @@ pub fn search(query: &str) -> Vec<Track> {
 
 /// Looks up the length of every track that has none, a few videos at a time.
 fn fill_lengths(tracks: &mut [Track]) {
-    let Ok(pass) = crate::limits::YOUTUBE.gate() else { return };
+    let Ok(pass) = crate::limits::YOUTUBE_MEDIA.gate() else { return };
     let ids: Vec<String> = tracks.iter().filter(|t| t.duration_ms == 0).filter_map(|t| t.uri.strip_prefix("youtube:").map(str::to_owned)).collect();
     let jobs: Vec<_> = ids
         .chunks(2)
@@ -2452,26 +2518,7 @@ pub fn playlist_counted(url: &str) -> Vec<(Track, u64)> {
     let Some(v) = direct("browse", serde_json::json!({ "browseId": format!("VL{id}") })) else { return Vec::new() };
     let mut found = Vec::new();
     find(&v, "lockupViewModel", &mut found);
-    found
-        .into_iter()
-        .filter_map(|l| {
-            let id = l["contentId"].as_str().filter(|id| id.len() == 11)?;
-            let mut badges = Vec::new();
-            find(l, "thumbnailBadgeViewModel", &mut badges);
-            let length = badges.iter().filter_map(|b| b["text"].as_str()).find(|t| t.contains(':'))?;
-            let track = Track {
-                uri: format!("youtube:{id}"),
-                name: l["metadata"]["lockupMetadataViewModel"]["title"]["content"].as_str()?.to_owned(),
-                artists: lockup_text(l, 0, 0).trim_end_matches(" - Topic").to_owned(),
-                album: "YouTube".into(),
-                art: thumb(id),
-                art_big: thumb(id),
-                duration_ms: length.split(':').fold(0u32, |total, part| total * 60 + part.trim().parse::<u32>().unwrap_or(0)) * 1000,
-                ..Default::default()
-            };
-            Some((track, count(lockup_text(l, 1, 0))?))
-        })
-        .collect()
+    found.into_iter().filter_map(|l| Some((browse::lockup(l).filter(|t| t.duration_ms > 0)?, count(lockup_text(l, 1, 0))?))).collect()
 }
 
 /// Playlists matching `topic`, as YouTube lists them, none checked for being music:
@@ -3030,6 +3077,7 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
     // would make noobify look busy with YouTube when it asked it for nothing.
     if !std::ptr::eq(of, &crate::limits::SOUNDCLOUD) {
         asked("audio");
+        crate::limits::flight::quick(quick);
     }
     #[cfg(test)]
     SENT.lock().unwrap().push((key_of(source), pass.service()));
@@ -3085,9 +3133,6 @@ pub struct Cache {
     playing: AtomicBool,
     /// The listener started that song themselves (clicked, skipped to).
     listener: AtomicBool,
-    /// What came is the closest take SoundCloud had, not the record (see
-    /// `standin::sound_stand_ins_now`): played this once, never kept as the song's.
-    guess: AtomicBool,
     /// The uploads asked for this song so far, each by its id: not asked again by
     /// `stand_in`.
     asked: Mutex<Vec<String>>,
@@ -3130,7 +3175,7 @@ impl Cache {
 /// "Too Many Requests" or "confirm you're not a bot" for a while, and asking again and
 /// again only keeps that going. Nothing at all is asked of it then (see `limits`).
 pub fn refused() -> bool {
-    crate::limits::YOUTUBE.limited()
+    crate::limits::YOUTUBE_MEDIA.limited()
 }
 
 /// Which service a song's audio is asked of: SoundCloud for its own tracks (and its
@@ -3140,7 +3185,7 @@ fn service_of(source: &Source) -> &'static crate::limits::Limiter {
         Source::Video(id, _) if id.starts_with("soundcloud:") => &crate::limits::SOUNDCLOUD,
         // (A song whose upload was chosen by hand plays that one: see `download`.)
         Source::Video(_, Some(_)) | Source::Match(..) if chosen(&key_of(source)).is_some_and(|id| is_sound(&id)) => &crate::limits::SOUNDCLOUD,
-        _ => &crate::limits::YOUTUBE,
+        _ => &crate::limits::YOUTUBE_MEDIA,
     }
 }
 
@@ -3340,11 +3385,19 @@ pub(crate) fn yt_dlp(pass: &crate::limits::Pass) -> Command {
         gate_tests::reached(pass.service());
         return Command::new("noobify-tests-start-no-yt-dlp");
     }
-    let _ = pass;
     let mut c = tool("yt-dlp");
-    c.args(YT_DLP_ONLY);
+    c.args(YT_DLP_ONLY).args(over(pass.of_youtube(), health::ipv4_only()));
     c
 }
+
+/// What says which way yt-dlp asks: over IPv4 alone when YouTube answers only so (see
+/// `health`), and as it likes of anyone else.
+fn over(youtube: bool, ipv4_only: bool) -> Option<&'static str> {
+    (youtube && ipv4_only).then_some(IPV4_ONLY)
+}
+
+/// yt-dlp's way of asking over IPv4 only (see `health`).
+const IPV4_ONLY: &str = "--force-ipv4";
 
 /// What every question put to yt-dlp starts with: what noobify asks and nothing more.
 /// No settings file or plugin of this PC's is read (either can have it run a program),
@@ -3352,16 +3405,16 @@ pub(crate) fn yt_dlp(pass: &crate::limits::Pass) -> Command {
 /// anywhere else that ever got this far is "no suitable extractor", never fetched.
 pub(crate) const YT_DLP_ONLY: [&str; 4] = ["--ignore-config", "--no-plugin-dirs", "--ies", r"youtube.*,youtu\.be,soundcloud.*"];
 
-/// Asks YouTube's own web service: `url` with `body` sent, or fetched when there is
-/// none. The only way noobify asks YouTube anything over the web itself (covers from
-/// its picture servers aside, which are not what it limits). A refusal closes the
-/// gate: "Too Many Requests", or a player's "confirm you're not a bot" (which, for one
-/// video alone, is that video's: see `note_refusal`). None when it couldn't be asked.
 /// What a test's own run (see `limits::Tag::run`) is answered by, in place of YouTube:
 /// the address and what was sent, to the answer. Every other test still gets none.
 #[cfg(test)]
 pub(crate) static ANSWERS: Mutex<Option<fn(&str, Option<&Value>) -> Option<Value>>> = Mutex::new(None);
 
+/// Asks YouTube's own web service: `url` with `body` sent, or fetched when there is
+/// none. The only way noobify asks YouTube anything over the web itself (covers from
+/// its picture servers aside, which are not what it limits). A refusal closes the
+/// gate: "Too Many Requests", or a player's "confirm you're not a bot" (which, for one
+/// video alone, is that video's: see `note_refusal`). None when it couldn't be asked.
 pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&Value>, secs: u64) -> Option<Value> {
     if cfg!(test) {
         #[cfg(test)]
@@ -3386,8 +3439,17 @@ pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&V
         pass.refused(retry_after(&answer));
         return None;
     }
+    use crate::limits::flight::{Outcome, came};
+    came(if answer.status().is_success() { Outcome::Came } else { Outcome::Failed });
+    // (A handle that is nobody's is answered so: that is an answer.)
+    if answer.status().as_u16() == 404 && url.contains("/navigation/resolve_url") {
+        return Some(serde_json::json!({ "error": { "code": 404 } }));
+    }
     if !answer.status().is_success() {
         return None;
+    }
+    if url.contains("/feeds/") {
+        return answer.body_mut().read_to_string().ok().map(Value::String);
     }
     let v: Value = answer.body_mut().read_json().ok()?;
     let why = v["playabilityStatus"]["reason"].as_str().unwrap_or_default();
@@ -3448,7 +3510,7 @@ pub enum Spend<'a> {
 /// `CHECKS_A_SONG`.
 pub(crate) fn player_check_for(spend: Spend) -> Option<crate::limits::Pass> {
     let Spend::Playing(uri) = spend else { return player_check(CHECKS_KEPT_FOR_SONGS) };
-    let pass = crate::limits::checking(|| crate::limits::YOUTUBE.gate()).ok()?;
+    let pass = crate::limits::checking(|| crate::limits::YOUTUBE_MEDIA.gate()).ok()?;
     CHECKS.with(|checks, now| take_song_check(checks, now, uri)).then_some(pass)
 }
 
@@ -3502,7 +3564,7 @@ fn checks_left(kept: usize) -> usize {
 /// 40 minutes while the songs themselves would have come as usual). Not when no more
 /// than `kept` of the hour's are left (see `CHECKS_KEPT_FOR_SONGS`).
 pub(crate) fn player_check(kept: usize) -> Option<crate::limits::Pass> {
-    let pass = crate::limits::checking(|| crate::limits::YOUTUBE.gate()).ok()?;
+    let pass = crate::limits::checking(|| crate::limits::YOUTUBE_MEDIA.gate()).ok()?;
     CHECKS.with(|checks, now| take_check(checks, now, kept)).then_some(pass)
 }
 
@@ -3552,20 +3614,28 @@ const PROBE_VIDEO: &str = "jNQXAC9IVRw";
 /// does, played as usual: holds went on for good with nothing refusing the songs.)
 /// Sent only by the limiter, once a hold is over, or by the listener's "Try now".
 pub(crate) fn probe(pass: &crate::limits::Pass) -> crate::limits::Probe {
-    use crate::limits::Probe;
     if cfg!(test) || crate::net::sealed() {
-        return Probe::NoAnswer;
+        return crate::limits::Probe::NoAnswer;
     }
+    health::probe(pass)
+}
+
+/// The probe's one question (over IPv4 only, if so told), and what a refusal said.
+fn probe_once(pass: &crate::limits::Pass, ipv4: bool) -> (crate::limits::Probe, Option<crate::limits::Why>) {
+    use crate::limits::Probe;
+    use crate::limits::flight::{Outcome, came};
     asked("probe");
     let mut cmd = yt_dlp(pass);
+    if ipv4 && !health::ipv4_only() {
+        cmd.arg(IPV4_ONLY);
+    }
     cmd.args(["--simulate", "--no-playlist", "--no-warnings", "-f", AUDIO_FORMAT, "--print", "%(id)s %(format_id)s", "--"]).arg(watch_url(PROBE_VIDEO));
-    let Ok(out) = crate::procs::output_within(&mut cmd, Duration::from_secs(45)) else { return Probe::NoAnswer };
+    let Ok(out) = crate::procs::output_within(&mut cmd, Duration::from_secs(45)) else { return (Probe::NoAnswer, None) };
     let err = String::from_utf8_lossy(&out.stderr);
     let found = probed(out.status.success(), &String::from_utf8_lossy(&out.stdout), &err);
-    if let (Probe::Refused(_), Some(why)) = (found, err.lines().rev().find(|l| l.contains("ERROR")).and_then(refusal_of)) {
-        pass.refused_for(None, why);
-    }
-    found
+    let why = err.lines().rev().find(|l| l.contains("ERROR")).and_then(refusal_of).filter(|_| matches!(found, Probe::Refused(_)));
+    came(why.map_or(if found == Probe::Back { Outcome::Came } else { Outcome::Failed }, Outcome::from));
+    (found, why)
 }
 
 /// What yt-dlp said to the probe: the video's audio found (it answers), refused in
@@ -3606,6 +3676,7 @@ pub(crate) fn lifted() {
     STAND_IN_FOR.lock().unwrap().clear();
     // (What wanted a sign-in while it refused this computer is asked again as usual.)
     GATED.lock().unwrap().clear();
+    takes::clear();
     tidy_stand_ins();
     crate::downloads::lifted();
 }
@@ -3626,6 +3697,7 @@ pub fn asked(kind: &'static str) {
     crate::trace(&format!("youtube ask: {kind}"));
     #[cfg(test)]
     ASKED_HERE.with(|here| here.borrow_mut().push(kind));
+    crate::limits::flight::asked(kind);
     let mut asks = ASKS.lock().unwrap();
     asks.push_back((std::time::Instant::now(), kind));
     while asks.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(3600)) {
@@ -3642,6 +3714,11 @@ thread_local! {
 /// How many requests of these kinds in the last `window`.
 pub fn asks_of(kinds: &[&str], window: Duration) -> usize {
     ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).filter(|(_, k)| kinds.contains(k)).count()
+}
+
+/// How many requests of any kind in the last `window`.
+pub(crate) fn asks_in(window: Duration) -> usize {
+    ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).count()
 }
 
 /// How fast noobify has been asking YouTube lately.
@@ -3717,16 +3794,25 @@ pub fn asks_said() -> String {
 
 /// How many minutes until YouTube is asked again (by the probe), while it refuses.
 pub fn refused_minutes() -> u64 {
-    crate::limits::YOUTUBE.minutes()
+    crate::limits::YOUTUBE_MEDIA.minutes()
 }
 
 /// Notes what YouTube said when asked (through `pass`) about video `id`: a refusal of
 /// the whole computer closes the gate. (Said by what was asked before it closed, it
 /// changes nothing: see `limits`.)
 pub(crate) fn saw_error(pass: &crate::limits::Pass, id: &str, error: &str) {
-    if let Some(why) = note_refusal(&mut GATED.lock().unwrap(), id, error, crate::now_secs()) {
+    if let Some(why) = refusal_of(error) {
+        crate::limits::flight::came(why.into());
+    }
+    let computers = note_refusal(&mut GATED.lock().unwrap(), id, error, crate::now_secs());
+    if let Some(why) = computers {
         crate::trace(&format!("audio: YouTube is refusing this computer ({})", asks_said()));
+        // (Its closing now, not a refusal of what was asked before it closed.)
+        let was = refused();
         pass.refused_for(None, why);
+        if !was && refused() && why == crate::limits::Why::Bot {
+            health::just_refused();
+        }
     }
 }
 
@@ -4152,6 +4238,27 @@ pub(crate) fn upload_key(id: &str) -> String {
     }
 }
 
+/// Whether a file called `name` is called as the bank calls its songs (`upload_key`,
+/// `matched_key`), whatever comes after the key: its ending, a copy's " (1)". Such a
+/// file never goes to the phone as one of the listener's own (see `lan_index`), even
+/// one that no list of what noobify fetched knows.
+pub(crate) fn has_bank_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let whole = |rest: &str, is: fn(char) -> bool, lens: std::ops::RangeInclusive<usize>| {
+        let key = rest.find(|c| !is(c)).unwrap_or(rest.len());
+        lens.contains(&key) && !rest[key..].starts_with(|c: char| c.is_ascii_alphanumeric())
+    };
+    let digit = |c: char| c.is_ascii_digit();
+    let Some((kind, rest)) = name.split_at_checked(3) else { return false };
+    match kind {
+        "yt_" => rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')).count() >= 11,
+        "sc_" | "dz-" | "dg-" => !rest.starts_with('0') && whole(rest, digit, 1..=20),
+        "sp-" => whole(rest, |c| c.is_ascii_alphanumeric(), 22..=22),
+        "nm-" | "lo-" => whole(rest, |c| c.is_ascii_hexdigit(), 16..=16),
+        _ => false,
+    }
+}
+
 pub(crate) fn key_of(source: &Source) -> String {
     match source {
         Source::Video(id, _) => upload_key(id),
@@ -4320,13 +4427,23 @@ pub fn export(track: &Track, kind: u8, folder: &std::path::Path, named: Option<&
     let mut said = String::new();
     for (ending, how) in ways {
         let to = folder.join(format!("{name}.{ending}"));
+        // Written under a name no music folder takes, listed as the app's (see
+        // `origin`), and only then given its own: never unlisted where it could be
+        // taken for one of the listener's own files.
+        let part = folder.join(format!("{name}.{ending}.noobify-part"));
         let mut cmd = tool("ffmpeg");
         cmd.args(["-loglevel", "error", "-y", "-i"]).arg(&cache.path).args(["-vn", "-map_metadata", "-1", "-metadata", &format!("title={title}"), "-metadata", &format!("artist={artist}")]);
-        let done = cmd.args(*how).arg(&to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| "Saving a file needs ffmpeg".to_owned())?;
-        if done.status.success() && to.exists() {
+        let done = cmd.args(*how).args(["-f", ending]).arg(&part).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| "Saving a file needs ffmpeg".to_owned())?;
+        if done.status.success() && part.exists() {
+            // (Listed, then given its name; neither done, nothing is left behind.)
+            let given = crate::origin::note_file(&part).and_then(|()| std::fs::rename(&part, &to));
+            if let Err(e) = given {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("Could not save {}: {e}", track.name));
+            }
             return Ok(to);
         }
-        let _ = std::fs::remove_file(&to);
+        let _ = std::fs::remove_file(&part);
         said = String::from_utf8_lossy(&done.stderr).lines().last().unwrap_or_default().to_owned();
     }
     Err(format!("Could not save {}: {said}", track.name))
@@ -5441,7 +5558,7 @@ fn still_titled(name: &str) -> bool {
 /// What YouTube Music lists for a search through one of its filters (`params`, as its
 /// own pages send them). `None` when it could not be asked.
 fn music_search(query: &str, params: &str) -> Option<Value> {
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::YOUTUBE_BROWSE.gate().ok()?;
     asked("search");
     let body = serde_json::json!({ "query": query, "params": params, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US" } } });
     ask_youtube(&pass, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false", Some(&body), 6)
@@ -6182,6 +6299,11 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
     let key = key_of(&source);
     #[cfg(any(test, feature = "e2e"))]
     ENSURED.lock().unwrap().push(key.clone());
+    // (Another take the listener asked for in its place, while YouTube refuses and
+    // nothing of the song's own is here: beside the bank's files, never among them.)
+    if playing && !trial && let Some(take) = takes::taken(&key) {
+        return takes::ensure(&key, &take, listener);
+    }
     let path = bank().join(format!("{key}.audio"));
     let complete = path.with_extension("ok"); // written only once the whole file is saved
     if let Some(cache) = running(&key) {
@@ -6233,6 +6355,9 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
+            if playing && from_youtube(&source) {
+                crate::limits::flight::kept_here("audio");
+            }
             return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default(), ..Default::default() });
         }
     }
@@ -6261,7 +6386,13 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
     }
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
-    crate::pool::spawn(move || {
+    // (Whose it is, for the flight recorder: see `limits::flight`.)
+    let lane = match crate::limits::tag().lane {
+        _ if playing => crate::limits::flight::Lane::Playing,
+        crate::limits::flight::Lane::Other => crate::limits::flight::Lane::Next,
+        lane => lane,
+    };
+    let work = move || {
         let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !job.disk.load(Ordering::Relaxed);
         // (A breaker's trial is one try of its service: no other way, no other go, and
         // nothing standing in for it. See `bank_as_trial`.)
@@ -6348,11 +6479,11 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
             // Cut off partway: what came still plays, but isn't kept as the song, so
             // the next time it is played it comes afresh, whole.
             crate::trace("audio: the download stopped partway; not kept");
-        } else if job.guess.load(Ordering::Relaxed) {
-            // The closest take SoundCloud had, not the record: played this once, never
-            // banked as the song (nor as its stand-in).
-            crate::trace("audio: the closest take played; not kept");
         } else if job.bytes.load(Ordering::Relaxed) > 0 {
+            // (Listed as the app's before it is marked whole, see `origin`.)
+            if let Err(e) = crate::origin::note_file(&job.path) {
+                crate::trace(&format!("origin: a banked song wasn't listed ({e})"));
+            }
             let _ = crate::config::save(&complete, b"");
             banked(|set| set.insert(key.clone()));
             crate::bank::added(job.bytes.load(Ordering::Relaxed));
@@ -6362,7 +6493,8 @@ fn ensure_as(source: Source, listener: bool, playing: bool, trial: bool) -> Arc<
         }
         ACTIVE.lock().unwrap().retain(|(_, c)| !Arc::ptr_eq(c, &job));
         job.done.store(true, Ordering::Relaxed);
-    });
+    };
+    crate::limits::in_lane(lane, || crate::pool::spawn(work));
     cache
 }
 
@@ -6567,7 +6699,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     // full-length take SoundCloud has, said so; three at most, the next tried when one
     // won't send. Asked at once, never behind the lookups made in the background.
     let limited = refused();
-    let mut guess = false;
+    let mut take = None;
     let first: Vec<String> = if limited {
         STAND_IN_FOR.lock().unwrap().iter().find(|(k, _)| *k == key_of(source)).map(|(_, uri)| uri.clone()).into_iter().collect()
     } else {
@@ -6582,9 +6714,9 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
             None if !asked_sound => {
                 asked_sound = true;
                 let (sounds, many) = if limited {
-                    let (picks, guessed) = crate::standin::sound_stand_ins_now(&wanted_song(source, query, secs));
-                    guess = guessed;
-                    (picks, 3)
+                    let found = crate::standin::sound_stand_ins_now(&wanted_song(source, query, secs));
+                    take = found.take;
+                    (found.studio, 3)
                 } else {
                     let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
                     (sound_fits(query, artist, title, secs).into_iter().map(|(_, uri)| uri).collect(), 2)
@@ -6602,7 +6734,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
         if provider_of(&Source::Video(other.clone(), None)).is_some_and(crate::resilience::down) {
             continue;
         }
-        crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}{}", tried.first().map_or("YouTube", String::as_str), if guess { " (the closest take SoundCloud has)" } else { "" }));
+        crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}", tried.first().map_or("YouTube", String::as_str)));
         let other_source = Source::Video(other.clone(), None);
         fill(job, &other_source, true);
         // (The thorough way is YouTube's: SoundCloud's upload is asked once.)
@@ -6610,19 +6742,19 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
             fill(job, &other_source, false);
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
-            if guess {
-                // Not the record: played this once, said so, and never kept as the
-                // song's (see `ensure_for`).
-                job.guess.store(true, Ordering::Relaxed);
-                notice(CLOSEST_TAKE);
-            } else {
-                let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), &other);
-            }
+            let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), &other);
             return true;
         }
     }
     // (What the song's own upload said, where it said anything, is the most telling;
-    // while YouTube refuses, what SoundCloud said: limiting noobify too, or no copy.)
+    // while YouTube refuses, what SoundCloud said: limiting noobify too, or no copy; or
+    // that all it has are other takes of it, the closest of which is offered.)
+    if let Some(take) = take.filter(|t| refused() && fresh(&t.uri)) {
+        crate::trace(&format!("audio: SoundCloud only has other takes of {query}; {} is offered", take.uri));
+        offer_take(&key_of(source), Take { uri: take.uri, title: take.title, uploader: take.uploader });
+        *job.why.lock().unwrap() = ONLY_TAKES.into();
+        return false;
+    }
     *job.why.lock().unwrap() = if refused() && crate::limits::SOUNDCLOUD.limited() {
         format!("{}. {}", crate::limits::words("YouTube", minutes_left()), crate::limits::words("SoundCloud", crate::limits::SOUNDCLOUD.minutes()))
     } else if refused() {
@@ -6635,8 +6767,9 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     false
 }
 
-/// Said when SoundCloud had no free copy of the record and its closest take plays.
-pub const CLOSEST_TAKE: &str = "Couldn't find an official SoundCloud release \u{2014} playing closest match";
+/// Said when SoundCloud has no free copy of the record, only other takes of it: the
+/// closest is offered (see `take_offered`), never played by itself.
+pub const ONLY_TAKES: &str = concat!("YouTube is limiting ", crate::os::this_pc!(), "; SoundCloud only has edits/remixes for this track");
 
 /// Said of a song that can't play while YouTube limits noobify and SoundCloud has no
 /// copy of it that plays (only Go+ previews, or nothing that is the song at all).
@@ -6646,7 +6779,9 @@ pub const NO_SOUND_COPY: &str = "No playable copy found on SoundCloud while YouT
 /// `source_for` put it. (A match's words are the record's own; a video's title may
 /// still say "Artist - Song (Official Video)", read as a video's is.)
 fn wanted_song(source: &Source, query: &str, secs: u32) -> Track {
-    let (artist, name) = query.split_once(" - ").unwrap_or(("", query));
+    // (An artist's own channel, made by YouTube, is called "Artist - Topic".)
+    let query = query.replacen(" - Topic - ", " - ", 1);
+    let (artist, name) = query.split_once(" - ").unwrap_or(("", &query));
     let uri = if matches!(source, Source::Match(..)) { "" } else { "youtube:" };
     Track { uri: uri.into(), name: name.to_owned(), artists: artist.to_owned(), duration_ms: secs * 1000, ..Default::default() }
 }
@@ -6960,7 +7095,7 @@ pub fn bring_cancellable(source: Source, cancel: &AtomicBool) -> Brought {
 
 /// Whether a song's audio is asked of YouTube (not SoundCloud's own track).
 pub(crate) fn from_youtube(source: &Source) -> bool {
-    !matches!(source, Source::File(_)) && std::ptr::eq(service_of(source), &crate::limits::YOUTUBE)
+    !matches!(source, Source::File(_)) && std::ptr::eq(service_of(source), &crate::limits::YOUTUBE_MEDIA)
 }
 
 /// Whether a song can have a stand-in looked for on SoundCloud while YouTube limits
@@ -7375,6 +7510,9 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
             if quick && !sound {
                 quick::succeeded();
             }
+            if !sound {
+                crate::limits::flight::came(crate::limits::flight::Outcome::Came);
+            }
         }
         if cache.disk.load(Ordering::Relaxed) {
             break;
@@ -7393,6 +7531,10 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, sounds: &mut Vec<String>
             if let Some((fault, telling)) = judged(&lines, sound) {
                 let error = *lines.last().unwrap_or(&telling);
                 note_fault(cache, of, fault);
+                if !sound {
+                    use crate::limits::flight::{Outcome, came};
+                    came(if quick::forbidden(&lines) { Outcome::Forbidden } else { Outcome::Failed });
+                }
                 if quick && !sound && quick::forbidden(&lines) {
                     quick_forbidden = true;
                     quick::turned_away();
@@ -7730,6 +7872,11 @@ fn swap_files(dir: &std::path::Path, key: &str) -> bool {
     if !whole.exists() || !copy.exists() {
         return false;
     }
+    // (Listed as the app's before it is the bank's song: see `origin`. Not listed, it
+    // is not swapped in, and is tried again later.)
+    if crate::origin::note_file(&copy).is_err() {
+        return false;
+    }
     // (Over the stand-in in one step: what is here is always a whole song.)
     if std::fs::rename(&copy, base.with_extension("audio")).is_err() {
         return false;
@@ -7940,7 +8087,7 @@ pub fn play_staged(source: Source, at_ms: u32, volume: Arc<AtomicU32>, on: impl 
 /// playlist's mix may have it start `at_ms` in (see `transitions`), else from its start.
 pub fn play_crossfade(source: Source, at_ms: u32, again: Option<&Playback>, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
     let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(at_ms)), ..Default::default() };
-    let reuse = again.and_then(Playback::whole_cache).filter(|c| key_of(&source) == c.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default() || matches!(&source, Source::File(p) if *p == c.path));
+    let reuse = again.and_then(Playback::whole_cache).filter(|c| !takes::is_one(c)).filter(|c| key_of(&source) == c.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default() || matches!(&source, Source::File(p) if *p == c.path));
     start(source, false, false, volume, |_| false, on, Arc::new(ctl), reuse)
 }
 
@@ -8040,7 +8187,7 @@ fn failure_of(cache: &Cache, provider: Option<crate::resilience::Provider>) -> c
 /// The service's own gate (see `limits`).
 pub(crate) fn limiter(provider: crate::resilience::Provider) -> &'static crate::limits::Limiter {
     match provider {
-        crate::resilience::Provider::YouTube => &crate::limits::YOUTUBE,
+        crate::resilience::Provider::YouTube => &crate::limits::YOUTUBE_MEDIA,
         crate::resilience::Provider::SoundCloud => &crate::limits::SOUNDCLOUD,
     }
 }
@@ -8975,6 +9122,48 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn every_name_the_bank_gives_is_known_for_one() {
+        let uris = ["youtube:dQw4w9WgXcQ", "youtube:-_aAbBcC123", "youtube:___________", "soundcloud:1", "soundcloud:12345678901234567890", "spotify:track:4uLU6hMCjMI75M1A2tKUQC", "spotify:local:x:y:z:1", "deezer:12345678", "discogs:12345-10"];
+        for uri in uris {
+            let key = bank_key(uri).unwrap();
+            for name in [format!("{key}.audio"), format!("{key}.opus"), format!("{key} (1).M4A"), key.to_uppercase() + ".MP3", format!("{key} - Copy.webm"), key.clone()] {
+                assert!(has_bank_name(&name), "{uri}: {name}");
+            }
+        }
+        assert!(has_bank_name("nm-0123456789abcdef.ogg"));
+        for own in ["Mira Okoye - Harbour Lights.mp3", "yt_mix.mp3", "sc_intro.wav", "sc_7th heaven.flac", "sc_01 Opening.mp3", "sp-ring.mp3", "yt", "", "y\u{e9}_dQw4w9WgXcQ.mp3", "lo-fi.mp3", "scherzo_12.mp3"] {
+            assert!(!has_bank_name(own), "{own}");
+        }
+    }
+
+    /// The copy swapped into the bank is on the origin list before it is the bank's
+    /// song; when it can't be listed, it is not swapped in (and is tried again later).
+    #[test]
+    fn a_swap_lists_the_copy_before_it_takes_the_songs_place() {
+        let _noting = crate::origin::noting_for_test();
+        let dir = std::env::temp_dir().join(format!("nb-swap-origin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("k1");
+        let copy = crate::origin::sound(7, 20_000);
+        let lay = || {
+            std::fs::write(base.with_extension("audio"), b"the stand-in").unwrap();
+            std::fs::write(base.with_extension("swap"), &copy).unwrap();
+            std::fs::write(base.with_extension("swapok"), b"").unwrap();
+        };
+        lay();
+        crate::origin::unwritable_for_test();
+        assert!(!swap_files(&dir, "k1"), "not listed: not swapped in");
+        assert_eq!(std::fs::read(base.with_extension("audio")).unwrap(), b"the stand-in");
+        crate::origin::filled_for_test();
+        assert!(swap_files(&dir, "k1"));
+        let ids = crate::origin::ids_of(&base.with_extension("audio")).unwrap();
+        assert!(crate::origin::listed(&ids));
+        crate::origin::reset_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A song being played from the bank is busy (never tidied away under it), for as
     /// long as any playback of it holds it: two at once, as a song blends into itself
     /// on Repeat one, hold it till the last lets go.
@@ -9195,7 +9384,7 @@ mod tests {
     fn a_song_kept_out_or_of_a_service_not_answering_is_not_fetched_for_the_bank() {
         use crate::resilience::{Failure, Fault, Provider};
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
         crate::resilience::testing::fresh();
         FAKE_PAGES.lock().unwrap().push(("keptout0001".into(), "echo some audio".into()));
@@ -9244,7 +9433,7 @@ mod tests {
 
     fn trial_setup() -> std::sync::MutexGuard<'static, ()> {
         let lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
         crate::resilience::testing::fresh();
         lock
@@ -9580,7 +9769,7 @@ mod tests {
         assert!(!drops_for_a_click(900 * 1024, secs(2)), "a quick line");
         assert!(!drops_for_a_click(1200 * 1024, secs(20)), "much of it here");
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let _turn = crate::jobs::SONG_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
         with_fresh_checks(|| {
             let source = Source::Video("slowQueue01".into(), None);
@@ -9818,7 +10007,7 @@ mod tests {
         let split = 200 * 1024;
         assert!(song.len() > split + 50 * 1024, "song too short: {}", song.len());
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let _turn = crate::jobs::SONG_WAIT_TEST.lock().unwrap_or_else(|e| e.into_inner());
 
         // 1. Growing-file / yt-dlp streaming path: 32 s silent stall partway, then recovery.
@@ -10089,7 +10278,7 @@ mod tests {
             }
         }
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let _restore = RestoreMode;
         with_fresh_checks(|| {
             crate::playfirst::set_mode(Mode::Smart);
@@ -10124,7 +10313,7 @@ mod tests {
     fn auto_djs_next_song_is_one_of_the_hours_few_and_none_in_strict() {
         use crate::playfirst::{Lane, Mode, tests::{COUNTED, MODE_HERE, SPENT_FOR}};
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         with_fresh_checks(|| {
             let song = |id: &str| {
                 FAKE_PAGES.lock().unwrap().push((id.into(), "echo some audio of it".into()));
@@ -10214,7 +10403,7 @@ mod tests {
     fn an_old_match_is_looked_at_again_only_with_one_of_the_hours_few() {
         use crate::playfirst::{Mode, tests::{MODE_HERE, SPENT_FOR}};
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         // Of each case, a song matched long ago, and one whose new match is still to come.
         struct Case {
             what: &'static str,
@@ -10289,7 +10478,7 @@ mod tests {
     fn with_the_hours_few_spent_the_next_song_comes_as_its_turn_nears() {
         use crate::playfirst::{Mode, tests::MODE_HERE};
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         with_fresh_checks(|| {
             MODE_HERE.set(Some(Mode::Smart));
             while player_check(CHECKS_KEPT_FOR_SONGS).is_some() {}
@@ -10467,7 +10656,7 @@ mod tests {
     #[test]
     fn a_soundcloud_track_that_sends_nothing_fails_once_and_says_so() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let asked_for = |key: &str| ASKED.lock().unwrap().iter().filter(|k| *k == key).count();
 
         // yt-dlp's own end to a song none of whose pieces came.
@@ -10514,7 +10703,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_soundcloud_fit_goes_through_soundclouds_gate_alone() {
-        use crate::limits::{SOUNDCLOUD, YOUTUBE};
+        use crate::limits::{SOUNDCLOUD, YOUTUBE_MEDIA as YOUTUBE};
         let _lock = crate::limits::tests::lock();
         crate::limits::tests::open(&YOUTUBE);
         crate::limits::tests::open(&SOUNDCLOUD);
@@ -10644,7 +10833,7 @@ mod tests {
     /// named are asked), and the fake downloads given time to start on a busy PC; all
     /// as it was, and the songs' files gone, after.
     fn gone_run(songs: &[(u32, Source)], run: impl FnOnce()) {
-        use crate::limits::{SOUNDCLOUD, YOUTUBE};
+        use crate::limits::{SOUNDCLOUD, YOUTUBE_MEDIA as YOUTUBE};
         let _lock = crate::limits::tests::lock();
         crate::limits::tests::open(&YOUTUBE);
         crate::limits::tests::hold(&SOUNDCLOUD);
@@ -10850,7 +11039,7 @@ mod tests {
         }
         // As fill reads them, by the fake download: marked or not.
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         *GUARD_WAITS.lock().unwrap() = Some((Duration::from_secs(60), Duration::from_secs(60)));
         let id_of = |error: &str| error.split(' ').nth(2).unwrap().trim_end_matches(':').to_owned();
         *FAKE_PAGES.lock().unwrap() = busy.iter().chain(&gone).map(|error| (id_of(error), gone_says(error.to_string()))).collect();
@@ -10890,14 +11079,14 @@ mod tests {
 
         // A download under way when YouTube starts limiting noobify: let go of, nothing
         // kept of what had come, and waiting (nothing noted against the song).
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         *FAKE_DOWNLOAD.lock().unwrap() = Some(format!("echo some audio & {HANGS}"));
         let coming = crate::pool::spawn(move || bring(song("dlcutshort1")));
         let begun = std::time::Instant::now();
         while read("yt_dlcutshort1", "audio").is_none_or(|a| a.is_empty()) && begun.elapsed() < STOPPED_BY {
             std::thread::sleep(Duration::from_millis(20));
         }
-        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::YOUTUBE_MEDIA);
         assert!(matches!(coming.join().unwrap(), Brought::Waiting));
         assert!(begun.elapsed() < STOPPED_BY);
         while running("yt_dlcutshort1").is_some() && begun.elapsed() < STOPPED_BY {
@@ -10920,7 +11109,7 @@ mod tests {
         assert_eq!(read("yt_dlstandin01", "temp").as_deref(), Some(KEPT));
 
         // YouTube answers: its copy comes beside the stand-in, and takes its place.
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo youtube's audio".into());
         assert!(matches!(bring(song("dlstandin01")), Brought::Got));
         assert_eq!(read("yt_dlstandin01", "audio").as_deref(), Some("youtube's audio"));
@@ -10983,14 +11172,14 @@ mod tests {
         *PLAYING.lock().unwrap() = None;
 
         // YouTube limiting noobify: nothing asked, nothing lost, the choice kept.
-        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::YOUTUBE_MEDIA);
         assert!(pick_now(&track, Some("newversion01".into())).is_err());
         assert_eq!(read(&key, "audio").as_deref(), Some("the old version"));
         assert_eq!(read(&key, "pick").and_then(|p| p.lines().last().map(str::to_owned)).as_deref(), Some("newversion01"));
         assert!(read(&key, "ok").is_some() && read(&key, "stale").is_some() && here_now(&key));
 
         // YouTube answers but the download fails: the old one stays, whole and banked.
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         *FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
         assert!(pick_now(&track, Some("newversion01".into())).is_err());
         assert_eq!(read(&key, "audio").as_deref(), Some("the old version"));
@@ -11058,7 +11247,7 @@ mod tests {
     #[test]
     fn a_hand_picked_version_survives_the_m4_rematch() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         assert_eq!(MATCHER, "m5");
         let names = [Mark::Explicit, Mark::Clean, Mark::Unknown].map(|mark| match_name("Artist - Song", 200, mark));
         assert!(names.iter().all(|n| n.starts_with("match6 ")) && names[0] != names[1] && names[1] != names[2] && names[0] != names[2], "{names:?}");
@@ -11120,7 +11309,7 @@ mod tests {
     #[test]
     fn a_recheck_brings_the_new_match_in_at_once() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let (key, query) = ("sp-recheckswap01", "Artist - Recheck Swap");
         let source = banked_match(key, query, 200, "oldmatch002", &format!("m3 {query}"), &["newmatch002"]);
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the new match".into());
@@ -11144,7 +11333,7 @@ mod tests {
     #[test]
     fn a_recheck_with_the_same_answer_or_a_hand_pick_changes_nothing() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let (key, query) = ("sp-rechecksame01", "Artist - Recheck Same");
         banked_match(key, query, 200, "samematch01", &format!("m3 {query}"), &["samematch01"]);
         let (picked, picked_query) = ("sp-recheckpick01", "Artist - Recheck Pick");
@@ -11179,7 +11368,7 @@ mod tests {
     #[test]
     fn a_waiting_swap_lands_on_the_same_songs_next_load_never_under_it() {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let (key, query) = ("sp-sameloadswap1", "Artist - Same Load");
         let source = banked_match(key, query, 200, "oldmatch003", &format!("{MATCHER} {query}"), &["newmatch003"]);
         let base = bank().join(key);
@@ -11224,14 +11413,14 @@ mod tests {
         banked(|set| set.insert(key.to_owned()));
 
         // YouTube limiting noobify: the song plays what it has, nothing thrown away.
-        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::YOUTUBE_MEDIA);
         let cache = ensure(source.clone());
         assert!(cache.done.load(Ordering::Relaxed));
         assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
         assert!(read(key, "ok").is_some() && read(key, "stale").is_some() && here_now(key));
 
         // YouTube answers but the new match is cut short: the old one stays.
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         *FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
         assert!(!matches!(swap_in(source.clone()), Brought::Got));
         assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
@@ -11590,7 +11779,7 @@ pub(crate) mod gate_tests {
         // Kept from an answer in hand: the filter then decides as the check would have,
         // asking nothing.
         let _lock = limits::tests::lock();
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
         player_answered("inhandyes01", &answers[2]);
         player_answered("inhandno001", &answers[3]);
         player_answered("inhandnone1", &answers[4]);
@@ -11615,7 +11804,7 @@ pub(crate) mod gate_tests {
     #[test]
     fn with_the_checks_spent_nothing_unchecked_is_cut() {
         let _lock = limits::tests::lock();
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
         let kept = CHECKS.with(|checks, _| checks.clone());
         let now = crate::now_secs();
         let tracks: Vec<Track> = ["spentchk001", "spentchk002", "spentchk003"].iter().map(|id| Track { uri: format!("youtube:{id}"), ..Default::default() }).collect();
@@ -11669,7 +11858,7 @@ pub(crate) mod gate_tests {
     #[test]
     fn filed_as_music_keeps_the_last_twenty_checks_for_songs() {
         let _lock = limits::tests::lock();
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
         struct RestoreChecks(crate::limits::Hour);
         impl Drop for RestoreChecks {
             fn drop(&mut self) {
@@ -11714,7 +11903,7 @@ pub(crate) mod gate_tests {
     #[test]
     fn the_kept_checks_go_to_the_song_playing_four_a_song() {
         let _lock = limits::tests::lock();
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
         let kept = CHECKS.with(|checks, _| checks.clone());
         let now = crate::now_secs();
         // Only the songs' twenty are left.
@@ -11781,14 +11970,24 @@ pub(crate) mod gate_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Kept to IPv4 (see `health`), every yt-dlp that asks YouTube is told so where all of
+    /// them are made; SoundCloud is asked as ever.
+    #[test]
+    fn yt_dlp_is_kept_to_ipv4_for_youtube_alone() {
+        assert_eq!((over(true, true), over(true, false), over(false, true)), (Some("--force-ipv4"), None, None));
+        let src = include_str!("youtube.rs").replace("\r\n", "\n");
+        assert_eq!(src.matches("let mut c = tool(\"yt-dlp\");\n    c.args(YT_DLP_ONLY).args(over(pass.of_youtube(), health::ipv4_only()));").count(), 1);
+    }
+
     /// While YouTube (and SoundCloud) limit noobify, nothing anyone can do asks either:
     /// every way in is turned away at the gate, before yt-dlp or a request.
     #[test]
     fn nothing_reaches_youtube_while_it_limits_noobify() {
         let _lock = limits::tests::lock();
-        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::hold(&limits::YOUTUBE_MEDIA);
+        limits::tests::hold(&limits::YOUTUBE_BROWSE);
         limits::tests::hold(&limits::SOUNDCLOUD);
-        let (reached_before, turned_before) = (reached_of("YouTube") + reached_of("SoundCloud"), limits::tests::turned("YouTube"));
+        let (reached_before, turned_before) = (reached_of("YouTube") + reached_of("SoundCloud"), limits::tests::turned("YouTube") + limits::tests::turned("YouTube browse"));
         let song = Track { uri: "youtube:zzzzzzzzzz1".into(), name: "Artist - Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
         // What a click, a search, a pasted link, a page, Dig and the radio ask for.
         assert!(search("gate test words").is_empty());
@@ -11816,8 +12015,9 @@ pub(crate) mod gate_tests {
         assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, &mut Vec::new(), None, &|| false).is_err());
         assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into(), Mark::Unknown)), Brought::Waiting));
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached_before, "something reached YouTube or SoundCloud past the gate");
-        assert!(limits::tests::turned("YouTube") > turned_before + 10);
-        limits::tests::open(&limits::YOUTUBE);
+        assert!(limits::tests::turned("YouTube") + limits::tests::turned("YouTube browse") > turned_before + 10);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
+        limits::tests::open(&limits::YOUTUBE_BROWSE);
         limits::tests::open(&limits::SOUNDCLOUD);
     }
 
@@ -11827,7 +12027,7 @@ pub(crate) mod gate_tests {
     #[test]
     fn a_real_hold_keeps_even_the_listeners_own_song_from_youtube() {
         let _lock = limits::tests::lock();
-        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::hold(&limits::YOUTUBE_MEDIA);
         limits::tests::hold(&limits::SOUNDCLOUD);
         let reached = reached_of("YouTube");
         let attempts = limits::e2e_counts::attempts("YouTube");
@@ -11853,7 +12053,7 @@ pub(crate) mod gate_tests {
         }
         assert_eq!(limits::e2e_counts::attempts("YouTube"), attempts, "a request of YouTube passed its gate");
         assert_eq!(reached_of("YouTube"), reached, "the listener's song reached YouTube while it held noobify off");
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
         limits::tests::open(&limits::SOUNDCLOUD);
     }
 
@@ -11888,7 +12088,7 @@ pub(crate) mod gate_tests {
     #[test]
     fn a_match_is_never_kept_while_youtube_refuses() {
         let _lock = limits::tests::lock();
-        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::hold(&limits::YOUTUBE_MEDIA);
         limits::tests::hold(&limits::SOUNDCLOUD);
         let query = "Poisontest Artist - Poisontest Song";
         let name = match_name(query, 200, Mark::Unknown);
@@ -11901,7 +12101,7 @@ pub(crate) mod gate_tests {
         assert_eq!(searched(query, 200, Mark::Unknown), ["poisonyt001"]);
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached);
         let _ = std::fs::remove_file(kept_file(&name));
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
         limits::tests::open(&limits::SOUNDCLOUD);
     }
 
@@ -11926,7 +12126,7 @@ pub(crate) mod gate_tests {
     #[test]
     fn a_version_picked_on_soundcloud_comes_while_youtube_refuses() {
         let _lock = limits::tests::lock();
-        limits::tests::hold(&limits::YOUTUBE);
+        limits::tests::hold(&limits::YOUTUBE_MEDIA);
         limits::tests::open(&limits::SOUNDCLOUD);
         assert!(matches!(swap_in(Source::Video("swapyt00001".into(), None)), Brought::Waiting));
         *FAKE_DOWNLOAD.lock().unwrap() = Some("echo soundcloud's audio".into());
@@ -11943,7 +12143,7 @@ pub(crate) mod gate_tests {
         for ext in ["swap", "swapid", "swapok", "audio", "ok"] {
             let _ = std::fs::remove_file(bank().join(&key).with_extension(ext));
         }
-        limits::tests::open(&limits::YOUTUBE);
+        limits::tests::open(&limits::YOUTUBE_MEDIA);
     }
 
     /// Nothing outside the gate starts yt-dlp or asks YouTube's servers itself: every
@@ -12315,7 +12515,7 @@ mod coldstart_tests {
     fn spotify_songs_are_fetched_ahead() {
         // (Saving is turned away while YouTube refuses: the gates are this test's.)
         let _gates = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         let (track, key) = banked_spotify_song("0c0ld5tart0premium0ahead");
         assert!(source_for(&track, true).as_ref().is_some_and(from_youtube), "a Spotify song never got ready");
         fetch_for_saving(&track);
@@ -12451,7 +12651,7 @@ pub(crate) mod tests_web {
     /// own (for `f` to throw away).
     pub(crate) fn answering<R>(web: Vec<Value>, songs: Option<Vec<Value>>, f: impl FnOnce() -> R) -> R {
         let _lock = crate::limits::tests::lock();
-        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::open(&crate::limits::YOUTUBE_MEDIA);
         crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
         *WEB.lock().unwrap() = web;
         *SONGS.lock().unwrap() = songs;

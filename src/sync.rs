@@ -24,6 +24,7 @@
 //! `store::library_edits`) is sent a little after the last of a run of them.
 
 use crate::api::Track;
+use crate::lan::Endpoint;
 use ring::{aead, hkdf};
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -52,6 +53,8 @@ pub const QR_PREFIX: &str = "NOOBIFY:SYNC2:";
 const MOST: usize = 200;
 /// How long after the last change to the library it is sent.
 const SETTLE_SECS: u64 = 8;
+/// The most turns of the background watch the song copy's start is waited for.
+const HOLD_TURNS: u32 = 5;
 /// How long after a failed send it is tried again.
 const RETRY_SECS: u64 = 120;
 
@@ -167,9 +170,20 @@ fn kept_key() -> Option<[u8; 16]> {
     parse(&crate::config::load().sync_key)
 }
 
+/// The linked phone's pairing key, for the song copy's keys (see `lan`). Never shown.
+pub(crate) fn pairing_key() -> Option<[u8; 16]> {
+    kept_key()
+}
+
 /// Whether a phone is linked.
 pub fn linked() -> bool {
-    kept_key().is_some()
+    shown_key().is_some()
+}
+
+/// The key as Settings shows it: a test run's pretend phone (`--fake-phone`) has a
+/// pretend one, which nothing is ever sent by.
+fn shown_key() -> Option<[u8; 16]> {
+    kept_key().or_else(|| crate::companion_live::fake_phone().map(|_| [7; 16]))
 }
 
 /// Bumped by every link, unlink and rotation: a send begun under another key gives up
@@ -184,7 +198,7 @@ static LINKED: AtomicBool = AtomicBool::new(false);
 
 /// The pairing code and QR text of the linked phone's key, for Settings to show.
 pub fn pairing() -> Option<(String, String)> {
-    kept_key().map(|k| (code(&k), qr_text(&k)))
+    shown_key().map(|k| (code(&k), qr_text(&k)))
 }
 
 // ---- What is sent.
@@ -275,8 +289,25 @@ fn device() -> Value {
     json!({ "kind": "desktop", "os": os, "app": crate::update::CURRENT })
 }
 
-/// The library as the v:2 payload: written as revision `rev` at `now` (unix seconds).
-pub fn payload(lib: &Library, rev: u64, now: u64) -> Value {
+/// The v:2 payload, its fields in the order they are written: `endpoint` last.
+#[derive(serde::Serialize)]
+pub struct Payload {
+    v: u64,
+    rev: u64,
+    updated_at: u64,
+    device: Value,
+    lists: Vec<Value>,
+    liked: Vec<Value>,
+    follows: Vec<Value>,
+    crates: Value,
+    lyrics_offsets: Vec<Value>,
+    /// Where the phone finds this computer (see `lan`): said only in here, encrypted.
+    endpoint: Endpoint,
+}
+
+/// The library as the v:2 payload: written as revision `rev` at `now` (unix seconds) by
+/// the computer the phone finds at `endpoint`.
+pub fn payload(lib: &Library, rev: u64, now: u64, endpoint: Endpoint) -> Payload {
     let lists: Vec<Value> = lib
         .lists
         .iter()
@@ -304,17 +335,8 @@ pub fn payload(lib: &Library, rev: u64, now: u64) -> Value {
         .filter(|(uri, audio, ms)| crate::link::linkable(uri) && *ms != 0 && audio.len() <= 64 && audio.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))
         .map(|(uri, audio, ms)| json!({ "u": uri, "audio": audio, "ms": ms }))
         .collect();
-    json!({
-        "v": VERSION,
-        "rev": rev,
-        "updated_at": now,
-        "device": device(),
-        "lists": lists,
-        "liked": liked,
-        "follows": follows,
-        "crates": { "dig": { "mode": d.mode, "sounds": d.sounds, "places": d.places, "eras": d.eras, "depth": d.depth }, "saved": lib.dug.iter().filter(|u| crate::link::linkable(u)).collect::<Vec<_>>() },
-        "lyrics_offsets": offsets,
-    })
+    let crates = json!({ "dig": { "mode": d.mode, "sounds": d.sounds, "places": d.places, "eras": d.eras, "depth": d.depth }, "saved": lib.dug.iter().filter(|u| crate::link::linkable(u)).collect::<Vec<_>>() });
+    Payload { v: VERSION, rev, updated_at: now, device: device(), lists, liked, follows, crates, lyrics_offsets: offsets, endpoint }
 }
 
 /// The playlists a payload holds, read back as a shared list is read (see
@@ -369,7 +391,7 @@ fn current(site: &str, keys: &Keys) -> Result<u64, String> {
     let mut answer = crate::http::get(&format!("{site}/api/sync/{}", keys.id)).config().http_status_as_error(false).build().call().map_err(|e| unanswered(&e))?;
     match answer.status().as_u16() {
         200 => {
-            let tag = etag_of(&answer).ok_or_else(|| "The relay's answer named no revision".to_owned())?;
+            let tag = etag_of(&answer).ok_or_else(|| "The server's answer was incomplete".to_owned())?;
             let wire = answer.body_mut().with_config().limit(MOST_BYTES as u64 + 1).read_to_vec().map_err(|e| unanswered(&e))?;
             Ok(tag.max(written_rev(keys, &wire).unwrap_or(0)))
         }
@@ -395,7 +417,7 @@ fn unanswered(e: &ureq::Error) -> String {
 fn refused(status: u16) -> String {
     crate::trace(&format!("sync: answered {status}"));
     match status {
-        403 => "The relay didn't take this PC's key. Rotate the key and link your phone again".to_owned(),
+        403 => "The server didn't accept this PC's code. Get a new code and link your phone again".to_owned(),
         413 => "Your library is too big to sync in one piece yet".to_owned(),
         429 => "Synced too often just now. Trying again shortly".to_owned(),
         500..=599 => format!("noobify's sync service is having trouble (error {status}). Trying again shortly"),
@@ -419,7 +441,7 @@ pub fn push() -> Result<u64, String> {
         if moved_on() {
             return Err(STALE.to_owned());
         }
-        let body = serde_json::to_vec(&payload(&lib, over + 1, crate::now_secs())).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(&payload(&lib, over + 1, crate::now_secs(), crate::lan_server::endpoint())).map_err(|e| e.to_string())?;
         let wire = seal(&keys, &body);
         if wire.len() > MOST_BYTES {
             return Err(refused(413));
@@ -468,14 +490,27 @@ fn new_key() -> [u8; 16] {
     key
 }
 
-/// Links a phone: a new pairing key, kept sealed, and the library sent at once.
+/// Links a phone: a new pairing key, kept sealed, and the library sent at once. The
+/// phone may copy the listener's own songs from here too, with nothing more to turn on
+/// (see `lan`; Settings, where the code is shown, says so and turns it off).
 pub fn link() {
     let key = new_key();
     KEY_TURN.fetch_add(1, Ordering::SeqCst);
-    crate::config::update(|c| (c.sync_key, c.sync_rev, c.sync_at) = (hex(&key), 0, 0));
+    crate::config::update(|c| {
+        (c.sync_key, c.sync_rev, c.sync_at) = (hex(&key), 0, 0);
+        c.lan_on = true;
+    });
     LINKED.store(true, Ordering::Relaxed);
+    crate::lan_server::apply_soon();
     *crate::lock(&STATUS) = Status::default();
     sync_now();
+}
+
+/// The settings under a new code `next`, or with no phone linked. Unlinked, the song copy
+/// is off; a new code leaves it as the listener had it.
+fn rekey(c: &mut crate::config::Config, next: Option<[u8; 16]>) {
+    (c.sync_key, c.sync_rev, c.sync_at) = (next.map(|k| hex(&k)).unwrap_or_default(), 0, 0);
+    c.lan_on &= next.is_some();
 }
 
 /// Unlinks the phone, or (`rotate`) gives it a new key: the library kept under the old
@@ -484,8 +519,10 @@ pub fn unlink(rotate: bool) {
     let old = kept_key();
     let next = rotate.then(new_key);
     KEY_TURN.fetch_add(1, Ordering::SeqCst);
-    crate::config::update(|c| (c.sync_key, c.sync_rev, c.sync_at) = (next.map(|k| hex(&k)).unwrap_or_default(), 0, 0));
+    crate::config::update(|c| rekey(c, next));
     LINKED.store(rotate, Ordering::Relaxed);
+    // Rotated: started again under the new key's keys. Unlinked: stopped.
+    crate::lan_server::apply_soon();
     *crate::lock(&STATUS) = Status::default();
     crate::pool::spawn(move || {
         if let Some(old) = old
@@ -504,21 +541,29 @@ pub fn sync_now() {
     NOW.store(true, Ordering::Relaxed);
 }
 
-/// Watches the library while a phone is linked: a run of changes is sent once it has
+/// Watches the library, and where the phone finds this computer, while a phone is
+/// linked: a run of changes is sent once it has
 /// settled for `SETTLE_SECS`, a failed send tried again after `RETRY_SECS`, and Sync
 /// now at once. Nothing at all happens until Link Phone is clicked.
 pub fn start() {
-    LINKED.store(linked(), Ordering::Relaxed);
+    LINKED.store(kept_key().is_some(), Ordering::Relaxed);
     crate::pool::spawn(|| {
-        let mut seen = crate::store::library_edits();
+        let mut seen = (crate::store::library_edits(), crate::lan_server::endpoint());
         // (Once linked, the first turn sends what changed while noobify was closed.)
         let mut due: Option<u64> = Some(0);
+        let mut held = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            let edits = crate::store::library_edits();
+            // (The song copy starting or stopping is waited for, though not for ever: the
+            // phone is told where it is with the first library it reads.)
+            held = if crate::lan_server::applying() { held + 1 } else { 0 };
+            if (1..=HOLD_TURNS).contains(&held) {
+                continue;
+            }
+            let current = (crate::store::library_edits(), crate::lan_server::endpoint());
             let now = crate::now_secs();
-            if edits != seen {
-                seen = edits;
+            if current != seen {
+                seen = current;
                 due = Some(now + SETTLE_SECS);
             }
             let asked = NOW.swap(false, Ordering::Relaxed);
@@ -552,6 +597,89 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Linking a phone is all there is to turn on: the song copy is on with it. A new
+    /// code leaves it as the listener had it, unlinking turns it off, and settings from
+    /// before there was a song copy, a phone linked already, start with it off.
+    #[test]
+    fn linking_turns_the_song_copy_on_and_unlinking_off() {
+        let on = || crate::config::load().lan_on;
+        assert!(!serde_json::from_str::<crate::config::Config>(r#"{"sync_at": 5}"#).unwrap().lan_on);
+        link();
+        let linked = on();
+        // (What `unlink` does to the settings; it would ask the relay too.)
+        let after = |lan_on: bool, rotate: bool| {
+            crate::config::update(|c| c.lan_on = lan_on);
+            crate::config::update(|c| rekey(c, rotate.then_some([3; 16])));
+            on()
+        };
+        let kept = (after(true, true), after(false, true), after(true, false));
+        crate::config::update(|c| (c.sync_key, c.lan_on) = (String::new(), false));
+        LINKED.store(false, Ordering::Relaxed);
+        assert!(linked);
+        assert_eq!(kept, (true, false, false));
+    }
+
+    fn endpoint_vectors() -> Value {
+        serde_json::from_str(include_str!("../docs/mobile-sync-v2-endpoint.vectors.json")).unwrap()
+    }
+
+    /// The endpoint a vector says, made as this noobify makes its own.
+    fn made(e: &Value) -> Endpoint {
+        let ips = |v: &Value| v.as_array().into_iter().flatten().map(|ip| ip.as_str().unwrap().parse().unwrap()).collect::<Vec<_>>();
+        match e["port"].as_u64() {
+            Some(port) => Endpoint::on(port.try_into().unwrap(), &ips(&e["lanIps"]), &e["tailscaleIp"].as_str().map(|ip| ip.parse().unwrap()).into_iter().collect::<Vec<_>>()),
+            None => Endpoint::off(),
+        }
+    }
+
+    /// Each sealed library of the vectors (Node's crypto, and the iPhone app's own test)
+    /// is sealed and opened here to the same bytes, and its endpoint is written by this
+    /// noobify letter for letter, as the payload's last field.
+    #[test]
+    fn the_endpoint_vectors_seal_open_and_are_written_letter_for_letter() {
+        let v = endpoint_vectors();
+        let keys = derive(&unhex(v["K"].as_str().unwrap()).try_into().unwrap());
+        assert_eq!(keys.id, v["id"].as_str().unwrap());
+        let sealed = v["sealed"].as_array().unwrap();
+        assert_eq!(sealed.len(), 4);
+        for case in sealed {
+            let name = case["name"].as_str().unwrap();
+            let (plain, wire) = (case["plaintext"].as_str().unwrap(), unhex(case["wire"].as_str().unwrap()));
+            assert_eq!(seal_with(&keys, unhex(case["nonce"].as_str().unwrap()).try_into().unwrap(), plain.as_bytes()), wire, "{name}");
+            assert_eq!(open(&keys, &wire).unwrap(), plain.as_bytes(), "{name}");
+            assert_eq!(written_rev(&keys, &wire), case["rev"].as_u64(), "{name}");
+            if case["endpoint"].is_null() {
+                assert!(!plain.contains("endpoint"), "{name}: from before there was one");
+                continue;
+            }
+            let lib = Library { lists: vec![], liked: vec![], artists: vec![], albums: vec![], dig: Default::default(), dug: vec![], offsets: vec![] };
+            let ours = serde_json::to_string(&payload(&lib, 1, 1_767_225_600, made(&case["endpoint"]))).unwrap();
+            let last = |text: &str| text[text.find(r#","endpoint":"#).expect("an endpoint")..].to_owned();
+            assert_eq!(last(&ours), last(plain), "{name}");
+            assert!(!ours.contains("null"), "{name}: {ours}");
+            let order: Vec<usize> = [r#"{"v":2,"#, r#""rev":"#, r#""updated_at":"#, r#""device":"#, r#""lists":"#, r#""liked":"#, r#""follows":"#, r#""crates":"#, r#""lyrics_offsets":"#, r#""endpoint":"#].iter().map(|k| ours.find(k).unwrap()).collect();
+            assert!(order.is_sorted(), "{order:?} in {ours}");
+        }
+        // What a reader keeps of an odd one is what this noobify would write itself.
+        for case in v["reads"].as_array().unwrap().iter().filter(|c| c["keeps"]["port"].is_u64()) {
+            assert_eq!(serde_json::to_value(made(&case["keeps"])).unwrap(), case["keeps"], "{}", case["name"]);
+        }
+    }
+
+    /// Addresses are told to the phone alone: what goes to the relay has none in it.
+    #[test]
+    fn the_relay_sees_no_address() {
+        let keys = derive(&[5; 16]);
+        let lib = Library { lists: vec![], liked: vec![], artists: vec![], albums: vec![], dig: Default::default(), dug: vec![], offsets: vec![] };
+        let at = Endpoint::on(47823, &["192.168.1.20".parse().unwrap()], &["100.64.0.7".parse().unwrap()]);
+        let body = serde_json::to_vec(&payload(&lib, 1, 1, at)).unwrap();
+        let has = |hay: &[u8], what: &str| hay.windows(what.len()).any(|w| w == what.as_bytes());
+        let wire = seal(&keys, &body);
+        for what in ["192.168.1.20", "100.64.0.7", "47823", "endpoint", "lanIps"] {
+            assert!(has(&body, what) && !has(&wire, what), "{what}");
+        }
+    }
 
     /// The cross-language test vectors (docs/mobile-sync-v2-vectors.json), which
     /// relay/test-sync-vectors.mjs checks with Node's own crypto too.
@@ -643,7 +771,7 @@ mod tests {
             dug: vec!["spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), "local:/home/me/c.mp3".into()],
             offsets: vec![("youtube:dQw4w9WgXcQ".into(), "dQw4w9WgXcQ".into(), -400), ("local:/x.mp3".into(), "-".into(), 300)],
         };
-        let p = payload(&lib, 3, 1_767_225_600);
+        let p = serde_json::to_value(payload(&lib, 3, 1_767_225_600, Endpoint::off())).unwrap();
         let text = p.to_string();
         for never in ["local:", "file:", "/home/me", "C:/Users", "scdn", "token", "spotify:local"] {
             assert!(!text.contains(never), "{never} in {text}");
@@ -661,7 +789,7 @@ mod tests {
         assert_eq!(p["device"]["kind"], "desktop");
         // Only the keys the protocol names.
         let keys: Vec<&String> = p.as_object().unwrap().keys().collect();
-        assert_eq!(keys.len(), 9, "{keys:?}");
+        assert_eq!(keys.len(), 10, "{keys:?}");
     }
 
     #[test]
@@ -745,7 +873,7 @@ mod tests {
         let key = new_key();
         let keys = derive(&key);
         let lib = Library { lists: vec![("own:1".into(), "Fr\u{e9}d\u{e9}ric's \u{1f3b5}".into(), vec![track("youtube:dQw4w9WgXcQ", "Never")])], liked: vec![], artists: vec![], albums: vec![], dig: Default::default(), dug: vec![], offsets: vec![] };
-        let plain = payload(&lib, 1, 1_767_225_600).to_string();
+        let plain = serde_json::to_string(&payload(&lib, 1, 1_767_225_600, Endpoint::off())).unwrap();
         let wire = seal(&keys, plain.as_bytes());
         let relay = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("relay");
         // (The relay is a repository of its own: checked where it is checked out at relay/.)

@@ -71,6 +71,16 @@ pub fn scrub(text: &str) -> String {
     replaced(&t, token_run, "[removed]")
 }
 
+/// `scrub`, and before it what an error's own words may tell of a person or their network:
+/// a signed token (a JWT), an email address, and a private network's address. For words
+/// noobify wrote, not the listener's: an address given for a reply is theirs to give.
+pub fn scrub_strictly(text: &str) -> String {
+    // (First: `scrub` could take a token's longest part alone, and leave the others.)
+    let t = replaced(text, signed_token, "[removed]");
+    let t = replaced(&t, email, "[email]");
+    scrub(&replaced(&t, private_address, "[address]"))
+}
+
 /// `text` with every match of `at` put as `with`, left to right, none overlapping. `at`
 /// says, for a match starting at a character, where the part kept ends and where the
 /// match ends.
@@ -203,8 +213,68 @@ fn token_run(c: &[char], i: usize) -> Option<(usize, usize)> {
     (end - i >= 32).then_some((i, end))
 }
 
-/// At most `max` characters of `text`, cut with "…".
+/// A JWT, whatever the length of its parts: `eyJ` (how `{"` is written in one) and all the
+/// parts after it, `eyJ[\w-]*(\.[\w-]*)+`.
+fn signed_token(c: &[char], i: usize) -> Option<(usize, usize)> {
+    let part = |ch: char| word_char(ch) || ch == '-' || ch == '=';
+    if (i > 0 && c[i - 1].is_ascii_alphanumeric()) || c.get(i..i + 3) != Some(['e', 'y', 'J'].as_slice()) {
+        return None;
+    }
+    let first = past(c, i, part);
+    let end = past(c, first, |ch| part(ch) || ch == '.');
+    (end > first + 1).then_some((i, end))
+}
+
+/// An email address: a name, `@`, and a host with a dot and a word in it (so not
+/// `egui@0.37.0`), or an IPv4 address.
+fn email(c: &[char], i: usize) -> Option<(usize, usize)> {
+    let name = |ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-');
+    // (Only from a name's start. An apostrophe is part of one within it: "o'brien".)
+    if !name(c[i]) || (i > 0 && (name(c[i - 1]) || (c[i - 1] == '\'' && i > 1 && name(c[i - 2])))) {
+        return None;
+    }
+    let mut at = past(c, i, name);
+    while c.get(at) == Some(&'\'') && c.get(at + 1).is_some_and(|&ch| name(ch)) {
+        at = past(c, at + 1, name);
+    }
+    if c.get(at) != Some(&'@') {
+        return None;
+    }
+    let mut end = past(c, at + 1, |ch| ch.is_alphanumeric() || ch == '.' || ch == '-');
+    // (A sentence's full stop is not the host's.)
+    while end > at + 1 && matches!(c[end - 1], '.' | '-') {
+        end -= 1;
+    }
+    let host: String = c[at + 1..end].iter().collect();
+    let word = |label: &str| label.starts_with("xn--") || (label.chars().count() >= 2 && label.chars().all(char::is_alphabetic));
+    (host.split('.').skip(1).any(word) || host.parse::<std::net::Ipv4Addr>().is_ok()).then_some((i, end))
+}
+
+/// An IPv4 address no one outside a home, a Tailscale network or a cable has (10/8,
+/// 172.16/12, 192.168/16, 100.64/10, 169.254/16), with its port. Not any address: a
+/// version ("0.5.8.1") looks like one.
+fn private_address(c: &[char], i: usize) -> Option<(usize, usize)> {
+    let digit = |at: usize| c.get(at).is_some_and(char::is_ascii_digit);
+    if !digit(i) || (i > 0 && digit(i - 1)) || (i > 1 && c[i - 1] == '.' && digit(i - 2)) {
+        return None;
+    }
+    let end = past(c, i, |ch| ch.is_ascii_digit() || ch == '.');
+    // (A sentence's full stop is not the address'.)
+    let end = if c[end - 1] == '.' { end - 1 } else { end };
+    let ip: std::net::Ipv4Addr = c[i..end].iter().collect::<String>().parse().ok()?;
+    let [a, b, ..] = ip.octets();
+    if !(ip.is_private() || ip.is_link_local() || a == 100 && b & 0xc0 == 64) {
+        return None;
+    }
+    let port = if c.get(end) == Some(&':') { past(c, end + 1, |ch| ch.is_ascii_digit()) } else { end };
+    Some((i, if port > end + 1 { port } else { end }))
+}
+
+/// At most `max` characters of `text`, cut with "…" (none at all, not even that, for 0).
 pub fn clamp(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if chars(text) <= max {
         return text.to_owned();
     }
@@ -332,7 +402,7 @@ pub fn diagnostics(f: &Facts) -> String {
         text.push_str("\nLast error: ");
         // Scrubbed before it's cut: a token cut short at the cut would be too short to
         // be known for one afterwards.
-        text.push_str(&clamp(&scrub(&line), ERROR_MAX));
+        text.push_str(&clamp(&scrub_strictly(&line), ERROR_MAX));
     }
     clamp(scrub(&text).trim(), DIAGNOSTICS_MAX)
 }
@@ -426,10 +496,20 @@ pub fn url() -> String {
 
 /// Sends `body` (see `body`). Never asked while working offline.
 pub fn send(body: &str) -> Result<(), Failure> {
-    send_with(&url(), body, crate::net::working_offline())
+    send_within(body, PATIENCE)
 }
 
+/// `send`, given up on after `patience`.
+pub fn send_within(body: &str, patience: Duration) -> Result<(), Failure> {
+    send_to(&url(), body, crate::net::working_offline(), patience)
+}
+
+#[cfg(test)]
 fn send_with(url: &str, body: &str, working_offline: bool) -> Result<(), Failure> {
+    send_to(url, body, working_offline, PATIENCE)
+}
+
+fn send_to(url: &str, body: &str, working_offline: bool, patience: Duration) -> Result<(), Failure> {
     if working_offline {
         return Err(Failure::Offline);
     }
@@ -438,7 +518,7 @@ fn send_with(url: &str, body: &str, working_offline: bool) -> Result<(), Failure
         return Err(Failure::Unreachable);
     }
     // (No redirects: a 307 or 308 would send the report again, to wherever it pointed.)
-    let agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(PATIENCE)).max_redirects(0).http_status_as_error(false).https_only(!local));
+    let agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(patience)).max_redirects(0).http_status_as_error(false).https_only(!local));
     let answer = agent.post(url).header("User-Agent", crate::http::USER_AGENT).header("Content-Type", "application/json").send(body.as_bytes());
     let mut answer = match answer {
         Ok(answer) => answer,
@@ -462,6 +542,9 @@ fn send_with(url: &str, body: &str, working_offline: bool) -> Result<(), Failure
 /// A send under way: its answer, once there.
 type Pending = Arc<Mutex<Option<Result<(), Failure>>>>;
 
+/// What a rate limit's report says unless its writer says more.
+const LIMIT_MESSAGE: &str = "YouTube is limiting noobify here. The log of what it asked before that is below.";
+
 /// The form while open.
 pub struct Draft {
     pub category: Category,
@@ -472,6 +555,15 @@ pub struct Draft {
     pub include: bool,
     /// The details, made once on opening: what the preview shows is what is sent.
     pub diagnostics: String,
+    /// The last crash's details (see `crash`), when there is a recent one, and whether they
+    /// go too: off unless ticked.
+    pub crash: Option<String>,
+    pub include_crash: bool,
+    /// This is the crash report the banner opens: `message` is the note on it.
+    pub about_crash: bool,
+    /// This is a rate-limit report: its details are what noobify asked of YouTube before
+    /// (see `limits::flight`), and its message came written.
+    pub about_limit: bool,
     pending: Option<Pending>,
     /// What the last Send came to: Ok once sent.
     pub outcome: Option<Result<(), Failure>>,
@@ -488,7 +580,26 @@ impl Draft {
     /// The form, from Settings (`error` None: a word of any kind, details off) or from
     /// an error's Report (a bug report about `error`, details on and shown).
     pub fn new(error: Option<&str>) -> Draft {
-        Draft::with_facts(error.is_some(), &Facts::here(error))
+        Draft { crash: crate::crash::recent(), ..Draft::with_facts(error.is_some(), &Facts::here(error)) }
+    }
+
+    /// The crash report: `details` as they were written down, and room for a note.
+    pub fn about_crash(details: String) -> Draft {
+        Draft { category: Category::Bug, crash: Some(details), include_crash: true, about_crash: true, ..Draft::with_facts(false, &Facts::default()) }
+    }
+
+    /// A rate limit's report: a bug report with the log of what was asked of YouTube
+    /// before it as its details, all of it shown. Its message says what it is, so that
+    /// Send is all there is to do.
+    pub fn rate_limit_log() -> Draft {
+        Draft { crash: None, ..Draft::of_limit(&Facts::here(None), &crate::limits::flight::report()) }
+    }
+
+    fn of_limit(facts: &Facts, log: &str) -> Draft {
+        // (Neither the last error nor the theme: nothing is in it but numbers and words
+        // from noobify's own lists.)
+        let details = clamp(scrub_strictly(&format!("noobify {}\n{}\n{log}", facts.version, facts.os)).trim(), DIAGNOSTICS_MAX);
+        Draft { category: Category::Bug, message: LIMIT_MESSAGE.to_owned(), include: true, diagnostics: details, about_limit: true, ..Draft::with_facts(true, &Facts::default()) }
     }
 
     pub fn with_facts(from_error: bool, facts: &Facts) -> Draft {
@@ -498,6 +609,10 @@ impl Draft {
             contact: String::new(),
             include: from_error,
             diagnostics: diagnostics(facts),
+            crash: None,
+            include_crash: false,
+            about_crash: false,
+            about_limit: false,
             pending: None,
             outcome: None,
             warned: false,
@@ -542,6 +657,31 @@ impl Draft {
         }
     }
 
+    /// Toggles the last crash's details while editable, clearing any stale Send error.
+    pub fn toggle_crash(&mut self) {
+        if !self.locked() {
+            self.include_crash = !self.include_crash;
+            self.edited();
+        }
+    }
+
+    /// The technical details that go, all of them, as they are shown: the ones ticked, the
+    /// crash's whole and the others cut to the room beside it. In the form the crash's part
+    /// says that it is one, so its version isn't taken for the other switch's.
+    pub fn details(&self) -> Option<String> {
+        let crash = self.crash.as_deref().filter(|_| self.include_crash);
+        match (self.include, crash) {
+            (false, None) => None,
+            (true, None) => Some(self.diagnostics.clone()),
+            (false, Some(crash)) if self.about_crash => Some(clamp(crash, DIAGNOSTICS_MAX)),
+            (false, Some(crash)) => Some(clamp(&format!("Last crash:\n{crash}"), DIAGNOSTICS_MAX)),
+            (true, Some(crash)) => {
+                let crash = clamp(&format!("\n\nLast crash:\n{crash}"), DIAGNOSTICS_MAX);
+                Some(format!("{}{crash}", clamp(&self.diagnostics, DIAGNOSTICS_MAX - chars(&crash))))
+            }
+        }
+    }
+
     /// Whether Cancel / closing the modal is allowed right now (never while sending).
     pub fn can_cancel(&self) -> bool {
         !self.sending()
@@ -553,7 +693,8 @@ impl Draft {
         if self.sending() {
             return false;
         }
-        if force || self.sent() || self.message.trim().is_empty() {
+        // (Nor is anything lost with the words a rate limit's report came with.)
+        if force || self.sent() || self.message.trim().is_empty() || self.about_limit && self.message == LIMIT_MESSAGE {
             return true;
         }
         self.warned = true;
@@ -573,7 +714,8 @@ impl Draft {
 
     /// The JSON Send would send.
     pub fn body(&self) -> Result<String, Problem> {
-        body(self.category, &self.message, &self.contact, self.include.then_some(self.diagnostics.as_str()))
+        let crash = self.about_crash.then(|| crate::crash::message(&self.message));
+        body(self.category, crash.as_deref().unwrap_or(&self.message), &self.contact, self.details().as_deref())
     }
 
     pub fn sending(&self) -> bool {
@@ -587,8 +729,8 @@ impl Draft {
         if !self.contact.trim().is_empty() {
             text.push_str(&format!("\n\nContact: {}", scrub(self.contact.trim())));
         }
-        if self.include {
-            text.push_str(&format!("\n\nTechnical details:\n{}", self.diagnostics));
+        if let Some(details) = self.details() {
+            text.push_str(&format!("\n\nTechnical details:\n{details}"));
         }
         text
     }
@@ -616,6 +758,10 @@ impl Draft {
         let Some(sent) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         self.pending = None;
         if sent.is_ok() {
+            // (Its crash told of, there is no more to ask or offer.)
+            if self.include_crash {
+                crate::crash::clear();
+            }
             self.message.clear();
             self.contact.clear();
         }
@@ -674,6 +820,8 @@ mod tests {
         let none = diagnostics(&Facts { error: None, ..facts });
         assert!(!none.contains("Last error"));
         assert!(chars(&clamp(&"é".repeat(2000), DIAGNOSTICS_MAX)) == DIAGNOSTICS_MAX);
+        assert_eq!([0, 1, 2, 3].map(|max| clamp("abc", max)), ["", "…", "a…", "abc"]);
+        assert_eq!(clamp("", 0), "");
     }
 
     /// A Mac's details name its macOS; Linux's its distribution and whether the
@@ -711,6 +859,33 @@ mod tests {
             "macos" => assert!(here.starts_with("macOS") && here.ends_with(std::env::consts::ARCH), "{here}"),
             _ => assert!(here.starts_with("Windows"), "{here}"),
         }
+    }
+
+    /// Who and where the listener is goes from an error's words, and what only looks like
+    /// it stays; what they give for a reply is left as they wrote it.
+    #[test]
+    fn an_errors_people_and_networks_are_taken_out() {
+        for (said, left) in [
+            ("to alice.smith+test@example.com.", "to [email]."),
+            ("<o'brien@mail.example.co.uk>, 'kim@example.com'", "<[email]>, '[email]'"),
+            ("josé@exämple.de kim@10.0.0.7 mailto:kim@example.com", "[email] [email] mailto:[email]"),
+            ("egui@0.37.0 a @ b.com @handle x@y", "egui@0.37.0 a @ b.com @handle x@y"),
+            ("at 10.0.0.1, 172.16.0.1 172.31.255.254:80 192.168.1.42:8765", "at [address], [address] [address] [address]"),
+            ("100.64.12.34:443 100.127.0.1 169.254.7.7. (192.168.0.1)", "[address] [address] [address]. ([address])"),
+            // Next to those ranges, this computer itself, versions and longer numbers.
+            ("172.15.0.1 172.32.0.1 100.63.0.1 100.128.0.1 192.169.0.1 169.253.0.1", "172.15.0.1 172.32.0.1 100.63.0.1 100.128.0.1 192.169.0.1 169.253.0.1"),
+            ("127.0.0.1:8765 0.5.8.1 10.0.19045.3803 1.10.0.0.1 10.0.0.1.2", "127.0.0.1:8765 0.5.8.1 10.0.19045.3803 1.10.0.0.1 10.0.0.1.2"),
+            ("eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxw-_x=eyJhbGci.eyJzdWIi. end", "[removed] end"),
+            ("eyJust, keyJ.a eyJ", "eyJust, keyJ.a eyJ"),
+        ] {
+            assert_eq!(scrub_strictly(said), left, "{said}");
+            assert_eq!(scrub_strictly(left), left, "scrubbed twice: {said}");
+        }
+        let d = diagnostics(&Facts { version: "0.5.8.1".into(), error: Some("kim@example.com at 192.168.1.42:8765".into()), ..Default::default() });
+        assert!(d.starts_with("noobify 0.5.8.1\n") && d.ends_with("Last error: [email] at [address]"), "{d}");
+        let mut form = Draft::with_facts(false, &Facts::default());
+        (form.message, form.contact) = ("Hi".into(), "kim@example.com".into());
+        assert!(form.copy_text().contains("Contact: kim@example.com"));
     }
 
     /// A token where the error line is cut is scrubbed whole first: no piece of it is
@@ -962,5 +1137,33 @@ mod tests {
         d.pending = Some(Arc::new(Mutex::new(Some(Ok(())))));
         d.poll();
         assert!(d.message.is_empty() && d.contact.is_empty() && d.outcome == Some(Ok(())) && !d.sending());
+    }
+
+    /// A rate limit's report: a bug report, ready to send, with the whole log as its
+    /// details and nothing of the last error or the theme; within what the server takes.
+    #[test]
+    fn a_rate_limit_s_report_comes_with_its_whole_log() {
+        let facts = Facts { version: "0.5.9 (stable updates)".into(), os: "Windows build 26200, x86_64".into(), theme: "Midnight".into(), work_offline: false, error: Some("Couldn't play Secret Song by Somebody".into()) };
+        crate::limits::flight::pretend();
+        let log = crate::limits::flight::report();
+        let d = Draft::of_limit(&facts, &log);
+        assert!(d.category == Category::Bug && d.include && d.about_limit && !d.about_crash);
+        assert_eq!(d.diagnostics, format!("noobify 0.5.9 (stable updates)\nWindows build 26200, x86_64\n{log}"), "the log came changed or cut");
+        assert!(chars(&d.diagnostics) <= DIAGNOSTICS_MAX && d.diagnostics.len() <= 4096);
+        for said in ["Secret", "Somebody", "Midnight", "Last error", "http", "youtube:"] {
+            assert!(!d.diagnostics.contains(said), "{said}");
+        }
+        assert_eq!(d.diagnostics.lines().last().unwrap().split(' ').count(), crate::limits::flight::KEPT);
+        assert!(!d.message.trim().is_empty());
+        assert!(d.body().is_ok_and(|b| b.len() <= BODY_MAX));
+    }
+
+    /// Closed as it came, nothing is lost: it doesn't ask. With words of the writer's it does.
+    #[test]
+    fn a_rate_limit_s_report_closes_at_once_until_it_is_written_in() {
+        let mut d = Draft::of_limit(&Facts::default(), "");
+        assert!(d.request_close(false));
+        d.message.push_str(" It began today.");
+        assert!(!d.request_close(false));
     }
 }

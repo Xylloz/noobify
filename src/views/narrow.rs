@@ -129,19 +129,37 @@ impl App {
 
     /// The Queue button: the queue shown, or put away.
     pub(super) fn toggle_queue(&mut self) {
-        let shown = self.side_open() && !self.side_party;
+        let shown = self.queue_shown();
         self.set_side(!shown);
         self.side_party = false;
+        if !shown {
+            (self.side_chat, self.party_settings) = (false, false);
+        }
         self.side_visit += 1;
     }
 
     /// The party button: its view shown, or put away.
     pub(super) fn toggle_party(&mut self) {
-        if self.side_open() && self.side_party {
+        if super::party::on() {
+            // (One panel in a party: open on whatever it was on last, or put away.)
+            if self.side_open() {
+                self.leave_party_panel();
+            } else {
+                self.side_before_party = self.side;
+                self.set_side(true);
+            }
+        } else if self.side_open() && self.side_party {
             self.close_party_view();
         } else {
             // Opened over the queue, it goes back to it when closed.
-            self.queue_under_party = self.side_open() && !self.side_party;
+            // (On a narrow window the panel can be kept open and yet not be shown: what
+            // was on screen counts, or closing the party left the queue's drawer open.)
+            use crate::fluid::Side;
+            self.side_before_party = match self.side {
+                _ if self.side_open() => Side::Expanded,
+                Side::Minimized => Side::Minimized,
+                Side::Expanded | Side::Hidden => Side::Hidden,
+            };
             self.set_side(true);
             self.side_party = true;
         }
@@ -158,22 +176,8 @@ impl App {
             self.muted = None;
             player.set_volume(v);
         }
-        // The wheel over the bar: 5% a notch, up for louder. (Read from the
-        // wheel's own events: the scroll delta is sped up for long lists.)
-        let wheel: f32 = if vol.hovered() {
-            ui.input(|i| {
-                i.events
-                    .iter()
-                    .map(|e| match e {
-                        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / 50.0,
-                        egui::Event::MouseWheel { delta, .. } => delta.y.signum(),
-                        _ => 0.0,
-                    })
-                    .sum()
-            })
-        } else {
-            0.0
-        };
+        // The wheel over the bar: 5% a notch, up for louder.
+        let wheel = if vol.hovered() { ui.input(crate::views::notches) } else { 0.0 };
         if wheel != 0.0 {
             let v = (self.volume + wheel * 0.05).clamp(0.0, 1.0);
             self.volume = v;
@@ -257,7 +261,7 @@ impl App {
             if matches!(self.nav, Some(Nav::NowPlaying)) { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
             ui.close();
         }
-        if !row.has(Bar::Queue) && line(ui, icons().queue, "Queue", self.side_open() && !self.side_party, true).clicked() {
+        if !row.has(Bar::Queue) && line(ui, icons().queue, "Queue", self.queue_shown(), true).clicked() {
             self.toggle_queue();
             ui.close();
         }
@@ -277,11 +281,11 @@ impl App {
         if in_party && !row.has(Bar::React) {
             crate::reactions::choices(ui);
         }
-        if !row.has(Bar::Audio) && line(ui, "\u{f1de}", "Equalizer and output", self.eq_on, true).clicked() {
+        if !row.has(Bar::Audio) && line(ui, "\u{f1de}", "Equalizer and output", self.eq_on || crate::companion_audio::link().target() == OutputTarget::CompanionOnly, true).clicked() {
             ctx.data_mut(|d| d.insert_temp(sound, true));
         }
-        if !row.has(Bar::Mini) && line(ui, "\u{f066}", "Mini player", false, true).clicked() {
-            self.set_mini(&ctx, true);
+        if !row.has(Bar::Mini) && line(ui, "\u{f066}", "Overlay", crate::overlay::shown(), true).clicked() {
+            crate::overlay::show(!crate::overlay::shown());
             ui.close();
         }
     }
@@ -317,7 +321,7 @@ impl App {
                 let room = ui.available_rect_before_wrap();
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)));
                 body.set_clip_rect(room.expand(2.0).intersect(ui.clip_rect()));
-                self.sidebar(&mut body);
+                self.sidebar(&mut body, false);
                 ui.allocate_rect(room, Sense::hover());
             });
         });

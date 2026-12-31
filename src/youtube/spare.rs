@@ -16,6 +16,8 @@ struct Spare {
     since: Instant,
     /// Started for the quick way, or the thorough one (see `quick`).
     quick: bool,
+    /// Started to ask over IPv4 only (see `health`).
+    ipv4: bool,
 }
 
 impl Drop for Spare {
@@ -49,7 +51,7 @@ fn args(quick: bool) -> Vec<String> {
 fn started(quick: bool) -> Option<Child> {
     // (Nothing is asked yet, and its page comes from `download`, with a pass of its own; but
     // no yt-dlp is started past the gate.)
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::YOUTUBE_MEDIA.gate().ok()?;
     #[cfg(test)]
     let mut cmd = crate::procs::quiet_cmd(&FAKE.lock().unwrap().as_ref()?.0);
     #[cfg(not(test))]
@@ -65,10 +67,10 @@ pub(super) fn get_ready(key: String) {
         if SPARE.lock().unwrap().as_ref().is_some_and(|s| s.key == key) || !picker::on(&key) {
             return;
         }
-        let quick = !quick::off();
+        let (quick, ipv4) = (!quick::off(), health::ipv4_only());
         let Some(child) = started(quick) else { return };
         let since = Instant::now();
-        let mut old = SPARE.lock().unwrap().replace(Spare { key: key.clone(), child: Some(child), since, quick });
+        let mut old = SPARE.lock().unwrap().replace(Spare { key: key.clone(), child: Some(child), since, quick, ipv4 });
         drop(old.take());
         // (The window closed while it was started: nothing is left to use it.)
         while picker::on(&key) && since.elapsed() < LAPSES {
@@ -95,7 +97,7 @@ pub(super) fn take(key: &str, id: &str, quick: bool) -> Option<Child> {
         }
         waiting.take()?
     };
-    if spare.quick != quick {
+    if spare.quick != quick || spare.ipv4 != health::ipv4_only() {
         return None;
     }
     #[cfg(not(test))]

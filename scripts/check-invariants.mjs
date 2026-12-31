@@ -18,6 +18,10 @@
 //                         nowhere but src/youtube.rs, which paces and gates them
 //   raw-open              rundll32 / ShellExecute / `open_link(` nowhere but src/remote.rs:
 //                         every link opens through `remote::open_url`
+//   raw-message-box       MessageBox / `rfd::MessageDialog` nowhere but src/message_box.rs, which
+//                         shows none in a run nobody watches (--offscreen)
+//   raw-spinner           no `egui::Spinner` nor `ui.spinner()`: they redraw the window as often
+//                         as the screen allows. src/spinner.rs turns thirty times a second
 //   substring-host        no `.contains("some.host/")`: a host is read from the address
 //                         (`https://evil.example/?x=spotify.link/` contains one too)
 //   raw-env               USERPROFILE / USERNAME / APPDATA / LOCALAPPDATA / NOOBIFY_* read
@@ -53,8 +57,12 @@
 //                         counts an IPv6 home as one
 //   fail-open-catch       no `catch { return true }` in relay/src: a check that broke has
 //                         not let anyone in
+//   installer-asks-silent installer.iss asks for administrator rights only where a silent
+//                         run (an update, a test) never comes
 //   installer-full-paths  installer.iss runs Windows' own tools by their full path, in
 //                         Windows' own folder
+//   installer-phone-firewall  installer.iss opens Windows' firewall for the phone only when
+//                         ticked by hand, on private networks, to this network and Tailscale
 //   unpinned-action       every action in .github/workflows by its 40-digit commit
 //   tracked-junk          no logs, archives, decisions sheets, local secrets or tools' own
 //                         folders in `git ls-files`
@@ -101,6 +109,7 @@ export const ALLOWED = Object.freeze([
   { rule: "raw-file-write", file: "src/config.rs", anchor: "std::fs::write(&temp, contents)", count: 1, reason: "config::save itself" },
   { rule: "raw-file-write", file: "src/export.rs", anchor: "std::fs::write(&part, bytes)", count: 1, reason: "a .part file, then renamed (write_atomic)" },
   { rule: "raw-file-write", file: "src/update.rs", anchor: "std::fs::File::create(&part)", count: 1, reason: "a .part file, renamed once its checksum holds" },
+  { rule: "raw-file-write", file: "src/origin.rs", anchor: "std::fs::File::create(path)", count: 1, reason: "put_synced: a new file beside the list, on the disk before it takes the list's place" },
   { rule: "raw-file-write", file: "src/youtube.rs", anchor: "std::fs::write(to, bytes)?", count: 1, reason: "put: a copy made aside, which takes the kept one's place only once it runs" },
   { rule: "raw-file-write", file: "src/youtube.rs", anchor: "std::fs::File::create(&self.of.path)", count: 1, reason: "a song as it arrives; played as whole only with its .ok beside it" },
   { rule: "raw-file-write", file: "src/bank_place.rs", anchor: 'std::fs::write(&test, b"ok")?', count: 1, reason: "tries whether the folder can be written, and removes it" },
@@ -110,6 +119,8 @@ export const ALLOWED = Object.freeze([
   { rule: "raw-file-write", file: "src/record.rs", anchor: "std::fs::File::create(path)?", count: 1, reason: "developer recording: a frame" },
   { rule: "raw-file-write", file: "src/speed.rs", anchor: "std::fs::write(&s.file, ", count: 1, reason: "developer speed run: its results" },
   { rule: "raw-env", file: "src/update.rs", anchor: 'std::env::var("NOOBIFY_NO_STATS")', count: 1, reason: "the owner's silent stats opt-out, read in release builds (args::var is developer builds only)" },
+  // raw-message-box
+  { rule: "raw-message-box", file: "src/views/parcel.rs", anchor: "rfd::MessageDialog::new()", count: 1, reason: "asked after a save dialog somebody clicked through, and not at all when message_box::quiet()" },
   // raw-client-ip: the relay's routes from before auth_utils.js had these. Counted
   // exactly, so none is added, and each goes as its route moves over. (stats: whether an
   // address was said at all, and the one handed to its object, which normalizes it.)
@@ -300,6 +311,8 @@ const SUBSTRING_HOST = /\.\s*contains\s*\(\s*"(?:https?:)?(?:\/\/)?(?:[a-z0-9-]+
 const RAW_ENV = /(?<!args::)\b(?:env\s*::\s*)?(?:var|var_os|set_var|remove_var)\s*\(\s*"(USERPROFILE|USERNAME|APPDATA|LOCALAPPDATA|NOOBIFY_[A-Z0-9_]*)"/;
 
 const RAW_WRITE = /\bfs\s*::\s*write\s*\(|\bFile\s*::\s*create(?:_new)?\s*\(/;
+const RAW_BOX = /\bMessageBox(?:Ex|Indirect)?[AW]\s*\(|\bMessageDialog\b|\bTaskDialog(?:Indirect)?\s*\(/;
+const RAW_SPINNER = /\begui\s*::\s*(?:widgets\s*::\s*)?Spinner\b|\.\s*spinner\s*\(\s*\)/;
 const RAW_DECODE = /\bload_from_memory(?:_with_format)?\s*\(|\bImageReader\s*::|\bimage\s*::\s*(?:open|load)\s*\(/;
 const READ_ALL = /\.\s*(?:read_to_end\s*\(|read_to_string\s*\(\s*&)/g;
 const WIRE_TRACK = /\bfrom_(?:value|slice|str|reader)\s*::\s*<\s*(?:(?:Vec|Option)\s*<\s*)*(?:[A-Za-z_]\w*\s*::\s*)*Track\b|:\s*(?:(?:Vec|Option)\s*<\s*)*(?:[A-Za-z_]\w*\s*::\s*)*Track\s*>*\s*=\s*serde_json\s*::\s*from_/;
@@ -369,6 +382,10 @@ export function scanRust(file, src) {
       each(RAW_OPEN_TEXT, tl, (o) => push("raw-open", at(o.index), `a link or file opened past remote::open_url (${o[0].trim()})`));
       each(RAW_OPEN_CODE, cl, (o) => push("raw-open", at(o.index), `a link or file opened past remote::open_url (${o[0].trim()})`));
     }
+    if (file !== "src/message_box.rs") {
+      each(RAW_BOX, cl, (b) => push("raw-message-box", at(b.index), `a box past src/message_box.rs (${b[0].trim()}): a run nobody watches would wait on it for ever`));
+    }
+    each(RAW_SPINNER, cl, (s) => push("raw-spinner", at(s.index), `egui's own spinner (${s[0].trim()}) redraws without a limit: use crate::spinner::Spinner`));
     if (file !== "src/decode.rs") {
       each(RAW_DECODE, cl, (d) => push("raw-image-decode", at(d.index), `a picture decoded outside src/decode.rs (${d[0].trim()}): use decode::decode_image`));
     }
@@ -435,9 +452,24 @@ export function scanInstaller(file, src) {
   src.split("\n").forEach((line, n) => {
     if (/^\s*(?:;|\/\/)/.test(line)) return;
     const push = (detail) => out.push({ rule: "installer-full-paths", file, line: n + 1, source: line, detail });
+    const asks = (detail) => out.push({ rule: "installer-asks-silent", file, line: n + 1, source: line, detail });
+    if (/\bShellExec(?:AsOriginalUser)?\s*\(\s*'runas'/i.test(line) && !/else if not Silent then\s*$/.test(src.split("\n")[n - 1] ?? "")) asks("Windows asks for an administrator here: only right after `else if not Silent then`");
+    if (/^\s*PrivilegesRequired\s*=\s*(?!lowest)/i.test(line)) asks("every run would ask for an administrator");
     if (/\{cmd\}/i.test(line)) push("{cmd} is whatever ComSpec says: {sys}\\cmd.exe");
-    for (const m of line.matchAll(/(?<!\{sys\}\\)\b(?:tasklist|taskkill|find|findstr|cmd|powershell|reg|sc|net)(?:\.exe\b|\s+\/)/gi)) push(`a Windows tool by its name alone (${m[0].trim()}): {sys}\\ first`);
-    if (/\bExec\s*\(\s*(?:ExpandConstant\s*\(\s*)?'\{sys\}/i.test(line) && /,\s*''\s*,\s*SW_/i.test(line)) push("a Windows tool run without saying in which folder: ExpandConstant('{sys}')");
+    for (const m of line.matchAll(/(?<!\{sys\}\\)\b(?:tasklist|taskkill|find|findstr|cmd|powershell|reg|sc|net|netsh)(?:\.exe\b|\s+\/)/gi)) push(`a Windows tool by its name alone (${m[0].trim()}): {sys}\\ first`);
+    if (/\b(?:Shell)?Exec\s*\(\s*(?:'runas'\s*,)?\s*(?:ExpandConstant\s*\(\s*)?'\{sys\}/i.test(line) && /,\s*''\s*,\s*SW_/i.test(line)) push("a Windows tool run without saying in which folder: ExpandConstant('{sys}')");
+    const door = (detail) => out.push({ rule: "installer-phone-firewall", file, line: n + 1, source: line, detail });
+    if (/^\s*Name:\s*"phone"/i.test(line) && !/;\s*Flags:\s*(?:\w+\s+)*unchecked\b/i.test(line)) door("the firewall is opened only by whoever ticks it: Flags: unchecked");
+    if (/\badvfirewall\s+set\b|\bset\s+rule\b|New-NetFirewallRule/i.test(line)) door("the firewall changed another way than by `add rule`, which is what is checked here");
+    if (/\badd\s+rule\b/i.test(line)) {
+      // (As far as the statement goes: it may run over lines.)
+      const rule = src.split("\n").slice(n).join("\n").split(/;\s*(?:\r?\n|$)/)[0];
+      const said = (name) => [...rule.matchAll(new RegExp(`\\b${name}=([^\\s"']*)`, "gi"))].map((m) => m[1]);
+      for (const [name, only] of [["profile", "private"], ["remoteip", "LocalSubnet,100.64.0.0/10"]]) {
+        const is = said(name);
+        if (is.length !== 1 || is[0].toLowerCase() !== only.toLowerCase()) door(`the phone's way in is for home networks and Tailscale alone: ${name}=${only}, not ${is.length ? is.join(" and ") : "left out"}`);
+      }
+    }
   });
   return out;
 }
@@ -667,6 +699,7 @@ export function runProve(repoRoot = REPO) {
   // (Built from parts, so this file's own text never reads as what it looks for.)
   const RUN = ["rund", "ll32.exe"].join("");
   const SHELL = ["Shell", "ExecuteW"].join("");
+  const BOX = ["Message", "BoxW"].join("");
   const YT = ["yt", "-dlp"].join("");
   const SHEET = ["decisions", ".tsv"].join("");
   const relayThere = hasRelay(repoRoot);
@@ -688,6 +721,11 @@ export function runProve(repoRoot = REPO) {
     ["raw-open", "src/main.rs", `fn f() { let _ = std::process::Command::new("${RUN}").arg(url); }`, "rundll32 outside remote.rs"],
     ["raw-open", "src/main.rs", `fn f() { unsafe { ${SHELL}(0, op, file, 0, 0, 1) }; }`, "ShellExecute outside remote.rs"],
     ["raw-open", "src/views.rs", "fn f() { crate::open_link(url); }", "open_link( outside remote.rs"],
+    ["raw-message-box", "src/main.rs", `fn f() { unsafe { ${BOX}(null, text, title, MB_OK) }; }`, "a Windows message box outside message_box.rs"],
+    ["raw-message-box", "src/views.rs", "fn f() { rfd::MessageDialog::new().show(); }", "rfd's message box outside message_box.rs"],
+    ["raw-message-box", "src/views.rs", "fn f() { rfd::MessageDialog::default().show(); }", "rfd's message box made another way"],
+    ["raw-spinner", "src/views.rs", "fn f(ui: &mut Ui) { ui.add(egui::Spinner::new().size(14.0)); }", "egui::Spinner drawn"],
+    ["raw-spinner", "src/views.rs", "fn f(ui: &mut Ui) { ui.spinner(); }", "ui.spinner() drawn"],
     ["substring-host", "src/main.rs", 'fn short(text: &str) -> bool { ["spotify.link/", "spoti.fi/"].iter().any(|h| text.contains(h)) || text.contains("spotify.link/") }', '.contains("spotify.link/")'],
     ["substring-host", "src/main.rs", 'fn f(u: &str) -> bool { u.contains("//open.spotify.com/") }', '.contains("//open.spotify.com/")'],
     ["substring-host", "src/main.rs", 'fn f(u: &str) -> bool { u.contains("youtu.be") }', '.contains("youtu.be")'],
@@ -756,6 +794,15 @@ export function runProve(repoRoot = REPO) {
     [scanInstaller, "installer-full-paths", "installer.iss", "  Exec(ExpandConstant('{cmd}'), '/C x', '', SW_HIDE, ewWaitUntilTerminated, R);", "{cmd}"],
     [scanInstaller, "installer-full-paths", "installer.iss", "  P := '/C tasklist /FI \"IMAGENAME eq noobify.exe\" | find /I \"noobify.exe\"';", "tasklist and find by name"],
     [scanInstaller, "installer-full-paths", "installer.iss", "  Exec(ExpandConstant('{sys}\\taskkill.exe'), '/F', '', SW_HIDE, ewNoWait, R);", "run without saying in which folder"],
+    [scanInstaller, "installer-full-paths", "installer.iss", "  P := '/C netsh.exe advfirewall';", "netsh by its name"],
+    [scanInstaller, "installer-asks-silent", "installer.iss", "  ShellExec('runas', ExpandConstant('{sys}\\cmd.exe'), P, ExpandConstant('{sys}'), SW_HIDE, ewNoWait, R);", "administrator rights asked for in a silent run"],
+    [scanInstaller, "installer-asks-silent", "installer.iss", "PrivilegesRequired=admin", "administrator rights asked for by every run"],
+    [scanInstaller, "installer-phone-firewall", "installer.iss", "  T := 'add rule name=\"x\" dir=in action=allow profile=any remoteip=LocalSubnet,100.64.0.0/10';", "the phone let in on every network"],
+    [scanInstaller, "installer-phone-firewall", "installer.iss", "  T := 'add rule name=\"x\" dir=in action=allow remoteip=LocalSubnet,100.64.0.0/10';", "a firewall rule with no profile"],
+    [scanInstaller, "installer-phone-firewall", "installer.iss", "  T := 'add rule name=\"x\" dir=in profile=private,public remoteip=LocalSubnet,100.64.0.0/10';", "the phone let in on public networks too"],
+    [scanInstaller, "installer-phone-firewall", "installer.iss", "  T := 'add rule name=\"x\" dir=in profile=private';", "a firewall rule for any address"],
+    [scanInstaller, "installer-phone-firewall", "installer.iss", "  T := 'add rule name=\"x\" dir=in profile=private remoteip=any';", "a firewall rule for any address, said"],
+    [scanInstaller, "installer-phone-firewall", "installer.iss", 'Name: "phone"; Description: "x"; GroupDescription: "Phone:"', "the phone's firewall ticked for everyone"],
     [scanWorkflow, "unpinned-action", ".github/workflows/release.yml", "      - uses: actions/checkout@v4", "an action by its tag"],
   ];
   for (const [scan, rule, file, snippet, name] of others) {
@@ -806,6 +853,11 @@ export function runProve(repoRoot = REPO) {
   if (relayThere) mutate("relay/src/lists.js", "export async function createList(request, env, url) {", 'export async function createList(request, env, url) {\n  const other = request.headers.get("CF-Connecting-IP");', "raw-client-ip", "a raw address read in relay/src/lists.js", scanRelay);
   if (relayThere) mutate("relay/src/lists.js", "export async function createList(request, env, url) {", "export async function createList(request, env, url) {\n  try { x(); } catch { return true; }", "fail-open-catch", "a catch { return true } in relay/src/lists.js", scanRelay);
   mutate("installer.iss", "{sys}\\tasklist.exe", "tasklist.exe", "installer-full-paths", "installer.iss running tasklist by its name", scanInstaller);
+  mutate("installer.iss", "else if not Silent then", "else", "installer-asks-silent", "installer.iss asking for an administrator in a silent run", scanInstaller);
+  mutate("installer.iss", "profile=private", "profile=any", "installer-phone-firewall", "installer.iss letting the phone in on every network", scanInstaller);
+  mutate("installer.iss", " profile=private", "", "installer-phone-firewall", "installer.iss naming no network", scanInstaller);
+  mutate("installer.iss", "remoteip=LocalSubnet,100.64.0.0/10", "remoteip=any", "installer-phone-firewall", "installer.iss letting any address in", scanInstaller);
+  mutate("installer.iss", "; Flags: unchecked", "", "installer-phone-firewall", "installer.iss ticking the phone's firewall by itself", scanInstaller);
   mutate(".github/workflows/release.yml", /@[0-9a-f]{40}/, "@v4", "unpinned-action", "release.yml using an action by its tag", scanWorkflow);
   {
     // An exception's count is a cap, and one that no longer matches is stale.

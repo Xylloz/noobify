@@ -134,6 +134,19 @@ impl Viz {
         Self { bars: Vec::new(), peaks: Vec::new(), peak: 0.05, fall: Vec::new(), last: Vec::new(), flux: 0.0, beat: 0.0, hann: (0..WINDOW).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()).collect() }
     }
 
+    /// The reference level follows the loudest band: up to it soon and down from it over
+    /// seconds, so quiet and loud music both fill the height without pumping, and what
+    /// strikes stands over it meanwhile, by `OVER` at the most. (Where a song begins, or is
+    /// far louder than what was heard before it, that is its level.)
+    fn reach(&mut self, loudest: f32, dt: f32) {
+        crate::ear::follow(&mut self.peak, loudest, dt, 0.3, 4.0);
+        // (A broken number, which `follow` leaves alone too, says nothing about the level.)
+        if loudest.is_finite() {
+            self.peak = self.peak.max(loudest / OVER);
+        }
+        self.peak = self.peak.max(0.002);
+    }
+
     /// 1 on a beat (a sudden rise in the bass), fading out over a fraction of a second.
     pub fn beat(&self) -> f32 {
         self.beat
@@ -179,15 +192,8 @@ impl Viz {
                 *t = mag * ((edge(i) * edge(i + 1)).sqrt() / 200.0).powf(0.5);
                 loudest = loudest.max(*t);
             }
-            // The reference level follows the loudest band up at once and sinks slowly,
-            // so quiet and loud music both fill the height without pumping.
-            self.peak = (self.peak * (-dt * 0.6).exp()).max(loudest).max(0.002);
-            for t in &mut target {
-                // Decibels below the reference, as the ear hears it: 0 dB is the top,
-                // 40 dB down is the floor. The curve keeps quiet bands low, so peaks stand out.
-                let db = 20.0 * (*t / self.peak).max(1e-6).log10();
-                *t = ((db + 40.0) / 38.0).clamp(0.0, 1.0).powf(1.5);
-            }
+            self.reach(loudest, dt);
+            target.iter_mut().for_each(|t| *t = height(*t, self.peak));
             // A beat is a sudden rise across the bass bars, well above the usual.
             let low = (count / 7).max(1);
             let rise: f32 = target.iter().zip(&self.last).take(low).map(|(t, l)| (t - l).max(0.0)).sum::<f32>() / low as f32;
@@ -229,6 +235,18 @@ impl Viz {
         }
         (&self.bars, self.peaks.iter().map(|p| p.0).collect())
     }
+}
+
+/// How many times as strong as the reference level what strikes may be drawn: 6 dB.
+const OVER: f32 = 2.0;
+
+/// How high a band as strong as `mag` stands, `peak` being the reference level: decibels, as
+/// the ear hears it, 42 dB down on the floor, with room for `OVER` at the top. The curve keeps quiet bands low, so peaks
+/// stand out; near the top it bends (see `ear::knee`), so of two loud bands the louder is
+/// always the higher.
+fn height(mag: f32, peak: f32) -> f32 {
+    let db = 20.0 * (mag / peak).max(1e-6).log10();
+    crate::ear::knee(((db + 42.0) / 46.0).max(0.0).powf(1.5))
 }
 
 /// In-place radix-2 FFT; the length must be a power of two.
@@ -315,6 +333,61 @@ mod tests {
         assert_eq!(right, [0.0, 16.0, 0.5, 16.0]);
         let (mixed, _) = tap.fresh_at(t).unwrap();
         assert!(mixed.iter().all(|v| v.is_finite() && v.abs() <= 16.0), "{mixed:?}");
+    }
+
+    /// Near the top, and over it, the louder is still the higher, and none is cut off there.
+    #[test]
+    fn a_louder_band_always_stands_higher() {
+        let at: Vec<f32> = (0..=60).map(|i| height(10f32.powf((i as f32 * 0.5 - 24.0) / 20.0), 1.0)).collect();
+        assert!(at.windows(2).all(|w| w[1] > w[0]) && at[60] < 1.0, "{at:?}");
+        let [loud, louder, loudest] = [0.8, 1.0, 1.4].map(crate::ear::knee);
+        assert!(loud < louder - 0.05 && louder < loudest - 0.02 && loudest <= 1.0, "{loud} {louder} {loudest}");
+        assert_eq!((height(1.0, 1.0) * 100.0).round(), 86.0, "room is left over the reference");
+        assert!(height(0.0, 1.0) == 0.0 && height(f32::NAN, 1.0).is_finite());
+    }
+
+    /// A master as loud as they come (its bass a few dB apart, a kick over it twice a second):
+    /// the kick is seen over what goes on, and the bands beside each other are not one height.
+    #[test]
+    fn a_loud_master_keeps_its_peaks_apart() {
+        let mut viz = Viz::new();
+        let steady = [0.80f32, 0.72, 0.64, 0.70, 0.58, 0.45, 0.30, 0.20];
+        let mut last = (0.0f32, f32::MAX);
+        for n in 0..600 {
+            let kick = (-((n as f32 / 30.0).fract()) * 6.0).exp();
+            let now = steady.map(|s| s * (1.0 + 0.6 * kick));
+            viz.reach(now.iter().copied().fold(0.0, f32::max), 1.0 / 60.0);
+            let high = now.map(|m| height(m, viz.peak));
+            if n > 300 {
+                assert!(high[0] > high[1] && high[1] > high[3] && high[3] > high[2] && high[2] > high[4], "{high:?}");
+                assert!(high[0] - high[4] > 0.06 && high[0] - high[1] > 0.015 && high[0] < 1.0, "{high:?}");
+                last = (last.0.max(high[0]), last.1.min(high[0]));
+            }
+        }
+        assert!(last.0 > last.1 + 0.04, "a kick stands over the rest: {last:?}");
+        assert!(last.0 > height(1.0, 1.0) + 0.02, "and over what it is measured by: {last:?}");
+        // What was loud is let go of over seconds, not at once.
+        let was = viz.peak;
+        for _ in 0..60 {
+            viz.reach(0.1, 1.0 / 60.0);
+        }
+        assert!(viz.peak > was * 0.6 && viz.peak < was, "{} of {was}", viz.peak);
+    }
+
+    /// One broken frame says nothing about how loud the music is: what is drawn in it and
+    /// after it is as high as before.
+    #[test]
+    fn a_broken_frame_does_not_black_out_the_picture() {
+        for broken in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut viz = Viz::new();
+            (0..120).for_each(|_| viz.reach(0.8, 1.0 / 60.0));
+            let (level, high) = (viz.peak, height(0.8, viz.peak));
+            viz.reach(broken, 1.0 / 60.0);
+            assert_eq!(viz.peak, level, "{broken}");
+            assert!(height(0.8, viz.peak) == high && high > 0.8, "{broken}: {high}");
+            viz.reach(0.8, 1.0 / 60.0);
+            assert!((viz.peak - level).abs() < 0.01, "{broken}: {} after {level}", viz.peak);
+        }
     }
 
     /// The visualiser opens nothing on any sound device: it is made without one, and

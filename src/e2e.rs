@@ -36,7 +36,7 @@
 //! streamed song of the test's, `<uri> <title>`);
 //! `workoffline on|off` (Settings' "Work offline"); `unfolder <folder>` (Settings' Remove
 //! on a music folder); and `click <what> [<which>]`, a click the window can't be given
-//! off-screen, taken by the window as its own (see `asked`): `click welcome without|offline`,
+//! off-screen, taken by the window as its own (see `asked`): `click welcome continue|back|skip|without|offline`,
 //! `click folders start|later`, `click tour try`, `click open <list>` (a list opened from the
 //! library, by name, or `liked`). The window says what it shows (`shown`), in `status`.
 //!
@@ -243,7 +243,7 @@ pub fn window(app: &mut crate::App, ctx: &eframe::egui::Context) {
             // (Never under the smallest the window allows, as when it is sized from
             // code anywhere else: see `scale::keep`.)
             Window::Size(w, h) => {
-                let least = if app.mini { crate::scale::MINI_MIN } else { crate::scale::LEAST };
+                let least = crate::scale::LEAST;
                 let size = egui::vec2(w as f32, h as f32).max(least);
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
                 said(&format!("resized {} {}", size.x, size.y));
@@ -951,6 +951,33 @@ fn run() {
                         Some(_) => Err("the reaction wasn't sent".to_owned()),
                         None => Err(format!("no reaction {rest}")),
                     },
+                    // The party's chat (see `party_chat`): said as from its box, and the host's say.
+                    "chat" => {
+                        let me = crate::along::party().map(|p| p.me).unwrap_or_default();
+                        let mut chat = crate::party_chat::chat();
+                        chat.draft = rest.to_owned();
+                        match chat.say(crate::party_chat::clock(), &me, crate::party_chat::muted()) {
+                            crate::party_chat::Said::Sent | crate::party_chat::Said::Party => Ok(()),
+                            other => Err(format!("chat {other:?}")),
+                        }
+                    }
+                    "chathost" => match rest.split_once(' ').unwrap_or((rest, "")) {
+                        ("clear", _) => {
+                            crate::party_chat::clear();
+                            Ok(())
+                        }
+                        ("on" | "off", _) => {
+                            crate::party_chat::enable(rest == "on");
+                            Ok(())
+                        }
+                        (how, name) => match crate::along::party().and_then(|p| p.members.into_iter().find(|m| m.name == name)) {
+                            Some(m) => {
+                                crate::party_chat::mute(&m.id, &m.who, how == "mute");
+                                Ok(())
+                            }
+                            None => Err(format!("{name} isn't in the party")),
+                        },
+                    },
                     // The song playing liked, as from its heart (see `App::set_liked`).
                     "like" => {
                         let here = crate::lock(&player.state).current().cloned();
@@ -1097,7 +1124,7 @@ fn windowed(what: &str, rest: &str, player: Option<&crate::player::PlayerHandle>
             crate::output::fault::wedge(on);
             said(&format!("device wedged {}", if on { "on" } else { "off" }));
         }).ok_or_else(|| "device-wedge <on|off>".to_owned()),
-        // Settings' "Move…" on Offline & cache storage with `rest` picked (nested as a
+        // Settings' "Move…" on Offline songs & storage with `rest` picked (nested as a
         // folder picked is), or its "Reset to default": on the pool, as Settings runs it.
         "bankmove" => {
             if rest.trim().is_empty() {
@@ -1293,6 +1320,7 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
         "door": following.is_none().then(|| crate::along::room().door),
         "hosting": crate::along::hosting(),
         "started": crate::along::started(),
+        "chat": crate::party_chat::for_a_test(),
         "host": party.as_ref().map(|p| p.host.name.clone()),
         "members": party.map(|p| p.members.into_iter().map(|m| m.name).collect::<Vec<_>>()).unwrap_or_default(),
         "playing": current,

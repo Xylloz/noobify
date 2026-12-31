@@ -5,14 +5,20 @@
 /.crew/
 /font-compare
 
-# Working notes and drafts: kept on this PC, not published. Only the phone sync's
-# protocol, its test vectors and its client-parity cases are published from docs/: the
-# phone apps implement them, and src/sync.rs's tests read the vectors and the cases.
+# Working notes and drafts: kept on this PC, not published. Only the phone protocols,
+# their test vectors and the sync's client-parity cases are published from docs/: the
+# phone apps implement them, and the tests of src/sync.rs, src/lan.rs and
+# src/companion.rs read them.
 /notes/
 /docs/*
 !/docs/mobile-sync-v2-protocol.md
 !/docs/mobile-sync-v2-vectors.json
 !/docs/mobile-sync-v2-parity.json
+!/docs/mobile-sync-v2-endpoint.vectors.json
+!/docs/lan-transfer-v1.md
+!/docs/lan-transfer-v1.vectors.json
+!/docs/companion-stream-v1.md
+!/docs/companion-stream-v1.vectors.json
 
 # The local preview's own state (wrangler dev)
 .wrangler/

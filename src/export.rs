@@ -65,7 +65,7 @@ impl Format {
     pub fn hint(self) -> &'static str {
         match self {
             Format::Mp3 => "320 kbps MP3 — plays everywhere, compact size",
-            Format::Original => "Copies cached/downloaded streams as-is with no re-encoding",
+            Format::Original => "Copies each song as it came, with nothing converted",
             Format::Wav => "Uncompressed 24-bit PCM WAV — largest files",
         }
     }
@@ -386,7 +386,7 @@ impl ExportSummary {
     pub fn toast_message(&self) -> String {
         let name = &self.playlist_name;
         if self.ffmpeg_missing {
-            return format!(concat!("Export of \u{201c}{}\u{201d} needs ffmpeg (not found on ", crate::os::this_pc!(), "). Use Original audio to export without transcoding."), name);
+            return format!(concat!("Export of \u{201c}{}\u{201d} needs ffmpeg (not found on ", crate::os::this_pc!(), "). Use Original audio to export without converting."), name);
         }
         let fail_n = self.failed.len();
         let mut parts = Vec::new();
@@ -405,6 +405,15 @@ impl ExportSummary {
         } else {
             format!("Exported \u{201c}{name}\u{201d} ({counts})")
         }
+    }
+}
+
+/// A fetched song already exported here (an export taken up again) is listed as the
+/// app's too (see `origin`), wherever this folder is: one exported before the list was
+/// kept, or into a folder the list's first fill didn't look in.
+fn note_kept(path: &Path) {
+    if let Err(e) = crate::origin::note_file(path) {
+        crate::trace(&format!("export: a song exported before wasn't listed ({e})"));
     }
 }
 
@@ -1127,6 +1136,11 @@ fn transcode_with_ffmpeg(
         let msg = stderr.lines().last().unwrap_or("ffmpeg exited with an error").trim().to_owned();
         return Err(TranscodeErr::Failed(msg));
     }
+    // (Listed as the app's before it has a music file's name, see `origin`.)
+    if let Err(e) = crate::origin::note_file(&part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(TranscodeErr::Failed(format!("Could not save converted file: {e}")));
+    }
     if let Err(e) = replace_file(&part, dest) {
         let _ = std::fs::remove_file(&part);
         return Err(TranscodeErr::Failed(format!("Could not save converted file: {e}")));
@@ -1193,7 +1207,7 @@ fn fetch_bank_audio(
             on_status(if capped {
                 format!("Pacing YouTube hourly limit (waiting {wait}s)…")
             } else {
-                format!("Pacing YouTube fetch (waiting {wait}s)…")
+                format!("Going easy on YouTube (waiting {wait}s)…")
             });
             let mut left_ms = wait.min(5) * 1000;
             while left_ms > 0 {
@@ -1219,7 +1233,7 @@ fn fetch_bank_audio(
             }
         }
         crate::youtube::Brought::Failed(why) => Err(Ok(crate::downloads::plain_reason(&why).to_owned())),
-        crate::youtube::Brought::Waiting => Err(Ok("Held back by rate limit or offline mode".to_owned())),
+        crate::youtube::Brought::Waiting => Err(Ok("Waiting: YouTube is limiting noobify, or you're offline".to_owned())),
         crate::youtube::Brought::Stopped => {
             if cancel.load(Ordering::Relaxed) {
                 Err(Err(()))
@@ -1324,6 +1338,14 @@ fn export_playlist_inner(
         summary.failed.push((playlist_name.to_owned(), format!("Could not create export folder: {e}")));
         return summary;
     }
+    // The folder says it is an export before any song is in it (an empty manifest, the
+    // real one written over it at the end): a music folder looking in meanwhile, or
+    // after a crash, knows its songs for the app's (see `lan_index::exported`).
+    let manifest_dest = target_dir.join(MANIFEST_FILE);
+    let placeholder = !manifest_dest.exists() && !target_dir.join(M3U8_FILE).exists() && {
+        let empty = Manifest { version: MANIFEST_VERSION, name: playlist_name.to_owned(), exported_at: crate::now_secs(), format, tracks: Vec::new() };
+        render_manifest(&empty).is_ok_and(|json| write_atomic(&manifest_dest, json.as_bytes()).is_ok())
+    };
 
     let total = tracks.len();
     let mut manifest_tracks: Vec<ManifestTrack> = Vec::with_capacity(total);
@@ -1394,7 +1416,7 @@ fn export_playlist_inner(
         }
 
         if track.unloaded() {
-            summary.failed.push((label, "Track metadata not loaded".to_owned()));
+            summary.failed.push((label, "The song's details haven't loaded".to_owned()));
             continue;
         }
 
@@ -1404,6 +1426,7 @@ fn export_playlist_inner(
             Format::Mp3 => {
                 let filename = track_filename(index_1based, total, track, "mp3");
                 if is_non_empty_file(&target_dir.join(&filename)) {
+                    note_kept(&target_dir.join(&filename));
                     summary.skipped += 1;
                     if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
                         emit(&mut on_progress, "Already exported".to_owned(), &summary);
@@ -1415,6 +1438,7 @@ fn export_playlist_inner(
             Format::Wav => {
                 let filename = track_filename(index_1based, total, track, "wav");
                 if is_non_empty_file(&target_dir.join(&filename)) {
+                    note_kept(&target_dir.join(&filename));
                     summary.skipped += 1;
                     if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
                         emit(&mut on_progress, "Already exported".to_owned(), &summary);
@@ -1425,6 +1449,7 @@ fn export_playlist_inner(
             }
             Format::Original => {
                 if let Some(existing) = find_existing_original(&target_dir, &stem) {
+                    note_kept(&target_dir.join(&existing));
                     summary.skipped += 1;
                     if summary.skipped == 1 || summary.skipped % 10 == 0 || index_1based == total {
                         emit(&mut on_progress, "Already exported".to_owned(), &summary);
@@ -1475,6 +1500,10 @@ fn export_playlist_inner(
                 if is_non_empty_file(&dest) {
                     summary.skipped += 1;
                     push_manifest(filename);
+                } else if let Err(e) = crate::origin::note_file(&cached) {
+                    // (Never a fetched song where a music folder could take it for the
+                    // listener's own, unlisted.)
+                    summary.failed.push((label, format!("Copy failed: {e}")));
                 } else {
                     match copy_atomic(&cached, &dest) {
                         Ok(()) => {
@@ -1515,6 +1544,9 @@ fn export_playlist_inner(
     // 5. Write manifests (`playlist.m3u8` and `noobify-playlist.json`) for completed files.
     // On cancel, never overwrite existing manifests so a cancelled re-export cannot shrink
     // or destroy a previously complete export.
+    if manifest_tracks.is_empty() && placeholder {
+        let _ = std::fs::remove_file(&manifest_dest);
+    }
     if !manifest_tracks.is_empty() {
         let m3u8_dest = target_dir.join(M3U8_FILE);
         if !(summary.cancelled && m3u8_dest.exists()) {
@@ -1523,8 +1555,7 @@ fn export_playlist_inner(
                 summary.failed.push((M3U8_FILE.to_owned(), format!("Could not write {M3U8_FILE}: {e}")));
             }
         }
-        let manifest_dest = target_dir.join(MANIFEST_FILE);
-        if !(summary.cancelled && manifest_dest.exists()) {
+        if !(summary.cancelled && manifest_dest.exists() && !placeholder) {
             let manifest = Manifest {
                 version: MANIFEST_VERSION,
                 name: playlist_name.to_owned(),
@@ -2041,7 +2072,10 @@ mod tests {
         let exported_file = orig.target_dir.join("01 - Stream Artist - Stream Song.webm");
         assert_eq!(std::fs::read(&exported_file).unwrap(), webm_bytes);
 
-        // Re-running Original skips the existing .webm without even calling fetch_remote.
+        // Re-running Original skips the existing .webm without even calling fetch_remote,
+        // and lists it as the app's (one exported before the list was kept, say).
+        let _noting = crate::origin::noting_for_test();
+        crate::origin::filled_for_test();
         let resumed = export_playlist_with(
             "Fallback List",
             std::slice::from_ref(&track),
@@ -2055,6 +2089,8 @@ mod tests {
         );
         assert_eq!((resumed.exported, resumed.skipped), (0, 1));
         assert!(resumed.failed.is_empty());
+        assert!(crate::origin::listed(&crate::origin::ids_of(&exported_file).unwrap()));
+        crate::origin::reset_for_test();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

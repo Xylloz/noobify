@@ -175,7 +175,7 @@ pub(crate) fn show(ui: &mut Ui, s: &SyncState<'_>) -> Option<SyncAction> {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if status.spinner {
-                ui.add(egui::Spinner::new().size(11.0).color(p.accent));
+                ui.add(crate::spinner::Spinner::new().size(11.0).color(p.accent));
             }
             ui.add(Label::new(RichText::new(status.primary).size(11.5).color(p.dim)).wrap());
         });
@@ -251,7 +251,7 @@ pub(crate) fn show(ui: &mut Ui, s: &SyncState<'_>) -> Option<SyncAction> {
             if has_left {
                 ui.label(RichText::new("\u{b7}").size(12.0).color(p.dim.gamma_multiply(0.6)));
             }
-            if quiet_link(ui, "Wrong lyrics?", true, p.dim, "Clear cached lyrics and offset, then look for them again").clicked() {
+            if quiet_link(ui, "Wrong lyrics?", true, p.dim, "Forget these lyrics and their timing, then look for them again").clicked() {
                 action = Some(SyncAction::RefetchLyrics);
                 ui.close();
             }
@@ -299,7 +299,7 @@ fn segmented_sound(ui: &mut Ui, width: f32, active: Sound) -> Option<Sound> {
             ui.painter().rect_filled(cell, 6.0, p.hover);
         }
         let ink = if on { p.on_accent() } else if resp.hovered() { p.text } else { p.dim };
-        let font = if on { FontId::new(12.0, theme::bold()) } else { FontId::proportional(12.0) };
+        let font = if on { FontId::new(12.0, theme::bold()) } else { theme::font(12.0) };
         let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
         ui.painter().galley(cell.center() - galley.size() / 2.0, galley, ink);
         if resp.clicked() && !on {
@@ -352,7 +352,7 @@ fn timing_section(ui: &mut Ui, id: &str, title: &str, width: f32, track_uri: &st
         let (mid_rect, _) = ui.allocate_exact_size(vec2(mid_w, 28.0), Sense::hover());
         let readout = format_offset(current_ms);
         let ink = if set { p.accent } else { p.dim };
-        let galley = ui.painter().layout_no_wrap(readout, FontId::monospace(12.5), ink);
+        let galley = ui.painter().layout_no_wrap(readout, theme::mono(12.5), ink);
         ui.painter().galley(mid_rect.center() - galley.size() / 2.0, galley, ink);
 
         let later = stepper_button(
@@ -381,7 +381,7 @@ fn stepper_button(ui: &mut Ui, id: (&str, &str), label: &str, width: f32, hint: 
     let edge = if hot { p.accent.gamma_multiply(0.75) } else { p.border };
     ui.painter().rect(rect, 8.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     let ink = if hot { p.text } else { p.dim.lerp_to_gamma(p.text, 0.5) };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.0), ink);
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), theme::mono(12.0), ink);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint)
 }

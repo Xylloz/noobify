@@ -172,8 +172,10 @@ for file in $tool_files; do
     cp "$kept_tools/$file" "$out/tools/"
 done
 
-# So is the font built into noobify.exe (SIL Open Font License).
-cp assets/JetBrainsMono-OFL.txt "$out/font-LICENSE.txt"
+# So are the fonts built into noobify.exe (SIL Open Font License).
+{ cat assets/JetBrainsMono-OFL.txt; printf '\n\n----------------------------------------------------------------\n\n'; cat assets/fonts/OFL.txt; } > "$out/font-LICENSE.txt"
+# And Opus, which makes the sound sent to a linked phone (BSD 3-Clause).
+cp assets/unsafe-libopus-BSD3.txt "$out/opus-LICENSE.txt"
 
 cat > "$out/README.txt" <<'EOF'
 noobify
@@ -219,8 +221,13 @@ This build is from https://www.gyan.dev/ffmpeg/builds/, where its source is link
 yt-dlp (https://github.com/yt-dlp/yt-dlp) is in the public domain (Unlicense).
 Deno (https://deno.com) is MIT licensed.
 noobify.exe contains JetBrainsMono Nerd Font (https://www.nerdfonts.com), licensed
-under the SIL Open Font License; see font-LICENSE.txt.
-The listening party's reaction emoji are from Twemoji (https://github.com/jdecked/twemoji),
+under the SIL Open Font License, and the fonts Inter, Nunito, Outfit, Rubik and
+Sora under the same license; see font-LICENSE.txt.
+noobify.exe contains the Opus audio codec, as unsafe-libopus
+(https://github.com/DCNick3/unsafe-libopus), Copyright 2001-2011 Xiph.Org, Skype
+Limited, Octasic, Jean-Marc Valin and others, under the BSD 3-Clause License; see
+opus-LICENSE.txt.
+The listening party's emoji are from Twemoji (https://github.com/jdecked/twemoji),
 Copyright 2019 Twitter, Inc and other contributors, licensed under CC-BY 4.0
 (https://creativecommons.org/licenses/by/4.0/).
 EOF
