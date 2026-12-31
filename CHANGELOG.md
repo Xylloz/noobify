@@ -6,6 +6,85 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.6.0-beta.5
+
+Everything in 0.5.9, on the 0.6 beta: themes you can shape, move with the music and share, an overlay that stays on top, a redesigned listening party with a chat, and panels that fold away.
+
+### New
+- **Living Theme Studio**: Settings → Appearance puts any theme over its own background, your desktop, Clear Glass or your own picture, GIF or video. Corners, spacing, borders and fonts are yours to pick, and stay as you switch themes.
+- **Themes to keep and share**: Save a look under a name, send it as one file or as a picture for a chat, and take only the parts you like from someone else's. A theme from anyone is checked before you see it, and nothing is kept until you say yes.
+- **Wallpaper Engine, with your theme**: Sharing a theme over your desktop or Clear Glass links the Wallpaper Engine wallpaper you have on, and you can take it off. Whoever opens it gets a button that applies that wallpaper, or its Steam Workshop page if they don't have it.
+- **A note with your theme**: Leave up to 140 letters for whoever gets it.
+- **Colors and glass that move with the music**: Accents can breathe or go round the spectrum, your own backdrop can follow the kick and the beat, and Party mode does it all at once. Reduce motion rests all of it.
+- **Mini player overlay**: The mini player is now a small window of its own that stays on top while noobify is open, minimized or in the tray. Pick from five layouts and five surfaces, and let clicks go through it to your game.
+- **One panel for listening parties**: Who is here, the queue and the chat share one panel, and nothing in it moves as you switch. Someone asking to join shows on both tabs.
+- **Party chat**: Write to the party and attach the song playing. A message shows beside whoever says it, and the chat is gone when the party ends. The host can mute someone or clear it.
+- **Visualizers in the player bar**: Liquid Horizon, Pulse and VU Matrix join Wave and Bars, and all of them keep clear of the words.
+- **Play on a linked phone**: Settings → Connections → Phone can play your music on a linked phone and be steered from it. It is ready for noobify's iPhone app, which is still in development.
+- **Switch versions**: Settings → Updates lists the versions you can run, stable or experimental. Each is checked against noobify's own signature, and the one you pick stays.
+- **Crash reports, if you want**: After a crash you can send the developer a report. You see what is in it first, and nothing is sent without your yes.
+
+### Improved
+- **Match wallpaper colors**: It now changes only the accents and a faint tint, and works behind Clear Glass too. Your glass, brightness and the colors you picked stay exactly as they were.
+- **Panels that fold**: The library and the queue fold to a narrow strip and open again where you left them. In a small window they make room by themselves.
+- **When YouTube limits you**: Songs and lists are limited apart, so pages keep opening while songs wait. One card says what the limit is, when it ends and what you can do.
+- **No remix by surprise**: While YouTube is limited, a remix or a sped-up copy is offered by its own name and never plays in the song's place unasked.
+- **Updates**: noobify looks for a new version more often without downloading the list again, retries what failed, and installs what is ready when you close it.
+- **First start and tour**: You pick a look first, then where your music comes from, and the tour is four short stops.
+
+### Changed
+- **Themes offered**: The list is now Clear, Midnight, Dark, Light, Sakura, Ember and Abyss. If you wore Dusk, Moss or Nord you keep it, and it is with your saved themes.
+- **Ending a party**: End party and Leave party are in the party's ⋯ menu.
+
+### Fixed
+- **Long lists**: Scrolling far past the end of a list no longer closes noobify.
+- **Closing buttons**: The queue's tabs are never over its fold and close buttons.
+
+## 0.6.0-beta.3
+
+The new Liquid Horizon visualizer, playlists shared as one file, songs you click first, better song matching, a window that fits any size, and playback that carries on when a service goes down.
+
+### New
+- **Liquid Horizon**: A new visualizer look, the song as flowing silk that rises with each kick, in Now Playing and Theater Mode. Changing look, song or theme now glides instead of jumping.
+- **Playlists as one file**: **Send as one file** in Share packs a playlist with your own MP3, FLAC and M4A files into a `.noobify` file. A friend drops it on the window, or double-clicks it on Windows.
+- **Your own songs in shared links**: Switch on **Name them in the link** and a playlist link also carries your own files' titles, artists and lengths, never the files. Whoever opens it can have noobify look for them, and picks which suggestions to use.
+- **Smart Play-First**: noobify no longer fetches your whole library by itself. It gets ready only what you're likely to play next, so a song you click comes first. **Settings → Playback → Getting songs ready** also has Strict Play-Only (nothing before you play it) and Background Trickle (a few songs an hour).
+
+### Changed
+- **Saved and Liked Songs**: They are kept once you've played them, and no longer download by themselves. Use **Download** on a playlist or Liked Songs to have all of it offline; pages you already downloaded stay downloaded.
+
+### Improved
+- **Song matching**: Songs are matched to the artist's own upload or official release more often, rather than a fan's copy, a live take or another edition.
+- **Any window size**: The player bar, top bar, page headers and side panels make room in one steady order, down to a small 360 by 480 window, and long titles get more space on wide ones.
+- **Continuous Playback Resilience**: YouTube and SoundCloud now track health independently, broken tracks are quarantined for the session, and if both services go down the player seamlessly continues with your local and banked songs while probing recovery in the background.
+- **Retry & Skip Controls**: Manually started songs that fail show the real reason alongside Retry and Skip, and automatically move on after a repeat failure instead of stalling playback.
+- **Quicker Starts & Imports**: On a slow connection a clicked song starts up to a second sooner, more while others download, and one noobify got ready starts almost at once. Matching a large imported playlist writes far less to your drive.
+- **Video & Download Diagnostics**: Music video failures now report which stage stopped them and write full error details to the log.
+
+### Fixed
+- **Songs that never started**: A song whose decoder stopped partway no longer leaves playback waiting, and M4A songs no longer fail for starting too early.
+- **Theme backdrops**: Backdrop pictures fade in and out when you change theme, instead of appearing or vanishing at once.
+- **YouTube Error Messages & Failover**: Age-gated, private, removed, geo-blocked, and members-only YouTube uploads no longer tell you to sign in to YouTube from the account menu, and automatically fall through to playable uploads cleanly.
+- **SoundCloud Stream Recovery**: SoundCloud tracks that hit a missing initial fragment automatically retry once with a fresh stream playlist.
+- **Windows Audio Device Stability**: Sound device queries now stay on one persistent thread and populate the Audio popover in the background, fixing intermittent Windows test and device-query crashes.
+
+## 0.6.0-beta.1
+
+Shareable Stats Cards and Party Recaps, Taste Match with Blend Queue in parties, end-to-end encrypted Phone Sync, keyboard & focus polish across all 11 themes, and sharper Search and Artist rankings.
+
+### New
+- **Shareable Stats Cards & Party Recaps**: Turn your listening stats (week, year, or all-time) or a Party Recap into an unlisted shareable web card, or save a poster in post, wide, or story format across seven skins.
+- **Taste Match & Blend Queue**: Open a friend's stats card in a listening party to see how much of your taste overlaps and queue a blended mix together.
+- **End-to-End Encrypted Phone Sync**: Pair a phone from **Settings → Phone** with a QR or pairing code so your library syncs end-to-end encrypted without ever uploading your local audio files.
+
+### Improved
+- **Keyboard Navigation, Focus & Scrolling**: Consistent focus rings across every control, keyboard support for segmented controls, smooth touchpad scrolling, saved scroll positions per page, and reduced-motion support.
+- **Control States & Contrast**: Controls stay steady on hover, press, and focus with readable contrast across all eleven themes.
+- **Theater Mode Visuals**: The audio visualizer stays live behind the entire Theater window with its own lyric wash for better readability.
+
+### Fixed
+- **Search & Artist Pages**: Famous songs now outrank lesser-known artists sharing the same name, empty artists without releases are no longer promoted as top results, and artists without listed best-known songs fall back to their newest release cleanly.
+
 ## 0.5.9
 
 Themes you can shape, move with the music and share, an overlay that stays on top, a redesigned listening party with a chat, and panels that fold away.
