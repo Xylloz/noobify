@@ -1178,7 +1178,12 @@ mod tests {
         // Allowed: two or more modifiers with a key that types nothing, or Ctrl+Shift
         // and Alt+Shift with a letter (no AltGr there).
         assert!(!refused(c("cs", 0x77)));
-        assert!(!refused(c("cas", 0x20)));
+        // (On a Mac one of noobify's own has these: free once that one is moved.)
+        let mut moved = Chosen::default();
+        if let Some(g) = GLOBAL.iter().find(|g| g.default == c("cas", 0x20)) {
+            moved.set(g.act, c("cs", 0x78));
+        }
+        assert_eq!(refuse(&moved, Anywhere::PlayPause, c("cas", 0x20)), None);
         assert!(!refused(c("ca", 0x21)));
         assert!(!refused(c("cs", 0x50)));
         assert!(!refused(c("as", 0x50)));

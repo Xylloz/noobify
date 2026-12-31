@@ -289,13 +289,16 @@ impl Write for Pipe {
 /// The two ends of `stream`, to read and to write.
 fn ends(stream: &TcpStream) -> std::io::Result<[WebSocket<Pipe>; 2]> {
     let (from, to) = (stream.try_clone()?, stream.try_clone()?);
-    // (On the handles that read and write: Windows keeps these for each of them.)
+    // (On the very handles that read and write: Windows keeps these for each of them, and a
+    // copy has none. A read with none there isn't woken by the socket being shut either.)
     from.set_read_timeout(Some(Duration::from_millis(250)))?;
     to.set_write_timeout(Some(TAKES_WITHIN))?;
     let to = Arc::new(Mutex::new(to));
     let config = WebSocketConfig::default().write_buffer_size(0).max_message_size(Some(companion::MOST_ASK)).max_frame_size(Some(companion::MOST_ASK));
     let end = |from| WebSocket::from_raw_socket(Pipe { from, to: to.clone() }, Role::Server, Some(config));
-    Ok([end(from.try_clone()?), end(from)])
+    // (The writer's only shuts it.)
+    let shuts = from.try_clone()?;
+    Ok([end(from), end(shuts)])
 }
 
 /// Carries a connection on until it ends. `client` is the phone's nonce, as its request

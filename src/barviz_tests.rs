@@ -1228,7 +1228,35 @@ fn worked() -> f64 {
         assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut at) }, 0);
         at.tv_sec as f64 + at.tv_nsec as f64 * 1e-9
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // (The thread's own time is told in 15 ms steps; its cycles, to the cycle. How many
+        // there are in a second is measured once, by what this thread does meanwhile.)
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn QueryThreadCycleTime(thread: windows_sys::Win32::Foundation::HANDLE, cycles: *mut u64) -> i32;
+        }
+        let cycles = || {
+            let mut n = 0u64;
+            // SAFETY: this thread's own handle, and a number of this function's, written and
+            // then read.
+            assert_ne!(unsafe { QueryThreadCycleTime(windows_sys::Win32::System::Threading::GetCurrentThread(), &mut n) }, 0);
+            n as f64
+        };
+        static A_SECOND: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        // (The most of a few: one in which something else ran counts too few.)
+        let a_second = A_SECOND.get_or_init(|| {
+            (0..20).map(|_| {
+                let (from, at) = (cycles(), std::time::Instant::now());
+                while at.elapsed().as_millis() < 5 {
+                    std::hint::spin_loop();
+                }
+                (cycles() - from) / at.elapsed().as_secs_f64()
+            }).fold(0.0, f64::max)
+        });
+        cycles() / a_second
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         FROM.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()

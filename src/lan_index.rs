@@ -124,12 +124,18 @@ fn real(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// `path` as its real path will be: every link followed as far as it is there, the rest
+/// as written.
+fn real_later(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|there| Some(real(there)?.join(path.strip_prefix(there).ok()?)))
+}
+
 impl Places {
     /// The music folders `roots`; the app's own folders `apart`; the folder covers are
     /// kept in. A music folder not there just now (a drive unplugged) is left out; an
-    /// app's folder not there yet is kept as written, so a file there later is refused.
+    /// app's folder not there yet is kept as it will be, so a file there later is refused.
     pub fn new(roots: &[PathBuf], apart: &[PathBuf], covers: Option<&Path>) -> Self {
-        let apart = apart.iter().flat_map(|a| [Some(a.clone()), real(a)]).flatten().collect();
+        let apart = apart.iter().flat_map(|a| [Some(a.clone()), real_later(a)]).flatten().collect();
         Self { roots: roots.iter().filter_map(|r| real(r)).collect(), apart, covers: covers.and_then(real) }
     }
 
@@ -849,6 +855,21 @@ pub(crate) mod tests {
         let places = Places::new(&[music.clone()], &[later.clone()], None);
         let f = s.file("Music/Bank later/k.m4a", b"made after");
         assert!(!places.allows(&real(&f).unwrap()));
+    }
+
+    /// Named by another name of a folder on its way (a link, or Windows' short names), it
+    /// is refused all the same.
+    #[cfg(unix)]
+    #[test]
+    fn an_apps_folder_not_there_yet_is_refused_by_any_name() {
+        let s = Scratch::new("apart-link");
+        let f = s.file("Real/Music/a.mp3", b"mine");
+        std::os::unix::fs::symlink(s.0.join("Real"), s.0.join("Link")).unwrap();
+        let music = s.0.join("Link/Music");
+        let places = Places::new(&[music.clone()], &[music.join("Bank later/deep")], None);
+        let banked = s.file("Real/Music/Bank later/deep/k.m4a", b"made after");
+        assert!(!places.allows(&real(&banked).unwrap()));
+        assert!(places.allows(&real(&f).unwrap()), "the music beside it");
     }
 
     #[test]

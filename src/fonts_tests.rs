@@ -75,6 +75,15 @@ fn every_font_is_drawn_within_its_row_with_every_script_and_icon() {
         let mut fonts = all_with(name, load(name).unwrap());
         for family in [FontFamily::Proportional, bold.clone()] {
             for (n, text) in words.into_iter().enumerate() {
+                // (What this computer's fonts have: a letter none of them has is a box.)
+                let id = FontId::new(13.0, family.clone());
+                let text: String = text.chars().filter(|c| usual.with_pixels_per_point(1.0).has_glyph(&id, *c)).collect();
+                let text = text.as_str();
+                assert!(text.chars().all(|c| fonts.with_pixels_per_point(1.0).has_glyph(&id, c)), "{name} {family:?}: {text}");
+                if text.is_empty() {
+                    assert!(n == 1 || n == 2, "{name} {family:?}: noobify's own font has all of {n}");
+                    continue;
+                }
                 // (A font can have a heart of its own, wider than the one that stands in.)
                 let most = if n == 0 { 1.1 } else { 1.3 };
                 let (its, own) = (size(&mut fonts, text, &family), size(&mut usual, text, &family));
@@ -184,17 +193,24 @@ fn a_font_is_only_a_name() {
 /// A font that isn't here: none to load, and what is said of it is its name.
 #[test]
 fn a_font_that_is_not_here_is_missed() {
-    *FOUND.locked() = Some(Arc::new(Vec::new()));
+    let was = FOUND.locked().replace(Arc::new(Vec::new()));
     assert!(load("Not A Font Anyone Has").is_none());
     assert!(is_built_in("inter") && is_built_in(USUAL) && !is_built_in("Not A Font Anyone Has"));
     let ctx = egui::Context::default();
-    config::update(|c| put(c, Some("Not A Font Anyone Has")));
-    install(&ctx);
+    // (By settings of its own: the other tests' are left as they are.)
+    let kept = config::load().font_name;
+    let picked = |name| {
+        let mut cfg = Config::default();
+        put(&mut cfg, Some(name));
+        cfg
+    };
+    install_as(&ctx, picked("Not A Font Anyone Has"));
     assert_eq!(stands_in().as_deref(), Some("Not A Font Anyone Has"));
-    assert_eq!(config::load().font_name, "Not A Font Anyone Has", "the choice is dropped");
-    config::update(|c| put(c, Some("Outfit")));
-    install(&ctx);
+    assert_eq!(config::load().font_name, kept, "the settings are written");
+    install_as(&ctx, picked("Outfit"));
     assert_eq!(stands_in(), None);
+    install(&ctx);
+    *FOUND.locked() = was;
 }
 
 /// Each font built in says it may be, in the file that goes with noobify.
