@@ -1349,7 +1349,9 @@ fn hold(m: &Manifest) -> Result<Held, String> {
     let held = open_held(&file).and_then(|held| Ok((digest(held.try_clone()?)?, held)));
     match held {
         Ok((sum, open)) if sum.eq_ignore_ascii_case(&m.sha256) => Ok(Held { file, _open: open, manifest: m.0 }),
-        _ => {
+        held => {
+            // (Let go of first: held open, Windows doesn't let it be deleted.)
+            drop(held);
             let _ = std::fs::remove_file(&file);
             Err("The downloaded update was damaged, so it wasn't run. Click Try again to download it again.".into())
         }

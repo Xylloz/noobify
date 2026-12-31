@@ -361,6 +361,8 @@ mod tests {
         let (_turn, _song, track, _source, _base) = begun("pickShedding000000001");
         let window = open(&track);
         let wanted = || PICKING.lock().unwrap().as_ref().map(|p| p.wanted.len());
+        // (What the tests before this one asked is no part of it.)
+        ASKS.lock().unwrap().clear();
         PICKS.lock().unwrap().clear();
         for id in ["pkShedOne01", "pkShedTwo02", "pkShedThr03"] {
             picked(id);
@@ -369,6 +371,7 @@ mod tests {
         likely(vec!["pkShedFor04".into()]);
         assert_eq!(wanted(), Some(0), "one was got ready after three picks in a minute");
         PICKS.lock().unwrap().clear();
+        ASKS.lock().unwrap().clear();
         likely(vec!["pkShedFor04".into()]);
         assert_eq!(wanted(), Some(1));
         drop(window);

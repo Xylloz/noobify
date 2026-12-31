@@ -130,7 +130,8 @@ impl Line {
             let own = (font.size * 1.28).round();
             side = side.max(own);
             // (The letter as large as makes it just as wide, in a line no higher for it.)
-            let (wide, high) = ctx.fonts_mut(|f| (f.glyph_width(font, ROOM), f.row_height(font)));
+            // (Its width as laid out: where no font has it, a box stands in, as wide as it is.)
+            let (wide, high) = ctx.fonts_mut(|f| (f.layout_no_wrap(ROOM.into(), font.clone(), Color32::TRANSPARENT).size().x, f.row_height(font)));
             let letter = FontId::new(font.size * (own + 1.0) / wide.max(1.0), font.family.clone());
             let kept = TextFormat { line_height: Some(high), ..TextFormat::simple(letter, Color32::TRANSPARENT) };
             let plain = TextFormat::simple(font.clone(), *color);

@@ -2745,16 +2745,17 @@ pub fn secs(secs: f32) -> f32 {
 }
 
 /// Whether the system asks for no animations: Windows' "Animation effects"
-/// (Accessibility, Visual effects). Elsewhere it is not known, and is no.
+/// (Accessibility, Visual effects). Elsewhere it is not known, and is no. (Nor do the
+/// tests ask: how things move is tried the same on a computer with them off.)
 pub fn system_still() -> bool {
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
         let mut on: i32 = 1;
         let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
         ok != 0 && on == 0
     }
-    #[cfg(not(windows))]
+    #[cfg(any(test, not(windows)))]
     false
 }
 

@@ -30,6 +30,8 @@ struct Shelf {
 struct Site {
     base: &'static str,
     shelf: Arc<Mutex<Shelf>>,
+    /// Whether experimental updates were on before it.
+    was_early: bool,
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -39,8 +41,16 @@ impl Drop for Site {
         // (Whatever of it is still at work is over.)
         drop(Job::asked());
         choose(follow);
+        early_updates(self.was_early);
         set(State::Off);
     }
+}
+
+/// Turns experimental updates on or off, for `experimental_on` alone; whether they were on.
+fn early_updates(on: bool) -> bool {
+    let was = experimental_on();
+    EXPERIMENTAL.get().unwrap().store(on, Ordering::Relaxed);
+    was
 }
 
 fn setup_bytes(version: &str) -> Vec<u8> {
@@ -69,13 +79,13 @@ impl Site {
         APPLY.store(false, Ordering::SeqCst);
         *HELD.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(folder());
+        let was_early = early_updates(early);
         choose(|c| {
             follow(c);
             (c.update_experimental, c.update_auto, c.update_seen, c.update_retry) = (early, auto, None, Retry::default());
             c.update_blocked.clear();
         });
-        EXPERIMENTAL.get_or_init(|| AtomicBool::new(early)).store(early, Ordering::Relaxed);
-        Site { base, shelf, _turn: turn }
+        Site { base, shelf, was_early, _turn: turn }
     }
 
     fn manifest(&self, version: &str) -> Manifest {

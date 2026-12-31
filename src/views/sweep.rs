@@ -2530,14 +2530,25 @@ fn does(what: &str) {
                     }
                 }
             }
-            // (Party Mode lights the look up, and only while it is on.)
-            for party in [false, true, false] {
-                crate::hue::set_party(party);
-                for _ in 0..40 {
-                    s.settle(wide);
+            // (Party Mode lights the look up, and only while it is on. Clear over Clear
+            // Glass, where that can be had, has it lit all along: anything can be behind it.)
+            let ctx = s.ctx.clone();
+            for (id, backdrop) in [(1, Behind::Theme), (6, Behind::Glass)] {
+                let through = backdrop == Behind::Glass;
+                if through && !theme::glass::possible() {
+                    continue;
                 }
-                let shine = crate::barviz::tests::shine(&s.app.bar_drawn);
-                assert!(if party { shine > 0.9 } else { shine < 0.1 }, "Party Mode {party}: {shine}");
+                config::update(|c| (c.theme, c.backdrop) = (id, backdrop));
+                s.app.set_theme(&ctx, id);
+                assert!((0..200).any(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); s.draw(wide); (super::pal().base.a() < 255) == through }), "{backdrop:?} is put on");
+                for party in [false, true, false] {
+                    crate::hue::set_party(party);
+                    for _ in 0..40 {
+                        s.settle(wide);
+                    }
+                    let shine = crate::barviz::tests::shine(&s.app.bar_drawn);
+                    assert!(if party || through { shine > 0.9 } else { shine < 0.1 }, "{backdrop:?}, Party Mode {party}: {shine}");
+                }
             }
             if let Ok(to) = std::env::var("NOOBIFY_VIZ_REPORT") {
                 std::fs::write(std::path::Path::new(&to).join("bar-ways.txt"), told.join("\n")).unwrap();

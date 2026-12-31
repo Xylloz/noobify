@@ -519,7 +519,11 @@ fn for_overlay(fonts: &mut egui::FontDefinitions) {
 
 /// Puts the font picked on, or the usual one while it isn't found.
 pub fn install(ctx: &egui::Context) {
-    let cfg = config::load();
+    install_as(ctx, config::load());
+}
+
+/// `install`, by the settings `cfg`.
+fn install_as(ctx: &egui::Context, cfg: Config) {
     // `--font N` on the command line overrides the setting, for trying one out.
     let said = crate::args::all().skip_while(|a| a != "--font").nth(1);
     let number = said.as_ref().and_then(|n| n.parse::<u8>().ok());
